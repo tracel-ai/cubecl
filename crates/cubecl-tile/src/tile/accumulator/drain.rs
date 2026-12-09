@@ -1,7 +1,9 @@
 //! How an accumulator's tiles reach memory: the plan ([`DrainPlan`]), the pass at each leaf
 //! ([`DrainPass`]) and which units carry the writes ([`Drain`]).
 
-use crate::*;
+use crate::algebra::unit_share::UnitShare;
+use crate::operand::storage::Write;
+use crate::tile::accumulator::base::Scratch;
 
 /// How a plane-resident accumulator's tiles reach memory, per its [`Scratch`] and its destination.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

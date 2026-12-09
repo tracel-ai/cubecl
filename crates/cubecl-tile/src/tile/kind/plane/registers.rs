@@ -3,8 +3,21 @@
 
 use cubecl::prelude::*;
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::algebra::unit_share::UnitShare;
 use crate::ops::matmul::leaf::promoted;
-use crate::*;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::accumulator::drain::Drain;
+use crate::tile::base::Tile;
+use crate::tile::cell_scales::{CellScales, HeldCell};
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::matrix::MatrixViewMut;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::raw::{Raw, Registers};
+use crate::tile::slices::{Broadcast, DimensionSlices};
 
 // The block's line width, bound by `alloc` via `register_size`. Allocated at the vector
 // element: the CPU backend refuses a scalar array re-viewed as lines.
@@ -677,6 +690,7 @@ impl RegisterDataExpand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::dimension::Dimension;
     use crate::test_scope::test_scope;
 
     /// A block of `2 × 4` cells in lines `vector_size` wide.

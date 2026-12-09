@@ -1,9 +1,17 @@
 //! The `mr × nr` register block: seed it from the accumulator, contract into it, commit it back.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::packing::view::values_at;
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::Coords2d;
 
-use crate::*;
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::operand::packing::Packing;
+use crate::ops::line_position::LinePosition;
+use crate::tile::accumulator::accumulate_view::AccumulateView;
+use crate::tile::factor::FactorReader;
+use crate::tile::kind::memory::view::matrix::MatrixView;
 
 /// The `mr × nr` register block a unit contracts into.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

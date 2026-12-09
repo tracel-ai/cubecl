@@ -1,7 +1,10 @@
 //! What decides how a launch reads an operand's edges ([`Edges`]).
 
-use crate::tile::kind::memory::base::BoundaryModes;
-use crate::{Boundary, Decline, Monoid, Packing, Storage};
+use crate::algebra::monoid::Monoid;
+use crate::operand::boundary::{Boundary, BoundaryModes};
+use crate::operand::decline::Decline;
+use crate::operand::packing::Packing;
+use crate::operand::storage::Storage;
 
 /// The facts of an operand's spec that decide how a launch reads its edges: the mode of each
 /// coordinate dimension, and the packing and storage those edges are read through.
@@ -193,7 +196,7 @@ mod tests {
         let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
         let packed = Edges {
             packing: Packing::Packed {
-                field: crate::Field::Index { bits: 4 },
+                field: crate::operand::packing::Field::Index { bits: 4 },
             },
             ..edges(&modes)
         };

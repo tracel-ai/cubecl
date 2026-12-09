@@ -3,7 +3,9 @@
 
 use cubecl::zspace::SmallVec;
 
-use crate::{Dimension, MAX_RANK, PhysicalAxisMap};
+use crate::Dimension;
+use crate::layout::projection::axis_map::PhysicalAxisMap;
+use crate::space::base::MAX_RANK;
 
 /// `physical` without `axis`, and `dimensions` without `dimension`, which that axis carried
 /// alone: the others in order.

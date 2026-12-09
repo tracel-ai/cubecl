@@ -1,42 +1,23 @@
 //! N-D contraction dispatch for multiple contracted dimensions, projected operands and procedural
 //! filters.
 
-use core::fmt::{self, Display, Formatter};
-
 use cubecl::prelude::*;
 
 use super::{nd, separable};
 
 use super::super::shape::ContractShape;
+use crate::algebra::semiring::Semiring;
+use crate::layout::projection::base::Projection;
+use crate::operand::boundary::Boundary;
+use crate::operand::decline::{Decline, LhsVectorMisfit};
 use crate::ops::matmul::leaf::Side;
-use crate::*;
-
-/// Why the gather leaf cannot serve an lhs vectorized along a dimension.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LhsVectorMisfit {
-    /// The dimension is neither the fastest contracted one, the accumulator's innermost row
-    /// dimension nor its columns.
-    DimensionNotServed,
-    /// An lhs vectorized along the rows also spans the columns.
-    SpansColumns,
-    /// The vector width does not divide the accumulator's row extent.
-    RowsNotWholeVectors,
-}
-
-impl Display for LhsVectorMisfit {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::DimensionNotServed => {
-                "the lhs must be vectorized along the fastest contracted dimension, the accumulator's \
-                 innermost row dimension, or its columns"
-            }
-            Self::SpansColumns => "an lhs vectorized along the rows must not span the columns",
-            Self::RowsNotWholeVectors => {
-                "the lhs's vector width must divide the accumulator's row extent"
-            }
-        })
-    }
-}
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::procedural::normalization::{Normalization, TapSupport};
 
 /// Where the gathered lhs's vectors run, which decides what one read serves.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -621,6 +602,8 @@ fn assert_separable_shapes(rhs: &Projection, acc: &Space, rhs_spans_col: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
+    use crate::tile::kind::procedural::normalization::DivGuard;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

@@ -1,5 +1,11 @@
 //! The tensor-core encoding of a plane tile ([`CmmaData`]) and its fragment↔memory transports.
 
+use crate::operand::storage::Write;
+use crate::tile::held::Held;
+use crate::tile::kind::memory::base::{Access, Overhang};
+use crate::tile::kind::plane::cells::store_cells;
+use crate::tile::kind::plane::cells::{cell_sink, plane_turns};
+use crate::tile::kind::plane::mma::base::register_acc_size;
 use cubecl::{
     cmma::{self, Matrix, MatrixIdent, MatrixLayout, MmaDefinition},
     ir::{ElemType, FloatKind, FragmentPositions, Scope},
@@ -8,9 +14,16 @@ use cubecl::{
 };
 
 use super::mma::widths::NA;
+use crate::ops::matmul::instruction::MmaShape;
 use crate::ops::matmul::leaf::cmma as cmma_leaf;
 use crate::ops::matmul::leaf::laid_fragment_read;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::cell_scales::{CellScales, HeldCell};
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::plane::cells::CellLines;
+use crate::tile::kind::raw::{Raw, SharedSlice};
 
 /// A tensor-core fragment plus the comptime config its load/store paths dispatch on.
 /// `Clone` duplicates the handle, not the fragment.
@@ -513,6 +526,7 @@ fn scratch_line(line: usize, #[comptime] lines_per_row: usize) -> ScratchLine {
 #[cfg(test)]
 mod scratch_line_tests {
     use super::*;
+
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
@@ -620,6 +634,10 @@ impl FragmentDrain {
 #[cfg(test)]
 mod fragment_drain_tests {
     use super::*;
+    use crate::operand::copy_engine::CopyEngine;
+    use crate::operand::storage::{Schedule, Storage, Write};
+    use crate::space::partition::level::Level;
+    use crate::tile::kind::memory::base::{Access, Overhang, WindowStorage};
 
     fn access(write: Write, overhang: Overhang) -> Access {
         Access {

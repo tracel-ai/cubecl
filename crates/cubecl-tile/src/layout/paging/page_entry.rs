@@ -2,8 +2,6 @@
 
 use cubecl::prelude::*;
 
-use crate::*;
-
 /// A page table entry and the cell it was read from: the page column `column` of sequence
 /// `sequence` lists. A cut naming that cell takes `page` from it instead of loading the table.
 #[derive(CubeType, CubeTypeMut, Clone)]

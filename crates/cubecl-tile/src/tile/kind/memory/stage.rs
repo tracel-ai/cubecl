@@ -1,9 +1,35 @@
 //! Shared-memory stages: the [`StageForm`] a stage takes and the `smem*` constructors.
 
+use crate::tile::kind::memory::base::{Access, Overhang, WindowStorage};
+use crate::tile::kind::memory::span::plane_span;
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 
-use crate::*;
+use crate::layout::compaction::base::Compaction;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::{LineBytes, RowArrangement, RowChunks};
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::operand::boundary::Boundary;
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::packing::Packing;
+use crate::operand::storage::{Storage, Write};
+use crate::space::base::{MAX_RANK, Space};
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::Level;
+use crate::space::share::SplitShare;
+use crate::stage::base::StageStorage;
+use crate::tile::base::Tile;
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Backing, Memory, Store};
+use crate::tile::kind::memory::window::{SourceWindow, Window};
+use crate::tile::kind::raw::{Raw, Slice};
+use crate::tile::placement::Placement;
 
 /// Who a shared-memory stage belongs to: the whole cube, or each of its planes. It decides how
 /// many copies of the stage one cube holds, and which units fill each.
@@ -43,6 +69,15 @@ impl StageOwner {
                  filled cooperatively: stage it from the plane or the cube above the units"
             ),
         }
+    }
+
+    /// The owner of a stage filled along a walk whose scope facts are `walk_scope`.
+    pub fn of_walk(walk_scope: crate::space::walk::base::WalkScope) -> Self {
+        Self::new(
+            walk_scope.scope,
+            walk_scope.plane_count,
+            walk_scope.filler_count,
+        )
     }
 
     /// Refuse a plane its own copy of a stage `form` describes: only a plain shared-memory stage of
@@ -756,6 +791,9 @@ fn aligned_cells(cells: usize, line_bytes: usize, alignment: Option<usize>) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
+    use crate::operand::decline::Decline;
+    use crate::space::partition::levels::Levels;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

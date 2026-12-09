@@ -1,12 +1,11 @@
 //! The labelled reading of a buffer the [`Arg`](super::Arg) builder derives ([`Labels`]).
 
-use crate::MAX_RANK;
+use crate::space::base::MAX_RANK;
 use cubecl::zspace::{SmallVec, Tiling};
 
-use crate::{
-    Decline, Dimension, Geometry, Launcher, PhysicalAxisMap, Projection,
-    layout::storage::names_of_pieces,
-};
+use crate::layout::projection::axis_map::PhysicalAxisMap;
+use crate::operand::decline::Decline;
+use crate::{Dimension, Geometry, Launcher, Projection, layout::storage::names_of_pieces};
 
 /// The labelled reading of a buffer, as a [`Projection`] and the settled geometry.
 pub struct Labels {

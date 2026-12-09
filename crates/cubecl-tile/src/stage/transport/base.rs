@@ -3,10 +3,19 @@
 //! runs them: the
 //! cube's, or the plane's that owns the stage.
 
+use crate::tile::kind::memory::base::Access;
 use cubecl::prelude::*;
 
 use super::straight::fill_extent;
-use crate::*;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::operand::copy_engine::{CopyEngine, Route};
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::space::base::Space;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::window::{SourceWindow, Window};
 
 /// The line of `d` the stage line `i` of `layout` lies at, written with `value`: the one write
 /// every unit's fill makes of a stage line.
@@ -291,6 +300,11 @@ impl Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operand::packing::Field;
+    use crate::operand::storage::Schedule;
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::level::Level;
+    use crate::tile::kind::memory::base::{Access, Overhang, WindowStorage};
     use cubecl::quant::scheme::QuantValue;
 
     const K: Dimension = Dimension(0);

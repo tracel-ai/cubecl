@@ -1,6 +1,7 @@
 //! Where a tile sits in its partitioning.
 
-use crate::{ComputeScope, Dimension, Level, Space};
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::{Dimension, Level, Space};
 
 /// A tile's place in its nest: its box (`space`), how many levels down it sits (`depth`), and the
 /// partitioning levels it is walked with (`levels`).

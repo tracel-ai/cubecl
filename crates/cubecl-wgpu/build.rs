@@ -6,7 +6,10 @@ fn main() {
     cfg_aliases! {
         apple_silicon: { all(target_os = "macos", target_arch = "aarch64") },
         // Renderdoc adds a compile time error on MacOS and iOS
-        renderdoc: { all(feature = "renderdoc", not(any(target_os = "macos", target_os = "ios"))) }
+        renderdoc: { all(feature = "renderdoc", not(any(target_os = "macos", target_os = "ios"))) },
+        // wgpu's Vulkan backend, whose memory budget `memory_available` reads: everywhere but
+        // the web and Apple, and on Apple through MoltenVK when `spirv` asks for it.
+        vulkan_memory: { any(feature = "spirv", all(not(target_family = "wasm"), not(target_vendor = "apple"))) }
     }
 
     println!("cargo:rerun-if-env-changed=CUBECL_VULKAN_VALIDATE");

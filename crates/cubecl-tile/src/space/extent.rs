@@ -2,8 +2,10 @@
 
 use cubecl::zspace::SmallVec;
 
+use crate::Dimension;
 use crate::algebra::gcd;
-use crate::{Dimension, DimensionMap, MAX_RANK};
+use crate::space::base::MAX_RANK;
+use crate::space::dimension::DimensionMap;
 
 /// One dimension's size: `Static` is comptime, `Dynamic` is resolved in-kernel from the tensor
 /// shape.
@@ -383,7 +385,9 @@ impl Shape {
 
 #[cfg(test)]
 mod tests {
-    use crate::*;
+    use super::*;
+    use crate::space::base::Space;
+    use crate::space::dimension::Dimension;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

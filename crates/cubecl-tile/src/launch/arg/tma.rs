@@ -7,7 +7,10 @@ use cubecl_std::tensor::{
     view::launch::VirtualViewLayoutLaunch,
 };
 
-use crate::*;
+use crate::launch::arg::tensor::TileTensorLaunch;
+use crate::layout::projection::base::Projection;
+use crate::space::dimension::Dimension;
+use crate::spec::base::TileSpec;
 
 /// The box a TMA descriptor moves: its logical row and column counts, optional batch, and whether the
 /// descriptor is transposed (column-major).

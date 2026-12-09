@@ -2,7 +2,30 @@
 
 use cubecl::prelude::TensorMapSwizzle;
 
-use crate::*;
+use super::swizzle::ChunkSwizzle;
+
+/// How a [`Tiled`](crate::StageStorage::Tiled) block lays each row down, in 16-byte chunks.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+pub enum RowChunks {
+    /// Each row one contiguous run, in order; readable by `cmma` and TMA.
+    InOrder,
+    /// Each row's chunks XOR-permuted by a row key; read by units addressing their own chunks, and by
+    /// a plane group MMA through its descriptor.
+    Swizzled,
+    /// Each row in order followed by one unused chunk, so rows start on distinct banks.
+    Padded,
+}
+
+impl RowChunks {
+    /// Bytes one chunk holds: the widest read one unit issues.
+    pub const CHUNK_BYTES: usize = 16;
+
+    /// Bytes a stage's buffer starts on at least: one pass over the banks, the period the
+    /// chunks' swizzle repeats on. A chunk is not enough. The copy engine moves a stage's lines
+    /// 16 bytes a unit (`cp.async`), and into a stage that starts mid-sector each copy is split,
+    /// so every global sector it reads is fetched twice.
+    pub const STAGE_ALIGNMENT_BYTES: usize = 128;
+}
 
 /// Bytes one physical line of a buffer holds.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

@@ -1,6 +1,8 @@
 //! Checks on a scales operand against the values it covers.
 
-use crate::*;
+use crate::layout::projection::base::Projection;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
 /// Which factor of a contraction an operand is.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Side {
@@ -80,6 +82,7 @@ pub fn check_scales_omit_rather_than_divide(scales: &Projection) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::dimension::Dimension;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

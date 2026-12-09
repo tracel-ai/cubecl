@@ -1,13 +1,14 @@
 //! [`StoragePartitioning`]: how a tensor's values are laid down in memory, as nested tiles.
 
-use crate::MAX_RANK;
-use core::fmt::{self, Display, Formatter};
+use crate::operand::decline::TileMisfit;
+use crate::space::base::MAX_RANK;
 
 use cubecl::zspace::{SmallVec, Tiling};
 
 use super::{Stagger, names_of_pieces};
 use crate::layout::storage::geometry::StatedGeometry;
-use crate::{Decline, Dimension, Geometry, Space};
+use crate::operand::decline::Decline;
+use crate::{Dimension, Geometry, Space};
 
 /// The most pieces a statement keeps on the stack: a few stated tiles and the rest of each
 /// dimension.
@@ -214,29 +215,6 @@ impl StoragePartitioning {
             unnested: None,
         }
     }
-}
-
-/// Where a tile stops being held by a [`StoragePartitioning`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TileMisfit {
-    /// A piece of another dimension sits inside a wanted piece: the wanted tile is not one run.
-    Interleaved { wanted: Dimension, found: Dimension },
-    /// A piece reaches past the wanted count.
-    Overshoots {
-        dimension: Dimension,
-        wanted: usize,
-        piece: usize,
-    },
-    /// The partitioning ends before the wanted piece closes.
-    RunsOut { wanted: Dimension },
-    /// A finer piece of the dimension lies coarser than the next one of it: no tile holds them.
-    Unnested { dimension: Dimension },
-    /// The stated tiles do not close the dimension's extent.
-    Unwhole {
-        dimension: Dimension,
-        extent: usize,
-        tile: usize,
-    },
 }
 
 impl StoragePartitioning {
@@ -554,42 +532,6 @@ impl<'a> StatedStoragePartitioning<'a> {
     }
 }
 
-impl Display for TileMisfit {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Interleaved { wanted, found } => write!(
-                f,
-                "a piece along {found:?} sits inside the one wanted along {wanted:?}"
-            ),
-            Self::Overshoots {
-                dimension,
-                wanted,
-                piece,
-            } => write!(
-                f,
-                "a piece of {piece} along {dimension:?} reaches past the {wanted} wanted, and is not \
-                 the rest of the dimension, which it would divide"
-            ),
-            Self::RunsOut { wanted } => {
-                write!(f, "nothing is left along {wanted:?} for the piece wanted")
-            }
-            Self::Unnested { dimension } => write!(
-                f,
-                "a finer piece of {dimension:?} lies coarser than the next one of it, so no tile \
-                 holds them"
-            ),
-            Self::Unwhole {
-                dimension,
-                extent,
-                tile,
-            } => write!(
-                f,
-                "dimension {dimension:?} runs {extent}, which is not a whole number of {tile}-wide tiles"
-            ),
-        }
-    }
-}
-
 /// One piece of a partitioning over a tensor: `count` of the piece below it along `dimension`.
 #[derive(Clone, Copy, Debug)]
 pub struct Piece {
@@ -602,7 +544,8 @@ pub struct Piece {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::*;
+    use crate::layout::storage::storage_levels::StorageLevels;
+    use crate::operand::decline::TileMisfit;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

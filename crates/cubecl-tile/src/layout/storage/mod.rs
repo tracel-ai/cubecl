@@ -14,8 +14,8 @@ pub(crate) mod vector_tile;
 pub(crate) use geometry::{names_of_pieces, pieces_named};
 
 pub use elem_alignment::ElemAlignment;
-pub use geometry::{Geometry, LineMisfit};
-pub use partitioning::{StoragePartitioning, TileMisfit};
+pub use geometry::Geometry;
+pub use partitioning::StoragePartitioning;
 pub use runtime_geometry::RuntimeGeometry;
 pub use stagger::Stagger;
 pub use storage_levels::StorageLevels;

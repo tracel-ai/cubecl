@@ -5,7 +5,15 @@ use cubecl::prelude::*;
 use super::super::registers;
 use super::super::scale::Side;
 use super::shape::ContractShape;
-use crate::*;
+use crate::algebra::semiring::Semiring;
+use crate::ops::matmul::leaf::registers::RegisterBlock;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::tile::accumulator::accumulate_view::AccumulateView;
+use crate::tile::base::Tile;
+use crate::tile::factor::FactorReader;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::matrix::MatrixView;
 
 /// The 2-D contraction nest: over each batch matrix, the `mr × nr` accumulator block lives in
 /// registers.

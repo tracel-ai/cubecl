@@ -1,15 +1,19 @@
 //! An operand's dimensions mapped onto its buffer's physical axes.
 
-use crate::Addressed;
-use crate::MAX_RANK;
+use crate::layout::projection::axes_builder::AxesBuilder;
+use crate::layout::projection::axis_map::Addressed;
+use crate::space::base::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
+use crate::layout::projection::axis_map::{
+    Composition, Digit, Divisor, Offset, PhysicalAxisMap, Quotient, Radix, TermStep,
+};
+use crate::layout::projection::in_kernel::{AnchorSlots, LineRead};
+use crate::layout::projection::walk_units::WalkUnits;
 use crate::layout::projection::without::axes_without;
 use crate::layout::storage::pieces_named;
-use crate::{
-    AnchorSlots, AxesBuilder, Composition, Decline, Digit, Dimension, Divisor, Geometry, LineRead,
-    Offset, PhysicalAxisMap, Quotient, Radix, TermStep, WalkUnits,
-};
+use crate::operand::decline::Decline;
+use crate::{Dimension, Geometry};
 
 /// An operand's dimensions mapped onto its buffer's physical axes.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -982,7 +986,7 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Scale;
+    use crate::layout::projection::axis_map::Scale;
 
     /// The coordinate each axis of `projection` maps `point` to, `point` one coordinate per
     /// dimension in its order: `(Σ coordinate · coefficient + offset) / divisor`.
@@ -1452,7 +1456,7 @@ mod tests {
             Some(Digit {
                 place_value: Radix::Static(1),
                 extent: Radix::Dynamic,
-                quotient: Quotient::Whole,
+                quotient: Quotient::Whole
             })
         );
         assert_eq!(&digits.digit_dimensions()[..], &[A, B]);

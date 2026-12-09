@@ -5,7 +5,12 @@ use cubecl::prelude::*;
 use super::direct;
 use super::gather;
 use super::shape::ContractShape;
-use crate::*;
+use crate::algebra::semiring::Semiring;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
 
 /// Run the register instruction over each batch matrix. A scaled factor requires the 2-D nest.
 #[cube]

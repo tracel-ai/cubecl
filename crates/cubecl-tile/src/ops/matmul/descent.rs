@@ -1,12 +1,22 @@
 //! Where a contraction runs, read off the tile it is called on ([`Descent`]), and the run there
 //! ([`Descent::contract`]).
 
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
 use super::leaf::{Side, deep_load, memory};
+use crate::ops::matmul::instruction::Instruction;
+use crate::space::base::Space;
+use crate::space::partition::level::Level;
+use crate::space::region::Region;
+use crate::stage::pipeline::pipelining::{FragmentLoads, PipelineBoundary};
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::plane::base::PlanePartition;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
 use crate::tile::navigation::witnessed_space;
-use crate::*;
+use crate::tile::placement::Placement;
 
 /// Where `acc += lhs · rhs` runs, from the accumulator it is called on and the level below it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -355,6 +365,10 @@ impl Descent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::matmul::instruction::MmaOperands;
+    use crate::ops::matmul::mma_io::MmaIo;
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::levels::Levels;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

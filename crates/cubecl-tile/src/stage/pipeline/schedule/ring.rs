@@ -7,7 +7,12 @@ use super::held::HeldWalker;
 use super::register::RegisterSlotFiller;
 use super::slots::SlotWalker;
 use super::streamed::StreamedSlotFiller;
-use crate::*;
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::stage::pipeline::base::Stages;
+use crate::stage::pipeline::payload::pair::OperandPair;
+use crate::stage::pipeline::slot::Slot;
+use crate::tile::base::Tile;
 
 /// The walk of stages of one operand: every waiting stage in a slot of its own.
 #[cube]

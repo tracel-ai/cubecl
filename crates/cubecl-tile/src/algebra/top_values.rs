@@ -5,10 +5,11 @@ use core::marker::PhantomData;
 
 use cubecl::prelude::*;
 
-use crate::algebra::indexed::{nan_lanes, ordered_only, same_value, step_cursor};
-use crate::algebra::top_k::TOP_K_UNROLL_BUDGET;
-use crate::space::UnitShare;
-use crate::{Carrier, Monoid};
+use super::carrier::Carrier;
+use super::indexed::{nan_lanes, ordered_only, same_value, step_cursor};
+use super::monoid::Monoid;
+use super::top_k::TOP_K_UNROLL_BUDGET;
+use super::unit_share::UnitShare;
 
 /// The `K` best values seen, best first, pointwise on vectors: `Monoid::Max` over it is the
 /// top-k's values, `Monoid::Min` the bottom-k's.

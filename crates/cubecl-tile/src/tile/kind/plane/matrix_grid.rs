@@ -1,7 +1,10 @@
 //! The `rows × cols` grid of fragments a plane partition's walked levels cut it into
 //! ([`MatrixGrid`]).
 
-use crate::*;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::coverage::Coverage;
+use crate::space::partition::level::Level;
 
 /// The `rows × cols` grid of fragments the walked `levels` cut `space` into.
 pub fn partition_shape(space: &Space, levels: &[Level]) -> (usize, usize) {

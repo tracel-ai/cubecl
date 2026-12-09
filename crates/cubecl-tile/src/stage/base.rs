@@ -1,7 +1,12 @@
 //! Where a stage lives and how it lays its cells out ([`StageStorage`]).
 
-use crate::launch::CopyEngine;
-use crate::{ChunkSwizzle, Decline, Dimension, Instruction, LineBytes, Space, StageForm};
+use crate::layout::row_arrangement::{ChunkSwizzle, LineBytes, RowChunks, StageOrder};
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::decline::Decline;
+use crate::ops::matmul::instruction::Instruction;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::tile::kind::memory::stage::StageForm;
 use cubecl::cmma::MatrixLayout;
 use cubecl::ir::{MmaProperties, StridedRunRead};
 use cubecl::prelude::TensorMapSwizzle;
@@ -30,107 +35,51 @@ pub enum StageStorage {
     Lines { read: UnitRead },
 }
 
-/// The order in which a shared-memory stage lays its axes down.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum StageOrder {
-    /// The order of the stage's Space, as the source holds it: its last dimension innermost.
-    AsSource,
-    /// The order of the stage's Space with `dimension`, the one a contraction sums the operand
-    /// along, moved innermost, one value a line: the run of it a fragment's lane holds lies
-    /// contiguous whatever the source's order. Its fill reads blocks of consecutive source lines
-    /// along `dimension`, transposes each in registers, and stores each column with one store of
-    /// at most `run` values, the widest that divides the stage's rows
-    /// ([`stored_run`](Self::stored_run)). Only the Lowering lays a stage in this order
-    /// ([`StageStorage::ordered_for_fragments`]).
-    #[non_exhaustive]
-    AlongRun { dimension: Dimension, run: usize },
-}
-
-impl StageOrder {
-    /// The bytes one store of a fill transposing into a stage laid along a run writes, widest
-    /// first: a chunk ([`RowChunks::CHUNK_BYTES`]), then half and a quarter of one.
-    const STORED_RUN_BYTES: [usize; 3] = [16, 8, 4];
-
-    /// The values one line of a stage laid in this order holds, its source served `source_width`
-    /// wide: the source's width in the source's order, one value where each source line's values
-    /// are laid apart.
-    pub(crate) fn line_width(self, source_width: usize) -> usize {
-        match self {
-            StageOrder::AsSource => source_width,
-            StageOrder::AlongRun { .. } => 1,
-        }
+/// The order the fragments of `mma`'s target read the stage `stage` describes in at full
+/// width, the storage laying it in blocks of `block` whose rows are arranged as `chunks`:
+/// the contracted Dimension innermost where the target's fragment load reads a run laid
+/// across its memory's rows more slowly than one along them
+/// ([`StridedRunRead::ElementWise`]), both of its fragments hold their runs along the
+/// contraction, the caller states the Dimension, the source lays another one innermost, the
+/// rows are not swizzled, and a fill can store a row at least two values at a time
+/// ([`StageOrder::stored_run`]); the source's order everywhere else.
+fn order_for_fragments(
+    stage: &FactorStage,
+    block: &[(Dimension, usize)],
+    chunks: RowChunks,
+    mma: &MmaProperties,
+) -> StageOrder {
+    if stage.delivery != CopyEngine::Units || !stage.source.copied_as_it_lies() {
+        return StageOrder::AsSource;
     }
-
-    /// The values of `elem_bits` bits each store of a transposing fill writes along a run whose
-    /// rows are `edge` values long: the widest of [`STORED_RUN_BYTES`](Self::STORED_RUN_BYTES)
-    /// that holds at least two values and divides the row, so no store crosses a row or its
-    /// padding. `None` where none does: the fill would store values one at a time, so the stage
-    /// keeps its source's order.
-    fn stored_run(elem_bits: usize, edge: usize) -> Option<usize> {
-        Self::STORED_RUN_BYTES
-            .into_iter()
-            .map(|bytes| bytes * 8 / elem_bits)
-            .find(|&run| run >= 2 && edge >= run && edge.is_multiple_of(run))
+    let space = &stage.space;
+    let runs_along_k = mma.register_layout_a == MatrixLayout::RowMajor
+        && mma.register_layout_b == MatrixLayout::ColMajor;
+    let slower = mma.strided_run_read == StridedRunRead::ElementWise;
+    let reordered = slower && runs_along_k && chunks != RowChunks::Swizzled;
+    let innermost = space.dimension_at(space.rank() - 1);
+    let Some(dimension) = stage
+        .contracted
+        .filter(|&dimension| reordered && dimension != innermost && space.contains(dimension))
+    else {
+        return StageOrder::AsSource;
+    };
+    let edge = |dimension: Dimension| {
+        let extent = space.extent(dimension);
+        block
+            .iter()
+            .find(|&&(along, _)| along == dimension)
+            .map_or(extent, |&(_, edge)| edge.min(extent))
+    };
+    let split = space
+        .dimensions()
+        .any(|other| other != dimension && other != innermost && edge(other) > 1);
+    if split {
+        return StageOrder::AsSource;
     }
-
-    /// The order the fragments of `mma`'s target read the stage `stage` describes in at full
-    /// width, the storage laying it in blocks of `block` whose rows are arranged as `chunks`:
-    /// the contracted Dimension innermost where the target's fragment load reads a run laid
-    /// across its memory's rows more slowly than one along them
-    /// ([`StridedRunRead::ElementWise`]), both of its fragments hold their runs along the
-    /// contraction, the caller states the Dimension, the source lays another one innermost, the
-    /// rows are not swizzled, and a fill can store a row at least two values at a time
-    /// ([`stored_run`](Self::stored_run)); the source's order everywhere else.
-    ///
-    /// # Guarantees
-    ///
-    /// - The source's order for a stage its fill does not copy as it lies
-    ///   ([`StageSource::copied_as_it_lies`]), or that any delivery but the units' own loads and
-    ///   stores ([`CopyEngine::Units`]) fills: a copy engine moves each source line whole.
-    /// - The source's order for a stage whose blocks hold more than one value of a Dimension
-    ///   besides the contracted and the innermost ones: the run a lane holds may then cross
-    ///   several Dimensions, which lie apart once one of them is moved.
-    /// - The source's order for swizzled rows: a swizzle permutes the chunks of the source's rows.
-    /// - The source's order on every target whose fragment load reads a strided run as fast as
-    ///   a contiguous one.
-    fn for_fragments(
-        stage: &FactorStage,
-        block: &[(Dimension, usize)],
-        chunks: RowChunks,
-        mma: &MmaProperties,
-    ) -> Self {
-        if stage.delivery != CopyEngine::Units || !stage.source.copied_as_it_lies() {
-            return StageOrder::AsSource;
-        }
-        let space = &stage.space;
-        let runs_along_k = mma.register_layout_a == MatrixLayout::RowMajor
-            && mma.register_layout_b == MatrixLayout::ColMajor;
-        let slower = mma.strided_run_read == StridedRunRead::ElementWise;
-        let reordered = slower && runs_along_k && chunks != RowChunks::Swizzled;
-        let innermost = space.dimension_at(space.rank() - 1);
-        let Some(dimension) = stage
-            .contracted
-            .filter(|&dimension| reordered && dimension != innermost && space.contains(dimension))
-        else {
-            return StageOrder::AsSource;
-        };
-        let edge = |dimension: Dimension| {
-            let extent = space.extent(dimension);
-            block
-                .iter()
-                .find(|&&(along, _)| along == dimension)
-                .map_or(extent, |&(_, edge)| edge.min(extent))
-        };
-        let split = space
-            .dimensions()
-            .any(|other| other != dimension && other != innermost && edge(other) > 1);
-        if split {
-            return StageOrder::AsSource;
-        }
-        match Self::stored_run(stage.elem_bits, edge(dimension)) {
-            Some(run) => StageOrder::AlongRun { dimension, run },
-            None => StageOrder::AsSource,
-        }
+    match StageOrder::stored_run(stage.elem_bits, edge(dimension)) {
+        Some(run) => StageOrder::AlongRun { dimension, run },
+        None => StageOrder::AsSource,
     }
 }
 
@@ -178,42 +127,19 @@ impl StageSource {
     }
 }
 
-/// How a [`Tiled`](StageStorage::Tiled) block lays each row down, in 16-byte chunks.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
-pub enum RowChunks {
-    /// Each row one contiguous run, in order; readable by `cmma` and TMA.
-    InOrder,
-    /// Each row's chunks XOR-permuted by a row key; read by units addressing their own chunks, and by
-    /// a plane group MMA through its descriptor.
-    Swizzled,
-    /// Each row in order followed by one unused chunk, so rows start on distinct banks.
-    Padded,
-}
-
-impl RowChunks {
-    /// Bytes one chunk holds: the widest read one unit issues.
-    pub const CHUNK_BYTES: usize = 16;
-
-    /// Bytes a stage's buffer starts on at least: one pass over the banks, the period the
-    /// chunks' swizzle repeats on. A chunk is not enough. The copy engine moves a stage's lines
-    /// 16 bytes a unit (`cp.async`), and into a stage that starts mid-sector each copy is split,
-    /// so every global sector it reads is fetched twice.
-    pub const STAGE_ALIGNMENT_BYTES: usize = 128;
-
-    /// The arrangement a stage asked for as `self` takes where `instruction` reads it and
-    /// `delivery` writes it: the one asked for, made one both can use. A fragment API reading
-    /// rows off a pointer and a stride (cmma) reads no swizzled row, so a swizzle becomes the
-    /// other arrangement that keeps rows on distinct banks, padding; a TMA box lands rows dense,
-    /// so padding becomes rows in order.
-    fn read_by(self, instruction: Instruction, delivery: CopyEngine) -> Self {
-        let read = match (self, instruction) {
-            (Self::Swizzled, Instruction::Cmma) => Self::Padded,
-            (chunks, _) => chunks,
-        };
-        match (read, delivery) {
-            (Self::Padded, CopyEngine::Tma) => Self::InOrder,
-            (chunks, _) => chunks,
-        }
+/// The arrangement a stage asked for as `chunks` takes where `instruction` reads it and
+/// `delivery` writes it: the one asked for, made one both can use. A fragment API reading
+/// rows off a pointer and a stride (cmma) reads no swizzled row, so a swizzle becomes the
+/// other arrangement that keeps rows on distinct banks, padding; a TMA box lands rows dense,
+/// so padding becomes rows in order.
+fn chunks_read_by(chunks: RowChunks, instruction: Instruction, delivery: CopyEngine) -> RowChunks {
+    let read = match (chunks, instruction) {
+        (RowChunks::Swizzled, Instruction::Cmma) => RowChunks::Padded,
+        (chunks, _) => chunks,
+    };
+    match (read, delivery) {
+        (RowChunks::Padded, CopyEngine::Tma) => RowChunks::InOrder,
+        (chunks, _) => chunks,
     }
 }
 
@@ -250,7 +176,7 @@ impl StageStorage {
                 order,
             } => Self::Tiled {
                 block,
-                chunks: chunks.read_by(instruction, delivery),
+                chunks: chunks_read_by(chunks, instruction, delivery),
                 order,
             },
             other => other,
@@ -351,7 +277,7 @@ impl StageStorage {
 
     /// This storage as the Lowering lays out the stage `stage` describes, for the fragments of
     /// `mma`'s target to read: a tiled stage in the order they read it in
-    /// ([`StageOrder::for_fragments`]), its rows padded where that order is not the source's;
+    /// (`order_for_fragments`), its rows padded where that order is not the source's;
     /// any other as it is. The one decision the Lowering lays a factor's stage out by and a host
     /// sizes it by ([`bytes_read_by_fragments`](Self::bytes_read_by_fragments)).
     ///
@@ -431,7 +357,7 @@ impl StageStorage {
         stage: &FactorStage,
         mma: &MmaProperties,
     ) -> Self {
-        let order = StageOrder::for_fragments(stage, block, chunks, mma);
+        let order = order_for_fragments(stage, block, chunks, mma);
         // A fragment's lanes read neighbouring rows of the run a row apart, and so do the
         // fill's stores: rows of a whole number of bank passes would put them on one bank.
         let chunks = match order {

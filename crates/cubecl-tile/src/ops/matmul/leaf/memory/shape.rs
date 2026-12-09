@@ -1,7 +1,11 @@
 //! The block and depth a contraction is cut to, shared by every nest schedule.
 
+use crate::layout::projection::walk_units::WalkUnits;
 use crate::ops::matmul::base::contracted_matrix;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::{MatrixDimensions, NoMatrix};
+use crate::tile::kind::memory::view::projected::line_extents;
 
 #[derive(Clone, Debug)]
 pub struct ContractShape {

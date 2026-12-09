@@ -2,11 +2,15 @@
 
 use cubecl::{prelude::*, unexpanded};
 
-use crate::{ComputeScope, Dimension, Level, LevelTable, Region, RegionExpand, Space, Walk};
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::Level;
+use crate::space::partition::table::LevelTable;
+use crate::space::region::{Region, RegionExpand};
+use crate::space::walk::base::Walk;
 
 use super::StatedPartitioning;
-use crate::launch::arg::last_arrival;
-use crate::launch::arg::relay;
 
 /// A space with the levels that partition it, outermost first: what a kernel's loops iterate.
 ///
@@ -191,7 +195,7 @@ impl Partitioning {
     /// The arrival counters a [`LastArrival`](crate::launch::LastArrival) under this partitioning counts its runs in through:
     /// one `u32` a box of its shared cube level, holding zero.
     pub fn arrival_counters(&self) -> usize {
-        last_arrival::arrival_counters(self)
+        self.as_stated().arrival_counters()
     }
 
     /// The shape of a [`LastArrival`](crate::launch::LastArrival)'s slots for an output over `dimensions`, in that order: two
@@ -202,13 +206,13 @@ impl Partitioning {
     /// Where the outermost level shares no grid, or does not cut the first of `dimensions` by a
     /// stated tile.
     pub fn arrival_slots(&self, dimensions: &[Dimension]) -> cubecl::zspace::Shape {
-        last_arrival::arrival_slots(self, dimensions)
+        self.as_stated().arrival_slots(dimensions)
     }
 
     /// The turn counters a [`Relay`](crate::launch::Relay) under this partitioning passes its boxes on through: one
     /// `u32` a cube, holding zero.
     pub fn relay_counters(&self) -> usize {
-        relay::relay_counters(self)
+        self.as_stated().relay_counters()
     }
 }
 
@@ -273,12 +277,20 @@ impl Partitioning {
             levels: &self.levels,
         }
     }
+
+    /// The space the slots of a `LastArrival` for an output over `dimensions` are boxes of, cut
+    /// by these levels.
+    pub(crate) fn arrival_slots_space(&self, dimensions: &[Dimension]) -> Partitioning {
+        self.as_stated().arrival_slots_space(dimensions)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Coverage, CubeAxis, Levels};
+    use crate::Levels;
+    use crate::space::partition::coverage::Coverage;
+    use crate::space::partition::cube_axis::CubeAxis;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

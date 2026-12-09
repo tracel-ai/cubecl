@@ -4,7 +4,8 @@ use crate::tune::Patience;
 use crate::tune::adaptive::sample_keeper::TimeChange;
 
 /// Tracks how one group fares against its [`Patience`]: how many of its members were measured,
-/// and how many in a row failed to improve on its leader.
+/// how many in a row failed to improve on its leader, and the priority of the last measured
+/// member.
 #[derive(Debug)]
 pub struct GroupTracker {
     patience: Patience,
@@ -12,6 +13,8 @@ pub struct GroupTracker {
     miss_count: usize,
     /// The last time that was an improvement.
     leader: Option<Duration>,
+    /// Priority of the most recently measured member.
+    last_priority: Option<i32>,
 }
 
 impl GroupTracker {
@@ -21,12 +24,14 @@ impl GroupTracker {
             measured_count: 0,
             miss_count: 0,
             leader: None,
+            last_priority: None,
         }
     }
 
-    /// Count one measured member by its best time.
-    pub fn track(&mut self, time: Duration) {
+    /// Count one measured member by its best time and its priority.
+    pub fn track(&mut self, time: Duration, priority: Option<i32>) {
         self.measured_count += 1;
+        self.last_priority = priority;
 
         match self.leader.map(|leader| TimeChange::of(time, leader)) {
             None | Some(TimeChange::Improvement) => self.lead(time),
@@ -34,18 +39,39 @@ impl GroupTracker {
         }
     }
 
-    /// Whether the group stops, as its [`Patience`] says.
-    pub fn exhausted(&self) -> bool {
-        self.measured_count >= self.patience.min_measured_count.max(1)
-            && self.miss_count >= self.patience.max_miss_count
+    /// Whether the group stops before a candidate at `priority`, as its [`Patience`] says.
+    pub fn skips(&self, priority: Option<i32>) -> bool {
+        if !self.exhausted() {
+            return false;
+        }
+        if !self.patience.wait_for_priority_drop {
+            return true;
+        }
+        priority_dropped(self.last_priority, priority)
     }
 }
 
 impl GroupTracker {
+    /// Whether the measured and consecutive-miss counts reached the group's [`Patience`].
+    fn exhausted(&self) -> bool {
+        self.measured_count >= self.patience.min_measured_count.max(1)
+            && self.miss_count >= self.patience.max_miss_count
+    }
+
     /// `time` leads the group from now on, and its misses count afresh.
     fn lead(&mut self, time: Duration) {
         self.leader = Some(time);
         self.miss_count = 0;
+    }
+}
+
+/// Whether `next` sits strictly below `last`: an unprioritized candidate sits below any
+/// prioritized one, while equal priorities stay in the same band.
+fn priority_dropped(last: Option<i32>, next: Option<i32>) -> bool {
+    match (last, next) {
+        (Some(last), Some(next)) => next < last,
+        (Some(_), None) => true,
+        (None, _) => false,
     }
 }
 
@@ -60,8 +86,8 @@ mod tests {
         times
             .iter()
             .position(|time| {
-                tracker.track(Duration::from_micros(*time));
-                tracker.exhausted()
+                tracker.track(Duration::from_micros(*time), Some(0));
+                tracker.skips(Some(0))
             })
             .map(|slot| slot + 1)
     }
@@ -70,6 +96,7 @@ mod tests {
         Patience {
             min_measured_count,
             max_miss_count,
+            wait_for_priority_drop: false,
         }
     }
 
@@ -114,11 +141,53 @@ mod tests {
 
     #[test]
     fn a_zero_patience_holds_before_any_member_is_measured() {
-        assert!(!GroupTracker::new(patience(0, 0)).exhausted());
+        assert!(!GroupTracker::new(patience(0, 0)).skips(Some(0)));
     }
 
     #[test]
     fn a_zero_patience_stops_after_one_member() {
         assert_eq!(stops_after(patience(0, 0), &[100]), Some(1));
+    }
+
+    #[test]
+    fn priority_band_holds_while_priority_is_tied() {
+        let mut tracker = GroupTracker::new(Patience {
+            min_measured_count: 1,
+            max_miss_count: 2,
+            wait_for_priority_drop: true,
+        });
+        tracker.track(Duration::from_micros(100), Some(64));
+        tracker.track(Duration::from_micros(120), Some(64));
+        tracker.track(Duration::from_micros(130), Some(64));
+
+        assert!(!tracker.skips(Some(64)));
+        assert!(tracker.skips(Some(63)));
+    }
+
+    #[test]
+    fn priority_band_skips_unprioritized_after_prioritized() {
+        let mut tracker = GroupTracker::new(Patience {
+            min_measured_count: 1,
+            max_miss_count: 1,
+            wait_for_priority_drop: true,
+        });
+        tracker.track(Duration::from_micros(100), Some(64));
+        tracker.track(Duration::from_micros(120), Some(64));
+
+        assert!(tracker.skips(None));
+    }
+
+    #[test]
+    fn priority_band_holds_after_unprioritized_member() {
+        let mut tracker = GroupTracker::new(Patience {
+            min_measured_count: 1,
+            max_miss_count: 1,
+            wait_for_priority_drop: true,
+        });
+        tracker.track(Duration::from_micros(100), None);
+        tracker.track(Duration::from_micros(120), None);
+
+        assert!(!tracker.skips(None));
+        assert!(!tracker.skips(Some(1)));
     }
 }

@@ -7,9 +7,10 @@ use cubecl::prelude::CubeDim;
 use hashbrown::{Equivalent, HashMap};
 
 use super::base::{ArgData, Derived};
-use crate::{
-    BoundaryPolicy, Decline, Dimension, Geometry, Packing, Partitioning, Projection, Space,
-};
+use crate::operand::boundary::BoundaryPolicy;
+use crate::operand::decline::Decline;
+use crate::operand::packing::Packing;
+use crate::{Dimension, Geometry, Partitioning, Projection, Space};
 
 /// Every input [`Arg::realize`](super::Arg) derives an operand's spec and settled geometry from:
 /// the operand as labelled, its packing as read on the device, its buffer's stored tiling, and the

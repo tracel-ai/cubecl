@@ -2,15 +2,35 @@
 //! waiting in a [`Slot`] or in the units' registers, as the Lowering chooses; built, filled and
 //! consumed here, driven by the [`schedule`](super::schedule).
 
+use crate::stage::transport::prefetch::{fits_registers, straight_registers};
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
 use super::payload::base::{Payload, PayloadExpand, StageRequest, StageSpec};
 use super::payload::pair::OperandPair;
 use super::plan::StagePlan;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::operand::copy_engine::CopyEngine;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::stage::base::StageStorage;
 use crate::stage::pipeline::async_stage;
+use crate::stage::pipeline::async_stage::AsyncStage;
+use crate::stage::pipeline::payload::pair::StagedOperands;
+use crate::stage::pipeline::pipelining::{PipelineBoundary, Pipelining};
+use crate::stage::pipeline::plan::Refill;
+use crate::stage::pipeline::room::{RingFill, RingRoom};
 use crate::stage::pipeline::schedule;
+use crate::stage::pipeline::slot::{FIRST_SLOT, Slot};
+use crate::stage::pipeline::step_contractor::StepContractor;
+use crate::stage::rendezvous::base::{Meeting, Rendezvous};
 use crate::stage::transport::transposed::RunBlocks;
-use crate::*;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::stage::StageOwner;
 
 /// What a plane does with the stages' slots.
 #[derive(CubeType, CubeTypeMut, IntoRuntime)]
@@ -535,7 +555,8 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
         #[comptime] room: Option<RingRoom>,
     ) -> Stages<P> {
         let level = walk.level();
-        let owner = walk.stage_owner();
+        let walk_scope = walk.walk_scope();
+        let owner = comptime!(StageOwner::of_walk(walk_scope));
         let sources = sources.moved_by_lowering(comptime!(level.clone()), request.clone(), owner);
         let operands = sources.operands();
         let plan = comptime!(StagePlan::new(

@@ -11,6 +11,8 @@
 //! column: byte `q` of word `2s + i` of the column's codes, under field `s % 4` of the column's
 //! scale word for that step's 64 of `k`.
 
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::plane::mma::base::load_fragment;
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MmaDefinition},
     e4m3,
@@ -18,8 +20,15 @@ use cubecl::{
     prelude::*,
 };
 
-use super::lane_runs::{E2M1_PER_WORD, LaneMap, first_refusal, instruction_depth};
-use crate::*;
+use super::lane_runs::{LaneMap, first_refusal, instruction_depth};
+use crate::operand::packing::E2M1_PER_WORD;
+use crate::operand::packing::{Field, Packing};
+use crate::ops::matmul::instruction::MmaShape;
+use crate::ops::matmul::mma_io::MmaIo;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::view::matrix::TileMatrix;
+use crate::tile::kind::plane::mma::base::{FragmentWindow, MmaFragmentSpec};
 
 /// `e4m3` block scales one word of them holds.
 const SCALES_PER_WORD: usize = 4;
@@ -49,7 +58,7 @@ pub fn steps_decline<T: Numeric>(
     let bytes = T::size().comptime();
     let packing = src.packing();
     let levels = src.factor_levels();
-    let kept = super::lane_runs::kept_levels(src);
+    let kept = crate::tile::kind::plane::mma::lane_runs::kept_levels(src);
     let word_field = src.innermost_factor().word_field();
     let e2m1_weight = comptime!(
         ident == MatrixIdent::B
@@ -65,7 +74,9 @@ pub fn steps_decline<T: Numeric>(
             "the fragment is one instruction deep, which loads as one",
         ),
         (
-            !plain && (bytes != 2 || map != Some(super::lane_runs::NVIDIA_M16N8K16)),
+            !plain
+                && (bytes != 2
+                    || map != Some(crate::tile::kind::plane::mma::lane_runs::NVIDIA_M16N8K16)),
             "a step's registers are read off the 16-bit m16n8k16 layout, which this is not",
         ),
         (
@@ -182,7 +193,7 @@ fn load_e2m1_weight<T: Numeric, N: Size>(
     let size!(WP) = per_line;
     let words = src.nd_words::<WP>(comptime!(Guard::Checked));
     let factor = src.innermost_factor();
-    let decoder = super::lane_runs::fragment_decoder(src);
+    let decoder = crate::tile::kind::plane::mma::lane_runs::fragment_decoder(src);
 
     // The unit's column, and its byte of every word as a shift: a runtime index into a vector of
     // registers lowers to local memory, a shift stays in registers.

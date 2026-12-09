@@ -11,6 +11,8 @@
 //! zeroing, and each cell takes its partials in a fixed order, so the sum is the same bits from run
 //! to run.
 
+use crate::tile::accumulator::base::line_cell;
+use crate::tile::kind::memory::base::Overhang;
 use core::marker::PhantomData;
 
 use cubecl::ir::{ExpandValue, VectorSize};
@@ -20,7 +22,17 @@ use cubecl_std::tensor::{
     WritesLines,
 };
 
-use crate::*;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::LineBytes;
+use crate::operand::packing::Packing;
+use crate::operand::storage::{Schedule, Write};
+use crate::space::partition::level::Level;
+use crate::space::region::Region;
+use crate::stage::base::StageStorage;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::{Backing, Memory};
+use crate::tile::kind::memory::stage::StageForm;
+use crate::tile::kind::raw::RawCall;
 
 /// A cube's shared-memory accumulator over one box, summing in `A` and read back at the element
 /// of the tile it was opened over, that `writers` writers reach exclusively, on the

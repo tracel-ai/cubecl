@@ -2,14 +2,20 @@
 //! the group's four planes write together, its MMAs reading both operands straight out of shared
 //! memory through matrix descriptors.
 
+use crate::tile::held::Held;
 use cubecl::cmma::MatrixLayout;
 use cubecl::prelude::*;
 use cubecl::wgmma::{
     Accumulator, Major, MatrixDescriptor, PLANE_GROUP_M, Swizzle, WgmmaTileLayout,
 };
 
+use crate::layout::row_arrangement::base::RowArrangement;
 use crate::ops::matmul::leaf::window_layouts;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
 
 /// A plane group's accumulator, handed to the MMAs that write it until the drain waits for them.
 /// `Clone` duplicates the handle, not the registers.

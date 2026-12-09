@@ -4,6 +4,4 @@
 pub(crate) mod base;
 pub(crate) mod step;
 
-pub(crate) use step::*;
-
 pub use base::Compaction;

@@ -3,7 +3,8 @@
 //! ([`UnitCube`]).
 
 use super::{CubeOrder, Level};
-use crate::{Dimension, Shape, Space};
+use crate::space::extent::Shape;
+use crate::{Dimension, Space};
 
 /// The most cubes one grid axis takes on every device a launch may run on.
 const GRID_DIMENSION_CUBE_COUNT: usize = 65_535;

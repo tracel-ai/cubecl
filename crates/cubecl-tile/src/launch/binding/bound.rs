@@ -5,7 +5,9 @@ use cubecl::prelude::*;
 
 use super::Unbound;
 use crate::launch::arg::output::{self, OutputArgs};
-use crate::{Boundary, Decline, Geometry, Indexing, TileSpec, TileTensorLaunch};
+use crate::operand::boundary::Boundary;
+use crate::operand::decline::Decline;
+use crate::{Geometry, Indexing, TileSpec, TileTensorLaunch};
 
 /// A bound operand: its tensor argument and the element its buffer holds, comptime [`TileSpec`] and
 /// served width.
@@ -29,7 +31,7 @@ impl Bound {
     ///
     /// # Assumptions
     ///
-    /// The operand holds a tensor: an [`Arg`] built with a binding.
+    /// The operand holds a tensor: an [`Arg`](super::Arg) built with a binding.
     ///
     /// # Panics
     ///
@@ -68,7 +70,7 @@ impl Bound {
     ///
     /// # Assumptions
     ///
-    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it.
+    /// The operand holds a tensor: an [`Arg`](super::Arg) built with a binding, and no table places it.
     ///
     /// # Panics
     ///
@@ -145,7 +147,7 @@ impl Bound {
     ///
     /// # Assumptions
     ///
-    /// The operand holds a tensor: an [`Arg`] built with a binding.
+    /// The operand holds a tensor: an [`Arg`](super::Arg) built with a binding.
     ///
     /// # Panics
     ///
@@ -158,7 +160,7 @@ impl Bound {
     ///
     /// # Assumptions
     ///
-    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it. Its
+    /// The operand holds a tensor: an [`Arg`](super::Arg) built with a binding, and no table places it. Its
     /// buffer arrives holding zero.
     ///
     /// # Panics
