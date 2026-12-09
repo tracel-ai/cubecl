@@ -103,7 +103,7 @@ impl EventStreamBackend for HipStreamBackend {
         // expect the CPU to have at least the same amount of RAM as GPU memory.
         // The host was never measured, so this pool states no capacity.
         let memory_management_cpu = MemoryManagement::from_configuration(
-            PinnedMemoryStorage::new(stream),
+            PinnedMemoryStorage::new(),
             &MemoryDeviceProperties::new(
                 self.mem_props.max_page_size,
                 PINNED_MEMORY_ALIGNMENT as u64,
