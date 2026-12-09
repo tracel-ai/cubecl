@@ -64,16 +64,38 @@ impl TimestampProfiler {
             .for_each(|(_, state)| *state = State::Error(error.clone()));
     }
 
-    /// Mark every open profile invalid because device work failed.
+    /// Mark the innermost open profile invalid because device work failed.
     ///
     /// This is what keeps a tuning candidate that failed from benchmarking at
-    /// close to zero and winning the tune. A no-op with no profile open, so a
-    /// failure path calls it unconditionally and pays nothing for the common
-    /// case of no measurement in flight.
+    /// close to zero and winning the tune, without poisoning an outer window
+    /// that wraps a nested autotune race whose failure is handled inside the
+    /// inner window. A no-op with no profile open, so a failure path calls it
+    /// unconditionally and pays nothing for the common case of no measurement
+    /// in flight.
     pub fn failure(&mut self, error: &ServerError) {
-        if self.state.is_empty() {
+        let Some((_, state)) = self.state.iter_mut().max_by_key(|(token, _)| token.id) else {
             return;
-        }
-        self.error(error.into());
+        };
+        *state = State::Error(error.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_invalidates_only_the_innermost_open_window() {
+        let mut profiler = TimestampProfiler::default();
+        let outer = profiler.start();
+        let inner = profiler.start();
+
+        profiler.failure(&ServerError::Generic {
+            reason: "candidate launch failed".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        assert!(profiler.stop(inner).is_err());
+        assert!(profiler.stop(outer).is_ok());
     }
 }

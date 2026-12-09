@@ -278,21 +278,19 @@ impl<A: EventApi> EventProfiler<A> {
         self.open.remove(&token);
     }
 
-    /// Mark every open window invalid because device work failed.
+    /// Mark the innermost open window invalid because device work failed.
     ///
     /// This is what keeps a tuning candidate that failed from benchmarking at
-    /// close to zero and winning the tune. A no-op with no window open, so a
-    /// failure path calls it unconditionally and pays nothing for the common
-    /// case of no measurement in flight.
+    /// close to zero and winning the tune, without poisoning an outer window
+    /// that wraps a nested autotune race whose failure is handled inside the
+    /// inner window. A no-op with no window open, so a failure path calls it
+    /// unconditionally and pays nothing for the common case of no measurement
+    /// in flight.
     pub fn failure(&mut self, error: &ServerError) {
-        if self.open.is_empty() {
+        let Some((_, state)) = self.open.iter_mut().max_by_key(|(token, _)| token.id) else {
             return;
-        }
-
-        let error = ProfileError::from(error);
-        self.open
-            .values_mut()
-            .for_each(|state| *state = Err(error.clone()));
+        };
+        *state = Err(ProfileError::from(error));
     }
 
     /// The anchor a window opening now measures against, refreshed when the
@@ -570,6 +568,29 @@ mod tests {
         assert_eq!(
             window_at_launch(stream, 2, (other, 10), 15),
             Duration::from_micros(13)
+        );
+    }
+
+    #[test]
+    fn a_failure_invalidates_only_the_innermost_open_window() {
+        let stream = 8;
+        let mut profiler = EventProfiler::<Fake>::default();
+        CLOCK.lock()[stream as usize] = 1;
+        let outer = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 3;
+        let inner = profiler.start(stream).unwrap();
+
+        profiler.failure(&ServerError::Generic {
+            reason: "candidate launch failed".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        CLOCK.lock()[stream as usize] = 5;
+        assert!(profiler.stop(stream, inner).is_err());
+        CLOCK.lock()[stream as usize] = 10;
+        assert_eq!(
+            read(profiler.stop(stream, outer).unwrap()),
+            Duration::from_micros(9)
         );
     }
 }
