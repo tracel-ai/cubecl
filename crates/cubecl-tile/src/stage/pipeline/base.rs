@@ -2,7 +2,7 @@
 //! waiting in a [`Slot`] or in the units' registers, as the Lowering chooses; built, filled and
 //! consumed here, driven by the [`schedule`](super::schedule).
 
-use crate::stage::transport::prefetch::{fits_registers, straight_registers};
+use crate::stage::transport::prefetch::{fits_registers, register_budget, straight_registers};
 use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
@@ -984,8 +984,8 @@ pub fn ring_fill_of(stage: &Tile, src: &Tile) -> comptime_type!(RingFill) {
 #[cube]
 impl Stages<OperandPair> {
     /// Whether every unit can hold its share of both operands' fill of a slot in registers
-    /// between the fill's loads and its stores, within [`MOST_FETCHED_REGISTERS`]: what one
-    /// stage in flight batches its fill's loads ahead of its stores under.
+    /// between the fill's loads and its stores, within the device's prefetch register budget: what
+    /// one stage in flight batches its fill's loads ahead of its stores under.
     #[allow(dead_code)] // Reached through its expand, from the walk.
     pub(crate) fn fills_through_registers(&self) -> comptime_type!(bool) {
         let staged = self.slots.index(FIRST_SLOT);
@@ -993,11 +993,12 @@ impl Stages<OperandPair> {
         let fixed = staged.has_fixed();
         let lhs = registers_holding_fill(&staged.data().lhs, &self.sources.lhs);
         let rhs = registers_holding_fill(&staged.data().rhs, &self.sources.rhs);
+        let budget = register_budget();
         comptime!(
             operands == StagedOperands::Both
                 && !fixed
                 && self.fillers == 0
-                && matches!((lhs, rhs), (Some(l), Some(r)) if fits_registers(l + r))
+                && matches!((lhs, rhs), (Some(l), Some(r)) if fits_registers(l + r, budget))
         )
     }
 

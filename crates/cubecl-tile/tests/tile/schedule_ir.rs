@@ -400,9 +400,14 @@ impl Stub {
             Stub::Rdna4Tight => 1536,
             Stub::H100 => 227 * 1024,
         };
+        let max_unit_register_count = match self {
+            Stub::Rdna4 | Stub::Rdna4Tight => Some(256),
+            Stub::H100 => Some(255),
+        };
         let hardware = HardwareProperties {
             load_width: 128,
             vector_register_count: None,
+            max_unit_register_count,
             plane_size_min: 32,
             plane_size_max: 32,
             max_bindings: 32,

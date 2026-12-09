@@ -555,13 +555,47 @@ impl Level {
     /// `parent` is the space the level cuts and `operand` is `parent` or a box projected from it,
     /// which may lack dimensions the level cuts. Static extents only.
     pub(crate) fn overhangs(&self, parent: &Space, operand: &Space, dimension: Dimension) -> bool {
+        self.overhangs_within(
+            parent,
+            operand,
+            dimension,
+            crate::space::partition::plane_order::FALLBACK_MAX_CUBE_COUNT,
+        )
+    }
+
+    /// [`overhangs`](Self::overhangs) for a device whose grid axes cap at `max_cube_count`.
+    pub(crate) fn overhangs_within(
+        &self,
+        parent: &Space,
+        operand: &Space,
+        dimension: Dimension,
+        max_cube_count: (u32, u32, u32),
+    ) -> bool {
         let Some(tile) = self.tile(dimension) else {
             return false;
         };
         let misaligned = !operand.extent(dimension).is_multiple_of(tile);
         match self.launch_order() {
             None => misaligned,
-            Some(order) => misaligned || order.overruns(self, parent, dimension),
+            Some(order) => misaligned || order.overruns(self, parent, dimension, max_cube_count),
+        }
+    }
+
+    /// [`overhangs`](Self::overhangs) for a launch running on an explicitly stated 2D cube `grid`.
+    pub(crate) fn overhangs_grid(
+        &self,
+        parent: &Space,
+        operand: &Space,
+        dimension: Dimension,
+        grid: (usize, usize),
+    ) -> bool {
+        let Some(tile) = self.tile(dimension) else {
+            return false;
+        };
+        let misaligned = !operand.extent(dimension).is_multiple_of(tile);
+        match self.launch_order() {
+            None => misaligned,
+            Some(order) => misaligned || order.overruns_grid(self, parent, dimension, grid),
         }
     }
 

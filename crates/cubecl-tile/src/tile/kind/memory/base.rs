@@ -167,6 +167,10 @@ pub struct Store {
     /// How the buffer's values sit in it, from [`TileSpec::packed`].
     #[cube(comptime)]
     packing: Packing,
+    /// Whether float codes in this store are read placed (un-lifted), their lift carried by the
+    /// reader's factor ([`Tile::placed`](crate::Tile::placed)).
+    #[cube(comptime)]
+    placed: bool,
     /// How the buffer is stored: its stated storage tiles, finest first
     /// ([`TileSpec::stored_tiles`]); empty for a plain buffer and every stage. What one load of it
     /// covers follows from these and the width ([`Tile::vector_tile`]). Read in order.
@@ -227,24 +231,17 @@ impl Memory {
         #[comptime] unit_share: UnitShare,
         #[comptime] split_share: SplitShare,
     ) -> Memory {
-        Memory {
-            address: comptime!(self.address),
-            store: self.store.clone(),
+        self.rebased(
+            self.store.clone(),
             layout,
             window,
-            projection: comptime!(self.projection.clone()),
-            source_window: self.source_window.clone(),
-            map,
-            offsets: self.offsets.clone(),
+            comptime!(self.projection.clone()),
             window_start,
+            map,
             access,
             unit_share,
             split_share,
-            init_from: comptime!(self.init_from),
-            contraction: comptime!(self.contraction),
-            codebook: self.codebook.clone(),
-            index: self.index.clone(),
-        }
+        )
     }
 
     /// Which memory the bytes sit in.
@@ -689,6 +686,30 @@ impl Memory {
         access::within(self, dimension, from, until)
     }
 
+    /// This window at `index` along `dimension`, as a window of the same buffer over its other
+    /// dimensions: the buffer from the line that index lands on, read through the map and the
+    /// window without `dimension`'s axis. `H` is the element the buffer holds.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`Tile::restricted`](crate::Tile::restricted)'s.
+    ///
+    /// # Guarantees
+    ///
+    /// The same buffer, its origin moved by `index` along `dimension`, which no coordinate
+    /// reaches any more.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, as [`Tile::restricted`](crate::Tile::restricted) says.
+    pub fn restricted<H: Numeric>(
+        &self,
+        #[comptime] dimension: Dimension,
+        #[comptime] index: usize,
+    ) -> Memory {
+        access::restricted::<H>(self, dimension, index)
+    }
+
     /// The memory tile a launched operand becomes, its top window boxed over the physical axes.
     // The unrolled loop over the buffer's axes indexes a compile-time list by the axis.
     #[allow(clippy::needless_range_loop)]
@@ -989,7 +1010,8 @@ impl Memory {
     /// source lines along the run dealt to the units the fill names ([`Walk::copy`]), each block
     /// transposed in registers and stored a line of the run a column. Every unit reads all of its
     /// blocks before it stores any where each takes as many, its turns are written out and their
-    /// lines fit the registers a prefetch may hold ([`MOST_FETCHED_REGISTERS`](crate::stage::transport::prefetch::MOST_FETCHED_REGISTERS)); block by block
+    /// lines fit the device's prefetch register budget
+    /// ([`register_budget`](crate::stage::transport::prefetch::register_budget)); block by block
     /// otherwise.
     pub fn fill_transposed<T: Numeric, SW: Size>(
         &mut self,
@@ -1147,6 +1169,45 @@ impl MemoryExpand {
     }
 }
 
+#[cube]
+impl Memory {
+    /// This window over `store`, laid by `layout` as `window` cuts it and addressed through
+    /// `projection` and `map` from line `window_start` on, touched as `access` says and shared as
+    /// `unit_share` and `split_share` say: the rest carried as it is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebased(
+        &self,
+        store: Store,
+        layout: BufferLayout,
+        window: Window,
+        #[comptime] projection: Projection,
+        window_start: u32,
+        map: RuntimeMap,
+        #[comptime] access: Access,
+        #[comptime] unit_share: UnitShare,
+        #[comptime] split_share: SplitShare,
+    ) -> Memory {
+        Memory {
+            address: comptime!(self.address),
+            store,
+            layout,
+            window,
+            projection,
+            map,
+            offsets: self.offsets.clone(),
+            window_start,
+            access,
+            unit_share,
+            split_share,
+            init_from: comptime!(self.init_from),
+            contraction: comptime!(self.contraction),
+            source_window: self.source_window.clone(),
+            codebook: self.codebook.clone(),
+            index: self.index.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 impl MemoryExpand {
     /// Moves this window into `address`: a test's stand-in for a buffer of global memory, which
@@ -1170,6 +1231,7 @@ impl Store {
             backing,
             vector_size,
             packing,
+            placed: false,
             stored_tiles,
         }
     }
@@ -1191,6 +1253,12 @@ impl Store {
     /// How the buffer's values sit in it.
     pub fn packing(&self) -> comptime_type!(Packing) {
         comptime!(self.packing)
+    }
+
+    /// Whether float codes in this store are read placed (un-lifted), their lift carried by the
+    /// reader's factor.
+    pub fn is_placed(&self) -> comptime_type!(bool) {
+        comptime!(self.placed)
     }
 
     /// The buffer's stated storage tiles, finest first; empty for a plain buffer and every stage.
@@ -1317,6 +1385,47 @@ impl Store {
     }
 }
 
+#[cube]
+impl Store {
+    /// This store's buffer from line `start` on, held at `H`: the same bytes, read and written
+    /// as before, its first line moved to `start`. A slice of the buffer counts in its lines,
+    /// [`vector_size`](StoreExpand::vector_size) values each.
+    ///
+    /// # Assumptions
+    ///
+    /// - The store is backed by a buffer, not reached through a call, as a fused read or write
+    ///   is.
+    /// - The buffer holds `H` and `start` lies in it.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the first Assumption is broken: a call has no address to
+    /// move.
+    pub fn starting_at_line<H: Numeric>(&self, start: usize) -> Store {
+        let backing = match &self.backing {
+            Backing::Buffer(buffer) => Backing::new_Buffer(raw_from::<H>(buffer, start)),
+            Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_from::<H>(buffer, start)),
+            Backing::WriteCall(_) | Backing::ReadCall(_) => panic!(
+                "Store::starting_at_line: this tile's backing is reached through a call, which has no \
+                 address to move; restrict the buffer the call writes or reads instead"
+            ),
+        };
+        Store::new(
+            backing,
+            comptime!(self.vector_size),
+            comptime!(self.packing),
+            comptime!(self.stored_tiles.clone()),
+        )
+    }
+}
+
+/// `buffer`, holding `H`, from line `start` to its end.
+#[cube]
+fn raw_from<H: Numeric>(buffer: &Raw<Slice>, start: usize) -> Raw<Slice> {
+    let all = buffer.at::<H>();
+    Raw::<Slice>::of::<H>(unsafe { all.slice(start, all.len()).as_boxed_unchecked() })
+}
+
 impl StoreExpand {
     /// Physical line size of the destination, readable as the kernel expands.
     pub fn vector_size(&self) -> usize {
@@ -1333,14 +1442,20 @@ impl StoreExpand {
         &self.stored_tiles
     }
 
+    /// Whether float codes in this store are read placed (un-lifted), readable as the kernel
+    /// expands.
+    pub fn is_placed(&self) -> bool {
+        self.placed
+    }
+
     /// Serves the buffer's values as sitting in it by `packing`.
     pub fn set_packing(&mut self, packing: Packing) {
         self.packing = packing;
     }
 
-    /// Serves the buffer's values placed ([`Packing::placed`]).
+    /// Serves the buffer's values placed (un-lifted), leaving their lift to the reader's factor.
     pub fn serve_placed(&mut self) {
-        self.packing = self.packing.placed();
+        self.placed = true;
     }
 }
 

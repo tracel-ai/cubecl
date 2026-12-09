@@ -649,8 +649,7 @@ struct Offered {
 /// whose `A` lays its cells otherwise (`accumulators_as_a`); and for 8-bit values other than
 /// `e4m3`. The held cells are cast to the values' element, and `e5m2`'s two bits of mantissa are
 /// too coarse for an attention's probabilities. An `A` is a run of them where the target's
-/// registers lay the two alike ([`rereads`]). A run of RDNA4's held cells is one cell deep
-/// ([`deepest_run_of_width`]).
+/// registers lay the two alike ([`rereads`]).
 fn held_run(
     device: &DeviceProperties,
     target: &TargetProperties,
@@ -678,7 +677,6 @@ fn held_run(
         .filter(|s| s.m as usize == held_rows && m.is_multiple_of(held_rows))
         .filter(|s| n.is_multiple_of(s.n as usize))
         .filter(|s| (s.k as usize).is_multiple_of(held_width) && k.is_multiple_of(s.k as usize))
-        .filter(|s| s.k as usize <= deepest_run_of_width(held_width))
         .filter(|s| rereads(target, [held_rows, held_width], s))
         .collect();
     let depth = runs
@@ -701,44 +699,142 @@ fn held_run(
 }
 
 /// Whether `call`'s `A` is a run of accumulators of `m × n` cells as `target` lays the two in a
-/// lane's vectors ([`KeyOrder::rereading`]).
+/// lane's vectors ([`KeyOrder::rereading`]) and places every cell in its plane's lanes
+/// (`MmaProperties::element_positions_of`).
 fn rereads(target: &TargetProperties, [m, n]: [usize; 2], call: &MmaConfig) -> bool {
+    let mma = &target.mma;
+    let Some(mode) = mma.accumulator_as_a() else {
+        return false;
+    };
+    let lanes = mma.const_plane_lane_count as usize;
+    if lanes == 0 {
+        return false;
+    }
     let element = call.a_type;
-    let vectors = |ident, shape: MatrixShape, copies: usize| {
-        let width = target.mma.vector_size(ident, shape, element);
-        let cells = shape.num_elems(ident) * copies / target.mma.const_plane_lane_count as usize;
-        LaneVectors {
+    let acc_shape = MatrixShape::from((m, n, n));
+    let call_shape = MatrixShape::from((call.m as usize, call.n as usize, call.k as usize));
+    let vectors = |ident, shape: MatrixShape, copies: usize| -> Option<LaneVectors> {
+        let width = mma.vector_size(ident, shape, element);
+        let total = shape.num_elems(ident) * copies;
+        if width == 0 || !total.is_multiple_of(lanes) {
+            return None;
+        }
+        let cells = total / lanes;
+        cells.is_multiple_of(width).then_some(LaneVectors {
             width,
             count: cells / width,
-        }
+        })
     };
-    let acc = vectors(
-        MatrixIdent::Accumulator,
-        (m, n, n).into(),
-        target.mma.register_copy_count_acc,
-    );
-    let a = vectors(
-        MatrixIdent::A,
-        (call.m as usize, call.n as usize, call.k as usize).into(),
-        target.mma.register_copy_count_a,
-    );
-    KeyOrder::rereading(element.size(), acc, a).is_some()
+    let (Some(acc), Some(a)) = (
+        vectors(
+            MatrixIdent::Accumulator,
+            acc_shape,
+            mma.register_copy_count_acc,
+        ),
+        vectors(MatrixIdent::A, call_shape, mma.register_copy_count_a),
+    ) else {
+        return false;
+    };
+    let Some(order) = KeyOrder::rereading(element.size(), acc, a) else {
+        return false;
+    };
+    let (Some(acc_pos), Some(a_pos)) = (
+        mma.element_positions_of(MatrixIdent::Accumulator, acc_shape, element),
+        mma.element_positions_of(MatrixIdent::A, call_shape, element),
+    ) else {
+        return false;
+    };
+    let count = call.k as usize / n;
+    match (mode, order) {
+        (cubecl::ir::AccumulatorAsA::AsHeld, KeyOrder::AsLaid) => {
+            rereads_as_laid(lanes, n, count, acc, a, &acc_pos, &a_pos)
+        }
+        (cubecl::ir::AccumulatorAsA::AsHeld, KeyOrder::AccumulatorRun) => {
+            rereads_accumulator_run(lanes, n, count, acc, a, &acc_pos, &a_pos)
+        }
+        (cubecl::ir::AccumulatorAsA::HalvesByParity, KeyOrder::AsLaid) => {
+            rereads_halves_by_parity(lanes, n, count, acc, a, &acc_pos, &a_pos)
+        }
+        (cubecl::ir::AccumulatorAsA::HalvesByParity, KeyOrder::AccumulatorRun) => false,
+    }
 }
 
-/// The width of RDNA's WMMA accumulator, `16 × 16`: each half of its lanes holds half of a cell's
-/// columns.
-const RDNA_WMMA_WIDTH: usize = 16;
+fn rereads_as_laid(
+    lanes: usize,
+    n: usize,
+    count: usize,
+    acc: LaneVectors,
+    a: LaneVectors,
+    acc_pos: &cubecl::ir::ElementPositions,
+    a_pos: &cubecl::ir::ElementPositions,
+) -> bool {
+    let acc_cells = acc.width * acc.count;
+    let a_cells = a.width * a.count;
+    count * acc_cells == a_cells
+        && (0..lanes).all(|lane| {
+            (0..count).all(|j| {
+                (0..acc_cells).all(|nth| {
+                    let (acc_row, acc_col) = acc_pos.of_nth(lane, nth);
+                    a_pos.of_nth(lane, j * acc_cells + nth) == (acc_row, j * n + acc_col)
+                })
+            })
+        })
+}
 
-/// The deepest run of held cells `held_width` wide one call reads as its `A`. A call deeper than
-/// its instruction is cut from each lane's run of `k`, each half of RDNA's lanes holding a half of
-/// the whole run; its held cells hold a half of each cell's columns instead, so two of them side
-/// by side are not that `A`. There a run is one cell deep, an instruction a cell; elsewhere
-/// (`mma.sync`'s `16 × 8`, whose `A` holds its cells' columns in order) any depth.
-fn deepest_run_of_width(held_width: usize) -> usize {
-    match held_width {
-        RDNA_WMMA_WIDTH => held_width,
-        _ => usize::MAX,
-    }
+fn rereads_accumulator_run(
+    lanes: usize,
+    n: usize,
+    count: usize,
+    acc: LaneVectors,
+    a: LaneVectors,
+    acc_pos: &cubecl::ir::ElementPositions,
+    a_pos: &cubecl::ir::ElementPositions,
+) -> bool {
+    let acc_cells = acc.width * acc.count;
+    let a_cells = a.width * a.count;
+    let side_by_side = a.width / acc.width;
+    count * acc_cells == a_cells
+        && (0..lanes).all(|lane| {
+            (0..count).all(|j| {
+                (0..acc.count).all(|i| {
+                    (0..acc.width).all(|e| {
+                        let (acc_row, acc_col) = acc_pos.of_nth(lane, i * acc.width + e);
+                        let register = i + acc.count * (j / side_by_side);
+                        let slot = acc.width * (j % side_by_side) + e;
+                        let (a_row, a_col) = a_pos.of_nth(lane, register * a.width + slot);
+                        a_row == acc_row
+                            && crate::ops::matmul::mma_io::accumulator_run_row(a_col as u32)
+                                as usize
+                                == j * n + acc_col
+                    })
+                })
+            })
+        })
+}
+
+fn rereads_halves_by_parity(
+    lanes: usize,
+    n: usize,
+    count: usize,
+    acc: LaneVectors,
+    a: LaneVectors,
+    acc_pos: &cubecl::ir::ElementPositions,
+    a_pos: &cubecl::ir::ElementPositions,
+) -> bool {
+    let acc_cells = acc.width * acc.count;
+    let a_cells = a.width * a.count;
+    let half = lanes / 2;
+    2 * acc_cells == n
+        && count * n == a_cells
+        && (0..lanes).all(|lane| {
+            (0..count).all(|j| {
+                (0..n).all(|c| {
+                    let holder = lane % half + half * (c % 2);
+                    let (acc_row, acc_col) = acc_pos.of_nth(holder, c / 2);
+                    a_pos.of_nth(lane, j * n + c) == (acc_row, j * n + acc_col)
+                })
+            })
+        })
 }
 
 /// Whether a sum `target` holds in manual-mma registers is the `A` of the next product without
@@ -1210,7 +1306,7 @@ pub(crate) mod tests {
     fn a_call_taking_the_whole_depth_comes_before_a_walked_one() {
         let pick = Instruction::for_accumulator(
             &cuda(),
-            &sum_is_next_a(),
+            &sum_is_next_a_on(MmaLanes::MmaSync),
             ComputeScope::Plane,
             HALF,
             HALF,
@@ -1335,7 +1431,17 @@ pub(crate) mod tests {
             instruction: mma(),
             cell: [8, 8],
         };
-        assert_eq!(picked(&metal(), held, [8, 8, 8]), Some(mma()));
+        let pick = Instruction::for_accumulator(
+            &metal(),
+            &sum_is_next_a_on(MmaLanes::Simdgroup),
+            ComputeScope::Plane,
+            held,
+            HALF,
+            F32,
+            [8, 8, 8],
+        )
+        .map(|call| call.instruction);
+        assert_eq!(pick, Some(mma()));
     }
 
     /// A product on held cells reads a run of them as each call's `A`: at the held cells' rows,
@@ -1348,17 +1454,29 @@ pub(crate) mod tests {
             instruction: mma(),
             cell,
         };
-        let pick = |device, cell, shape| {
-            cut(device, held(cell), shape).map(|p| (p.instruction, p.cell(), p.depth()))
+        let pick = |device, lanes, cell, shape| {
+            Instruction::for_accumulator(
+                device,
+                &sum_is_next_a_on(lanes),
+                ComputeScope::Plane,
+                held(cell),
+                HALF,
+                F32,
+                shape,
+            )
+            .map(|p| (p.instruction, p.cell(), p.depth()))
         };
         let (metal, cuda) = (metal(), cuda());
-        assert_eq!(pick(&metal, [8, 8], [8, 16, 32]), Some((mma(), [8, 8], 8)));
         assert_eq!(
-            pick(&cuda, [16, 8], [16, 32, 16]),
+            pick(&metal, MmaLanes::Simdgroup, [8, 8], [8, 16, 32]),
+            Some((mma(), [8, 8], 8))
+        );
+        assert_eq!(
+            pick(&cuda, MmaLanes::MmaSync, [16, 8], [16, 32, 16]),
             Some((mma(), [16, 8], 16))
         );
         assert_eq!(
-            pick(&cuda, [16, 8], [32, 8, 64]),
+            pick(&cuda, MmaLanes::MmaSync, [16, 8], [32, 8, 64]),
             Some((mma(), [16, 8], 16))
         );
         // No call rereads held cells where a fragment's `A` lies otherwise than its accumulator,
@@ -1377,7 +1495,7 @@ pub(crate) mod tests {
         assert_eq!(
             Instruction::for_accumulator(
                 &metal,
-                &sum_is_next_a(),
+                &sum_is_next_a_on(MmaLanes::Simdgroup),
                 ComputeScope::Plane,
                 held([8, 8]),
                 single,
@@ -1386,7 +1504,34 @@ pub(crate) mod tests {
             ),
             None
         );
-        assert_eq!(pick(&cuda, [16, 8], [16, 8, 24]), None);
+        assert_eq!(pick(&cuda, MmaLanes::MmaSync, [16, 8], [16, 8, 24]), None);
+        // Without stated lane positions, rereading held cells is refused rather than assumed.
+        assert_eq!(pick(&cuda, MmaLanes::Unstated, [16, 8], [16, 32, 16]), None);
+        assert_eq!(pick(&metal, MmaLanes::Unstated, [8, 8], [8, 8, 8]), None);
+    }
+
+    /// On RDNA3 (`HalvesByParity`), held `16 × 16` accumulators are reread across the plane's
+    /// halves as the next `16 × 16 × 16` `A`.
+    #[test]
+    fn held_cells_on_rdna3_are_reread_across_halves() {
+        let held = FragmentSource::Fragments {
+            instruction: mma(),
+            cell: [16, 16],
+        };
+        let rdna3 = TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna3).mma_properties(),
+        };
+        let pick = Instruction::for_accumulator(
+            &rdna(),
+            &rdna3,
+            ComputeScope::Plane,
+            held,
+            HALF,
+            F32,
+            [16, 32, 16],
+        )
+        .map(|p| (p.instruction, p.cell(), p.depth()));
+        assert_eq!(pick, Some((mma(), [16, 16], 16)));
     }
 
     /// Held `f16` cells contract with `e4m3` values on the device's FP8 instruction, four
@@ -1423,8 +1568,9 @@ pub(crate) mod tests {
         assert_eq!(pick(FloatKind::E5M2), None);
     }
 
-    /// Held `16 × 16` cells, as RDNA's, are reread one cell a call even where the device offers a
-    /// deeper call: a run of two would pair the halves of two cells.
+    /// Held `16 × 16` cells on RDNA4 are reread one cell a call even where the device offers a
+    /// deeper call: its lane positions put half of `k` in each half of the plane, so two held
+    /// cells side by side do not lay out a `16 × 16 × 32` `A`.
     #[test]
     fn held_cells_16_wide_are_reread_a_cell_a_call() {
         let mut device = rdna();
@@ -1433,10 +1579,13 @@ pub(crate) mod tests {
             instruction: mma(),
             cell: [16, 16],
         };
+        let rdna4 = TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
+        };
 
         let pick = Instruction::for_accumulator(
             &device,
-            &sum_is_next_a(),
+            &rdna4,
             ComputeScope::Plane,
             held,
             HALF,

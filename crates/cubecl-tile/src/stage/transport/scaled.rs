@@ -5,10 +5,7 @@ use cubecl::e2m1;
 use cubecl::ir::features::{EmulatedInstruction, Plane};
 use cubecl::ir::{ElemType, FloatKind};
 use cubecl::prelude::*;
-use cubecl::quant::scheme::QuantValue;
 use half::bf16;
-
-use crate::kind::Field;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
@@ -203,18 +200,13 @@ struct LoadDecode {
 
 impl LoadDecode {
     /// Whether the load's values are `e2m1` codes read from their own bits, not the device's
-    /// conversion, in whole words of the load and of its lines.
-    fn holds_e2m1_words(self) -> bool {
+    /// native conversion, in whole words of the load and of its lines.
+    fn holds_e2m1_words(self, facts: crate::tile::packing::decoder::DecodeFacts) -> bool {
         let read_from_bits = matches!(
             self.stored_as,
-            Packing::Packed {
-                field: Field::Quant(QuantValue::E2M1)
-                    | Field::Placed {
-                        value: QuantValue::E2M1,
-                        ..
-                    }
-            }
-        );
+            Packing::Packed { field } if field.holds_e2m1()
+        ) && facts.e2m1_conversion
+            != crate::tile::packing::decoder::ConversionSupport::Native;
         read_from_bits
             && self.loaded.is_multiple_of(E2M1_CODES_PER_WORD)
             && self.line.is_multiple_of(E2M1_CODES_PER_WORD)
@@ -238,7 +230,8 @@ fn reads_products<O: Numeric>(
     #[comptime] load: LoadDecode,
     mem: &Memory,
 ) -> comptime_type!(ProductTable) {
-    let eligible_words = comptime!(load.holds_e2m1_words() && !mem.codebook().present());
+    let facts = crate::tile::packing::decoder::decode_facts();
+    let eligible_words = comptime!(load.holds_e2m1_words(facts) && !mem.codebook().present());
     let into_fp8 = is_fp8::<O>();
     let into_bf16 = is_bf16::<O>();
     let bf16_table = bf16_product_table_eligible();
@@ -970,6 +963,8 @@ fn bf16_product_table_eligible() -> comptime_type!(bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kind::Field;
+    use cubecl::quant::scheme::QuantValue;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
@@ -985,17 +980,31 @@ mod tests {
 
     #[test]
     fn a_load_of_whole_e2m1_words_holds_them() {
-        assert!(e2m1_load(16, 8).holds_e2m1_words());
+        let emulated = crate::tile::packing::decoder::DecodeFacts {
+            e2m1_conversion: crate::tile::packing::decoder::ConversionSupport::Emulated,
+            ..Default::default()
+        };
+        assert!(e2m1_load(16, 8).holds_e2m1_words(Default::default()));
+        assert!(e2m1_load(16, 8).holds_e2m1_words(emulated));
+    }
+
+    #[test]
+    fn native_e2m1_conversion_holds_no_e2m1_words() {
+        let native = crate::tile::packing::decoder::DecodeFacts {
+            e2m1_conversion: crate::tile::packing::decoder::ConversionSupport::Native,
+            ..Default::default()
+        };
+        assert!(!e2m1_load(16, 8).holds_e2m1_words(native));
     }
 
     #[test]
     fn a_line_of_part_of_an_e2m1_word_holds_no_whole_words() {
-        assert!(!e2m1_load(16, 4).holds_e2m1_words());
+        assert!(!e2m1_load(16, 4).holds_e2m1_words(Default::default()));
     }
 
     #[test]
     fn a_load_of_part_of_an_e2m1_word_holds_no_whole_words() {
-        assert!(!e2m1_load(4, 4).holds_e2m1_words());
+        assert!(!e2m1_load(4, 4).holds_e2m1_words(Default::default()));
     }
 
     #[test]
@@ -1004,7 +1013,7 @@ mod tests {
             stored_as: Packing::Plain,
             ..e2m1_load(16, 8)
         };
-        assert!(!plain.holds_e2m1_words());
+        assert!(!plain.holds_e2m1_words(Default::default()));
     }
 
     /// The sixteen `e2m1` codes of two words, each looked up in bytes that name its magnitude.

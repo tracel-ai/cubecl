@@ -597,7 +597,11 @@ fn unpacked_fields<T: Numeric, WP: Size, W: Size, C: Coordinates + 'static, L: T
     let words = this
         .window_view_storage::<u32, WP>(comptime!(Guard::Checked))
         .view(layout);
-    let values = PackedView::<WP, T, W, C>::new(words, comptime!(field));
+    let values = PackedView::<WP, T, W, C>::new(
+        words,
+        comptime!(field),
+        comptime!(this.store().is_placed()),
+    );
     this.edged::<T, W, C>(
         values.view(),
         comptime!(guard.checks() && this.access().overhang.masks()),
@@ -823,13 +827,15 @@ fn direct_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
         rank,
     ));
     let paged = comptime!(this.layout().paging.is_some());
+    let max_cube_count = crate::space::partition::plane_order::device_max_cube_count();
     let cut = comptime!(level_cut(
         edges,
         paged,
         &step.level,
         &step.space,
         space,
-        rank
+        rank,
+        max_cube_count,
     ));
     descended_to(this, step, space, descent, cut)
 }
@@ -1179,6 +1185,175 @@ pub fn placed_at(this: &Memory, #[comptime] dimension: Dimension, coord: u32) ->
 }
 
 #[cube]
+pub fn restricted<H: Numeric>(
+    this: &Memory,
+    #[comptime] dimension: Dimension,
+    #[comptime] index: usize,
+) -> Memory {
+    let axes = comptime!(RestrictedAxes::of(
+        &RestrictedWindow {
+            coordinates: &this.projection(),
+            positional: &this.layout().projection,
+            rows: &this.layout().rows,
+            order: this.layout().order,
+            paged: this.layout().paging.is_some(),
+            gathered: this.source_window().is_some() || this.index().is_some(),
+            width: this.store().vector_size(),
+            unpacked: this.store().packing().as_stored(),
+            boundaries: &this.window().boundaries,
+            masks: this.access().overhang.masks(),
+        },
+        dimension,
+    ));
+    let (position, physical) = comptime!((axes.position, axes.physical));
+    let step = dimension_offset(
+        &this.layout().projection,
+        comptime!(Dimension(position as u8)),
+        1u32.runtime(),
+        &this.layout().physical_shape,
+        &this.layout().physical_strides,
+    );
+    let starts = restricted_starts(
+        this.window().origin.at(position).cast::<u32>(),
+        comptime!(index as u32).runtime(),
+        step,
+        this.window_start(),
+    );
+    let layout = BufferLayout {
+        physical_shape: this.layout().physical_shape.without_at(physical),
+        physical_strides: this.layout().physical_strides.without_at(physical),
+        projection: axes.positional.clone(),
+        rows: comptime!(this.layout().rows),
+        order: comptime!(this.layout().order),
+        paging: ComptimeOption::new_None(),
+    };
+    this.rebased(
+        this.store()
+            .starting_at_line::<H>(starts.first_line.cast::<usize>()),
+        layout,
+        this.window().without_axis(position),
+        axes.coordinates.clone(),
+        starts.window_start,
+        RuntimeMap::integral(axes.coordinates.physical_rank()),
+        comptime!(Access {
+            whole: false,
+            ..this.access().clone()
+        }),
+        comptime!(this.unit_share()),
+        comptime!(this.split_share()),
+    )
+}
+
+/// Where a window [`restricted`] at one index along an axis reads.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestrictedStarts {
+    /// The line its buffer is sliced from: the one the index lands on along the axis.
+    pub first_line: u32,
+    /// Its window's first line in that slice.
+    pub window_start: u32,
+}
+
+/// The starts of a window whose `window_start` is its first line and whose `origin` along an
+/// axis whose coordinate steps `step` lines is held at `index` past it: the slice starts
+/// `origin + index` steps in, and the window as many lines earlier in it as the `origin` steps
+/// it no longer takes.
+///
+/// # Assumptions
+///
+/// The window's first line is at least `origin` steps in, as a window placed along the axis is.
+#[cube(harness)]
+fn restricted_starts(origin: u32, index: u32, step: u32, window_start: u32) -> RestrictedStarts {
+    RestrictedStarts {
+        first_line: origin.plus(index).times(step),
+        window_start: window_start.minus(origin.times(step)),
+    }
+}
+
+/// What [`restricted`] reads of a window as it expands: its maps, its buffer's arrangement, its
+/// loads and its edges.
+struct RestrictedWindow<'a> {
+    /// The window's map from its Space's coordinates to its axes.
+    coordinates: &'a Projection,
+    /// The buffer's map, its dimensions the window's axes by position.
+    positional: &'a Projection,
+    rows: &'a RowArrangement,
+    order: StageOrder,
+    paged: bool,
+    /// Whether the window is a stage gathered by a stride or an offset, or reads an index table.
+    gathered: bool,
+    /// Values a load.
+    width: usize,
+    /// Whether the buffer holds its values as they are served.
+    unpacked: bool,
+    /// The window's boundary along each axis, none where the list is empty.
+    boundaries: &'a [Option<Boundary>],
+    /// Whether the window masks a read past its bound ([`Overhang::masks`]).
+    masks: bool,
+}
+
+/// The axes [`restricted`] drops, and the maps it reads through after.
+struct RestrictedAxes {
+    /// The window's axis along the dimension held, which is its position in the tile's Space.
+    pub position: usize,
+    /// The buffer's axis that carries it.
+    pub physical: usize,
+    /// The window's map without the dimension held ([`Projection::without`]).
+    pub coordinates: Projection,
+    /// The buffer's map by position without that axis, relabeled by position.
+    pub positional: Projection,
+}
+
+impl RestrictedAxes {
+    /// The axes `window` drops once `dimension` is held at one index.
+    ///
+    /// # Panics
+    ///
+    /// Where the window is not one [`Memory::restricted`] serves, naming why.
+    fn of(window: &RestrictedWindow<'_>, dimension: Dimension) -> RestrictedAxes {
+        assert!(
+            window.coordinates.is_direct() && !window.paged && !window.gathered && window.unpacked,
+            "Tile::restricted: a window gathered, indexed, paged or packed is not restricted; \
+             restrict a window whose buffer each dimension addresses directly"
+        );
+        assert!(
+            window.rows.swizzle().is_none() && window.order == StageOrder::AsSource,
+            "Tile::restricted: a stage whose rows are swizzled, or laid in another order than its \
+             Space's, moves with its coordinates; restrict a stage laid in order"
+        );
+        let position = window.coordinates.position(dimension);
+        let axis = Dimension(position as u8);
+        let physical = window
+            .positional
+            .own_axis(axis)
+            .filter(|_| outside_a_load(position, window.coordinates.logical_rank(), window.width));
+        let Some(physical) = physical else {
+            panic!(
+                "Tile::restricted: {dimension:?} should lie alone on one axis of the buffer, \
+                 outside a load of {} values",
+                window.width
+            )
+        };
+        assert!(
+            !window.masks || window.boundaries.get(position).copied().flatten().is_none(),
+            "Tile::restricted: this window masks or clamps {dimension:?} past its edge, which a \
+             restriction would drop; restrict a window that lies inside its buffer along it"
+        );
+        RestrictedAxes {
+            position,
+            physical,
+            coordinates: window.coordinates.without(dimension),
+            positional: window.positional.without(axis).positional(),
+        }
+    }
+}
+
+/// Whether axis `at` of `rank` lies outside a load of `width` values, which holds values of the
+/// innermost axis alone: what bounding a window by elements along it, or holding it at one, needs.
+fn outside_a_load(at: usize, rank: usize, width: usize) -> bool {
+    width == 1 || at + 1 < rank
+}
+
+#[cube]
 pub fn within(
     this: &Memory,
     #[comptime] dimension: Dimension,
@@ -1195,7 +1370,7 @@ pub fn within(
     let rank = proj.physical_rank();
     let at = proj.position(dimension);
     comptime!(assert!(
-        at + 1 < rank || this.store().vector_size() == 1,
+        outside_a_load(at, rank, this.store().vector_size()),
         "Memory::within: a window bounds {dimension:?} by elements, and this operand is read \
          {} a line along it",
         this.store().vector_size()
@@ -1634,13 +1809,14 @@ fn level_cut(
     parent: &Space,
     operand: &Space,
     rank: usize,
+    max_cube_count: (u32, u32, u32),
 ) -> WindowCut {
     let nested = paged
         && (0..rank).all(|p| {
             let dimension = operand.dimension_at(p);
             edges[p].is_none()
                 || (matches!(operand.shape().extent_raw(dimension), Extent::Static(_))
-                    && !level.overhangs(parent, operand, dimension))
+                    && !level.overhangs_within(parent, operand, dimension, max_cube_count))
         });
     WindowCut::Level { edges, nested }
 }
@@ -1663,11 +1839,128 @@ fn zeroed_along(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
     use crate::stage::base::StageStorage;
     use crate::tile::kind::base::TileKindExpand;
     use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
+
+    const A: Dimension = Dimension(0);
+    const S: Dimension = Dimension(1);
+    const B: Dimension = Dimension(2);
+
+    /// A window over `[A, S, B]` that reads its buffer directly, one value a load, masking past
+    /// its edge as `boundaries` say where `masks`.
+    fn direct_window<'a>(
+        projection: &'a Projection,
+        rows: &'a RowArrangement,
+        boundaries: &'a [Option<Boundary>],
+    ) -> RestrictedWindow<'a> {
+        RestrictedWindow {
+            coordinates: projection,
+            positional: projection,
+            rows,
+            order: StageOrder::AsSource,
+            paged: false,
+            gathered: false,
+            width: 1,
+            unpacked: true,
+            boundaries,
+            masks: true,
+        }
+    }
+
+    /// The slice starts where the index lands past the window's origin, and the window as far
+    /// before its old start as the origin's steps it no longer takes.
+    #[test]
+    fn a_restriction_slices_at_its_index_past_the_origin() {
+        let starts = restricted_starts::harness::<TestRuntime>(2, 1, 6, 20);
+        let want = RestrictedStarts {
+            first_line: 18,
+            window_start: 8,
+        };
+        assert_eq!(starts, want);
+    }
+
+    /// A window masking past its edge along another dimension than the one held is restricted,
+    /// its axis and map there dropped.
+    #[test]
+    fn a_window_masked_along_another_dimension_is_restricted() {
+        let projection = Projection::direct(&[A, S, B]);
+        let boundaries = [Some(Boundary::Zero), None, Some(Boundary::Zero)];
+        let axes = RestrictedAxes::of(
+            &direct_window(&projection, &RowArrangement::InOrder, &boundaries),
+            S,
+        );
+        assert_eq!((axes.position, axes.physical), (1, 1));
+        assert_eq!(axes.coordinates.dimensions(), &[A, B]);
+    }
+
+    #[test]
+    #[should_panic(expected = "masks or clamps")]
+    fn a_window_masked_along_the_held_dimension_is_not_restricted() {
+        let projection = Projection::direct(&[A, S, B]);
+        let boundaries = [None, Some(Boundary::Zero), None];
+        RestrictedAxes::of(
+            &direct_window(&projection, &RowArrangement::InOrder, &boundaries),
+            S,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a window gathered, indexed, paged or packed")]
+    fn a_gathered_window_is_not_restricted() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RestrictedWindow {
+            gathered: true,
+            ..direct_window(&projection, &RowArrangement::InOrder, &[])
+        };
+        RestrictedAxes::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "laid in another order")]
+    fn a_stage_laid_along_a_run_is_not_restricted() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RestrictedWindow {
+            order: StageOrder::AlongRun {
+                dimension: B,
+                run: 4,
+            },
+            ..direct_window(&projection, &RowArrangement::InOrder, &[])
+        };
+        RestrictedAxes::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside a load of 2 values")]
+    fn a_dimension_inside_a_load_is_not_restricted() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RestrictedWindow {
+            width: 2,
+            ..direct_window(&projection, &RowArrangement::InOrder, &[])
+        };
+        RestrictedAxes::of(&window, B);
+    }
+
+    #[test]
+    #[should_panic(expected = "should lie alone on one axis of the buffer")]
+    fn a_dimension_sharing_an_axis_is_not_restricted() {
+        let coordinates = Projection::direct(&[A, S, B]);
+        let shared = Projection::new(
+            &[A, S, B],
+            &[
+                PhysicalAxisMap::affine(&[(A, 1), (S, 4)]),
+                PhysicalAxisMap::of(B),
+            ],
+        );
+        let window = RestrictedWindow {
+            positional: &shared,
+            ..direct_window(&coordinates, &RowArrangement::InOrder, &[])
+        };
+        RestrictedAxes::of(&window, S);
+    }
 
     /// A numerator past a multiple of the divisor moves by the quotient and leaves the remainder as
     /// the phase, which the receptive field then reaches from.
