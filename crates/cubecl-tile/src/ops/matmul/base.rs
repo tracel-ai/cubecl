@@ -328,7 +328,7 @@ fn refuse_misplaced_for_mma(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] mma
 fn contracts_through_cmma(this: &Tile) -> comptime_type!(bool) {
     match &this.kind() {
         TileKind::PlaneTile(tile) => is_cmma(tile.instruction()),
-        TileKind::PlanePartition(partition) => is_cmma(partition.at(0usize, 0usize).instruction()),
+        TileKind::PlanePartition(partition) => is_cmma(partition.fragment_instruction()),
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
@@ -347,7 +347,7 @@ fn is_cmma(#[comptime] instruction: Instruction) -> comptime_type!(bool) {
 fn contracts_through_mma(this: &Tile) -> comptime_type!(bool) {
     match &this.kind() {
         TileKind::PlaneTile(tile) => tile.contracts_through_mma(),
-        TileKind::PlanePartition(partition) => partition.at(0usize, 0usize).contracts_through_mma(),
+        TileKind::PlanePartition(partition) => partition.contracts_through_mma(),
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
@@ -370,7 +370,7 @@ pub fn decodes_codes_as_loaded(this: &Tile) -> comptime_type!(bool) {
 fn reads_codes_as_stored(this: &Tile) -> comptime_type!(bool) {
     match &this.kind() {
         TileKind::PlaneTile(tile) => tile.reads_codes_as_stored(),
-        TileKind::PlanePartition(partition) => partition.at(0usize, 0usize).reads_codes_as_stored(),
+        TileKind::PlanePartition(partition) => partition.reads_codes_as_stored(),
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
@@ -384,7 +384,7 @@ pub fn reset(this: &mut Tile) {
     let acc = this.clone();
     let semiring = match &acc.kind() {
         TileKind::PlaneTile(t) => t.semiring(),
-        TileKind::PlanePartition(p) => p.at(0usize, 0usize).semiring(),
+        TileKind::PlanePartition(p) => p.semiring(),
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
@@ -448,43 +448,59 @@ fn window_accumulating(
     )
 }
 
+/// Contract `this` plane tile, each factor times whatever scales it carries.
 #[cube]
-impl PlaneTile {
-    /// Contract this plane tile, each factor times whatever scales it carries.
-    pub fn mma<E: Numeric, EL: Numeric, ER: Numeric>(
-        &mut self,
-        lhs: &Tile,
-        rhs: &Tile,
-        #[comptime] out: &Space,
-        #[comptime] fragments: FragmentLoads,
-    ) {
-        match self {
-            PlaneTile::Cmma(d) => cmma_mma::<E, EL, ER>(d, lhs, rhs, out),
-            PlaneTile::Mma(d) => manual_mma::<E, EL, ER>(d, lhs, rhs, out, fragments),
-            PlaneTile::Wgmma(d) => wgmma_mma::<E, EL, ER>(d, lhs, rhs, out),
-            PlaneTile::Registers(d) => match &lhs.kind() {
-                TileKind::PlaneTile(block) => match block {
-                    PlaneTile::Registers(block) => d.mma_block::<E, EL, ER>(block, rhs),
-                    PlaneTile::Cmma(_) | PlaneTile::Mma(_) | PlaneTile::Wgmma(_) => panic!(
-                        "mma: a register block contracts a register block it holds, or memory"
-                    ),
-                },
-                TileKind::PlanePartition(block) => match block.fragment() {
-                    PlaneTile::Registers(block) => d.mma_block::<E, EL, ER>(&block, rhs),
-                    PlaneTile::Cmma(_) | PlaneTile::Mma(_) | PlaneTile::Wgmma(_) => panic!(
-                        "mma: a register block contracts a register block it holds, or memory"
-                    ),
-                },
-                TileKind::Memory(_)
-                | TileKind::TmaGmem(_)
-                | TileKind::Procedural(_)
-                | TileKind::Lines(_) => registers_mma_from_memory::<E, EL, ER>(d, lhs, rhs, out),
-            },
+pub fn plane_tile_mma<E: Numeric, EL: Numeric, ER: Numeric>(
+    this: &mut PlaneTile,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] out: &Space,
+    #[comptime] fragments: FragmentLoads,
+) {
+    match this {
+        PlaneTile::Cmma(d) => cmma_mma::<E, EL, ER>(d, lhs, rhs, out),
+        PlaneTile::Mma(d) => manual_mma::<E, EL, ER>(d, lhs, rhs, out, fragments),
+        PlaneTile::Wgmma(d) => wgmma_mma::<E, EL, ER>(d, lhs, rhs, out),
+        PlaneTile::Registers(d) => registers_mma::<E, EL, ER>(d, lhs, rhs, out),
+    }
+}
+
+/// [`plane_tile_mma`] into a register block, from a held register block or from memory.
+#[cube]
+fn registers_mma<E: Numeric, EL: Numeric, ER: Numeric>(
+    d: &mut RegisterData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] out: &Space,
+) {
+    match &lhs.kind() {
+        TileKind::PlaneTile(block) => registers_mma_plane_tile::<E, EL, ER>(d, block, rhs),
+        TileKind::PlanePartition(block) => {
+            registers_mma_plane_tile::<E, EL, ER>(d, &block.fragment(), rhs)
+        }
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => registers_mma_from_memory::<E, EL, ER>(d, lhs, rhs, out),
+    }
+}
+
+/// [`registers_mma`] from a held register-block tile `block`.
+#[cube]
+fn registers_mma_plane_tile<E: Numeric, EL: Numeric, ER: Numeric>(
+    d: &mut RegisterData,
+    block: &PlaneTile,
+    rhs: &Tile,
+) {
+    match block {
+        PlaneTile::Registers(block) => d.mma_block::<E, EL, ER>(block, rhs),
+        PlaneTile::Cmma(_) | PlaneTile::Mma(_) | PlaneTile::Wgmma(_) => {
+            panic!("mma: a register block contracts a register block it holds, or memory")
         }
     }
 }
 
-/// [`PlaneTile::mma`] into a cmma fragment.
+/// [`plane_tile_mma`] into a cmma fragment.
 #[cube]
 fn cmma_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     d: &mut CmmaData,
@@ -521,7 +537,7 @@ fn manual_mma_depth(d: &MmaData, lhs: &Tile, #[comptime] out: &Space) -> comptim
     }
 }
 
-/// [`PlaneTile::mma`] into a manual-mma fragment.
+/// [`plane_tile_mma`] into a manual-mma fragment.
 ///
 /// The manual-mma instruction reads registers, where a scaled factor cannot land, unless the
 /// device's block-scaled instruction takes the scales beside the values, or a fragment deeper
@@ -585,7 +601,7 @@ fn refuse_factor_for_mma_where(factor: &Tile, #[comptime] refuses: bool) {
     }
 }
 
-/// [`PlaneTile::mma`] into a plane group's MMA accumulator.
+/// [`plane_tile_mma`] into a plane group's MMA accumulator.
 #[cube]
 fn wgmma_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     d: &mut WgmmaData,
@@ -598,7 +614,7 @@ fn wgmma_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     d.mma::<E, EL, ER>(lhs, rhs, out)
 }
 
-/// [`PlaneTile::mma`] into a register block, from factors it does not hold.
+/// [`plane_tile_mma`] into a register block, from factors it does not hold.
 #[cube]
 fn registers_mma_from_memory<E: Numeric, EL: Numeric, ER: Numeric>(
     d: &mut RegisterData,

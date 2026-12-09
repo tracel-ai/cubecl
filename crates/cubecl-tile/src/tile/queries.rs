@@ -433,7 +433,7 @@ pub fn rhs_keys(this: &Tile) -> comptime_type!(KeyOrder) {
 fn rhs_reorders(this: &Tile) -> comptime_type!(bool) {
     let define!(Held) = this.element();
     match &this.kind() {
-        TileKind::PlanePartition(partition) => partition.at(0usize, 0usize).reorders_as_a::<Held>(),
+        TileKind::PlanePartition(partition) => partition.reorders_as_a::<Held>(),
         TileKind::PlaneTile(tile) => tile.reorders_as_a::<Held>(),
         TileKind::Memory(_)
         | TileKind::Procedural(_)

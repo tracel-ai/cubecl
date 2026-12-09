@@ -2,7 +2,6 @@
 
 use crate::algebra::constant::{Integer, IntegerExpand};
 use crate::tile::kind::base::TileKindExpand;
-use crate::tile::kind::plane::base::PlaneTileExpand;
 use crate::tile::kind::plane::cells::laid_out;
 use crate::tile::kind::plane::cells::store_cells;
 use crate::tile::kind::plane::mma::lane_runs::{
@@ -32,7 +31,6 @@ use crate::tile::cell_scales::{CellScales, HeldCell};
 use crate::tile::kind::base::TileKind;
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::memory::view::matrix::MatrixView;
-use crate::tile::kind::plane::base::PlaneTile;
 use crate::tile::kind::plane::load_matrix::{
     LDMATRIX_ROW_BYTES, PairAxis, along_k, col_major, load_ldmatrix, load_ldmatrix_b8_pair,
     load_ldmatrix_pair, window_cell, window_view,
@@ -156,7 +154,7 @@ impl MmaData {
     }
 
     /// `self += lhs · rhs`, `k` deep: the leaf this accumulator was opened at, or the run of
-    /// accumulators its left factor holds ([`PlaneTile::mma`]), its fragments loaded out of
+    /// accumulators its left factor holds ([`plane_tile_mma`](crate::ops::matmul::base::plane_tile_mma)), its fragments loaded out of
     /// shared memory as `fragments` says.
     pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
         &mut self,
@@ -1769,7 +1767,7 @@ fn held_cell<A: Numeric, B: Numeric, CD: Numeric>(
 /// - Each accumulator is one instruction deep: `spec`'s `k` is its instruction's depth.
 #[cube]
 pub fn accumulators_as_a<L: Numeric>(
-    accs: &Sequence<PlaneTile>,
+    accs: &Sequence<MmaData>,
     #[comptime] spec: MmaFragmentSpec,
 ) -> MmaData {
     let target = comptime::target_properties().comptime();
@@ -1787,21 +1785,16 @@ pub fn accumulators_as_a<L: Numeric>(
 /// Accumulator `j` of `accs`, the registers [`accumulators_as_a`] rereads.
 #[cube]
 fn accumulator_at<L: Numeric>(
-    accs: &Sequence<PlaneTile>,
+    accs: &Sequence<MmaData>,
     #[comptime] j: usize,
 ) -> &Array<Vector<L, NA>> {
-    match accs.index(j) {
-        PlaneTile::Mma(data) => match &data.fragment {
-            MmaFragment::Acc(acc) => acc.at::<L>(),
-            MmaFragment::Lhs(_)
-            | MmaFragment::Rhs(_)
-            | MmaFragment::LhsBlockScaled(..)
-            | MmaFragment::RhsBlockScaled(..) => {
-                panic!("accumulators_as_a: only an accumulator is reread as the A operand")
-            }
-        },
-        PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-            panic!("accumulators_as_a: only a manual-mma accumulator is reread as an operand")
+    match &accs.index(j).fragment {
+        MmaFragment::Acc(acc) => acc.at::<L>(),
+        MmaFragment::Lhs(_)
+        | MmaFragment::Rhs(_)
+        | MmaFragment::LhsBlockScaled(..)
+        | MmaFragment::RhsBlockScaled(..) => {
+            panic!("accumulators_as_a: only an accumulator is reread as the A operand")
         }
     }
 }
@@ -1809,7 +1802,7 @@ fn accumulator_at<L: Numeric>(
 /// [`accumulators_as_a`] where a lane holds its accumulators' cells as it holds them of the `A`.
 #[cube]
 fn accumulators_held_as_a<L: Numeric>(
-    accs: &Sequence<PlaneTile>,
+    accs: &Sequence<MmaData>,
     #[comptime] spec: MmaFragmentSpec,
 ) -> MmaData {
     let MmaShape { m, n, k } = spec.shape;
@@ -1896,7 +1889,7 @@ fn accumulators_held_as_a<L: Numeric>(
 /// half a plane away and keeps the one it gets for the other parity.
 #[cube]
 fn accumulators_across_halves_as_a<L: Numeric>(
-    accs: &Sequence<PlaneTile>,
+    accs: &Sequence<MmaData>,
     #[comptime] spec: MmaFragmentSpec,
     #[comptime] lanes: u32,
 ) -> MmaData {
@@ -2174,11 +2167,11 @@ mod tests {
             }
             cells[i] = vector;
         }
-        let mut run = Sequence::<PlaneTile>::new();
-        run.push(PlaneTile::new_Mma(MmaData {
+        let mut run = Sequence::<MmaData>::new();
+        run.push(MmaData {
             fragment: MmaFragment::new_Acc(Raw::<Registers<NA>>::of::<half::f16>(cells)),
             spec,
-        }));
+        });
         let a = accumulators_as_a::<half::f16>(&run, spec);
         let a_regs = def.vectors_per_lane(MatrixIdent::A);
         let a_width = def.vector_size(MatrixIdent::A);
