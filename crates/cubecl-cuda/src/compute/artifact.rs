@@ -102,14 +102,14 @@ pub struct Assembled {
 }
 
 /// The most registers a unit addresses on every architecture.
-const MOST_UNIT_REGISTERS: u64 = 255;
+const MOST_UNIT_REGISTER_COUNT: u64 = 255;
 /// The registers a block may take, on every architecture since `sm_50` but the Tegra `sm_53` and
 /// `sm_62`, whose smaller file makes a spill there go unreported rather than invented.
-const BLOCK_REGISTERS: u64 = 64 * 1024;
+const BLOCK_REGISTER_COUNT: u64 = 64 * 1024;
 /// The registers a unit is given at a time: a warp's 256.
-const UNIT_REGISTER_STEP: u64 = 8;
+const UNIT_REGISTER_STEP_COUNT: u64 = 8;
 /// The units of a warp, which registers are given to whole.
-const WARP_UNITS: u64 = 32;
+const WARP_UNIT_COUNT: u64 = 32;
 
 /// What the assembler's verbose `log` reports of the spills of the functions it assembled, for
 /// `ptx`: the spill stores summed over the functions, and the largest stack frame. `None` when no
@@ -118,7 +118,8 @@ const WARP_UNITS: u64 = 32;
 /// ptxas writes `N bytes stack frame, N bytes spill stores, N bytes spill loads`. The driver's
 /// own assembler writes `used N registers, used N barriers, N stack, ...`, which does not tell
 /// spills from local arrays: its stack counts as spill stores where the registers reach the most
-/// the launch bound allows, since only then does the assembler spill.
+/// the launch bound allows, since only then does the assembler spill. At that cap a local array
+/// counts as spilled too, the one case this format cannot tell apart.
 fn report_in_assembler_log(log: &str, ptx: &str) -> Option<SpillReport> {
     let cap = register_cap(ptx);
     log.lines()
@@ -134,42 +135,44 @@ fn report_in_assembler_log(log: &str, ptx: &str) -> Option<SpillReport> {
 /// One function's report in ptxas's format.
 fn ptxas_report(line: &str) -> Option<SpillReport> {
     Some(SpillReport {
-        spill_store_bytes: bytes_before(line, "bytes spill stores")?,
-        scratch_bytes: bytes_before(line, "bytes stack frame").unwrap_or(0),
+        spill_store_bytes: number_before(line, "bytes spill stores")?,
+        scratch_bytes: number_before(line, "bytes stack frame").unwrap_or(0),
     })
 }
 
 /// One function's report in the driver's format, its registers capped at `cap`.
 fn driver_report(line: &str, cap: u64) -> Option<SpillReport> {
-    let registers = bytes_before(line, "registers,")?;
+    let registers = number_before(line, "registers,")?;
     let stack = line
         .split(',')
         .find_map(|field| field.trim().strip_suffix(" stack")?.parse().ok())?;
-    let capped = registers + UNIT_REGISTER_STEP > cap;
+    let capped = registers >= cap;
     Some(SpillReport {
         spill_store_bytes: if capped { stack } else { 0 },
         scratch_bytes: stack,
     })
 }
 
-/// The most registers a unit of `ptx`'s kernel may use: what its launch bound, `.maxntid`, leaves
-/// each unit of the block's registers, given a step at a time.
+/// The most registers a unit of `ptx`'s kernel may use: what its launch bound leaves each unit
+/// of the block's registers, given a step at a time. The C++ backend states the bound as
+/// `.maxntid`, the LLVM backend as `.reqntid`.
 fn register_cap(ptx: &str) -> u64 {
     let units = ptx.lines().find_map(|line| {
-        let dims = line.trim().strip_prefix(".maxntid")?;
+        let line = line.trim();
+        let dims = (line.strip_prefix(".maxntid")).or_else(|| line.strip_prefix(".reqntid"))?;
         dims.split(',')
             .map(|dim| dim.trim().parse::<u64>().ok())
             .product::<Option<u64>>()
     });
     units
         .filter(|&units| units > 0)
-        .map_or(MOST_UNIT_REGISTERS, unit_share_of_block)
+        .map_or(MOST_UNIT_REGISTER_COUNT, unit_share_of_block)
 }
 
 /// The registers each of `units` units is given of the block's, a step at a time.
 fn unit_share_of_block(units: u64) -> u64 {
-    let per_unit = BLOCK_REGISTERS / units.next_multiple_of(WARP_UNITS);
-    (per_unit - per_unit % UNIT_REGISTER_STEP).min(MOST_UNIT_REGISTERS)
+    let per_unit = BLOCK_REGISTER_COUNT / units.next_multiple_of(WARP_UNIT_COUNT);
+    (per_unit - per_unit % UNIT_REGISTER_STEP_COUNT).min(MOST_UNIT_REGISTER_COUNT)
 }
 
 /// Warns, once a process, that the assembler's `log` reports no spill, when the configuration
@@ -194,7 +197,7 @@ fn warn_on_unreported_spills(log: &str) {
 }
 
 /// The number written right before `label` in `line`.
-fn bytes_before(line: &str, label: &str) -> Option<u64> {
+fn number_before(line: &str, label: &str) -> Option<u64> {
     let before = &line[..line.find(label)?];
     before.split_whitespace().next_back()?.parse().ok()
 }
@@ -614,8 +617,33 @@ mod tests {
     fn a_kernel_without_a_launch_bound_takes_every_register() {
         assert_eq!(
             register_cap(".visible .entry kernel()\n{"),
-            MOST_UNIT_REGISTERS
+            MOST_UNIT_REGISTER_COUNT
         );
+        assert_eq!(register_cap(".maxntid 0, 1, 1"), MOST_UNIT_REGISTER_COUNT);
+    }
+
+    /// The LLVM backend states its launch bound as `.reqntid`.
+    #[test]
+    fn a_required_launch_bound_caps_the_registers_too() {
+        assert_eq!(register_cap(".reqntid 1024, 1, 1"), 64);
+    }
+
+    /// Registers are given to whole warps, a step at a time: 300 units take ten warps' share.
+    #[test]
+    fn a_unit_share_counts_whole_warps_and_whole_steps() {
+        assert_eq!(unit_share_of_block(300), 200);
+    }
+
+    /// One step below the cap, a stack is a local array, not a spill.
+    #[test]
+    fn a_driver_log_one_step_below_the_cap_does_not_spill() {
+        let ptx = ".maxntid 512, 1, 1";
+        let log = "info    : used 120 registers, used 1 barriers, 32 stack, 0 bytes smem, \
+                   368 bytes cmem[0], 0 bytes lmem";
+
+        let report = report_in_assembler_log(log, ptx).expect("the log reports the stack");
+
+        assert!(!report.spills());
     }
 
     #[test]
