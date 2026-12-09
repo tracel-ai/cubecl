@@ -134,7 +134,7 @@ impl<'a, S: ScopedWriter> ExecuteScope<'a, S> {
         reads: impl Iterator<Item = &'b BufferBinding>,
         written: Vec<BufferBinding>,
     ) -> Self {
-        let opened = open(server, kernel, stream, reads, written);
+        let opened = Self::open(server, kernel, stream, reads, written);
         Self {
             server,
             stream,
@@ -153,7 +153,7 @@ impl<'a, S: ScopedWriter> ExecuteScope<'a, S> {
             Opened::Entered {
                 provisional,
                 written,
-            } => settle(self.server, self.stream, provisional, written, body),
+            } => Self::settle(self.server, self.stream, provisional, written, body),
             Opened::Skipped(error) => ScopedOutcome::Skipped(error),
         }
     }
@@ -169,7 +169,7 @@ impl<S: ScopedWriter> ExecuteScope<'_, S> {
         written: Vec<BufferBinding>,
         error: &ServerError,
     ) {
-        doom_window(server, stream, error);
+        Self::doom_window(server, stream, error);
         server.on_failure(stream, error);
         server
             .write_streams()
@@ -178,71 +178,74 @@ impl<S: ScopedWriter> ExecuteScope<'_, S> {
     }
 }
 
-/// Enter a scope over `written`, or skip it when an input of `reads` carries a failure.
-fn open<'b, S: ScopedWriter>(
-    server: &mut S,
-    kernel: KernelId,
-    stream: StreamId,
-    reads: impl Iterator<Item = &'b BufferBinding>,
-    written: Vec<BufferBinding>,
-) -> Opened {
-    let tainter = server.write_streams().lend_tainter();
-    let Some(found) = tainter.read_failure(reads) else {
-        let provisional = tainter.enter_write(&written);
-        return Opened::Entered {
+impl<S: ScopedWriter> ExecuteScope<'_, S> {
+    /// Enter a scope over `written`, or skip it when an input of `reads` carries a failure.
+    fn open<'b>(
+        server: &mut S,
+        kernel: KernelId,
+        stream: StreamId,
+        reads: impl Iterator<Item = &'b BufferBinding>,
+        written: Vec<BufferBinding>,
+    ) -> Opened {
+        let tainter = server.write_streams().lend_tainter();
+        let Some(found) = tainter.read_failure(reads) else {
+            let provisional = tainter.enter_write(&written);
+            return Opened::Entered {
+                provisional,
+                written,
+            };
+        };
+        server.on_failure(stream, &found.error);
+        Self::doom_window(server, stream, &found.error);
+        server
+            .write_streams()
+            .lend_tainter()
+            .propagate(&found, kernel, written);
+        Opened::Skipped(found.error)
+    }
+
+    /// Run `body` in an entered scope and settle its write set.
+    fn settle<R>(
+        server: &mut S,
+        stream: StreamId,
+        provisional: Option<FailureId>,
+        written: Vec<BufferBinding>,
+        body: impl FnOnce(&mut S) -> Result<R, ServerError>,
+    ) -> ScopedOutcome<R> {
+        let result = body(server);
+        // The window hears the exit before the claim settles: what the graph writes is what a
+        // scope inside it wrote. Both are no-ops outside a window.
+        match result.as_ref() {
+            Ok(_) => Self::record_in_window(server, stream, &written),
+            Err(error) => Self::doom_window(server, stream, error),
+        }
+        server.write_streams().lend_tainter().exit_write(
             provisional,
             written,
-        };
-    };
-    server.on_failure(stream, &found.error);
-    doom_window(server, stream, &found.error);
-    server
-        .write_streams()
-        .lend_tainter()
-        .propagate(&found, kernel, written);
-    Opened::Skipped(found.error)
-}
-
-/// Run `body` in an entered scope and settle its write set.
-fn settle<S: ScopedWriter, R>(
-    server: &mut S,
-    stream: StreamId,
-    provisional: Option<FailureId>,
-    written: Vec<BufferBinding>,
-    body: impl FnOnce(&mut S) -> Result<R, ServerError>,
-) -> ScopedOutcome<R> {
-    let result = body(server);
-    // The window hears the exit before the claim settles: what the graph writes is what a
-    // scope inside it wrote. Both are no-ops outside a window.
-    match result.as_ref() {
-        Ok(_) => record_in_window(server, stream, &written),
-        Err(error) => doom_window(server, stream, error),
+            result.as_ref().err(),
+        );
+        result.map_or_else(
+            |error| {
+                server.on_failure(stream, &error);
+                ScopedOutcome::Failed(error)
+            },
+            ScopedOutcome::Executed,
+        )
     }
-    server
-        .write_streams()
-        .lend_tainter()
-        .exit_write(provisional, written, result.as_ref().err());
-    result.map_or_else(
-        |error| {
-            server.on_failure(stream, &error);
-            ScopedOutcome::Failed(error)
-        },
-        ScopedOutcome::Executed,
-    )
-}
 
-/// Hand a recording window on `stream` the write set of work that exited clean.
-fn record_in_window<S: ScopedWriter>(server: &mut S, stream: StreamId, written: &[BufferBinding]) {
-    if let Some(capture) = server.capturing(stream) {
-        capture.record(written.iter().cloned());
+    /// Hand a recording window on `stream` the write set of work that exited clean.
+    fn record_in_window(server: &mut S, stream: StreamId, written: &[BufferBinding]) {
+        if let Some(capture) = server.capturing(stream) {
+            capture.record(written.iter().cloned());
+        }
     }
-}
 
-/// Doom a recording window on `stream`: work inside it failed with `error` or was skipped, so
-/// the recording is missing an operation and must not seal.
-fn doom_window<S: ScopedWriter>(server: &mut S, stream: StreamId, error: &ServerError) {
-    if let Some(capture) = server.capturing(stream) {
-        capture.fail(error.clone());
+    /// Doom a recording window on `stream`: work inside it failed with `error` or was skipped, so
+    /// the recording is missing an operation and must not seal.
+    fn doom_window(server: &mut S, stream: StreamId, error: &ServerError) {
+        if let Some(capture) = server.capturing(stream) {
+            capture.fail(error.clone());
+        }
     }
 }
 

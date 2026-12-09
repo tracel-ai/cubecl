@@ -15,6 +15,7 @@ use std::sync::Arc;
 ///
 /// # Assumptions
 ///
+/// - `max_stream_count` is nonzero.
 /// - Every write to a buffer is enqueued on its owner no later than the resolution its bind
 ///   cursor names.
 ///
@@ -43,7 +44,7 @@ impl<B: EventStreamSyncer> MultiStream<B> {
     ///
     /// # Panics
     ///
-    /// When `max_stream_count` is zero.
+    /// When `max_stream_count` is zero, against the Assumption that it is nonzero.
     pub fn new(logger: Arc<ServerLogger>, backend: B, max_stream_count: u8) -> Self {
         let pool = StreamPool::new(EventStreamCreator::new(backend), max_stream_count, 1);
         Self {

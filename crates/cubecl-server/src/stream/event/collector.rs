@@ -6,11 +6,11 @@ use std::sync::mpsc::SyncSender;
 
 /// Memory another stream's work still reads, released once `event` is reached.
 #[derive(Debug)]
-pub struct GcTask<B: EventStreamSyncer> {
+pub struct GcTask<E> {
     /// The bindings kept alive until then.
     pub pinned: SharedMemoryBindings,
     /// Reached once the work that reads them is done.
-    pub event: B::Event,
+    pub event: E,
 }
 
 /// The thread that waits each [`GcTask`]'s event and then releases what it holds, joined when
@@ -19,17 +19,16 @@ pub struct GcTask<B: EventStreamSyncer> {
 /// Joined, not detached: its waits and releases call into the device's runtime, so it is done
 /// before the streams that fed it are, rather than racing whatever tears that runtime down after
 /// them, as a process exiting does.
-#[derive(Debug)]
 pub struct GarbageCollector<B: EventStreamSyncer> {
     /// `None` once dropped, which ends the thread's loop.
-    sender: Option<SyncSender<GcTask<B>>>,
+    sender: Option<SyncSender<GcTask<B::Event>>>,
     thread: Option<cubecl_environment::thread::JoinHandle<()>>,
 }
 
 impl<B: EventStreamSyncer> GarbageCollector<B> {
     /// A collector with its thread started.
     pub fn new() -> Self {
-        let (sender, recv) = std::sync::mpsc::sync_channel::<GcTask<B>>(8);
+        let (sender, recv) = std::sync::mpsc::sync_channel::<GcTask<B::Event>>(8);
         let thread = cubecl_environment::thread::spawn(move || {
             while let Ok(task) = recv.recv() {
                 match B::sync_host(task.event) {
@@ -91,12 +90,18 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
 }
 
 impl<B: EventStreamSyncer> GarbageCollector<B> {
-    fn collect(&self, task: GcTask<B>) {
+    fn collect(&self, task: GcTask<B::Event>) {
         self.sender
             .as_ref()
             .expect("the sender should live until the collector is dropped")
             .send(task)
             .expect("the collector's thread should live until the collector is dropped");
+    }
+}
+
+impl<B: EventStreamSyncer> core::fmt::Debug for GarbageCollector<B> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GarbageCollector").finish_non_exhaustive()
     }
 }
 

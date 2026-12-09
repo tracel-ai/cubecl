@@ -428,12 +428,12 @@ pub trait CollectiveServer: ScopedWriter {
         written.push(handle.to_binding());
         // Every failure from here leaves the destination holding whatever it held, so a read of
         // it has to fail on that rather than take those bytes for a result.
-        let landing = match land(self, handle, stream_id, device_id_src, timing) {
+        let landing = match self.land(handle, stream_id, device_id_src, timing) {
             Ok(landing) => landing,
-            Err(error) => return Err(fail_landing(self, stream_id, written, error)),
+            Err(error) => return Err(self.fail_landing(stream_id, written, error)),
         };
         ExecuteScope::over(self, stream_id, written)
-            .execute(|server| receive(server, landing, outcome))
+            .execute(|server| server.receive(landing, outcome))
             .into_result()
     }
 }
@@ -605,105 +605,117 @@ fn post_send<S: CollectiveServer>(
     Ok(())
 }
 
-/// Settle `written`, the destination of a receive that failed with `error` before it landed, and
-/// answer `error`. A destination the receive never reserved has no slice to carry the failure, so
-/// the failure is recorded as the reason it was never allocated.
-fn fail_landing<S: CollectiveServer>(
-    server: &mut S,
-    stream_id: StreamId,
-    written: Vec<BufferBinding>,
-    error: ServerError,
-) -> ServerError {
-    let unallocated = written
-        .iter()
-        .filter(|binding| !binding.memory.descriptor().is_allocated());
-    for binding in unallocated {
-        server
-            .streams()
-            .fail_unallocated(&binding.memory, error.clone());
+/// The steps of a collective receive, which every collective server takes.
+trait Receiver: CollectiveServer {
+    /// Settle `written`, the destination of a receive that failed with `error` before it landed, and
+    /// answer `error`. A destination the receive never reserved has no slice to carry the failure, so
+    /// the failure is recorded as the reason it was never allocated.
+    fn fail_landing(
+        &mut self,
+        stream_id: StreamId,
+        written: Vec<BufferBinding>,
+        error: ServerError,
+    ) -> ServerError {
+        let unallocated = written
+            .iter()
+            .filter(|binding| !binding.memory.descriptor().is_allocated());
+        for binding in unallocated {
+            self.streams()
+                .fail_unallocated(&binding.memory, error.clone());
+        }
+        self.fail_writing(stream_id, written, error.clone());
+        error
     }
-    server.fail_writing(stream_id, written, error.clone());
-    error
+
+    /// Where a receive from `device_id_src` lands: the pair's transfers joined, and the memory of
+    /// `handle` reserved on `stream_id`.
+    ///
+    /// Joined before anything that can fail or relocate: on a pair's first transfer the peer's
+    /// thread waits in its own join until this one arrives.
+    fn land(
+        &mut self,
+        handle: Handle,
+        stream_id: StreamId,
+        device_id_src: DeviceId,
+        timing: Option<CommunicationTiming>,
+    ) -> Result<LandingOf<Self>, ServerError> {
+        let comm = *self.collectives().transfers_with(device_id_src)?;
+        let devices = pair(self.device_id(), device_id_src);
+        let peer = self.collectives().peer_rank(&devices)?;
+        let size = handle.size_in_used();
+        let marks = CommunicationMarks::new(self, timing);
+
+        // A command on the destination self reserves the memory the incoming data lands in. The
+        // task's handle goes to the pool rather than a clone of it, as `initialize_memory`'s does.
+        let mut command = self.command(stream_id, [].into_iter())?;
+        let destination = handle.to_binding();
+        command.allocate(handle.size(), handle.memory)?;
+        let resource = command.resource(destination)?;
+        let marks = marks.unless_capturing(command.stream());
+        let stream = command.stream().signal();
+        Ok(Landing {
+            comm,
+            peer,
+            size,
+            resource,
+            marks,
+            stream,
+        })
+    }
+
+    /// Receive into `landing` what its peer sends.
+    fn receive(
+        &mut self,
+        landing: LandingOf<Self>,
+        outcome: SendOutcome,
+    ) -> Result<(), ServerError> {
+        let Landing {
+            comm,
+            peer,
+            size,
+            resource,
+            mut marks,
+            stream,
+        } = landing;
+        // After the reservation, so a refusal has memory to taint. A send that refused posts nothing,
+        // and a recv posted without it would wait forever.
+        outcome.wait()?;
+
+        // Compute work queued before the reservation may still use its memory, and compute work
+        // queued after it reads what arrives.
+        let transfers = self.transfer_stream();
+        marks.hand_over(transfers, stream)?;
+        let bytes = Self::Driver::elements(BYTES, size)?;
+        Self::Driver::recv(&comm, &resource, bytes, peer, transfers)?;
+        marks.ended(transfers, stream, ComputeWait::Now)
+    }
 }
 
-/// Where a receive from `device_id_src` lands: the pair's transfers joined, and the memory of
-/// `handle` reserved on `stream_id`.
-///
-/// Joined before anything that can fail or relocate: on a pair's first transfer the peer's
-/// thread waits in its own join until this one arrives.
-fn land<S: CollectiveServer>(
-    server: &mut S,
-    handle: Handle,
-    stream_id: StreamId,
-    device_id_src: DeviceId,
-    timing: Option<CommunicationTiming>,
-) -> Result<Landing<S>, ServerError> {
-    let comm = *server.collectives().transfers_with(device_id_src)?;
-    let devices = pair(server.device_id(), device_id_src);
-    let peer = server.collectives().peer_rank(&devices)?;
-    let size = handle.size_in_used();
-    let marks = CommunicationMarks::new(server, timing);
-
-    // A command on the destination server reserves the memory the incoming data lands in. The
-    // task's handle goes to the pool rather than a clone of it, as `initialize_memory`'s does.
-    let mut command = server.command(stream_id, [].into_iter())?;
-    let destination = handle.to_binding();
-    command.allocate(handle.size(), handle.memory)?;
-    let resource = command.resource(destination)?;
-    let marks = marks.unless_capturing(command.stream());
-    let stream = command.stream().signal();
-    Ok(Landing {
-        comm,
-        peer,
-        size,
-        resource,
-        marks,
-        stream,
-    })
-}
-
-/// Receive into `landing` what its peer sends.
-fn receive<S: CollectiveServer>(
-    server: &mut S,
-    landing: Landing<S>,
-    outcome: SendOutcome,
-) -> Result<(), ServerError> {
-    let Landing {
-        comm,
-        peer,
-        size,
-        resource,
-        mut marks,
-        stream,
-    } = landing;
-    // After the reservation, so a refusal has memory to taint. A send that refused posts nothing,
-    // and a recv posted without it would wait forever.
-    outcome.wait()?;
-
-    // Compute work queued before the reservation may still use its memory, and compute work
-    // queued after it reads what arrives.
-    let transfers = server.transfer_stream();
-    marks.hand_over(transfers, stream)?;
-    let bytes = S::Driver::elements(BYTES, size)?;
-    S::Driver::recv(&comm, &resource, bytes, peer, transfers)?;
-    marks.ended(transfers, stream, ComputeWait::Now)
-}
+impl<S: CollectiveServer> Receiver for S {}
 
 /// Where a receive lands, once its pair's transfers joined and its memory is reserved.
-struct Landing<S: CollectiveServer> {
+struct Landing<Comm, Resource, Marks, Signal> {
     /// The pair's transfer communicator.
-    comm: <S::Driver as CollectiveDriver>::Communicator,
+    pub comm: Comm,
     /// The sender's rank in the pair.
-    peer: usize,
+    pub peer: usize,
     /// How many bytes arrive.
-    size: u64,
+    pub size: u64,
     /// The memory they land in.
-    resource: DeviceResource<S::Driver>,
+    pub resource: Resource,
     /// What times the receive.
-    marks: CommunicationMarks<S>,
+    pub marks: Marks,
     /// The compute stream the destination was reserved on.
-    stream: StreamSignal<S::Driver>,
+    pub stream: Signal,
 }
+
+/// The [`Landing`] of a receive on the server `S`.
+type LandingOf<S> = Landing<
+    <<S as CollectiveServer>::Driver as CollectiveDriver>::Communicator,
+    DeviceResource<<S as CollectiveServer>::Driver>,
+    CommunicationMarks<S>,
+    StreamSignal<<S as CollectiveServer>::Driver>,
+>;
 
 /// The marks that time one communication part on its own stream and a compute stream's wait on
 /// it, as a [`CommunicationTiming`] asks for them.

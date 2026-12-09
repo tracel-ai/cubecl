@@ -14,6 +14,7 @@ use cubecl_environment::stream::StreamId;
 ///
 /// # Assumptions
 ///
+/// - `max_stream_count` is nonzero.
 /// - A task registered with the streams of every buffer it binds, as
 ///   [`streams_to_align`](Self::streams_to_align) names them, and every buffer it writes.
 ///
@@ -55,7 +56,7 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
     ///
     /// # Panics
     ///
-    /// When `options.max_stream_count` is zero.
+    /// When `options.max_stream_count` is zero, against the Assumption that it is nonzero.
     pub fn new(
         logger: Arc<ServerLogger>,
         backend: B,

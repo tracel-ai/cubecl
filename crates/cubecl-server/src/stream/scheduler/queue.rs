@@ -17,9 +17,9 @@ pub struct ForeignWrite {
 }
 
 /// One stream's tasks, as the scheduler runs them.
-pub struct Schedule<B: TaskEnqueuer> {
+pub struct Schedule<T> {
     /// The tasks. Arrival usage: drained in order, or reversed and popped in order.
-    pub tasks: Vec<B::Task>,
+    pub tasks: Vec<T>,
     /// The slot of the stream that queued them.
     pub slot: usize,
 }
@@ -46,7 +46,7 @@ pub struct Scheduler<B: TaskEnqueuer> {
     slots: Vec<usize>,
     /// The schedule of each slot about to execute. Scratch usage: filled and drained within
     /// one execution.
-    schedules: Vec<Schedule<B>>,
+    schedules: Vec<Schedule<B::Task>>,
     /// Emptied task lists, kept to take the next execution's tasks. Arrival usage: popped per
     /// schedule, pushed back once it ran.
     spare_tasks: Vec<Vec<B::Task>>,

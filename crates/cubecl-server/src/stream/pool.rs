@@ -57,10 +57,7 @@ impl<F: StreamCreator> StreamPool<F> {
     /// One id per created regular slot, `StreamId { value: slot }`, which folds back onto that
     /// slot.
     pub fn stream_ids(&self) -> impl Iterator<Item = StreamId> + '_ {
-        self.streams[..self.max_stream_count]
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, stream)| stream.as_ref().map(|_| StreamId { value: slot as u64 }))
+        created_slot_ids(&self.streams[..self.max_stream_count])
     }
 
     /// The slot `id` folds onto.
@@ -140,6 +137,14 @@ impl<F: StreamCreator> StreamPool<F> {
             empty => Ok(empty.insert(self.factory.create()?)),
         }
     }
+}
+
+/// `StreamId { value: slot }` for every slot of `streams` whose stream was created.
+fn created_slot_ids<S>(streams: &[Option<S>]) -> impl Iterator<Item = StreamId> + '_ {
+    streams
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, stream)| stream.as_ref().map(|_| StreamId { value: slot as u64 }))
 }
 
 #[cfg(test)]

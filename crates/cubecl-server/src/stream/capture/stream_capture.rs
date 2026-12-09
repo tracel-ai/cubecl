@@ -4,10 +4,12 @@
 
 use super::allocation_planner::{AllocationPlanner, Divergence, Placement, PlanOrigin};
 use crate::memory_management::{
-    AllocationKind, ManagedMemoryBinding, MemoryLocation, PageUpdate, SharedMemoryBindings,
+    AllocationKind, ManagedMemoryBinding, ManagedMemoryId, MemoryLocation, PageUpdate,
+    SharedMemoryBindings,
 };
 use crate::metadata_cache::CacheMode;
 use crate::server::{BufferBinding, ServerError, WeakBufferBinding};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use cubecl_common::bytes::Bytes;
 use cubecl_environment::stream::StreamId;
@@ -43,12 +45,12 @@ pub struct StreamCapture {
     state: StreamCaptureState,
     /// What the recorded launches write, kept without holding their memory: a held binding keeps
     /// its slice from being reused, and the recording has to reuse memory exactly as the
-    /// planning run did. Arrival usage: pushed per recorded launch, drained as the window
-    /// closes.
-    recorded: Vec<WeakBufferBinding>,
-    /// The pages the recorded launches were given memory on. Arrival usage: pushed per touch,
-    /// drained as the window closes.
-    touched: Vec<TouchedPage>,
+    /// planning run did. Keyed usage, by claim key, so each claim is named once, then Ordered
+    /// usage: popped in key order as the window closes.
+    recorded: BTreeMap<ClaimKey, WeakBufferBinding>,
+    /// The pages the recorded launches were given memory on. Membership usage, so each page is
+    /// named once, then Ordered usage: popped in order as the window closes.
+    touched: BTreeSet<TouchedPage>,
     /// What planning the work found, and the plan the recorded run follows.
     planner: AllocationPlanner,
     /// The memory the recorded run placed as outputs, held for the graph it seals into: every
@@ -84,8 +86,8 @@ impl StreamCapture {
     pub fn new(device: &DeviceCaptures) -> Self {
         Self {
             state: device.stream(),
-            recorded: Vec::new(),
-            touched: Vec::new(),
+            recorded: BTreeMap::new(),
+            touched: BTreeSet::new(),
             planner: AllocationPlanner::default(),
             retained_outputs: Vec::new(),
             failed: None,
@@ -107,8 +109,7 @@ impl StreamCapture {
         if !self.state.is_recording() {
             return;
         }
-        self.recorded
-            .extend(buffers.into_iter().map(|binding| binding.downgrade()));
+        record_claims(&mut self.recorded, buffers);
     }
 
     /// Remember that a launch was given the memory at `location`, owned by `stream`, when the
@@ -118,13 +119,12 @@ impl StreamCapture {
         if !self.state.is_recording() {
             return;
         }
-        self.touched.push(TouchedPage { stream, location });
+        self.touched.insert(TouchedPage { stream, location });
     }
 
     /// The pages the recording touched, each named once, drained as the window closes.
     pub fn drain_touched(&mut self) -> impl Iterator<Item = TouchedPage> + '_ {
-        deduplicate(&mut self.touched);
-        self.touched.drain(..)
+        core::iter::from_fn(|| self.touched.pop_first())
     }
 
     /// What this stream's reservations may do to the pages held.
@@ -313,7 +313,7 @@ impl StreamCapture {
     /// is range-exact: two tensors carved from one batched allocation are two claims. A buffer
     /// whose memory is gone by then is left out: nothing will read it again.
     pub fn take_recorded(&mut self) -> Vec<BufferBinding> {
-        deduplicated_claims(self.recorded.drain(..))
+        live_claims(&mut self.recorded)
     }
 
     /// Doom the recording: work inside the window failed or was skipped. The first failure
@@ -512,19 +512,28 @@ fn page_update_of(recording: bool, device_recording: bool) -> PageUpdate {
     }
 }
 
-/// Sort `touched` and name each page once.
-fn deduplicate(touched: &mut Vec<TouchedPage>) {
-    touched.sort_unstable();
-    touched.dedup();
+/// Note each binding of `buffers` in `recorded` unheld, each claim once.
+fn record_claims(
+    recorded: &mut BTreeMap<ClaimKey, WeakBufferBinding>,
+    buffers: impl IntoIterator<Item = BufferBinding>,
+) {
+    for binding in buffers {
+        recorded
+            .entry(binding.claim_key())
+            .or_insert_with(|| binding.downgrade());
+    }
 }
 
-/// The live bindings of `recorded`, each claim once.
-fn deduplicated_claims(recorded: impl Iterator<Item = WeakBufferBinding>) -> Vec<BufferBinding> {
-    let mut claims: Vec<BufferBinding> = recorded.filter_map(|binding| binding.upgrade()).collect();
-    claims.sort_unstable_by_key(|binding| binding.claim_key());
-    claims.dedup_by_key(|binding| binding.claim_key());
-    claims
+/// The bindings of `recorded` whose memory is still alive, in claim-key order, leaving it
+/// empty.
+fn live_claims(recorded: &mut BTreeMap<ClaimKey, WeakBufferBinding>) -> Vec<BufferBinding> {
+    core::iter::from_fn(|| recorded.pop_first())
+        .filter_map(|(_, binding)| binding.upgrade())
+        .collect()
 }
+
+/// What tells two claims of a recording apart: a binding's memory and byte range.
+type ClaimKey = (ManagedMemoryId, u64, u64);
 
 /// A page a recorded launch was given memory on.
 ///

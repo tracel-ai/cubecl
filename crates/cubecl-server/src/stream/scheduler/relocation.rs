@@ -10,6 +10,13 @@ use cubecl_environment::stream::StreamId;
 
 /// A scheduler's streams, relocating one stream's memory: every stream's queued tasks run and
 /// are flushed first, since a queued task holds the addresses its buffers resolved to.
+///
+/// # Guarantees
+///
+/// - Nothing moves while a stream of the device records: the need is `Recording` then, and a
+///   relocation does nothing.
+/// - Every stream's queued tasks run and every stream is flushed before a byte moves.
+/// - Asking what a relocation needs creates no stream.
 pub struct SchedulerRelocation<'a, B: TaskEnqueuer> {
     tainter: &'a mut PoolTainter<ScheduledStreamCreator<B>>,
     scheduler: &'a mut Scheduler<B>,
@@ -22,7 +29,7 @@ where
     B::Stream: StreamRelocator,
 {
     fn relocation_need(&mut self, scope: RelocationScope) -> RelocationNeed {
-        need_of(self.tainter.parts().0, self.stream_id, scope)
+        Self::need_of(self.tainter.parts().0, self.stream_id, scope)
     }
 
     fn relocate_memory(&mut self, scope: RelocationScope, reason: RelocationReason) {
@@ -34,7 +41,7 @@ where
         // the backend, which submits what it queued (and on the CPU, runs it); nothing is
         // issued until the relocation returns, since the scheduler stays borrowed for the call.
         let submitted = unsafe { StreamsSubmitted::new() };
-        relocate(self.tainter, self.stream_id, scope, reason, &submitted);
+        Self::relocate(self.tainter, self.stream_id, scope, reason, &submitted);
     }
 
     fn cleanup_memory(&mut self) {
@@ -86,81 +93,72 @@ impl<'a, B: TaskEnqueuer> SchedulerRelocation<'a, B> {
     }
 }
 
-/// What relocating `scope` needs: for the stream `stream_id`, its own need resolved against the
-/// bytes every stream's memory holds; for the device, every stream's need joined.
-fn need_of<B>(
-    pool: &StreamPool<ScheduledStreamCreator<B>>,
-    stream_id: StreamId,
-    scope: RelocationScope,
-) -> RelocationNeed
+impl<B> SchedulerRelocation<'_, B>
 where
     B: TaskEnqueuer,
     B::Stream: StreamRelocator,
 {
-    match scope {
-        RelocationScope::Stream => stream_need(pool, stream_id),
-        RelocationScope::Device => RelocationNeed::of_device(
-            pool.streams()
-                .map(|stream| stream.stream().relocation_state().need),
-        ),
+    /// What relocating `scope` needs: for the stream `stream_id`, its own need resolved against the
+    /// bytes every stream's memory holds; for the device, every stream's need joined.
+    fn need_of(
+        pool: &StreamPool<ScheduledStreamCreator<B>>,
+        stream_id: StreamId,
+        scope: RelocationScope,
+    ) -> RelocationNeed {
+        match scope {
+            RelocationScope::Stream => Self::stream_need(pool, stream_id),
+            RelocationScope::Device => RelocationNeed::of_device(
+                pool.streams()
+                    .map(|stream| stream.stream().relocation_state().need),
+            ),
+        }
     }
-}
 
-/// The need of `stream_id`'s memory, resolved against the bytes every stream's memory holds. A
-/// stream never created holds nothing to move: it needs nothing, unless a stream of the device
-/// records.
-fn stream_need<B>(
-    pool: &StreamPool<ScheduledStreamCreator<B>>,
-    stream_id: StreamId,
-) -> RelocationNeed
-where
-    B: TaskEnqueuer,
-    B::Stream: StreamRelocator,
-{
-    let Some(stream) = pool.get(&stream_id) else {
-        return uncreated_need(pool);
-    };
-    let need = stream.stream().relocation_state().need;
-    need.resolve(|| {
-        pool.streams()
-            .map(|stream| stream.stream().relocation_state().allocated_bytes)
-            .sum()
-    })
-}
+    /// The need of `stream_id`'s memory, resolved against the bytes every stream's memory holds. A
+    /// stream never created holds nothing to move: it needs nothing, unless a stream of the device
+    /// records.
+    fn stream_need(
+        pool: &StreamPool<ScheduledStreamCreator<B>>,
+        stream_id: StreamId,
+    ) -> RelocationNeed {
+        let Some(stream) = pool.get(&stream_id) else {
+            return Self::uncreated_need(pool);
+        };
+        let need = stream.stream().relocation_state().need;
+        need.resolve(|| {
+            pool.streams()
+                .map(|stream| stream.stream().relocation_state().allocated_bytes)
+                .sum()
+        })
+    }
 
-/// The need of a stream never created: [`Recording`](RelocationNeed::Recording) while a stream of
-/// the device records, since nothing may move then, and nothing otherwise.
-fn uncreated_need<B>(pool: &StreamPool<ScheduledStreamCreator<B>>) -> RelocationNeed
-where
-    B: TaskEnqueuer,
-    B::Stream: StreamRelocator,
-{
-    let recording = pool
-        .streams()
-        .any(|stream| stream.stream().relocation_state().need == RelocationNeed::Recording);
-    RelocationNeed::Nothing.while_recording(recording)
-}
+    /// The need of a stream never created: [`Recording`](RelocationNeed::Recording) while a stream of
+    /// the device records, since nothing may move then, and nothing otherwise.
+    fn uncreated_need(pool: &StreamPool<ScheduledStreamCreator<B>>) -> RelocationNeed {
+        let recording = pool
+            .streams()
+            .any(|stream| stream.stream().relocation_state().need == RelocationNeed::Recording);
+        RelocationNeed::Nothing.while_recording(recording)
+    }
 
-/// Move what `scope`'s memory holds on outdated pages, once every stream was flushed.
-fn relocate<B>(
-    tainter: &mut PoolTainter<ScheduledStreamCreator<B>>,
-    stream_id: StreamId,
-    scope: RelocationScope,
-    reason: RelocationReason,
-    submitted: &StreamsSubmitted,
-) where
-    B: TaskEnqueuer,
-    B::Stream: StreamRelocator,
-{
-    let (pool, graph, _) = tainter.parts_mut();
-    match scope {
-        RelocationScope::Stream => pool
-            .get_or_insert(&stream_id)
-            .stream_mut()
-            .relocate(reason, submitted, graph),
-        RelocationScope::Device => pool
-            .streams_mut()
-            .for_each(|stream| stream.stream_mut().relocate(reason, submitted, graph)),
+    /// Move what `scope`'s memory holds on outdated pages, once every stream was flushed.
+    fn relocate(
+        tainter: &mut PoolTainter<ScheduledStreamCreator<B>>,
+        stream_id: StreamId,
+        scope: RelocationScope,
+        reason: RelocationReason,
+        submitted: &StreamsSubmitted,
+    ) {
+        let (pool, graph, _) = tainter.parts_mut();
+        match scope {
+            RelocationScope::Stream => pool
+                .get_or_insert(&stream_id)
+                .stream_mut()
+                .relocate(reason, submitted, graph),
+            RelocationScope::Device => pool
+                .streams_mut()
+                .for_each(|stream| stream.stream_mut().relocate(reason, submitted, graph)),
+        }
     }
 }
 

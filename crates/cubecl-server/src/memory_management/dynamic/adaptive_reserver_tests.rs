@@ -351,22 +351,21 @@ fn a_graph_output_with_no_page_size_left_fails_rather_than_shares() {
     for step in 0..OUTPUT_COUNT_MAX {
         // Each output outgrows the pages the last one grew to, so it takes a page size of its own.
         let size = (3 + 2 * step) * MIB;
-        match reserve_kind(
+        let reserved = reserve_kind(
             &mut memory,
             size,
             PageUpdate::Allow,
             AllocationKind::GraphOutput,
-        ) {
-            Ok(output) => outputs.push(output),
-            Err(err) => {
-                assert!(
-                    matches!(err, IoError::PageSizesExhausted { .. }),
-                    "the output failed for another reason: {err}"
-                );
-                assert!(outputs.len() > 1, "the room ran out before it grew");
-                return;
-            }
-        }
+        );
+        let Err(err) = reserved.map(|output| outputs.push(output)) else {
+            continue;
+        };
+        assert!(
+            matches!(err, IoError::PageSizesExhausted { .. }),
+            "the output failed for another reason: {err}"
+        );
+        assert!(outputs.len() > 1, "the room ran out before it grew");
+        return;
     }
     panic!("{OUTPUT_COUNT_MAX} outputs never ran out of page sizes");
 }
