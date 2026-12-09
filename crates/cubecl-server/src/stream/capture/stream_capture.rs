@@ -12,9 +12,7 @@ use crate::server::{BufferBinding, ServerError, WeakBufferBinding};
 use alloc::vec::Vec;
 use cubecl_common::bytes::Bytes;
 use cubecl_environment::stream::StreamId;
-use cubecl_runtime::server::{CaptureStatus, DeviceCaptures, StreamCaptureState};
-
-pub use cubecl_runtime::server::CaptureEnd;
+use cubecl_runtime::server::{CaptureEnd, CaptureStatus, DeviceCaptures, StreamCaptureState};
 
 /// The graph capture of one pooled backend stream: where it sits in the
 /// lifecycle, and the memory its recorded launches were given.

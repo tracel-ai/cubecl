@@ -8,60 +8,11 @@
 //! caller; the surface a driver actually uses is
 //! [`FailureStore`](super::FailureStore).
 
-use crate::memory_management::{ErrorGraph, FailureId, ManagedMemoryId};
+use super::{StreamFactory, StreamMemory};
+use crate::memory_management::{ErrorGraph, FailureId};
 use crate::server::{BufferBinding, ServerError};
 use alloc::vec::Vec;
 use cubecl_environment::stream::StreamId;
-
-/// What a launch's read-set check found: the failure claiming an input, the
-/// input it claims, and the error — everything the skip needs to record and
-/// a capture needs to fail with.
-pub struct ReadFailure {
-    /// The failure claiming the input.
-    pub failure: FailureId,
-    /// The claimed input, which the skip record names as what the launch
-    /// needed.
-    pub needed: ManagedMemoryId,
-    /// The failure's error, cloned for the paths that report it directly.
-    pub error: ServerError,
-}
-
-/// Trait for creating streams, used by the stream pool to generate streams as needed.
-pub trait StreamFactory {
-    /// The type of stream produced by this factory.
-    type Stream;
-    /// Creates a new stream instance.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ServerError`] when the backend cannot create a stream, e.g. on a device that
-    /// is poisoned.
-    fn create(&mut self) -> Result<Self::Stream, ServerError>;
-}
-
-/// The memory a stream's kernels see, for the taint bookkeeping.
-///
-/// Whether a buffer can be trusted lives on its allocation, inside one of the
-/// stream's memory managers. A backend supplies only which manager that is —
-/// the one whose allocations back [`BufferBinding`]s, never the auxiliary
-/// staging or uniform managers — and everything the drivers do with the
-/// answer lives on the shared wrappers.
-///
-/// The whole binding is passed rather than its memory handle because a
-/// binding names a byte range of its allocation ([`BufferBinding::range`]),
-/// and the claim is exactly that range: a launch that failed writing one
-/// region of a buffer says nothing about the rest of it.
-pub trait StreamMemory {
-    /// The failure claiming any byte the binding names, if one does.
-    fn failure(&self, binding: &BufferBinding) -> Option<FailureId>;
-
-    /// Point the bytes `binding` names at `failure`.
-    fn taint(&mut self, binding: &BufferBinding, failure: FailureId, failures: &mut ErrorGraph);
-
-    /// The bytes `binding` names have a writer again: release every claim on
-    /// them, and only on them.
-    fn written(&mut self, binding: &BufferBinding, failures: &mut ErrorGraph);
-}
 
 /// Represents a pool of streams, managing a collection of streams created by a factory.
 #[derive(Debug)]

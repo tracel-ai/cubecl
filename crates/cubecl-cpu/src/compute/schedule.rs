@@ -12,7 +12,7 @@ use cubecl_server::{
     memory_management::ErrorGraph,
     server::ServerError,
     storage::{BytesResource, ManagedResource},
-    stream::{StreamFactory, scheduler::SchedulerStreamBackend},
+    stream::{SchedulerStreamBackend, StreamFactory},
 };
 use std::sync::Arc;
 

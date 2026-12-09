@@ -41,11 +41,11 @@ use cubecl_server::{
         PageUpdate, SharedMemoryBindings,
     },
     storage::{BytesStorage, ManagedResource, StorageAllocator},
-    stream::scheduler::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
     stream::{
         ExecuteScope, FailureStore, Placement, StreamCapture, TouchedPage, WriteScoped,
         failed_writing,
     },
+    stream::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
 };
 use std::collections::HashSet;
 use std::sync::Arc;

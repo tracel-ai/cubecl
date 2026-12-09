@@ -13,7 +13,7 @@ use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ErrorGraph, SharedMemoryBindings},
-    stream::{StreamFactory, scheduler::SchedulerStreamBackend},
+    stream::{SchedulerStreamBackend, StreamFactory},
 };
 
 /// Defines tasks that can be scheduled on a WGPU stream.

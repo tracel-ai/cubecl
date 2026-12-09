@@ -46,8 +46,8 @@ use cubecl_server::{
     memory_management::MemoryAllocationMode,
     server::Server,
     storage::ManagedResource,
-    stream::scheduler::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
     stream::{ExecuteScope, FailureStore, StreamCapture, WriteScoped, failed_writing},
+    stream::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
 };
 use wgpu::ComputePipeline;
 

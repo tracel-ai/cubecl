@@ -1,63 +1,14 @@
+use super::{EventStreamBackend, EventStreamBackendWrapper, GcTask, GcThread, ResolvedStreams};
 use crate::{
     config::streaming::StreamingLogLevel,
     logging::ServerLogger,
-    memory_management::{
-        ErrorGraph, FailureId, ManagedMemoryId, SharedMemoryBindings, release_or_leak,
-    },
+    memory_management::{ManagedMemoryId, SharedMemoryBindings},
     server::{BufferBinding, ServerError},
-    stream::{
-        FailureStore, Failures, StreamCapture, StreamFactory, StreamMemory, StreamPool, base,
-    },
+    stream::{FailureStore, Failures, StreamPool},
 };
-use core::any::Any;
 use cubecl_environment::collections::HashMap;
 use cubecl_environment::stream::StreamId;
-use std::{
-    boxed::Box,
-    format,
-    sync::{Arc, mpsc::SyncSender},
-    vec::Vec,
-};
-
-/// Trait defining the backend operations for managing streams and events.
-///
-/// This trait provides the necessary methods for initializing streams, flushing them to create events,
-/// and waiting on events for synchronization purposes.
-pub trait EventStreamBackend: 'static {
-    /// The type representing a stream in this backend, which exposes the
-    /// memory its kernels see through [`StreamMemory`].
-    type Stream: core::fmt::Debug + StreamMemory;
-    /// The type representing an event in this backend.
-    type Event: Send + 'static;
-
-    /// Initializes and returns a new stream associated with the given stream ID.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ServerError`] when the driver cannot create the stream, e.g. on a device that
-    /// is poisoned.
-    fn create_stream(&self) -> Result<Self::Stream, ServerError>;
-    /// Returns the cursor of the given handle on the given stream.
-    fn handle_cursor(stream: &Self::Stream, handle: &BufferBinding) -> u64;
-    /// Flushes the given stream, ensuring all pending operations are submitted, and returns an event
-    /// that can be used for synchronization.
-    ///
-    /// `failures` is the device's failure store, handed down because a flush
-    /// may drive the stream's periodic memory cleanup, and cleaning up is
-    /// where a pool sheds the failures its slices carry.
-    fn flush(stream: &mut Self::Stream, failures: &mut ErrorGraph) -> Self::Event;
-    /// Makes the stream wait for the specified event to complete before proceeding with further operations.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ServerError`] when the dependency cannot be honoured, because the work the
-    /// event marks failed.
-    fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError>;
-    /// Wait for the given event synching the CPU.
-    fn wait_event_sync(event: Self::Event) -> Result<(), ServerError>;
-    /// Where `stream` is in the graph-capture lifecycle, and the memory its recording holds.
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture;
-}
+use std::{format, sync::Arc, vec::Vec};
 
 /// Manages multiple streams with synchronization logic based on shared bindings.
 ///
@@ -79,232 +30,8 @@ pub struct MultiStream<B: EventStreamBackend> {
     shared_bindings_pool: Vec<(ManagedMemoryId, StreamId, u64)>,
 }
 
-/// A wrapper around a backend stream that includes synchronization metadata.
-///
-/// This includes the stream itself, a map of last synchronized cursors from other streams,
-/// and the current cursor position for this stream.
-/// A backend stream plus the synchronization metadata the pool keeps beside
-/// it. Public only because it is the pool's stream type in
-/// [`FailureStore::Factory`]; backends reach the stream itself, not this.
-pub struct StreamWrapper<B: EventStreamBackend> {
-    /// The underlying backend stream.
-    stream: B::Stream,
-    /// The current cursor position, representing the logical progress or version of operations on this stream.
-    cursor: u64,
-    /// A map tracking the last synchronized cursor positions from other streams.
-    last_synced: HashMap<usize, u64>,
-}
-
-/// Streams that are synchronized correctly after a [`MultiStream::resolve`] is called.
-pub struct ResolvedStreams<'a, B: EventStreamBackend> {
-    /// The cursor on the current stream.
-    ///
-    /// This cursor should be use for new allocations happening on the current stream.
-    pub cursor: u64,
-    streams: &'a mut StreamPool<EventStreamBackendWrapper<B>>,
-    failures: &'a mut ErrorGraph,
-    analysis: SharedBindingAnalysis,
-    gc: &'a GcThread<B>,
-    /// The current stream where new tasks can be sent safely.
-    pub current: StreamId,
-}
-
-#[derive(Debug)]
-/// A task to be enqueue on the gc stream that will be clearned after an event is reached.
-pub struct GcTask<B: EventStreamBackend> {
-    to_drop: Box<dyn Any + Send + 'static>,
-    /// The event to sync making sure the bindings in the batch are ready to be reused by other streams.
-    event: B::Event,
-}
-
-impl<B: EventStreamBackend> GcTask<B> {
-    /// Creates a new task that will be clearned when the event is reached.
-    pub fn new<T: Send + 'static>(to_drop: T, event: B::Event) -> Self {
-        Self {
-            to_drop: Box::new(to_drop),
-            event,
-        }
-    }
-}
-
-#[derive(Debug)]
-/// The factory a [`MultiStream`]'s pool is built from. Public only because it
-/// names the pool in [`FailureStore::Factory`]; it has no surface of its own.
-pub struct EventStreamBackendWrapper<B: EventStreamBackend> {
-    backend: B,
-}
-
-impl<B: EventStreamBackend> StreamMemory for StreamWrapper<B> {
-    fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
-        self.stream.failure(binding)
-    }
-
-    fn taint(&mut self, binding: &BufferBinding, failure: FailureId, failures: &mut ErrorGraph) {
-        self.stream.taint(binding, failure, failures)
-    }
-
-    fn written(&mut self, binding: &BufferBinding, failures: &mut ErrorGraph) {
-        self.stream.written(binding, failures)
-    }
-}
-
-impl<B: EventStreamBackend> StreamFactory for EventStreamBackendWrapper<B> {
-    type Stream = StreamWrapper<B>;
-
-    fn create(&mut self) -> Result<Self::Stream, ServerError> {
-        Ok(StreamWrapper {
-            stream: self.backend.create_stream()?,
-            cursor: 0,
-            last_synced: Default::default(),
-        })
-    }
-}
-
-/// The thread that waits each [`GcTask`]'s event and then releases what it
-/// holds, joined when dropped.
-///
-/// Joined, not detached: its waits and releases call into the device's runtime,
-/// so it is done before the streams that fed it are, rather than racing whatever
-/// tears that runtime down after them, as a process exiting does.
-#[derive(Debug)]
-struct GcThread<B: EventStreamBackend> {
-    /// `None` once dropped, which ends the thread's loop.
-    sender: Option<SyncSender<GcTask<B>>>,
-    thread: Option<cubecl_environment::thread::JoinHandle<()>>,
-}
-
-impl<B: EventStreamBackend> GcThread<B> {
-    fn new() -> GcThread<B> {
-        let (sender, recv) = std::sync::mpsc::sync_channel::<GcTask<B>>(8);
-
-        let thread = cubecl_environment::thread::spawn(move || {
-            while let Ok(event) = recv.recv() {
-                match B::wait_event_sync(event.event) {
-                    Ok(()) => core::mem::drop(event.to_drop),
-                    Err(err) => release_or_leak(event.to_drop, &err),
-                }
-            }
-        });
-
-        GcThread {
-            sender: Some(sender),
-            thread: Some(thread),
-        }
-    }
-
-    fn register(&self, task: GcTask<B>) {
-        self.sender
-            .as_ref()
-            .expect("the sender lives until the thread is dropped")
-            .send(task)
-            .unwrap()
-    }
-}
-
-impl<B: EventStreamBackend> Drop for GcThread<B> {
-    fn drop(&mut self) {
-        // Closing the channel ends the loop once the queued tasks are released.
-        core::mem::drop(self.sender.take());
-        if let Some(thread) = self.thread.take()
-            && thread.join().is_err()
-        {
-            log::warn!("the stream garbage collector panicked");
-        }
-    }
-}
-
 fn stream_index(stream_id: &StreamId, max_stream_count: usize) -> usize {
     stream_id.value as usize % max_stream_count
-}
-
-impl<'a, B: EventStreamBackend> ResolvedStreams<'a, B> {
-    /// Get the stream associated to the given [`stream_id`](StreamId).
-    pub fn get(&mut self, stream_id: &StreamId) -> &mut B::Stream {
-        let stream = self.streams.get_mut(stream_id);
-        &mut stream.stream
-    }
-
-    /// The id of every initialized stream, each of which [`get`](Self::get)
-    /// resolves back to it.
-    pub fn stream_ids(&self) -> Vec<StreamId> {
-        self.streams.stream_ids().collect()
-    }
-
-    /// Every initialized stream; unlike [`get`](Self::get), never creates one.
-    pub fn all(&mut self) -> impl Iterator<Item = &mut B::Stream> {
-        self.streams.streams_mut().map(|stream| &mut stream.stream)
-    }
-
-    /// Get the stream associated to the [current `stream_id`](StreamId).
-    pub fn current(&mut self) -> &mut B::Stream {
-        let stream = self.streams.get_mut(&self.current);
-        &mut stream.stream
-    }
-
-    /// The current stream and the device's failure store together, for the
-    /// paths that hand the store to the stream's memory manager — every
-    /// reserve, bind and cleanup, since those are where slices shed the
-    /// failures they carry.
-    pub fn current_and_failures(&mut self) -> (&mut B::Stream, &mut ErrorGraph) {
-        let stream = self.streams.get_mut(&self.current);
-        (&mut stream.stream, self.failures)
-    }
-
-    /// [`current_and_failures`](Self::current_and_failures) for the stream at
-    /// `stream_id`.
-    pub fn get_and_failures(&mut self, stream_id: &StreamId) -> (&mut B::Stream, &mut ErrorGraph) {
-        let stream = self.streams.get_mut(stream_id);
-        (&mut stream.stream, self.failures)
-    }
-
-    /// Taint every allocation in `written` with `error` — see
-    /// [`base::taint`].
-    pub fn taint<'b>(
-        &mut self,
-        error: ServerError,
-        written: impl Iterator<Item = &'b BufferBinding>,
-    ) {
-        base::taint(self.streams, error, written, self.failures);
-    }
-
-    /// Release the failure on every allocation in `written` — see
-    /// [`base::written`].
-    pub fn written<'b>(&mut self, written: impl Iterator<Item = &'b BufferBinding>) {
-        base::written(self.streams, written, self.failures);
-    }
-
-    /// Enqueue a task to be cleaned.
-    pub fn gc(&mut self, gc: GcTask<B>) {
-        self.gc.register(gc);
-    }
-}
-
-impl<'a, B: EventStreamBackend> Drop for ResolvedStreams<'a, B> {
-    fn drop(&mut self) {
-        if self.analysis.pinned.is_empty() {
-            return;
-        }
-
-        let stream = self.streams.get_mut(&self.current);
-        let capture = B::capturing(&mut stream.stream);
-        if capture.is_recording() {
-            capture.retain_shared(&mut self.analysis.pinned);
-            return;
-        }
-        let event_origin = B::flush(&mut stream.stream, self.failures);
-
-        let stream_gc = &mut unsafe { self.streams.get_special(0) }.stream;
-        let pinned = core::mem::take(&mut self.analysis.pinned);
-        // Without the dependency, the release stream's fence could be reached while this
-        // stream still reads the pinned memory.
-        if let Err(err) = B::wait_event(stream_gc, event_origin) {
-            release_or_leak(pinned, &err);
-            return;
-        }
-        let event = B::flush(stream_gc, self.failures);
-
-        self.gc.register(GcTask::new(pinned, event));
-    }
 }
 
 impl<B: EventStreamBackend> MultiStream<B> {
@@ -515,19 +242,9 @@ impl<B: EventStreamBackend> FailureStore for MultiStream<B> {
     }
 }
 
-impl<B: EventStreamBackend> core::fmt::Debug for StreamWrapper<B> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("StreamWrapper")
-            .field("stream", &self.stream)
-            .field("cursor", &self.cursor)
-            .field("last_synced", &self.last_synced)
-            .finish()
-    }
-}
-
 #[derive(Default, Debug)]
 pub(crate) struct SharedBindingAnalysis {
-    slices: HashMap<usize, Vec<ManagedMemoryId>>,
+    pub(super) slices: HashMap<usize, Vec<ManagedMemoryId>>,
     /// Every cross-stream binding of the task, kept alive until the consumer
     /// stream's work completes (released by the GC thread after its event), or, on a
     /// recording stream, for the life of the graph it seals into.
@@ -538,7 +255,7 @@ pub(crate) struct SharedBindingAnalysis {
     /// time. Pinning the bindings here is what keeps the slice non-free until
     /// the GC event fires, so `cleanup`/`try_reserve` on the origin stream
     /// cannot dealloc or reuse memory that is still read by another stream.
-    pinned: SharedMemoryBindings,
+    pub(super) pinned: SharedMemoryBindings,
 }
 
 /// Equality covers the sync analysis only; `pinned` is a lifetime mechanism,
@@ -569,6 +286,8 @@ mod tests {
     use cubecl_runtime::server::DeviceCaptures;
 
     use super::*;
+    use crate::memory_management::{ErrorGraph, FailureId, release_or_leak};
+    use crate::stream::{StreamCapture, StreamMemory};
 
     /// A service for handles that never reach a device.
     fn service() -> cubecl_common::device::ServiceId {
