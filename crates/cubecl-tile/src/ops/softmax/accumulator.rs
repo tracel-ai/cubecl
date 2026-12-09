@@ -123,16 +123,22 @@ impl<E: Float> SoftmaxAccumulator<E> {
         max
     }
 
-    /// The max each slice moves on to, `max` its scores': its own max where `max` is within
-    /// `headroom` octaves of it.
-    pub fn followed(&self, max: &Array<E>, #[comptime] headroom: u32) -> Array<E> {
+    /// The max each slice moves on to: its own max where `max`, its scores', is within
+    /// `headroom` octaves of it, and `raised` octaves below `max` otherwise.
+    pub fn followed(
+        &self,
+        max: &Array<E>,
+        #[comptime] headroom: u32,
+        #[comptime] raised: u32,
+    ) -> Array<E> {
         let mut followed = Array::<E>::new(self.slices);
         let room = E::new(comptime!(headroom as f64 * LN_2));
+        let below = E::new(comptime!(raised as f64 * LN_2));
         #[unroll]
         for i in 0..self.slices {
             followed[i] = match headroom {
                 0 => max[i],
-                _ => max_past_headroom::<E>(max[i], self.state.max[i], room),
+                _ => max_past_headroom::<E>(max[i], self.state.max[i], room, below),
             };
         }
         followed
@@ -260,11 +266,11 @@ fn exp2_offset<E: Float>(max: E, log2_e: E) -> E {
     select(live, max * log2_e, E::new(f64::INFINITY))
 }
 
-/// The max a slice moves on to: its scores' `max` where it rises more than `headroom` above the
-/// running `m`, `m` otherwise.
+/// The max a slice moves on to: `below` under its scores' `max` where that rises more than
+/// `headroom` above the running `m`, `m` otherwise.
 #[cube(harness)]
-fn max_past_headroom<E: Float>(max: E, m: E, headroom: E) -> E {
-    select(max - m > headroom, max, m)
+fn max_past_headroom<E: Float>(max: E, m: E, headroom: E, below: E) -> E {
+    select(max - m > headroom, max - below, m)
 }
 
 /// The slot of slice `slice` of plane `plane` in a cube's shared list of `slices` slots a plane,
@@ -326,15 +332,23 @@ mod tests {
     #[test]
     fn a_max_past_the_headroom_is_followed() {
         assert_eq!(
-            max_past_headroom::harness::<TestRuntime, f32>(5.0, 1.0, 2.0),
+            max_past_headroom::harness::<TestRuntime, f32>(5.0, 1.0, 2.0, 0.0),
             5.0
+        );
+    }
+
+    #[test]
+    fn a_max_past_the_headroom_is_followed_to_below_it() {
+        assert_eq!(
+            max_past_headroom::harness::<TestRuntime, f32>(5.0, 1.0, 2.0, 1.5),
+            3.5
         );
     }
 
     #[test]
     fn a_max_within_the_headroom_keeps_the_running_max() {
         assert_eq!(
-            max_past_headroom::harness::<TestRuntime, f32>(3.0, 1.0, 2.0),
+            max_past_headroom::harness::<TestRuntime, f32>(3.0, 1.0, 2.0, 0.0),
             1.0
         );
     }
