@@ -7,6 +7,7 @@ use crate::tile::kind::plane::cmma::casts_in_place;
 use cubecl::cmma::{MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
 
+#[cfg(test)]
 use crate::algebra::monoid::Monoid;
 use crate::algebra::semiring::Semiring;
 use crate::dialect::DrainOp;
@@ -218,6 +219,7 @@ pub fn rescaled_accumulator<EA: Numeric>(
     sum.with_scratch(comptime!(if bounced { scratch } else { Scratch::None }))
 }
 
+#[cfg(test)]
 #[cube]
 pub fn block_reducer<EA: Numeric>(
     this: &Tile,

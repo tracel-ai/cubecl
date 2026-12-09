@@ -105,6 +105,23 @@ impl Partitioning {
         Self { space, levels }
     }
 
+    /// This partitioning with the listed dimensions flipped to `Dynamic`
+    /// (see [`Space::with_dynamic`]).
+    ///
+    /// # Assumptions
+    ///
+    /// Its space holds every listed dimension.
+    ///
+    /// # Panics
+    ///
+    /// Where a listed dimension breaks that Assumption.
+    pub fn with_dynamic(self, dimensions: &[Dimension]) -> Self {
+        Partitioning {
+            space: self.space.with_dynamic(dimensions),
+            levels: self.levels,
+        }
+    }
+
     /// This partitioning with every extent `Dynamic`.
     pub fn all_dynamic(self) -> Self {
         Partitioning {
@@ -449,5 +466,25 @@ mod tests {
     fn overhangs_with_no_level_never() {
         // No level: nothing to misdivide.
         assert!(!Partitioning::new(Space::new(&[(M, 7)]), vec![]).overhangs(M));
+    }
+
+    #[test]
+    fn with_dynamic_flips_only_listed_dimensions_and_keeps_levels() {
+        let base = staged_with_fillers(1);
+        let levels = base.levels().to_vec();
+        let dynamic = base.with_dynamic(&[M, K]);
+
+        assert!(dynamic.space().is_dynamic(M));
+        assert!(!dynamic.space().is_dynamic(N));
+        assert_eq!(dynamic.space().extent(N), 256);
+        assert!(dynamic.space().is_dynamic(K));
+        assert_eq!(dynamic.levels(), levels.as_slice());
+    }
+
+    #[test]
+    #[should_panic(expected = "should be a dimension of this space")]
+    fn with_dynamic_panics_on_unknown_dimension() {
+        let unknown = Dimension(99);
+        let _ = staged_with_fillers(0).with_dynamic(&[unknown]);
     }
 }

@@ -38,10 +38,9 @@ use crate::tile::kind::raw::RawCall;
 /// of the tile it was opened over, that `writers` writers reach exclusively, on the
 /// [`Cyclic`](Schedule::Cyclic) schedule.
 ///
-/// A writer drains its partial with [`drain_at`](SmemCyclicAccumulation::drain_at) (or
-/// [`drain_at`](SmemCyclicAccumulation::drain_at) for a partial over one window), which runs every
-/// round and synchronizes the cube after each; once every writer has, [`source`] holds the sum.
-/// Every unit of the cube reaches the drain, each plane with the partial and window it holds.
+/// A writer drains its partial with [`drain_at`](SmemCyclicAccumulation::drain_at), which runs
+/// every round and synchronizes the cube after each; once every writer has, [`source`] holds the
+/// sum. Every unit of the cube reaches the drain, each plane with the partial and window it holds.
 ///
 /// [`source`]: SmemCyclicAccumulation::source
 #[derive(CubeType)]
@@ -106,7 +105,6 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
     /// unit lands its plane's fragments of the round's chunk as `writer`, its plane's place among
     /// the writers. Once every writer of the cube has, the sum is in
     /// [`source`](SmemCyclicAccumulation::source).
-    #[doc(hidden)] // Public for its test only.
     pub fn drain_at(&self, partial: &Tile, window: &Region, writer: usize) {
         let define!(Served) = partial.element();
         let partial = partial.with_scales_applied();
@@ -121,10 +119,7 @@ impl<A: Numeric> SmemCyclicAccumulation<A> {
             sync_cube();
         }
     }
-}
 
-#[cube]
-impl<A: Numeric> SmemCyclicAccumulation<A> {
     /// The tile the sum is read from once every writer has written.
     pub fn source(&self) -> &Tile {
         &self.source

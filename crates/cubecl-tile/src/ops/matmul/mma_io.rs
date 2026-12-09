@@ -13,7 +13,6 @@ use cubecl::prelude::*;
 pub struct MmaIo {
     pub lhs_load_method: LoadMethod,
     pub rhs_load_method: LoadMethod,
-    pub acc_load_method: LoadMethod,
     /// The order the `B` fragment reads its `k` rows in, to meet its `A`.
     pub rhs_keys: KeyOrder,
 }
@@ -79,28 +78,18 @@ impl Default for MmaIo {
         Self {
             lhs_load_method: LoadMethod::LoadMatrix,
             rhs_load_method: LoadMethod::LoadMatrix,
-            ..Self::manual()
+            rhs_keys: KeyOrder::AsLaid,
         }
     }
 }
 
 impl MmaIo {
-    /// A config forcing the manual path for every role: what a test of that path asks for.
-    pub fn manual() -> Self {
-        Self {
-            lhs_load_method: LoadMethod::Manual,
-            rhs_load_method: LoadMethod::Manual,
-            acc_load_method: LoadMethod::Manual,
-            rhs_keys: KeyOrder::AsLaid,
-        }
-    }
-
     /// The transport `ident` may load through.
     pub fn load_method(&self, ident: MatrixIdent) -> LoadMethod {
         match ident {
             MatrixIdent::A => self.lhs_load_method,
             MatrixIdent::B => self.rhs_load_method,
-            MatrixIdent::Accumulator => self.acc_load_method,
+            MatrixIdent::Accumulator => LoadMethod::Manual,
         }
     }
 }
