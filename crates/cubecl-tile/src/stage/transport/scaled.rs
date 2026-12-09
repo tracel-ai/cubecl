@@ -1049,7 +1049,7 @@ mod tests {
         let lo_47 = 0x1716_1514u32;
         let hi_03 = 0x2322_2120u32;
         let hi_47 = 0x2726_2524u32;
-        for (w, word) in [0x7654_3210u32, 0xFEDC_BA98u32].into_iter().enumerate() {
+        for (w, word) in [0x76543210u32, 0xFEDCBA98u32].into_iter().enumerate() {
             let (w0, w1, w2, w3) =
                 e2m1_word_looked_up_bf16::harness::<TestRuntime>(word, lo_03, lo_47, hi_03, hi_47);
             let got: Vec<u16> = [w0, w1, w2, w3]
@@ -1082,7 +1082,7 @@ mod tests {
         for &scale in scales {
             let (lo_03, lo_47, hi_03, hi_47) =
                 e2m1_bf16_products_scaled_by::harness::<TestRuntime>(scale);
-            for (w, word) in [0x7654_3210u32, 0xFEDC_BA98u32].into_iter().enumerate() {
+            for (w, word) in [0x76543210u32, 0xFEDCBA98u32].into_iter().enumerate() {
                 let (w0, w1, w2, w3) = e2m1_word_looked_up_bf16::harness::<TestRuntime>(
                     word, lo_03, lo_47, hi_03, hi_47,
                 );
