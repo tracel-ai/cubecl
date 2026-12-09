@@ -138,9 +138,14 @@ impl<B: EventStreamBackend> MultiStream<B> {
 
         let mut analysis = SharedBindingAnalysis::default();
 
-        // We only consider handles whose stream is different from the current stream.
-        for handle in handles.filter(|handle| handle.stream != stream_id) {
+        // Only handles of another pooled stream: logical streams folded onto the current
+        // stream's slot are ordered by that stream already.
+        let current = stream_index(&stream_id, self.max_stream_count);
+        for handle in handles {
             let index = stream_index(&handle.stream, self.max_stream_count);
+            if index == current {
+                continue;
+            }
             let stream = self.streams.get_or_create_index(index)?;
             let cursor_handle = B::handle_cursor(&stream.stream, handle);
 
@@ -366,6 +371,29 @@ mod tests {
         let expected = SharedBindingAnalysis::default();
 
         assert_eq!(analysis, expected);
+    }
+
+    #[test_log::test]
+    fn a_binding_of_a_stream_folded_onto_the_same_slot_is_not_shared() {
+        let logger = Arc::new(ServerLogger::default());
+        let stream = StreamId { value: 1 };
+        let folded = StreamId {
+            value: 1 + MAX_STREAMS as u64,
+        };
+        let binding = handle(folded);
+
+        let mut ms = MultiStream::new(logger, TestBackend, MAX_STREAMS);
+        ms.resolve(stream, [].into_iter()).unwrap();
+
+        let analysis = ms
+            .update_shared_bindings(stream, [&binding].into_iter())
+            .unwrap();
+
+        assert_eq!(analysis, SharedBindingAnalysis::default());
+        assert!(
+            analysis.pinned.is_empty(),
+            "nothing is pinned for the graph"
+        );
     }
 
     #[test_log::test]
