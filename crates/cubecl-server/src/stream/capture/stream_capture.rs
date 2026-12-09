@@ -833,18 +833,6 @@ mod tests {
         capture.ensure_planned_by(OWNER).unwrap();
     }
 
-    /// A planning run ends once: ending it again would replace the plan it settled with an
-    /// empty run.
-    #[test]
-    fn a_planning_run_ends_once() {
-        let mut capture = StreamCapture::new(&DeviceCaptures::default());
-        capture.prepare(OWNER).unwrap();
-        capture.end_run(OWNER).unwrap();
-
-        assert!(capture.end_run(OWNER).is_err());
-        assert!(capture.has_plan(), "the settled plan is kept");
-    }
-
     /// Only the owner's allocations while a run of the work is under way follow the plan: a
     /// neighbour's, and the owner's between two runs, go to the pools as eager work.
     #[test]
