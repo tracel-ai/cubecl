@@ -286,6 +286,16 @@ impl<A: EventApi> EventProfiler<A> {
     /// inner window. A no-op with no window open, so a failure path calls it
     /// unconditionally and pays nothing for the common case of no measurement
     /// in flight.
+    ///
+    /// # Assumptions
+    ///
+    /// - Open windows are nested in LIFO order by their [`ProfilingToken::id`].
+    ///
+    /// # Guarantees
+    ///
+    /// - Only the most recently opened window is invalidated; outer open windows
+    ///   stay valid.
+    /// - When no window is open, the profiler state is unchanged.
     pub fn failure(&mut self, error: &ServerError) {
         let Some((_, state)) = self.open.iter_mut().max_by_key(|(token, _)| token.id) else {
             return;
@@ -592,5 +602,46 @@ mod tests {
             read(profiler.stop(stream, outer).unwrap()),
             Duration::from_micros(9)
         );
+    }
+
+    #[test]
+    fn a_failure_with_no_open_window_leaves_subsequent_windows_valid() {
+        let stream = 9;
+        let mut profiler = EventProfiler::<Fake>::default();
+        profiler.failure(&ServerError::Generic {
+            reason: "failure outside any window".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        CLOCK.lock()[stream as usize] = 2;
+        let token = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 7;
+        assert_eq!(
+            read(profiler.stop(stream, token).unwrap()),
+            Duration::from_micros(5)
+        );
+    }
+
+    #[test]
+    fn a_failure_after_an_inner_window_closes_invalidates_the_outer_window() {
+        let stream = 10;
+        let mut profiler = EventProfiler::<Fake>::default();
+        CLOCK.lock()[stream as usize] = 1;
+        let outer = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 2;
+        let inner = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 4;
+        assert_eq!(
+            read(profiler.stop(stream, inner).unwrap()),
+            Duration::from_micros(2)
+        );
+
+        profiler.failure(&ServerError::Generic {
+            reason: "outer launch failed".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        CLOCK.lock()[stream as usize] = 6;
+        assert!(profiler.stop(stream, outer).is_err());
     }
 }

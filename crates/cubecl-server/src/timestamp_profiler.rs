@@ -72,6 +72,16 @@ impl TimestampProfiler {
     /// inner window. A no-op with no profile open, so a failure path calls it
     /// unconditionally and pays nothing for the common case of no measurement
     /// in flight.
+    ///
+    /// # Assumptions
+    ///
+    /// - Open windows are nested in LIFO order by their [`ProfilingToken::id`].
+    ///
+    /// # Guarantees
+    ///
+    /// - Only the most recently opened window is invalidated; outer open windows
+    ///   stay valid.
+    /// - When no window is open, the profiler state is unchanged.
     pub fn failure(&mut self, error: &ServerError) {
         let Some((_, state)) = self.state.iter_mut().max_by_key(|(token, _)| token.id) else {
             return;
@@ -97,5 +107,32 @@ mod tests {
 
         assert!(profiler.stop(inner).is_err());
         assert!(profiler.stop(outer).is_ok());
+    }
+
+    #[test]
+    fn a_failure_with_no_open_window_leaves_subsequent_windows_valid() {
+        let mut profiler = TimestampProfiler::default();
+        profiler.failure(&ServerError::Generic {
+            reason: "failure outside any window".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        let token = profiler.start();
+        assert!(profiler.stop(token).is_ok());
+    }
+
+    #[test]
+    fn a_failure_after_an_inner_window_closes_invalidates_the_outer_window() {
+        let mut profiler = TimestampProfiler::default();
+        let outer = profiler.start();
+        let inner = profiler.start();
+        assert!(profiler.stop(inner).is_ok());
+
+        profiler.failure(&ServerError::Generic {
+            reason: "outer launch failed".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        assert!(profiler.stop(outer).is_err());
     }
 }
