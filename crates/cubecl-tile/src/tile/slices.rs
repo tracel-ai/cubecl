@@ -380,6 +380,22 @@ impl DimensionSlices {
         }
     }
 
+    /// `every`, one value a slice in slice order held by every unit, cut down to the slots a unit
+    /// of a manual-mma grid keeps for the rows it holds cells of ([`Tile::slices_per_unit`]): the
+    /// read [`store_held`](Self::store_held) writes back.
+    pub(crate) fn held<E: Float>(&self, every: &Array<E>) -> Array<E> {
+        match &self.kind {
+            DimensionSlicesKind::Fragments(partition) => partition.held_along::<E>(every),
+            DimensionSlicesKind::Fragment(tile) => {
+                tile.manual_fragment().held_rows::<E>(every, 0usize)
+            }
+            DimensionSlicesKind::Registers(_) | DimensionSlicesKind::Window(_) => panic!(
+                "DimensionSlices::held: a unit's block and a plane's window keep every slice's \
+                 slot alike; only a manual-mma grid's units keep their own rows"
+            ),
+        }
+    }
+
     /// [`store_held`](Self::store_held) into the window's memory.
     fn store_held_in<E: Float>(&self, values: &Array<E>, memory: &mut Memory) {
         match &self.kind {

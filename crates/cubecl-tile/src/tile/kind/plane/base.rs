@@ -869,6 +869,26 @@ impl PlanePartition {
         }
     }
 
+    /// `every`, a value for every row of the grid in every unit, cut down to a slot for every row
+    /// a unit holds cells of, in the order [`store_along`](Self::store_along) writes them
+    /// ([`MmaData::held_rows`]).
+    pub fn held_along<E: Float>(&self, every: &Array<E>) -> Array<E> {
+        let frags = self.manual_fragments();
+        let rows = frags.index(0usize).rows_per_unit::<E>();
+        let mut held = Array::<E>::new(comptime!(self.m_tiles * rows));
+        #[unroll]
+        for mi in 0..self.m_tiles {
+            let picked = frags
+                .index(comptime!(mi * self.n_tiles))
+                .held_rows::<E>(every, comptime!(mi * self.rows));
+            #[unroll]
+            for i in 0..rows {
+                held[comptime!(mi * rows + i)] = picked[i];
+            }
+        }
+        held
+    }
+
     /// [`MmaData::probabilities_along`] over every fragment, each at its place in the grid.
     pub fn probabilities_along<E: Float>(
         &self,

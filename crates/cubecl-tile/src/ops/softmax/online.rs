@@ -229,6 +229,40 @@ impl<E: Float> OnlineSoftmax<E> {
     pub fn recip_l(&self) -> Array<E> {
         self.running.recip_sum()
     }
+
+    /// [`normalizer`](OnlineSoftmax::normalizer) with each slice's logit in `sinks` folded in once,
+    /// after the planes merge: a logit with no value, which a logsumexp written afterwards counts.
+    /// `sinks` is a window of one cell a slice in slice order, in the units of
+    /// `score · scale + bias`, and `score` the tile the state was taken in from. A slice every
+    /// plane masked gives zero and its logit as its logsumexp.
+    ///
+    /// # Assumptions
+    ///
+    /// Those of [`normalizer`](OnlineSoftmax::normalizer), and `sinks` is written before it is
+    /// called.
+    pub fn normalizer_with_sinks(
+        &mut self,
+        plane: &Region,
+        score: &Tile,
+        sinks: &Tile,
+    ) -> Array<E> {
+        let dimension = self.dimension;
+        let planes = comptime!(planes_sharing_slices(&plane.path(), dimension));
+        let sinks = self.held_sinks(score, sinks);
+        if planes == 1 {
+            self.folded_recip_l(&sinks)
+        } else {
+            self.merged_folded_normalizer(plane.coord(dimension), planes, &sinks)
+        }
+    }
+
+    /// [`recip_l`](OnlineSoftmax::recip_l) with one more logit a slice folded in, as
+    /// [`normalizer_with_sinks`](OnlineSoftmax::normalizer_with_sinks) folds it: what the sum of
+    /// probabilities times values is multiplied by, zero for a slice whose every cell was masked.
+    pub fn recip_l_with_sinks(&mut self, score: &Tile, sinks: &Tile) -> Array<E> {
+        let sinks = self.held_sinks(score, sinks);
+        self.folded_recip_l(&sinks)
+    }
 }
 
 #[cube]
@@ -382,6 +416,40 @@ impl<E: Float> OnlineSoftmax<E> {
         sync_cube();
         self.running.accumulate_merged(sums, max, planes);
         correction
+    }
+
+    /// [`recip_l`](OnlineSoftmax::recip_l) once the logits `sinks` holds, one a slot, are folded
+    /// into the state.
+    fn folded_recip_l(&mut self, sinks: &Array<E>) -> Array<E> {
+        let fold = self.running.fold_sinks(sinks);
+        self.running.corrected_recip_sum(&fold)
+    }
+
+    /// [`merged_normalizer`](OnlineSoftmax::merged_normalizer) with the logits `sinks` holds, one
+    /// a slot, folded into the merged state, so each is counted once across the planes.
+    fn merged_folded_normalizer(
+        &mut self,
+        plane: usize,
+        #[comptime] planes: usize,
+        sinks: &Array<E>,
+    ) -> Array<E> {
+        let correction = self.merge_planes(plane, planes);
+        let fold = self.running.fold_sinks(sinks);
+        self.running.twice_corrected_recip_sum(&correction, &fold)
+    }
+
+    /// The logit of each slice this state keeps a slot of, read from `sinks`, a window of one cell
+    /// a slice in slice order: every slot where every unit keeps every slice, and the rows a unit
+    /// holds cells of in a manual-mma grid ([`DimensionSlices::held`]).
+    fn held_sinks(&self, score: &Tile, sinks: &Tile) -> Array<E> {
+        let dimension = self.dimension;
+        let every = comptime!(score.placement().space.shape().slices_along(dimension));
+        let cells = sinks.cells::<E>(every);
+        if comptime!(self.slots == SliceSlots::Every) {
+            cells
+        } else {
+            score.along(dimension).held::<E>(&cells)
+        }
     }
 
     /// [`store_rows`](OnlineSoftmax::store_rows) of a state every unit holds whole.

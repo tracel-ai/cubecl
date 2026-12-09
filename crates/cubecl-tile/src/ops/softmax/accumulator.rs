@@ -81,6 +81,34 @@ impl<E: Float> SoftmaxAccumulator<E> {
         factor
     }
 
+    /// Each slice's `first · second · 1 / sum`: a merge's correction and a fold's, both owed by
+    /// a sum taken before either.
+    pub fn twice_corrected_recip_sum(&self, first: &Array<E>, second: &Array<E>) -> Array<E> {
+        let recip = self.recip_sum();
+        let mut factor = Array::<E>::new(self.slices);
+        #[unroll]
+        for i in 0..self.slices {
+            factor[i] = first[i] * second[i] * recip[i];
+        }
+        factor
+    }
+
+    /// Every slice's max and sum moved on past one more logit, `sinks` holding one a slice, that
+    /// carries no value. Returns each slice's `exp(max before − max after)`. One of the two
+    /// exponents is always zero, so neither overflows, and a slice with nothing live yet takes the
+    /// logit as its max and a sum of one.
+    pub fn fold_sinks(&mut self, sinks: &Array<E>) -> Array<E> {
+        let mut factors = Array::<E>::new(self.slices);
+        #[unroll]
+        for i in 0..self.slices {
+            let max = self.state.max[i].max(sinks[i]);
+            factors[i] = (self.state.max[i] - max).exp();
+            self.state.sum[i] = self.state.sum[i] * factors[i] + (sinks[i] - max).exp();
+            self.state.max[i] = max;
+        }
+        factors
+    }
+
     /// Each slice's logsumexp, `max + ln(sum)`; the minimum value for a slice whose every cell was
     /// masked.
     pub fn logsumexp(&self) -> Array<E> {
