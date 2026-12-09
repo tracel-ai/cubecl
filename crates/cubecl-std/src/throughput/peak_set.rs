@@ -1,16 +1,17 @@
 use alloc::vec::Vec;
 use cubecl_core::ir::{
     ElemType, FloatKind, IntKind,
-    features::{Features, MmaConfig},
+    features::{Features, MmaConfig, ScaledMmaConfig},
 };
 use cubecl_runtime::{
     client::Client,
     throughput::{
-        CmmaDims, ComputeCmmaConfig, MemoryAccess, MemorySpec, ThroughputKey, ThroughputMode,
+        CmmaDims, ComputeCmmaConfig, ComputeScaledMmaConfig, MemoryAccess, MemorySpec,
+        ThroughputKey, ThroughputMode,
     },
 };
 
-use crate::throughput::{Arithmetic, cache_read, memory_probe};
+use crate::throughput::{Arithmetic, ScaledMatrix, cache_read, memory_probe};
 
 /// The windows re-reads are measured at below the last-level cache, one a level of cache: each
 /// serves every working set from itself up to the next, the smallest also every working set
@@ -68,6 +69,10 @@ pub struct DevicePeakSet {
     /// The instruction each input and accumulator type's matrix rate is measured at: Arrival
     /// Usage, in the features' order, and Keyed Usage by both types.
     matrix: Vec<(ElemType, ComputeCmmaConfig)>,
+    /// The instruction each block-scaled input, accumulator, scale type and scale factor's matrix
+    /// rate is measured at: Arrival Usage, in the features' order, and Keyed Usage by those four
+    /// fields.
+    scaled_matrix: Vec<(ElemType, ComputeScaledMmaConfig)>,
 }
 
 impl DevicePeakSet {
@@ -95,12 +100,28 @@ impl DevicePeakSet {
                 matrix.push((config.a_type, matrix_config(features, config)));
             }
         }
+        let mut scaled_matrix: Vec<(ElemType, ComputeScaledMmaConfig)> = Vec::new();
+        for config in features.matmul.scaled_mma.iter() {
+            let listed = scaled_matrix.iter().any(|(dtype, measured)| {
+                *dtype == config.a_type
+                    && measured.accumulator_type == config.cd_type
+                    && measured.scales_type == config.scales_type
+                    && measured.scales_factor == config.scales_factor
+            });
+            if config.a_type == config.b_type
+                && ScaledMatrix::probeable(config.a_type, config.cd_type, config.scales_type)
+                && !listed
+            {
+                scaled_matrix.push((config.a_type, scaled_matrix_config(features, config)));
+            }
+        }
         Self {
             max_page_bytes,
             cache_levels,
             past_cache_bytes,
             arithmetic,
             matrix,
+            scaled_matrix,
         }
     }
 
@@ -139,6 +160,13 @@ impl DevicePeakSet {
                 dtype: *dtype,
                 config: *config,
             });
+        let scaled_matrix =
+            self.scaled_matrix
+                .iter()
+                .map(|(dtype, config)| ThroughputMode::ComputeScaledMma {
+                    dtype: *dtype,
+                    config: *config,
+                });
 
         memory
             .into_iter()
@@ -146,6 +174,7 @@ impl DevicePeakSet {
             .chain([ThroughputMode::SharedRead, ThroughputMode::Launch])
             .chain(arithmetic)
             .chain(matrix)
+            .chain(scaled_matrix)
             .map(|mode| ThroughputKey { mode })
     }
 
@@ -159,6 +188,9 @@ impl DevicePeakSet {
             ThroughputMode::CacheRead { bytes } => self.cache_level(bytes),
             ThroughputMode::ComputeDirect { dtype } => self.arithmetic_mode(dtype),
             ThroughputMode::ComputeCmma { dtype, config } => self.matrix_mode(dtype, config),
+            ThroughputMode::ComputeScaledMma { dtype, config } => {
+                self.scaled_matrix_mode(dtype, config)
+            }
             ThroughputMode::Launch | ThroughputMode::SharedRead => key.mode,
         };
         ThroughputKey { mode }
@@ -205,6 +237,26 @@ impl DevicePeakSet {
             *listed == dtype && measured.accumulator_type == config.accumulator_type
         });
         ThroughputMode::ComputeCmma {
+            dtype,
+            config: measured.map_or(config, |(_, measured)| *measured),
+        }
+    }
+
+    /// The instruction the set measures block-scaled `dtype` under `config`'s accumulator, scale
+    /// type and scale factor at; `config` as asked where it measures none, which the device then
+    /// declines.
+    fn scaled_matrix_mode(
+        &self,
+        dtype: ElemType,
+        config: ComputeScaledMmaConfig,
+    ) -> ThroughputMode {
+        let measured = self.scaled_matrix.iter().find(|(listed, measured)| {
+            *listed == dtype
+                && measured.accumulator_type == config.accumulator_type
+                && measured.scales_type == config.scales_type
+                && measured.scales_factor == config.scales_factor
+        });
+        ThroughputMode::ComputeScaledMma {
             dtype,
             config: measured.map_or(config, |(_, measured)| *measured),
         }
@@ -266,6 +318,35 @@ fn matrix_config(features: &Features, listed: &MmaConfig) -> ComputeCmmaConfig {
     ComputeCmmaConfig {
         accumulator_type: listed.cd_type,
         cmma_dims,
+    }
+}
+
+/// The instruction the block-scaled matrix rate of `listed`'s input, accumulator, scale type and
+/// scale factor is measured at, on a device with `features`: the largest tile it has.
+fn scaled_matrix_config(features: &Features, listed: &ScaledMmaConfig) -> ComputeScaledMmaConfig {
+    let cmma_dims = features
+        .matmul
+        .scaled_mma
+        .iter()
+        .filter(|it| {
+            it.a_type == listed.a_type
+                && it.b_type == listed.a_type
+                && it.cd_type == listed.cd_type
+                && it.scales_type == listed.scales_type
+                && it.scales_factor == listed.scales_factor
+        })
+        .map(|it| CmmaDims {
+            m: it.m as usize,
+            n: it.n as usize,
+            k: it.k as usize,
+        })
+        .max_by_key(CmmaDims::num_elems)
+        .expect("a listed scaled matrix instruction should have a tile");
+    ComputeScaledMmaConfig {
+        accumulator_type: listed.cd_type,
+        scales_type: listed.scales_type,
+        cmma_dims,
+        scales_factor: listed.scales_factor,
     }
 }
 
@@ -603,5 +684,72 @@ mod tests {
             set.measured_key(key).mode,
             ThroughputMode::Memory(MemorySpec::new(MemoryAccess::Copy, 256 * MIB))
         );
+    }
+
+    #[test]
+    fn scaled_mma_keys_are_listed_and_measured_for_probeable_fp4_shapes() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let ue8m0 = ElemType::Float(FloatKind::UE8M0);
+        let mut features = Features::default();
+        features.matmul.scaled_mma.insert(ScaledMmaConfig {
+            a_type: E2M1X2,
+            b_type: E2M1X2,
+            cd_type: F32,
+            scales_type: e4m3,
+            m: 16,
+            n: 8,
+            k: 64,
+            scales_factor: 4,
+        });
+        features.matmul.scaled_mma.insert(ScaledMmaConfig {
+            a_type: E2M1X2,
+            b_type: E2M1X2,
+            cd_type: F32,
+            scales_type: ue8m0,
+            m: 16,
+            n: 8,
+            k: 64,
+            scales_factor: 2,
+        });
+        // Non-probeable FP8 scaled MMA is skipped by the peak set and declined by features.
+        features.matmul.scaled_mma.insert(ScaledMmaConfig {
+            a_type: e4m3,
+            b_type: e4m3,
+            cd_type: F32,
+            scales_type: ue8m0,
+            m: 16,
+            n: 8,
+            k: 32,
+            scales_factor: 1,
+        });
+
+        let set = DevicePeakSet::new(&features, 8 * GIB, None);
+        let keys: Vec<_> = set.keys().collect();
+        let nvfp4 = ThroughputKey {
+            mode: ThroughputMode::ComputeScaledMma {
+                dtype: E2M1X2,
+                config: ComputeScaledMmaConfig {
+                    accumulator_type: F32,
+                    scales_type: e4m3,
+                    cmma_dims: tile(16, 8, 64),
+                    scales_factor: 4,
+                },
+            },
+        };
+        let mxfp4 = ThroughputKey {
+            mode: ThroughputMode::ComputeScaledMma {
+                dtype: E2M1X2,
+                config: ComputeScaledMmaConfig {
+                    accumulator_type: F32,
+                    scales_type: ue8m0,
+                    cmma_dims: tile(16, 8, 64),
+                    scales_factor: 2,
+                },
+            },
+        };
+        assert!(keys.contains(&nvfp4));
+        assert!(keys.contains(&mxfp4));
+        assert_eq!(set.measured_key(nvfp4), nvfp4);
+        assert_eq!(set.measured_key(mxfp4), mxfp4);
     }
 }

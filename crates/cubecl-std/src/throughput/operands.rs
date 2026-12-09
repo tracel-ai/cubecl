@@ -2,7 +2,10 @@ use cubecl_core::ir::{
     ElemType, FloatKind,
     features::{Features, TypeUsage},
 };
-use cubecl_runtime::{client::Client, throughput::ComputeCmmaConfig};
+use cubecl_runtime::{
+    client::Client,
+    throughput::{ComputeCmmaConfig, ComputeScaledMmaConfig},
+};
 
 use crate::throughput::compute_direct;
 
@@ -74,6 +77,45 @@ impl CooperativeMatrix {
                 && it.n as usize == config.cmma_dims.n
                 && it.k as usize == config.cmma_dims.k
         })
+    }
+}
+
+/// The block-scaled matrix instruction a compute-scaled-mma probe launches.
+pub(super) struct ScaledMatrix;
+
+impl ScaledMatrix {
+    /// Whether the compute-scaled-mma probe can launch an instruction of these element types.
+    pub(super) fn probeable(
+        dtype: ElemType,
+        accumulator_type: ElemType,
+        scales_type: ElemType,
+    ) -> bool {
+        dtype == ElemType::Float(FloatKind::E2M1x2)
+            && accumulator_type == ElemType::Float(FloatKind::F32)
+            && matches!(
+                scales_type,
+                ElemType::Float(FloatKind::E4M3 | FloatKind::UE8M0)
+            )
+    }
+
+    /// Whether `features` advertises the block-scaled MMA instruction for `dtype` and `config`
+    /// and the probe can launch it.
+    pub(super) fn implemented(
+        features: &Features,
+        dtype: ElemType,
+        config: ComputeScaledMmaConfig,
+    ) -> bool {
+        Self::probeable(dtype, config.accumulator_type, config.scales_type)
+            && features.matmul.scaled_mma.iter().any(|it| {
+                it.a_type == dtype
+                    && it.b_type == dtype
+                    && it.cd_type == config.accumulator_type
+                    && it.scales_type == config.scales_type
+                    && it.m as usize == config.cmma_dims.m
+                    && it.n as usize == config.cmma_dims.n
+                    && it.k as usize == config.cmma_dims.k
+                    && it.scales_factor == config.scales_factor
+            })
     }
 }
 

@@ -4,7 +4,7 @@ use cubecl_ir::{
 };
 
 /// The matrix instruction a [`ComputeCmma`](super::ThroughputMode::ComputeCmma) probe times.
-#[derive(Eq, PartialEq, Clone, Hash, Debug, Copy)]
+#[derive(Eq, PartialEq, Clone, Hash, Debug, Copy, PartialOrd, Ord)]
 #[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]
 pub struct ComputeCmmaConfig {
     /// The data type used to store the running sum.
@@ -13,11 +13,26 @@ pub struct ComputeCmmaConfig {
     pub cmma_dims: CmmaDims,
 }
 
+/// The block-scaled matrix instruction a
+/// [`ComputeScaledMma`](super::ThroughputMode::ComputeScaledMma) probe times.
+#[derive(Eq, PartialEq, Clone, Hash, Debug, Copy, PartialOrd, Ord)]
+#[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]
+pub struct ComputeScaledMmaConfig {
+    /// The data type used to store the running sum.
+    pub accumulator_type: AccumulatorType,
+    /// The element type of the block scales.
+    pub scales_type: ElemType,
+    /// The tile one instruction computes.
+    pub cmma_dims: CmmaDims,
+    /// Number of scales per tile row or column along `k`.
+    pub scales_factor: u32,
+}
+
 /// The element type of the accumulator.
 pub type AccumulatorType = ElemType;
 
 /// The M, N, and K dimensions of a matrix multiplication.
-#[derive(Eq, PartialEq, Clone, Hash, Debug, Copy)]
+#[derive(Eq, PartialEq, Clone, Hash, Debug, Copy, PartialOrd, Ord)]
 #[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]
 pub struct CmmaDims {
     /// Rows in the output matrix.

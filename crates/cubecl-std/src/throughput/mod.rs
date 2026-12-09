@@ -15,7 +15,7 @@ pub use launch::*;
 pub use link::*;
 pub use runners::*;
 
-use operands::{Arithmetic, CooperativeMatrix};
+use operands::{Arithmetic, CooperativeMatrix, ScaledMatrix};
 use peak_set::DevicePeakSet;
 use pooling::PooledProbes;
 use repeat::fastest_of;

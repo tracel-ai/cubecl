@@ -1,4 +1,4 @@
-use crate::throughput::{CmmaDims, ComputeCmmaConfig};
+use crate::throughput::{CmmaDims, ComputeCmmaConfig, ComputeScaledMmaConfig};
 use alloc::{format, string::String};
 use core::time::Duration;
 use cubecl_ir::{ElemType, FloatKind};
@@ -6,7 +6,7 @@ use thiserror::Error;
 
 /// What the probes measure, as opposed to which release ran them. Bump it when
 /// a probe changes what it reports.
-pub const PROBE_VERSION: u32 = 6;
+pub const PROBE_VERSION: u32 = 7;
 
 /// Bytes one buffer of a [`ThroughputMode::Memory`] probe moves per pass at its
 /// default working set. The probe's buffer is a multiple of this, and both are
@@ -71,6 +71,13 @@ pub enum ThroughputMode {
         /// The configuration of the CMMA operation.
         config: ComputeCmmaConfig,
     },
+    /// Compute block-scaled matrix multiplication with scaled MMA hardware acceleration.
+    ComputeScaledMma {
+        /// The data type of the matrix operands.
+        dtype: ElemType,
+        /// The configuration of the scaled MMA operation.
+        config: ComputeScaledMmaConfig,
+    },
     /// Traffic across the memory interface, as described by its [`MemorySpec`].
     ///
     /// `bytes` is the total one pass moves, so a
@@ -116,6 +123,7 @@ impl ThroughputMode {
             Self::Memory(spec) => Some(*spec),
             Self::ComputeDirect { .. }
             | Self::ComputeCmma { .. }
+            | Self::ComputeScaledMma { .. }
             | Self::Launch
             | Self::CacheRead { .. }
             | Self::SharedRead => None,
@@ -162,6 +170,7 @@ impl ThroughputKey {
         match self.mode {
             ThroughputMode::ComputeDirect { dtype } => dtype,
             ThroughputMode::ComputeCmma { dtype, .. } => dtype,
+            ThroughputMode::ComputeScaledMma { dtype, .. } => dtype,
             // For memory and launch throughput, we use a default element type (F32).
             ThroughputMode::Memory(_)
             | ThroughputMode::Launch
@@ -358,9 +367,9 @@ impl ThroughputValue {
     /// `512.0000 Gbytes/s`, `3µs/launch`, or `N/A` where it measured nothing.
     pub fn format(&self, key: &ThroughputKey) -> String {
         match key.mode {
-            ThroughputMode::ComputeDirect { .. } | ThroughputMode::ComputeCmma { .. } => {
-                format_rate(self.ops_per_s(), "OPS")
-            }
+            ThroughputMode::ComputeDirect { .. }
+            | ThroughputMode::ComputeCmma { .. }
+            | ThroughputMode::ComputeScaledMma { .. } => format_rate(self.ops_per_s(), "OPS"),
             ThroughputMode::Memory(_) => format_rate(self.bytes_per_s(key), "bytes"),
             ThroughputMode::Launch => format_per_launch(self.duration_per_op()),
             ThroughputMode::CacheRead { .. } | ThroughputMode::SharedRead => {

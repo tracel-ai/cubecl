@@ -10,9 +10,10 @@ use cubecl_runtime::{
 };
 
 use crate::throughput::{
-    Arithmetic, CooperativeMatrix, DevicePeakSet, LaunchConfig, PooledProbes, ShapeSweep,
-    WorkerSweep, cache_read, compute_cmma, compute_direct, fastest_of, launch_overhead,
-    memory_direct, memory_probe, memory_read, memory_write, shared_read,
+    Arithmetic, CooperativeMatrix, DevicePeakSet, LaunchConfig, PooledProbes, ScaledMatrix,
+    ShapeSweep, WorkerSweep, cache_read, compute_cmma, compute_direct, compute_scaled_mma,
+    fastest_of, launch_overhead, memory_direct, memory_probe, memory_read, memory_write,
+    shared_read,
 };
 
 /// Measure peak throughput on `device` for each of the given `keys`.
@@ -236,6 +237,12 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
         } => ShapeSweep::new(alloc::vec![launch_config])
             .fastest(|config| compute_cmma::build_kernel(client, key, cmma_config, config))
             .map(|(value, _)| value),
+        ThroughputMode::ComputeScaledMma {
+            dtype,
+            config: scaled_config,
+        } => ShapeSweep::new(alloc::vec![launch_config])
+            .fastest(|config| compute_scaled_mma::build_kernel(client, dtype, scaled_config, config))
+            .map(|(value, _)| value),
         ThroughputMode::Memory(spec) => {
             let (value, fastest) = ShapeSweep::new(WorkerSweep::shapes(
                 client,
@@ -271,6 +278,9 @@ pub(super) fn declined(features: &Features, key: ThroughputKey) -> bool {
         ThroughputMode::ComputeDirect { dtype } => !Arithmetic::computed_in(features, dtype),
         ThroughputMode::ComputeCmma { dtype, config } => {
             !CooperativeMatrix::implemented(features, dtype, config)
+        }
+        ThroughputMode::ComputeScaledMma { dtype, config } => {
+            !ScaledMatrix::implemented(features, dtype, config)
         }
         ThroughputMode::Memory(_)
         | ThroughputMode::Launch
@@ -519,5 +529,55 @@ mod tests {
                 mode: ThroughputMode::Launch
             }
         ));
+    }
+
+    #[test]
+    fn a_scaled_mma_shape_the_device_does_not_have_is_declined() {
+        use cubecl_core::ir::features::ScaledMmaConfig;
+        use cubecl_runtime::throughput::ComputeScaledMmaConfig;
+
+        let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let ue8m0 = ElemType::Float(FloatKind::UE8M0);
+        let tile = CmmaDims { m: 16, n: 8, k: 64 };
+        let nvfp4 = ThroughputKey {
+            mode: ThroughputMode::ComputeScaledMma {
+                dtype: e2m1x2,
+                config: ComputeScaledMmaConfig {
+                    accumulator_type: F32,
+                    scales_type: e4m3,
+                    cmma_dims: tile,
+                    scales_factor: 4,
+                },
+            },
+        };
+        let mxfp4 = ThroughputKey {
+            mode: ThroughputMode::ComputeScaledMma {
+                dtype: e2m1x2,
+                config: ComputeScaledMmaConfig {
+                    accumulator_type: F32,
+                    scales_type: ue8m0,
+                    cmma_dims: tile,
+                    scales_factor: 2,
+                },
+            },
+        };
+
+        let mut features = Features::default();
+        assert!(declined(&features, nvfp4));
+        assert!(declined(&features, mxfp4));
+
+        features.matmul.scaled_mma.insert(ScaledMmaConfig {
+            a_type: e2m1x2,
+            b_type: e2m1x2,
+            cd_type: F32,
+            scales_type: e4m3,
+            m: 16,
+            n: 8,
+            k: 64,
+            scales_factor: 4,
+        });
+        assert!(!declined(&features, nvfp4));
+        assert!(declined(&features, mxfp4));
     }
 }
