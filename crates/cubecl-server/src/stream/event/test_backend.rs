@@ -4,10 +4,9 @@
 use super::{EventStreamCreator, EventStreamSyncer};
 use crate::logging::ServerLogger;
 use crate::memory_management::{ErrorGraph, FailureId};
-use crate::server::{BufferBinding, Handle, ServerError};
+use crate::server::{BufferBinding, ServerError};
 use crate::stream::{PoolTainter, StreamCapture, StreamPool, Tainter};
 use core::sync::atomic::{AtomicBool, Ordering};
-use cubecl_environment::stream::StreamId;
 use cubecl_runtime::server::DeviceCaptures;
 use std::sync::Arc;
 
@@ -108,14 +107,4 @@ pub fn tainter() -> PoolTainter<EventStreamCreator<GatedStreamSyncer>> {
         1,
     );
     PoolTainter::new(pool, Arc::new(ServerLogger::default()))
-}
-
-/// A binding of a fresh buffer on `stream`, which never reaches a device.
-pub fn binding_on(stream: StreamId) -> BufferBinding {
-    Handle::new(service(), stream, 10).binding()
-}
-
-/// A service for handles that never reach a device.
-pub fn service() -> cubecl_common::device::ServiceId {
-    cubecl_common::device::ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0))
 }

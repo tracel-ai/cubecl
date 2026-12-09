@@ -164,8 +164,14 @@ pub fn reason(error: &ServerError) -> String {
 }
 
 /// A service for handles that never reach a device.
-fn service() -> cubecl_common::device::ServiceId {
+pub fn service() -> cubecl_common::device::ServiceId {
     cubecl_common::device::ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0))
+}
+
+/// A binding of a fresh, unallocated buffer of 10 bytes on `stream`, which never reaches a
+/// device.
+pub fn binding_on(stream: StreamId) -> BufferBinding {
+    Handle::new(service(), stream, 10).binding()
 }
 
 impl Harness {

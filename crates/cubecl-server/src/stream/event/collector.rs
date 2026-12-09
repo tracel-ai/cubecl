@@ -119,11 +119,12 @@ impl<B: EventStreamSyncer> Drop for GarbageCollector<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_backend::{GatedStreamSyncer, MAX_STREAM_COUNT, service};
+    use super::super::test_backend::{GatedStreamSyncer, MAX_STREAM_COUNT};
     use super::*;
     use crate::logging::ServerLogger;
     use crate::server::Handle;
     use crate::stream::StreamPool;
+    use crate::stream::test_harness::service;
     use core::sync::atomic::AtomicBool;
     use std::sync::Arc;
 

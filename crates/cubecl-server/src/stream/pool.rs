@@ -198,6 +198,18 @@ mod tests {
     }
 
     #[test]
+    fn the_stream_ids_name_regular_streams_only() {
+        let mut pool = StreamPool::new(Counter(0), 4, 1);
+        pool.get_or_create_special(0).unwrap();
+        pool.get_or_create(&StreamId { value: 2 }).unwrap();
+
+        assert_eq!(
+            pool.stream_ids().collect::<Vec<_>>(),
+            [StreamId { value: 2 }]
+        );
+    }
+
+    #[test]
     fn logical_streams_fold_onto_one_slot() {
         let mut pool = StreamPool::new(Counter(0), 4, 0);
         let created = *pool.get_or_create(&StreamId { value: 1 }).unwrap();

@@ -554,12 +554,8 @@ mod tests {
     use super::*;
     use crate::memory_management::{ManagedMemoryHandle, ManagedMemoryId};
     use crate::server::Handle;
+    use crate::stream::test_harness::service;
     use alloc::vec;
-
-    /// A service for handles that never reach a device.
-    fn service() -> cubecl_common::device::ServiceId {
-        cubecl_common::device::ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0))
-    }
 
     const OWNER: StreamId = StreamId { value: 7 };
     const NEIGHBOUR: StreamId = StreamId { value: 8 };
@@ -745,18 +741,83 @@ mod tests {
     }
 
     #[test]
-    fn only_the_owner_ends_a_planning_run_while_its_capture_is_prepared() {
+    fn a_planning_run_ends_only_while_a_capture_is_prepared() {
         let mut capture = StreamCapture::new(&DeviceCaptures::default());
-        assert!(capture.end_run(OWNER).is_err(), "no capture is prepared");
-        capture.prepare(OWNER).unwrap();
-        assert!(capture.end_run(NEIGHBOUR).is_err(), "a neighbour's");
 
+        assert!(capture.end_run(OWNER).is_err());
+    }
+
+    #[test]
+    fn only_the_owner_ends_a_planning_run() {
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        capture.prepare(OWNER).unwrap();
+
+        assert!(capture.end_run(NEIGHBOUR).is_err());
         capture.end_run(OWNER).unwrap();
-        capture.begin().unwrap();
+    }
+
+    #[test]
+    fn no_planning_run_ends_once_the_window_is_open() {
+        let capture = recording();
+
+        assert!(capture.ensure_planned_by(OWNER).is_err());
+    }
+
+    /// What the planning runs kept stays until it is forgotten, which a moved-apart window does.
+    #[test]
+    fn a_planning_runs_kept_buffer_stays_until_forgotten() {
+        let (mut capture, _kept) = planned(8);
+        assert_eq!(capture.planned_kept().count(), 1);
+
+        capture.abort();
+        assert_eq!(capture.planned_kept().count(), 1, "giving up moves nothing");
+        capture.forget_planned_kept();
+
+        assert_eq!(capture.planned_kept().count(), 0);
+    }
+
+    /// The staging a planning run reserved is held until the window opens, and only while
+    /// preparing.
+    #[test]
+    fn primed_staging_is_held_until_the_window_opens() {
+        let staging = ManagedMemoryHandle::new().to_binding();
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        capture.prime(&staging);
         assert!(
-            capture.ensure_planned_by(OWNER).is_err(),
-            "the window is open"
+            capture.primed.is_empty(),
+            "nothing is primed outside a capture"
         );
+
+        capture.prepare(OWNER).unwrap();
+        capture.prime(&staging);
+        assert_eq!(capture.primed.len(), 1);
+        capture.begin().unwrap();
+
+        assert!(capture.primed.is_empty(), "opening the window releases it");
+    }
+
+    #[test]
+    fn a_window_hands_off_the_peer_memory_its_launches_bind() {
+        let mut capture = recording();
+        capture.retain_peer(buffer());
+        capture.end(OWNER).unwrap();
+
+        assert_eq!(capture.drain_retained_peers().count(), 1);
+        assert_eq!(capture.drain_retained_peers().count(), 0);
+    }
+
+    /// What the recorded run places as an output is held for the graph, whether or not the work
+    /// keeps it.
+    #[test]
+    fn a_recorded_output_is_held_for_the_graph() {
+        let (mut capture, _kept) = planned(8);
+        capture.begin().unwrap();
+        let placement = capture.place(OWNER, 8);
+        assert_eq!(placement, Placement::Output);
+        capture.allocated(OWNER, 8, ManagedMemoryHandle::new().to_binding(), placement);
+        capture.end(OWNER).unwrap();
+
+        assert_eq!(capture.drain_retained_outputs().count(), 1);
     }
 
     /// The check a backend makes before it reclaims a run's deferred frees refuses an end with no

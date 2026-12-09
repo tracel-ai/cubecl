@@ -368,7 +368,7 @@ enum BytesClaim {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_harness::{Harness, error, reason};
+    use super::super::test_harness::{Harness, error, reason, service};
     use super::WRITE_SET_COUNT_MAX;
     use crate::memory_management::MemoryConfiguration;
     use crate::server::{BufferBinding, Handle};
@@ -479,9 +479,9 @@ mod tests {
         );
     }
 
+    #[cfg(not(exclusive_memory_only))]
     #[test]
     fn a_read_returns_bytes_iff_their_last_writer_succeeded_adaptive() {
-        #[cfg(not(exclusive_memory_only))]
         for seed in 0..SEED_COUNT {
             run(MemoryConfiguration::Adaptive, seed);
         }
@@ -496,9 +496,7 @@ mod tests {
 
     /// A buffer of a reservation that failed has no bytes to read.
     fn unallocated() -> BufferBinding {
-        let service =
-            cubecl_common::device::ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0));
-        Handle::new(service, StreamId::current(), 32).binding()
+        Handle::new(service(), StreamId::current(), 32).binding()
     }
 
     #[test]
@@ -523,13 +521,16 @@ mod tests {
         assert!(reason(&found.error).contains("out of memory"));
     }
 
+    /// A shared buffer whose write failed reads its write failure record, and the graph holds
+    /// no failure of it.
     #[test]
-    fn a_shared_buffer_reads_its_write_failure_record() {
+    fn a_shared_buffer_whose_write_failed_reads_its_record() {
         let mut harness = Harness::new(MemoryConfiguration::ExclusivePages, 1);
         let binding = harness.alloc();
         binding.memory.descriptor().share();
 
         harness.write(binding.clone(), Err(error("a peer's write")));
+
         let read = harness
             .read(&binding)
             .expect_err("the record should hold the failure");
@@ -538,11 +539,39 @@ mod tests {
             harness.graph().is_empty(),
             "the graph holds no failure of it"
         );
+    }
+
+    #[test]
+    fn a_shared_buffer_written_again_reads_clean() {
+        let mut harness = Harness::new(MemoryConfiguration::ExclusivePages, 1);
+        let binding = harness.alloc();
+        binding.memory.descriptor().share();
+        harness.write(binding.clone(), Err(error("a peer's write")));
 
         harness.write(binding.clone(), Ok(()));
+
         harness
             .read(&binding)
             .expect("written again, the record should be clean");
+    }
+
+    /// A launch reading a shared buffer whose write failed finds that failure, held on the graph
+    /// from then on.
+    #[test]
+    fn a_read_of_a_shared_buffer_finds_its_records_failure() {
+        let mut harness = Harness::new(MemoryConfiguration::ExclusivePages, 1);
+        let binding = harness.alloc();
+        binding.memory.descriptor().share();
+        harness.write(binding.clone(), Err(error("a peer's write")));
+
+        let found = harness
+            .device
+            .tainter
+            .read_failure([&binding].into_iter())
+            .expect("the record's failure should claim the input");
+
+        assert!(reason(&found.error).contains("a peer's write"));
+        assert_eq!(harness.graph().len(), 1, "held on the graph now");
     }
 
     /// A binding whose slot no stream was ever created on is not the pool's to answer for: a

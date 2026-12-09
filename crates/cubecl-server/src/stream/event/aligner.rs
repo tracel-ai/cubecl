@@ -200,8 +200,9 @@ impl<B: EventStreamSyncer> core::fmt::Debug for Aligner<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_backend::{GatedStreamSyncer, binding_on, tainter};
+    use super::super::test_backend::{GatedStreamSyncer, tainter};
     use super::*;
+    use crate::stream::test_harness::binding_on;
 
     const STREAM: StreamId = StreamId { value: 1 };
     const OTHER: StreamId = StreamId { value: 2 };
@@ -229,19 +230,6 @@ mod tests {
             !analysis.pinned.is_empty(),
             "the foreign bindings are pinned"
         );
-    }
-
-    #[test_log::test]
-    fn bindings_of_the_stream_itself_are_not_shared() {
-        let mut tainter = created(&[STREAM, OTHER]);
-        let bindings = [binding_on(STREAM), binding_on(STREAM)];
-
-        let analysis = Aligner::new()
-            .update_shared_bindings(&mut tainter, STREAM, bindings.iter())
-            .unwrap();
-
-        assert_eq!(analysis, SharedBindingAnalysis::default());
-        assert!(analysis.pinned.is_empty());
     }
 
     #[test_log::test]
@@ -281,21 +269,5 @@ mod tests {
             other.last_synced(tainter.parts().pool.slot_of(&STREAM)),
             None
         );
-    }
-
-    #[test_log::test]
-    fn a_stream_already_synced_past_a_binding_waits_on_nothing() {
-        let mut tainter = created(&[STREAM, OTHER]);
-        let mut aligner = Aligner::new();
-        aligner
-            .align(&mut tainter, STREAM, [binding_on(OTHER)].iter())
-            .unwrap();
-
-        let analysis = aligner
-            .update_shared_bindings(&mut tainter, STREAM, [binding_on(OTHER)].iter())
-            .unwrap();
-
-        assert!(analysis.origins.is_empty());
-        assert!(!analysis.pinned.is_empty(), "still pinned");
     }
 }

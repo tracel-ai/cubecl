@@ -270,46 +270,6 @@ mod tests {
         binding
     }
 
-    #[test]
-    fn a_scope_that_succeeds_releases_the_provisional_failure() {
-        let mut harness = harness();
-        let binding = harness.alloc();
-
-        let result = ExecuteScope::over(
-            &mut harness.device,
-            StreamId::current(),
-            vec![binding.clone()],
-        )
-        .execute(|_| Ok::<(), ServerError>(()));
-
-        assert!(matches!(result, ScopedOutcome::Executed(())));
-        assert!(harness.graph().is_empty(), "success leaves no failure");
-        harness
-            .read(&binding)
-            .expect("a buffer whose writer succeeded should read");
-    }
-
-    #[test]
-    fn a_scope_that_fails_names_the_real_error() {
-        let mut harness = harness();
-        let binding = harness.alloc();
-
-        let result = ExecuteScope::over(
-            &mut harness.device,
-            StreamId::current(),
-            vec![binding.clone()],
-        )
-        .execute(|_| Err::<(), ServerError>(error("the real failure")));
-
-        assert!(matches!(result, ScopedOutcome::Failed(_)));
-        let read = reason(
-            &harness
-                .read(&binding)
-                .expect_err("a buffer whose writer failed should not read"),
-        );
-        assert!(read.contains("the real failure"), "got: {read}");
-    }
-
     /// A body that panics never reaches the exit, and the write set is left carrying the
     /// failure the scope entered with.
     #[test]

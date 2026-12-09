@@ -219,6 +219,33 @@ mod tests {
     }
 
     #[test]
+    fn a_relocation_while_a_stream_records_flushes_and_moves_nothing() {
+        let mut scheduler = created(&[STREAM, OTHER]);
+        scheduler.get_or_insert(&OTHER).need = RelocationNeed::Recording;
+
+        scheduler
+            .relocating(STREAM)
+            .relocate_memory(RelocationScope::Device, RelocationReason::Explicit);
+
+        assert_eq!(scheduler.get_or_insert(&STREAM).flushes, 0);
+    }
+
+    #[test]
+    fn the_device_needs_what_its_streams_need_joined() {
+        let mut scheduler = created(&[STREAM, OTHER]);
+        let need = |scheduler: &mut SchedulerMultiStream<MockTaskEnqueuer>| {
+            scheduler
+                .relocating(STREAM)
+                .relocation_need(RelocationScope::Device)
+        };
+        assert_eq!(need(&mut scheduler), RelocationNeed::Nothing);
+
+        scheduler.get_or_insert(&OTHER).need = RelocationNeed::Recording;
+
+        assert_eq!(need(&mut scheduler), RelocationNeed::Recording);
+    }
+
+    #[test]
     fn moving_apart_is_refused_while_recording() {
         let mut scheduler = created(&[STREAM]);
         scheduler.get_or_insert(&STREAM).need = RelocationNeed::Recording;

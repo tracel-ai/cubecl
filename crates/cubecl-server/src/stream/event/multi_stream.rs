@@ -139,10 +139,11 @@ impl<B: EventStreamSyncer> TainterLender for MultiStream<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_backend::{GatedStreamSyncer, MAX_STREAM_COUNT, service};
+    use super::super::test_backend::{GatedStreamSyncer, MAX_STREAM_COUNT};
     use super::*;
     use crate::memory_management::ManagedMemoryHandle;
     use crate::server::Handle;
+    use crate::stream::test_harness::service;
     use core::sync::atomic::{AtomicBool, Ordering};
 
     const PRODUCER: StreamId = StreamId { value: 1 };

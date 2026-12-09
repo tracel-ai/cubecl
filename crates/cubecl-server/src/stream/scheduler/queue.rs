@@ -293,17 +293,11 @@ fn push_once(slots: &mut Vec<usize>, slot: usize) {
 mod tests {
     use super::super::test_backend::{MAX_TASK_COUNT, MockTaskEnqueuer, scheduler, scheduler_with};
     use super::*;
-    use crate::server::Handle;
     use crate::stream::SchedulerMultiStream;
+    use crate::stream::test_harness::binding_on;
 
     const STREAM: StreamId = StreamId { value: 1 };
     const OTHER: StreamId = StreamId { value: 2 };
-
-    fn binding_on(stream: StreamId) -> BufferBinding {
-        let service =
-            cubecl_common::device::ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0));
-        Handle::new(service, stream, 8).binding()
-    }
 
     fn enqueued(
         scheduler: &mut SchedulerMultiStream<MockTaskEnqueuer>,
