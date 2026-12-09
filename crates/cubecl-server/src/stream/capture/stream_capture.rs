@@ -123,8 +123,7 @@ impl StreamCapture {
 
     /// The pages the recording touched, each named once, drained as the window closes.
     pub fn drain_touched(&mut self) -> impl Iterator<Item = TouchedPage> + '_ {
-        self.touched.sort_unstable();
-        self.touched.dedup();
+        deduplicate(&mut self.touched);
         self.touched.drain(..)
     }
 
@@ -167,7 +166,8 @@ impl StreamCapture {
             return;
         }
         self.planner.allocated(size_bytes, &binding, placement);
-        if retains_output(placement, self.state.is_recording()) {
+        let recording = self.state.is_recording();
+        if placement == Placement::Output && recording {
             self.retained_outputs.push(binding);
         }
     }
@@ -201,7 +201,7 @@ impl StreamCapture {
                  before its window opens",
             ));
         }
-        if self.planner.is_running() {
+        if self.planner.plan().running {
             return Err(ServerError::graph_state(
                 "a planning run starts only once the last one ended with `graph_end_run`",
             ));
@@ -220,7 +220,7 @@ impl StreamCapture {
     /// way: the plan the last one settled would be replaced by an empty run.
     pub fn end_run(&mut self, caller: StreamId) -> Result<bool, ServerError> {
         self.ensure_planned_by(caller)?;
-        if !self.planner.is_running() {
+        if !self.planner.plan().running {
             return Err(ServerError::graph_state(
                 "a planning run ends only while one is under way: `graph_prepare` starts the \
                  first, `graph_start_run` each next one",
@@ -257,7 +257,7 @@ impl StreamCapture {
     /// planning run may sit on room another graph's replay writes, since planning carves that
     /// room as the recording does.
     pub fn planned_kept(&self) -> impl Iterator<Item = ManagedMemoryBinding> + '_ {
-        self.planner.kept()
+        self.planner.plan().kept_alive()
     }
 
     /// Forget what the planning runs left alive, once it moved apart: a window refused before
@@ -269,13 +269,13 @@ impl StreamCapture {
     /// The sizes of the plan's outputs, in allocation order: what a recording that follows it
     /// places apart.
     pub fn planned_output_sizes(&self) -> impl Iterator<Item = u64> + '_ {
-        self.planner.planned_output_sizes()
+        self.planner.plan().output_sizes()
     }
 
     /// Whether the window may open: a recording with no plan could put an output on room
     /// another graph's replay writes.
     pub fn has_plan(&self) -> bool {
-        self.planner.origin() == PlanOrigin::PlanningRun
+        self.planner.plan().origin == PlanOrigin::PlanningRun
     }
 
     /// End the recorded run, once its deferred frees are reclaimed: the first buffer it keeps
@@ -425,7 +425,7 @@ impl StreamCapture {
     ///
     /// As [`prepare`](Self::prepare).
     pub fn prepare_retry(&mut self, owner: StreamId) -> Result<bool, ServerError> {
-        if self.planner.origin() != PlanOrigin::RefusedRecording {
+        if self.planner.plan().origin != PlanOrigin::RefusedRecording {
             return Ok(false);
         }
         self.state.prepare(owner)?;
@@ -470,9 +470,11 @@ impl StreamCapture {
 
 impl StreamCapture {
     /// Whether what the logical `stream` allocates now is the captured work's: it owns the
-    /// capture, and a run of the work is under way.
+    /// capture, and a run of the work is under way. Between two planning runs, what the owner
+    /// allocates, a fresh input say, is not the work's, and outlives every replay.
     fn runs_work_of(&self, stream: StreamId) -> bool {
-        runs_work(self.is_owned_by(stream), self.planner.is_running())
+        let owned = self.is_owned_by(stream);
+        owned && self.planner.plan().running
     }
 
     /// Forget everything a window recorded or holds alive, and keep the plan.
@@ -498,17 +500,10 @@ fn page_update_of(recording: bool, device_recording: bool) -> PageUpdate {
     }
 }
 
-/// Whether an allocation is the captured work's: its logical stream `owns` the capture and a
-/// run is `running`. Between two planning runs, what the owner allocates, a fresh input say,
-/// is not the work's, and outlives every replay.
-fn runs_work(owns: bool, running: bool) -> bool {
-    owns && running
-}
-
-/// Whether an allocation placed as `placement` is held for the graph: an output of the
-/// recorded run.
-fn retains_output(placement: Placement, recording: bool) -> bool {
-    placement == Placement::Output && recording
+/// Sort `touched` and name each page once.
+fn deduplicate(touched: &mut Vec<TouchedPage>) {
+    touched.sort_unstable();
+    touched.dedup();
 }
 
 /// The live bindings of `recorded`, each claim once.

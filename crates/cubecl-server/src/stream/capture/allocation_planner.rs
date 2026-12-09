@@ -52,6 +52,34 @@ pub enum Placement {
     Pools,
 }
 
+/// The plan a capture follows, and where its runs are.
+#[derive(Clone, Copy)]
+pub struct Plan<'a> {
+    /// The run the plan was taken from: a recording follows only a planning run of its capture,
+    /// and a retry only a refused recording.
+    pub origin: PlanOrigin,
+    /// Whether a run of the work is under way: a planning run, from the capture's prepare or
+    /// `start_run` to `finish_run`, or the recorded run.
+    pub running: bool,
+    /// The plan's allocations, in order.
+    pub allocations: &'a [PlannedAllocation],
+    /// What the planning runs left alive when they ended, unheld.
+    pub kept: &'a [WeakMemoryBinding],
+}
+
+impl<'a> Plan<'a> {
+    /// The sizes of the plan's outputs, in allocation order: what a recording that follows it
+    /// places apart.
+    pub fn output_sizes(self) -> impl Iterator<Item = u64> + 'a {
+        output_sizes(self.allocations)
+    }
+
+    /// What the planning runs left alive that still is.
+    pub fn kept_alive(self) -> impl Iterator<Item = ManagedMemoryBinding> + 'a {
+        self.kept.iter().filter_map(WeakMemoryBinding::upgrade)
+    }
+}
+
 /// One allocation of the current run, as it was made.
 #[derive(Debug)]
 pub struct RunAllocation {
@@ -106,7 +134,7 @@ pub struct AllocationPlanner {
     /// there does not match, rebuilt whenever `last` changes.
     next_outputs: Vec<usize>,
     /// The run that just ended, before it becomes `last`. Scratch usage: filled as a run ends,
-    /// compared with `last`, then moved into it.
+    /// compared with `last`, then swapped with it.
     ended: Vec<PlannedAllocation>,
     /// What the planning runs left alive when they ended, unheld: the outputs the caller let go
     /// of since, and whatever the work kept, a cache's buffer say, which no later run allocates
@@ -133,6 +161,16 @@ pub struct Divergence {
 }
 
 impl AllocationPlanner {
+    /// The plan and the runs under way, as the capture reads them.
+    pub fn plan(&self) -> Plan<'_> {
+        Plan {
+            origin: self.origin,
+            running: self.running,
+            allocations: &self.last,
+            kept: &self.kept,
+        }
+    }
+
     /// Note an allocation of `size_bytes` bound to `memory` by the current run, placed as
     /// `placement` says.
     pub fn allocated(
@@ -166,33 +204,10 @@ impl AllocationPlanner {
         stable
     }
 
-    /// The run the plan was taken from: a recording follows only a planning run of its
-    /// capture, and a retry only a refused recording.
-    pub fn origin(&self) -> PlanOrigin {
-        self.origin
-    }
-
-    /// The sizes of the plan's outputs, in allocation order: what a recording that follows it
-    /// places apart.
-    pub fn planned_output_sizes(&self) -> impl Iterator<Item = u64> + '_ {
-        output_sizes(&self.last)
-    }
-
     /// Start a planning run: what the work allocates from here is logged, and placed by the
     /// plan, until [`finish_run`](Self::finish_run).
     pub fn start_run(&mut self) {
         self.running = true;
-    }
-
-    /// Whether a run of the work is under way, see [`start_run`](Self::start_run).
-    pub fn is_running(&self) -> bool {
-        self.running
-    }
-
-    /// What the planning runs left alive that still is, kept until
-    /// [`forget_kept`](Self::forget_kept).
-    pub fn kept(&self) -> impl Iterator<Item = ManagedMemoryBinding> + '_ {
-        self.kept.iter().filter_map(WeakMemoryBinding::upgrade)
     }
 
     /// Forget what the planning runs left alive, once it moved apart.
@@ -306,8 +321,7 @@ impl AllocationPlanner {
 
     /// Make the run that just ended the plan, taken from `origin`.
     fn adopt_ended(&mut self, origin: PlanOrigin) {
-        self.last.clear();
-        self.last.append(&mut self.ended);
+        core::mem::swap(&mut self.last, &mut self.ended);
         self.origin = origin;
         let mut next = self.last.len();
         self.next_outputs.clear();
@@ -421,7 +435,7 @@ mod tests {
         );
         assert!(!run(&mut planner, &[8, 16], &[false, true]).0);
         assert!(run(&mut planner, &[8, 16], &[false, true]).0);
-        assert_eq!(planner.origin(), PlanOrigin::PlanningRun);
+        assert_eq!(planner.plan().origin, PlanOrigin::PlanningRun);
     }
 
     /// Runs that keep the same buffers settle whatever temporaries they allocate around them.
@@ -444,7 +458,7 @@ mod tests {
         assert_eq!(placements, [Pools, Output, Output]);
         assert_eq!(divergence, None);
         assert!(
-            planner.origin() != PlanOrigin::RefusedRecording,
+            planner.plan().origin != PlanOrigin::RefusedRecording,
             "a sealed recording waits for no retry"
         );
     }
@@ -572,7 +586,7 @@ mod tests {
         let _refused = record(&mut planner, &[8, 8], &[true, true]);
 
         planner.retry();
-        assert_ne!(planner.origin(), PlanOrigin::PlanningRun);
+        assert_ne!(planner.plan().origin, PlanOrigin::PlanningRun);
     }
 
     /// A capture prepared afresh forgets a refused recording: nothing places its first run.
@@ -583,7 +597,7 @@ mod tests {
         let _refused = record(&mut planner, &[8, 8], &[true, true]);
 
         planner.clear();
-        assert_ne!(planner.origin(), PlanOrigin::RefusedRecording);
+        assert_ne!(planner.plan().origin, PlanOrigin::RefusedRecording);
         assert_eq!(planner.place_bytes(8), Pools);
     }
 
