@@ -33,7 +33,7 @@
 //! [`SmemAccumulation`](kind::SmemAccumulation) or
 //! [`SmemSlotsAccumulation`](kind::SmemSlotsAccumulation), its lanes placed by a [`LaneMap`]; the
 //! [`Stages`] and [`Slot`](stage::Slot)s a walk fills; an
-//! [`OnlineSoftmax`](ops::softmax::OnlineSoftmax), its [`Rescale`](ops::softmax::Rescale) and its
+//! [`OnlineSoftmax`](ops::softmax::OnlineSoftmax) and its
 //! [`OnlineSoftmaxState`](ops::softmax::OnlineSoftmaxState); and
 //! the [`TopK`] and [`TopValues`] lists a reduction keeps.
 //!
