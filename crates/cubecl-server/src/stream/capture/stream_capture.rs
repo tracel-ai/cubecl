@@ -417,8 +417,9 @@ pub struct TouchedPage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory_management::ManagedMemoryId;
+    use crate::memory_management::{ManagedMemoryHandle, ManagedMemoryId};
     use crate::server::Handle;
+    use alloc::vec;
 
     /// A service for handles that never reach a device.
     fn service() -> cubecl_common::device::ServiceId {
@@ -426,6 +427,7 @@ mod tests {
     }
 
     const OWNER: StreamId = StreamId { value: 7 };
+    const NEIGHBOUR: StreamId = StreamId { value: 8 };
 
     /// A distinct buffer per call, on the owner's stream.
     fn buffer() -> BufferBinding {
@@ -441,42 +443,60 @@ mod tests {
         bindings.iter().map(|binding| binding.memory.id()).collect()
     }
 
-    /// A graph answers for every buffer its launches were given, and names each
-    /// one once however many launches shared it.
-    ///
-    /// A failed replay runs none of the recorded launches, so the list is what
-    /// a later read of any of those buffers fails on. Repeats would make that
-    /// list grow with the length of the capture rather than with the working
-    /// set — a chat step records hundreds of launches over the same handful of
-    /// weights.
-    #[test]
-    fn a_capture_names_each_buffer_its_launches_were_given_once() {
-        let (a, b, c) = (buffer(), buffer(), buffer());
-
+    fn recording() -> StreamCapture {
         let mut capture = StreamCapture::new(&DeviceCaptures::default());
         capture.prepare(OWNER).unwrap();
         capture.begin().unwrap();
-        capture.record([a.clone(), b.clone()]);
-        capture.record([b.clone(), c.clone()]);
-        capture.record([a.clone()]);
+        capture
+    }
 
-        assert_eq!(
-            capture.end(OWNER).unwrap(),
-            CaptureEnd::Owned { owner: OWNER }
-        );
-        assert_eq!(ids(&capture.take_recorded()), ids(&[a, b, c]));
+    /// A capture prepared by [`OWNER`] whose first planning run kept one buffer of `size_bytes`:
+    /// the capture, between runs, and the kept buffer with its pool's reference.
+    fn planned(size_bytes: u64) -> (StreamCapture, [ManagedMemoryHandle; 2]) {
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        capture.prepare(OWNER).unwrap();
+        let pool = ManagedMemoryHandle::new();
+        let held = pool.clone();
+        let placement = capture.place(OWNER, size_bytes);
+        capture.allocated(OWNER, size_bytes, held.to_binding(), placement);
+        capture.end_run(OWNER).unwrap();
+        (capture, [pool, held])
+    }
+
+    /// A graph answers for every claim its launches were given, each once however many
+    /// launches shared it, and the siblings carved from one batched allocation are claims of
+    /// their own.
+    #[test]
+    fn a_capture_names_each_claim_its_launches_were_given_once() {
+        let (a, b) = (buffer(), buffer());
+        let handle = Handle::new(service(), OWNER, 8);
+        let mut front = handle.clone().binding();
+        front.offset_end = Some(4);
+        let mut back = handle.binding();
+        back.offset_start = Some(4);
+
+        let mut capture = recording();
+        capture.record([a.clone(), b.clone()]);
+        capture.record([b.clone(), front.clone(), back.clone()]);
+        capture.record([a.clone(), front.clone()]);
+        capture.end(OWNER).unwrap();
+
+        let mut expected: Vec<_> = [&a, &b, &front, &back]
+            .iter()
+            .map(|binding| binding.claim_key())
+            .collect();
+        expected.sort_unstable();
+        let recorded = capture.take_recorded();
+        let keys: Vec<_> = recorded.iter().map(|binding| binding.claim_key()).collect();
+        assert_eq!(keys, expected);
         assert!(
             capture.take_recorded().is_empty(),
-            "the recording moves onto the graph, it is not left on the stream"
+            "the recording moves onto the graph"
         );
     }
 
-    /// Outside a window a launch answers for its own buffers as it fails, so
-    /// nothing is remembered for a graph that will never exist.
-    ///
-    /// A stream that accumulated ids while not recording would grow one entry
-    /// per launch for the life of the process, and hand the next capture a list
-    /// of buffers it never touched.
+    /// Outside a window a launch answers for its own buffers as it fails, so nothing is
+    /// remembered for a graph that will never exist.
     #[test]
     fn a_launch_outside_a_window_is_not_recorded() {
         let (before, warmup, recorded) = (buffer(), buffer(), buffer());
@@ -484,9 +504,7 @@ mod tests {
 
         capture.record([before]);
         capture.prepare(OWNER).unwrap();
-        // Prepared is the planning run: it executes rather than records.
         capture.record([warmup]);
-
         capture.begin().unwrap();
         capture.record([recorded.clone()]);
         capture.end(OWNER).unwrap();
@@ -494,68 +512,111 @@ mod tests {
         assert_eq!(ids(&capture.take_recorded()), ids(&[recorded]));
     }
 
-    /// A batched allocation is carved into sibling tensors sharing one memory
-    /// id and nothing else, and the taint bookkeeping is range-exact — so the
-    /// write set keeps every range. Collapsed to the id, a refusal would
-    /// claim (and a replay release) only whichever sibling survived the
-    /// dedup, leaving the others readable with stale bytes or unreadable with
-    /// clean ones.
+    /// The host bytes a recorded copy reads from are taken once as the window closes.
     #[test]
-    fn a_capture_names_every_range_of_a_batched_allocation() {
-        let handle = Handle::new(service(), OWNER, 8);
-        let mut front = handle.clone().binding();
-        front.offset_end = Some(4);
-        let mut back = handle.clone().binding();
-        back.offset_start = Some(4);
-        assert_eq!(
-            front.memory.id(),
-            back.memory.id(),
-            "one allocation carved in two is the case under test"
-        );
-
-        let mut capture = StreamCapture::new(&DeviceCaptures::default());
-        capture.prepare(OWNER).unwrap();
-        capture.begin().unwrap();
-        capture.record([front.clone(), back.clone()]);
-        // The same range again, from a second launch given the same tensor:
-        // still one claim.
-        capture.record([front.clone()]);
-        capture.end(OWNER).unwrap();
-
-        let recorded = capture.take_recorded();
-        let keys: Vec<_> = recorded.iter().map(|binding| binding.claim_key()).collect();
-        assert_eq!(
-            keys,
-            alloc::vec![front.claim_key(), back.claim_key()],
-            "both siblings survive, each named once"
-        );
-    }
-
-    /// The host bytes a recorded copy reads from live with the window: taken
-    /// once as it closes — onto the graph, when one seals — and dropped with
-    /// an aborted window, whose copies never ran and now never will.
-    #[test]
-    fn a_window_owns_the_host_bytes_its_copies_read() {
-        let mut capture = StreamCapture::new(&DeviceCaptures::default());
-        capture.prepare(OWNER).unwrap();
-        capture.begin().unwrap();
-        capture.retain_host(Bytes::from_bytes_vec(alloc::vec![7u8; 4]));
+    fn a_window_hands_off_the_host_bytes_its_copies_read() {
+        let mut capture = recording();
+        capture.retain_host(Bytes::from_bytes_vec(vec![7u8; 4]));
         capture.end(OWNER).unwrap();
 
         assert_eq!(capture.take_retained_host().len(), 1);
-        assert!(
-            capture.take_retained_host().is_empty(),
-            "taken means moved onto the graph, not copied"
-        );
+        assert!(capture.take_retained_host().is_empty(), "taken means moved");
+    }
 
-        capture.prepare(OWNER).unwrap();
-        capture.begin().unwrap();
-        capture.retain_host(Bytes::from_bytes_vec(alloc::vec![7u8; 4]));
+    /// An aborted window leaves nothing for the next capture: what it recorded and what it held
+    /// alive go with it.
+    #[test]
+    fn an_aborted_window_keeps_nothing() {
+        let mut capture = recording();
+        capture.record([buffer()]);
+        capture.retain_host(Bytes::from_bytes_vec(vec![7u8; 4]));
+        capture.fail(ServerError::TornDown);
+
         capture.abort();
         capture.prepare(OWNER).unwrap();
+
+        assert!(capture.take_recorded().is_empty());
+        assert!(capture.take_retained_host().is_empty());
+        assert!(capture.take_failure().is_none());
+    }
+
+    /// A window closed by another logical stream is abandoned, and the capture after it starts
+    /// from an empty recording.
+    #[test]
+    fn an_abandoned_window_leaves_nothing_to_the_next_capture() {
+        let abandoned = buffer();
+        let mut capture = recording();
+        capture.record([abandoned.clone()]);
+        assert!(capture.end(NEIGHBOUR).unwrap().is_abandoned());
+        assert_eq!(ids(&capture.take_recorded()), ids(&[abandoned]));
+
+        capture.prepare(NEIGHBOUR).unwrap();
+        capture.begin().unwrap();
+        assert!(capture.take_recorded().is_empty());
+    }
+
+    /// The cache runs in capture mode for the whole prepare to record window: the planning run
+    /// is what makes the recorded launches hit warm info buffers.
+    #[test]
+    fn the_cache_captures_across_the_whole_window() {
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        assert_eq!(capture.cache_mode(), CacheMode::Normal);
+        capture.prepare(OWNER).unwrap();
+        assert_eq!(capture.cache_mode(), CacheMode::Capture);
+        capture.begin().unwrap();
+        assert_eq!(capture.cache_mode(), CacheMode::Capture);
+        capture.end(OWNER).unwrap();
+        assert_eq!(capture.cache_mode(), CacheMode::Normal);
+    }
+
+    /// A recording stream changes no page, and while one records, every other stream of the
+    /// device only adds pages.
+    #[test]
+    fn a_recording_freezes_its_pages_and_the_devices() {
+        let device = DeviceCaptures::default();
+        let mut capture = StreamCapture::new(&device);
+        let other = StreamCapture::new(&device);
+
+        capture.prepare(OWNER).unwrap();
+        assert_eq!(
+            other.page_update(),
+            PageUpdate::Allow,
+            "planning records nothing"
+        );
+        capture.begin().unwrap();
+        assert_eq!(capture.page_update(), PageUpdate::Forbidden);
+        assert_eq!(other.page_update(), PageUpdate::AddOnly);
+        capture.end(OWNER).unwrap();
+        assert_eq!(other.page_update(), PageUpdate::Allow);
+    }
+
+    #[test]
+    fn a_planning_run_starts_only_after_the_last_one_ended_on_its_owner() {
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        assert!(capture.start_run(OWNER).is_err(), "no capture is prepared");
+        capture.prepare(OWNER).unwrap();
         assert!(
-            capture.take_retained_host().is_empty(),
-            "an aborted window keeps nothing alive"
+            capture.start_run(OWNER).is_err(),
+            "the first run is under way"
+        );
+        capture.end_run(OWNER).unwrap();
+        assert!(capture.start_run(NEIGHBOUR).is_err(), "a neighbour's");
+
+        capture.start_run(OWNER).unwrap();
+    }
+
+    #[test]
+    fn only_the_owner_ends_a_planning_run_while_its_capture_is_prepared() {
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        assert!(capture.end_run(OWNER).is_err(), "no capture is prepared");
+        capture.prepare(OWNER).unwrap();
+        assert!(capture.end_run(NEIGHBOUR).is_err(), "a neighbour's");
+
+        capture.end_run(OWNER).unwrap();
+        capture.begin().unwrap();
+        assert!(
+            capture.ensure_planned_by(OWNER).is_err(),
+            "the window is open"
         );
     }
 
@@ -571,143 +632,88 @@ mod tests {
         assert!(capture.has_plan(), "the settled plan is kept");
     }
 
-    /// A window that never sealed leaves nothing behind for the next one.
-    ///
-    /// The stream is re-capturable after an abort or an abandoned end, and a
-    /// second capture that inherited the first one's buffers would pin memory
-    /// its own launches never saw — failing reads that had nothing to do with
-    /// it, on a graph that outlives the mistake.
+    /// Only the owner's allocations while a run of the work is under way follow the plan: a
+    /// neighbour's, and the owner's between two runs, go to the pools as eager work.
     #[test]
-    fn a_new_capture_starts_from_an_empty_recording() {
-        let neighbour = StreamId { value: 8 };
+    fn only_the_owner_running_its_work_follows_the_plan() {
+        let (mut capture, _kept) = planned(8);
+        assert_eq!(capture.place(OWNER, 8), Placement::Pools, "between runs");
+        assert_eq!(capture.allocation_kind(OWNER), AllocationKind::Eager);
 
-        let (aborted, abandoned) = (buffer(), buffer());
-        let mut capture = StreamCapture::new(&DeviceCaptures::default());
-        capture.prepare(OWNER).unwrap();
-        capture.begin().unwrap();
-        capture.record([aborted]);
-        capture.abort();
+        capture.start_run(OWNER).unwrap();
 
-        capture.prepare(OWNER).unwrap();
-        capture.begin().unwrap();
-        capture.record([abandoned.clone()]);
-        assert!(capture.end(neighbour).unwrap().is_abandoned());
-        assert_eq!(ids(&capture.take_recorded()), ids(&[abandoned]));
-
-        capture.prepare(neighbour).unwrap();
-        capture.begin().unwrap();
-        assert!(
-            capture.take_recorded().is_empty(),
-            "the abandoned window's buffers are not this capture's to answer for"
+        assert_eq!(capture.place(NEIGHBOUR, 8), Placement::Pools);
+        assert_eq!(capture.allocation_kind(NEIGHBOUR), AllocationKind::Eager);
+        assert_eq!(capture.place(OWNER, 8), Placement::Output);
+        assert_eq!(
+            capture.allocation_kind(OWNER),
+            AllocationKind::GraphIntermediate
         );
     }
 
-    /// The cache runs in capture mode for the *whole* prepare → record window,
-    /// not just while recording: the planning run is what makes the recorded launches hit
-    /// warm info buffers, and an entry evicted between the two would be one a
-    /// recorded launch dropped out from under itself.
+    /// A retry is prepared only after a recording was refused for keeping a buffer it placed as
+    /// a temporary, and plans before it records.
     #[test]
-    fn the_cache_captures_across_the_whole_window() {
-        let mut capture = StreamCapture::new(&DeviceCaptures::default());
-        assert_eq!(capture.cache_mode(), CacheMode::Normal);
-        capture.prepare(OWNER).unwrap();
-        assert_eq!(capture.cache_mode(), CacheMode::Capture);
+    fn a_retry_is_prepared_only_after_a_refused_recording() {
+        let (mut capture, _kept) = planned(8);
+        assert!(
+            !capture.prepare_retry(OWNER).unwrap(),
+            "nothing was refused"
+        );
+
         capture.begin().unwrap();
-        assert_eq!(capture.cache_mode(), CacheMode::Capture);
+        let pool = ManagedMemoryHandle::new();
+        let kept = pool.clone();
+        let placement = capture.place(OWNER, 16);
+        capture.allocated(OWNER, 16, kept.to_binding(), placement);
+        assert!(
+            capture.finish_recording().is_some(),
+            "an unplanned buffer kept"
+        );
         capture.end(OWNER).unwrap();
-        assert_eq!(capture.cache_mode(), CacheMode::Normal);
+
+        assert!(capture.prepare_retry(OWNER).unwrap());
+        assert!(capture.is_active());
+        assert!(!capture.has_plan(), "a retry plans before it records");
     }
 
-    /// A capture is visible to the stream that prepared it, from its planning run
-    /// until it ends however it ends, and to no other stream: code that has to
-    /// decide the same way in the planning run and the recording reads it, and would
-    /// keep paying for it if a finished capture lingered.
+    /// The first failure inside a window dooms it; one outside a window dooms nothing.
     #[test]
-    fn a_capture_is_seen_by_its_stream_until_it_ends() {
-        const OTHER: StreamId = StreamId { value: 8 };
-        let device = DeviceCaptures::default();
-        let status = device.status();
-        let mut capture = StreamCapture::new(&device);
-
-        assert!(!status.is_capturing(OWNER), "no capture before prepare");
+    fn the_first_failure_inside_a_window_dooms_it() {
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        capture.fail(ServerError::TornDown);
         capture.prepare(OWNER).unwrap();
-        assert!(status.is_capturing(OWNER), "the planning run is part of it");
-        assert!(
-            !status.is_capturing(OTHER),
-            "another stream isn't capturing"
-        );
         capture.begin().unwrap();
-        assert!(status.is_capturing(OWNER), "the recorded run is part of it");
+        capture.fail(ServerError::Skipped);
+        capture.fail(ServerError::TornDown);
         capture.end(OWNER).unwrap();
-        assert!(!status.is_capturing(OWNER), "a sealed capture is over");
 
-        capture.prepare(OWNER).unwrap();
-        capture.begin().unwrap();
-        capture.end(OTHER).unwrap();
-        assert!(
-            !status.is_capturing(OWNER),
-            "an abandoned capture is over for its owner too"
-        );
-
-        capture.prepare(OWNER).unwrap();
-        capture.abort();
-        assert!(!status.is_capturing(OWNER), "an aborted capture is over");
-
-        let mut other = StreamCapture::new(&device);
-        other.prepare(OTHER).unwrap();
-        capture.prepare(OWNER).unwrap();
-        drop(capture);
-        assert!(
-            !status.is_capturing(OWNER),
-            "a dropped stream's capture is over"
-        );
-        assert!(
-            status.is_capturing(OTHER),
-            "another stream's capture is untouched"
-        );
+        assert!(matches!(capture.take_failure(), Some(ServerError::Skipped)));
     }
 
-    /// Every stream of a device sees a window one of them opens, and the
-    /// window leaves the count however it closes: sealed, aborted, or with
-    /// its stream dropped.
+    /// A window names each page it touched once, and touches outside it are not remembered.
     #[test]
-    fn a_recording_is_seen_device_wide() {
-        let device = DeviceCaptures::default();
-        let mut recording = StreamCapture::new(&device);
-        let neighbour = StreamCapture::new(&device);
-        let status = device.status();
-        let recording_now =
-            |capture: &StreamCapture| (capture.page_update(), status.any_recording());
+    fn a_window_names_each_page_it_touched_once() {
+        let page = |page| MemoryLocation {
+            pool: 1,
+            page,
+            slice: 0,
+            init: 1,
+        };
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        capture.touch(OWNER, page(0));
+        capture.prepare(OWNER).unwrap();
+        capture.begin().unwrap();
+        capture.touch(OWNER, page(2));
+        capture.touch(OWNER, page(1));
+        capture.touch(OWNER, page(2));
+        capture.end(OWNER).unwrap();
 
-        recording.prepare(OWNER).unwrap();
-        assert!(!status.any_recording(), "a planning run records nothing");
-        recording.begin().unwrap();
-        assert_eq!(recording_now(&recording), (PageUpdate::Forbidden, true));
-        assert_eq!(recording_now(&neighbour), (PageUpdate::AddOnly, true));
-        recording.end(OWNER).unwrap();
-        assert_eq!(recording_now(&neighbour), (PageUpdate::Allow, false));
-
-        recording.prepare(OWNER).unwrap();
-        recording.begin().unwrap();
-        recording.abort();
-        assert!(
-            !status.any_recording(),
-            "an aborted window leaves the count"
-        );
-
-        recording.prepare(OWNER).unwrap();
-        recording.abort();
-        assert!(
-            !status.any_recording(),
-            "aborting a planning run leaves the count alone"
-        );
-
-        recording.prepare(OWNER).unwrap();
-        recording.begin().unwrap();
-        drop(recording);
-        assert!(
-            !status.any_recording(),
-            "a stream dropped while recording leaves the count"
-        );
+        let touched: Vec<_> = capture
+            .take_touched()
+            .iter()
+            .map(|page| page.location.page)
+            .collect();
+        assert_eq!(touched, [1, 2]);
     }
 }

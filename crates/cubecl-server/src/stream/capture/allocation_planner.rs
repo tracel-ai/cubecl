@@ -447,6 +447,10 @@ mod tests {
         let (placements, divergence) = record(&mut planner, &[8, 16, 8], &[false, true, true]);
         assert_eq!(placements, [Pools, Output, Output]);
         assert_eq!(divergence, None);
+        assert!(
+            !planner.has_refused_recording(),
+            "a sealed recording waits for no retry"
+        );
     }
 
     /// A first planning run has no plan to follow: everything it allocates goes to the pools.
@@ -575,17 +579,6 @@ mod tests {
         assert!(!planner.has_plan());
     }
 
-    /// Only a refused recording waits for a retry: one that sealed does not.
-    #[test]
-    fn a_sealed_recording_waits_for_no_retry() {
-        let mut planner = AllocationPlanner::default();
-        let _planned = run(&mut planner, &[8], &[true]);
-        let (_, divergence) = record(&mut planner, &[8], &[true]);
-        assert_eq!(divergence, None);
-
-        assert!(!planner.has_refused_recording());
-    }
-
     /// A capture prepared afresh forgets a refused recording: nothing places its first run.
     #[test]
     fn a_fresh_capture_forgets_a_refused_recording() {
@@ -607,13 +600,13 @@ mod tests {
     }
 
     /// A recorded run that keeps a planned temporary diverges there: that buffer sits on the
-    /// shared room. One that lets a planned output go does not: its graph holds that room.
+    /// shared room.
     #[test]
-    fn keeping_a_temporary_diverges_and_freeing_an_output_does_not() {
+    fn keeping_a_temporary_diverges() {
         let mut planner = AllocationPlanner::default();
         let _planned = run(&mut planner, &[8, 16], &[false, true]);
 
-        let (_, divergence) = record(&mut planner, &[8, 16], &[true, false]);
+        let (_, divergence) = record(&mut planner, &[8, 16], &[true, true]);
         assert_eq!(
             divergence,
             Some(Divergence {
@@ -621,6 +614,16 @@ mod tests {
                 size_bytes: 8
             })
         );
+    }
+
+    /// A recorded run that lets a planned output go does not diverge: its graph holds that room.
+    #[test]
+    fn freeing_an_output_does_not_diverge() {
+        let mut planner = AllocationPlanner::default();
+        let _planned = run(&mut planner, &[8, 16], &[false, true]);
+
+        let (_, divergence) = record(&mut planner, &[8, 16], &[false, false]);
+        assert_eq!(divergence, None);
     }
 
     /// A recorded run that keeps a buffer its plan never allocated diverges there: it went to the

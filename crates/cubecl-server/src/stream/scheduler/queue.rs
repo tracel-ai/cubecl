@@ -297,3 +297,123 @@ fn push_once(slots: &mut Vec<usize>, slot: usize) {
         slots.push(slot);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_backend::{MAX_TASK_COUNT, MockBackend, scheduler, scheduler_with};
+    use super::*;
+    use crate::server::Handle;
+    use crate::stream::SchedulerMultiStream;
+
+    const STREAM: StreamId = StreamId { value: 1 };
+    const OTHER: StreamId = StreamId { value: 2 };
+
+    fn binding_on(stream: StreamId) -> BufferBinding {
+        let service =
+            cubecl_common::device::ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0));
+        Handle::new(service, stream, 8).binding()
+    }
+
+    fn enqueued(scheduler: &mut SchedulerMultiStream<MockBackend>, stream: StreamId) -> Vec<u32> {
+        scheduler.get_or_create(&stream).enqueued.clone()
+    }
+
+    #[test]
+    fn a_stream_runs_its_tasks_once_it_holds_max_task_count() {
+        let mut scheduler = scheduler();
+        let tasks = 0..MAX_TASK_COUNT as u32;
+        for task in tasks.clone().take(MAX_TASK_COUNT - 1) {
+            scheduler.register(STREAM, task, &[], &[]);
+        }
+        assert!(enqueued(&mut scheduler, STREAM).is_empty(), "still queued");
+
+        scheduler.register(STREAM, MAX_TASK_COUNT as u32 - 1, &[], &[]);
+
+        assert_eq!(enqueued(&mut scheduler, STREAM), tasks.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_task_runs_after_the_tasks_of_the_streams_it_binds() {
+        let mut scheduler = scheduler();
+        scheduler.register(OTHER, 1, &[], &[]);
+        scheduler.register(STREAM, 2, &[STREAM], &[]);
+        assert!(
+            enqueued(&mut scheduler, OTHER).is_empty(),
+            "nothing binds it yet"
+        );
+
+        scheduler.register(STREAM, 3, &[OTHER], &[]);
+
+        assert_eq!(enqueued(&mut scheduler, OTHER), [1]);
+        assert!(enqueued(&mut scheduler, STREAM).is_empty());
+    }
+
+    #[test]
+    fn a_later_user_of_a_buffer_follows_its_foreign_writer_until_it_runs() {
+        let mut scheduler = scheduler();
+        let owned = binding_on(STREAM);
+        scheduler.register(OTHER, 1, &[STREAM], &[owned.clone()]);
+        let streams: Vec<_> = scheduler.streams_to_align(&owned).collect();
+        assert_eq!(streams, [STREAM, OTHER]);
+
+        scheduler.execute_streams(&[OTHER]);
+
+        let streams: Vec<_> = scheduler.streams_to_align(&owned).collect();
+        assert_eq!(streams, [STREAM]);
+    }
+
+    #[test]
+    fn a_write_by_the_owner_replaces_a_foreign_write() {
+        let mut scheduler = scheduler();
+        let owned = binding_on(STREAM);
+        scheduler.register(OTHER, 1, &[STREAM], &[owned.clone()]);
+
+        scheduler.register(STREAM, 2, &[STREAM, OTHER], &[owned.clone()]);
+
+        let streams: Vec<_> = scheduler.streams_to_align(&owned).collect();
+        assert_eq!(streams, [STREAM]);
+    }
+
+    /// Run the tasks queued as 1 and 2 on [`STREAM`] and 3 on [`OTHER`] together.
+    fn run_two_streams(scheduler: &mut SchedulerMultiStream<MockBackend>) {
+        scheduler.register(STREAM, 1, &[], &[]);
+        scheduler.register(STREAM, 2, &[], &[]);
+        scheduler.register(OTHER, 3, &[], &[]);
+        scheduler.execute_streams(&[STREAM, OTHER]);
+    }
+
+    #[test]
+    fn interleaving_runs_every_stream_on_the_first_alternately() {
+        let mut scheduler = scheduler_with(SchedulerStrategy::Interleave);
+
+        run_two_streams(&mut scheduler);
+
+        assert_eq!(enqueued(&mut scheduler, STREAM), [1, 3, 2]);
+        assert!(enqueued(&mut scheduler, OTHER).is_empty());
+        assert!(
+            scheduler.get_or_create(&OTHER).flushes >= 1,
+            "flushed first"
+        );
+    }
+
+    #[test]
+    fn a_sequence_runs_each_stream_on_itself() {
+        let mut scheduler = scheduler();
+
+        run_two_streams(&mut scheduler);
+
+        assert_eq!(enqueued(&mut scheduler, STREAM), [1, 2]);
+        assert_eq!(enqueued(&mut scheduler, OTHER), [3]);
+    }
+
+    #[test]
+    fn an_isolated_stream_turns_interleaving_into_a_sequence() {
+        let mut scheduler = scheduler_with(SchedulerStrategy::Interleave);
+        scheduler.get_or_create(&OTHER).isolated = true;
+
+        run_two_streams(&mut scheduler);
+
+        assert_eq!(enqueued(&mut scheduler, STREAM), [1, 2]);
+        assert_eq!(enqueued(&mut scheduler, OTHER), [3]);
+    }
+}

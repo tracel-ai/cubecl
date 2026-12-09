@@ -339,6 +339,38 @@ fn eager_work_takes_no_kept_apart_room_while_no_arena_page_is_guarded() {
     );
 }
 
+/// A graph output with no page size left in the room kept apart fails, rather than being placed
+/// on the room other graphs' replays write: each outdated pool still holds a live output.
+#[test]
+#[serial_test::serial(records)]
+fn a_graph_output_with_no_page_size_left_fails_rather_than_shares() {
+    /// Outputs enough to grow through every page size the room holds.
+    const OUTPUT_COUNT_MAX: u64 = 100;
+    let mut memory = adaptive();
+    let mut outputs = vec![];
+    for step in 0..OUTPUT_COUNT_MAX {
+        // Each output outgrows the pages the last one grew to, so it takes a page size of its own.
+        let size = (3 + 2 * step) * MIB;
+        match reserve_kind(
+            &mut memory,
+            size,
+            PageUpdate::Allow,
+            AllocationKind::GraphOutput,
+        ) {
+            Ok(output) => outputs.push(output),
+            Err(err) => {
+                assert!(
+                    matches!(err, IoError::PageSizesExhausted { .. }),
+                    "the output failed for another reason: {err}"
+                );
+                assert!(outputs.len() > 1, "the room ran out before it grew");
+                return;
+            }
+        }
+    }
+    panic!("{OUTPUT_COUNT_MAX} outputs never ran out of page sizes");
+}
+
 /// Small work outside a capture takes the room kept apart for graphs' metadata only once
 /// graphs pin every page of the small pool: a full page nothing pins gets a new small page.
 #[test]

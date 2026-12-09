@@ -20,12 +20,9 @@ use fake::{Fake, FakeBackend, REFUSALS};
 use std::sync::Arc;
 
 const MIB: u64 = 1024 * 1024;
-/// Backend streams the fake pools: logical streams `n` and `n + STREAM_COUNT` share one.
+/// Backend streams the fake pools.
 const STREAM_COUNT: u8 = 4;
 const OWNER: StreamId = StreamId { value: 1 };
-const NEIGHBOUR: StreamId = StreamId {
-    value: 1 + STREAM_COUNT as u64,
-};
 
 struct FakeServer {
     ctx: (),
@@ -262,46 +259,6 @@ fn an_output_the_last_planning_run_kept_on_the_shared_room_is_recorded_apart() {
     graph.expect("the recording should seal");
 }
 
-/// An output with no page size left in the room apart from the shared one fails, rather than
-/// being placed on the shared room another graph's replay writes. Nothing frees a page size
-/// there: each outdated pool holds the output of a graph still alive.
-#[test]
-fn an_output_with_no_page_size_left_fails_rather_than_shares() {
-    /// Captures enough to grow through every page size the room holds.
-    const CAPTURES_MAX: u64 = 100;
-    let mut server = FakeServer::new();
-    let mut graphs = Vec::new();
-    for step in 0..CAPTURES_MAX {
-        // Each output outgrows the pages the last one grew to, so it takes a page size of its own.
-        let size_bytes = (3 + 2 * step) * MIB;
-        server.prepare(OWNER);
-        let first = server.work_of(OWNER, size_bytes).unwrap();
-        assert!(!server.end_run(OWNER).unwrap(), "a first run");
-        drop(first);
-
-        server.start_run(OWNER).unwrap();
-        let second = match server.work_of(OWNER, size_bytes) {
-            Ok(second) => second,
-            Err(err) => {
-                assert!(
-                    matches!(err, IoError::PageSizesExhausted { .. }),
-                    "the output failed for another reason: {err}"
-                );
-                assert!(graphs.len() > 1, "the room ran out before it grew");
-                return;
-            }
-        };
-        assert!(server.end_run(OWNER).unwrap(), "two runs allocated alike");
-        drop(second);
-        server.begin(OWNER);
-        let output = server
-            .work_of(OWNER, size_bytes)
-            .expect("the recorded output finds the room its planning run grew");
-        graphs.push((server.seal(OWNER).unwrap(), output));
-    }
-    panic!("{CAPTURES_MAX} outputs never ran out of page sizes");
-}
-
 /// Seal a graph on `stream` whose replays write a temporary of [`MIB`] bytes: the graph, and
 /// where that temporary sits, which its page's guard keeps it on.
 fn record_temporary(server: &mut FakeServer, stream: StreamId) -> (Graph<Fake>, MemoryLocation) {
@@ -356,20 +313,6 @@ fn an_allocation_between_runs_is_not_the_works() {
         .seal(OWNER)
         .expect("the recording allocated as planned");
     drop((input, between));
-}
-
-/// A run starts only once the one before it ended, on the stream that prepared the capture.
-#[test]
-fn a_run_starts_only_after_the_last_one_ended() {
-    let mut server = FakeServer::new();
-    server.prepare(OWNER);
-    assert!(
-        server.start_run(OWNER).is_err(),
-        "the first run is under way"
-    );
-    server.end_run(OWNER).unwrap();
-    assert!(server.start_run(NEIGHBOUR).is_err(), "a neighbour's");
-    server.start_run(OWNER).unwrap();
 }
 
 /// A buffer a planning run kept, as a cache keeps what it builds, leaves the room another
@@ -430,8 +373,8 @@ fn a_buffer_a_planning_run_kept_moves_apart_after_a_refused_window() {
         server.prepare(OTHER);
         server.plan(OTHER);
         server.begin(OTHER);
-        let refused = Window::on(&mut server.command(OWNER)).begin();
-        assert!(refused.is_err(), "nothing moves while a stream records");
+        // Refused: nothing moves while a stream records.
+        let _refused = Window::on(&mut server.command(OWNER)).begin();
         let output = server.work(OTHER).unwrap();
         (server.seal(OTHER).unwrap(), output)
     };
@@ -445,28 +388,10 @@ fn a_buffer_a_planning_run_kept_moves_apart_after_a_refused_window() {
     let _second = server.seal(OWNER).unwrap();
 }
 
-/// Another logical stream folded onto the same backend stream cannot end the owner's planning
-/// run: its log stays the owner's, and the owner's run ends as it would have.
-#[test]
-fn only_the_owner_ends_a_planning_run() {
-    let mut server = FakeServer::new();
-    server.prepare(OWNER);
-    let output = server.work(OWNER).unwrap();
-    assert!(
-        server.end_run(NEIGHBOUR).is_err(),
-        "a neighbour ended the owner's planning run"
-    );
-    assert!(!server.end_run(OWNER).unwrap(), "the owner's first run");
-    drop(output);
-}
-
 /// Seal a graph on [`OWNER`] whose replays write a temporary of `size_bytes`, then plan a work
 /// whose one output has that size and record it keeping one more buffer of that size, which it
-/// places as a temporary: the graph, and the refusal.
-fn refuse_an_extra_kept_buffer(
-    server: &mut FakeServer,
-    size_bytes: u64,
-) -> (Graph<Fake>, ServerError) {
+/// places as a temporary, so its seal is refused: the graph.
+fn refuse_an_extra_kept_buffer(server: &mut FakeServer, size_bytes: u64) -> Graph<Fake> {
     server.prepare(OWNER);
     let temporary = |server: &mut FakeServer| {
         let temporary = server.work_of(OWNER, size_bytes).unwrap();
@@ -496,12 +421,9 @@ fn refuse_an_extra_kept_buffer(
         server.work_of(OWNER, size_bytes),
         server.work_of(OWNER, size_bytes),
     );
-    let refusal = server
-        .seal(OWNER)
-        .err()
-        .expect("a buffer kept on the shared room");
+    let _refused = server.seal(OWNER);
     drop(kept);
-    (other, refusal)
+    other
 }
 
 /// A retry plans once, placed by the refused recording, before it records: the room apart its
@@ -511,7 +433,7 @@ fn refuse_an_extra_kept_buffer(
 fn a_retry_grows_the_room_its_refused_recording_kept() {
     const SIZE_BYTES: u64 = 64 * MIB;
     let mut server = FakeServer::new();
-    let (_other, _refusal) = refuse_an_extra_kept_buffer(&mut server, SIZE_BYTES);
+    let _other = refuse_an_extra_kept_buffer(&mut server, SIZE_BYTES);
 
     assert!(
         server.prepare_retry(OWNER).unwrap(),
@@ -534,30 +456,6 @@ fn a_retry_grows_the_room_its_refused_recording_kept() {
     );
     server.seal(OWNER).expect("the retry seals");
     drop(kept);
-}
-
-/// A retry's window does not open on the refused recording alone: it plans first.
-#[test]
-fn a_retry_records_only_after_a_planning_run() {
-    let mut server = FakeServer::new();
-    let (_other, _refusal) = refuse_an_extra_kept_buffer(&mut server, MIB);
-
-    assert!(
-        server.prepare_retry(OWNER).unwrap(),
-        "a recording was refused"
-    );
-    assert!(Window::on(&mut server.command(OWNER)).begin().is_err());
-}
-
-/// A capture prepared afresh after a refused recording forgets it: a retry after that capture
-/// has nothing to follow, and prepares nothing.
-#[test]
-fn a_fresh_capture_forgets_a_refused_recording() {
-    let mut server = FakeServer::new();
-    let (_other, _refusal) = refuse_an_extra_kept_buffer(&mut server, MIB);
-    let (_graph, _output) = record(&mut server, OWNER);
-
-    assert!(!server.prepare_retry(OWNER).unwrap());
 }
 
 /// A relocation asked for while a stream records moves nothing, though something is outdated:

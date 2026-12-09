@@ -509,6 +509,21 @@ mod tests {
             .expect("written again, the record should be clean");
     }
 
+    /// A binding whose slot no stream was ever created on is not the pool's to answer for: a
+    /// taint of it claims nothing and leaves no failure behind, and a release is a no-op.
+    #[test]
+    fn a_binding_of_a_slot_never_created_is_skipped() {
+        let mut harness = Harness::new(MemoryConfiguration::ExclusivePages, 1);
+        let foreign = unallocated();
+        let tainter = &mut harness.device.tainter;
+
+        tainter.taint(error("nowhere to land"), [&foreign].into_iter());
+        tainter.written([&foreign].into_iter());
+
+        assert!(harness.graph().is_empty());
+        assert_eq!(harness.device.tainter.pool().streams().count(), 0);
+    }
+
     #[test]
     fn an_empty_write_set_claims_and_mints_nothing() {
         let mut harness = Harness::new(MemoryConfiguration::ExclusivePages, 1);
