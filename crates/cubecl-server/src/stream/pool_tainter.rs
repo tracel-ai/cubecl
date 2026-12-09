@@ -48,6 +48,8 @@ pub struct PoolTainter<F: StreamCreator<Stream: Tainter>> {
     /// The write sets scopes stage, lent and handed back so a launch allocates nothing for
     /// one. Arrival usage: a set lent is popped, a set handed back is pushed, emptied.
     write_sets: Vec<Vec<BufferBinding>>,
+    /// How many write sets are lent out and not handed back yet: the most the pool keeps.
+    lent_count: usize,
     logger: Arc<ServerLogger>,
 }
 
@@ -58,6 +60,7 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
             pool,
             graph: ErrorGraph::default(),
             write_sets: Vec::new(),
+            lent_count: 0,
             logger,
         }
     }
@@ -194,11 +197,18 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     /// An empty write set, lent from the pool [`return_write_set`](Self::return_write_set)
     /// refills: the caller owns the vector until it gives it back.
     pub fn write_set(&mut self) -> Vec<BufferBinding> {
+        self.lent_count += 1;
         self.write_sets.pop().unwrap_or_default()
     }
 
-    /// Hand `written` back to the pool [`write_set`](Self::write_set) lends from, emptied.
+    /// Hand `written` back to the pool [`write_set`](Self::write_set) lends from, emptied. A
+    /// vector the pool did not lend is dropped: keeping it would grow the pool by one on every
+    /// such return.
     pub fn return_write_set(&mut self, mut written: Vec<BufferBinding>) {
+        let Some(lent_count) = self.lent_count.checked_sub(1) else {
+            return;
+        };
+        self.lent_count = lent_count;
         written.clear();
         self.write_sets.push(written);
     }
@@ -523,6 +533,21 @@ mod tests {
 
         assert!(harness.graph().is_empty());
         assert_eq!(harness.device.tainter.pool().streams().count(), 0);
+    }
+
+    /// The pool keeps no more write sets than it lent: work handed a vector of its own, as a
+    /// failed peer write is, does not grow it.
+    #[test]
+    fn a_write_set_the_pool_did_not_lend_is_not_kept() {
+        let mut harness = Harness::new(MemoryConfiguration::ExclusivePages, 1);
+        let tainter = &mut harness.device.tainter;
+        let lent = tainter.write_set();
+
+        tainter.return_write_set(Vec::with_capacity(4));
+        tainter.return_write_set(lent);
+        tainter.return_write_set(Vec::with_capacity(4));
+
+        assert_eq!(tainter.write_sets.len(), 1);
     }
 
     #[test]
