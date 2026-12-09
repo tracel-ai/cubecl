@@ -87,6 +87,7 @@ impl<B: EventStreamSyncer> EventStreamCreator<B> {
 
 impl<B: EventStreamSyncer> StreamCreator for EventStreamCreator<B> {
     type Stream = EventStream<B>;
+    type Error = ServerError;
 
     fn create(&mut self) -> Result<Self::Stream, ServerError> {
         Ok(EventStream {

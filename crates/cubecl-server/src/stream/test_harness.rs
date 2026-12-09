@@ -58,6 +58,7 @@ pub struct Factory {
 
 impl StreamCreator for Factory {
     type Stream = TestStream;
+    type Error = ServerError;
 
     fn create(&mut self) -> Result<Self::Stream, ServerError> {
         Ok(TestStream {

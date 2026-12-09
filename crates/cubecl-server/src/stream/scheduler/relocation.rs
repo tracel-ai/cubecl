@@ -1,4 +1,3 @@
-use super::queue::CREATOR_NEVER_FAILS;
 use super::{ScheduledStreamCreator, Scheduler, TaskEnqueuer};
 use crate::memory_management::ManagedMemoryBinding;
 use crate::memory_management::relocation::{
@@ -40,9 +39,7 @@ where
 
     fn cleanup_memory(&mut self) {
         let (pool, graph, _) = self.tainter.parts_mut();
-        let stream = pool
-            .get_or_create(&self.stream_id)
-            .expect(CREATOR_NEVER_FAILS);
+        let stream = pool.get_or_insert(&self.stream_id);
         stream.stream_mut().cleanup_memory(graph);
     }
 }
@@ -69,9 +66,7 @@ where
         // the backend; nothing is issued while the scheduler stays borrowed below.
         let submitted = unsafe { StreamsSubmitted::new() };
         let (pool, graph, _) = self.tainter.parts_mut();
-        let stream = pool
-            .get_or_create(&self.stream_id)
-            .expect(CREATOR_NEVER_FAILS);
+        let stream = pool.get_or_insert(&self.stream_id);
         stream.stream_mut().move_apart(kept, &submitted, graph)
     }
 }
@@ -121,8 +116,7 @@ where
     B::Stream: StreamRelocator,
 {
     let need = pool
-        .get_or_create(&stream_id)
-        .expect(CREATOR_NEVER_FAILS)
+        .get_or_insert(&stream_id)
         .stream()
         .relocation_state()
         .need;
@@ -147,8 +141,7 @@ fn relocate<B>(
     let (pool, graph, _) = tainter.parts_mut();
     match scope {
         RelocationScope::Stream => pool
-            .get_or_create(&stream_id)
-            .expect(CREATOR_NEVER_FAILS)
+            .get_or_insert(&stream_id)
             .stream_mut()
             .relocate(reason, submitted, graph),
         RelocationScope::Device => pool

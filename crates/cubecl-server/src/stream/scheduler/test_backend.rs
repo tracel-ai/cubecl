@@ -6,7 +6,7 @@ use crate::memory_management::relocation::{
 };
 use crate::memory_management::{ErrorGraph, FailureId, ManagedMemoryBinding};
 use crate::server::{BufferBinding, ServerError};
-use crate::stream::{StreamCreator, Tainter};
+use crate::stream::Tainter;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -76,25 +76,11 @@ impl StreamRelocator for MockStream {
 }
 
 #[derive(Debug, Default)]
-pub struct MockFactory;
-
-impl StreamCreator for MockFactory {
-    type Stream = MockStream;
-
-    fn create(&mut self) -> Result<Self::Stream, ServerError> {
-        Ok(MockStream::default())
-    }
-}
-
-#[derive(Debug, Default)]
-pub struct MockBackend {
-    factory: MockFactory,
-}
+pub struct MockBackend;
 
 impl TaskEnqueuer for MockBackend {
     type Task = u32;
     type Stream = MockStream;
-    type Factory = MockFactory;
 
     fn enqueue(task: Self::Task, stream: &mut Self::Stream, _failures: &mut ErrorGraph) {
         stream.enqueued.push(task);
@@ -104,8 +90,8 @@ impl TaskEnqueuer for MockBackend {
         stream.flushes += 1;
     }
 
-    fn factory(&mut self) -> &mut Self::Factory {
-        &mut self.factory
+    fn create_stream(&mut self) -> Self::Stream {
+        MockStream::default()
     }
 
     fn requires_isolation(stream: &Self::Stream) -> bool {

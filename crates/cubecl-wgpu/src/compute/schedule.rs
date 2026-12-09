@@ -7,13 +7,13 @@ use crate::{
 use alloc::sync::Arc;
 use core::sync::atomic::AtomicUsize;
 use cubecl_common::{bytes::Bytes, pool::LeaseHandle, profile::TimingMethod};
-use cubecl_core::server::{BufferBinding, DeviceCaptures, ServerError};
+use cubecl_core::server::{BufferBinding, DeviceCaptures};
 use cubecl_core::{CubeCount, MemoryConfiguration, server::MetadataBindingInfo, zspace::SmallVec};
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ErrorGraph, SharedMemoryBindings},
-    stream::{StreamCreator, TaskEnqueuer},
+    stream::TaskEnqueuer,
 };
 
 /// Defines tasks that can be scheduled on a WGPU stream.
@@ -104,14 +104,13 @@ pub struct WgpuStreamCreator {
     pending_write_count: Option<Arc<AtomicUsize>>,
 }
 
-impl StreamCreator for WgpuStreamCreator {
-    type Stream = WgpuStream;
-
-    fn create(&mut self) -> Result<Self::Stream, ServerError> {
+impl WgpuStreamCreator {
+    /// A new stream.
+    pub fn create(&mut self) -> WgpuStream {
         self.count += 1;
 
         let gpu_config = self.memory_config.clone();
-        Ok(WgpuStream::new(
+        WgpuStream::new(
             self.device.clone(),
             self.queue.clone(),
             self.memory_properties.clone(),
@@ -125,7 +124,7 @@ impl StreamCreator for WgpuStreamCreator {
             &self.captures,
             self.poison.clone(),
             self.pending_write_count.clone().unwrap_or_default(),
-        ))
+        )
     }
 }
 
@@ -221,7 +220,6 @@ impl BindingsResource {
 impl TaskEnqueuer for ScheduledWgpuBackend {
     type Task = ScheduleTask;
     type Stream = WgpuStream;
-    type Factory = WgpuStreamCreator;
 
     fn enqueue(task: Self::Task, stream: &mut Self::Stream, failures: &mut ErrorGraph) {
         stream.enqueue_task(task, failures);
@@ -231,8 +229,8 @@ impl TaskEnqueuer for ScheduledWgpuBackend {
         stream.submit();
     }
 
-    fn factory(&mut self) -> &mut Self::Factory {
-        &mut self.factory
+    fn create_stream(&mut self) -> Self::Stream {
+        self.factory.create()
     }
 
     fn requires_isolation(stream: &Self::Stream) -> bool {

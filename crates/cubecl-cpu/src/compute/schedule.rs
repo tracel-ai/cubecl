@@ -10,9 +10,8 @@ use cubecl_llvm::PlironEngine;
 use cubecl_server::{
     logging::ServerLogger,
     memory_management::ErrorGraph,
-    server::ServerError,
     storage::{BytesResource, ManagedResource},
-    stream::{StreamCreator, TaskEnqueuer},
+    stream::TaskEnqueuer,
 };
 use std::sync::Arc;
 
@@ -100,16 +99,15 @@ pub struct CpuStreamCreator {
     captures: DeviceCaptures,
 }
 
-impl StreamCreator for CpuStreamCreator {
-    type Stream = CpuStream;
-
-    fn create(&mut self) -> Result<Self::Stream, ServerError> {
-        Ok(CpuStream::new(
+impl CpuStreamCreator {
+    /// A new stream.
+    pub fn create(&mut self) -> CpuStream {
+        CpuStream::new(
             self.memory_properties.clone(),
             self.memory_config.clone(),
             self.logger.clone(),
             &self.captures,
-        ))
+        )
     }
 }
 
@@ -135,7 +133,6 @@ impl ScheduledCpuBackend {
 impl TaskEnqueuer for ScheduledCpuBackend {
     type Task = ScheduleTask;
     type Stream = CpuStream;
-    type Factory = CpuStreamCreator;
 
     fn enqueue(task: Self::Task, stream: &mut Self::Stream, failures: &mut ErrorGraph) {
         stream.enqueue_task(task, failures);
@@ -145,8 +142,8 @@ impl TaskEnqueuer for ScheduledCpuBackend {
         stream.submit();
     }
 
-    fn factory(&mut self) -> &mut Self::Factory {
-        &mut self.factory
+    fn create_stream(&mut self) -> Self::Stream {
+        self.factory.create()
     }
 
     fn requires_isolation(stream: &Self::Stream) -> bool {

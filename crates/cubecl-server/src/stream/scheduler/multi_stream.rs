@@ -1,4 +1,3 @@
-use super::queue::CREATOR_NEVER_FAILS;
 use super::{ScheduledStreamCreator, Scheduler, SchedulerRelocation, TaskEnqueuer};
 use crate::logging::ServerLogger;
 use crate::memory_management::{ErrorGraph, ManagedMemoryBinding};
@@ -15,7 +14,6 @@ use cubecl_environment::stream::StreamId;
 ///
 /// # Assumptions
 ///
-/// - The backend's stream creator never fails.
 /// - A task registered with the streams of every buffer it binds, as
 ///   [`streams_to_align`](Self::streams_to_align) names them, and every buffer it writes.
 ///
@@ -89,7 +87,7 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
         stream_id: &StreamId,
     ) -> (&mut B::Stream, &mut ErrorGraph) {
         let (pool, graph, _) = self.tainter.parts_mut();
-        let stream = pool.get_or_create(stream_id).expect(CREATOR_NEVER_FAILS);
+        let stream = pool.get_or_insert(stream_id);
         (stream.stream_mut(), graph)
     }
 

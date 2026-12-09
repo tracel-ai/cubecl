@@ -14,7 +14,6 @@ mod test_harness;
 mod event;
 
 pub use capture::{CaptureEnd, Divergence, Placement, StreamCapture, TouchedPage};
-pub use creator::StreamCreator;
 pub use execute_scope::{ExecuteScope, ScopedOutcome, ScopedWriter};
 pub use scheduler::{
     SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerRelocation, SchedulerStrategy,
@@ -25,6 +24,7 @@ pub use tainter::Tainter;
 #[cfg(multi_threading)]
 pub use event::{EventStreamSyncer, MultiStream, ResolvedStreams};
 
+use creator::StreamCreator;
 use pool::StreamPool;
 use pool_tainter::PoolTainter;
 use tainter_lender::TainterLender;

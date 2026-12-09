@@ -1,8 +1,9 @@
 use super::TaskEnqueuer;
 use crate::memory_management::{ErrorGraph, FailureId};
-use crate::server::{BufferBinding, ServerError};
+use crate::server::BufferBinding;
 use crate::stream::{StreamCreator, Tainter};
 use alloc::vec::Vec;
+use core::convert::Infallible;
 
 /// A backend stream and the tasks queued on it that the scheduler has not run yet.
 #[derive(Debug)]
@@ -67,11 +68,12 @@ impl<B: TaskEnqueuer> ScheduledStreamCreator<B> {
 
 impl<B: TaskEnqueuer> StreamCreator for ScheduledStreamCreator<B> {
     type Stream = ScheduledStream<B>;
+    type Error = Infallible;
 
-    fn create(&mut self) -> Result<Self::Stream, ServerError> {
+    fn create(&mut self) -> Result<Self::Stream, Infallible> {
         Ok(ScheduledStream {
             tasks: Vec::new(),
-            stream: self.backend.factory().create()?,
+            stream: self.backend.create_stream(),
         })
     }
 }

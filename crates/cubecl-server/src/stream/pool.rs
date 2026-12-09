@@ -1,6 +1,6 @@
 use super::StreamCreator;
-use crate::server::ServerError;
 use alloc::vec::Vec;
+use core::convert::Infallible;
 use cubecl_environment::stream::StreamId;
 
 /// The backend streams of a multi-stream, created on first use: a slot per
@@ -105,7 +105,7 @@ impl<F: StreamCreator> StreamPool<F> {
     /// # Errors
     ///
     /// The factory's error when the stream has to be created and cannot be.
-    pub fn get_or_create(&mut self, id: &StreamId) -> Result<&mut F::Stream, ServerError> {
+    pub fn get_or_create(&mut self, id: &StreamId) -> Result<&mut F::Stream, F::Error> {
         let index = self.stream_index(id);
         self.get_or_create_index(index)
     }
@@ -119,13 +119,22 @@ impl<F: StreamCreator> StreamPool<F> {
     /// # Panics
     ///
     /// When `index` is not one of the pool's special streams.
-    pub fn get_or_create_special(&mut self, index: u8) -> Result<&mut F::Stream, ServerError> {
+    pub fn get_or_create_special(&mut self, index: u8) -> Result<&mut F::Stream, F::Error> {
         self.get_or_create_index(self.max_stream_count + index as usize)
     }
 }
 
+impl<F: StreamCreator<Error = Infallible>> StreamPool<F> {
+    /// The stream on `id`'s slot, created if it does not exist yet by a creator that never
+    /// fails.
+    pub fn get_or_insert(&mut self, id: &StreamId) -> &mut F::Stream {
+        let Ok(stream) = self.get_or_create(id);
+        stream
+    }
+}
+
 impl<F: StreamCreator> StreamPool<F> {
-    fn get_or_create_index(&mut self, slot: usize) -> Result<&mut F::Stream, ServerError> {
+    fn get_or_create_index(&mut self, slot: usize) -> Result<&mut F::Stream, F::Error> {
         match &mut self.streams[slot] {
             Some(stream) => Ok(stream),
             empty => Ok(empty.insert(self.factory.create()?)),
@@ -142,8 +151,9 @@ mod tests {
 
     impl StreamCreator for Counter {
         type Stream = usize;
+        type Error = core::convert::Infallible;
 
-        fn create(&mut self) -> Result<usize, ServerError> {
+        fn create(&mut self) -> Result<usize, Self::Error> {
             self.0 += 1;
             Ok(self.0)
         }

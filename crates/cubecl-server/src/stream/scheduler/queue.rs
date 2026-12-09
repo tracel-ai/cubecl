@@ -7,9 +7,6 @@ use alloc::{format, vec, vec::Vec};
 use cubecl_environment::collections::HashMap;
 use cubecl_environment::stream::StreamId;
 
-/// The Expect Message of a scheduler stream's creation, which never fails.
-pub const CREATOR_NEVER_FAILS: &str = "a scheduler's stream creator should never fail";
-
 /// A queued write into a buffer another stream owns.
 #[derive(Debug)]
 pub struct ForeignWrite {
@@ -30,10 +27,6 @@ pub struct Schedule<B: TaskEnqueuer> {
 }
 
 /// Queues tasks per stream and runs them, in order across the streams whose buffers they share.
-///
-/// # Assumptions
-///
-/// - The backend's stream creator never fails.
 ///
 /// # Guarantees
 ///
@@ -95,11 +88,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         for binding in written {
             self.record_write(tainter.pool(), stream_id, binding);
         }
-        let queued = tainter
-            .pool_mut()
-            .get_or_create(&stream_id)
-            .expect(CREATOR_NEVER_FAILS)
-            .push(task);
+        let queued = tainter.pool_mut().get_or_insert(&stream_id).push(task);
         if queued >= self.max_task_count {
             self.execute(tainter, &[stream_id]);
         }
@@ -216,9 +205,7 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         self.schedules.clear();
         let mut isolation = false;
         for &slot in &self.slots {
-            let stream = pool
-                .get_or_create(&StreamId { value: slot as u64 })
-                .expect(CREATOR_NEVER_FAILS);
+            let stream = pool.get_or_insert(&StreamId { value: slot as u64 });
             isolation |= B::requires_isolation(stream.stream());
             let tasks = stream.take_tasks();
             self.schedules.push(Schedule {
