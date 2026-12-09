@@ -57,7 +57,8 @@ pub struct StreamCapture {
     retained_peers: Vec<BufferBinding>,
     /// The memory of this device's other streams the recorded launches bind, handed to the graph
     /// it seals into: every replay reads it again, and an event recorded inside the window
-    /// cannot tell its owner when the reads are done.
+    /// cannot tell its owner when the reads are done. Arrival usage: appended per launch, handed
+    /// off as the window closes.
     retained_shared: SharedMemoryBindings,
 }
 

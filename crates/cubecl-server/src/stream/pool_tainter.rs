@@ -590,10 +590,10 @@ mod tests {
 
         harness
             .read(&middle)
-            .expect("the rewritten bytes have a writer");
+            .expect("the rewritten bytes should have a writer");
         let read = harness
             .read(&front)
-            .expect_err("the untouched bytes still carry the failure");
+            .expect_err("the untouched bytes should still carry the failure");
         assert!(reason(&read).contains("the launch that left these bytes"));
         assert!(
             harness.read(&whole).is_err(),

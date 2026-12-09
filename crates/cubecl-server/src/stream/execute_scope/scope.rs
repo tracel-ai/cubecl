@@ -300,7 +300,7 @@ mod tests {
         assert!(harness.graph().is_empty(), "success leaves no failure");
         harness
             .read(&binding)
-            .expect("a buffer whose writer succeeded reads");
+            .expect("a buffer whose writer succeeded should read");
     }
 
     #[test]
@@ -376,7 +376,7 @@ mod tests {
         let read = reason(
             &harness
                 .read(&output)
-                .expect_err("a skipped launch's output"),
+                .expect_err("a skipped launch's output should not read"),
         );
         assert!(
             read.contains("the launch that left these bytes"),
@@ -444,7 +444,7 @@ mod tests {
 
         harness
             .read(&output)
-            .expect("a refused race launch claims nothing");
+            .expect("a refused race launch should claim nothing");
         let returned = harness.device.write_set();
         assert_eq!(
             returned.as_ptr(),
@@ -465,7 +465,11 @@ mod tests {
             error("never started"),
         );
 
-        let read = reason(&harness.read(&output).expect_err("nothing wrote it"));
+        let read = reason(
+            &harness
+                .read(&output)
+                .expect_err("an output nothing wrote should not read"),
+        );
         assert!(read.contains("never started"), "got: {read}");
     }
 

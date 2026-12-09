@@ -21,24 +21,6 @@ pub struct ResolvedStreams<'a, B: EventStreamSyncer> {
 }
 
 impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
-    /// The streams of `tainter` with `current` resolved at `cursor`, pinning `pinned` until its
-    /// work is done.
-    pub(crate) fn new(
-        tainter: &'a mut PoolTainter<EventStreamCreator<B>>,
-        gc: &'a GarbageCollector<B>,
-        current: StreamId,
-        cursor: u64,
-        pinned: SharedMemoryBindings,
-    ) -> Self {
-        Self {
-            tainter,
-            gc,
-            current,
-            cursor,
-            pinned,
-        }
-    }
-
     /// The logical stream new work is issued on.
     pub fn current_id(&self) -> StreamId {
         self.current
@@ -89,6 +71,26 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
             .pool_mut()
             .streams_mut()
             .map(|stream| stream.stream_mut())
+    }
+}
+
+impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
+    /// The streams of `tainter` with `current` resolved at `cursor`, pinning `pinned` until its
+    /// work is done.
+    pub(crate) fn new(
+        tainter: &'a mut PoolTainter<EventStreamCreator<B>>,
+        gc: &'a GarbageCollector<B>,
+        current: StreamId,
+        cursor: u64,
+        pinned: SharedMemoryBindings,
+    ) -> Self {
+        Self {
+            tainter,
+            gc,
+            current,
+            cursor,
+            pinned,
+        }
     }
 }
 

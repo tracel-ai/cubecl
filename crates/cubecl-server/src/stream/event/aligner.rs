@@ -2,7 +2,7 @@ use super::{EventStreamCreator, EventStreamSyncer};
 use crate::config::streaming::StreamingLogLevel;
 use crate::memory_management::SharedMemoryBindings;
 use crate::server::{BufferBinding, ServerError};
-use crate::stream::PoolTainter;
+use crate::stream::{PoolTainter, StreamPool};
 use alloc::collections::BTreeSet;
 use cubecl_environment::stream::StreamId;
 use std::{format, vec::Vec};
@@ -14,6 +14,7 @@ pub struct SharedBindingAnalysis {
     /// flushed and waited on in slot order.
     pub origins: BTreeSet<usize>,
     /// Every binding of another slot the task binds, kept alive until the task's work is done.
+    /// Arrival usage: pushed per binding, handed off whole.
     ///
     /// The origin stream's pools consider a slice free once no handle references it, but the
     /// task may still run on the device after the bindings were dropped at enqueue time.
@@ -101,26 +102,18 @@ impl<B: EventStreamSyncer> Aligner<B> {
         let (pool, _, logger) = tainter.parts_mut();
         let current = pool.stream_index(&stream_id);
         for handle in handles {
-            let slot = pool.stream_index(&handle.stream);
-            // Logical streams folded onto the current slot are ordered by that stream already.
-            if slot == current {
-                continue;
-            }
-            let stream = pool.get_or_create(&handle.stream)?;
-            let cursor = B::handle_cursor(stream.stream(), handle);
-            self.shared.push((handle.stream, slot, cursor));
-            // Pinned even when no wait is needed: the origin stream could otherwise free and
-            // reuse the memory under the work in flight.
-            analysis.pinned.push(handle.memory.clone());
+            self.note_foreign(pool, current, handle, &mut analysis.pinned)?;
         }
         let current = pool
             .get_mut(&stream_id)
             .expect("the stream should be created before it is aligned");
-        for &(stream, slot, cursor) in &self.shared {
+        let unsynced = self.shared.iter().filter(|(_, slot, cursor)| {
+            current
+                .last_synced(*slot)
+                .is_none_or(|synced| synced < *cursor)
+        });
+        for &(stream, slot, cursor) in unsynced {
             let synced = current.last_synced(slot);
-            if synced.is_some_and(|synced| synced >= cursor) {
-                continue;
-            }
             logger.log_streaming(
                 |level| matches!(level, StreamingLogLevel::Full),
                 || {
@@ -172,6 +165,30 @@ impl<B: EventStreamSyncer> Aligner<B> {
             current.synced(origin, cursor);
         }
         Ok(analysis.pinned)
+    }
+}
+
+impl<B: EventStreamSyncer> Aligner<B> {
+    /// Note `handle` as a binding of another slot than `current`, with its cursor, and pin its
+    /// memory: the origin stream could otherwise free and reuse it under the work in flight,
+    /// even when no wait is needed. Logical streams folded onto the current slot are ordered by
+    /// that stream already.
+    fn note_foreign(
+        &mut self,
+        pool: &mut StreamPool<EventStreamCreator<B>>,
+        current: usize,
+        handle: &BufferBinding,
+        pinned: &mut SharedMemoryBindings,
+    ) -> Result<(), ServerError> {
+        let slot = pool.stream_index(&handle.stream);
+        if slot == current {
+            return Ok(());
+        }
+        let stream = pool.get_or_create(&handle.stream)?;
+        let cursor = B::handle_cursor(stream.stream(), handle);
+        self.shared.push((handle.stream, slot, cursor));
+        pinned.push(handle.memory.clone());
+        Ok(())
     }
 }
 

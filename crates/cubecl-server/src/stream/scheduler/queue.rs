@@ -153,11 +153,11 @@ impl<B: TaskEnqueuer> Scheduler<B> {
         let (pool, _, logger) = tainter.parts_mut();
         let current = pool.stream_index(&stream_id);
         self.slots.clear();
-        for arg_stream in args_streams {
-            let slot = pool.stream_index(arg_stream);
-            if slot == current {
-                continue;
-            }
+        let foreign = args_streams
+            .iter()
+            .map(|arg_stream| (arg_stream, pool.stream_index(arg_stream)))
+            .filter(|(_, slot)| *slot != current);
+        for (arg_stream, slot) in foreign {
             logger.log_streaming(
                 |level| matches!(level, StreamingLogLevel::Full),
                 || format!("Binding on {arg_stream} is shared on {stream_id}"),

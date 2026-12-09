@@ -17,21 +17,6 @@ pub struct SchedulerRelocation<'a, B: TaskEnqueuer> {
     stream_id: StreamId,
 }
 
-impl<'a, B: TaskEnqueuer> SchedulerRelocation<'a, B> {
-    /// The streams of `tainter`, run by `scheduler`, relocating `stream_id`'s memory.
-    pub(crate) fn new(
-        tainter: &'a mut PoolTainter<ScheduledStreamCreator<B>>,
-        scheduler: &'a mut Scheduler<B>,
-        stream_id: StreamId,
-    ) -> Self {
-        Self {
-            tainter,
-            scheduler,
-            stream_id,
-        }
-    }
-}
-
 impl<B> DeviceRelocator for SchedulerRelocation<'_, B>
 where
     B: TaskEnqueuer,
@@ -88,6 +73,21 @@ where
             .get_or_create(&self.stream_id)
             .expect(CREATOR_NEVER_FAILS);
         stream.stream_mut().move_apart(kept, &submitted, graph)
+    }
+}
+
+impl<'a, B: TaskEnqueuer> SchedulerRelocation<'a, B> {
+    /// The streams of `tainter`, run by `scheduler`, relocating `stream_id`'s memory.
+    pub(crate) fn new(
+        tainter: &'a mut PoolTainter<ScheduledStreamCreator<B>>,
+        scheduler: &'a mut Scheduler<B>,
+        stream_id: StreamId,
+    ) -> Self {
+        Self {
+            tainter,
+            scheduler,
+            stream_id,
+        }
     }
 }
 

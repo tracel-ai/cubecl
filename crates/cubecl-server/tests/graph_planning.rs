@@ -190,7 +190,9 @@ fn an_output_placed_after_a_reclaim_is_where_the_recording_finds_it() {
 
     server.start_run(OWNER).unwrap();
     REFUSALS.set(1);
-    let second = server.work(OWNER).expect("placed after a reclaim");
+    let second = server
+        .work(OWNER)
+        .expect("the output should be placed after a reclaim");
     assert_eq!(
         REFUSALS.get(),
         0,
@@ -203,13 +205,14 @@ fn an_output_placed_after_a_reclaim_is_where_the_recording_finds_it() {
     server.begin(OWNER);
     let recorded = server.work(OWNER);
     let graph = server.seal(OWNER);
-    let recorded = recorded.expect("the recorded output finds the room the planning run grew");
+    let recorded =
+        recorded.expect("the recorded output should find the room the planning run grew");
     assert_eq!(
         location(&recorded),
         planned,
         "the recorded output lands where the last planning run's did"
     );
-    graph.expect("the recording seals");
+    graph.expect("the recording should seal");
 }
 
 /// A window opened again on a stream that already records leaves the recording under way to
@@ -311,7 +314,7 @@ fn an_allocation_between_runs_is_not_the_works() {
     let _output = server.work(OWNER).unwrap();
     server
         .seal(OWNER)
-        .expect("the recording allocated as planned");
+        .expect("the recording should allocate as planned");
     drop((input, between));
 }
 
@@ -449,12 +452,12 @@ fn a_retry_grows_the_room_its_refused_recording_kept() {
     let kept = (
         server
             .work_of(OWNER, SIZE_BYTES)
-            .expect("the first kept buffer finds room"),
+            .expect("the first kept buffer should find room"),
         server
             .work_of(OWNER, SIZE_BYTES)
-            .expect("the second kept buffer finds room"),
+            .expect("the second kept buffer should find room"),
     );
-    server.seal(OWNER).expect("the retry seals");
+    server.seal(OWNER).expect("the retry should seal");
     drop(kept);
 }
 
