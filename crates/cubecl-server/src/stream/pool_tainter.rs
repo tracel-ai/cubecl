@@ -21,9 +21,9 @@ use alloc::vec::Vec;
 const WRITE_SET_COUNT_MAX: usize = 4;
 
 /// A [`PoolTainter`]'s streams and logger, borrowed together.
-pub struct PoolParts<'a, F: StreamCreator<Stream: Tainter>> {
+pub struct PoolParts<'a, P> {
     /// The streams.
-    pub pool: &'a StreamPool<F>,
+    pub pool: &'a P,
     /// The server's logger.
     pub logger: &'a Arc<ServerLogger>,
 }
@@ -31,9 +31,9 @@ pub struct PoolParts<'a, F: StreamCreator<Stream: Tainter>> {
 /// A [`PoolTainter`]'s streams and failure graph, borrowed mutably together with its logger, for
 /// the paths that hand the graph to a stream's memory: every reserve, bind and cleanup, where
 /// slices shed their failures.
-pub struct PoolPartsMut<'a, F: StreamCreator<Stream: Tainter>> {
+pub struct PoolPartsMut<'a, P> {
     /// The streams.
-    pub pool: &'a mut StreamPool<F>,
+    pub pool: &'a mut P,
     /// The device's failures.
     pub graph: &'a mut ErrorGraph,
     /// The server's logger.
@@ -87,7 +87,7 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     }
 
     /// The streams and the server's logger.
-    pub fn parts(&self) -> PoolParts<'_, F> {
+    pub fn parts(&self) -> PoolParts<'_, StreamPool<F>> {
         PoolParts {
             pool: &self.pool,
             logger: &self.logger,
@@ -102,7 +102,7 @@ impl<F: StreamCreator<Stream: Tainter>> PoolTainter<F> {
     /// The streams, the failure graph and the logger, split-borrowed for the paths that hand the
     /// graph to a stream's memory: every reserve, bind and cleanup, where slices shed their
     /// failures.
-    pub fn parts_mut(&mut self) -> PoolPartsMut<'_, F> {
+    pub fn parts_mut(&mut self) -> PoolPartsMut<'_, StreamPool<F>> {
         PoolPartsMut {
             pool: &mut self.pool,
             graph: &mut self.graph,
