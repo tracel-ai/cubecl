@@ -63,6 +63,12 @@ impl StoragePartitioning {
         self.stagger
     }
 
+    /// The dimension whose pieces its stagger pads, where one is named
+    /// ([`staggered_along`](Self::staggered_along)).
+    pub fn stagger_along(&self) -> Option<Dimension> {
+        self.stagger_along
+    }
+
     /// This partitioning with its coarsest pieces laid `stagger` apart.
     pub fn staggered(self, stagger: Stagger) -> Self {
         Self {
@@ -314,7 +320,10 @@ impl<'a> StatedStoragePartitioning<'a> {
         // A piece of one steps nowhere, so the stagger pads the coarsest piece that steps, of the
         // dimension it is laid along where it names one.
         let padded = |piece: &Piece| {
-            piece.count > 1 && self.stagger_along.is_none_or(|along| piece.dimension == along)
+            piece.count > 1
+                && self
+                    .stagger_along
+                    .is_none_or(|along| piece.dimension == along)
         };
         let staggered = self.stagger.zip(pieces.iter().rposition(padded));
         let strides: PieceList<usize> = pieces
