@@ -221,7 +221,7 @@ fn a_restriction_writes_only_its_index() {
 /// A tile over `[A, B]` placed at a cube's region over `[A, S, B]` is that region's rows, whatever
 /// it says of `S`, so each cube's restriction of its region of `x` lands in its own rows.
 #[test]
-fn a_tile_placed_at_a_region_over_more_dimensions_takes_its_own() {
+fn a_restriction_of_a_cubes_region_reads_that_region() {
     let client: Client = cubecl::test_device().client();
     let x = whole(&client);
     let out = unwritten(&client);

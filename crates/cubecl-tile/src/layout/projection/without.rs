@@ -1,24 +1,26 @@
-//! The pass over a projection's axes that holds one of its dimensions at an index
-//! ([`Projection::fixing`](crate::Projection::fixing)).
+//! The pass over a projection's axes that drops one dimension's own axis
+//! ([`Projection::without`](crate::Projection::without)).
 
 use cubecl::zspace::SmallVec;
 
 use crate::{Dimension, MAX_RANK, PhysicalAxisMap};
 
-/// `physical` with `dimension` held at `index` on every axis ([`PhysicalAxisMap::fixed`]), those
-/// left addressing only that index dropped, and `dimensions` without it.
-pub(super) fn fixed_axes(
+/// `physical` without `axis`, and `dimensions` without `dimension`, which that axis carried
+/// alone: the others in order.
+pub fn axes_without(
     physical: &[PhysicalAxisMap],
     dimensions: &[Dimension],
+    axis: usize,
     dimension: Dimension,
-    index: usize,
 ) -> (
     SmallVec<[PhysicalAxisMap; MAX_RANK]>,
     SmallVec<[Dimension; MAX_RANK]>,
 ) {
     let axes = physical
         .iter()
-        .filter_map(|map| map.fixed(dimension, index))
+        .enumerate()
+        .filter(|&(at, _)| at != axis)
+        .map(|(_, map)| map.clone())
         .collect();
     let kept = dimensions
         .iter()

@@ -4,7 +4,7 @@ use crate::Addressed;
 use crate::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
-use crate::layout::projection::fixing::fixed_axes;
+use crate::layout::projection::without::axes_without;
 use crate::layout::storage::pieces_named;
 use crate::{
     AnchorSlots, AxesBuilder, Composition, Decline, Digit, Dimension, Divisor, Geometry, LineRead,
@@ -248,36 +248,40 @@ impl Projection {
             .collect()
     }
 
-    /// This operand with `dimension` held at `index`: the map of its other dimensions.
+    /// This projection without `dimension`, its axis dropped: what a window reads once
+    /// `dimension` is held at one index, which its caller folds into the operand's base.
     ///
     /// # Assumptions
     ///
-    /// - `dimension` is one of the operand's dimensions, stored whole: no axis holds a piece of
-    ///   it beside others.
-    /// - Every term on `dimension` has a static coefficient and reads no digit, and every axis it
-    ///   addresses has a static offset.
-    /// - `index` is below the extent of every physical axis `dimension` reaches; the projection
-    ///   never sees an extent, so nothing checks it.
+    /// `dimension` sits alone on an axis of its own ([`own_axis`](Self::own_axis)).
     ///
     /// # Guarantees
     ///
-    /// Every other point maps, on every axis kept, to the coordinate it mapped to with
-    /// `dimension` at `index`: each axis `dimension` reached keeps `index` times its coefficient as
-    /// a constant offset, so its cells are still reached through this projection. An axis that
-    /// addressed only `dimension`, at offset `0`, is dropped; it held `index`, which its caller
-    /// adds to the operand's base. The other axes keep their order.
+    /// Every other point maps, on every axis kept, to the coordinate it mapped to; the other axes
+    /// keep their order.
     ///
     /// # Panics
     ///
-    /// Where `dimension` breaks the first two Assumptions.
-    pub(crate) fn fixing(&self, dimension: Dimension, index: usize) -> Projection {
-        assert!(
-            self.dimensions.contains(&dimension) && self.fragments(dimension) == 1,
-            "Projection::fixing: {dimension:?} should be one of {:?}, stored whole",
-            self.dimensions
-        );
-        let (physical, dimensions) = fixed_axes(&self.physical, &self.dimensions, dimension, index);
+    /// Where `dimension` breaks its Assumption.
+    pub(crate) fn without(&self, dimension: Dimension) -> Projection {
+        let Some(axis) = self.own_axis(dimension) else {
+            panic!(
+                "Projection::without: {dimension:?} should sit alone on an axis of its own, at \
+                 coefficient 1, offset 0 and no division"
+            )
+        };
+        let (physical, dimensions) =
+            axes_without(&self.physical, &self.dimensions, axis, dimension);
         Projection::of_maps(&dimensions, physical)
+    }
+
+    /// The axis that is `dimension` alone, at coefficient `1`, offset `0` and no division, where
+    /// no other axis carries it.
+    pub(crate) fn own_axis(&self, dimension: Dimension) -> Option<usize> {
+        match self.carriers(dimension).as_slice() {
+            &[axis] if self.physical[axis].as_stated().is_identity(dimension) => Some(axis),
+            _ => None,
+        }
     }
 
     /// [`direct`](Projection::direct) over a space's own dimensions.
@@ -998,35 +1002,34 @@ mod tests {
             .collect()
     }
 
-    /// Holding `S` at 1 keeps `4` on an axis it shares with `A`, `[n pieces, a + 4·s, n pieces]`,
-    /// and drops an axis of its own, `[a, s, n]`: every `(a, n)` lands where `(a, 1, n)` did.
+    const S: Dimension = Dimension(7);
+
+    /// Without a dimension of its own axis, every other point lands where it did, that axis gone.
     #[test]
-    fn fixing_a_dimension_offsets_each_axis_it_reaches() {
-        const A: Dimension = Dimension(0);
-        const S: Dimension = Dimension(1);
-        const N: Dimension = Dimension(2);
-        let shared = Projection::new(
-            &[A, S, N],
-            &[
-                PhysicalAxisMap::piece_of(N, 0),
-                PhysicalAxisMap::affine(&[(A, 1), (S, 4)]),
-                PhysicalAxisMap::piece_of(N, 1),
-            ],
-        );
-        let own = Projection::direct(&[A, S, N]);
-        for (whole, dropped) in [(shared, None), (own, Some(1))] {
-            let fixed = whole.fixing(S, 1);
-            assert_eq!(fixed.dimensions(), &[A, N]);
-            for a in 0..3 {
-                for n in 0..5 {
-                    let mut kept = mapped(&whole, &[a, 1, n]);
-                    if let Some(axis) = dropped {
-                        kept.remove(axis);
-                    }
-                    assert_eq!(mapped(&fixed, &[a, n]), kept, "at ({a}, {n})");
-                }
+    fn a_projection_without_a_dimension_drops_its_axis() {
+        let whole = Projection::direct(&[A, S, B]);
+        let without = whole.without(S);
+        assert_eq!(without.dimensions(), &[A, B]);
+        for a in 0..3 {
+            for n in 0..5 {
+                let mut kept = mapped(&whole, &[a, 1, n]);
+                kept.remove(1);
+                assert_eq!(mapped(&without, &[a, n]), kept, "at ({a}, {n})");
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "should sit alone on an axis of its own")]
+    fn a_dimension_sharing_an_axis_is_not_dropped() {
+        Projection::new(
+            &[A, S, B],
+            &[
+                PhysicalAxisMap::affine(&[(A, 1), (S, 4)]),
+                PhysicalAxisMap::of(B),
+            ],
+        )
+        .without(S);
     }
 
     /// Block scales omit the in-block dimension and count the split axis in blocks.

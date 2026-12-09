@@ -74,7 +74,7 @@ impl<C: Int> Coords<C> {
     /// # Panics
     ///
     /// As the kernel expands, where its Assumption is broken.
-    pub(crate) fn without(&self, #[comptime] position: usize) -> Coords<C> {
+    pub(crate) fn without_at(&self, #[comptime] position: usize) -> Coords<C> {
         intrinsic!(|_| self.removed(position))
     }
 
@@ -278,7 +278,7 @@ impl<C: Int> CoordsExpand<C> {
     fn removed(&self, position: usize) -> Self {
         assert!(
             position < self.values.len(),
-            "Coords::without: position {position} should be below the length {}",
+            "Coords::without_at: position {position} should be below the length {}",
             self.values.len()
         );
         let mut values = self.values.clone();

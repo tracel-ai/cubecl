@@ -99,16 +99,18 @@ impl Window {
     ///
     /// # Assumptions
     ///
-    /// `position` is one of the window's axes, and its bound states one extent per axis.
+    /// - `position` is one of the window's axes, and its bound states one extent per axis.
+    /// - Nothing along that axis is masked or clamped: its bound and boundary go with it, so a
+    ///   cell past its edge there is read and written as any other.
     ///
     /// # Panics
     ///
-    /// As the kernel expands, where its Assumption is broken.
-    pub fn restricted(&self, #[comptime] position: usize) -> Window {
+    /// As the kernel expands, where the first Assumption is broken.
+    pub fn without_axis(&self, #[comptime] position: usize) -> Window {
         Window {
-            origin: self.origin.without(position),
-            extent: self.extent.without(position),
-            bound: self.bound.without(position),
+            origin: self.origin.without_at(position),
+            extent: self.extent.without_at(position),
+            bound: self.bound.without_at(position),
             signed: comptime!(self.signed),
             boundaries: comptime!(boundaries_without(&self.boundaries, position)),
         }

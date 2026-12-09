@@ -185,24 +185,17 @@ impl Memory {
         #[comptime] unit_share: UnitShare,
         #[comptime] split_share: SplitShare,
     ) -> Memory {
-        Memory {
-            address: comptime!(self.address),
-            store: self.store.clone(),
+        self.rebased(
+            self.store.clone(),
             layout,
             window,
-            projection: comptime!(self.projection.clone()),
-            source_window: self.source_window.clone(),
-            map,
-            offsets: self.offsets.clone(),
+            comptime!(self.projection.clone()),
             window_start,
+            map,
             access,
             unit_share,
             split_share,
-            init_from: comptime!(self.init_from),
-            contraction: comptime!(self.contraction),
-            codebook: self.codebook.clone(),
-            index: self.index.clone(),
-        }
+        )
     }
 
     /// Which memory the bytes sit in.
@@ -1132,10 +1125,10 @@ impl MemoryExpand {
 #[cube]
 impl Memory {
     /// This window over `store`, laid by `layout` as `window` cuts it and addressed through
-    /// `projection` and `map` from line `window_start` on, touched as `access` says: the rest
-    /// carried as it is.
+    /// `projection` and `map` from line `window_start` on, touched as `access` says and shared as
+    /// `unit_share` and `split_share` say: the rest carried as it is.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn rebased(
+    pub fn rebased(
         &self,
         store: Store,
         layout: BufferLayout,
@@ -1144,6 +1137,8 @@ impl Memory {
         window_start: u32,
         map: RuntimeMap,
         #[comptime] access: Access,
+        #[comptime] unit_share: UnitShare,
+        #[comptime] split_share: SplitShare,
     ) -> Memory {
         Memory {
             address: comptime!(self.address),
@@ -1155,8 +1150,8 @@ impl Memory {
             offsets: self.offsets.clone(),
             window_start,
             access,
-            unit_share: comptime!(self.unit_share),
-            split_share: comptime!(self.split_share),
+            unit_share,
+            split_share,
             init_from: comptime!(self.init_from),
             contraction: comptime!(self.contraction),
             source_window: self.source_window.clone(),
@@ -1344,17 +1339,20 @@ impl Store {
     ///
     /// # Assumptions
     ///
-    /// The buffer holds `H` and `start` lies in it.
+    /// - The store is backed by a buffer, not reached through a call, as a fused read or write
+    ///   is.
+    /// - The buffer holds `H` and `start` lies in it.
     ///
     /// # Panics
     ///
-    /// As the kernel expands, on a backing reached through a call, which has no address to move.
-    pub(crate) fn starting_at<H: Numeric>(&self, start: usize) -> Store {
+    /// As the kernel expands, where the first Assumption is broken: a call has no address to
+    /// move.
+    pub fn starting_at_line<H: Numeric>(&self, start: usize) -> Store {
         let backing = match &self.backing {
             Backing::Buffer(buffer) => Backing::new_Buffer(raw_from::<H>(buffer, start)),
             Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_from::<H>(buffer, start)),
             Backing::WriteCall(_) | Backing::ReadCall(_) => panic!(
-                "Store::starting_at: this tile's backing is reached through a call, which has no \
+                "Store::starting_at_line: this tile's backing is reached through a call, which has no \
                  address to move; restrict the buffer the call writes or reads instead"
             ),
         };

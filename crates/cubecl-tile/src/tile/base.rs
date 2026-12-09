@@ -507,26 +507,32 @@ impl Tile {
     ///
     /// - `dimension` is a dimension of this tile's Space, and `index` is below its extent at this
     ///   tile's place.
-    /// - This tile is a window of memory that carries no scales: stored data, a shared-memory box
-    ///   or a sum drained into memory. A register sum is not restricted, since one plane's
-    ///   fragments need not hold every index.
-    /// - Each dimension of the window addresses its buffer directly: not gathered, paged, packed,
-    ///   swizzled or laid in another order than its Space's. `dimension` lies on one axis of the
-    ///   buffer, outside a load where a load holds more than one value.
+    /// - This tile is a window of memory backed by a buffer, not reached through a call as a
+    ///   fused read or write is, and carries no scales: stored data, a shared-memory box or a sum
+    ///   drained into memory.
+    /// - Each dimension of the window addresses its buffer directly: not gathered, indexed, paged,
+    ///   packed, swizzled or laid in another order than its Space's. `dimension` lies alone on one
+    ///   axis of the buffer, outside a load where a load holds more than one value.
+    /// - Along `dimension` the window lies inside its buffer, nothing there masked or clamped. A
+    ///   window that names an edge along `dimension` is refused; one that names none is in bounds
+    ///   there by construction, which nothing checks.
     ///
     /// # Guarantees
     ///
     /// - The result's Space is this tile's without `dimension`, at this tile's place on the other
-    ///   dimensions, under the same levels.
+    ///   dimensions, under the same levels. A level that still cuts `dimension` cuts nothing of
+    ///   the result: [`at`](Self::at) under it places the instances that differ only along
+    ///   `dimension` on the same cells.
     /// - It reads and writes exactly this tile's cells whose coordinate along `dimension` is
     ///   `index`, a load at a time as this tile does.
     /// - It allocates, launches and synchronizes nothing.
     ///
     /// # Panics
     ///
-    /// As the kernel expands, where this tile breaks an Assumption a kernel can see: on a kind
-    /// that is not memory, naming it, on scales, on an `index` past a static extent, and on a
-    /// window or a `dimension` the third Assumption excludes.
+    /// As the kernel expands, where this tile breaks an Assumption a kernel can see: on a
+    /// `dimension` not in its Space, on a kind that is not memory, naming it, on a backing reached
+    /// through a call, on scales, on an `index` past a static extent, and on a window or a
+    /// `dimension` the third and fourth Assumptions exclude.
     pub fn restricted(&self, #[comptime] dimension: Dimension, #[comptime] index: usize) -> Tile {
         navigation::restricted_parts(self, dimension, index)
     }
@@ -1862,6 +1868,7 @@ impl Iterable for &TileExpand {
 #[cfg(test)]
 mod tests {
     use cubecl::ir::Scope;
+    use cubecl::prelude::*;
 
     use crate::*;
 
@@ -1933,6 +1940,54 @@ mod tests {
         let restricted = values.__expand_restricted_method(&scope, ROW, 2);
 
         assert_eq!(restricted.place.space, Space::new(&[(COL, 8)]));
+    }
+
+    /// A register sum of `2 × 4` cells over `[ROW, COL]`: a software leaf's accumulator.
+    #[cube]
+    fn register_sum() -> Tile {
+        let space = comptime!(Space::new(&[(ROW, 2), (COL, 4)]));
+        let block = RegisterData::alloc::<f32>(
+            2usize,
+            4usize,
+            comptime!(MatrixDimensions::trailing(&space)),
+            1usize,
+            1usize,
+            comptime!(SoftwareMatmul::with_register_budget(16)),
+            comptime!(Accumulation::Contraction(Semiring::SumProd)),
+        );
+        Tile::new::<f32>(
+            TileKind::new_PlaneTile(PlaneTile::new_Registers(block)),
+            comptime!(Placement::new(space, 0, Vec::new())),
+        )
+    }
+
+    #[test]
+    #[should_panic(expected = "a register sum, a plane's fragments or registers")]
+    fn a_register_sum_is_not_restricted() {
+        let scope = test_scope();
+
+        register_sum::expand(&scope).__expand_restricted_method(&scope, ROW, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "these values carry scales")]
+    fn a_scaled_tile_is_not_restricted() {
+        let scope = test_scope();
+        let values = shared(&scope, &[(ROW, 4), (COL, 8)]);
+        let scale = shared(&scope, &[(ROW, 4), (COL, 8)]);
+
+        let scaled = values.__expand_mul_method(&scope, &scale);
+
+        scaled.__expand_restricted_method(&scope, ROW, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "index 4 should be below")]
+    fn an_index_past_a_static_extent_is_not_restricted() {
+        let scope = test_scope();
+        let values = shared(&scope, &[(ROW, 4), (COL, 8)]);
+
+        values.__expand_restricted_method(&scope, ROW, 4);
     }
 
     #[test]

@@ -6,11 +6,11 @@ pub(crate) mod axis_map;
 pub(crate) mod base;
 pub(crate) mod buffer_layout;
 pub(crate) mod carriers;
-mod fixing;
 pub(crate) mod in_kernel;
 pub(crate) mod piece_split;
 pub(crate) mod runtime_map;
 pub(crate) mod walk_units;
+mod without;
 pub(crate) mod witness;
 
 pub(crate) use axis_map::*;

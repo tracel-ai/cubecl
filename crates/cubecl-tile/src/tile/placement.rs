@@ -94,3 +94,17 @@ impl Placement {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROW: Dimension = Dimension(0);
+    const COL: Dimension = Dimension(1);
+
+    #[test]
+    #[should_panic(expected = "should be a dimension of this box")]
+    fn a_place_is_not_restricted_along_a_dimension_it_lacks() {
+        Placement::new(Space::new(&[(ROW, 4)]), 0, Vec::new()).restricted(COL);
+    }
+}
