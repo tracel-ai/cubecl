@@ -1216,7 +1216,7 @@ pub fn restricted<H: Numeric>(
     let layout = BufferLayout {
         physical_shape: this.layout().physical_shape.without_at(physical),
         physical_strides: this.layout().physical_strides.without_at(physical),
-        projection: comptime!(axes.positional.clone()),
+        projection: axes.positional.clone(),
         rows: comptime!(this.layout().rows),
         order: comptime!(this.layout().order),
         paging: ComptimeOption::new_None(),
@@ -1226,9 +1226,9 @@ pub fn restricted<H: Numeric>(
             .starting_at_line::<H>(starts.first_line.cast::<usize>()),
         layout,
         this.window().without_axis(position),
-        comptime!(axes.coordinates.clone()),
+        axes.coordinates.clone(),
         starts.window_start,
-        RuntimeMap::integral(comptime!(axes.coordinates.physical_rank())),
+        RuntimeMap::integral(axes.coordinates.physical_rank()),
         comptime!(Access {
             whole: false,
             ..this.access().clone()
