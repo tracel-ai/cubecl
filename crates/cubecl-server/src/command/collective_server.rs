@@ -645,7 +645,7 @@ trait Receiver: CollectiveServer {
         let size = handle.size_in_used();
         let marks = CommunicationMarks::new(self, timing);
 
-        // A command on the destination self reserves the memory the incoming data lands in. The
+        // A command on the destination server reserves the memory the incoming data lands in. The
         // task's handle goes to the pool rather than a clone of it, as `initialize_memory`'s does.
         let mut command = self.command(stream_id, [].into_iter())?;
         let destination = handle.to_binding();
