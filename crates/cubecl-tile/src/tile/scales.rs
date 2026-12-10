@@ -125,8 +125,8 @@ pub fn reader(
         // columns is read as their runs, each placed at its own column.
         let vector_size = this.clone().__expand_vector_tile_method(scope).extents()[0].1;
         let factor = this.carried_scales().clone();
-        let per_value = factor.per_value(scope, &values);
-        for scale in per_value.each_alone() {
+        let (per_line, whole) = factor.split_over(scope, &values);
+        for scale in per_line.each_alone() {
             check_scales_read_per_line(
                 &scale,
                 scope,
@@ -145,10 +145,10 @@ pub fn reader(
         );
         let lift =
             DecodeFacts::of_scope(scope).packing_lift(this.__expand_packing_method(scope), placed);
-        let coarse = coarse_under_lift(scope, factor.whole_coarse(scope, &values), lift);
+        let whole = coarse_under_lift(scope, whole, lift);
         FactorReaderExpand {
-            coarse,
-            inner: per_value,
+            whole,
+            per_line,
             scaled: factor.scaled() || lift != 1.0,
             values,
             dimensions,
@@ -158,11 +158,11 @@ pub fn reader(
     })
 }
 
-/// Refuses scales `inner`, a level a leaf reads per line, that it cannot read under `values`:
+/// Refuses scales `scale`, a level a leaf reads per line, that it cannot read under `values`:
 /// scales that divide a dimension, that do not ride `side` of `out`, or that one line of
 /// `vector_size` values spans several of.
 fn check_scales_read_per_line(
-    inner: &TileExpand,
+    scale: &TileExpand,
     scope: &Scope,
     side: Side,
     values: &Space,
@@ -170,9 +170,9 @@ fn check_scales_read_per_line(
     acc_dimensions: MatrixDimensions,
     vector_size: usize,
 ) {
-    let projection = inner.clone().__expand_projection_method(scope);
+    let projection = scale.clone().__expand_projection_method(scope);
     check_scales_omit_rather_than_divide(&projection);
-    check_scales_ride(side, &inner.placement().space, out, acc_dimensions);
+    check_scales_ride(side, &scale.placement().space, out, acc_dimensions);
     let innermost = values.dimension_at(values.rank() - 1);
     assert!(
         vector_size == 1 || !projection.addresses(innermost),
