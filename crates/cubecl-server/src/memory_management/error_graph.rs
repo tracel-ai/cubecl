@@ -123,7 +123,7 @@ impl ErrorGraph {
     /// but they are the same answer to the same question.
     ///
     /// This is the shape of every "were these bytes written" answer in the
-    /// system — [`FailureStore::ensure_written`](crate::stream::FailureStore::ensure_written)
+    /// system — [`SchedulerMultiStream::ensure_written`](crate::stream::SchedulerMultiStream::ensure_written), `MultiStream::ensure_written`
     /// and any harness standing in for it — so the dedup and the wrapping live
     /// here rather than once per caller.
     ///

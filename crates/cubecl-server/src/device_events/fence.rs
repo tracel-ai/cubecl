@@ -20,7 +20,7 @@ use crate::server::ServerError;
 ///
 /// Its event is created and destroyed outright rather than recycled through the
 /// pool an [`EventProfiler`](super::EventProfiler) keeps: a fence is raised from
-/// `StreamBackend::flush`, which is handed a stream and nothing else, so there
+/// `EventStreamSyncer::flush`, which is handed a stream and nothing else, so there
 /// is no pool in reach without threading one through that trait. Pool these too
 /// once something else needs the same argument.
 ///
