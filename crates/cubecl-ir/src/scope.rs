@@ -31,7 +31,6 @@ use pliron::{
     dict_key,
     identifier::Identifier,
     irbuild::inserter::{IRInserter, Inserter, OpInsertionPoint},
-    linked_list::ContainsLinkedList,
     op::Op,
     operation::Operation,
     printable::Printable,
@@ -149,22 +148,19 @@ impl ControlFlag {
         if let Some(value) = self.0.value.get() {
             return value;
         }
-        let mut inserter = OpInserter::new_at_block_start(self.0.block);
-        let value = init_bool_flag(ctx, &mut inserter, self.0.name);
+        let prev_flag = ctx
+            .try_aux_ty::<GlobalState>()
+            .and_then(|state| state.last_control_flag.get(&self.0.block).copied());
+        let mut inserter = match prev_flag {
+            Some(op) => OpInserter::new_after_operation(op),
+            None => OpInserter::new_at_block_start(self.0.block),
+        };
+        let (op, value) = init_bool_flag(ctx, &mut inserter, self.0.name);
+        if let Some(state) = ctx.try_aux_ty_mut::<GlobalState>() {
+            state.last_control_flag.insert(self.0.block, op);
+        }
         self.0.value.set(Some(value));
         value
-    }
-}
-
-/// Anchors an `AtBlockStart` cursor to a stable position (`BeforeOperation(head)` or `AtBlockEnd`)
-/// so lazy [`ControlFlag`] declarations inserted at the front of the block always dominate
-/// subsequent operations emitted through `inserter`.
-fn normalize_block_start(ctx: &Context, inserter: &mut dyn Inserter) {
-    if let OpInsertionPoint::AtBlockStart(block) = inserter.get_insertion_point() {
-        match block.deref(ctx).get_head() {
-            Some(first) => inserter.set_insertion_point_before_operation(first),
-            None => inserter.set_insertion_point_to_block_end(block),
-        }
     }
 }
 
@@ -223,6 +219,10 @@ pub struct GlobalState {
     pub device_properties: Option<Arc<DeviceProperties>>,
     #[new(default)]
     pub before_call_args_pos: Vec<OpInsertionPoint>,
+    /// Last lazy control-flag declaration inserted at the front of each block, so cursors parked
+    /// at `AtBlockStart` advance past materialized flags before inserting subsequent ops.
+    #[new(default)]
+    pub last_control_flag: HashMap<Ptr<BasicBlock>, Ptr<Operation>>,
 }
 
 unsafe impl Send for GlobalState {}
@@ -575,7 +575,7 @@ impl Scope {
         let align = value_ty.align(ctx);
         let op = DeclareVariableOp::new(ctx, value_ty, AddressSpace::Local, align, init);
         let out = op.get_result(ctx);
-        self.inserter().append_op(ctx, &op);
+        self.register(&op);
         out
     }
 
@@ -590,7 +590,7 @@ impl Scope {
         let align = alignment.unwrap_or_else(|| value_ty.align(ctx));
         let op = DeclareVariableOp::new(ctx, value_ty, AddressSpace::Shared, align, None);
         let out = op.get_result(ctx);
-        self.inserter().append_op(ctx, &op);
+        self.register(&op);
         out
     }
 
@@ -613,7 +613,15 @@ impl Scope {
     /// Register an [`Instruction`] into the scope.
     pub fn register(&self, op: &dyn Op) {
         let ctx = self.ctx();
-        self.inserter().append_op(ctx, op);
+        let inserter = self.inserter();
+        if let OpInsertionPoint::AtBlockStart(block) = inserter.get_insertion_point()
+            && let Some(flag_op) = ctx
+                .try_aux_ty::<GlobalState>()
+                .and_then(|state| state.last_control_flag.get(&block).copied())
+        {
+            inserter.set_insertion_point_after_operation(flag_op);
+        }
+        inserter.append_op(ctx, op);
     }
 
     /// Register an [`Instruction`] into the scope and return its result.
@@ -787,7 +795,7 @@ impl Scope {
         // fails module verification. Only terminate the block if it isn't yet.
         self.terminate_yield();
         self.inserter()
-            .set_insertion_point_before_operation(then_yield);
+            .set_insertion_point_to_block_start(then_block);
     }
 
     /// Add a value to the global arena so we can create a kernel-wide reference to it.
@@ -873,8 +881,7 @@ impl Scope {
     }
 
     /// Create an empty child scope for branching ops that don't need new flags, i.e. if/else.
-    pub fn branch_child(&self, mut inserter: impl Inserter + 'static) -> Self {
-        normalize_block_start(self.ctx(), &mut inserter);
+    pub fn branch_child(&self, inserter: impl Inserter + 'static) -> Self {
         Self {
             ctx: self.ctx.clone(),
             inserter: InserterHandle::owned(inserter),
@@ -897,9 +904,7 @@ impl Scope {
     /// # Panics
     ///
     /// Panics if either `self` or `inserter` has no insertion block.
-    pub fn loop_child(&self, mut inserter: impl Inserter + 'static) -> Self {
-        normalize_block_start(self.ctx(), self.inserter());
-        normalize_block_start(self.ctx(), &mut inserter);
+    pub fn loop_child(&self, inserter: impl Inserter + 'static) -> Self {
         let parent_block = self
             .inserter()
             .get_insertion_block(self.ctx())
@@ -933,7 +938,6 @@ impl Scope {
     ///
     /// Panics if `self` has no insertion block.
     pub fn unrolled_loop_child(&self) -> Self {
-        normalize_block_start(self.ctx(), self.inserter());
         let parent_block = self
             .inserter()
             .get_insertion_block(self.ctx())
@@ -966,11 +970,9 @@ impl Scope {
     /// Panics if `inserter` has no insertion block.
     pub fn inlined_func_child(
         &self,
-        mut inserter: impl Inserter + 'static,
+        inserter: impl Inserter + 'static,
         return_value: Option<Value>,
     ) -> Self {
-        normalize_block_start(self.ctx(), self.inserter());
-        normalize_block_start(self.ctx(), &mut inserter);
         let block = inserter
             .get_insertion_block(self.ctx())
             .expect("inlined function should have an insertion block");
@@ -1000,8 +1002,7 @@ impl Scope {
     /// # Panics
     ///
     /// Panics if `inserter` has no insertion block.
-    pub fn func_child(&self, mut inserter: impl Inserter + 'static) -> Self {
-        normalize_block_start(self.ctx(), &mut inserter);
+    pub fn func_child(&self, inserter: impl Inserter + 'static) -> Self {
         let block = inserter
             .get_insertion_block(self.ctx())
             .expect("function should have an insertion block");
@@ -1178,13 +1179,18 @@ impl Display for Scope {
     }
 }
 
-fn init_bool_flag(ctx: &mut Context, inserter: &mut dyn Inserter, name: &str) -> Value {
+fn init_bool_flag(
+    ctx: &mut Context,
+    inserter: &mut dyn Inserter,
+    name: &str,
+) -> (Ptr<Operation>, Value) {
     let bool = TypeAttr::new(BoolType::get(ctx).to_handle());
     let r#true = BoolAttr::new(true).into();
     let flag = DeclareVariableOp::new(ctx, bool, AddressSpace::Local, 1, Some(r#true));
     inserter.append_op(ctx, &flag);
-    set_operation_result_name(ctx, flag.get_operation(), 0, Some(ident(name)));
-    flag.get_result(ctx)
+    let op = flag.get_operation();
+    set_operation_result_name(ctx, op, 0, Some(ident(name)));
+    (op, flag.get_result(ctx))
 }
 
 /// A type's definition for a block, made by [`Scope::define_type`].
@@ -1221,6 +1227,7 @@ impl Drop for SizeDefinition<'_> {
 mod tests {
     use super::*;
     use crate::settings::{Dim3, ExecutionMode};
+    use pliron::linked_list::ContainsLinkedList;
 
     #[test]
     fn unrolled_loop_child_emits_no_flags_until_used() {

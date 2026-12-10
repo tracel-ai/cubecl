@@ -884,7 +884,7 @@ impl WhileBuilder {
         } = self;
 
         let body = while_op.after_block(scope.ctx());
-        let body = scope.loop_child(OpInserter::new_at_block_end(body));
+        let body = scope.loop_child(OpInserter::new_at_block_start(body));
         block(&body);
         body.terminate_yield();
 
