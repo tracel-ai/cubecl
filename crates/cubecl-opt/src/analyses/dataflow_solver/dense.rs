@@ -43,7 +43,7 @@ pub trait LatticeValue: Default + PartialEq + Printable + Sized + 'static {
 pub struct DenseLattice<T: LatticeValue> {
     anchor: ProgramPoint,
     pub value: T,
-    dependents: RefCell<SmallSet<SolverWorkItem, 1>>,
+    dependents: RefCell<SmallSet<SolverWorkItem, 2>>,
 }
 
 impl<T: LatticeValue> Printable for DenseLattice<T> {

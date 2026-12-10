@@ -80,7 +80,7 @@ fn kernel_closure_parameters(input: &[u32], output: &mut [u32]) {
 }
 
 /// The cells [`kernel_closure_parameters`] writes, with a scale of 3 and a count of 4.
-fn closure_cells<R: Runtime>(client: Client) -> Vec<u32> {
+fn closure_cells(client: Client) -> Vec<u32> {
     let input = client.create_from_slice(u32::as_bytes(&[3, 4]));
     let output = client.create_from_slice(u32::as_bytes(&[0; 7]));
 
@@ -99,37 +99,37 @@ fn closure_cells<R: Runtime>(client: Client) -> Vec<u32> {
 
 /// A closure capturing a runtime value, called twice: (5 * 3) * 2.
 pub fn test_closure_captures<R: Runtime>(client: Client) {
-    assert_eq!(closure_cells::<R>(client)[0], 30);
+    assert_eq!(closure_cells(client)[0], 30);
 }
 
 /// A closure passed on before it is called: (7 + 3) * 2.
 pub fn test_closure_passed_on<R: Runtime>(client: Client) {
-    assert_eq!(closure_cells::<R>(client)[1], 20);
+    assert_eq!(closure_cells(client)[1], 20);
 }
 
 /// A `&mut` argument written through in a runtime loop: 1 + 3 * 4.
 pub fn test_closure_in_runtime_loop<R: Runtime>(client: Client) {
-    assert_eq!(closure_cells::<R>(client)[2], 13);
+    assert_eq!(closure_cells(client)[2], 13);
 }
 
 /// A closure parameter of a method: 10 * 3.
 pub fn test_closure_of_method<R: Runtime>(client: Client) {
-    assert_eq!(closure_cells::<R>(client)[3], 30);
+    assert_eq!(closure_cells(client)[3], 30);
 }
 
 /// A closure lent before it is called again: (5 * 3) * 3.
 pub fn test_closure_lent<R: Runtime>(client: Client) {
-    assert_eq!(closure_cells::<R>(client)[4], 45);
+    assert_eq!(closure_cells(client)[4], 45);
 }
 
 /// An `Fn` closure: 6 + 3.
 pub fn test_closure_fn<R: Runtime>(client: Client) {
-    assert_eq!(closure_cells::<R>(client)[5], 9);
+    assert_eq!(closure_cells(client)[5], 9);
 }
 
 /// A closure handed a cube struct of a generic type: 2 + 3.
 pub fn test_closure_takes_cube_struct<R: Runtime>(client: Client) {
-    assert_eq!(closure_cells::<R>(client)[6], 5);
+    assert_eq!(closure_cells(client)[6], 5);
 }
 
 #[allow(missing_docs)]

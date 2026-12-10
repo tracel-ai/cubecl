@@ -430,9 +430,15 @@ fn compute_op_leaders(
         compute_region_leaders(ctx, region, solver, dom_info, insertions, leaders);
     }
 
-    let avail_before = available_at(solver, before).unwrap();
-    let avail_after = available_at(solver, after).unwrap();
-    let new_values: SparseBitSet = avail_after.difference(&avail_before).into();
+    let avail_before = solver.lookup_state::<Available>(before).unwrap();
+    let avail_before = avail_before.deref();
+    let avail_after = solver.lookup_state::<Available>(after).unwrap();
+    let avail_after = avail_after.deref();
+    let new_values: SparseBitSet = avail_after
+        .value()
+        .unwrap()
+        .difference(avail_before.value().unwrap())
+        .into();
 
     for result in op.deref(ctx).results() {
         let value = number_of_value(solver, result).unwrap();
@@ -507,7 +513,8 @@ fn compute_region_leaders(
         }
 
         // Available values not transferred from a dominator need a block arg
-        for value in available_at(solver, start).unwrap().iter() {
+        let available = solver.lookup_state::<Available>(start).unwrap();
+        for value in available.deref().value().unwrap().iter() {
             let leader = match block.is_entry_block(ctx) {
                 true => Leader::RegionArg(parent, region.into()),
                 false => Leader::BlockArg(block),
@@ -644,18 +651,6 @@ fn is_live(solver: &DataflowSolver, point: impl Into<ControlFlowAnchor>) -> bool
         return true;
     };
     executable.deref().is_live()
-}
-
-fn available_at(solver: &DataflowSolver, point: ProgramPoint) -> Option<SparseBitSet> {
-    Some(
-        solver
-            .lookup_state::<Available>(point)?
-            .deref()
-            .value()
-            .0
-            .initialized()?
-            .clone(),
-    )
 }
 
 fn collect_antileaders(
