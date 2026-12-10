@@ -1,6 +1,6 @@
 use cubecl_ir::{
-    ElemType,
-    features::{Features, MmaConfig},
+    ElemType, FloatKind,
+    features::{Features, MmaConfig, ScaledMmaConfig},
 };
 
 /// The matrix instruction a [`ComputeCmma`](super::ThroughputMode::ComputeCmma) probe times.
@@ -15,6 +15,17 @@ pub struct ComputeCmmaConfig {
 
 /// The element type of the accumulator.
 pub type AccumulatorType = ElemType;
+
+impl ComputeCmmaConfig {
+    /// The canonical operand type a matrix peak groups `dtype` under: `E2M1` (unpacked) and
+    /// `E2M1x2` (packed pair) name the same 4-bit operand format.
+    pub const fn canonical_input(dtype: ElemType) -> ElemType {
+        match dtype {
+            ElemType::Float(FloatKind::E2M1) => ElemType::Float(FloatKind::E2M1x2),
+            other => other,
+        }
+    }
+}
 
 /// The M, N, and K dimensions of a matrix multiplication.
 #[derive(Eq, PartialEq, Clone, Hash, Debug, Copy)]
@@ -34,8 +45,10 @@ impl CmmaDims {
         self.m * self.n * self.k
     }
 
-    /// The largest tile a cooperative or plane matrix instruction of `features` computes on `lhs`
-    /// and `rhs` into `acc`, among those that fit within `bound`. `None` where none does.
+    /// The largest tile a cooperative, manual plane, or block-scaled matrix instruction of
+    /// `features` computes on `lhs` and `rhs` into `acc`, among those that fit within `bound`.
+    /// Packed and unpacked forms of the same 4-bit operand (`E2M1` and `E2M1x2`) match each
+    /// other. `None` where none does.
     pub fn largest_supported(
         features: &Features,
         lhs: ElemType,
@@ -43,20 +56,44 @@ impl CmmaDims {
         acc: ElemType,
         bound: CmmaDims,
     ) -> Option<Self> {
-        features
+        let lhs = ComputeCmmaConfig::canonical_input(lhs);
+        let rhs = ComputeCmmaConfig::canonical_input(rhs);
+        let unscaled = features
             .matmul
             .cmma
             .iter()
             .chain(features.matmul.mma.iter())
-            .filter(|it| it.a_type == lhs && it.b_type == rhs && it.cd_type == acc)
-            .map(CmmaDims::from)
-            .filter(|dims| dims.fits_within(&bound))
+            .map(|it| (it.a_type, it.b_type, it.cd_type, CmmaDims::from(it)));
+        let scaled = features
+            .matmul
+            .scaled_mma
+            .iter()
+            .map(|it| (it.a_type, it.b_type, it.cd_type, CmmaDims::from(it)));
+        unscaled
+            .chain(scaled)
+            .filter(|&(a_type, b_type, cd_type, dims)| {
+                ComputeCmmaConfig::canonical_input(a_type) == lhs
+                    && ComputeCmmaConfig::canonical_input(b_type) == rhs
+                    && cd_type == acc
+                    && dims.fits_within(&bound)
+            })
+            .map(|(_, _, _, dims)| dims)
             .max_by_key(CmmaDims::num_elems)
     }
 }
 
 impl From<&MmaConfig> for CmmaDims {
     fn from(config: &MmaConfig) -> Self {
+        Self {
+            m: config.m as usize,
+            n: config.n as usize,
+            k: config.k as usize,
+        }
+    }
+}
+
+impl From<&ScaledMmaConfig> for CmmaDims {
+    fn from(config: &ScaledMmaConfig) -> Self {
         Self {
             m: config.m as usize,
             n: config.n as usize,
@@ -132,5 +169,93 @@ mod tests {
     #[test]
     fn the_volume_is_the_product_of_the_dims() {
         assert_eq!(CmmaDims { m: 2, n: 3, k: 4 }.num_elems(), 24);
+    }
+
+    #[test]
+    fn e2m1_and_e2m1x2_share_a_canonical_input() {
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
+        assert_eq!(ComputeCmmaConfig::canonical_input(e2m1), e2m1x2);
+        assert_eq!(ComputeCmmaConfig::canonical_input(e2m1x2), e2m1x2);
+        assert_eq!(ComputeCmmaConfig::canonical_input(F16), F16);
+    }
+
+    #[test]
+    fn a_scaled_mma_tile_is_chosen_for_both_e2m1_and_e2m1x2() {
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
+        let mut features = Features::default();
+        features.matmul.scaled_mma.insert(ScaledMmaConfig {
+            a_type: e2m1x2,
+            b_type: e2m1x2,
+            cd_type: F32,
+            scales_type: ElemType::Float(FloatKind::E4M3),
+            m: 16,
+            n: 8,
+            k: 64,
+            scales_factor: 4,
+        });
+
+        let expected = Some(CmmaDims { m: 16, n: 8, k: 64 });
+        assert_eq!(
+            CmmaDims::largest_supported(&features, e2m1, e2m1, F32, BOUND),
+            expected
+        );
+        assert_eq!(
+            CmmaDims::largest_supported(&features, e2m1x2, e2m1x2, F32, BOUND),
+            expected
+        );
+    }
+
+    fn e2m1_mma_and_scaled_features() -> Features {
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
+        let mut features = Features::default();
+        features.matmul.mma.insert(MmaConfig {
+            a_type: e2m1,
+            b_type: e2m1,
+            cd_type: F32,
+            m: 16,
+            n: 8,
+            k: 32,
+        });
+        features.matmul.scaled_mma.insert(ScaledMmaConfig {
+            a_type: e2m1x2,
+            b_type: e2m1x2,
+            cd_type: F32,
+            scales_type: ElemType::Float(FloatKind::UE8M0),
+            m: 16,
+            n: 8,
+            k: 64,
+            scales_factor: 2,
+        });
+        features
+    }
+
+    #[test]
+    fn largest_supported_prefers_wider_scaled_mma_over_narrower_mma() {
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let features = e2m1_mma_and_scaled_features();
+
+        assert_eq!(
+            CmmaDims::largest_supported(&features, e2m1, e2m1, F32, BOUND),
+            Some(CmmaDims { m: 16, n: 8, k: 64 })
+        );
+    }
+
+    #[test]
+    fn largest_supported_falls_back_to_mma_when_scaled_mma_exceeds_bound() {
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let features = e2m1_mma_and_scaled_features();
+        let narrow_bound = CmmaDims {
+            m: 64,
+            n: 64,
+            k: 32,
+        };
+
+        assert_eq!(
+            CmmaDims::largest_supported(&features, e2m1, e2m1, F32, narrow_bound),
+            Some(CmmaDims { m: 16, n: 8, k: 32 })
+        );
     }
 }
