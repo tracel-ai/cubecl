@@ -125,9 +125,10 @@ pub fn reader(
         // columns is read as their runs, each placed at its own column.
         let vector_size = this.clone().__expand_vector_tile_method(scope).extents()[0].1;
         let factor = this.carried_scales().clone();
-        if let Some(inner) = factor.innermost_tile() {
-            check_innermost_scales(
-                &inner,
+        let per_value = factor.per_value(scope, &values);
+        for scale in per_value.each_alone() {
+            check_scales_read_per_line(
+                &scale,
                 scope,
                 side,
                 &values,
@@ -144,10 +145,10 @@ pub fn reader(
         );
         let lift =
             DecodeFacts::of_scope(scope).packing_lift(this.__expand_packing_method(scope), placed);
-        let coarse = coarse_under_lift(scope, factor.coarse(scope), lift);
+        let coarse = coarse_under_lift(scope, factor.whole_coarse(scope, &values), lift);
         FactorReaderExpand {
             coarse,
-            inner: factor.innermost(),
+            inner: per_value,
             scaled: factor.scaled() || lift != 1.0,
             values,
             dimensions,
@@ -157,10 +158,10 @@ pub fn reader(
     })
 }
 
-/// Refuses innermost scales `inner` a leaf cannot read under `values`: scales that divide a
-/// dimension, that do not ride `side` of `out`, or that one line of `vector_size` values spans
-/// several of.
-fn check_innermost_scales(
+/// Refuses scales `inner`, a level a leaf reads per line, that it cannot read under `values`:
+/// scales that divide a dimension, that do not ride `side` of `out`, or that one line of
+/// `vector_size` values spans several of.
+fn check_scales_read_per_line(
     inner: &TileExpand,
     scope: &Scope,
     side: Side,

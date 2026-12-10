@@ -355,6 +355,36 @@ impl FactorExpand {
         }
     }
 
+    /// The scales a reader reads at each value of `values`: the innermost, and every coarser one
+    /// that varies across them.
+    pub fn per_value(&self, scope: &Scope, values: &Space) -> FactorExpand {
+        let mut alone = self.alone();
+        let inner = alone.next();
+        FactorExpand {
+            scales: inner
+                .into_iter()
+                .chain(alone.filter(|scale| varies_across(scope, scale, values)))
+                .collect(),
+            ..FactorExpand::default()
+        }
+    }
+
+    /// The product of the coarser scales [`per_value`](Self::per_value) leaves out, read once at
+    /// the origin, where each holds one value over `values`.
+    pub fn whole_coarse(&self, scope: &Scope, values: &Space) -> NativeExpand<f32> {
+        let mut scaled: NativeExpand<f32> =
+            ExpandValue::constant(1u64.into(), f32::elem_type(scope)).into();
+        for scale in self
+            .leaves()
+            .skip(1)
+            .filter(|scale| !varies_across(scope, scale, values))
+        {
+            let one = scale_at_origin(scope, scale);
+            scaled = MulExpand::__expand_mul_method(scaled, scope, one);
+        }
+        scaled
+    }
+
     /// [`Factor::coarse`] as the kernel expands.
     pub fn coarse(&self, scope: &Scope) -> NativeExpand<f32> {
         let mut scaled: NativeExpand<f32> =
@@ -705,6 +735,14 @@ fn refuse_varying_coarser(scope: &Scope, scale: TileExpand) -> TileExpand {
 }
 
 /// Whether `scale` varies along any dimension it spans.
+/// Whether `scale` varies along a dimension `values` spans more than one position of: a scale
+/// that does not is one value over them, which a read at the origin gets right.
+fn varies_across(scope: &Scope, scale: &TileExpand, values: &Space) -> bool {
+    values
+        .dimensions()
+        .any(|dimension| values.extent(dimension) > 1 && scale.varies_along(scope, dimension))
+}
+
 fn addresses_any(scope: &Scope, scale: &TileExpand) -> bool {
     let projection = scale.clone().__expand_projection_method(scope);
     scale
@@ -746,13 +784,15 @@ fn origin_of(scope: &Scope, space: &Space) -> CoordsExpand<u32> {
     origin
 }
 
-/// A factor as a leaf reads it: the innermost level per line, coarser levels as one value.
+/// A factor as a leaf reads it: the innermost level and every coarser one that varies across the
+/// tile per line, the others as one value.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct FactorReader {
-    /// The innermost level, or nothing at all.
+    /// The levels read per line: the innermost and every coarser one that varies, or nothing at
+    /// all.
     pub inner: Factor,
-    /// Every coarser level, already met.
+    /// Every coarser level that varies along nothing, already met.
     pub coarse: f32,
     /// The values' space, which a line's `(row, col)` resolves to a coordinate through.
     #[cube(comptime)]
@@ -775,8 +815,8 @@ impl FactorReader {
         self.apply_scale::<E, V>(value, self.scale_at_pos(pos))
     }
 
-    /// The scale covering the line at `pos` of the values' matrix (innermost scale times `coarse`),
-    /// or `1.0` when unscaled.
+    /// The scale covering the line at `pos` of the values' matrix (`inner` at the line times
+    /// `coarse`), or `1.0` when unscaled.
     pub fn scale_at_pos(&self, pos: Coords2d) -> f32 {
         if comptime!(self.scaled) {
             self.scaled_factor_at_pos(pos)
@@ -828,7 +868,7 @@ impl FactorReader {
         self.scale_at(&coords)
     }
 
-    /// The scale covering the line at `coords` (innermost scale times `coarse`).
+    /// The scale covering the line at `coords` (`inner` at the line times `coarse`).
     fn scale_at(&self, coords: &Coords<u32>) -> f32 {
         let scale = self.inner.at_coords(
             coords,
