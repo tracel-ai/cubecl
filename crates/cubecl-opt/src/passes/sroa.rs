@@ -255,3 +255,55 @@ impl Pass for SROAPass {
         Ok(res)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::passes::mem2reg::Mem2RegPass;
+    use alloc::string::ToString;
+    use pliron::{
+        irfmt::parsers::spaced, operation::verify_operation, parsable::parse_from_str,
+        result::ExpectOk,
+    };
+
+    #[test]
+    fn sroa_destructures_zero_stored_local_array() -> Result<()> {
+        let input = r#"
+          builtin.func @f: builtin.function <(cube.f32) -> (cube.f32, cube.f32)> [] {
+            ^entry(x: cube.f32):
+              arr = memory.declare_variable cube.array [cube.f32; 2] Local, align = 4, init = cube.zero <cube.array [cube.f32; 2]>;
+              z = builtin.constant <cube.zero <cube.array [cube.f32; 2]>> : cube.array [cube.f32; 2];
+              memory.store (arr, z) [] []: <(cube.ptr <cube.array [cube.f32; 2], Local>, cube.array [cube.f32; 2]) -> ()>;
+              c0 = builtin.constant <cube.index 0> : cube.index;
+              c1 = builtin.constant <cube.index 1> : cube.index;
+              p0 = memory.index arr[c0] : cube.ptr <cube.f32, Local>;
+              p1 = memory.index arr[c1] : cube.ptr <cube.f32, Local>;
+              memory.store (p0, x) [] []: <(cube.ptr <cube.f32, Local>, cube.f32) -> ()>;
+              v0 = memory.load (p0) [] []: <(cube.ptr <cube.f32, Local>) -> (cube.f32)>;
+              v1 = memory.load (p1) [] []: <(cube.ptr <cube.f32, Local>) -> (cube.f32)>;
+              branch.return v0, v1
+          }
+        "#;
+
+        let ctx = &mut Context::new();
+        let root = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect_ok(ctx);
+        verify_operation(root, ctx)?;
+
+        let mut analyses = AnalysisManager::default();
+        let res = SROAPass.run(root, ctx, &mut analyses)?;
+        assert_eq!(res.ir_changed, IRStatus::Changed);
+        verify_operation(root, ctx)?;
+
+        Mem2RegPass.run(root, ctx, &mut analyses)?;
+        verify_operation(root, ctx)?;
+
+        let printed = Operation::get_op_dyn(root, ctx).disp(ctx).to_string();
+        assert!(
+            !printed.contains("memory.declare_variable")
+                && !printed.contains("memory.load")
+                && !printed.contains("memory.store"),
+            "all local array accesses should be promoted to SSA:\n{printed}"
+        );
+        Ok(())
+    }
+}
