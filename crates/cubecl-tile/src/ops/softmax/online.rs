@@ -71,13 +71,12 @@ impl<E: Float> OnlineSoftmax<E> {
     /// is taken in: each unit keeps the slices it holds cells of.
     pub fn along(score: &Tile, #[comptime] dimension: Dimension) -> OnlineSoftmax<E> {
         let slices = score.slices_per_unit(dimension);
-        let slots = comptime!(
-            if slices == score.placement().space.shape().slices_along(dimension) {
-                SliceSlots::Every
-            } else {
-                SliceSlots::Held
-            }
-        );
+        let every = score.slices_along(dimension);
+        let slots = comptime!(if slices == every {
+            SliceSlots::Every
+        } else {
+            SliceSlots::Held
+        });
         OnlineSoftmax::<E>::empty(slices, dimension, slots)
     }
 
@@ -97,7 +96,8 @@ impl<E: Float> OnlineSoftmax<E> {
     ///
     /// - The element the probabilities are cast to holds `2^exponent`, and every sum taken against
     ///   them, `2^exponent` times its plain value.
-    /// - Every state this one merges with, through [`normalizer`](Self::normalizer) or through what
+    /// - Every state this one merges with, through [`normalizer`](Self::normalizer),
+    ///   [`normalizer_with_sinks`](Self::normalizer_with_sinks) or through what
     ///   [`state`](Self::state) and [`store_rows`](Self::store_rows) hand out, has the same
     ///   exponent.
     /// - Where `exponent` is above 0, `E` holds a score and the kept max to at least `f32`'s
@@ -109,9 +109,10 @@ impl<E: Float> OnlineSoftmax<E> {
     ///   exponential's rounding.
     /// - After every block, each slice with a live cell keeps its scores' max so far less
     ///   `exponent · ln 2`: the max follows every rise.
-    /// - [`normalizer`](Self::normalizer) and [`recip_l`](Self::recip_l), applied to a sum taken
-    ///   against the probabilities, and [`store_logsumexp`](Self::store_logsumexp) give the plain
-    ///   softmax's results, to rounding.
+    /// - [`normalizer`](Self::normalizer), [`normalizer_with_sinks`](Self::normalizer_with_sinks),
+    ///   [`recip_l`](Self::recip_l) and [`recip_l_with_sinks`](Self::recip_l_with_sinks), applied to
+    ///   a sum taken against the probabilities, and [`store_logsumexp`](Self::store_logsumexp) give
+    ///   the plain softmax's results, to rounding.
     /// - What [`state`](Self::state) and [`store_rows`](Self::store_rows) hand out is each slice's
     ///   kept max and its sum `2^exponent` times the plain one: a pair that merges with another
     ///   kept under the same exponent as two plain pairs do.
@@ -233,13 +234,19 @@ impl<E: Float> OnlineSoftmax<E> {
     /// [`normalizer`](OnlineSoftmax::normalizer) with each slice's logit in `sinks` folded in once,
     /// after the planes merge: a logit with no value, which a logsumexp written afterwards counts.
     /// `sinks` is a window of one cell a slice in slice order, in the units of
-    /// `score · scale + bias`, and `score` the tile the state was taken in from. A slice every
-    /// plane masked gives zero and its logit as its logsumexp.
+    /// `score · scale + bias`, and `score` the tile the state was taken in from.
     ///
     /// # Assumptions
     ///
-    /// Those of [`normalizer`](OnlineSoftmax::normalizer), and `sinks` is written before it is
-    /// called.
+    /// - Those of [`normalizer`](OnlineSoftmax::normalizer).
+    /// - `sinks` is written before the call, in the units of `score · scale + bias`.
+    /// - It is called once, after the last [`step`](OnlineSoftmax::step), with no `step` after it.
+    ///
+    /// # Guarantees
+    ///
+    /// - A logsumexp stored afterwards counts the logit.
+    /// - A slice every plane masked gives zero, and its logit as its logsumexp.
+    /// - The planes are read in plane order, as [`normalizer`](OnlineSoftmax::normalizer) promises.
     pub fn normalizer_with_sinks(
         &mut self,
         plane: &Region,
@@ -259,6 +266,18 @@ impl<E: Float> OnlineSoftmax<E> {
     /// [`recip_l`](OnlineSoftmax::recip_l) with one more logit a slice folded in, as
     /// [`normalizer_with_sinks`](OnlineSoftmax::normalizer_with_sinks) folds it: what the sum of
     /// probabilities times values is multiplied by, zero for a slice whose every cell was masked.
+    ///
+    /// # Assumptions
+    ///
+    /// - `sinks` is written before the call, in the units of `score · scale + bias`.
+    /// - It is called once, after the last block.
+    /// - No other plane holds part of these slices: a state whose planes split the dimension must
+    ///   use [`normalizer_with_sinks`](OnlineSoftmax::normalizer_with_sinks).
+    ///
+    /// # Guarantees
+    ///
+    /// - A logsumexp stored afterwards counts the logit.
+    /// - A slice every plane masked gives zero, and its logit as its logsumexp.
     pub fn recip_l_with_sinks(&mut self, score: &Tile, sinks: &Tile) -> Array<E> {
         let sinks = self.held_sinks(score, sinks);
         self.folded_recip_l(&sinks)
@@ -443,7 +462,7 @@ impl<E: Float> OnlineSoftmax<E> {
     /// holds cells of in a manual-mma grid ([`DimensionSlices::held`]).
     fn held_sinks(&self, score: &Tile, sinks: &Tile) -> Array<E> {
         let dimension = self.dimension;
-        let every = comptime!(score.placement().space.shape().slices_along(dimension));
+        let every = score.slices_along(dimension);
         let cells = sinks.cells::<E>(every);
         if comptime!(self.slots == SliceSlots::Every) {
             cells
