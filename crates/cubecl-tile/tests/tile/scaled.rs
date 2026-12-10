@@ -1671,7 +1671,7 @@ fn column_scaled_blocks_matmul_promoted<E: Numeric>(
 /// each column is read under its own column scale, not the one at the region's origin.
 #[test]
 fn a_column_scale_nested_in_block_scales_scales_each_column_of_a_region() {
-    let (rows, cols, block, blocks) = (2, 4, 8, 2);
+    let (rows, cols, block, blocks) = (2, 6, 8, 2);
     let depth = block * blocks;
 
     let client = cubecl::test_device().client();

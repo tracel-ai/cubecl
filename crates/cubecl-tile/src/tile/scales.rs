@@ -125,7 +125,7 @@ pub fn reader(
         // columns is read as their runs, each placed at its own column.
         let vector_size = this.clone().__expand_vector_tile_method(scope).extents()[0].1;
         let factor = this.carried_scales().clone();
-        let (per_line, whole) = factor.split_over(scope, &values);
+        let (per_line, once) = factor.split_over(scope, &values);
         for scale in per_line.each_alone() {
             check_scales_read_per_line(
                 &scale,
@@ -137,17 +137,17 @@ pub fn reader(
                 vector_size,
             );
         }
-        // A tile read placed carries its values' lift in its factor: one multiply of the coarse
-        // levels, met once, and every value read under the factor even where it has no scale.
+        // A tile read placed carries its values' lift in its factor: one multiply of the levels
+        // read once, and every value read under the factor even where it has no scale.
         let placed = matches!(
             this.kind(),
             TileKindExpand::Memory(memory) if memory.store().is_placed()
         );
         let lift =
             DecodeFacts::of_scope(scope).packing_lift(this.__expand_packing_method(scope), placed);
-        let whole = coarse_under_lift(scope, whole, lift);
+        let once = once_under_lift(scope, once.at_origin(scope), lift);
         FactorReaderExpand {
-            whole,
+            once,
             per_line,
             scaled: factor.scaled() || lift != 1.0,
             values,
@@ -182,20 +182,20 @@ fn check_scales_read_per_line(
     );
 }
 
-/// `coarse` under the values' `lift`: as it is where the lift is one.
-fn coarse_under_lift(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
+/// `once`, the levels read once, under the values' `lift`: as it is where the lift is one.
+fn once_under_lift(scope: &Scope, once: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
     if lift == 1.0 {
-        coarse
+        once
     } else {
-        lifted(scope, coarse, lift)
+        lifted(scope, once, lift)
     }
 }
 
-/// `coarse` times the values' `lift`.
-fn lifted(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
+/// `once` times the values' `lift`.
+fn lifted(scope: &Scope, once: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
     let lift: NativeExpand<f32> =
         cubecl::ir::ExpandValue::constant((lift as u64).into(), f32::elem_type(scope)).into();
-    MulExpand::__expand_mul_method(coarse, scope, lift)
+    MulExpand::__expand_mul_method(once, scope, lift)
 }
 
 /// [`Tile::served_as`].
@@ -845,6 +845,38 @@ mod tests {
         codes
             .__expand_mul_method(scope, &blocks)
             .__expand_mul_method(scope, &global)
+    }
+
+    /// `[N, K]` values under block scales nested in one scale a column.
+    fn under_column_scales(scope: &Scope) -> TileExpand {
+        let values = shared(scope, &[(N, 4), (K, 16)]);
+        let blocks = shared(scope, &[(N, 4), (K, 16)]);
+        let columns = shared(scope, &[(N, 4)]);
+        values.__expand_mul_method(scope, &blocks.__expand_mul_method(scope, &columns))
+    }
+
+    /// The levels `split_over` reads per line and once over `values`, counted.
+    fn split_counts(values: Space) -> (usize, usize) {
+        let scope = test_scope();
+        let factor = under_column_scales(&scope).carried_scales().clone();
+        let (per_line, once) = factor.split_over(&scope, &values);
+        (per_line.each_alone().len(), once.each_alone().len())
+    }
+
+    #[test]
+    fn a_column_scale_over_several_columns_is_read_per_line() {
+        assert_eq!(split_counts(Space::new(&[(N, 4), (K, 16)])), (2, 0));
+    }
+
+    #[test]
+    fn a_column_scale_over_one_column_is_read_once() {
+        assert_eq!(split_counts(Space::new(&[(N, 1), (K, 16)])), (1, 1));
+    }
+
+    #[test]
+    fn a_column_scale_over_columns_of_runtime_extent_is_read_per_line() {
+        let values = Space::new(&[(N, 1), (K, 16)]).with_dynamic(&[N]);
+        assert_eq!(split_counts(values), (2, 0));
     }
 
     /// Codes decoded as they load follow the split the sum decided, read where they lie or out
