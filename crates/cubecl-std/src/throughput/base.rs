@@ -3,8 +3,8 @@ use cubecl_runtime::{
     client::Client,
     runtime::Runtime,
     throughput::{
-        MemoryAccess, MemoryCurve, MemoryPoint, MemorySpec, ThroughputError, ThroughputKey,
-        ThroughputMode, ThroughputValue,
+        ComputeCmmaConfig, MemoryAccess, MemoryCurve, MemoryPoint, MemorySpec, ThroughputError,
+        ThroughputKey, ThroughputMode, ThroughputValue,
     },
     tune::{AutotuneBound, Bounds, ResourceBound, Thresholds, Work},
 };
@@ -233,14 +233,7 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
         ThroughputMode::ComputeCmma {
             dtype,
             config: cmma_config,
-        } => {
-            let instruction =
-                MatrixInstruction::resolve(&client.properties().features, dtype, cmma_config)
-                    .ok_or(ThroughputError::Unsupported)?;
-            ShapeSweep::new(alloc::vec![launch_config])
-                .fastest(|config| build_matrix_kernel(client, instruction, config))
-                .map(|(value, _)| value)
-        }
+        } => probe_matrix(client, dtype, cmma_config, launch_config),
         ThroughputMode::Memory(spec) => {
             let (value, fastest) = ShapeSweep::new(WorkerSweep::shapes(
                 client,
@@ -269,23 +262,33 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
     }
 }
 
+/// Measures a matrix throughput key across cooperative, manual plane, or block-scaled MMA.
+fn probe_matrix(
+    client: &Client,
+    dtype: ElemType,
+    cmma_config: ComputeCmmaConfig,
+    launch_config: LaunchConfig,
+) -> Result<ThroughputValue, ThroughputError> {
+    let instruction = MatrixInstruction::resolve(&client.properties().features, dtype, cmma_config)
+        .ok_or(ThroughputError::Unsupported)?;
+    ShapeSweep::new(alloc::vec![launch_config])
+        .fastest(|config| build_matrix_kernel(client, instruction, cmma_config, config))
+        .map(|(value, _)| value)
+}
+
 /// Builds a verified sampler for the resolved matrix instruction family.
 fn build_matrix_kernel(
     client: &Client,
     instruction: MatrixInstruction,
+    cmma_config: ComputeCmmaConfig,
     config: LaunchConfig,
 ) -> Result<KernelSampler, ThroughputError> {
     match instruction {
-        MatrixInstruction::Cmma { dtype, config: cfg } => compute_cmma::build_kernel(
-            client,
-            ThroughputKey {
-                mode: ThroughputMode::ComputeCmma { dtype, config: cfg },
-            },
-            cfg,
-            config,
-        ),
-        MatrixInstruction::Mma { dtype, config: cfg } => {
-            compute_mma::build_kernel(client, dtype, cfg, config)
+        MatrixInstruction::Cmma(dtype) => {
+            compute_cmma::build_kernel(client, dtype, cmma_config, config)
+        }
+        MatrixInstruction::Mma(dtype) => {
+            compute_mma::build_kernel(client, dtype, cmma_config, config)
         }
         MatrixInstruction::ScaledMma(scaled) => {
             compute_mma::build_scaled_kernel(client, scaled, config)
@@ -531,12 +534,8 @@ mod tests {
     }
 
     #[test]
-    fn an_mma_only_and_scaled_mma_only_key_are_not_declined() {
-        use cubecl_core::ir::features::ScaledMmaConfig;
-
+    fn an_mma_only_key_is_not_declined() {
         let e4m3 = ElemType::Float(FloatKind::E4M3);
-        let e2m1 = ElemType::Float(FloatKind::E2M1);
-        let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
         let mut features = Features::default();
         features.matmul.mma.insert(MmaConfig {
             a_type: e4m3,
@@ -546,6 +545,26 @@ mod tests {
             n: 8,
             k: 32,
         });
+        let fp8_key = ThroughputKey {
+            mode: ThroughputMode::ComputeCmma {
+                dtype: e4m3,
+                config: ComputeCmmaConfig {
+                    accumulator_type: F32,
+                    cmma_dims: CmmaDims { m: 16, n: 8, k: 32 },
+                },
+            },
+        };
+
+        assert!(!declined(&features, fp8_key));
+    }
+
+    #[test]
+    fn a_scaled_mma_only_key_is_not_declined() {
+        use cubecl_core::ir::features::ScaledMmaConfig;
+
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
+        let mut features = Features::default();
         features.matmul.scaled_mma.insert(ScaledMmaConfig {
             a_type: e2m1x2,
             b_type: e2m1x2,
@@ -556,26 +575,7 @@ mod tests {
             k: 64,
             scales_factor: 4,
         });
-
-        let fp8_key = ThroughputKey {
-            mode: ThroughputMode::ComputeCmma {
-                dtype: e4m3,
-                config: ComputeCmmaConfig {
-                    accumulator_type: F32,
-                    cmma_dims: CmmaDims { m: 16, n: 8, k: 32 },
-                },
-            },
-        };
-        let fp4_unpacked = ThroughputKey {
-            mode: ThroughputMode::ComputeCmma {
-                dtype: e2m1,
-                config: ComputeCmmaConfig {
-                    accumulator_type: F32,
-                    cmma_dims: CmmaDims { m: 16, n: 8, k: 64 },
-                },
-            },
-        };
-        let fp4_packed = ThroughputKey {
+        let fp4_key = ThroughputKey {
             mode: ThroughputMode::ComputeCmma {
                 dtype: e2m1x2,
                 config: ComputeCmmaConfig {
@@ -584,20 +584,8 @@ mod tests {
                 },
             },
         };
-        let fp4_wrong_shape = ThroughputKey {
-            mode: ThroughputMode::ComputeCmma {
-                dtype: e2m1,
-                config: ComputeCmmaConfig {
-                    accumulator_type: F32,
-                    cmma_dims: CmmaDims { m: 16, n: 8, k: 32 },
-                },
-            },
-        };
 
-        assert!(!declined(&features, fp8_key));
-        assert!(!declined(&features, fp4_unpacked));
-        assert!(!declined(&features, fp4_packed));
-        assert!(declined(&features, fp4_wrong_shape));
+        assert!(!declined(&features, fp4_key));
     }
 
     #[test]

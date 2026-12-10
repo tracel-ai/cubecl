@@ -62,17 +62,11 @@ impl Arithmetic {
 /// The hardware matrix instruction a compute-cmma probe launches, chosen from what the device
 /// advertises across cooperative, manual plane, and block-scaled matrix families.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MatrixInstruction {
+pub enum MatrixInstruction {
     /// Cooperative matrix fragment instruction (`cmma::execute`).
-    Cmma {
-        dtype: ElemType,
-        config: ComputeCmmaConfig,
-    },
+    Cmma(ElemType),
     /// Manual plane matrix instruction (`MmaDefinition::execute_inplace`).
-    Mma {
-        dtype: ElemType,
-        config: ComputeCmmaConfig,
-    },
+    Mma(ElemType),
     /// Block-scaled manual plane matrix instruction (`MmaDefinition::execute_scaled`).
     ScaledMma(ScaledMmaConfig),
 }
@@ -80,27 +74,41 @@ pub(super) enum MatrixInstruction {
 impl MatrixInstruction {
     /// The symmetric matrix instruction of `features` that computes `dtype` into `config`,
     /// preferring cooperative matrix over manual plane MMA over block-scaled MMA. `None` where no
-    /// family advertises the shape.
-    pub(super) fn resolve(
+    /// family advertises a probeable instruction of that shape.
+    pub fn resolve(
         features: &Features,
         dtype: ElemType,
         config: ComputeCmmaConfig,
     ) -> Option<Self> {
         let canonical = ComputeCmmaConfig::canonical_input(dtype);
         if let Some(matched) = find_mma(&features.matmul.cmma, canonical, config) {
-            return Some(Self::Cmma {
-                dtype: matched.a_type,
-                config,
-            });
+            return Some(Self::Cmma(matched.a_type));
         }
         if let Some(matched) = find_mma(&features.matmul.mma, canonical, config) {
-            return Some(Self::Mma {
-                dtype: matched.a_type,
-                config,
-            });
+            return Some(Self::Mma(matched.a_type));
         }
         find_scaled_mma(&features.matmul.scaled_mma, canonical, config).map(Self::ScaledMma)
     }
+}
+
+/// Whether an instruction with operands `(a_type, b_type, cd_type, dims)` is a symmetric,
+/// probeable match for `(canonical, config)`.
+///
+/// Unpacked `E2M1` manual/scaled MMA fragments do not lower uniformly across backends; 4-bit
+/// matrix peaks are probed through the packed `E2M1x2` form instead.
+fn matches_symmetric(
+    a_type: ElemType,
+    b_type: ElemType,
+    cd_type: ElemType,
+    dims: CmmaDims,
+    canonical: ElemType,
+    config: ComputeCmmaConfig,
+) -> bool {
+    a_type == b_type
+        && a_type != ElemType::Float(FloatKind::E2M1)
+        && ComputeCmmaConfig::canonical_input(a_type) == canonical
+        && cd_type == config.accumulator_type
+        && dims == config.cmma_dims
 }
 
 /// A symmetric `MmaConfig` in `configs` matching `(canonical, config)`.
@@ -112,10 +120,14 @@ fn find_mma(
     configs
         .iter()
         .find(|it| {
-            it.a_type == it.b_type
-                && ComputeCmmaConfig::canonical_input(it.a_type) == canonical
-                && it.cd_type == config.accumulator_type
-                && CmmaDims::from(*it) == config.cmma_dims
+            matches_symmetric(
+                it.a_type,
+                it.b_type,
+                it.cd_type,
+                CmmaDims::from(*it),
+                canonical,
+                config,
+            )
         })
         .copied()
 }
@@ -130,10 +142,14 @@ fn find_scaled_mma(
     configs
         .iter()
         .filter(|it| {
-            it.a_type == it.b_type
-                && ComputeCmmaConfig::canonical_input(it.a_type) == canonical
-                && it.cd_type == config.accumulator_type
-                && CmmaDims::from(*it) == config.cmma_dims
+            matches_symmetric(
+                it.a_type,
+                it.b_type,
+                it.cd_type,
+                CmmaDims::from(*it),
+                canonical,
+                config,
+            )
         })
         .min_by_key(|it| (it.scales_factor, it.scales_type))
         .copied()
@@ -205,31 +221,55 @@ mod tests {
         features.matmul.mma.insert(mma);
         assert_eq!(
             MatrixInstruction::resolve(&features, e4m3, config),
-            Some(MatrixInstruction::Mma {
-                dtype: e4m3,
-                config,
-            })
+            Some(MatrixInstruction::Mma(e4m3))
         );
 
         features.matmul.cmma.insert(mma);
         assert_eq!(
             MatrixInstruction::resolve(&features, e4m3, config),
-            Some(MatrixInstruction::Cmma {
-                dtype: e4m3,
-                config,
-            })
+            Some(MatrixInstruction::Cmma(e4m3))
         );
     }
 
     #[test]
-    fn resolve_matches_e2m1_against_e2m1x2_scaled_mma_deterministically() {
+    fn resolve_matches_e2m1_and_e2m1x2_to_packed_scaled_mma() {
         let e2m1 = ElemType::Float(FloatKind::E2M1);
         let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
         let config = ComputeCmmaConfig {
             accumulator_type: F32,
             cmma_dims: CmmaDims { m: 16, n: 8, k: 64 },
         };
-        let mxfp4 = ScaledMmaConfig {
+        let nvfp4 = ScaledMmaConfig {
+            a_type: e2m1x2,
+            b_type: e2m1x2,
+            cd_type: F32,
+            scales_type: ElemType::Float(FloatKind::E4M3),
+            m: 16,
+            n: 8,
+            k: 64,
+            scales_factor: 4,
+        };
+        let mut features = Features::default();
+        features.matmul.scaled_mma.insert(nvfp4);
+
+        assert_eq!(
+            MatrixInstruction::resolve(&features, e2m1, config),
+            Some(MatrixInstruction::ScaledMma(nvfp4))
+        );
+        assert_eq!(
+            MatrixInstruction::resolve(&features, e2m1x2, config),
+            Some(MatrixInstruction::ScaledMma(nvfp4))
+        );
+    }
+
+    #[test]
+    fn resolve_breaks_scaled_mma_ties_by_scales_factor_then_scales_type() {
+        let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
+        let config = ComputeCmmaConfig {
+            accumulator_type: F32,
+            cmma_dims: CmmaDims { m: 16, n: 8, k: 64 },
+        };
+        let ue8m0_sf2 = ScaledMmaConfig {
             a_type: e2m1x2,
             b_type: e2m1x2,
             cd_type: F32,
@@ -239,28 +279,52 @@ mod tests {
             k: 64,
             scales_factor: 2,
         };
-        let nvfp4 = ScaledMmaConfig {
+        let e4m3_sf2 = ScaledMmaConfig {
             scales_type: ElemType::Float(FloatKind::E4M3),
-            scales_factor: 4,
-            ..mxfp4
+            ..ue8m0_sf2
         };
-
+        let e4m3_sf4 = ScaledMmaConfig {
+            scales_factor: 4,
+            ..e4m3_sf2
+        };
         let mut features = Features::default();
-        features.matmul.scaled_mma.insert(nvfp4);
-        assert_eq!(
-            MatrixInstruction::resolve(&features, e2m1, config),
-            Some(MatrixInstruction::ScaledMma(nvfp4))
-        );
-
-        features.matmul.scaled_mma.insert(mxfp4);
-        assert_eq!(
-            MatrixInstruction::resolve(&features, e2m1, config),
-            Some(MatrixInstruction::ScaledMma(mxfp4))
-        );
+        features.matmul.scaled_mma.insert(e4m3_sf4);
+        features.matmul.scaled_mma.insert(ue8m0_sf2);
         assert_eq!(
             MatrixInstruction::resolve(&features, e2m1x2, config),
-            Some(MatrixInstruction::ScaledMma(mxfp4))
+            Some(MatrixInstruction::ScaledMma(ue8m0_sf2))
         );
+
+        features.matmul.scaled_mma.insert(e4m3_sf2);
+        let expected_sf2 = if e4m3_sf2.scales_type < ue8m0_sf2.scales_type {
+            e4m3_sf2
+        } else {
+            ue8m0_sf2
+        };
+        assert_eq!(
+            MatrixInstruction::resolve(&features, e2m1x2, config),
+            Some(MatrixInstruction::ScaledMma(expected_sf2))
+        );
+    }
+
+    #[test]
+    fn resolve_declines_unpacked_e2m1_mma() {
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let config = ComputeCmmaConfig {
+            accumulator_type: F32,
+            cmma_dims: CmmaDims { m: 16, n: 8, k: 32 },
+        };
+        let mut features = Features::default();
+        features.matmul.mma.insert(MmaConfig {
+            a_type: e2m1,
+            b_type: e2m1,
+            cd_type: F32,
+            m: 16,
+            n: 8,
+            k: 32,
+        });
+
+        assert_eq!(MatrixInstruction::resolve(&features, e2m1, config), None);
     }
 
     #[test]

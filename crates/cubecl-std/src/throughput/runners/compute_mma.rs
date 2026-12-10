@@ -5,11 +5,12 @@ use crate::throughput::{KernelSampler, LaunchConfig, verify::verify};
 use cubecl::prelude::*;
 use cubecl_core as cubecl;
 use cubecl_core::ir::{ElemType, FloatKind, IntKind, UIntKind, features::ScaledMmaConfig};
+use cubecl_runtime::server::Handle;
 use cubecl_runtime::throughput::{CmmaDims, ComputeCmmaConfig, ThroughputError};
 
 /// Independent accumulator chains per plane, hiding tensor-core pipeline latency so the probe
 /// measures issue peak rather than a single serial dependency chain.
-const CHAINS: usize = 4;
+const CHAIN_COUNT: usize = 4;
 
 /// Builds a verified sampler timing manual plane MMA instructions of `dtype` at `mma_config`.
 pub fn build_kernel(
@@ -18,40 +19,33 @@ pub fn build_kernel(
     mma_config: ComputeCmmaConfig,
     config: LaunchConfig,
 ) -> Result<KernelSampler, ThroughputError> {
-    let ops_count =
-        ops_per_pass(config, mma_config.cmma_dims).ok_or(ThroughputError::Unsupported)?;
-    let client = client.clone();
-    let out_bytes = config.plane_size * mma_config.accumulator_type.size();
-    let out = client.empty(out_bytes);
     let (seed_word, seed_bits) = unit_seed(dtype);
-
-    let (verifier, written) = (client.clone(), out.clone());
-    let sample = Box::new(move |iterations: usize| {
-        let start = cubecl_common::profile::Instant::now();
-        // SAFETY: `output` holds `plane_size` accumulator scalars, and only the first plane
-        // writes `output[UNIT_POS_PLANE]`.
-        unsafe {
-            compute_mma_throughput::launch_unchecked(
-                &client,
-                CubeCount::Static(config.cube_count as u32, 1, 1),
-                config.cube_dim,
-                BufferArg::from_raw_parts(out.clone(), config.plane_size),
-                iterations,
-                seed_word,
-                seed_bits,
-                mma_config.cmma_dims,
-                dtype.size(),
-                dtype,
-                mma_config.accumulator_type,
-            );
-        }
-        // A failure is not this sync's to report: `verify` checks the output buffer.
-        let _ = cubecl_core::future::block_on(client.sync());
-        start.elapsed()
-    });
-    verify(&verifier, &sample, &written)?;
-
-    Ok(KernelSampler::new(sample, ops_count, 1))
+    let cube_count = CubeCount::new_1d(config.cube_count as u32);
+    build_verified_sampler(
+        client,
+        mma_config.accumulator_type,
+        mma_config.cmma_dims,
+        config,
+        move |client, out, plane_size, iterations| {
+            // SAFETY: `out` holds `plane_size` accumulator scalars, and only the first plane
+            // writes `output[UNIT_POS_PLANE]`.
+            unsafe {
+                compute_mma_throughput::launch_unchecked(
+                    client,
+                    cube_count.clone(),
+                    config.cube_dim,
+                    BufferArg::from_raw_parts(out, plane_size),
+                    iterations,
+                    seed_word,
+                    seed_bits,
+                    mma_config.cmma_dims,
+                    dtype.size(),
+                    dtype,
+                    mma_config.accumulator_type,
+                );
+            }
+        },
+    )
 }
 
 /// Builds a verified sampler timing block-scaled plane MMA instructions described by `scaled`.
@@ -61,38 +55,58 @@ pub fn build_scaled_kernel(
     config: LaunchConfig,
 ) -> Result<KernelSampler, ThroughputError> {
     let dims = CmmaDims::from(&scaled);
-    let ops_count = ops_per_pass(config, dims).ok_or(ThroughputError::Unsupported)?;
-    let client = client.clone();
-    let out_bytes = config.plane_size * scaled.cd_type.size();
-    let out = client.empty(out_bytes);
     let (input_word, input_bits) = unit_seed(scaled.a_type);
     let (scale_word, scale_bits) = unit_seed(scaled.scales_type);
+    let cube_count = CubeCount::new_1d(config.cube_count as u32);
+    build_verified_sampler(
+        client,
+        scaled.cd_type,
+        dims,
+        config,
+        move |client, out, plane_size, iterations| {
+            // SAFETY: `out` holds `plane_size` accumulator scalars, and only the first plane
+            // writes `output[UNIT_POS_PLANE]`.
+            unsafe {
+                compute_scaled_mma_throughput::launch_unchecked(
+                    client,
+                    cube_count.clone(),
+                    config.cube_dim,
+                    BufferArg::from_raw_parts(out, plane_size),
+                    iterations,
+                    input_word,
+                    input_bits,
+                    scale_word,
+                    scale_bits,
+                    dims,
+                    scaled.scales_factor as usize,
+                    scaled.a_type.size(),
+                    scaled.scales_type.size(),
+                    scaled.a_type,
+                    scaled.scales_type,
+                    scaled.cd_type,
+                );
+            }
+        },
+    )
+}
+
+/// Allocates the accumulator sink, wraps `launch` in a synced timed sampler, and verifies one pass.
+fn build_verified_sampler(
+    client: &Client,
+    acc_type: ElemType,
+    dims: CmmaDims,
+    config: LaunchConfig,
+    launch: impl Fn(&Client, Handle, usize, usize) + Send + Sync + 'static,
+) -> Result<KernelSampler, ThroughputError> {
+    let plane_size = mma_plane_size(client, config);
+    let ops_count = ops_per_pass(config, plane_size, dims).ok_or(ThroughputError::Unsupported)?;
+    let client = client.clone();
+    let out = client.empty(plane_size * acc_type.size());
 
     let (verifier, written) = (client.clone(), out.clone());
     let sample = Box::new(move |iterations: usize| {
         let start = cubecl_common::profile::Instant::now();
-        // SAFETY: `output` holds `plane_size` accumulator scalars, and only the first plane
-        // writes `output[UNIT_POS_PLANE]`.
-        unsafe {
-            compute_scaled_mma_throughput::launch_unchecked(
-                &client,
-                CubeCount::Static(config.cube_count as u32, 1, 1),
-                config.cube_dim,
-                BufferArg::from_raw_parts(out.clone(), config.plane_size),
-                iterations,
-                input_word,
-                input_bits,
-                scale_word,
-                scale_bits,
-                dims,
-                scaled.scales_factor as usize,
-                scaled.a_type.size(),
-                scaled.scales_type.size(),
-                scaled.a_type,
-                scaled.scales_type,
-                scaled.cd_type,
-            );
-        }
+        launch(&client, out.clone(), plane_size, iterations);
         // A failure is not this sync's to report: `verify` checks the output buffer.
         let _ = cubecl_core::future::block_on(client.sync());
         start.elapsed()
@@ -102,15 +116,30 @@ pub fn build_scaled_kernel(
     Ok(KernelSampler::new(sample, ops_count, 1))
 }
 
+/// Plane width the target's manual MMA executes at, falling back to `config.plane_size` when
+/// unstated.
+fn mma_plane_size(client: &Client, config: LaunchConfig) -> usize {
+    let lanes = client.target_properties().mma.const_plane_lane_count as usize;
+    if lanes > 0 { lanes } else { config.plane_size }
+}
+
 /// Total floating-point or integer multiply-add operations retired by one iteration of the launch,
-/// or `None` when a cube holds no full plane.
-fn ops_per_pass(config: LaunchConfig, dims: CmmaDims) -> Option<usize> {
-    let planes_per_cube = config.cube_dim.num_elems() as usize / config.plane_size;
+/// or `None` when `plane_size` is invalid, `cube_dim` does not consist of whole planes, or the
+/// operation count overflows `usize`.
+fn ops_per_pass(config: LaunchConfig, plane_size: usize, dims: CmmaDims) -> Option<usize> {
+    let cube_elems = config.cube_dim.num_elems() as usize;
+    if plane_size == 0 || !cube_elems.is_multiple_of(plane_size) {
+        return None;
+    }
+    let planes_per_cube = cube_elems / plane_size;
     if planes_per_cube == 0 {
         return None;
     }
-    let ops_per_mma = 2 * dims.num_elems();
-    Some(CHAINS * config.cube_count * planes_per_cube * ops_per_mma)
+    let ops_per_mma = dims.num_elems().checked_mul(2)?;
+    CHAIN_COUNT
+        .checked_mul(config.cube_count)?
+        .checked_mul(planes_per_cube)?
+        .checked_mul(ops_per_mma)
 }
 
 /// Finite non-zero bit patterns encoding `1.0` (floats/scales) or `1` (integers) repeated across
@@ -129,7 +158,8 @@ fn unit_seed(elem: ElemType) -> (u32, u64) {
 fn unit_word(elem: ElemType) -> u32 {
     match elem {
         ElemType::Float(FloatKind::E2M1x2) => 0x2222_2222,
-        ElemType::Float(FloatKind::E2M1) => 0x0202_0202,
+        // PTX 8-bit container `e2m1` places the 4-bit value in bits `[5:2]`: `0b0010 << 2 = 0x08`.
+        ElemType::Float(FloatKind::E2M1) => 0x0808_0808,
         ElemType::Float(FloatKind::E2M3) => 0x0808_0808,
         ElemType::Float(FloatKind::E3M2) => 0x0c0c_0c0c,
         ElemType::Float(FloatKind::E4M3) => 0x3838_3838,
@@ -159,18 +189,28 @@ fn seed_vector<T: Scalar, N: Size>(
         2 => Vector::<T, N>::reinterpret(seed_word as u16),
         4 => Vector::<T, N>::reinterpret(seed_word),
         8 => Vector::<T, N>::reinterpret(seed_bits),
-        _ => seed_wide_vector::<T, N>(vec_bytes, seed_word),
+        _ => seed_wide_vector::<T, N>(vec_bytes, seed_word, seed_bits),
     }
 }
 
-/// Reinterprets a 32-bit word vector into a `Vector<T, N>` wider than 8 bytes.
+/// Reinterprets a 64-bit or 32-bit word vector into a `Vector<T, N>` wider than 8 bytes.
 #[cube]
 fn seed_wide_vector<T: Scalar, N: Size>(
     #[comptime] vec_bytes: usize,
     seed_word: u32,
+    seed_bits: u64,
 ) -> Vector<T, N> {
-    let size!(NW) = comptime!(vec_bytes / 4usize);
-    Vector::<T, N>::reinterpret(Vector::<u32, NW>::new(seed_word))
+    if comptime!(vec_bytes.is_multiple_of(8)) {
+        let size!(NW) = comptime!(vec_bytes / 8usize);
+        Vector::<T, N>::reinterpret(Vector::<u64, NW>::new(seed_bits))
+    } else {
+        comptime!(assert!(
+            vec_bytes.is_multiple_of(4),
+            "wide matrix operand vector byte width should be a multiple of 4"
+        ));
+        let size!(NW) = comptime!(vec_bytes / 4usize);
+        Vector::<T, N>::reinterpret(Vector::<u32, NW>::new(seed_word))
+    }
 }
 
 /// Fills an operand register array of `count` vectors with the bitcast seed.
@@ -190,14 +230,18 @@ fn fill_operand<T: Scalar, N: Size>(
     registers
 }
 
-/// Fills an accumulator register array of `count` zero vectors.
+/// Fills an accumulator register array of `vector_count` vectors with `seed`, keeping each
+/// chain's initial value distinct so pure LLVM intrinsics cannot CSE chains together.
 #[cube]
-fn fill_accumulator<ACC: Numeric, N: Size>(#[comptime] count: usize) -> Array<Vector<ACC, N>> {
-    let mut registers = Array::<Vector<ACC, N>>::new(count);
-    let zero = Vector::<ACC, N>::new(ACC::cast_from(0));
+fn fill_accumulator_vector_count<ACC: Numeric, N: Size>(
+    #[comptime] vector_count: usize,
+    #[comptime] seed: i32,
+) -> Array<Vector<ACC, N>> {
+    let mut registers = Array::<Vector<ACC, N>>::new(vector_count);
+    let init = Vector::<ACC, N>::new(ACC::cast_from(seed));
     #[unroll]
-    for i in 0..count {
-        registers[i] = zero;
+    for i in 0..vector_count {
+        registers[i] = init;
     }
     registers
 }
@@ -232,7 +276,8 @@ fn sum_chains<ACC: Numeric, N: Size>(
     sum_chain(c0, count) + sum_chain(c1, count) + sum_chain(c2, count) + sum_chain(c3, count)
 }
 
-/// Copies `src`'s accumulator vectors into `dst`.
+/// Updates `dst` from `src` after `MmaDefinition::execute_scaled`, which returns a new
+/// accumulator array rather than updating its input in place.
 #[cube]
 fn copy_accumulator<ACC: Numeric, NC: Size>(
     dst: &mut Array<Vector<ACC, NC>>,
@@ -245,7 +290,7 @@ fn copy_accumulator<ACC: Numeric, NC: Size>(
     }
 }
 
-/// Times manual plane MMA throughput across `CHAINS` independent accumulators per plane.
+/// Times manual plane MMA throughput across `CHAIN_COUNT` independent accumulators per plane.
 ///
 /// # Operands
 ///
@@ -277,10 +322,10 @@ pub fn compute_mma_throughput<I: Numeric, ACC: Numeric>(
 
     let a = fill_operand::<I, NA>(a_count, input_bytes, seed_word, seed_bits);
     let b = fill_operand::<I, NB>(b_count, input_bytes, seed_word, seed_bits);
-    let mut c0 = fill_accumulator::<ACC, NC>(acc_count);
-    let mut c1 = fill_accumulator::<ACC, NC>(acc_count);
-    let mut c2 = fill_accumulator::<ACC, NC>(acc_count);
-    let mut c3 = fill_accumulator::<ACC, NC>(acc_count);
+    let mut c0 = fill_accumulator_vector_count::<ACC, NC>(acc_count, 0);
+    let mut c1 = fill_accumulator_vector_count::<ACC, NC>(acc_count, 1);
+    let mut c2 = fill_accumulator_vector_count::<ACC, NC>(acc_count, 2);
+    let mut c3 = fill_accumulator_vector_count::<ACC, NC>(acc_count, 3);
 
     for _ in 0..n_iter {
         def.execute_inplace(&a, &b, &mut c0);
@@ -294,7 +339,7 @@ pub fn compute_mma_throughput<I: Numeric, ACC: Numeric>(
     }
 }
 
-/// Times block-scaled plane MMA throughput across `CHAINS` independent accumulators per plane.
+/// Times block-scaled plane MMA throughput across `CHAIN_COUNT` independent accumulators per plane.
 ///
 /// # Operands
 ///
@@ -336,10 +381,10 @@ pub fn compute_scaled_mma_throughput<I: Numeric, S: Numeric, ACC: Numeric>(
     let b = fill_operand::<I, NB>(b_count, input_bytes, input_word, input_bits);
     let scales_a = seed_vector::<S, NS>(scale_bytes, scale_word, scale_bits);
     let scales_b = seed_vector::<S, NS>(scale_bytes, scale_word, scale_bits);
-    let mut c0 = fill_accumulator::<ACC, NC>(acc_count);
-    let mut c1 = fill_accumulator::<ACC, NC>(acc_count);
-    let mut c2 = fill_accumulator::<ACC, NC>(acc_count);
-    let mut c3 = fill_accumulator::<ACC, NC>(acc_count);
+    let mut c0 = fill_accumulator_vector_count::<ACC, NC>(acc_count, 0);
+    let mut c1 = fill_accumulator_vector_count::<ACC, NC>(acc_count, 1);
+    let mut c2 = fill_accumulator_vector_count::<ACC, NC>(acc_count, 2);
+    let mut c3 = fill_accumulator_vector_count::<ACC, NC>(acc_count, 3);
 
     for _ in 0..n_iter {
         let d0 = def.execute_scaled(&a, &b, &c0, scales_a, scales_b);
@@ -362,8 +407,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unit_seed_encodes_non_zero_finite_patterns_for_matrix_types() {
+    fn unit_word_encodes_non_zero_finite_patterns_for_matrix_types() {
         assert_eq!(unit_word(ElemType::Float(FloatKind::E2M1x2)), 0x2222_2222);
+        assert_eq!(unit_word(ElemType::Float(FloatKind::E2M1)), 0x0808_0808);
         assert_eq!(unit_word(ElemType::Float(FloatKind::E4M3)), 0x3838_3838);
         assert_eq!(unit_word(ElemType::Float(FloatKind::E5M2)), 0x3c3c_3c3c);
         assert_eq!(unit_word(ElemType::Float(FloatKind::UE8M0)), 0x7f7f_7f7f);
@@ -372,33 +418,50 @@ mod tests {
         assert_eq!(unit_word(ElemType::Float(FloatKind::F32)), 0x3f80_0000);
         assert_eq!(unit_word(ElemType::Int(IntKind::I8)), 0x0101_0101);
         assert_eq!(unit_word(ElemType::UInt(UIntKind::U8)), 0x0101_0101);
+    }
+
+    #[test]
+    fn unit_seed_builds_64_bit_patterns_for_all_widths() {
         assert_eq!(
             unit_seed(ElemType::Float(FloatKind::F64)).1,
             1.0_f64.to_bits()
         );
+        assert_eq!(unit_seed(ElemType::Int(IntKind::I64)).1, 1);
+        assert_eq!(unit_seed(ElemType::UInt(UIntKind::U64)).1, 1);
+        assert_eq!(
+            unit_seed(ElemType::Float(FloatKind::E4M3)).1,
+            0x3838_3838_3838_3838
+        );
     }
 
     #[test]
-    fn ops_per_pass_rejects_zero_planes_per_cube() {
-        let config = LaunchConfig {
+    fn ops_per_pass_rejects_zero_or_non_multiple_plane_sizes() {
+        let dims = CmmaDims { m: 16, n: 8, k: 64 };
+        let too_small = LaunchConfig {
             cube_dim: CubeDim::new_1d(16),
             cube_count: 64,
             vector_size: 1,
             plane_size: 32,
         };
-        assert_eq!(ops_per_pass(config, CmmaDims { m: 16, n: 8, k: 64 }), None);
+        let non_multiple = LaunchConfig {
+            cube_dim: CubeDim::new_1d(48),
+            ..too_small
+        };
+        assert_eq!(ops_per_pass(too_small, 0, dims), None);
+        assert_eq!(ops_per_pass(too_small, 32, dims), None);
+        assert_eq!(ops_per_pass(non_multiple, 32, dims), None);
     }
 
     #[test]
-    fn ops_per_pass_counts_chains_planes_and_tile_flops() {
+    fn ops_per_pass_counts_chains_cubes_planes_and_tile_fmas() {
         let config = LaunchConfig {
-            cube_dim: CubeDim::new_1d(256),
-            cube_count: 10,
+            cube_dim: CubeDim::new_1d(128),
+            cube_count: 64,
             vector_size: 1,
             plane_size: 32,
         };
         let dims = CmmaDims { m: 16, n: 8, k: 64 };
-        // 4 chains * 10 cubes * 8 planes/cube * (2 * 16 * 8 * 64) = 5_242_880
-        assert_eq!(ops_per_pass(config, dims), Some(5_242_880));
+        // 4 chains * 64 cubes * 4 planes/cube * (2 * 16 * 8 * 64)
+        assert_eq!(ops_per_pass(config, 32, dims), Some(16_777_216));
     }
 }

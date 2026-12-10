@@ -63,25 +63,21 @@ impl CmmaDims {
             .cmma
             .iter()
             .chain(features.matmul.mma.iter())
-            .filter(|it| {
-                ComputeCmmaConfig::canonical_input(it.a_type) == lhs
-                    && ComputeCmmaConfig::canonical_input(it.b_type) == rhs
-                    && it.cd_type == acc
-            })
-            .map(CmmaDims::from);
+            .map(|it| (it.a_type, it.b_type, it.cd_type, CmmaDims::from(it)));
         let scaled = features
             .matmul
             .scaled_mma
             .iter()
-            .filter(|it| {
-                ComputeCmmaConfig::canonical_input(it.a_type) == lhs
-                    && ComputeCmmaConfig::canonical_input(it.b_type) == rhs
-                    && it.cd_type == acc
-            })
-            .map(CmmaDims::from);
+            .map(|it| (it.a_type, it.b_type, it.cd_type, CmmaDims::from(it)));
         unscaled
             .chain(scaled)
-            .filter(|dims| dims.fits_within(&bound))
+            .filter(|&(a_type, b_type, cd_type, dims)| {
+                ComputeCmmaConfig::canonical_input(a_type) == lhs
+                    && ComputeCmmaConfig::canonical_input(b_type) == rhs
+                    && cd_type == acc
+                    && dims.fits_within(&bound)
+            })
+            .map(|(_, _, _, dims)| dims)
             .max_by_key(CmmaDims::num_elems)
     }
 }
@@ -211,8 +207,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn largest_supported_prefers_wider_scaled_mma_over_narrower_mma() {
+    fn e2m1_mma_and_scaled_features() -> Features {
         let e2m1 = ElemType::Float(FloatKind::E2M1);
         let e2m1x2 = ElemType::Float(FloatKind::E2M1x2);
         let mut features = Features::default();
@@ -234,16 +229,30 @@ mod tests {
             k: 64,
             scales_factor: 2,
         });
+        features
+    }
+
+    #[test]
+    fn largest_supported_prefers_wider_scaled_mma_over_narrower_mma() {
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let features = e2m1_mma_and_scaled_features();
 
         assert_eq!(
             CmmaDims::largest_supported(&features, e2m1, e2m1, F32, BOUND),
             Some(CmmaDims { m: 16, n: 8, k: 64 })
         );
+    }
+
+    #[test]
+    fn largest_supported_falls_back_to_mma_when_scaled_mma_exceeds_bound() {
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let features = e2m1_mma_and_scaled_features();
         let narrow_bound = CmmaDims {
             m: 64,
             n: 64,
             k: 32,
         };
+
         assert_eq!(
             CmmaDims::largest_supported(&features, e2m1, e2m1, F32, narrow_bound),
             Some(CmmaDims { m: 16, n: 8, k: 32 })

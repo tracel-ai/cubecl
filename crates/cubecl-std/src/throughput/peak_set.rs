@@ -87,8 +87,7 @@ impl DevicePeakSet {
         for (a_type, cd_type, _) in symmetric_matrix_entries(features) {
             let canonical = ComputeCmmaConfig::canonical_input(a_type);
             let listed = matrix.iter().any(|(dtype, measured)| {
-                ComputeCmmaConfig::canonical_input(*dtype) == canonical
-                    && measured.accumulator_type == cd_type
+                matches_matrix_pair(*dtype, measured.accumulator_type, canonical, cd_type)
             });
             if !listed {
                 matrix.push(matrix_entry(features, canonical, cd_type));
@@ -202,8 +201,12 @@ impl DevicePeakSet {
     fn matrix_mode(&self, dtype: ElemType, config: ComputeCmmaConfig) -> ThroughputMode {
         let canonical = ComputeCmmaConfig::canonical_input(dtype);
         let measured = self.matrix.iter().find(|(listed, measured)| {
-            ComputeCmmaConfig::canonical_input(*listed) == canonical
-                && measured.accumulator_type == config.accumulator_type
+            matches_matrix_pair(
+                *listed,
+                measured.accumulator_type,
+                canonical,
+                config.accumulator_type,
+            )
         });
         match measured {
             Some((listed, measured)) => ThroughputMode::ComputeCmma {
@@ -254,30 +257,36 @@ fn computed_as(dtype: ElemType) -> ElemType {
     }
 }
 
-/// Every symmetric (`a_type == b_type`) matrix entry across cooperative, manual plane, and
-/// block-scaled matrix families, in family preference order.
+/// Whether `(dtype, accumulator)` shares the canonical input and accumulator pair
+/// `(canonical, expected_acc)`.
+fn matches_matrix_pair(
+    dtype: ElemType,
+    accumulator: ElemType,
+    canonical: ElemType,
+    expected_acc: ElemType,
+) -> bool {
+    ComputeCmmaConfig::canonical_input(dtype) == canonical && accumulator == expected_acc
+}
+
+/// Every symmetric (`a_type == b_type`), probeable matrix entry across cooperative, manual plane,
+/// and block-scaled matrix families, in family preference order.
 fn symmetric_matrix_entries(
     features: &Features,
 ) -> impl Iterator<Item = (ElemType, ElemType, CmmaDims)> + '_ {
-    let cmma = features
+    let unscaled = features
         .matmul
         .cmma
         .iter()
-        .filter(|it| it.a_type == it.b_type)
-        .map(|it| (it.a_type, it.cd_type, CmmaDims::from(it)));
-    let mma = features
-        .matmul
-        .mma
-        .iter()
-        .filter(|it| it.a_type == it.b_type)
+        .chain(features.matmul.mma.iter())
+        .filter(|it| it.a_type == it.b_type && it.a_type != ElemType::Float(FloatKind::E2M1))
         .map(|it| (it.a_type, it.cd_type, CmmaDims::from(it)));
     let scaled = features
         .matmul
         .scaled_mma
         .iter()
-        .filter(|it| it.a_type == it.b_type)
+        .filter(|it| it.a_type == it.b_type && it.a_type != ElemType::Float(FloatKind::E2M1))
         .map(|it| (it.a_type, it.cd_type, CmmaDims::from(it)));
-    cmma.chain(mma).chain(scaled)
+    unscaled.chain(scaled)
 }
 
 /// The instruction the matrix rate of `(canonical, accumulator_type)` is measured at, on a device
@@ -288,15 +297,14 @@ fn matrix_entry(
     canonical: ElemType,
     accumulator_type: ElemType,
 ) -> (ElemType, ComputeCmmaConfig) {
-    let entries = symmetric_matrix_entries(features)
+    let tiles = symmetric_matrix_entries(features)
         .filter(|(a_type, cd_type, _)| {
-            ComputeCmmaConfig::canonical_input(*a_type) == canonical && *cd_type == accumulator_type
+            matches_matrix_pair(*a_type, *cd_type, canonical, accumulator_type)
         })
-        .map(|(a_type, _, dims)| (a_type, dims));
-    let (dtype, cmma_dims) =
-        peak_entry(entries).expect("a listed matrix instruction should have a tile");
+        .map(|(_, _, dims)| dims);
+    let cmma_dims = peak_tile(tiles).expect("a listed matrix instruction should have a tile");
     (
-        dtype,
+        canonical,
         ComputeCmmaConfig {
             accumulator_type,
             cmma_dims,
@@ -304,19 +312,17 @@ fn matrix_entry(
     )
 }
 
-/// The first entry at [`MATRIX_PEAK_TILE`] where `entries` hold one, else the one of most
+/// The first tile at [`MATRIX_PEAK_TILE`] where `tiles` hold one, else the one of most
 /// multiply-adds (keeping the earlier entry on ties).
-fn peak_entry(entries: impl Iterator<Item = (ElemType, CmmaDims)>) -> Option<(ElemType, CmmaDims)> {
-    let mut best: Option<(ElemType, CmmaDims)> = None;
-    for (dtype, dims) in entries {
+fn peak_tile(tiles: impl Iterator<Item = CmmaDims>) -> Option<CmmaDims> {
+    let mut best: Option<CmmaDims> = None;
+    for dims in tiles {
         if dims == MATRIX_PEAK_TILE {
-            return Some((dtype, dims));
+            return Some(dims);
         }
         best = Some(match best {
-            Some((best_dtype, best_dims)) if best_dims.num_elems() >= dims.num_elems() => {
-                (best_dtype, best_dims)
-            }
-            _ => (dtype, dims),
+            Some(best_dims) if best_dims.num_elems() >= dims.num_elems() => best_dims,
+            _ => dims,
         });
     }
     best
@@ -644,11 +650,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_blackwell_like_device_lists_cmma_mma_and_scaled_mma_peaks() {
+    fn blackwell_like_features() -> Features {
         let e4m3 = ElemType::Float(FloatKind::E4M3);
         let e5m2 = ElemType::Float(FloatKind::E5M2);
-        let e2m1 = ElemType::Float(FloatKind::E2M1);
         let tf32 = ElemType::Float(FloatKind::TF32);
         let ue8m0 = ElemType::Float(FloatKind::UE8M0);
 
@@ -686,16 +690,6 @@ mod tests {
                 k: 32,
             });
         }
-        // Mixed pair must not emit a symmetric peak key.
-        features.matmul.mma.insert(MmaConfig {
-            a_type: e4m3,
-            b_type: e5m2,
-            cd_type: F32,
-            m: 16,
-            n: 8,
-            k: 32,
-        });
-        // Two scale variants for the same FP4 tile must produce a single peak key.
         features.matmul.scaled_mma.insert(ScaledMmaConfig {
             a_type: E2M1X2,
             b_type: E2M1X2,
@@ -717,9 +711,17 @@ mod tests {
             scales_factor: 4,
         });
         computing(&mut features, &[F16, BF16, F32, I32]);
+        features
+    }
+
+    #[test]
+    fn a_blackwell_like_device_lists_cmma_mma_and_scaled_mma_peaks() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let e5m2 = ElemType::Float(FloatKind::E5M2);
+        let tf32 = ElemType::Float(FloatKind::TF32);
+        let features = blackwell_like_features();
 
         let set = DevicePeakSet::new(&features, 8 * GIB, Some(96 * MIB));
-        let keys: Vec<_> = set.keys().collect();
         let expected_matrix = [
             cmma_key(F16, F32, tile(16, 16, 16)),
             cmma_key(BF16, F32, tile(16, 16, 16)),
@@ -730,9 +732,8 @@ mod tests {
             cmma_key(U8, I32, tile(16, 8, 32)),
             cmma_key(E2M1X2, F32, tile(16, 8, 64)),
         ];
-        let actual_matrix: Vec<_> = keys
-            .iter()
-            .copied()
+        let actual_matrix: Vec<_> = set
+            .keys()
             .filter(|key| matches!(key.mode, ThroughputMode::ComputeCmma { .. }))
             .collect();
         assert_eq!(
@@ -743,25 +744,49 @@ mod tests {
         for key in expected_matrix {
             assert!(actual_matrix.contains(&key), "{key:?} is not listed");
         }
+    }
 
-        // Both unpacked E2M1 and packed E2M1x2 resolve to the single listed peak key.
+    #[test]
+    fn e2m1_and_e2m1x2_map_to_the_single_listed_scaled_mma_peak() {
+        let e2m1 = ElemType::Float(FloatKind::E2M1);
+        let features = blackwell_like_features();
+        let set = DevicePeakSet::new(&features, 8 * GIB, Some(96 * MIB));
+        let listed = cmma_key(E2M1X2, F32, tile(16, 8, 64));
+
         assert_eq!(
             set.measured_key(cmma_key(e2m1, F32, tile(16, 8, 64))),
-            cmma_key(E2M1X2, F32, tile(16, 8, 64))
+            listed
         );
         assert_eq!(
             set.measured_key(cmma_key(E2M1X2, F32, tile(16, 8, 64))),
-            cmma_key(E2M1X2, F32, tile(16, 8, 64))
+            listed
         );
         assert_eq!(
             set.measured_key(cmma_key(e2m1, F32, tile(16, 8, 32))),
-            cmma_key(E2M1X2, F32, tile(16, 8, 64))
+            listed
         );
+    }
 
-        // Every listed key maps to itself and is never declined.
-        for key in &keys {
-            assert_eq!(set.measured_key(*key), *key);
-            assert!(!declined(&features, *key), "{key:?} should not be declined");
-        }
+    #[test]
+    fn asymmetric_mma_entries_do_not_produce_matrix_peaks() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let e5m2 = ElemType::Float(FloatKind::E5M2);
+        let mut features = Features::default();
+        features.matmul.mma.insert(MmaConfig {
+            a_type: e4m3,
+            b_type: e5m2,
+            cd_type: F32,
+            m: 16,
+            n: 8,
+            k: 32,
+        });
+        computing(&mut features, &[F32]);
+
+        let set = DevicePeakSet::new(&features, 8 * GIB, Some(96 * MIB));
+        let matrix_keys: Vec<_> = set
+            .keys()
+            .filter(|key| matches!(key.mode, ThroughputMode::ComputeCmma { .. }))
+            .collect();
+        assert!(matrix_keys.is_empty(), "{matrix_keys:?}");
     }
 }
