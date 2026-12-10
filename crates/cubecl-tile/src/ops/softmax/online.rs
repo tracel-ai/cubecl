@@ -6,7 +6,6 @@ use core::f64::consts::LOG2_E;
 use cubecl::prelude::*;
 
 use crate::dialect::LogsumexpOp;
-use crate::ops::softmax::Rescale;
 use crate::ops::softmax::accumulator::SoftmaxAccumulator;
 use crate::space::dimension::Dimension;
 use crate::space::path::Path;
@@ -35,10 +34,10 @@ pub struct OnlineSoftmax<E: Float> {
     dimension: Dimension,
     #[cube(comptime)]
     slots: SliceSlots,
-    /// Octaves a slice's max may rise above its `m` before `m` follows it
-    /// ([`with_headroom`](Self::with_headroom)).
+    /// The power of two every probability is stored times
+    /// ([`with_probability_scale`](Self::with_probability_scale)).
     #[cube(comptime)]
-    headroom: u32,
+    probability_scale_exponent: u32,
 }
 
 /// Which slice slot `i` of an [`OnlineSoftmax`]'s state keeps.
@@ -57,10 +56,12 @@ enum SliceSlots {
 #[derive(CubeType)]
 pub struct OnlineSoftmaxState<E: Float> {
     /// Each slice's running max, `E::min_value()` for a slice whose every cell so far is masked: a
-    /// Position Usage by slice.
+    /// Position Usage by slice. Under a probability scale it is the max the softmax keeps, below
+    /// the scores' ([`OnlineSoftmax::with_probability_scale`]).
     pub max: Array<E>,
     /// Each slice's running sum of `exp(score − max)`, zero for a slice whose every cell so far is
-    /// masked: a Position Usage by slice.
+    /// masked: a Position Usage by slice. Under a probability scale it is the plain sum times the
+    /// scale, so only the pair, `sum · e^max`, means what the plain state's does.
     pub sum: Array<E>,
 }
 
@@ -87,27 +88,51 @@ impl<E: Float> OnlineSoftmax<E> {
         OnlineSoftmax::<E>::empty(slices, dimension, SliceSlots::Every)
     }
 
-    /// This state, before any block is taken in, letting a slice's scores rise `octaves` above its
-    /// `max` before `max` follows them: where they stay within it the block's rescale costs
-    /// nothing, and each probability is at most `2^octaves`, which the element they are read in
-    /// must hold. The result is the same to rounding, `max` and every sum standing under one factor
-    /// either way. At 0, as a state opens, `max` is the slice's max after every block.
-    pub fn with_headroom(self, #[comptime] octaves: u32) -> OnlineSoftmax<E> {
+    /// This state, before any block is taken in, storing every probability times `2^exponent`:
+    /// each slice's max is kept `exponent · ln 2` below its scores', so the smallest probabilities
+    /// stay above an element's least value when they are cast to it. The normalization takes the
+    /// factor out. At 0, as a state opens, it is the plain softmax.
+    ///
+    /// # Assumptions
+    ///
+    /// - The element the probabilities are cast to holds `2^exponent`, and every sum taken against
+    ///   them, `2^exponent` times its plain value.
+    /// - Every state this one merges with, through [`normalizer`](Self::normalizer) or through what
+    ///   [`state`](Self::state) and [`store_rows`](Self::store_rows) hand out, has the same
+    ///   exponent.
+    /// - Where `exponent` is above 0, `E` holds a score and the kept max to at least `f32`'s
+    ///   precision: a narrower `E`'s rounding of them could carry a probability past `2^exponent`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every probability [`step`](Self::step) leaves is at most `2^exponent`, to one
+    ///   exponential's rounding.
+    /// - After every block, each slice with a live cell keeps its scores' max so far less
+    ///   `exponent · ln 2`: the max follows every rise.
+    /// - [`normalizer`](Self::normalizer) and [`recip_l`](Self::recip_l), applied to a sum taken
+    ///   against the probabilities, and [`store_logsumexp`](Self::store_logsumexp) give the plain
+    ///   softmax's results, to rounding.
+    /// - What [`state`](Self::state) and [`store_rows`](Self::store_rows) hand out is each slice's
+    ///   kept max and its sum `2^exponent` times the plain one: a pair that merges with another
+    ///   kept under the same exponent as two plain pairs do.
+    /// - A slice that has seen nothing live keeps the element's minimum as its max and 0 as its
+    ///   sum, so its probabilities are 0.
+    pub fn with_probability_scale(self, #[comptime] exponent: u32) -> OnlineSoftmax<E> {
         OnlineSoftmax::<E> {
             running: self.running,
             slices: self.slices,
             dimension: self.dimension,
             slots: self.slots,
-            headroom: octaves,
+            probability_scale_exponent: exponent,
         }
     }
 
     /// Take one block of `score` into the slices. The block becomes `score · scale + bias`, the
     /// slices' max and sum move on, and `score` is left holding `exp(score − max)`: the block's
     /// probabilities, unnormalized. Returns each slice's `exp(max before − max after)`, what
-    /// anything summed against the earlier blocks is multiplied by ([`DimensionSlices::rescale`]).
-    /// Under a headroom, `max` is at or below the scores' max
-    /// ([`with_headroom`](Self::with_headroom)).
+    /// anything summed against the earlier blocks is multiplied by ([`DimensionSlices::mul`]).
+    /// Under a probability scale, `max` is the max the softmax keeps, below the scores'
+    /// ([`with_probability_scale`](Self::with_probability_scale)).
     ///
     /// A `score` that carries a per-tensor factor, taken out of an operand it was summed over
     /// ([`Tile::factor`]) and put back on it ([`Tile::scaled`]), is read under it: the factor,
@@ -122,7 +147,7 @@ impl<E: Float> OnlineSoftmax<E> {
     /// scores and scaled once a slice, and each cell's `exp(score · scale − max)` is one
     /// multiply-add and one exponential, `score · scale` never stored. On a plane's window the
     /// caller also meets the plane before it.
-    pub fn step(&mut self, score: &Tile, bias: &Tile, scale: E) -> Rescale<E> {
+    pub fn step(&mut self, score: &Tile, bias: &Tile, scale: E) -> Array<E> {
         let scale = scale * E::cast_from(score.carried_scales().whole());
         let unbiased = bias.is_zero();
         if comptime!(unbiased) {
@@ -209,20 +234,21 @@ impl<E: Float> OnlineSoftmax<E> {
 #[cube]
 impl<E: Float> OnlineSoftmax<E> {
     /// [`step`](OnlineSoftmax::step) with a bias read at each cell.
-    fn step_biased(&mut self, score: &Tile, bias: &Tile, scale: E) -> Rescale<E> {
+    fn step_biased(&mut self, score: &Tile, bias: &Tile, scale: E) -> Array<E> {
         let mut slices = score.along(self.dimension);
         slices.scale_add::<E>(scale, bias);
-        let max = self.followed(&slices.maxima::<E>(&self.running.state().max));
+        let block = slices.maxima::<E>(&self.running.floor());
+        let max = self.followed(&block, E::from_int(1));
         self.exp_minus(&mut slices, E::from_int(1), &max);
         self.take_in(&slices, &max)
     }
 
     /// [`step`](OnlineSoftmax::step) with no bias. `scale` is positive, so the raw scores' max
     /// scales to the scaled scores' max.
-    fn step_unbiased(&mut self, score: &Tile, scale: E) -> Rescale<E> {
+    fn step_unbiased(&mut self, score: &Tile, scale: E) -> Array<E> {
         let mut slices = score.along(self.dimension);
         let raw = slices.maxima::<E>(&self.running.floor());
-        let max = self.followed(&self.running.raised_to(&raw, scale));
+        let max = self.followed(&raw, scale);
         self.exp_minus(&mut slices, scale, &max);
         self.take_in(&slices, &max)
     }
@@ -269,28 +295,21 @@ impl<E: Float> OnlineSoftmax<E> {
         slices.exp2_scaled_minus::<E>(scale * log2_e, &offsets);
     }
 
-    /// The max each slice moves on to, `max` its scores': `m` where `max` is within the headroom
-    /// of it.
-    fn followed(&self, max: &Array<E>) -> Array<E> {
-        self.running.followed(max, self.headroom)
+    /// The max each slice moves on to past a block whose own max is `raw · scale`, under this
+    /// state's probability scale.
+    fn followed(&self, raw: &Array<E>, scale: E) -> Array<E> {
+        self.running
+            .followed(raw, scale, self.probability_scale_exponent)
     }
 
     /// Move the slices' sum and max on past a block whose probabilities `slices` holds, under the
     /// block's new `max`. Returns each slice's `exp(max before − max after)`.
-    fn take_in(&mut self, slices: &DimensionSlices, max: &Array<E>) -> Rescale<E> {
+    fn take_in(&mut self, slices: &DimensionSlices, max: &Array<E>) -> Array<E> {
         let sum = slices.sums::<E>();
-        let lazy = comptime!(self.headroom > 0);
-        let mut factors = Array::<E>::new(self.slices);
-        let moved = self.moved_where_lazy(&mut factors, max, lazy);
-        if !lazy || moved {
-            self.running.accumulate_moved_on(&mut factors, max);
-        }
+        let factors = self.running.corrections_to(max);
+        self.running.accumulate_moved_on(&factors, max);
         self.running.accumulate_sums(&sum);
-        Rescale::<E> {
-            factors,
-            moved,
-            lazy,
-        }
+        factors
     }
 
     /// The state of `slices` slices before any block is taken in, its slots keeping `slots`.
@@ -304,7 +323,7 @@ impl<E: Float> OnlineSoftmax<E> {
             slices,
             dimension,
             slots,
-            headroom: 0u32,
+            probability_scale_exponent: 0u32,
         }
     }
 
@@ -376,21 +395,6 @@ impl<E: Float> OnlineSoftmax<E> {
         let slices = score.along(self.dimension);
         slices.store_held::<E>(&self.running.state().max, max);
         slices.store_held::<E>(&self.running.state().sum, sum);
-    }
-
-    /// Whether any slice's `max` rose past its `m`, every factor set to one, where the state is
-    /// `lazy`; `false` otherwise.
-    fn moved_where_lazy(
-        &self,
-        factors: &mut Array<E>,
-        max: &Array<E>,
-        #[comptime] lazy: bool,
-    ) -> bool {
-        let mut moved = false;
-        if lazy {
-            moved = self.running.moved_past(factors, max);
-        }
-        moved
     }
 }
 
