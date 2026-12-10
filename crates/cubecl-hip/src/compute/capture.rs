@@ -13,15 +13,19 @@ use cubecl_hip_sys::{hipGraph_t, hipGraphExec_t};
 use cubecl_server::command::GraphDriver;
 use cubecl_server::server::ServerError;
 
-/// An instantiated HIP executable graph, destroyed on drop.
-pub struct Executable(hipGraphExec_t);
+/// An instantiated HIP executable graph, destroyed on drop; `None` for an
+/// empty recording that enqueued no device work.
+pub struct Executable(Option<hipGraphExec_t>);
 
 impl Drop for Executable {
     fn drop(&mut self) {
+        let Some(exec) = self.0 else {
+            return;
+        };
         // SAFETY: produced by `hipGraphInstantiate` and destroyed exactly once
         // here; the handle is never copied out.
         unsafe {
-            cubecl_hip_sys::hipGraphExecDestroy(self.0);
+            cubecl_hip_sys::hipGraphExecDestroy(exec);
         }
     }
 }
@@ -54,9 +58,12 @@ impl GraphDriver for Hip {
     }
 
     fn upload(exec: &Executable, stream: &mut Stream) {
+        let Some(exec) = exec.0 else {
+            return;
+        };
         // SAFETY: `exec` was instantiated above and `sys` is this stream; the
         // upload is enqueued stream-ordered.
-        let uploaded = unsafe { cubecl_hip_sys::hipGraphUpload(exec.0, stream.sys) };
+        let uploaded = unsafe { cubecl_hip_sys::hipGraphUpload(exec, stream.sys) };
         if let Err(err) = checked("hipGraphUpload", uploaded) {
             log::warn!(
                 "Pre-uploading the captured graph failed; \
@@ -66,9 +73,12 @@ impl GraphDriver for Hip {
     }
 
     fn replay(exec: &Executable, stream: &mut Stream) -> Result<(), ServerError> {
+        let Some(exec) = exec.0 else {
+            return Ok(());
+        };
         // SAFETY: `exec` is a valid instantiated graph; launching it on the
         // stream re-runs the recorded sequence.
-        let status = unsafe { cubecl_hip_sys::hipGraphLaunch(exec.0, stream.sys) };
+        let status = unsafe { cubecl_hip_sys::hipGraphLaunch(exec, stream.sys) };
         Ok(checked("hipGraphLaunch", status)?)
     }
 }
@@ -105,7 +115,15 @@ unsafe fn instantiate_recording(
             cubecl_hip_sys::hipGraphDestroy(graph);
             return Err(doomed);
         }
-        let alloc_nodes = count_memory_nodes(graph);
+        let Some(num_nodes) = graph_node_count(graph) else {
+            // Driver failed to report node count; skip memory-node inspection and instantiate.
+            return instantiate_graph(graph);
+        };
+        if num_nodes == 0 {
+            cubecl_hip_sys::hipGraphDestroy(graph);
+            return Ok(Executable(None));
+        }
+        let alloc_nodes = count_memory_nodes(graph, num_nodes);
         if alloc_nodes > 0 {
             cubecl_hip_sys::hipGraphDestroy(graph);
             return Err(ServerError::graph_state(format!(
@@ -114,6 +132,17 @@ unsafe fn instantiate_recording(
                  pages held before the capture should have served this allocation)"
             )));
         }
+        instantiate_graph(graph)
+    }
+}
+
+/// Instantiate `graph` into an executable and destroy the intermediate graph handle.
+///
+/// # Safety
+///
+/// `graph` must be a valid, not-yet-destroyed `hipGraph_t`.
+unsafe fn instantiate_graph(graph: hipGraph_t) -> Result<Executable, ServerError> {
+    unsafe {
         let mut exec: hipGraphExec_t = std::ptr::null_mut();
         let instantiated = checked(
             "hipGraphInstantiate",
@@ -126,11 +155,31 @@ unsafe fn instantiate_recording(
             ),
         );
         cubecl_hip_sys::hipGraphDestroy(graph);
-        instantiated.map(|_| Executable(exec)).map_err(Into::into)
+        instantiated
+            .map(|_| Executable(Some(exec)))
+            .map_err(Into::into)
     }
 }
 
-/// Count the memory-allocation/free nodes recorded in `graph`.
+/// Count the top-level nodes recorded in `graph`, or `None` if the driver rejects the query.
+///
+/// # Safety
+///
+/// `graph` must be a valid, not-yet-destroyed `hipGraph_t`.
+unsafe fn graph_node_count(graph: cubecl_hip_sys::hipGraph_t) -> Option<usize> {
+    let mut num_nodes: usize = 0;
+    // SAFETY: `graph` is a valid `hipGraph_t` per this function's contract. A null node array
+    // asks the driver for the node count only, written to `num_nodes`.
+    let counted =
+        unsafe { cubecl_hip_sys::hipGraphGetNodes(graph, std::ptr::null_mut(), &mut num_nodes) };
+    if let Err(err) = checked("hipGraphGetNodes", counted) {
+        log::warn!("{err} while counting the graph's nodes; skipping the memory-node check");
+        return None;
+    }
+    Some(num_nodes)
+}
+
+/// Count the top-level memory-allocation/free nodes recorded in `graph`.
 ///
 /// A captured graph is only replayable if it owns no memory nodes: the driver refuses to
 /// relaunch a graph whose allocation nodes have not been freed. Every allocation the capture
@@ -139,17 +188,8 @@ unsafe fn instantiate_recording(
 ///
 /// # Safety
 ///
-/// `graph` must be a valid, not-yet-destroyed `hipGraph_t`.
-unsafe fn count_memory_nodes(graph: cubecl_hip_sys::hipGraph_t) -> usize {
-    let mut num_nodes: usize = 0;
-    // SAFETY: `graph` is a valid `hipGraph_t` per this function's contract. A null node array
-    // asks the driver for the node count only, written to `num_nodes`.
-    let counted =
-        unsafe { cubecl_hip_sys::hipGraphGetNodes(graph, std::ptr::null_mut(), &mut num_nodes) };
-    if let Err(err) = checked("hipGraphGetNodes", counted) {
-        log::warn!("{err} while counting the graph's nodes; skipping the memory-node check");
-        return 0;
-    }
+/// `graph` must be a valid, not-yet-destroyed `hipGraph_t` containing `num_nodes > 0` nodes.
+unsafe fn count_memory_nodes(graph: cubecl_hip_sys::hipGraph_t, num_nodes: usize) -> usize {
     let mut nodes: Vec<cubecl_hip_sys::hipGraphNode_t> = vec![std::ptr::null_mut(); num_nodes];
     let mut num_read = num_nodes;
     // SAFETY: `graph` is valid per this function's contract, and `nodes` has room for
