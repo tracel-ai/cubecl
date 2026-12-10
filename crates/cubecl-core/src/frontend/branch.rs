@@ -750,28 +750,21 @@ pub fn match_expand_expr<T: CubeEnum, C: RuntimeAssign>(
 }
 
 pub fn continue_expand(scope: &Scope) {
-    let inv_continue_flag = scope
-        .expand_state()
-        .inv_continue_flag
-        .expect("Should be in loop");
+    let inv_continue_flag = scope.continue_flag().expect("Should be in loop");
     let false_ = false.__expand_runtime_method(scope).expand;
     assign::expand_element(scope, false_, inv_continue_flag.into());
     scope.expand_state_mut().may_continue = true;
 }
 
 pub fn break_expand(scope: &Scope) {
-    let inv_break_flag = scope
-        .expand_state()
-        .inv_break_flag
-        .expect("Should be in loop");
+    let inv_break_flag = scope.break_flag().expect("Should be in loop");
     let false_ = false.__expand_runtime_method(scope).expand;
     assign::expand_element(scope, false_, inv_break_flag.into());
     scope.expand_state_mut().may_break = true;
 }
 
 pub fn return_expand(scope: &Scope) {
-    let inv_return_flag = scope.expand_state().inv_return_flag;
-    if let Some(inv_return_flag) = inv_return_flag {
+    if let Some(inv_return_flag) = scope.return_flag() {
         let false_ = false.__expand_runtime_method(scope).expand;
         assign::expand_element(scope, false_, inv_return_flag.into());
         scope.expand_state_mut().may_return = true;
@@ -785,8 +778,7 @@ pub fn return_with_value_expand<T: CubePrimitive>(
     scope: &Scope,
     value: NativeExpand<T>,
 ) -> NativeExpand<T> {
-    let inv_return_flag = scope.expand_state().inv_return_flag;
-    if let Some(inv_return_flag) = inv_return_flag {
+    if let Some(inv_return_flag) = scope.return_flag() {
         let return_value = scope.expand_state().return_value.expect("Should exist");
         let false_ = false.__expand_runtime_method(scope).expand;
 
@@ -800,8 +792,7 @@ pub fn return_with_value_expand<T: CubePrimitive>(
 }
 
 pub fn terminate_expand(scope: &Scope) {
-    let inv_terminate_flag = scope.expand_state().inv_terminate_flag;
-    if let Some(inv_terminate_flag) = inv_terminate_flag {
+    if let Some(inv_terminate_flag) = scope.terminate_flag() {
         let false_ = false.__expand_runtime_method(scope).expand;
         assign::expand_element(scope, false_, inv_terminate_flag.into());
         scope.expand_state_mut().may_terminate = true;
@@ -897,20 +888,27 @@ impl WhileBuilder {
         block(&body);
         body.terminate_yield();
 
-        let expand_state = *body.expand_state();
-        let break_flag = expand_state.inv_break_flag.unwrap().into();
-        let return_flag = expand_state.inv_return_flag.map(Into::into);
-        let terminate_flag = expand_state.inv_terminate_flag.map(Into::into);
+        let expand_state = body.expand_state().clone();
 
         if expand_state.may_break {
+            let break_flag = body
+                .break_flag()
+                .expect("loop should have break flag")
+                .into();
             cond = binary_expand(&cond_scope, cond, break_flag, BoolAndOp::new);
         }
         if expand_state.may_return {
-            let return_flag = return_flag.unwrap();
+            let return_flag = body
+                .return_flag()
+                .expect("scope should have return flag")
+                .into();
             cond = binary_expand(&cond_scope, cond, return_flag, BoolAndOp::new);
         }
         if expand_state.may_terminate {
-            let terminate_flag = terminate_flag.unwrap();
+            let terminate_flag = body
+                .terminate_flag()
+                .expect("scope should have terminate flag")
+                .into();
             cond = binary_expand(&cond_scope, cond, terminate_flag, BoolAndOp::new);
         }
 
@@ -935,7 +933,7 @@ pub(crate) fn register_range_loop<I: Int>(scope: &Scope, for_op: &RangeLoopOp, b
         inv_break_flag,
         inv_continue_flag: _,
         return_value: _,
-    } = *body.expand_state();
+    } = body.expand_state().clone();
     if !may_break && !may_return && !may_terminate {
         body.terminate_yield();
         scope.register(for_op);
@@ -980,15 +978,24 @@ pub(crate) fn register_range_loop<I: Int>(scope: &Scope, for_op: &RangeLoopOp, b
 
     let mut cond = I::__expand_native_lt(&cond_scope, iter_var, end.into());
     if may_break {
-        let inv_break_flag = inv_break_flag.unwrap().into();
+        let inv_break_flag = inv_break_flag
+            .expect("loop should have break flag")
+            .get_or_init(scope.ctx_mut())
+            .into();
         cond = binary_expand(&cond_scope, cond, inv_break_flag, BoolAndOp::new);
     }
     if may_return {
-        let inv_return_flag = inv_return_flag.unwrap().into();
+        let inv_return_flag = inv_return_flag
+            .expect("scope should have return flag")
+            .get_or_init(scope.ctx_mut())
+            .into();
         cond = binary_expand(&cond_scope, cond, inv_return_flag, BoolAndOp::new);
     }
     if may_terminate {
-        let inv_terminate_flag = inv_terminate_flag.unwrap().into();
+        let inv_terminate_flag = inv_terminate_flag
+            .expect("scope should have terminate flag")
+            .get_or_init(scope.ctx_mut())
+            .into();
         cond = binary_expand(&cond_scope, cond, inv_terminate_flag, BoolAndOp::new);
     }
 
