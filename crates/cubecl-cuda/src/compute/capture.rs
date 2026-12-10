@@ -13,7 +13,7 @@ use cubecl_server::command::GraphDriver;
 use cubecl_server::server::ServerError;
 use cudarc::driver::sys::{CUgraph, CUgraphExec, CUgraphNode, CUresult, CUstream};
 
-/// An instantiated CUDA executable graph, destroyed on drop; `None` for an
+/// An instantiated CUDA executable graph, destroyed on drop, or a no-op for an
 /// empty recording that enqueued no device work.
 pub struct Executable(Option<CUgraphExec>);
 
@@ -188,7 +188,7 @@ unsafe fn count_memory_nodes(graph: CUgraph, num_nodes: usize) -> usize {
     let mut nodes: Vec<CUgraphNode> = vec![std::ptr::null_mut(); num_nodes];
     let mut num_read = num_nodes;
     // SAFETY: `graph` is valid per this function's contract, and `nodes` has
-    // room for `num_read` entries — the count the call above reported.
+    // room for `num_read` entries — the node count passed in by the caller.
     let read =
         unsafe { cudarc::driver::sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut num_read) };
     if let Err(err) = checked("cuGraphGetNodes", read) {

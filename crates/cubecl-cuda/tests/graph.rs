@@ -73,11 +73,7 @@ fn cuda_graph_capture_replay() {
 #[test]
 fn cuda_graph_empty_capture_replay() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let client = CudaRuntime::client(&Default::default());
-
-    let (graph, ()) = client.capture(|| {}).expect("empty capture should succeed");
-    unsafe { graph.replay() }.expect("empty replay should succeed");
-    unsafe { graph.replay() }.expect("second empty replay should succeed");
+    capture_status::an_empty_capture_seals_and_replays::<CudaRuntime>();
 }
 
 /// A capture window that has to grow the memory pool must be REJECTED, not handed back.
