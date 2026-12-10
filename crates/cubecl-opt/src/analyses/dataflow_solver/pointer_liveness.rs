@@ -39,13 +39,6 @@ use super::{DataflowSolver, ProgramPoint, ReadRef, WriteRef};
 #[derive(Deref, DerefMut, PartialEq, Eq, Default, Clone, From)]
 pub struct PointerLivenessSet(pub LazyBitSet);
 
-impl PointerLivenessSet {
-    /// Returns whether `root_id` is present in this liveness set.
-    pub fn contains(&self, root_id: usize) -> bool {
-        self.0.as_set().is_some_and(|set| set.contains(root_id))
-    }
-}
-
 impl Printable for PointerLivenessSet {
     fn fmt(&self, _: &Context, _: &printable::State, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut first = true;
@@ -74,7 +67,7 @@ type HMap<K, V> = HashMap<K, V>;
 type OpPositionMap = HMap<Ptr<Operation>, (usize, u32)>;
 
 /// Summary of local pointer root uses within one straight-line segment `[start, end)`.
-pub(crate) struct SegmentLiveness {
+struct SegmentLiveness {
     pub start: ProgramPoint,
     pub end: ProgramPoint,
     pub generated: LazyBitSet,
@@ -85,7 +78,7 @@ pub(crate) struct SegmentLiveness {
 
 /// Segment-level index built during backward pointer liveness solving.
 #[derive(Default)]
-pub(crate) struct SegmentIndex {
+struct SegmentIndex {
     /// Segment summaries indexed by dense segment id: Position Usage.
     pub segments: Vec<SegmentLiveness>,
     /// Dense segment id keyed by segment start point: Keyed Usage.
@@ -104,6 +97,26 @@ struct SegmentScanner {
 }
 
 impl SegmentScanner {
+    fn scan(
+        &mut self,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+        roots: &HMap<Value, usize>,
+        mut record_positions: Option<(&mut OpPositionMap, usize)>,
+    ) {
+        for (pos, op) in segment_ops(ctx, start, end).enumerate() {
+            let pos = pos as u32;
+            if let Some((positions, seg_id)) = record_positions.as_mut() {
+                positions.insert(op, (*seg_id, pos));
+            }
+            for_each_local_pointer_root(ctx, op, |ptr| match roots.get(&ptr) {
+                Some(&root_idx) => self.record_known(root_idx, pos),
+                None => self.record_unknown(pos),
+            });
+        }
+    }
+
     fn record_known(&mut self, root_idx: usize, pos: u32) {
         self.generated.insert(root_idx);
         self.last_uses.insert(root_idx, pos);
@@ -127,11 +140,39 @@ impl SegmentScanner {
 pub struct PointerLiveness {
     all: LazyBitSet,
     /// Dense root index keyed by promotable allocation pointer value: Keyed Usage.
-    pub roots: HMap<Value, usize>,
-    pub(crate) segment_index: RefCell<SegmentIndex>,
+    roots: HMap<Value, usize>,
+    /// Promotable allocation root values in dense index order: Position Usage.
+    root_values: Vec<Value>,
+    segment_index: RefCell<SegmentIndex>,
 }
 
 impl PointerLiveness {
+    pub(crate) fn root_values(&self) -> &[Value] {
+        &self.root_values
+    }
+
+    pub(crate) fn op_position(&self, op: Ptr<Operation>) -> Option<(usize, u32)> {
+        self.segment_index.borrow().op_positions.get(&op).copied()
+    }
+
+    pub(crate) fn segment_exit_and_last_unknown(
+        &self,
+        seg_id: usize,
+    ) -> (ProgramPoint, Option<u32>) {
+        let index = self.segment_index.borrow();
+        let seg = &index.segments[seg_id];
+        (seg.end, seg.last_unknown)
+    }
+
+    pub(crate) fn drain_segment_last_uses(&self, mut f: impl FnMut(usize, usize, u32)) {
+        let mut index = self.segment_index.borrow_mut();
+        for (seg_id, seg) in index.segments.iter_mut().enumerate() {
+            for (root_id, pos) in seg.last_uses.drain() {
+                f(seg_id, root_id, pos);
+            }
+        }
+    }
+
     pub(crate) fn refresh_segment(
         &self,
         ctx: &Context,
@@ -174,21 +215,10 @@ impl PointerLiveness {
         ctx: &Context,
         start: ProgramPoint,
         end: ProgramPoint,
-        mut record_positions: Option<(&mut OpPositionMap, usize)>,
+        record_positions: Option<(&mut OpPositionMap, usize)>,
     ) -> (LazyBitSet, Option<u32>, HMap<usize, u32>) {
         let mut scanner = SegmentScanner::default();
-
-        for (pos, op) in segment_ops(ctx, start, end).enumerate() {
-            let pos = pos as u32;
-            if let Some((positions, seg_id)) = record_positions.as_mut() {
-                positions.insert(op, (*seg_id, pos));
-            }
-            for_each_local_pointer_root(ctx, op, |ptr| match self.roots.get(&ptr) {
-                Some(&root_idx) => scanner.record_known(root_idx, pos),
-                None => scanner.record_unknown(pos),
-            });
-        }
-
+        scanner.scan(ctx, start, end, &self.roots, record_positions);
         scanner.finish(&self.all)
     }
 
@@ -247,33 +277,34 @@ impl DenseBackwardDataflowAnalysis for PointerLiveness {
         ctx: &Context,
         root: Ptr<Operation>,
     ) {
-        let mut idx = 0usize;
         let mut all = SparseBitSet::new();
         let mut roots = HMap::new();
+        let mut root_values = Vec::new();
 
         walk_op(
             ctx,
-            &mut (&mut idx, &mut all, &mut roots),
+            &mut (&mut all, &mut roots, &mut root_values),
             &WALKCONFIG_PREORDER_FORWARD,
             root,
-            |ctx, (idx, all, roots), node| {
+            |ctx, (all, roots, root_values), node| {
                 let IRNode::Operation(op) = node else {
                     return;
                 };
                 let Some(promotable) = op.cast::<dyn PromotableAllocationInterface>(ctx) else {
                     return;
                 };
-                let ptrs = promotable.alloc_info(ctx).into_iter().map(|it| it.ptr);
-                for ptr in ptrs {
-                    roots.insert(ptr, **idx);
-                    all.insert(**idx);
-                    **idx += 1;
+                for info in promotable.alloc_info(ctx) {
+                    let idx = root_values.len();
+                    roots.insert(info.ptr, idx);
+                    root_values.push(info.ptr);
+                    all.insert(idx);
                 }
             },
         );
 
         this.all = LazyBitSet::new(all);
         this.roots = roots;
+        this.root_values = root_values;
     }
 
     fn visit_operation(
@@ -318,12 +349,13 @@ impl DenseBackwardDataflowAnalysis for PointerLiveness {
         before: &WriteRef<DenseLattice<Self::LatticeValue>>,
     ) -> Result<()> {
         this.visit_region_branch_operation(solver, ctx, point, branch, predecessor, before)?;
-        if matches!(predecessor, RegionPredecessor::Parent) {
-            let used = this.op_used_roots(ctx, branch.get_operation());
-            solver.update_state(ctx, before, |before_state| {
-                before_state.value_mut().0.unite_changed(&used)
-            });
+        if !matches!(predecessor, RegionPredecessor::Parent) {
+            return Ok(());
         }
+        let used = this.op_used_roots(ctx, branch.get_operation());
+        solver.update_state(ctx, before, |before_state| {
+            before_state.value_mut().0.unite_changed(&used)
+        });
         Ok(())
     }
 
@@ -335,8 +367,15 @@ impl DenseBackwardDataflowAnalysis for PointerLiveness {
         after: &ReadRef<DenseLattice<Self::LatticeValue>>,
         before: &WriteRef<DenseLattice<Self::LatticeValue>>,
     ) -> Result<()> {
-        let used = this.op_used_roots(ctx, call.get_operation());
+        let call_op = call.get_operation();
+        let after_call = this.get_lattice_for(
+            solver,
+            ProgramPoint::before_op(ctx, call_op),
+            ProgramPoint::after_op(ctx, call_op),
+        );
+        let used = this.op_used_roots(ctx, call_op);
         this.propagate_backward(solver, ctx, before, after, &used);
+        this.propagate_backward(solver, ctx, before, &after_call, &LazyBitSet::default());
         Ok(())
     }
 

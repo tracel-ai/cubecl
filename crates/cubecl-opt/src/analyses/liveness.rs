@@ -347,7 +347,7 @@ pub mod shared {
     }
 }
 
-const INLINE_SEGMENT_CAPACITY: usize = 4;
+const INLINE_SEGMENT_COUNT: usize = 4;
 
 #[derive(Default)]
 enum RootMembers {
@@ -369,20 +369,16 @@ impl RootMembers {
         }
     }
 
-    fn unite(&mut self, other: Self) {
-        match (core::mem::take(self), other) {
-            (Self::Empty, rhs) => *self = rhs,
-            (lhs, Self::Empty) => *self = lhs,
-            (Self::Single(a), Self::Single(b)) if a == b => *self = Self::Single(a),
-            (Self::Single(a), Self::Single(b)) => {
-                *self = Self::Merged(Box::new(bitset_of_two(a, b)))
-            }
+    fn united(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Empty, rhs) => rhs,
+            (lhs, Self::Empty) => lhs,
+            (Self::Single(a), Self::Single(b)) if a == b => Self::Single(a),
+            (Self::Single(a), Self::Single(b)) => Self::Merged(Box::new(bitset_of_two(a, b))),
             (Self::Merged(set), Self::Single(id)) | (Self::Single(id), Self::Merged(set)) => {
-                *self = Self::Merged(insert_into(set, id))
+                Self::Merged(insert_into(set, id))
             }
-            (Self::Merged(lhs), Self::Merged(rhs)) => {
-                *self = Self::Merged(unite_bitsets(lhs, &rhs))
-            }
+            (Self::Merged(lhs), Self::Merged(rhs)) => Self::Merged(unite_bitsets(lhs, &rhs)),
         }
     }
 }
@@ -406,7 +402,7 @@ fn unite_bitsets(mut lhs: Box<SparseBitSet>, rhs: &SparseBitSet) -> Box<SparseBi
 
 enum SegmentLastUses {
     /// Inline `(segment_id, last_op_pos)` pairs for roots used in few segments: Keyed Usage.
-    Small(SmallVec<[(usize, u32); INLINE_SEGMENT_CAPACITY]>),
+    Small(SmallVec<[(usize, u32); INLINE_SEGMENT_COUNT]>),
     /// Map from segment id to last op position for roots used across many segments: Keyed Usage.
     Large(HashMap<usize, u32>),
 }
@@ -433,47 +429,49 @@ impl SegmentLastUses {
             Self::Large(map) => map.get(&seg_id).copied(),
         }
     }
+}
 
-    fn update_max(&mut self, seg_id: usize, pos: u32) {
-        match self {
-            Self::Small(_) => self.update_max_small(seg_id, pos),
-            Self::Large(map) => update_map_max(map, seg_id, pos),
-        }
+fn record_segment_use(uses: &mut SegmentLastUses, seg_id: usize, pos: u32) {
+    match uses {
+        SegmentLastUses::Small(_) => record_segment_use_small(uses, seg_id, pos),
+        SegmentLastUses::Large(map) => update_map_max(map, seg_id, pos),
     }
+}
 
-    fn update_max_small(&mut self, seg_id: usize, pos: u32) {
-        if let Self::Small(entries) = self {
-            if let Some((_, existing)) = entries.iter_mut().find(|(id, _)| *id == seg_id) {
-                *existing = (*existing).max(pos);
-                return;
-            }
-            let len = entries.len();
-            if len < INLINE_SEGMENT_CAPACITY {
-                entries.push((seg_id, pos));
-                return;
-            }
-            let mut map: HashMap<usize, u32> = HashMap::with_capacity(len + 1);
-            for &(id, p) in entries.iter() {
-                map.insert(id, p);
-            }
-            map.insert(seg_id, pos);
-            *self = Self::Large(map);
-        }
+fn record_segment_use_small(uses: &mut SegmentLastUses, seg_id: usize, pos: u32) {
+    let SegmentLastUses::Small(entries) = uses else {
+        return;
+    };
+    if let Some((_, existing)) = entries.iter_mut().find(|(id, _)| *id == seg_id) {
+        *existing = (*existing).max(pos);
+        return;
     }
+    let len = entries.len();
+    if len < INLINE_SEGMENT_COUNT {
+        entries.push((seg_id, pos));
+        return;
+    }
+    let mut map: HashMap<usize, u32> = HashMap::with_capacity(len + 1);
+    for &(id, p) in entries.iter() {
+        map.insert(id, p);
+    }
+    map.insert(seg_id, pos);
+    *uses = SegmentLastUses::Large(map);
+}
 
-    fn merge_max(&mut self, other: Self) {
-        match other {
-            Self::Small(entries) => {
-                for (seg_id, pos) in entries {
-                    self.update_max(seg_id, pos);
-                }
-            }
-            Self::Large(map) => {
-                for (seg_id, pos) in map {
-                    self.update_max(seg_id, pos);
-                }
-            }
-        }
+fn merge_segment_uses(target: &mut SegmentLastUses, other: SegmentLastUses) {
+    match other {
+        SegmentLastUses::Small(entries) => record_segment_use_iter(target, entries),
+        SegmentLastUses::Large(map) => record_segment_use_iter(target, map),
+    }
+}
+
+fn record_segment_use_iter(
+    target: &mut SegmentLastUses,
+    entries: impl IntoIterator<Item = (usize, u32)>,
+) {
+    for (seg_id, pos) in entries {
+        record_segment_use(target, seg_id, pos);
     }
 }
 
@@ -485,9 +483,9 @@ fn update_map_max(map: &mut HashMap<usize, u32>, seg_id: usize, pos: u32) {
 
 #[derive(Default)]
 struct RootClass {
-    members: RootMembers,
+    pub members: RootMembers,
     /// Last op position in each segment where any member of this class is used: Keyed Usage.
-    segment_last_uses: SegmentLastUses,
+    pub segment_last_uses: SegmentLastUses,
 }
 
 impl RootClass {
@@ -509,19 +507,28 @@ impl RootClass {
     fn intersects(&self, live: &LazyBitSet) -> bool {
         self.members.intersects(live)
     }
+}
 
-    fn absorb(&mut self, other: Self) {
-        self.members.unite(other.members);
-        self.segment_last_uses.merge_max(other.segment_last_uses);
-    }
+fn absorb_root_class(target: &mut RootClass, other: RootClass) {
+    target.members = core::mem::take(&mut target.members).united(other.members);
+    merge_segment_uses(&mut target.segment_last_uses, other.segment_last_uses);
+}
+
+fn record_dirty_segment(dirty: &mut SmallSet<usize, 8>, seg_id: usize) {
+    dirty.insert(seg_id);
 }
 
 /// Backward liveness of local promotable allocation root pointers.
 ///
+/// # Assumptions
+///
+/// No operations are inserted, moved, or erased in the analyzed IR after [`PointerLiveness`] is
+/// computed, and every query or update passes operations and values belonging to that IR.
+///
 /// # Guarantees
 ///
-/// [`is_live_after`](Self::is_live_after) returns `true` whenever a reachable op after `op` may
-/// access `ptr`'s root allocation, and conservatively returns `true` for untracked pointers or
+/// [`is_live_after`](Self::is_live_after) returns `true` whenever a reachable operation after `op`
+/// may access `ptr`'s root allocation, and conservatively returns `true` for untracked pointers or
 /// unreachable blocks.
 pub struct PointerLiveness {
     root: Ptr<Operation>,
@@ -553,21 +560,16 @@ impl PointerLiveness {
             .solver
             .get_analysis::<PointerLivenessAnalysis>()
             .expect("PointerLivenessAnalysis should be loaded");
-        let index = analysis.segment_index.borrow();
 
-        let exit_point = match index.op_positions.get(&op) {
-            Some(&(seg_id, pos)) => {
-                let seg = &index.segments[seg_id];
-                if seg.last_unknown.is_some_and(|last| last > pos)
-                    || class.last_use_in(seg_id).is_some_and(|last| last > pos)
-                {
-                    return true;
+        let exit_point = match analysis.op_position(op) {
+            Some((seg_id, pos)) => {
+                match Self::segment_exit_if_not_used_after(analysis, class, seg_id, pos) {
+                    Some(exit) => exit,
+                    None => return true,
                 }
-                seg.end
             }
             None => ProgramPoint::after_op(ctx, op),
         };
-        drop(index);
 
         let Some(liveness) = self.solver.lookup_state::<LivenessLattice>(exit_point) else {
             return true;
@@ -580,23 +582,32 @@ impl PointerLiveness {
     ///
     /// # Assumptions
     ///
-    /// Every use of `replaced` in the analyzed IR has been replaced with `replacement`, and no
-    /// operations were inserted, moved, or erased since this analysis was computed.
+    /// `replaced` is a root pointer (`replaced == replaced.get_root_ptr(ctx)`) whose every use in
+    /// the analyzed IR has been replaced with `replacement`.
     ///
     /// # Guarantees
     ///
     /// Subsequent [`is_live_after`](Self::is_live_after) queries for `replacement` include all
-    /// uses formerly attributed to `replaced`.
+    /// uses formerly attributed to `replaced`, and queries for a tracked `replaced` root return
+    /// `false`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `replaced` is not a root pointer (`replaced != replaced.get_root_ptr(ctx)`).
     pub fn merge_replaced_root(&mut self, ctx: &Context, replaced: Value, replacement: Value) {
         if !self.has_roots {
             return;
         }
-        let replaced_root = replaced.get_root_ptr(ctx);
+        assert_eq!(
+            replaced,
+            replaced.get_root_ptr(ctx),
+            "replaced pointer should be a root pointer"
+        );
         let replacement_root = replacement.get_root_ptr(ctx);
-        if replaced_root == replacement_root {
+        if replaced == replacement_root {
             return;
         }
-        let Some(replaced_slot) = self.root_classes.get(&replaced_root).copied() else {
+        let Some(replaced_slot) = self.root_classes.get(&replaced).copied() else {
             self.root_classes.remove(&replacement_root);
             return;
         };
@@ -604,17 +615,17 @@ impl PointerLiveness {
             return;
         };
         let Some(replacement_slot) = self.root_classes.get(&replacement_root).copied() else {
-            self.root_classes.insert(replaced_root, None);
+            self.root_classes.insert(replaced, None);
             return;
         };
         let Some(replacement_class) = replacement_slot else {
             self.root_classes
                 .insert(replacement_root, Some(replaced_class));
-            self.root_classes.insert(replaced_root, None);
+            self.root_classes.insert(replaced, None);
             return;
         };
         if replaced_class == replacement_class {
-            self.root_classes.insert(replaced_root, None);
+            self.root_classes.insert(replaced, None);
             return;
         }
 
@@ -625,13 +636,23 @@ impl PointerLiveness {
             false => (replaced_class, replacement_class),
         };
         let loser_class = core::mem::take(&mut self.classes[loser]);
-        self.classes[winner].absorb(loser_class);
+        absorb_root_class(&mut self.classes[winner], loser_class);
         self.root_classes.insert(replacement_root, Some(winner));
-        self.root_classes.insert(replaced_root, None);
+        self.root_classes.insert(replaced, None);
     }
 
     /// Recomputes liveness incrementally for segments and barrier operations containing
     /// `changed_ops`.
+    ///
+    /// # Assumptions
+    ///
+    /// Every operation whose local pointer operands were modified since the last update is
+    /// included in `changed_ops`.
+    ///
+    /// # Guarantees
+    ///
+    /// Subsequent [`is_live_after`](Self::is_live_after) queries reflect all pointer uses added in
+    /// `changed_ops` across intra-segment positions, branches, and loops.
     pub fn update_in_place(
         &mut self,
         ctx: &Context,
@@ -649,12 +670,9 @@ impl PointerLiveness {
                 .solver
                 .get_analysis::<PointerLivenessAnalysis>()
                 .expect("PointerLivenessAnalysis should be loaded");
-            let index = analysis.segment_index.borrow();
             for op in changed_ops {
-                match index.op_positions.get(&op) {
-                    Some(&(seg_id, _)) => {
-                        dirty_segments.insert(seg_id);
-                    }
+                match analysis.op_position(op) {
+                    Some((seg_id, _)) => record_dirty_segment(&mut dirty_segments, seg_id),
                     None => work_items.push((ProgramPoint::before_op(ctx, op), analysis_id)),
                 }
             }
@@ -675,9 +693,7 @@ impl PointerLiveness {
                     .copied()
                     .flatten()
                 {
-                    self.classes[class_id]
-                        .segment_last_uses
-                        .update_max(seg_id, pos);
+                    record_segment_use(&mut self.classes[class_id].segment_last_uses, seg_id, pos);
                 }
             }
             work_items.push((start, analysis_id));
@@ -689,8 +705,28 @@ impl PointerLiveness {
     }
 }
 
+impl PointerLiveness {
+    fn segment_exit_if_not_used_after(
+        analysis: &PointerLivenessAnalysis,
+        class: &RootClass,
+        seg_id: usize,
+        pos: u32,
+    ) -> Option<ProgramPoint> {
+        let (end, last_unknown) = analysis.segment_exit_and_last_unknown(seg_id);
+        let used_later = last_unknown.is_some_and(|last| last > pos)
+            || class.last_use_in(seg_id).is_some_and(|last| last > pos);
+        match used_later {
+            true => None,
+            false => Some(end),
+        }
+    }
+}
+
 fn has_promotable_alloc(ctx: &Context, op: Ptr<Operation>) -> bool {
-    if op.impls::<dyn PromotableAllocationInterface>(ctx) {
+    if op
+        .cast::<dyn PromotableAllocationInterface>(ctx)
+        .is_some_and(|alloc| !alloc.alloc_info(ctx).is_empty())
+    {
         return true;
     }
     for region in op.deref(ctx).regions() {
@@ -711,7 +747,9 @@ impl Analysis for PointerLiveness {
     where
         Self: Sized,
     {
-        let mut solver = DataflowSolver::new(SolverConfig::default());
+        let mut solver = DataflowSolver::new(SolverConfig {
+            is_interprocedural: false,
+        });
         if !has_promotable_alloc(ctx, op) {
             return Ok(Self {
                 root: op,
@@ -734,26 +772,18 @@ impl Analysis for PointerLiveness {
             let analysis = solver
                 .get_analysis::<PointerLivenessAnalysis>()
                 .expect("PointerLivenessAnalysis should be loaded");
-            let root_count = analysis.roots.len();
+            let root_values = analysis.root_values().to_vec();
+            let root_count = root_values.len();
             let mut root_classes = HashMap::with_capacity(root_count);
-            let mut root_values = Vec::new();
             let mut classes = (0..root_count)
                 .map(RootClass::singleton)
                 .collect::<Vec<_>>();
-            let mut ordered = Vec::with_capacity(root_count);
-            for (&val, &root_id) in &analysis.roots {
+            for (root_id, &val) in root_values.iter().enumerate() {
                 root_classes.insert(val, Some(root_id));
-                ordered.push((root_id, val));
             }
-            ordered.sort_unstable_by_key(|&(root_id, _)| root_id);
-            root_values.extend(ordered.into_iter().map(|(_, val)| val));
-
-            let mut index = analysis.segment_index.borrow_mut();
-            for (seg_id, seg) in index.segments.iter_mut().enumerate() {
-                for (root_id, pos) in seg.last_uses.drain() {
-                    classes[root_id].segment_last_uses.update_max(seg_id, pos);
-                }
-            }
+            analysis.drain_segment_last_uses(|seg_id, root_id, pos| {
+                record_segment_use(&mut classes[root_id].segment_last_uses, seg_id, pos);
+            });
             (root_classes, root_values, classes)
         };
 
@@ -765,5 +795,115 @@ impl Analysis for PointerLiveness {
             classes,
             has_roots: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pliron::{
+        irfmt::parsers::spaced, operation::verify_operation, parsable::parse_from_str,
+        result::ExpectOk,
+    };
+
+    fn parse_func(ctx: &mut Context, input: &str) -> Result<Ptr<Operation>> {
+        let root = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect_ok(ctx);
+        verify_operation(root, ctx)?;
+        Ok(root)
+    }
+
+    #[test]
+    #[should_panic(expected = "replaced pointer should be a root pointer")]
+    fn merge_replaced_root_panics_for_non_root_alias() {
+        let input = r#"
+          builtin.func @f: builtin.function <() -> (cube.index)> [] {
+            ^entry():
+              a = memory.declare_variable cube.index Local, align = 4, init = cube.index 1;
+              b = memory.declare_variable cube.index Local, align = 4, init = cube.index 2;
+              alias = cube.copy (b) [] []: <(cube.ptr <cube.index, Local>) -> (cube.ptr <cube.index, Local>)>;
+              vb = memory.load (alias) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              branch.return vb
+          }
+        "#;
+        let ctx = &mut Context::new();
+        let root = parse_func(ctx, input).expect("IR should parse");
+        let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
+        let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
+        let a = ops[0].deref(ctx).get_result(0);
+        let alias = ops[2].deref(ctx).get_result(0);
+
+        let mut liveness =
+            PointerLiveness::compute(root, ctx, &mut AnalysisManager::default()).unwrap();
+        liveness.merge_replaced_root(ctx, alias, a);
+    }
+
+    #[test]
+    fn merge_replaced_root_with_untracked_root_marks_replacement_conservatively_live() -> Result<()>
+    {
+        let input = r#"
+          builtin.func @f: builtin.function <(cube.ptr <cube.index, Local>) -> (cube.index)> [] {
+            ^entry(ext: cube.ptr <cube.index, Local>):
+              a = memory.declare_variable cube.index Local, align = 4, init = cube.index 1;
+              va = memory.load (a) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              branch.return va
+          }
+        "#;
+        let ctx = &mut Context::new();
+        let root = parse_func(ctx, input)?;
+        let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
+        let ext = entry.deref(ctx).get_argument(0);
+        let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
+        let a = ops[0].deref(ctx).get_result(0);
+        let load_a = ops[1];
+
+        let mut liveness = PointerLiveness::compute(root, ctx, &mut AnalysisManager::default())?;
+        assert!(!liveness.is_live_after(ctx, load_a, a));
+
+        liveness.merge_replaced_root(ctx, ext, a);
+        assert!(liveness.is_live_after(ctx, load_a, a));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_replaced_root_absorbs_larger_replaced_class_across_many_segments() -> Result<()> {
+        let input = r#"
+          builtin.func @f: builtin.function <(cube.bool, cube.index) -> (cube.index)> [] {
+            ^entry(cond: cube.bool, x: cube.index):
+              a = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
+              b = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
+              va = memory.load (a) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              memory.store (b, va) [] []: <(cube.ptr <cube.index, Local>, cube.index) -> ()>;
+              r0 = scf.if cond : cube.index then { ^t0(): branch.yield (x) } else { ^e0(): branch.yield (x) };
+              vb0 = memory.load (b) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              r1 = scf.if cond : cube.index then { ^t1(): branch.yield (vb0) } else { ^e1(): branch.yield (r0) };
+              vb1 = memory.load (b) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              r2 = scf.if cond : cube.index then { ^t2(): branch.yield (vb1) } else { ^e2(): branch.yield (r1) };
+              vb2 = memory.load (b) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              r3 = scf.if cond : cube.index then { ^t3(): branch.yield (vb2) } else { ^e3(): branch.yield (r2) };
+              vb3 = memory.load (b) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              r4 = scf.if cond : cube.index then { ^t4(): branch.yield (vb3) } else { ^e4(): branch.yield (r3) };
+              vb4 = memory.load (b) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              sum = math.i_add (r4, vb4) [] []: <(cube.index, cube.index) -> (cube.index)>;
+              branch.return sum
+          }
+        "#;
+        let ctx = &mut Context::new();
+        let root = parse_func(ctx, input)?;
+        let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
+        let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
+        let a = ops[0].deref(ctx).get_result(0);
+        let b = ops[1].deref(ctx).get_result(0);
+        let if_r3 = ops[10];
+        let load_vb4 = ops[13];
+
+        let mut liveness = PointerLiveness::compute(root, ctx, &mut AnalysisManager::default())?;
+        assert!(!liveness.is_live_after(ctx, if_r3, a));
+
+        b.replace_all_uses_with(ctx, &a);
+        liveness.merge_replaced_root(ctx, b, a);
+        assert!(liveness.is_live_after(ctx, if_r3, a));
+        assert!(!liveness.is_live_after(ctx, load_vb4, a));
+        assert!(!liveness.is_live_after(ctx, if_r3, b));
+        Ok(())
     }
 }
