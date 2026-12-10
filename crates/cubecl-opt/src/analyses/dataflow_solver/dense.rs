@@ -1238,6 +1238,17 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
         Ok(())
     }
 
+    pub(crate) fn is_exit_block(&self, ctx: &Context, block: Ptr<BasicBlock>) -> bool {
+        let Some(term) = block.deref(ctx).get_terminator(ctx) else {
+            return true;
+        };
+        if block.is_empty(ctx) || !term.impls::<dyn IsTerminatorInterface>(ctx) {
+            return true;
+        }
+        term.impls::<dyn RegionBranchTerminatorOpInterface>(ctx)
+            || term.deref(ctx).get_num_successors() == 0
+    }
+
     /// Terrible name, need to come up with something better
     pub fn visit_block_special_cases(
         &self,
@@ -1255,17 +1266,7 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
 
         let before = self.get_lattice_mut(solver, point);
 
-        let is_exit_block = |block: Ptr<BasicBlock>| {
-            let Some(term) = block.deref(ctx).get_terminator(ctx) else {
-                return true;
-            };
-            if block.is_empty(ctx) || !term.impls::<dyn IsTerminatorInterface>(ctx) {
-                return true;
-            }
-            term.impls::<dyn RegionBranchTerminatorOpInterface>(ctx)
-                || term.deref(ctx).get_num_successors() == 0
-        };
-        if is_exit_block(block) {
+        if self.is_exit_block(ctx, block) {
             // If this block is exiting from a callable, the successors of exiting from
             // a callable are the successors of all call sites. And the call sites
             // themselves are predecessors of the callable.

@@ -8,10 +8,7 @@ use cubecl_ir::{
     AddressSpace,
     interfaces::{
         aliasing::PointerExt,
-        control_flow::{
-            CallableOpInterface, RegionBranchOpInterface, RegionBranchTerminatorOpInterface,
-            RegionPredecessor,
-        },
+        control_flow::{CallableOpInterface, RegionBranchOpInterface, RegionPredecessor},
     },
     prelude::{Operation, Result, Value, *},
     types::PointerType,
@@ -42,7 +39,10 @@ use crate::{
 use super::{DataflowSolver, ProgramPoint, ReadRef, WriteRef};
 
 #[derive(Deref, DerefMut, PartialEq, Eq, Default, Clone, From)]
-pub struct PointerLivenessSet(pub LazyBitSet);
+pub struct PointerLivenessSet(
+    /// Live promotable allocation root ids: Membership Usage.
+    pub LazyBitSet,
+);
 
 impl Printable for PointerLivenessSet {
     fn fmt(&self, _: &Context, _: &printable::State, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -66,14 +66,13 @@ impl LatticeValue for PointerLivenessSet {
 }
 
 pub type LivenessLattice = DenseLattice<PointerLivenessSet>;
-pub type PointerLivenessAnalysis = DenseBackward<PointerLivenessScanner>;
+pub type PointerLivenessAnalysis = DenseBackward<PointerLivenessCollector>;
 
 type HMap<K, V> = HashMap<K, V>;
 type OpPositionMap = HMap<Ptr<Operation>, (usize, u32)>;
 
 /// Summary of local pointer root uses within one straight-line segment `[start, end)`.
 struct SegmentLiveness {
-    pub start: ProgramPoint,
     pub end: ProgramPoint,
     /// Known roots generated within `[start, end)`: Membership Usage.
     pub generated: LazyBitSet,
@@ -150,7 +149,7 @@ impl SegmentScanner {
 }
 
 #[derive(Default)]
-pub struct PointerLivenessScanner {
+pub struct PointerLivenessCollector {
     /// All promotable allocation root ids in the analyzed IR: Membership Usage.
     all: LazyBitSet,
     /// Dense root index keyed by promotable allocation pointer value: Keyed Usage.
@@ -160,11 +159,16 @@ pub struct PointerLivenessScanner {
     segment_index: RefCell<SegmentIndex>,
 }
 
-impl PointerLivenessScanner {
+impl PointerLivenessCollector {
     pub fn root_values(&self) -> &[Value] {
         &self.root_values
     }
 
+    /// Returns `(segment_id, position_in_segment)` when `op` belongs to a live non-barrier segment.
+    ///
+    /// # Assumptions
+    ///
+    /// No mutable borrow of `segment_index` is active.
     pub fn op_position(&self, op: Ptr<Operation>) -> Option<(usize, u32)> {
         self.segment_index.borrow().op_positions.get(&op).copied()
     }
@@ -173,7 +177,7 @@ impl PointerLivenessScanner {
     ///
     /// # Assumptions
     ///
-    /// `seg_id` was returned by [`op_position`](Self::op_position) for this scanner, and no
+    /// `seg_id` was returned by [`op_position`](Self::op_position) for this collector, and no
     /// mutable borrow of `segment_index` is active.
     pub fn segment_exit_and_last_unknown(&self, seg_id: usize) -> (ProgramPoint, Option<u32>) {
         let index = self.segment_index.borrow();
@@ -181,48 +185,23 @@ impl PointerLivenessScanner {
         (seg.end, seg.last_unknown)
     }
 
-    /// Drains per-segment last-use entries collected during solving into `f`.
+    /// Collects and drains per-segment last-use entries gathered during solving into `f`.
     ///
     /// # Assumptions
     ///
     /// Called once after initial solving completes, with no active borrow of `segment_index`.
-    pub fn drain_segment_last_uses(&self, mut f: impl FnMut(usize, usize, u32)) {
+    pub fn collect_segment_last_uses(&self, mut f: impl FnMut(usize, usize, u32)) {
         let mut index = self.segment_index.borrow_mut();
+        index.by_start.clear();
         for (seg_id, seg) in index.segments.iter_mut().enumerate() {
             for (root_id, pos) in seg.last_uses.drain() {
                 f(seg_id, root_id, pos);
             }
         }
     }
-
-    /// Rescans segment `seg_id` in place after operand updates and returns its start point and
-    /// updated `(root_id, last_pos)` pairs.
-    ///
-    /// # Assumptions
-    ///
-    /// `seg_id` was returned by [`op_position`](Self::op_position) for this scanner, the segment's
-    /// `[start, end)` operations remain in the same block in order, and no borrow of
-    /// `segment_index` is active.
-    pub fn scan_segment_refresh(
-        &self,
-        ctx: &Context,
-        seg_id: usize,
-    ) -> (ProgramPoint, Vec<(usize, u32)>) {
-        let mut index = self.segment_index.borrow_mut();
-        let (start, end) = {
-            let seg = &index.segments[seg_id];
-            (seg.start, seg.end)
-        };
-        let (generated, last_unknown, last_uses) = self.scan_segment(ctx, start, end, None);
-        let updated: Vec<(usize, u32)> = last_uses.into_iter().collect();
-        let seg = &mut index.segments[seg_id];
-        seg.generated = generated;
-        seg.last_unknown = last_unknown;
-        (start, updated)
-    }
 }
 
-impl PointerLivenessScanner {
+impl PointerLivenessCollector {
     /// Returns the cached segment id for `[start, end)`, scanning and indexing it on first visit.
     ///
     /// # Assumptions
@@ -238,7 +217,6 @@ impl PointerLivenessScanner {
         let (generated, last_unknown, last_uses) =
             self.scan_segment(ctx, start, end, Some((&mut index.op_positions, seg_id)));
         index.segments.push(SegmentLiveness {
-            start,
             end,
             generated,
             last_unknown,
@@ -322,20 +300,16 @@ fn meet_if_distinct(
     }
 }
 
-fn is_exit_block(ctx: &Context, block: Ptr<BasicBlock>) -> bool {
-    let Some(term) = block.deref(ctx).get_terminator(ctx) else {
-        return true;
-    };
-    !term.impls::<dyn IsTerminatorInterface>(ctx)
-        || term.impls::<dyn RegionBranchTerminatorOpInterface>(ctx)
-        || term.deref(ctx).get_num_successors() == 0
-}
-
-fn is_opaque_region_exit(ctx: &Context, block: Ptr<BasicBlock>, parent_op: Ptr<Operation>) -> bool {
+fn is_opaque_region_exit(
+    this: &DenseBackward<PointerLivenessCollector>,
+    ctx: &Context,
+    block: Ptr<BasicBlock>,
+    parent_op: Ptr<Operation>,
+) -> bool {
     parent_op.deref(ctx).get_parent_block().is_some()
         && !parent_op.impls::<dyn CallableOpInterface>(ctx)
         && !parent_op.impls::<dyn RegionBranchOpInterface>(ctx)
-        && is_exit_block(ctx, block)
+        && this.is_exit_block(ctx, block)
 }
 
 fn for_each_local_pointer_root(ctx: &Context, op: Ptr<Operation>, mut f: impl FnMut(Value)) {
@@ -351,7 +325,7 @@ fn for_each_local_pointer_root(ctx: &Context, op: Ptr<Operation>, mut f: impl Fn
     }
 }
 
-impl DenseBackwardDataflowAnalysis for PointerLivenessScanner {
+impl DenseBackwardDataflowAnalysis for PointerLivenessCollector {
     type LatticeValue = PointerLivenessSet;
 
     const SEGMENT_LEVEL: bool = true;
@@ -406,7 +380,7 @@ impl DenseBackwardDataflowAnalysis for PointerLivenessScanner {
             .deref(ctx)
             .get_parent_op(ctx)
             .expect("block should have a parent operation");
-        match is_opaque_region_exit(ctx, block, parent_op) {
+        match is_opaque_region_exit(this, ctx, block, parent_op) {
             true => this.mark_all_live(solver, ctx, point),
             false => this.visit_block(solver, ctx, block)?,
         }
@@ -595,6 +569,39 @@ mod tests {
     }
 
     #[test]
+    fn dead_block_creates_no_exit_lattice() -> Result<()> {
+        let input = r#"
+          builtin.func @f: builtin.function <(cube.index) -> (cube.index)> [] {
+            ^entry(x: cube.index):
+              a = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
+              branch.return x
+            ^dead():
+              b = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
+              vb = memory.load (b) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              branch.return vb
+          }
+        "#;
+
+        let ctx = &mut Context::new();
+        let root = parse_op(ctx, input)?;
+        let mut solver = DataflowSolver::new(SolverConfig {
+            is_interprocedural: false,
+        });
+        solver.load(PointerLivenessAnalysis::default());
+        solver.initialize_and_run(ctx, root)?;
+
+        let mut blocks = root.deref(ctx).get_region(0).deref(ctx).iter(ctx);
+        let _entry = blocks.next().unwrap();
+        let dead = blocks.next().unwrap();
+        assert!(
+            solver
+                .lookup_state::<LivenessLattice>(ProgramPoint::at_block_end(ctx, dead))
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn region_branch_op_marks_direct_local_pointer_operand_live() -> Result<()> {
         let input = r#"
           builtin.func @f: builtin.function <(cube.bool) -> (cube.index)> [] {
@@ -708,17 +715,15 @@ mod tests {
     }
 
     #[test]
-    fn interprocedural_call_to_external_callee_preserves_post_call_liveness_and_operands()
-    -> Result<()> {
+    fn interprocedural_call_to_external_callee_preserves_post_call_liveness() -> Result<()> {
         let input = r#"
           builtin.module @root {
             ^module_block():
               builtin.func @caller: builtin.function <(cube.index) -> (cube.index)> [sym_visibility: cube.sym_visibility Public] {
                 ^entry(x: cube.index):
                   a = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
-                  b = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
                   memory.store (a, x) [] []: <(cube.ptr <cube.index, Local>, cube.index) -> ()>;
-                  branch.call @external_sink (b) : (cube.ptr <cube.index, Local>) -> ();
+                  branch.call @external_sink () : () -> ();
                   va = memory.load (a) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
                   branch.return va
               }
@@ -741,7 +746,7 @@ mod tests {
             .get_head()
             .unwrap();
         let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
-        let call_op = ops[3];
+        let call_op = ops[2];
 
         let mut solver = DataflowSolver::new(SolverConfig {
             is_interprocedural: true,
@@ -751,19 +756,111 @@ mod tests {
         let before_call = solver
             .lookup_state::<LivenessLattice>(ProgramPoint::before_op(ctx, call_op))
             .expect("external call op should have a pre-call liveness lattice");
-        let before_call = before_call.deref();
-        let set = before_call
-            .value()
-            .0
-            .as_set()
-            .expect("post-call root and call operand should both be live");
-        assert!(set.contains(0));
-        assert!(set.contains(1));
+        assert!(
+            before_call
+                .deref()
+                .value()
+                .0
+                .as_set()
+                .is_some_and(|set| set.contains(0))
+        );
         Ok(())
     }
 
     #[test]
-    fn opaque_region_op_marks_pre_op_and_interior_exit_conservatively_live() -> Result<()> {
+    fn interprocedural_call_to_external_callee_marks_local_pointer_operand_live() -> Result<()> {
+        let input = r#"
+          builtin.module @root {
+            ^module_block():
+              builtin.func @caller: builtin.function <(cube.index) -> (cube.index)> [sym_visibility: cube.sym_visibility Public] {
+                ^entry(x: cube.index):
+                  b = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
+                  branch.call @external_sink (b) : (cube.ptr <cube.index, Local>) -> ();
+                  branch.return x
+              }
+          }
+        "#;
+
+        let ctx = &mut Context::new();
+        let module = parse_op(ctx, input)?;
+        let module_block = module
+            .deref(ctx)
+            .get_region(0)
+            .deref(ctx)
+            .get_head()
+            .unwrap();
+        let caller = module_block.deref(ctx).iter(ctx).next().unwrap();
+        let entry = caller
+            .deref(ctx)
+            .get_region(0)
+            .deref(ctx)
+            .get_head()
+            .unwrap();
+        let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
+        let call_op = ops[1];
+
+        let mut solver = DataflowSolver::new(SolverConfig {
+            is_interprocedural: true,
+        });
+        solver.load(PointerLivenessAnalysis::default());
+        solver.initialize_and_run(ctx, module)?;
+        let before_call = solver
+            .lookup_state::<LivenessLattice>(ProgramPoint::before_op(ctx, call_op))
+            .expect("external call op should have a pre-call liveness lattice");
+        assert!(
+            before_call
+                .deref()
+                .value()
+                .0
+                .as_set()
+                .is_some_and(|set| set.contains(0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_region_op_marks_dead_post_op_root_conservatively_live_before_op() -> Result<()> {
+        let input = r#"
+          builtin.func @f: builtin.function <(cube.index) -> (cube.index)> [] {
+            ^entry(x: cube.index):
+              a = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
+              memory.store (a, x) [] []: <(cube.ptr <cube.index, Local>, cube.index) -> ()>;
+              test.opaque_region {
+                ^body():
+                  test.opaque_term
+              };
+              branch.return x
+          }
+        "#;
+
+        let ctx = &mut Context::new();
+        let root = parse_op(ctx, input)?;
+        let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
+        let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
+        let opaque_op = ops[2];
+
+        let mut solver = DataflowSolver::new(SolverConfig {
+            is_interprocedural: false,
+        });
+        solver.load(PointerLivenessAnalysis::default());
+        solver.initialize_and_run(ctx, root)?;
+
+        let before_opaque = solver
+            .lookup_state::<LivenessLattice>(ProgramPoint::before_op(ctx, opaque_op))
+            .expect("opaque region op should have a pre-op lattice");
+        assert!(
+            before_opaque
+                .deref()
+                .value()
+                .0
+                .as_set()
+                .is_some_and(|set| set.contains(0))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_region_op_marks_interior_exit_conservatively_live() -> Result<()> {
         let input = r#"
           builtin.func @f: builtin.function <(cube.index) -> (cube.index)> [] {
             ^entry(x: cube.index):
@@ -797,20 +894,9 @@ mod tests {
         solver.load(PointerLivenessAnalysis::default());
         solver.initialize_and_run(ctx, root)?;
 
-        let before_opaque = solver
-            .lookup_state::<LivenessLattice>(ProgramPoint::before_op(ctx, opaque_op))
-            .expect("opaque region op should have a pre-op lattice");
         let body_exit = solver
             .lookup_state::<LivenessLattice>(ProgramPoint::at_block_end(ctx, body))
             .expect("opaque region exit block should have a lattice");
-        assert!(
-            before_opaque
-                .deref()
-                .value()
-                .0
-                .as_set()
-                .is_some_and(|set| set.contains(0))
-        );
         assert!(
             body_exit
                 .deref()

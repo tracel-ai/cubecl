@@ -7,7 +7,7 @@ use cubecl_ir::{
 use hashbrown::HashMap;
 use pliron::{
     linked_list::ContainsLinkedList, opts::mem2reg::PromotableAllocationInterface, pass::Analysis,
-    utils::table::SmallSet, value::Value,
+    value::Value,
 };
 use smallvec::SmallVec;
 
@@ -16,7 +16,7 @@ use crate::{
     analyses::{
         LazyBitSet,
         dataflow_solver::{
-            DataflowSolver, ProgramPoint, SolverConfig, SolverWorkItem,
+            DataflowSolver, ProgramPoint, SolverConfig,
             dead_code::DeadCodeAnalysis,
             pointer_liveness::{LivenessLattice, PointerLivenessAnalysis},
         },
@@ -354,6 +354,7 @@ enum RootMembers {
     #[default]
     Empty,
     Single(usize),
+    /// Set of merged dense solver root ids: Membership Usage.
     Merged(Box<SparseBitSet>),
 }
 
@@ -525,18 +526,18 @@ fn absorb_root_class(target: &mut RootClass, other: RootClass) {
     merge_segment_uses(&mut target.segment_last_uses, other.segment_last_uses);
 }
 
-fn record_dirty_segment(dirty: &mut SmallSet<usize, 8>, seg_id: usize) {
-    dirty.insert(seg_id);
-}
-
+/// Tracks backward liveness and merged equivalence classes of local promotable allocation roots.
+///
+/// # Assumptions
+///
+/// The analyzed IR keeps its operations and control-flow structure unchanged after
+/// [`compute`](Self::compute), and every query or root replacement passes operations and values
+/// belonging to that IR.
 struct RootLivenessTracker {
-    root: Ptr<Operation>,
     solver: DataflowSolver,
     /// Maps each promotable root value to its active class (`Some`), or `None` once all its uses
     /// have been merged into another root: Keyed Usage.
     root_classes: HashMap<Value, Option<usize>>,
-    /// Original promotable root value indexed by dense solver root id: Position Usage.
-    root_values: Vec<Value>,
     /// Per-class liveness metadata indexed by class id: Position Usage.
     classes: Vec<RootClass>,
     has_roots: bool,
@@ -549,10 +550,8 @@ impl RootLivenessTracker {
         });
         if !has_promotable_alloc(ctx, op) {
             return Ok(Self {
-                root: op,
                 solver,
                 root_classes: HashMap::new(),
-                root_values: Vec::new(),
                 classes: Vec::new(),
                 has_roots: false,
             });
@@ -565,28 +564,26 @@ impl RootLivenessTracker {
             analysis.is::<PointerLivenessAnalysis>()
         })?;
 
-        let (root_classes, root_values, classes) = {
+        let (root_classes, classes) = {
             let analysis = solver
                 .get_analysis::<PointerLivenessAnalysis>()
                 .expect("PointerLivenessAnalysis should be loaded");
-            let root_values = analysis.root_values().to_vec();
+            let root_values = analysis.root_values();
             let root_count = root_values.len();
             let mut root_classes = HashMap::with_capacity(root_count);
             let mut classes = (0..root_count).map(RootClass::for_root).collect::<Vec<_>>();
             for (root_id, &val) in root_values.iter().enumerate() {
                 root_classes.insert(val, Some(root_id));
             }
-            analysis.drain_segment_last_uses(|seg_id, root_id, pos| {
+            analysis.collect_segment_last_uses(|seg_id, root_id, pos| {
                 record_segment_use(&mut classes[root_id].segment_last_uses, seg_id, pos);
             });
-            (root_classes, root_values, classes)
+            (root_classes, classes)
         };
 
         Ok(Self {
-            root: op,
             solver,
             root_classes,
-            root_values,
             classes,
             has_roots: true,
         })
@@ -655,23 +652,6 @@ impl RootLivenessTracker {
                 ),
         }
     }
-
-    pub fn track_in_place_update(
-        &mut self,
-        ctx: &Context,
-        changed_ops: impl IntoIterator<Item = Ptr<Operation>>,
-    ) {
-        if !self.has_roots {
-            return;
-        }
-        let analysis_id = self.solver.analysis_id::<PointerLivenessAnalysis>();
-        let (dirty_segments, mut work_items) =
-            self.collect_dirty_points(ctx, changed_ops, analysis_id);
-        self.refresh_dirty_segments(ctx, dirty_segments, analysis_id, &mut work_items);
-        self.solver
-            .recompute_from_program_points(ctx, self.root, work_items)
-            .expect("PointerLiveness recomputation should succeed");
-    }
 }
 
 impl RootLivenessTracker {
@@ -703,11 +683,17 @@ impl RootLivenessTracker {
     }
 
     fn invalidate_other_roots(&mut self, dead_root: Value) {
-        self.root_classes.retain(|&root, _| root == dead_root);
+        self.root_classes
+            .retain(|&root, slot| root == dead_root || slot.is_none());
         self.root_classes.insert(dead_root, None);
         self.classes.clear();
     }
 
+    /// Reassigns `class_id` from `replaced` to a previously merged `replacement_root`.
+    ///
+    /// # Assumptions
+    ///
+    /// `class_id` is a valid index into `self.classes`.
     fn reassign_class(&mut self, replaced: Value, replacement_root: Value, class_id: usize) {
         self.root_classes.insert(replacement_root, Some(class_id));
         self.root_classes.insert(replaced, None);
@@ -741,56 +727,6 @@ impl RootLivenessTracker {
         self.root_classes.insert(replacement_root, Some(winner));
         self.root_classes.insert(replaced, None);
     }
-
-    fn collect_dirty_points(
-        &self,
-        ctx: &Context,
-        changed_ops: impl IntoIterator<Item = Ptr<Operation>>,
-        analysis_id: crate::analyses::dataflow_solver::AnalysisId,
-    ) -> (SmallSet<usize, 8>, Vec<SolverWorkItem>) {
-        let mut dirty_segments = SmallSet::<usize, 8>::new();
-        let mut work_items = Vec::<SolverWorkItem>::new();
-        let analysis = self
-            .solver
-            .get_analysis::<PointerLivenessAnalysis>()
-            .expect("PointerLivenessAnalysis should be loaded");
-        for op in changed_ops {
-            match analysis.op_position(op) {
-                Some((seg_id, _)) => record_dirty_segment(&mut dirty_segments, seg_id),
-                None => work_items.push((ProgramPoint::before_op(ctx, op), analysis_id)),
-            }
-        }
-        (dirty_segments, work_items)
-    }
-
-    fn refresh_dirty_segments(
-        &mut self,
-        ctx: &Context,
-        dirty_segments: SmallSet<usize, 8>,
-        analysis_id: crate::analyses::dataflow_solver::AnalysisId,
-        work_items: &mut Vec<SolverWorkItem>,
-    ) {
-        for seg_id in dirty_segments {
-            let (start, updated) = {
-                let analysis = self
-                    .solver
-                    .get_analysis::<PointerLivenessAnalysis>()
-                    .expect("PointerLivenessAnalysis should be loaded");
-                analysis.scan_segment_refresh(ctx, seg_id)
-            };
-            for (root_id, pos) in updated {
-                if let Some(class_id) = self
-                    .root_classes
-                    .get(&self.root_values[root_id])
-                    .copied()
-                    .flatten()
-                {
-                    record_segment_use(&mut self.classes[class_id].segment_last_uses, seg_id, pos);
-                }
-            }
-            work_items.push((start, analysis_id));
-        }
-    }
 }
 
 /// Backward liveness of local promotable allocation root pointers.
@@ -798,7 +734,9 @@ impl RootLivenessTracker {
 /// # Assumptions
 ///
 /// The analyzed IR keeps its operations and control-flow structure unchanged after
-/// [`PointerLiveness`] is computed, and every query or update passes operations and values
+/// [`PointerLiveness`] is computed, every in-place replacement of a local pointer root's uses is
+/// reported via [`merge_replaced_root`](Self::merge_replaced_root) before querying
+/// [`is_live_after`](Self::is_live_after), and every query or update passes operations and values
 /// belonging to that IR.
 pub struct PointerLiveness {
     tracker: RootLivenessTracker,
@@ -834,38 +772,15 @@ impl PointerLiveness {
     /// Subsequent [`is_live_after`](Self::is_live_after) queries for `replacement` include all
     /// uses formerly attributed to `replaced`, queries for a tracked `replaced` root return
     /// `false`, and replacing a tracked root with an untracked pointer conservatively marks all
-    /// other roots live.
+    /// other active roots live.
     ///
     /// # Panics
     ///
-    /// Panics if `replaced` is not a root pointer (`replaced != replaced.get_root_ptr(ctx)`).
+    /// Panics if `replaced` is not a root pointer (`replaced != replaced.get_root_ptr(ctx)`), or
+    /// if `replaced` or `replacement` does not belong to `ctx`, violating [`PointerLiveness`]'s
+    /// IR-ownership assumption.
     pub fn merge_replaced_root(&mut self, ctx: &Context, replaced: Value, replacement: Value) {
         self.tracker.track_replaced_root(ctx, replaced, replacement);
-    }
-
-    /// Recomputes liveness incrementally for segments and barrier operations containing
-    /// `changed_ops`.
-    ///
-    /// # Assumptions
-    ///
-    /// Every operation whose local pointer operands or resolved root pointers changed since the
-    /// last update is included in `changed_ops`.
-    ///
-    /// # Guarantees
-    ///
-    /// Subsequent [`is_live_after`](Self::is_live_after) queries reflect all pointer uses added in
-    /// `changed_ops` across intra-segment positions, branches, and loops.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any operation in `changed_ops` does not belong to the analyzed IR or if
-    /// incremental recomputation fails after a violated IR-immutability assumption.
-    pub fn update_in_place(
-        &mut self,
-        ctx: &Context,
-        changed_ops: impl IntoIterator<Item = Ptr<Operation>>,
-    ) {
-        self.tracker.track_in_place_update(ctx, changed_ops);
     }
 }
 
@@ -903,7 +818,6 @@ impl Analysis for PointerLiveness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analyses::slices::get_value_transitive_users;
     use pliron::{
         irfmt::parsers::spaced, operation::verify_operation, parsable::parse_from_str,
         result::ExpectOk,
@@ -1518,113 +1432,14 @@ mod tests {
     }
 
     #[test]
-    fn update_in_place_propagates_new_use_across_segments_and_branches() -> Result<()> {
-        let input = r#"
-          builtin.func @f: builtin.function <(cube.bool) -> (cube.index)> [] {
-            ^entry(cond: cube.bool):
-              a = memory.declare_variable cube.index Local, align = 4, init = cube.index 1;
-              b = memory.declare_variable cube.index Local, align = 4, init = cube.index 2;
-              r = scf.if cond : cube.index then {
-                ^then():
-                  vb = memory.load (b) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
-                  branch.yield (vb)
-              } else {
-                ^else():
-                  c0 = builtin.constant <cube.index 0> : cube.index;
-                  branch.yield (c0)
-              };
-              branch.return r
-          }
-        "#;
-
-        let ctx = &mut Context::new();
-        let root = parse_func(ctx, input)?;
-        let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
-        let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
-        let a = ops[0].deref(ctx).get_result(0);
-        let b = ops[1].deref(ctx).get_result(0);
-        let decl_b = ops[1];
-
-        let mut liveness = PointerLiveness::compute(root, ctx, &mut AnalysisManager::default())?;
-        assert!(!liveness.is_live_after(ctx, decl_b, a));
-
-        let affected = get_value_transitive_users(ctx, b);
-        b.replace_all_uses_with(ctx, &a);
-        liveness.update_in_place(ctx, affected);
-        assert!(liveness.is_live_after(ctx, decl_b, a));
-        Ok(())
-    }
-
-    #[test]
-    fn update_in_place_on_barrier_op_propagates_new_local_pointer_operand() -> Result<()> {
-        let input = r#"
-          builtin.func @f: builtin.function <() -> (cube.index)> [] {
-            ^entry():
-              a = memory.declare_variable cube.index Local, align = 4, init = cube.index 1;
-              b = memory.declare_variable cube.index Local, align = 4, init = cube.index 2;
-              c0 = builtin.constant <cube.index 0> : cube.index;
-              branch.call @sink (b) : (cube.ptr <cube.index, Local>) -> ();
-              branch.return c0
-          }
-        "#;
-
-        let ctx = &mut Context::new();
-        let root = parse_func(ctx, input)?;
-        let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
-        let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
-        let a = ops[0].deref(ctx).get_result(0);
-        let b = ops[1].deref(ctx).get_result(0);
-        let c0 = ops[2];
-        let call_op = ops[3];
-
-        let mut liveness = PointerLiveness::compute(root, ctx, &mut AnalysisManager::default())?;
-        assert!(!liveness.is_live_after(ctx, c0, a));
-
-        b.replace_all_uses_with(ctx, &a);
-        liveness.update_in_place(ctx, [call_op]);
-        assert!(liveness.is_live_after(ctx, c0, a));
-        Ok(())
-    }
-
-    #[test]
-    fn update_in_place_updates_uses_of_aliased_pointer() -> Result<()> {
-        let input = r#"
-          builtin.func @f: builtin.function <() -> (cube.index)> [] {
-            ^entry():
-              a = memory.declare_variable cube.index Local, align = 4, init = cube.index 7;
-              b = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
-              alias = cube.copy (b) [] []: <(cube.ptr <cube.index, Local>) -> (cube.ptr <cube.index, Local>)>;
-              value = memory.load (alias) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
-              branch.return value
-          }
-        "#;
-
-        let ctx = &mut Context::new();
-        let root = parse_func(ctx, input)?;
-        let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
-        let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
-        let from = ops[0].deref(ctx).get_result(0);
-        let to = ops[1].deref(ctx).get_result(0);
-        let alias = ops[2];
-
-        let mut liveness = PointerLiveness::compute(root, ctx, &mut AnalysisManager::default())?;
-        assert!(!liveness.is_live_after(ctx, alias, from));
-
-        let affected = get_value_transitive_users(ctx, to);
-        to.replace_all_uses_with(ctx, &from);
-        liveness.update_in_place(ctx, affected);
-        assert!(liveness.is_live_after(ctx, alias, from));
-        Ok(())
-    }
-
-    #[test]
-    fn update_in_place_is_noop_without_promotable_roots() -> Result<()> {
+    fn merge_replaced_root_is_noop_without_promotable_roots() -> Result<()> {
         let input = r#"
           builtin.func @f: builtin.function <(cube.index) -> (cube.index)> [] {
             ^entry(x: cube.index):
-              s = memory.declare_variable cube.index Shared, align = 4, init = ;
-              memory.store (s, x) [] []: <(cube.ptr <cube.index, Shared>, cube.index) -> ()>;
-              vs = memory.load (s) [] []: <(cube.ptr <cube.index, Shared>) -> (cube.index)>;
+              s0 = memory.declare_variable cube.index Shared, align = 4, init = ;
+              s1 = memory.declare_variable cube.index Shared, align = 4, init = ;
+              memory.store (s0, x) [] []: <(cube.ptr <cube.index, Shared>, cube.index) -> ()>;
+              vs = memory.load (s0) [] []: <(cube.ptr <cube.index, Shared>) -> (cube.index)>;
               branch.return vs
           }
         "#;
@@ -1633,12 +1448,52 @@ mod tests {
         let root = parse_func(ctx, input)?;
         let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
         let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
-        let shared = ops[0].deref(ctx).get_result(0);
-        let load_shared = ops[2];
+        let s0 = ops[0].deref(ctx).get_result(0);
+        let s1 = ops[1].deref(ctx).get_result(0);
+        let load_s0 = ops[3];
 
         let mut liveness = PointerLiveness::compute(root, ctx, &mut AnalysisManager::default())?;
-        liveness.update_in_place(ctx, [load_shared]);
-        assert!(liveness.is_live_after(ctx, load_shared, shared));
+        liveness.merge_replaced_root(ctx, s0, s1);
+        assert!(liveness.is_live_after(ctx, load_s0, s0));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_replaced_root_with_untracked_replacement_keeps_earlier_replaced_root_dead()
+    -> Result<()> {
+        let input = r#"
+          builtin.func @f: builtin.function <(cube.ptr <cube.index, Local>) -> (cube.index)> [] {
+            ^entry(ext: cube.ptr <cube.index, Local>):
+              a = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
+              b = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
+              c = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
+              vc = memory.load (c) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              va = memory.load (a) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              sum = math.i_add (vc, va) [] []: <(cube.index, cube.index) -> (cube.index)>;
+              branch.return sum
+          }
+        "#;
+
+        let ctx = &mut Context::new();
+        let root = parse_func(ctx, input)?;
+        let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
+        let ext = entry.deref(ctx).get_argument(0);
+        let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
+        let a = ops[0].deref(ctx).get_result(0);
+        let b = ops[1].deref(ctx).get_result(0);
+        let c = ops[2].deref(ctx).get_result(0);
+        let load_c = ops[3];
+
+        let mut liveness = PointerLiveness::compute(root, ctx, &mut AnalysisManager::default())?;
+        a.replace_all_uses_with(ctx, &b);
+        liveness.merge_replaced_root(ctx, a, b);
+        assert!(!liveness.is_live_after(ctx, load_c, a));
+
+        b.replace_all_uses_with(ctx, &ext);
+        liveness.merge_replaced_root(ctx, b, ext);
+        assert!(!liveness.is_live_after(ctx, load_c, a));
+        assert!(!liveness.is_live_after(ctx, load_c, b));
+        assert!(liveness.is_live_after(ctx, load_c, c));
         Ok(())
     }
 }
