@@ -256,7 +256,7 @@ fn sinks_window(
 /// Planes splitting the keys hold the same merged rows: the first along the keys writes them.
 #[cube]
 fn write_logsumexp(
-    softmax: &OnlineSoftmax<f32>,
+    softmax: &mut OnlineSoftmax<f32>,
     plane: &Region,
     score: &Tile,
     lse: &mut Tensor<f32>,
@@ -2227,6 +2227,34 @@ fn plane_attention_folds_a_valueless_logit_into_a_row_that_saw_no_key() {
         sink: SUNK_AMONG,
         ..SPLIT_KEYS
     });
+}
+
+/// A state kept under a probability scale folds its logit as a plain one does: the kept max and
+/// sum stand for the same total, one plane alone and planes merged, and a manual-mma grid's units.
+#[test]
+fn plane_attention_folds_a_valueless_logit_under_a_probability_scale() {
+    for sink in [SUNK_AMONG, SUNK_HIGH] {
+        run::<half::f16>(Case {
+            sink,
+            probability_scale_exponent: 15,
+            ..PREFILL
+        });
+        run::<half::f16>(Case {
+            planes: 2,
+            sink,
+            probability_scale_exponent: 15,
+            ..SPLIT_KEYS
+        });
+        run_registers::<half::f16>(
+            Case {
+                sink,
+                probability_scale_exponent: 15,
+                ..REGISTER_PREFILL
+            },
+            Ending::Normalized,
+            1,
+        );
+    }
 }
 
 /// Each unit of a manual-mma grid folds in the logits of the rows it holds cells of.
