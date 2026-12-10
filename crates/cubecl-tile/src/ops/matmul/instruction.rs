@@ -294,10 +294,12 @@ impl Instruction {
 
     /// What the sum [`Tile::stage_accumulator`](crate::Tile::stage_accumulator) opens contracts
     /// through, a sum contracted again as the next product's `A`, as an attention's score is:
-    /// [`for_accumulator`](Self::for_accumulator)'s rule, except that this crate's transport comes
-    /// first where `target` lays a fragment's `A` like its accumulator, so the sum lies where that
-    /// `A` does. The tile cuts and walks its leaf as it does any sum's: the next product reads runs
-    /// of its cells along the contraction as its `A` ([`FragmentSource::Fragments`]).
+    /// where `target` lays a fragment's `A` like its accumulator and this crate's transport offers
+    /// any call for the leaf, it stays in this crate's transport even when the fragment API would
+    /// fill the leaf in one call or at its full depth, falling back to the fragment API only where
+    /// this crate's transport offers none; otherwise [`for_accumulator`](Self::for_accumulator)'s
+    /// rule. The tile cuts and walks its leaf as it does any sum's: the next product reads runs of
+    /// its cells along the contraction as its `A` ([`FragmentSource::Fragments`]).
     pub fn for_stage_accumulator(
         device: &DeviceProperties,
         target: &TargetProperties,
@@ -403,9 +405,12 @@ impl Instruction {
     /// - an operand already held in fragments: their instruction, which reads them as they lie;
     /// - both operands codes the device's block-scaled instruction of that shape reads as stored:
     ///   that instruction;
-    /// - an operand the TMA engine lands, codes kept beside their scales, which this crate's
-    ///   transport decodes in lane runs as it loads, or a sum contracted again where the target
-    ///   lays a fragment's `A` like its accumulator: this crate's transport first;
+    /// - an operand the TMA engine lands, or codes kept beside their scales, which this crate's
+    ///   transport decodes in lane runs as it loads: this crate's transport first;
+    /// - a sum contracted again where the target lays a fragment's `A` like its accumulator: this
+    ///   crate's transport wherever it offers a call for the leaf (even where the fragment API
+    ///   fills the leaf in one call or at its full depth), falling back to the fragment API only
+    ///   where this crate's transport offers none;
     /// - a sum of products of a factor held in registers: this crate's transport alone;
     /// - a sum whose rows are scaled between its products, where this crate's transport offers the
     ///   call the fragment API would take: this crate's transport, the same call;
@@ -490,12 +495,15 @@ impl Instruction {
             matches!(element, ElemType::Float(_)) && element.size_bits() == u8::BITS as usize
         };
         let cells_scaled = is_8_bit_float(lhs_element) && is_8_bit_float(rhs_element);
-        let mma_first =
-            mma_reads || (opened_by == OpenedBy::StageAccumulator && accumulator_is_a(target));
+        let mma_first = mma_reads;
         let mma = Instruction::Mma {
             io: MmaIo::default(),
             operands: MmaOperands::Plain,
         };
+        let has_mma = calls.whole[1].is_some() || calls.walked[1].is_some();
+        let cmma_allowed = !cells_scaled
+            && opened_by != OpenedBy::HeldFactorAccumulator
+            && !(opened_by == OpenedBy::StageAccumulator && accumulator_is_a(target) && has_mma);
         // A rescaled sum takes this crate's transport only at the fragment API's own call, so the
         // tile cuts its leaf as it would have: on CUDA, whose manual `16 × 8` cuts a `16 × 16`
         // cell in two, the sum stays in the fragment API.
@@ -503,12 +511,15 @@ impl Instruction {
             opened_by == OpenedBy::RescaledAccumulator && calls[1].is_some() && calls[0] == calls[1]
         };
         // Each transport's calls in the order it is preferred; within them, one call that fills
-        // the leaf first.
+        // the leaf first. A sum contracted again stays in this crate's transport wherever the
+        // target rereads its accumulators as `A` and offers a manual-mma call, even where the
+        // fragment API fills the leaf in one call or whole depth: a fragment-API sum cannot be
+        // reread as `A`.
         let pick = |calls: [Option<Call>; 2]| {
             let [cmma_call, mma_call] = calls;
             let picks = [
                 cmma_call
-                    .filter(|_| !cells_scaled && opened_by != OpenedBy::HeldFactorAccumulator)
+                    .filter(|_| cmma_allowed)
                     .map(|call| call.picked(Instruction::Cmma)),
                 mma_call.map(|call| call.picked(mma)),
             ];
@@ -1335,16 +1346,73 @@ pub(crate) mod tests {
     }
 
     /// A sum contracted again goes through the crate's transport where it is the next `A`, whether
-    /// or not the fragment API offers the same calls: `sm_80`'s `16 × 8 × 16`, which only the
-    /// transport offers, and Metal's `8 × 8 × 8`, which both do.
+    /// or not the fragment API offers a single-call or equal-shape match: `sm_80`'s `16 × 16 × 16`
+    /// where the fragment API fills the leaf in one call that cannot be reread as `A`, and Metal's
+    /// `8 × 8 × 8` where both transports match the leaf.
     #[test]
     fn a_stage_accumulators_sum_goes_through_mma_where_it_is_the_next_a() {
         let pick = |device, shape| {
             Instruction::for_stage_accumulator(&device, &sum_is_next_a(), HALF, HALF, F32, shape)
-                .map(|pick| pick.instruction)
         };
-        assert_eq!(pick(cuda(), [16, 8, 16]), Some(mma()));
-        assert_eq!(pick(metal(), [8, 8, 8]), Some(mma()));
+        assert_eq!(
+            pick(cuda(), [16, 16, 16]),
+            Some(ShapedInstruction {
+                instruction: mma(),
+                shape: [16, 8, 16],
+            })
+        );
+        assert_eq!(pick(metal(), [8, 8, 8]).map(|p| p.instruction), Some(mma()));
+    }
+
+    /// A sum contracted again still walks the crate's transport along `K` rather than taking a
+    /// whole-depth fragment-API call when manual MMA only fits in walked steps.
+    #[test]
+    fn a_stage_accumulators_sum_walks_mma_before_taking_a_whole_cmma() {
+        let mut device = plain();
+        device.features.matmul.cmma.insert(shape(16, 16, 16));
+        device.features.matmul.mma.insert(shape(16, 8, 8));
+        let picked = Instruction::for_stage_accumulator(
+            &device,
+            &sum_is_next_a(),
+            HALF,
+            HALF,
+            F32,
+            [16, 16, 16],
+        );
+        assert_eq!(
+            picked,
+            Some(ShapedInstruction {
+                instruction: mma(),
+                shape: [16, 8, 8],
+            })
+        );
+    }
+
+    /// A sum contracted again falls back to the fragment API when the device offers no manual MMA
+    /// for the leaf.
+    #[test]
+    fn a_stage_accumulators_sum_falls_back_to_cmma_without_mma() {
+        let mut fragment_api_alone = plain();
+        fragment_api_alone
+            .features
+            .matmul
+            .cmma
+            .insert(shape(16, 16, 16));
+        let picked = Instruction::for_stage_accumulator(
+            &fragment_api_alone,
+            &sum_is_next_a(),
+            HALF,
+            HALF,
+            F32,
+            [16, 16, 16],
+        );
+        assert_eq!(
+            picked,
+            Some(ShapedInstruction {
+                instruction: Instruction::Cmma,
+                shape: [16, 16, 16],
+            })
+        );
     }
 
     /// A sum of a factor held in registers goes through the crate's transport where the fragment
