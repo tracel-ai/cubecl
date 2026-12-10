@@ -99,7 +99,19 @@ fn for_expand_dyn<I: Iterable>(
     }
 }
 
+/// Expand an `if` without an `else`.
+///
+/// Like [`for_expand`], this is a shim: every `if` has a block of its own
+/// closure type, so it erases the block to a trait object and hands off to
+/// `if_expand_dyn`, which expands once. The block is `FnOnce`, so it rides in
+/// an `Option` taken by `call_once`.
 pub fn if_expand(scope: &Scope, condition: NativeExpand<bool>, block: impl FnOnce(&Scope)) {
+    let mut block = Some(block);
+    if_expand_dyn(scope, condition, &mut |scope| call_once(&mut block, scope));
+}
+
+/// Calls `block` at most once.
+fn if_expand_dyn(scope: &Scope, condition: NativeExpand<bool>, block: &mut dyn FnMut(&Scope)) {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
     match comptime_cond {
         Some(cond) => {
@@ -112,12 +124,12 @@ pub fn if_expand(scope: &Scope, condition: NativeExpand<bool>, block: impl FnOnc
             let if_op = IfOp::new(scope.ctx_mut(), cond);
 
             let then_block = if_op.then_block(scope.ctx());
-            let then_child = scope.branch_child(OpInserter::new_at_block_end(then_block));
+            let then_child = scope.branch_child(OpInserter::new_at_block_start(then_block));
             block(&then_child);
             then_child.terminate_yield();
 
             let else_block = if_op.else_block(scope.ctx());
-            let else_child = scope.branch_child(OpInserter::new_at_block_end(else_block));
+            let else_child = scope.branch_child(OpInserter::new_at_block_start(else_block));
             else_child.terminate_yield();
 
             scope.register(&if_op);
@@ -138,13 +150,22 @@ pub enum IfElseExpand {
 }
 
 impl IfElseExpand {
+    /// Expand the `else` block. A shim over `or_else_dyn`, as [`if_expand`] is.
     pub fn or_else(self, scope: &Scope, else_block: impl FnOnce(&Scope)) {
+        let mut else_block = Some(else_block);
+        self.or_else_dyn(scope, &mut |scope| call_once(&mut else_block, scope));
+    }
+}
+
+impl IfElseExpand {
+    /// Calls `else_block` at most once.
+    fn or_else_dyn(self, scope: &Scope, else_block: &mut dyn FnMut(&Scope)) {
         match self {
             Self::Runtime {
                 if_op, then_child, ..
             } => {
                 let else_body = if_op.else_block(scope.ctx());
-                let else_child = scope.branch_child(OpInserter::new_at_block_end(else_body));
+                let else_child = scope.branch_child(OpInserter::new_at_block_start(else_body));
                 else_block(&else_child);
                 else_child.terminate_yield();
 
@@ -157,10 +178,24 @@ impl IfElseExpand {
     }
 }
 
+/// Expand the `then` block of an `if` with an `else`. A shim over
+/// `if_else_expand_dyn`, as [`if_expand`] is.
 pub fn if_else_expand(
     scope: &Scope,
     condition: NativeExpand<bool>,
     then_block: impl FnOnce(&Scope),
+) -> IfElseExpand {
+    let mut then_block = Some(then_block);
+    if_else_expand_dyn(scope, condition, &mut |scope| {
+        call_once(&mut then_block, scope)
+    })
+}
+
+/// Calls `then_block` at most once.
+fn if_else_expand_dyn(
+    scope: &Scope,
+    condition: NativeExpand<bool>,
+    then_block: &mut dyn FnMut(&Scope),
 ) -> IfElseExpand {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
     match comptime_cond {
@@ -173,7 +208,7 @@ pub fn if_else_expand(
             let cond = condition.read_value(scope);
             let if_op = IfOp::new(scope.ctx_mut(), cond);
             let if_block = if_op.then_block(scope.ctx());
-            let then_child = scope.branch_child(OpInserter::new_at_block_end(if_block));
+            let then_child = scope.branch_child(OpInserter::new_at_block_start(if_block));
             then_block(&then_child);
             then_child.terminate_yield();
 
@@ -184,6 +219,14 @@ pub fn if_else_expand(
             }
         }
     }
+}
+
+/// Runs the `FnOnce` block an erased `FnMut` holds.
+fn call_once(block: &mut Option<impl FnOnce(&Scope)>, scope: &Scope) {
+    let block = block
+        .take()
+        .expect("an expanded block should be called at most once");
+    block(scope)
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -212,7 +255,7 @@ impl<C: Assign> IfElseExprExpand<C> {
                 ..
             } => {
                 let else_body = if_op.else_block(scope.ctx());
-                let else_child = scope.branch_child(OpInserter::new_at_block_end(else_body));
+                let else_child = scope.branch_child(OpInserter::new_at_block_start(else_body));
                 let ret = else_block(&else_child);
                 out.__expand_assign_method(&else_child, ret.into_expand(scope));
                 else_child.terminate_yield();
@@ -243,7 +286,7 @@ pub fn if_else_expr_expand<C: RuntimeAssign>(
             let cond = condition.read_value(scope);
             let if_op = IfOp::new(scope.ctx_mut(), cond);
             let then_body = if_op.then_block(scope.ctx());
-            let then_child = scope.branch_child(OpInserter::new_at_block_end(then_body));
+            let then_child = scope.branch_child(OpInserter::new_at_block_start(then_body));
             let ret = then_block(&then_child);
             let mut out = ret.init_mut(scope);
             out.__expand_assign_method(&then_child, ret.into_expand(scope));
@@ -270,7 +313,7 @@ impl<I: Int> SwitchExpand<I> {
         let value = I::from(value).unwrap();
         self.cases.push(value);
         let body = self.switch_op.append_case_block(scope.ctx_mut());
-        let case_child = scope.branch_child(OpInserter::new_at_block_end(body));
+        let case_child = scope.branch_child(OpInserter::new_at_block_start(body));
         block(&case_child);
         case_child.terminate_yield();
         self.children.push(case_child);
@@ -299,7 +342,7 @@ pub fn switch_expand<I: Int>(
     let switch_op = SwitchOp::new(scope.ctx_mut(), value);
 
     let default_body = switch_op.default_block(scope.ctx());
-    let default_child = scope.branch_child(OpInserter::new_at_block_end(default_body));
+    let default_child = scope.branch_child(OpInserter::new_at_block_start(default_body));
     default_block(&default_child);
     default_child.terminate_yield();
 
@@ -327,7 +370,7 @@ impl<I: Int, C: Assign> SwitchExpandExpr<I, C> {
         let value = I::from(value).unwrap();
         self.cases.push(value);
         let body = self.switch_op.append_case_block(scope.ctx_mut());
-        let case_child = scope.branch_child(OpInserter::new_at_block_end(body));
+        let case_child = scope.branch_child(OpInserter::new_at_block_start(body));
         let ret = block(&case_child);
         self.out
             .__expand_assign_method(&case_child, ret.into_expand(scope));
@@ -359,7 +402,7 @@ pub fn switch_expand_expr<I: Int, C: RuntimeAssign>(
     let switch_op = SwitchOp::new(scope.ctx_mut(), value);
 
     let default_body = switch_op.default_block(scope.ctx());
-    let default_child = scope.branch_child(OpInserter::new_at_block_end(default_body));
+    let default_child = scope.branch_child(OpInserter::new_at_block_start(default_body));
     let default = default_block(&default_child);
     let mut out = default.init_mut(scope);
     out.__expand_assign_method(&default_child, default.into_expand(scope));
@@ -406,7 +449,7 @@ impl<T: CubeEnum> MatchExpand<T> {
             } => {
                 cases.push(value);
                 let body = switch_op.append_case_block(scope.ctx_mut());
-                let case_child = scope.branch_child(OpInserter::new_at_block_end(body));
+                let case_child = scope.branch_child(OpInserter::new_at_block_start(body));
                 block(&case_child, (*runtime_value).clone_unchecked());
                 case_child.terminate_yield();
                 children.push(case_child);
@@ -435,7 +478,7 @@ impl<T: CubeEnum> MatchExpand<T> {
                 ..
             } => {
                 let body = switch_op.default_block(scope.ctx());
-                let case_child = scope.branch_child(OpInserter::new_at_block_end(body));
+                let case_child = scope.branch_child(OpInserter::new_at_block_start(body));
                 block(&case_child, (*runtime_value).clone_unchecked());
                 case_child.terminate_yield();
                 children.push(case_child);
@@ -467,7 +510,7 @@ impl<T: CubeEnum> MatchExpand<T> {
             } => {
                 if !has_default {
                     let default_body = switch_op.default_block(scope.ctx());
-                    let mut inserter = OpInserter::new_at_block_end(default_body);
+                    let mut inserter = OpInserter::new_at_block_start(default_body);
                     let unreachable = UnreachableOp::new(scope.ctx_mut());
                     inserter.append_op(scope.ctx(), &unreachable);
                 }
@@ -512,7 +555,7 @@ pub fn match_expand<T: CubeEnum>(
 
             let switch_op = SwitchOp::new(scope.ctx_mut(), discriminant);
             let body = switch_op.append_case_block(scope.ctx_mut());
-            let case_child = scope.branch_child(OpInserter::new_at_block_end(body));
+            let case_child = scope.branch_child(OpInserter::new_at_block_start(body));
             arm0(&case_child, runtime_value.clone_unchecked());
             case_child.terminate_yield();
 
@@ -563,7 +606,7 @@ impl<T: CubeEnum, C: Assign> MatchExpandExpr<T, C> {
             } => {
                 cases.push(value);
                 let body = switch_op.append_case_block(scope.ctx_mut());
-                let case_child = scope.branch_child(OpInserter::new_at_block_end(body));
+                let case_child = scope.branch_child(OpInserter::new_at_block_start(body));
                 let ret_val = block(&case_child, (*runtime_value).clone_unchecked());
                 out.__expand_assign_method(&case_child, ret_val.into_expand(scope));
                 case_child.terminate_yield();
@@ -600,7 +643,7 @@ impl<T: CubeEnum, C: Assign> MatchExpandExpr<T, C> {
                 ..
             } => {
                 let body = switch_op.default_block(scope.ctx());
-                let case_child = scope.branch_child(OpInserter::new_at_block_end(body));
+                let case_child = scope.branch_child(OpInserter::new_at_block_start(body));
                 let ret_val = block(&case_child, (*runtime_value).clone_unchecked());
                 out.__expand_assign_method(&case_child, ret_val.into_expand(scope));
                 case_child.terminate_yield();
@@ -638,7 +681,7 @@ impl<T: CubeEnum, C: Assign> MatchExpandExpr<T, C> {
             } => {
                 if !has_default {
                     let default_body = switch_op.default_block(scope.ctx());
-                    let mut inserter = OpInserter::new_at_block_end(default_body);
+                    let mut inserter = OpInserter::new_at_block_start(default_body);
                     let unreachable = UnreachableOp::new(scope.ctx_mut());
                     inserter.append_op(scope.ctx(), &unreachable);
                 }
@@ -687,7 +730,7 @@ pub fn match_expand_expr<T: CubeEnum, C: RuntimeAssign>(
 
             let switch_op = SwitchOp::new(scope.ctx_mut(), discriminant);
             let body = switch_op.append_case_block(scope.ctx_mut());
-            let case_child = scope.branch_child(OpInserter::new_at_block_end(body));
+            let case_child = scope.branch_child(OpInserter::new_at_block_start(body));
             let ret_val = arm0(&case_child, runtime_value.clone_unchecked());
 
             let mut out = ret_val.init_mut(scope);
@@ -850,7 +893,7 @@ impl WhileBuilder {
         } = self;
 
         let body = while_op.after_block(scope.ctx());
-        let body = scope.loop_child(OpInserter::new_at_block_end(body));
+        let body = scope.loop_child(OpInserter::new_at_block_start(body));
         block(&body);
         body.terminate_yield();
 

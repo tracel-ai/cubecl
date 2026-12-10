@@ -60,6 +60,7 @@ mod tests {
             HardwareProperties {
                 load_width: 128,
                 vector_register_count: None,
+                max_unit_register_count: None,
                 plane_size_min: 32,
                 plane_size_max: 32,
                 max_bindings: 32,
@@ -71,6 +72,7 @@ mod tests {
                 num_tensor_cores: None,
                 min_tensor_cores_dim: None,
                 num_cpu_cores: None,
+                num_cpu_physical_cores: None,
                 last_level_cache_size: None,
                 max_vector_size: VectorSize::MAX,
                 cube_mma_reserved_shared_memory: 0,

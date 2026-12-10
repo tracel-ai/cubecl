@@ -40,6 +40,9 @@ impl DeviceService for MetalServer {
         let hardware_props = HardwareProperties {
             load_width: 128,
             vector_register_count: None,
+            max_unit_register_count: metal_device
+                .supportsFamily(MTLGPUFamily::Apple7)
+                .then_some(128),
             plane_size_min: 32,
             plane_size_max: 32,
             // Metal allows 31 buffer bindings; one is reserved for the per-kernel info buffer.
@@ -61,6 +64,7 @@ impl DeviceService for MetalServer {
             num_tensor_cores: None,
             min_tensor_cores_dim: None,
             num_cpu_cores: None,
+            num_cpu_physical_cores: None,
             last_level_cache_size: None,
             max_vector_size: 4,
             cube_mma_reserved_shared_memory: 0,

@@ -1,26 +1,31 @@
 //! The flat 1-D view over a [`Tile`]: [`FlatLayout`] and its masked [`FlatView`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{Coords1d, CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::space::coords::Coords;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
 
 /// A masked flat row-major scan over a [`Tile`].
-pub(crate) type FlatView<'a, T> = Masked<'a, T, Coords1d>;
+pub type FlatView<'a, T> = Masked<'a, T, Coords1d>;
 /// The mutable twin of [`FlatView`].
-pub(crate) type FlatViewMut<'a, T> = MaskedMut<'a, T, Coords1d>;
+pub type FlatViewMut<'a, T> = MaskedMut<'a, T, Coords1d>;
 
 /// Maps a flat row-major index to an N-D coordinate over `shape` ([`unravel`]).
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct FlatLayout {
+pub struct FlatLayout {
+    /// The extent the index unravels over, one per dimension, read by position.
     shape: Coords<u32>,
 }
 
 #[cube]
 impl FlatLayout {
-    pub(crate) fn new(shape: Coords<u32>) -> Self {
+    pub fn new(shape: Coords<u32>) -> Self {
         FlatLayout { shape }
     }
 }
@@ -51,19 +56,18 @@ impl Layout for FlatLayout {
 }
 
 #[cube]
-impl Tile {
-    /// A flat row-major view over `Vector<T, W>` lines of the tile's window, masking the overhang.
-    /// A packed store is refused.
-    pub fn flat<T: Numeric, W: Size>(&self) -> FlatView<'_, Vector<T, W>> {
-        let g = self.mem("flat");
-        if comptime!(!g.store.packing.as_stored()) {
-            panic!("Tile::flat: a packed tile unpacks under Tile::copy_from or Tile::decoded")
-        }
-        g.flat::<T, W>()
+pub fn flat<T: Numeric, W: Size>(this: &Tile) -> FlatView<'_, Vector<T, W>> {
+    let scaled = this.carried_scales().scaled();
+    if comptime!(scaled) {
+        panic!(
+            "Tile::flat: these values carry scales a flat view would read without; take them \
+             out (`Tile::factor`) and apply them where the values are summed, or decode them \
+             (`Tile::decoded`)"
+        )
     }
-
-    /// The mutable twin of [`flat`](Tile::flat).
-    pub fn flat_mut<T: Numeric, W: Size>(&mut self) -> FlatViewMut<'_, Vector<T, W>> {
-        self.mem_mut("flat_mut").flat_mut::<T, W>()
+    let g = this.mem("flat");
+    if comptime!(!g.store().packing().as_stored()) {
+        panic!("Tile::flat: a packed tile unpacks under Tile::copy_from or Tile::decoded")
     }
+    g.flat::<T, W>()
 }

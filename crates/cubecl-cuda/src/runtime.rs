@@ -1,6 +1,10 @@
 use crate::{
     compiler::{CudaBackend, CudaCompilationOptions},
-    compute::{CudaServer, communication::Nccl, context::CudaContext},
+    compute::{
+        CudaServer,
+        communication::Nccl,
+        context::{CudaContext, RetainedContext},
+    },
     device::CudaDevice,
 };
 use cubecl_common::{
@@ -14,10 +18,10 @@ use cubecl_core::{
     cmma::{LdMatrixForm, MatrixLayout, StMatrixForm},
     device::{DeviceId, ServerUtilitiesHandle},
     ir::{
-        ComplexKind, ContiguousElements, DeviceIdentity, DeviceProperties, ElemType, FloatKind,
-        HardwareProperties, MemoryDeviceProperties, MmaProperties, OpaqueType, PciVendor,
-        PhysicalDevice, TargetProperties, Type, VectorSize,
-        features::{AtomicUsage, ComplexUsage, Plane, Tma, TypeUsage},
+        ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
+        MemoryDeviceProperties, MmaLanes, MmaProperties, OpaqueType, PciVendor, PhysicalDevice,
+        TargetProperties, Type, VectorSize,
+        features::{AtomicUsage, CmmaAccumulatorCast, ComplexUsage, Plane, Tma, TypeUsage},
         nvidia::SmArch,
     },
     server::ServerUtilities,
@@ -27,7 +31,7 @@ use cubecl_cpp::{
     cuda::{
         self,
         arch::{CudaArchitecture, CudaToolkitVersion},
-        mma::{CudaCmmaCompiler, manual::contiguous_elements_cuda},
+        mma::CudaCmmaCompiler,
     },
     register_supported_types,
     shared::{
@@ -46,6 +50,7 @@ use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
     logging::ServerLogger,
     runtime::{DeviceDescription, DeviceKind, Runtime},
+    server::DeviceTransport,
 };
 #[cfg(windows)]
 use cudarc::driver::sys::cuDeviceGetLuid;
@@ -117,13 +122,13 @@ impl DeviceService for CudaServer {
         let supported_scaled_mma_combinations =
             cuda::supported_scaled_mma_combinations(&arch, CudaToolkitVersion(CUDA_VERSION));
 
-        // SAFETY: `device_ptr` is a valid CUDA device. `primary_ctx::retain` returns the
-        // primary context which is then set as current for the calling thread.
-        let ctx = unsafe {
-            let ctx = cudarc::driver::result::primary_ctx::retain(device_ptr).unwrap();
-            cudarc::driver::result::ctx::set_current(ctx).unwrap();
-            ctx
-        };
+        let retained = Arc::new(
+            RetainedContext::retain(device_ptr)
+                .expect("the device's primary context should retain"),
+        );
+        // SAFETY: `retained` keeps the context alive for as long as it is current here.
+        unsafe { cudarc::driver::result::ctx::set_current(retained.context()) }
+            .expect("the primary context should become current");
 
         // SAFETY: `device_ptr` is valid. `cuDeviceTotalMem_v2` writes the total device memory
         // into the `MaybeUninit`, making `assume_init()` valid on the success asserted below.
@@ -135,8 +140,11 @@ impl DeviceService for CudaServer {
                 .expect("the memory pools are sized against the device's capacity");
             bytes.assume_init() as u64
         };
+        // Pages are a quarter of the device by policy; `cuMemAlloc` itself
+        // serves a single buffer up to the whole device.
         let mem_properties = MemoryDeviceProperties::new(max_memory / 4, mem_alignment as u64)
-            .with_max_memory(max_memory);
+            .with_max_memory(max_memory)
+            .with_max_allocation_size(max_memory);
 
         let mut comp_opts = CompilationOptions {
             supports_features: CppSupportedFeatures {
@@ -189,6 +197,7 @@ impl DeviceService for CudaServer {
             HardwareProperties {
                 load_width: 128,
                 vector_register_count: None,
+                max_unit_register_count: Some(max_unit_register_count(arch_version)),
                 plane_size_min: warp_size,
                 plane_size_max: warp_size,
                 max_bindings: crate::device::CUDA_MAX_BINDINGS,
@@ -204,6 +213,7 @@ impl DeviceService for CudaServer {
                     Some(8)
                 },
                 num_cpu_cores: None,
+                num_cpu_physical_cores: None,
                 last_level_cache_size,
                 max_vector_size: VectorSize::MAX,
                 cube_mma_reserved_shared_memory: 0,
@@ -227,6 +237,13 @@ impl DeviceService for CudaServer {
             },
         );
         register_supported_types(&mut device_props);
+        // SAFETY: as above, read-only queries of a valid device.
+        device_props.features.host_memory_import = unsafe {
+            use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};
+            let supports = |attribute| get_attribute(device_ptr, attribute).is_ok_and(|on| on != 0);
+            supports(CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY)
+                && supports(CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED)
+        };
         for kind in [ComplexKind::C32, ComplexKind::C64] {
             let ty = ElemType::Complex(kind);
             device_props.register_type_usage(ty, TypeUsage::Conversion | TypeUsage::Buffer);
@@ -234,6 +251,13 @@ impl DeviceService for CudaServer {
                 ty,
                 ComplexUsage::Core | ComplexUsage::Compare | ComplexUsage::Math,
             );
+        }
+        // A 16-bit float's atomic load and store are plain volatile accesses, which every arch
+        // has; its exchange is not, since `atomicExch` has no 16-bit overload.
+        for kind in [FloatKind::F16, FloatKind::BF16] {
+            let ty = Type::atomic(ElemType::Float(kind));
+            device_props.register_atomic_type_usage(ty, AtomicUsage::LoadStore);
+            device_props.register_shared_atomic_type_usage(ty, AtomicUsage::LoadStore);
         }
         // Shared memory takes the scalar atomics: PTX's vector atomics (`.v2`, `.v4`, `.v8`)
         // address global memory only.
@@ -265,6 +289,7 @@ impl DeviceService for CudaServer {
             comp_opts.supports_features.grid_constants = true;
         }
 
+        device_props.features.matmul.cmma_accumulator_cast = cmma_accumulator_cast(arch_version);
         if arch_version >= 75 {
             device_props
                 .features
@@ -395,10 +420,6 @@ impl DeviceService for CudaServer {
                 ElemType::Float(FloatKind::E3M2),
                 TypeUsage::Conversion | TypeUsage::Buffer,
             );
-            device_props.register_type_usage(
-                ElemType::Float(FloatKind::UE8M0),
-                TypeUsage::Conversion | TypeUsage::Buffer,
-            );
 
             if CUDA_VERSION >= 12080 {
                 device_props.features.tma.insert(Tma::SwizzleAtomicity);
@@ -454,7 +475,7 @@ impl DeviceService for CudaServer {
         let cuda_ctx = CudaContext::new(
             comp_opts,
             device_props.clone(),
-            ctx,
+            retained,
             arch,
             backend,
             comm_stream,
@@ -470,14 +491,16 @@ impl DeviceService for CudaServer {
             logger,
             policy,
         );
-        utilities.device_transport = Nccl::new(arch_version)
-            .map(|nccl| nccl.transport(utilities.properties.features.types.elem.keys().copied()));
+        utilities.device_transport = DeviceTransport::configured(|| {
+            Nccl::new(arch_version).map(|nccl| {
+                nccl.transport(utilities.properties.features.types.elem.keys().copied())
+            })
+        });
 
         CudaServer::new(
             cuda_ctx,
             mem_properties,
             options.memory_config,
-            mem_alignment,
             device_id,
             utilities,
             captures,
@@ -486,6 +509,18 @@ impl DeviceService for CudaServer {
 
     fn utilities(&self) -> ServerUtilitiesHandle {
         self.utilities() as ServerUtilitiesHandle
+    }
+}
+
+fn max_unit_register_count(arch_version: u32) -> u32 {
+    if arch_version >= 35 { 255 } else { 63 }
+}
+
+fn cmma_accumulator_cast(arch_version: u32) -> CmmaAccumulatorCast {
+    if arch_version < 75 {
+        CmmaAccumulatorCast::DistinctLayouts
+    } else {
+        CmmaAccumulatorCast::InPlace
     }
 }
 
@@ -512,14 +547,12 @@ impl Runtime for CudaRuntime {
         TargetProperties {
             mma: MmaProperties {
                 register_size_bits: 32,
-                const_plane_size: 32,
+                const_plane_lane_count: 32,
                 register_layout_a: MatrixLayout::RowMajor,
                 register_layout_b: MatrixLayout::ColMajor,
                 register_layout_acc: MatrixLayout::RowMajor,
-                register_duplication_a: 1,
-                register_duplication_b: 1,
-                register_duplication_acc: 1,
-                contiguous_elements: ContiguousElements::new(contiguous_elements_cuda),
+                lanes: MmaLanes::MmaSync,
+                ..MmaProperties::default()
             },
         }
     }

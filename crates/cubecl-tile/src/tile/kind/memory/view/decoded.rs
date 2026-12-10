@@ -1,15 +1,19 @@
 //! The decoding read: a tile's window served into registers a line at a time, each line decoded
 //! as [`dequantize_from`](Tile::dequantize_from) writes it ([`Tile::decoded`]).
 
+use crate::tile::kind::memory::base::Guard;
 use std::marker::PhantomData;
 
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::operand::packing::Packing;
+use crate::space::coords::Coords;
+use crate::tile::base::Tile;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 /// The lines of a tile's window at `O`, `W` values a line, each read decoded ([`Tile::decoded`]).
 ///
-/// A line is named by its row, the window's lines grouped by every axis but the innermost and
+/// A line is named by its row, the window's lines grouped by every dimension but the innermost and
 /// counted row-major, and its place in the row. Every line of a row shares the row's address and
 /// scale, so a reader taking several lines of one row computes them once.
 #[derive(CubeType, Clone)]
@@ -33,7 +37,7 @@ impl<O: Float, W: Size> Decoded<O, W> {
     /// # Panics
     ///
     /// As the kernel expands, on a window with a [`Boundary::Clamp`](crate::kind::Boundary::Clamp)
-    /// axis, whose reads must be clamped.
+    /// dimension, whose reads must be clamped, or one walked backward, whose reads must be checked.
     pub fn read_unchecked(&self, row: usize, line: usize) -> Vector<O, W> {
         let provable = self.window.guard_provable();
         comptime!(assert!(
@@ -42,7 +46,10 @@ impl<O: Float, W: Size> Decoded<O, W> {
         ));
         self.read_under(row, line, comptime!(Guard::Proved))
     }
+}
 
+#[cube]
+impl<O: Float, W: Size> Decoded<O, W> {
     fn read_under(&self, row: usize, line: usize, #[comptime] guard: Guard) -> Vector<O, W> {
         let packing = self.window.packing();
         match comptime!(packing) {
@@ -55,30 +62,15 @@ impl<O: Float, W: Size> Decoded<O, W> {
 }
 
 #[cube]
-impl Tile {
-    /// This tile's window read into registers a line at a time, `W` values a line, each served
-    /// at `O` decoded as [`dequantize_from`](Tile::dequantize_from) writes it: its fields
-    /// unpacked, looked up in the table they index, under the scales they carry. What a unit
-    /// reading the lines it needs straight out of memory takes, with no stage to decode into.
-    ///
-    /// Plain values under no scale read as [`flat`](Tile::flat) reads them. Packed values are read
-    /// a word a load, so they are bound one word wide; a line takes the words it spans, or the
-    /// fields it needs of one, and their scale, which must not vary along the line.
-    ///
-    /// # Panics
-    ///
-    /// As the kernel expands: plain values under scales, which only a copy decodes; packed ones
-    /// bound wider than a word, or whose scales vary along a line.
-    pub fn decoded<O: Float, W: Size>(&self) -> Decoded<O, W> {
-        let (packing, scaled) = (self.packing(), self.factor.scaled());
-        comptime!(assert!(
-            !packing.as_stored() || !scaled,
-            "Tile::decoded: plain values under scales are decoded by a copy (`dequantize_from`)"
-        ));
-        Decoded::<O, W> {
-            window: self.clone(),
-            line: PhantomData,
-        }
+pub fn decoded<O: Float, W: Size>(this: &Tile) -> Decoded<O, W> {
+    let (packing, scaled) = (this.packing(), this.carried_scales().scaled());
+    comptime!(assert!(
+        !packing.as_stored() || !scaled,
+        "Tile::decoded: plain values under scales are decoded by a copy (`dequantize_from`)"
+    ));
+    Decoded::<O, W> {
+        window: this.clone(),
+        line: PhantomData,
     }
 }
 
@@ -90,7 +82,7 @@ fn read_plain_line<O: Float, W: Size>(
     line: usize,
     #[comptime] guard: Guard,
 ) -> Vector<O, W> {
-    let space = comptime!(window.place.space.clone());
+    let space = comptime!(window.placement().space.clone());
     let lines = space.extent_at(space.rank() - 1) / W::value();
     let values = window.flat::<O, W>();
     match guard {
@@ -101,8 +93,8 @@ fn read_plain_line<O: Float, W: Size>(
 
 /// The `line`-th line of row `row` of a packed `window`, `W` values from the row's start: the
 /// words it spans, or the fields it needs of one, each field looked up in the table it indexes
-/// where it has one, and the line multiplied by its scale in `f32`, rounded to `O` once. Its
-/// words are read under `guard`.
+/// where it has one, and the line under its scale as registers take it
+/// ([`DecodeSite::Registers`]). Its words are read under `guard`.
 #[cube]
 fn read_packed_line<O: Float, W: Size>(
     window: &Tile,
@@ -110,9 +102,9 @@ fn read_packed_line<O: Float, W: Size>(
     line: usize,
     #[comptime] guard: Guard,
 ) -> Vector<O, W> {
-    let space = comptime!(window.place.space.clone());
+    let space = comptime!(window.placement().space.clone());
     let rank = space.rank();
-    let along = space.axis_at(rank - 1);
+    let along = space.dimension_at(rank - 1);
     let packing = window.packing();
     let field = comptime!(match packing {
         Packing::Packed { field } => field,
@@ -128,7 +120,7 @@ fn read_packed_line<O: Float, W: Size>(
          {:?}. Bind it one word wide",
         load.extents()
     ));
-    let varies = window.factor.varies_along(comptime!(along));
+    let varies = window.carried_scales().varies_along(comptime!(along));
     comptime!(assert!(
         width == 1 || !varies,
         "Tile::decoded: a {width}-wide line runs along {along:?}, which the scales vary along, so \
@@ -139,55 +131,136 @@ fn read_packed_line<O: Float, W: Size>(
     let words_per_line = comptime!(width / fields);
     let size!(NF) = fields;
     let mem = window.mem("Tile::decoded");
-    let looks_up = mem.codebook.present();
-    let scaled = window.factor.scaled();
+    let decoder = Decoder::new(packing, comptime!(DecodeSite::Registers));
+    let scaled = window.carried_scales().scaled();
     let words = window.nd_words::<Const<1>>(guard);
-    // The row's coordinates, every axis but the innermost; then where the line starts along it.
+    // The row's coordinates, every dimension but the innermost; then where the line starts along
+    // it.
     let rows = Coords::constant(comptime!(
         (0..rank - 1)
             .map(|p| space.extent_at(p))
             .collect::<Vec<_>>()
     ));
     let mut first = rows.unravel(row as u32);
-    let along_first = (line * width) as u32;
-    first.push(along_first);
-    // Where the line starts in its word: zero where it spans whole words.
-    let shift = (along_first % comptime!(per_word as u32)) * bits;
+    let start = line_start(line, width, comptime!(per_word as u32), bits);
+    first.push(start.along);
 
     let mut values = Vector::<f32, W>::empty();
     #[unroll]
     for w in 0..words_per_line {
-        let mut at = Coords::<u32>::new();
+        let at = word_coords(&first, w, per_word, rank);
+        let word = words.read(load.index(&at, &space)).extract(0usize);
+        let word =
+            Vector::<u32, Const<1>>::new(word_fields(word, start.shift_bits, fields, per_word));
+        let fields_of_word = mem
+            .codebook()
+            .entries(decoder.decode::<f32, u32, Const<1>, NF>(word, 0usize));
         #[unroll]
-        for p in 0..rank {
-            if p == rank - 1 {
-                at.push(first.at(p) + comptime!((w * per_word) as u32));
-            } else {
-                at.push(first.at(p));
-            }
-        }
-        let mut word = words.read(load.index(&at, &space)).extract(0usize);
-        if fields < per_word {
-            word >>= shift;
-        }
-        let word = Vector::<u32, Const<1>>::new(word);
-        if comptime!(looks_up) {
-            let indices = unpack_line::<u32, Const<1>, NF>(word, comptime!(field));
-            #[unroll]
-            for j in 0..fields {
-                values.insert(w * fields + j, mem.codebook.entry(indices.extract(j)));
-            }
-        } else {
-            let fields_of_word = unpack_line::<f32, Const<1>, NF>(word, comptime!(field));
-            #[unroll]
-            for j in 0..fields {
-                values.insert(w * fields + j, fields_of_word.extract(j));
-            }
+        for j in 0..fields {
+            values.insert(w * fields + j, fields_of_word.extract(j));
         }
     }
     if comptime!(scaled) {
-        let scale = window.factor.at_coords(&first, space.clone(), guard);
-        values *= Vector::<f32, W>::cast_from(scale);
+        decoder.scaled::<f32, O, W>(
+            values,
+            window
+                .carried_scales()
+                .at_coords(&first, space.clone(), guard),
+        )
+    } else {
+        Vector::<O, W>::cast_from(values)
     }
-    Vector::<O, W>::cast_from(values)
+}
+
+/// Where a line starts along the innermost dimension of a window, and where inside its word.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineStart {
+    /// The position of the line's first value along the innermost dimension.
+    pub along: u32,
+    /// The bits the line's first value lies up its word: zero where the line spans whole words.
+    pub shift_bits: u32,
+}
+
+/// Where the `line`-th line of a row starts, `width` values a line, in words of `per_word` fields
+/// of `bits` bits.
+#[cube(harness)]
+fn line_start(
+    line: usize,
+    #[comptime] width: usize,
+    #[comptime] per_word: u32,
+    #[comptime] bits: u32,
+) -> LineStart {
+    let along = (line * width) as u32;
+    LineStart {
+        along,
+        shift_bits: (along % per_word) * bits,
+    }
+}
+
+/// Where word `w` of a line starting at `first` lies: `first` moved `w` words along the innermost
+/// of its `rank` dimensions.
+#[cube]
+fn word_coords(
+    first: &Coords<u32>,
+    #[comptime] w: usize,
+    #[comptime] per_word: usize,
+    #[comptime] rank: usize,
+) -> Coords<u32> {
+    let mut at = Coords::<u32>::new();
+    #[unroll]
+    for p in 0..rank {
+        if p == rank - 1 {
+            at.push(first.at(p) + comptime!((w * per_word) as u32));
+        } else {
+            at.push(first.at(p));
+        }
+    }
+    at
+}
+
+/// `word` with the fields a line needs moved down to its low bits: shifted by `shift` where the
+/// line sits inside one word, as it lies where it spans whole words.
+#[cube]
+fn word_fields(
+    word: u32,
+    shift: u32,
+    #[comptime] fields: usize,
+    #[comptime] per_word: usize,
+) -> u32 {
+    if fields < per_word {
+        word >> shift
+    } else {
+        word
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    /// A line narrower than a word sits up the word by the bits of the fields before it.
+    #[test]
+    fn a_line_inside_a_word_sits_up_it() {
+        // Lines of two 4-bit fields, eight to a word: line 3 starts at field 6.
+        let start = line_start::harness::<TestRuntime>(3, 2, 8, 4);
+        let want = LineStart {
+            along: 6,
+            shift_bits: 24,
+        };
+        assert_eq!(start, want);
+    }
+
+    /// A line of whole words starts at the bottom of its first word.
+    #[test]
+    fn a_line_of_whole_words_starts_at_a_words_bottom() {
+        // Lines of sixteen 4-bit fields, two words each: line 2 starts at field 32.
+        let start = line_start::harness::<TestRuntime>(2, 16, 8, 4);
+        let want = LineStart {
+            along: 32,
+            shift_bits: 0,
+        };
+        assert_eq!(start, want);
+    }
 }

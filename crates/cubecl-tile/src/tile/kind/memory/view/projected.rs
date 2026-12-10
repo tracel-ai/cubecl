@@ -1,6 +1,8 @@
 //! The gathered N-D read view over a [`Tile`](crate::Tile): [`ProjectionInKernel`] maps a logical
 //! coordinate to the physical one its window is boxed in, [`CompactionStep`] physical to physical.
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::{
@@ -8,10 +10,25 @@ use cubecl_std::tensor::{
     layout::{Coordinates, CoordsDyn, Layout, LayoutExpand},
 };
 
-use crate::*;
+use crate::layout::compaction::step::CompactionStep;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::in_kernel::{LineRead, ProjectionInKernel};
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::projection::walk_units::WalkUnits;
+use crate::operand::boundary::Boundary;
+use crate::operand::packing::Packing;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::kind::procedural::kind::Procedural;
 
 /// Any [`Layout`] from a coordinate onto the window's `CoordsDyn`, cloneable in both worlds.
-pub(crate) trait LogicalLayout:
+pub trait LogicalLayout:
     Layout<SourceCoordinates = CoordsDyn> + Clone + 'static + CubeType<ExpandType: Clone>
 {
 }
@@ -22,24 +39,21 @@ impl<L> LogicalLayout for L where
 }
 
 /// [`LogicalLayout`] answering a particular coordinate `C`, for the readers that name one.
-pub(crate) trait TileLayout<C: Coordinates>:
-    LogicalLayout + Layout<Coordinates = C>
-{
-}
+pub trait TileLayout<C: Coordinates>: LogicalLayout + Layout<Coordinates = C> {}
 
 impl<C: Coordinates, L> TileLayout<C> for L where L: LogicalLayout + Layout<Coordinates = C> {}
 
 /// Any [`LogicalLayout`] with an operand's [`Projection`] applied under it.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct Projected<L: LogicalLayout> {
+pub struct Projected<L: LogicalLayout> {
     inner: L,
     projection: ProjectionInKernel,
 }
 
 #[cube]
 impl<L: LogicalLayout> Projected<L> {
-    pub(crate) fn new(inner: L, projection: ProjectionInKernel) -> Self {
+    pub fn new(inner: L, projection: ProjectionInKernel) -> Self {
         Projected::<L> { inner, projection }
     }
 }
@@ -70,80 +84,116 @@ impl<L: LogicalLayout> Layout for Projected<L> {
 }
 
 #[cube]
-impl Tile {
-    /// The whole logical box as a writable N-D view; refused where a write would alias.
-    pub(crate) fn nd_mut<T: Numeric, W: Size>(&mut self) -> MaskedMut<'_, Vector<T, W>, CoordsDyn> {
-        let space = comptime!(self.place.space.clone());
-        let g = self.mem_mut("nd_mut");
-        comptime!(assert!(
-            g.projection.composition() != Composition::Overlapping,
-            "Tile::nd_mut: an overlapping operand aliases under a write"
-        ));
-        let layout = g.axis_projection(&space);
-        g.masked_mut::<T, W, CoordsDyn, ProjectionInKernel>(layout)
-    }
+pub fn nd_mut<T: Numeric, W: Size>(this: &mut Tile) -> MaskedMut<'_, Vector<T, W>, CoordsDyn> {
+    let space = comptime!(this.placement().space.clone());
+    let g = this.mem_mut("nd_mut");
+    comptime!(assert!(
+        g.projection().composition() != Composition::Overlapping,
+        "Tile::nd_mut: an overlapping operand aliases under a write"
+    ));
+    let layout = g.dimension_projection(&space);
+    g.masked_mut::<T, W, CoordsDyn, ProjectionInKernel>(layout)
+}
 
-    /// The whole logical box, unpacked if packed, under the guard the reader states.
-    /// Claim [`Guard::Proved`] only where [`guard_provable`](Tile::guard_provable) allows.
-    pub(crate) fn nd_packed<T: Numeric, W: Size>(
-        &self,
-        #[comptime] guard: Guard,
-    ) -> Masked<'_, Vector<T, W>, CoordsDyn> {
-        match &self.kind {
-            TileKind::Memory(g) => {
-                let layout = g.axis_projection(&self.place.space);
-                g.packed::<T, W, CoordsDyn, ProjectionInKernel>(layout, guard)
-            }
-            TileKind::Procedural(data) => procedural_nd::<T, W>(data, &self.place.space, guard),
-            TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
-                panic!("Tile::nd: a plane tile has no memory view")
-            }
-            TileKind::TmaGmem(_) => panic!("Tile::nd: a tma source has no element view"),
-            TileKind::Lines(_) => {
-                panic!("Tile::nd: the plane's units are read at a coordinate (`scale_at`)")
-            }
+#[cube]
+pub fn nd_packed<T: Numeric, W: Size>(
+    this: &Tile,
+    #[comptime] guard: Guard,
+) -> Masked<'_, Vector<T, W>, CoordsDyn> {
+    match &this.kind() {
+        TileKind::Memory(g) => g.packed::<T, W, CoordsDyn, ProjectionInKernel>(
+            g.dimension_projection(&this.placement().space),
+            guard,
+        ),
+        TileKind::Procedural(data) => procedural_nd::<T, W>(data, &this.placement().space, guard),
+        TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => {
+            panic!("Tile::nd: a plane tile has no memory view")
+        }
+        TileKind::TmaGmem(_) => panic!("Tile::nd: a tma source has no element view"),
+        TileKind::Lines(_) => {
+            panic!("Tile::nd: the plane's units are read at a coordinate (`scale_at`)")
         }
     }
+}
 
-    /// The raw words a packed tile holds, one coordinate per axis of its [`Space`](crate::Space).
-    pub(crate) fn nd_words<WP: Size>(
-        &self,
-        #[comptime] guard: Guard,
-    ) -> Masked<'_, Vector<u32, WP>, CoordsDyn> {
-        let g = self.mem("nd_words");
-        let layout = g.axis_projection(&self.place.space);
-        g.nd_words::<WP>(layout, guard)
-    }
+#[cube]
+pub fn nd_words<WP: Size>(
+    this: &Tile,
+    #[comptime] guard: Guard,
+) -> Masked<'_, Vector<u32, WP>, CoordsDyn> {
+    let g = this.mem("nd_words");
+    let layout = g.dimension_projection(&this.placement().space);
+    g.nd_words::<WP>(layout, guard)
+}
 
-    /// The mutable twin of [`nd_words`](Tile::nd_words); refused where a write would alias.
-    pub(crate) fn nd_words_mut<WP: Size>(&mut self) -> MaskedMut<'_, Vector<u32, WP>, CoordsDyn> {
-        let space = comptime!(self.place.space.clone());
-        let g = self.mem_mut("nd_words_mut");
-        comptime!(assert!(
-            g.projection.composition() != Composition::Overlapping,
-            "Tile::nd_words_mut: an overlapping operand aliases under a write"
-        ));
-        let layout = g.axis_projection(&space);
-        g.nd_words_mut::<WP>(layout)
-    }
+#[cube]
+pub fn nd_words_as<I: Numeric, WP: Size>(
+    this: &Tile,
+    #[comptime] guard: Guard,
+) -> Masked<'_, Vector<I, WP>, CoordsDyn> {
+    let g = this.mem("nd_words_as");
+    let layout = g.dimension_projection(&this.placement().space);
+    g.nd_words_as::<I, WP>(layout, guard)
+}
 
-    /// Whether [`Guard::Proved`] is sound here: false on a [`Boundary::Clamp`] axis, and where a
-    /// backward coefficient puts the box's extremes off its two logical corners.
-    pub(crate) fn guard_provable(&self) -> comptime_type!(bool) {
-        match &self.kind {
-            TileKind::Memory(data) => {
-                comptime!(
-                    !data.window.boundaries.contains(&Some(Boundary::Clamp))
-                        && !data.projection.has_negative_scale()
-                )
-            }
-            TileKind::PlaneTile(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => comptime!(true),
+#[cube]
+pub fn nd_words_mut<WP: Size>(this: &mut Tile) -> MaskedMut<'_, Vector<u32, WP>, CoordsDyn> {
+    let space = comptime!(this.placement().space.clone());
+    let g = this.mem_mut("nd_words_mut");
+    comptime!(assert!(
+        g.projection().composition() != Composition::Overlapping,
+        "Tile::nd_words_mut: an overlapping operand aliases under a write"
+    ));
+    let layout = g.dimension_projection(&space);
+    g.nd_words_mut::<WP>(layout)
+}
+
+#[cube]
+pub fn guard_provable(this: &Tile) -> comptime_type!(bool) {
+    match &this.kind() {
+        TileKind::Memory(data) => {
+            comptime!(
+                !data.window().boundaries.contains(&Some(Boundary::Clamp))
+                    && !data.projection().has_negative_scale()
+                    && data.projection().digit_dimensions().is_empty()
+            )
         }
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(true),
     }
+}
+
+#[cube]
+pub fn run_anchorable(this: &Tile, #[comptime] walk: &WalkUnits) -> comptime_type!(bool) {
+    let space = comptime!(this.placement().space.clone());
+    match &this.kind() {
+        TileKind::Memory(data) => memory_run_anchorable(data, &space, walk),
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(false),
+    }
+}
+
+/// [`run_anchorable`] of a memory operand over `space`.
+#[cube]
+fn memory_run_anchorable(
+    data: &Memory,
+    #[comptime] space: &Space,
+    #[comptime] walk: &WalkUnits,
+) -> comptime_type!(bool) {
+    let load = data.vector_tile(space);
+    comptime!(
+        matches!(data.store().packing(), Packing::Plain)
+            && !data.window().boundaries.contains(&Some(Boundary::Clamp))
+            && data
+                .projection()
+                .run_bounded_by_ends(walk, LineRead::of(space, load.values()))
+    )
 }
 
 /// A procedural tile's whole box as an N-D view, evaluated at the coordinate.
@@ -153,7 +203,7 @@ fn procedural_nd<'a, T: Numeric, W: Size>(
     #[comptime] space: &Space,
     #[comptime] guard: Guard,
 ) -> Masked<'a, Vector<T, W>, CoordsDyn> {
-    let layout = axis_projection(
+    let layout = dimension_projection(
         space,
         &comptime!(Projection::direct_over(space)),
         RuntimeMap::integral(space.rank()),
@@ -161,13 +211,13 @@ fn procedural_nd<'a, T: Numeric, W: Size>(
     );
     Masked::new(
         View::<Vector<T, W>, CoordsDyn>::new::<&Procedural, CoordsDyn>(data, layout),
-        comptime!(guard.checks() && data.bounds_check),
+        comptime!(guard.checks() && data.bounds_check()),
     )
 }
 
 /// A gathered operand split into the map evaluated once per run and the physical view it addresses.
 #[derive(CubeType)]
-pub(crate) struct Gathered<'a, T: Numeric, W: Size> {
+pub struct Gathered<'a, T: Numeric, W: Size> {
     pub map: ProjectionInKernel,
     pub view: Masked<'a, Vector<T, W>, CoordsDyn>,
     #[cube(comptime)]
@@ -186,40 +236,38 @@ impl<'a, T: Numeric, W: Size> Gathered<'a, T, W> {
 }
 
 #[cube]
-impl Tile {
-    /// The map, physical read surface and physical rank to step a gathered operand by hand.
-    pub(crate) fn nd_split<T: Numeric, W: Size>(&self) -> Gathered<'_, T, W> {
-        let space = comptime!(self.place.space.clone());
-        match &self.kind {
-            TileKind::Memory(g) => Gathered::new(
-                g.axis_projection(&space),
-                // A caller that evaluated the map derived its coordinates itself, so both guards stay on.
-                g.packed::<T, W, CoordsDyn, CompactionStep>(
-                    g.physical_box(),
-                    comptime!(Guard::Checked),
-                ),
-                comptime!(g.projection.physical_rank()),
+pub fn nd_split<T: Numeric, W: Size>(this: &Tile) -> Gathered<'_, T, W> {
+    let space = comptime!(this.placement().space.clone());
+    match &this.kind() {
+        TileKind::Memory(g) => Gathered::new(
+            g.dimension_projection(&space),
+            // A caller that evaluated the map derived its coordinates itself, so both guards
+            // stay on.
+            g.packed::<T, W, CoordsDyn, CompactionStep>(
+                g.physical_box(),
+                comptime!(Guard::Checked),
             ),
-            TileKind::Procedural(_) | TileKind::Lines(_) => Gathered::new(
-                axis_projection(
-                    &space,
-                    &comptime!(Projection::direct_over(&space)),
-                    RuntimeMap::integral(space.rank()),
-                    comptime!(1usize),
-                ),
-                self.nd_packed::<T, W>(comptime!(Guard::Checked)),
-                space.rank(),
+            comptime!(g.projection().physical_rank()),
+        ),
+        TileKind::Procedural(_) | TileKind::Lines(_) => Gathered::new(
+            dimension_projection(
+                &space,
+                &comptime!(Projection::direct_over(&space)),
+                RuntimeMap::integral(space.rank()),
+                comptime!(1usize),
             ),
-            TileKind::PlaneTile(_) | TileKind::PlanePartition(_) | TileKind::TmaGmem(_) => {
-                panic!("Tile::nd_split: this tile has no addressable N-D read surface")
-            }
+            this.nd_packed::<T, W>(comptime!(Guard::Checked)),
+            space.rank(),
+        ),
+        TileKind::PlaneTile(_) | TileKind::PlanePartition(_) | TileKind::TmaGmem(_) => {
+            panic!("Tile::nd_split: this tile has no addressable N-D read surface")
         }
     }
 }
 
-/// The tile's per-axis extents paired with its operand's mapping; the innermost is in lines.
+/// The tile's per-dimension extents paired with its operand's mapping; the innermost is in lines.
 #[cube]
-pub(crate) fn axis_projection(
+pub fn dimension_projection(
     #[comptime] space: &Space,
     #[comptime] projection: &Projection,
     map: RuntimeMap,
@@ -232,12 +280,7 @@ pub(crate) fn axis_projection(
 }
 
 /// The extents of `space` in `from..to`, the innermost rounded up to a line count.
-pub(crate) fn line_extents(
-    space: &Space,
-    vector_size: usize,
-    from: usize,
-    to: usize,
-) -> Vec<usize> {
+pub fn line_extents(space: &Space, vector_size: usize, from: usize, to: usize) -> Vec<usize> {
     let last = space.rank() - 1;
     (from..to)
         .map(|p| {

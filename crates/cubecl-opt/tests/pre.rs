@@ -1,6 +1,6 @@
 use cubecl_ir::{
     CanMaterialize, HasSideEffects, NoSideEffects,
-    dialect::memory::AddressSpaceAttr,
+    dialect::memory::MemoryScopeAttr,
     interfaces::{
         Deterministic,
         side_effects::{MemoryEffect, MemoryEffectsOp},
@@ -951,10 +951,10 @@ fn pre_loop_speculation_depends_on_bound_uniformity() -> Result<()> {
 
 #[pliron_op(
     name = "pre.test_read",
-    format = "attr($read_address_space, $AddressSpaceAttr) `:` type($0)",
+    format = "attr($read_address_space, $MemoryScopeAttr) `:` type($0)",
     interfaces = [NOpdsInterface<0>, OneResultInterface, NRegionsInterface<0>],
     verifier = "succ",
-    attributes = (read_address_space: AddressSpaceAttr)
+    attributes = (read_address_space: MemoryScopeAttr)
 )]
 #[op_interfaces(Deterministic)]
 #[op_traits(CanMaterialize, NoSideEffects)]
@@ -964,16 +964,16 @@ pub struct PreTestRead;
 impl MemoryEffectsOp for PreTestRead {
     fn memory_effects(&self, ctx: &Context) -> Vec<MemoryEffect> {
         let space = self.get_attr_read_address_space(ctx).unwrap().0;
-        vec![MemoryEffect::ReadAllInSpace(space)]
+        vec![MemoryEffect::Read(space.into())]
     }
 }
 
 #[pliron_op(
     name = "pre.test_write",
-    format = "attr($write_address_space, $AddressSpaceAttr)",
+    format = "attr($write_address_space, $MemoryScopeAttr)",
     interfaces = [NOpdsInterface<0>, NResultsInterface<0>, NRegionsInterface<0>],
     verifier = "succ",
-    attributes = (write_address_space: AddressSpaceAttr)
+    attributes = (write_address_space: MemoryScopeAttr)
 )]
 #[op_traits(HasSideEffects)]
 pub struct PreTestWrite;
@@ -982,7 +982,7 @@ pub struct PreTestWrite;
 impl MemoryEffectsOp for PreTestWrite {
     fn memory_effects(&self, ctx: &Context) -> Vec<MemoryEffect> {
         let space = self.get_attr_write_address_space(ctx).unwrap().0;
-        vec![MemoryEffect::WriteAllInSpace(space)]
+        vec![MemoryEffect::Write(space.into())]
     }
 }
 
@@ -1053,6 +1053,65 @@ fn pre_aliasing_write_preserves_reads_and_dependents() -> Result<()> {
             find_single_op(ctx, op, "branch.return").operand(ctx, 0),
             sums[1].result(ctx),
         );
+    })
+}
+
+#[test]
+fn pre_speculates_an_expression_only_with_its_operands() -> Result<()> {
+    // `index_again` equals `index` but uses a division computed after the inner branch, which
+    // makes `index` not speculatable above the outer branch. `offset` uses `index`, so it must
+    // not be hoisted there either, where `index` would have no leader.
+    let input = r#"
+  builtin.module @module {
+    ^module_block():
+    builtin.func @f: builtin.function <(
+        builtin.integer ui32, builtin.integer ui32
+    ) -> (builtin.integer ui32)>
+        [entry_point: cube.entrypoint_abi <cube_dim: (1, 1, 1)>] {
+      ^entry(a: builtin.integer ui32, b: builtin.integer ui32):
+        outer_cond = plane.elect () [] []: <() -> (cube.bool)>;
+        inner_cond = plane.elect () [] []: <() -> (cube.bool)>;
+        quotient = math.u_div (a, b) [] []:
+            <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+        result = scf.if outer_cond : builtin.integer ui32 then {
+          ^outer_then():
+            inner = scf.if inner_cond : builtin.integer ui32 then {
+              ^inner_then():
+                index = math.i_add (quotient, a) [] []:
+                    <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+                offset = math.i_mul (index, b) [] []:
+                    <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+                pre.black_box offset;
+                branch.yield (a)
+            } else {
+              ^inner_else():
+                branch.yield (a)
+            };
+            again = math.u_div (a, b) [] []:
+                <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+            index_again = math.i_add (again, a) [] []:
+                <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+            pre.black_box index_again;
+            branch.yield (inner)
+        } else {
+          ^outer_else():
+            branch.yield (a)
+        };
+        branch.return result
+    }
+  }
+    "#;
+
+    assert_sscm_result(input, IRStatus::Changed, |ctx, op| {
+        let quotient = find_single_op_in(ctx, op, "entry", "math.u_div").result(ctx);
+        let index = find_single_op_in(ctx, op, "outer_then", "math.i_add");
+        let offset = find_single_op_in(ctx, op, "outer_then", "math.i_mul");
+
+        assert_eq!(find_ops(ctx, op, "math.u_div").len(), 1);
+        assert_eq!(find_ops(ctx, op, "math.i_add").len(), 1);
+        assert_eq!(find_ops(ctx, op, "math.i_mul").len(), 1);
+        assert_eq!(index.operand(ctx, 0), quotient);
+        assert_eq!(offset.operand(ctx, 0), index.result(ctx));
     })
 }
 
@@ -1249,6 +1308,41 @@ fn pre_does_not_speculate_users_of_loop_results() -> Result<()> {
         let product = find_single_op_in(ctx, op, "entry", "math.i_mul");
 
         assert_eq!(product.operand(ctx, 0), loop_op.result(ctx));
+    })
+}
+
+#[test]
+fn pre_does_not_speculate_users_of_non_deterministic_results() -> Result<()> {
+    let input = r#"
+    builtin.func @f: builtin.function <(
+        cube.f32, builtin.integer ui32, cube.index
+    ) -> (cube.f32)> [] {
+      ^entry(a: cube.f32, mask: builtin.integer ui32, end: cube.index):
+        start = builtin.constant <cube.index 0> : cube.index;
+        step = builtin.constant <cube.index 1> : cube.index;
+
+        looped = scf.for start to end step step iter_args(a) {
+          ^body(iv: cube.index, acc: cube.f32):
+            next = cmp.f_max_nan (acc, a) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+            branch.yield (next)
+        };
+
+        shuffled = plane.shuffle_xor (a, mask) [] []:
+            <(cube.f32, builtin.integer ui32) -> (cube.f32)>;
+        max = cmp.f_max_nan (a, shuffled) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+        sum = math.f_add (max, looped) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+        branch.return sum
+    }
+    "#;
+
+    // `max` is anticipated above the loop only if `shuffled` is, and a shuffle is never moved:
+    // `max` stays below the shuffle it reads.
+    assert_sscm_result(input, IRStatus::Unchanged, |ctx, op| {
+        let shuffle = find_single_op_in(ctx, op, "entry", "plane.shuffle_xor");
+        let max = find_ops_in(ctx, op, "entry", "cmp.f_max_nan");
+
+        assert_eq!(max.len(), 1);
+        assert_eq!(max[0].operand(ctx, 1), shuffle.result(ctx));
     })
 }
 

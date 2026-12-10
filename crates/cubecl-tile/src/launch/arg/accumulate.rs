@@ -8,16 +8,25 @@ use cubecl_std::tensor::{
     ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, WriteOnly, WritesLines,
 };
 
-use crate::*;
+use crate::layout::storage::runtime_geometry::RuntimeGeometry;
+use crate::operand::storage::Write;
+use crate::space::partition::base::Partitioning;
+use crate::spec::base::TileSpec;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::global::GlobalOperand;
 
 /// An output several instances accumulate into, as a single launch argument, in lines of
-/// `width`. The buffer must arrive holding zero: the atomic only ever adds.
+/// `vector_value_count` values.
+///
+/// # Assumptions
+///
+/// The buffer arrives holding zero: the atomic only ever adds.
 #[derive(CubeType, CubeLaunch)]
 pub struct AccumulateArg<'a, E: Numeric> {
     pub tensor: &'a Tensor<Atomic<E>>,
     /// The width a line is added in: the buffer's own elements are scalar.
     #[cube(comptime)]
-    pub width: usize,
+    pub vector_value_count: usize,
     #[cube(comptime)]
     pub spec: TileSpec,
 }
@@ -25,18 +34,18 @@ pub struct AccumulateArg<'a, E: Numeric> {
 #[cube]
 impl<'a, E: Numeric> AccumulateArg<'a, E> {
     /// Serve the output as a [`Tile`] that accumulates into it in lines of its width.
-    pub fn tile(&self, partitioning: &Partitioning) -> Tile {
+    pub fn tile_mut(&mut self, partitioning: &Partitioning) -> Tile {
         let space = comptime!(partitioning.clone());
         // An atomic element is scalar, so these strides are already in scalars.
         let geometry = RuntimeGeometry::of_tensor::<Atomic<E>>(
             self.tensor,
-            comptime!(self.spec.projection.physical_rank()),
+            comptime!(self.spec.projection().physical_rank()),
         );
-        let sink = atomic_sink::<E>(self.tensor, comptime!(self.width));
+        let sink = atomic_sink::<E>(self.tensor, comptime!(self.vector_value_count));
         GlobalOperand::sink(
             sink,
             geometry,
-            comptime!(self.width),
+            comptime!(self.vector_value_count),
             space.space().clone(),
             comptime!(self.spec.clone()),
             Write::Accumulate,
@@ -56,12 +65,12 @@ fn atomic_sink<E: Numeric>(
 mod atomic_sink {
     use super::*;
 
-    pub(super) fn expand<E: Numeric>(
+    pub fn expand<E: Numeric>(
         _scope: &Scope,
         values: &<Tensor<Atomic<E>> as CubeType>::ExpandType,
         width: usize,
     ) -> ErasedTensorExpand<E, WriteOnly> {
-        ErasedTensorExpand::new(AtomicAccumulate::<E> {
+        ErasedTensorExpand::new(AtomicErasedTensorOperationsExpand::<E> {
             values: ExpandTypeClone::clone_unchecked(values),
             width,
         })
@@ -69,7 +78,7 @@ mod atomic_sink {
 }
 
 /// A write-only backing that accumulates into an `Atomic<E>` buffer in lines of `width`.
-struct AtomicAccumulate<E: Numeric> {
+struct AtomicErasedTensorOperationsExpand<E: Numeric> {
     values: <Tensor<Atomic<E>> as CubeType>::ExpandType,
     width: usize,
 }
@@ -78,7 +87,7 @@ struct AtomicAccumulate<E: Numeric> {
 // expands and read nowhere after.
 define_size!(Line);
 
-impl<E: Numeric> ErasedTensorOperationsExpand<E> for AtomicAccumulate<E> {
+impl<E: Numeric> ErasedTensorOperationsExpand<E> for AtomicErasedTensorOperationsExpand<E> {
     fn __expand_vector_size_method(&self, _scope: &Scope) -> VectorSize {
         self.width
     }
@@ -102,7 +111,7 @@ impl<E: Numeric> ErasedTensorOperationsExpand<E> for AtomicAccumulate<E> {
     }
 }
 
-impl<E: Numeric> WritesLines<E> for AtomicAccumulate<E> {}
+impl<E: Numeric> WritesLines<E> for AtomicErasedTensorOperationsExpand<E> {}
 
 /// Accumulate one line into the buffer, at the line's own offset: one add of the whole line where
 /// the device adds a vector of `E` atomically at that width, `N` scalar adds otherwise.
@@ -114,14 +123,34 @@ fn accumulate_line<E: Numeric, N: Size>(
 ) {
     let (width, adds) = (N::value(), adds_lines::<E, N>());
     if comptime!(width > 1 && adds) {
-        let lines = values.as_slice().with_vector_size::<N>();
-        lines[index].fetch_add(value);
+        add_whole_line::<E, N>(values, index, value);
     } else {
-        let base = index * N::value();
-        #[unroll]
-        for k in 0..N::value() {
-            values[base + k].fetch_add(value.extract(k));
-        }
+        add_line_by_values::<E, N>(values, index, value);
+    }
+}
+
+/// Accumulate one line into the buffer with one atomic add of the whole line.
+#[cube]
+fn add_whole_line<E: Numeric, N: Size>(
+    values: &Tensor<Atomic<E>>,
+    index: usize,
+    value: Vector<E, N>,
+) {
+    let lines = values.as_slice().with_vector_size::<N>();
+    lines[index].fetch_add(value);
+}
+
+/// Accumulate one line into the buffer with an atomic add of each of its `N` values.
+#[cube]
+fn add_line_by_values<E: Numeric, N: Size>(
+    values: &Tensor<Atomic<E>>,
+    index: usize,
+    value: Vector<E, N>,
+) {
+    let base = index * N::value();
+    #[unroll]
+    for k in 0..N::value() {
+        values[base + k].fetch_add(value.extract(k));
     }
 }
 

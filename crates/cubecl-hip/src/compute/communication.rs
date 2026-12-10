@@ -17,6 +17,7 @@ use cubecl_core::{
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::sync::Mutex;
 use cubecl_server::command::{CollectiveDriver, Elements, StreamSignal};
+use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig};
 
 use crate::compute::driver::Hip;
 use crate::compute::events::Fence;
@@ -32,7 +33,7 @@ pub fn transport(types: impl Iterator<Item = ElemType>) -> Option<DeviceTranspor
     let rccl = match Rccl::get() {
         Ok(rccl) => rccl,
         Err(reason) => {
-            warn_host_fallback(reason);
+            log_host_fallback(reason);
             return None;
         }
     };
@@ -45,21 +46,24 @@ pub fn transport(types: impl Iterator<Item = ElemType>) -> Option<DeviceTranspor
             })
         }
         Err(err) => {
-            warn_host_fallback(format_args!("RCCL loaded but gave no version: {err}"));
+            log_host_fallback(format_args!("RCCL loaded but gave no version: {err}"));
             None
         }
     }
 }
 
-/// Warns once per process, rather than once per device, that `cause` sends transfers between
+/// Logs once per process, rather than once per device, that `cause` sends transfers between
 /// HIP devices through the host and runs no collective between them.
-fn warn_host_fallback(cause: impl Display) {
+fn log_host_fallback(cause: impl Display) {
     static WARNED: Once = Once::new();
     WARNED.call_once(|| {
-        log::warn!(
-            "Transfers between HIP devices go through the host, which is much slower, and \
-             cubecl runs no collective between them: {cause}. Installing RCCL fixes both."
-        );
+        const FALLBACK: &str = "Transfers between HIP devices go through the host, which is much \
+                                slower, and cubecl runs no collective between them";
+        match cfg!(windows) {
+            // RCCL does not ship for Windows, where nobody can act on the fallback.
+            true => log::info!("{FALLBACK}: RCCL does not run on Windows."),
+            false => log::warn!("{FALLBACK}: {cause}. Installing RCCL fixes both."),
+        }
     });
 }
 
@@ -136,7 +140,7 @@ impl CollectiveDriver for Hip {
         stream: StreamSignal<Self>,
         queued_on: StreamSignal<Self>,
     ) -> Result<(), ServerError> {
-        Fence::new(queued_on).wait_async(stream)
+        Fence::new(queued_on).sync_device(stream)
     }
 
     fn group_id(id: &CommunicationId) -> Result<Self::UniqueId, ServerError> {
@@ -158,7 +162,12 @@ impl CollectiveDriver for Hip {
     ) -> Result<Self::Communicator, ServerError> {
         let rccl = rccl()?;
         let comm = rccl
-            .comm_init_rank(ranks as c_int, id, rank as c_int)
+            .comm_init_rank(
+                ranks as c_int,
+                id,
+                rank as c_int,
+                CubeClRuntimeConfig::get().transport.provider.min_channels,
+            )
             .map_err(rccl_error)?;
         Ok(RcclComm { rccl, comm })
     }

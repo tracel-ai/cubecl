@@ -8,6 +8,7 @@ use syn::{
 use crate::{
     expression::{Block, Expression, MatchArm},
     operator::Operator,
+    parse::kernel::is_closure_ty,
     paths::{frontend_path, frontend_type, prelude_path, prelude_type},
     scope::{ClosureScope, Context},
 };
@@ -46,7 +47,7 @@ impl Expression {
         match self {
             Expression::Unary { operator, .. } => !matches!(operator, Operator::Deref),
             Expression::Binary { .. }
-            | Expression::Index { .. }
+            | Expression::IndexRef { .. }
             | Expression::IndexMut { .. }
             | Expression::FunctionCall { .. }
             | Expression::MethodCall { .. } => true,
@@ -56,15 +57,19 @@ impl Expression {
 
     fn to_tokens_inner(&self, context: &mut Context) -> TokenStream {
         match self {
-            // `||` and `&&` short-circuit via if/else over the left operand.
-            // Pure operands fall through to the eager binary path below.
+            // `||` and `&&` short-circuit via if/else over the left operand. A comptime left
+            // operand picks the branch on the host. Otherwise pure operands fall through to the
+            // eager binary path below.
             Expression::Binary {
                 left,
                 operator: op @ (Operator::Or | Operator::And),
                 right,
                 span,
                 ..
-            } if !left.is_always_pure() || !right.is_always_pure() => {
+            } if left.is_const() || !left.is_always_pure() || !right.is_always_pure() => {
+                if let Some(tokens) = comptime_short_circuit(left, *op, right, context) {
+                    return tokens;
+                }
                 let path = frontend_path();
                 let native = frontend_type("NativeExpand");
                 let mut operands = Operands::new(context);
@@ -81,10 +86,10 @@ impl Expression {
                     Operator::And => (right, quote![#native::from_lit(scope, false)]),
                     _ => unreachable!(),
                 };
-                quote! {{
-                    #path::branch::if_else_expr_expand(scope, #left, |scope| #then_block)
-                        .or_else(scope, |scope| #else_block)
-                }}
+                quote! {
+                    #path::branch::if_else_expr_expand(scope, #left, |scope| {#then_block})
+                        .or_else(scope, |scope| {#else_block})
+                }
             }
             Expression::Binary {
                 left,
@@ -93,19 +98,20 @@ impl Expression {
                 span,
                 ..
             } if operator.is_assign() => {
-                let op = format_ident!("__expand_{}_method", operator.op_name());
+                // The target doesn't go through `IntoExpand`: a comptime target would become a
+                // temporary that takes the update and is dropped. It stays plain Rust, which no
+                // compound assignment accepts, so the kernel is rejected at compile time. Only the
+                // method name carries the user's span, so the error points at the assignment.
+                let op = format_ident!("__expand_{}_method", operator.op_name(), span = *span);
                 let mut operands = Operands::new(context);
-                let left = operands.track(context, |context| into_expand(left.to_tokens(context)));
+                let left = operands.track(context, |context| left.to_tokens(context));
                 let right =
                     operands.track(context, |context| into_expand(right.to_tokens(context)));
-                let rhs = match operator.is_cmp() {
-                    true => quote![&#right],
-                    false => quote![#right],
-                };
-                let value = then_position(quote![_value], operands.position(context, *span));
+                let right = then_position(right, operands.position(context, *span));
+                // The value first: it may read the target, which the call borrows mutably.
                 quote! {{
-                    let _value = #rhs;
-                    #left.#op(scope, #value)
+                    let _value = #right;
+                    #left.#op(scope, _value)
                 }}
             }
             Expression::Binary {
@@ -125,16 +131,16 @@ impl Expression {
                     true => quote![&#right],
                     false => quote![#right],
                 };
-                quote! {{
+                quote! {
                     #left.#op(scope, #rhs)
-                }}
+                }
             }
             Expression::Unary {
                 input,
                 operator: Operator::Deref,
                 ..
             } => {
-                if matches!(**input, Expression::Index { .. }) {
+                if matches!(**input, Expression::IndexRef { .. }) {
                     let deref = prelude_type("__expand_deref");
                     let input = input.to_tokens(context);
                     quote! {{
@@ -142,9 +148,9 @@ impl Expression {
                     }}
                 } else {
                     let input = input.to_tokens(context);
-                    quote! {{
+                    quote! {
                         #input.__expand_deref_method(scope)
-                    }}
+                    }
                 }
             }
             Expression::Unary {
@@ -156,11 +162,10 @@ impl Expression {
                 let mut operands = Operands::new(context);
                 let input = operands.track(context, |context| input.to_tokens(context));
                 let op = format_ident!("__expand_{}_method", operator.op_name());
-                let args = args_with_position(&[], Vec::new(), operands.position(context, *span));
+                let args =
+                    args_with_position(&[], Vec::new(), operands.position(context, *span), false);
                 quote! {
-                    {
-                        #input.#op(#args)
-                    }
+                    #input.#op(#args)
                 }
             }
             Expression::Keyword { name } => {
@@ -189,7 +194,10 @@ impl Expression {
             Expression::Assignment { left, right, .. } => {
                 let right = into_expand(right.to_tokens(context));
 
-                if matches!(**left, Expression::IndexMut { .. }) {
+                if matches!(
+                    **left,
+                    Expression::IndexMut { .. } | Expression::Index { .. }
+                ) {
                     let assign = prelude_type("__expand_assign");
                     let left = left.to_tokens(context);
                     quote! {{
@@ -210,9 +218,19 @@ impl Expression {
                 let index =
                     operands.track(context, |context| into_expand(index.to_tokens(context)));
                 let index = then_position(index, operands.position(context, *span));
-                quote! {{
+                quote! {
+                    #expr.__expand_index_owned_method(scope, #index)
+                }
+            }
+            Expression::IndexRef { expr, index, span } => {
+                let mut operands = Operands::new(context);
+                let expr = operands.track(context, |context| expr.to_tokens(context));
+                let index =
+                    operands.track(context, |context| into_expand(index.to_tokens(context)));
+                let index = then_position(index, operands.position(context, *span));
+                quote! {
                     #expr.__expand_index_method(scope, #index)
-                }}
+                }
             }
             Expression::IndexMut { expr, index, span } => {
                 let mut operands = Operands::new(context);
@@ -220,9 +238,25 @@ impl Expression {
                 let index =
                     operands.track(context, |context| into_expand(index.to_tokens(context)));
                 let index = then_position(index, operands.position(context, *span));
-                quote! {{
+                quote! {
                     #expr.__expand_index_mut_method(scope, #index)
-                }}
+                }
+            }
+            // A closure parameter takes the scope first ([`expand_closure_ty`]).
+            Expression::FunctionCall {
+                func,
+                args,
+                associated_type: None,
+                span,
+                ..
+            } if closure_variable(func).is_some() => {
+                let name = closure_variable(func)
+                    .expect("the match guard should have found a closure parameter");
+                let mut operands = Operands::new(context);
+                let arg_tokens = operands.track_args(context, args);
+                let args =
+                    args_with_position(args, arg_tokens, operands.position(context, *span), false);
+                quote_spanned! {*span=>#name(#args)}
             }
             Expression::FunctionCall {
                 func,
@@ -235,8 +269,9 @@ impl Expression {
                 let arg_tokens = operands.track_args(context, args);
                 let (generics, path) =
                     operands.track(context, |context| split_generics(func, context));
-                let args = args_with_position(args, arg_tokens, operands.position(context, *span));
-                quote_spanned! {*span=>{#path::expand #generics(#args)}}
+                let args =
+                    args_with_position(args, arg_tokens, operands.position(context, *span), false);
+                quote_spanned! {*span=>#path::expand #generics(#args)}
             }
             Expression::CompilerIntrinsic { func, args } => {
                 let args = map_args(args, context);
@@ -245,9 +280,9 @@ impl Expression {
                     &mut path.segments.last_mut().unwrap().arguments,
                     PathArguments::None,
                 );
-                quote! {{
+                quote! {
                     #path::expand #generics(scope, #(#args),*)
-                }}
+                }
             }
             Expression::FunctionCall {
                 args,
@@ -255,6 +290,8 @@ impl Expression {
                 span,
                 ..
             } => {
+                let span = span.resolved_at(Span::call_site());
+                let call = prelude_type("CallGuard");
                 let ty_path = if let Some(qself) = qself {
                     let ty = &qself.ty;
                     quote![<#ty as #ty_path>]
@@ -266,8 +303,9 @@ impl Expression {
                 let arg_tokens = operands.track_args(context, args);
                 let mut name = func.clone();
                 name.ident = format_ident!("__expand_{}", name.ident);
-                let args = args_with_position(args, arg_tokens, operands.position(context, *span));
-                quote_spanned! {*span=>{#ty_path::#name(#args)}}
+                let args =
+                    args_with_position(args, arg_tokens, operands.position(context, span), true);
+                quote_spanned! {span=>{let _guard = #call::new(scope); #ty_path::#name(#args)}}
             }
             Expression::MethodCall {
                 receiver,
@@ -277,6 +315,8 @@ impl Expression {
                 span,
                 ..
             } => {
+                let span = span.resolved_at(Span::call_site());
+                let call = prelude_type("CallGuard");
                 let method = format_ident!("__expand_{method}_method");
                 let mut operands = Operands::new(context);
                 let arg_tokens = operands.track_args(context, args);
@@ -285,8 +325,9 @@ impl Expression {
                         .as_const(context)
                         .unwrap_or_else(|| receiver.to_tokens(context))
                 });
-                let args = args_with_position(args, arg_tokens, operands.position(context, *span));
-                quote_spanned! {*span=>{#receiver.#method #generics(#args)}}
+                let args =
+                    args_with_position(args, arg_tokens, operands.position(context, span), true);
+                quote_spanned! {span=>{let _guard = #call::new(scope); #receiver.#method #generics(#args)}}
             }
             Expression::Break {
                 closure_scope,
@@ -353,9 +394,9 @@ impl Expression {
                 let cast = prelude_type("Cast");
                 let from = into_expand(from.to_tokens(context));
                 let to = quote_spanned![to.span()=> <#to as #cast>];
-                quote! {{
+                quote! {
                     #to::__expand_cast_from(scope, #from)
-                }}
+                }
             }
             Expression::ForLoop {
                 range,
@@ -375,7 +416,7 @@ impl Expression {
                 let block = context.in_fn_mut(scope, |ctx| block.to_tokens(ctx));
                 let var_ty = var_ty.as_ref().map(|it| quote![: #it]);
 
-                quote![#for_ty::for_expand(scope, #range, #unroll, |scope, #var_name #var_ty| #block);]
+                quote![#for_ty::for_expand(scope, #range, #unroll, |scope, #var_name #var_ty| {#block})]
             }
             Expression::WhileLoop {
                 cond,
@@ -386,13 +427,13 @@ impl Expression {
                 let loop_ty = frontend_type("WhileBuilder");
                 let cond = context.in_fn_mut(cond_scope, |ctx| cond.to_tokens(ctx));
                 let block = context.in_fn_mut(scope, |ctx| body.to_tokens(ctx));
-                quote![#loop_ty::new(scope, |scope| #cond).with_body(scope, |scope| #block);]
+                quote![#loop_ty::new(scope, |scope| #cond).with_body(scope, |scope| {#block})]
             }
             Expression::Loop { block, scope } => {
                 let loop_ty = frontend_type("branch");
                 let block = context.in_fn_mut(scope, |ctx| block.to_tokens(ctx));
 
-                quote![#loop_ty::loop_expand(scope, |scope| #block);]
+                quote![#loop_ty::loop_expand(scope, |scope| {#block})]
             }
             Expression::If {
                 condition,
@@ -404,7 +445,7 @@ impl Expression {
                 let else_branch = else_branch
                     .as_ref()
                     .map(|it| it.to_tokens(context))
-                    .map(|it| quote![else #it]);
+                    .map(|it| quote![else {#it}]);
                 quote![if #as_const #then_block #else_branch]
             }
             Expression::If {
@@ -416,10 +457,10 @@ impl Expression {
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
-                quote! {{
-                    #path::branch::if_else_expr_expand(scope, #condition, |scope| (#then_block))
-                        .or_else(scope, |scope| (#else_branch))
-                }}
+                quote! {
+                    #path::branch::if_else_expr_expand(scope, #condition, |scope| {#then_block})
+                        .or_else(scope, |scope| {#else_branch})
+                }
             }
             Expression::If {
                 condition,
@@ -430,10 +471,10 @@ impl Expression {
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
-                quote! {{
-                    #path::branch::if_else_expand(scope, #condition, |scope| #then_block)
-                        .or_else(scope, |scope| #else_branch);
-                }}
+                quote! {
+                    #path::branch::if_else_expand(scope, #condition, |scope| {#then_block})
+                        .or_else(scope, |scope| {#else_branch})
+                }
             }
             Expression::If {
                 condition,
@@ -443,9 +484,9 @@ impl Expression {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
-                quote! {{
-                    #path::branch::if_expand(scope, #condition, |scope| #then_block);
-                }}
+                quote! {
+                    #path::branch::if_expand(scope, #condition, |scope| {#then_block})
+                }
             }
             Expression::Switch {
                 value,
@@ -466,14 +507,14 @@ impl Expression {
                             .as_const(context)
                             .unwrap_or_else(|| val.to_tokens(context));
                         let block = block.to_tokens(context);
-                        quote![.case(scope, #val_tokens, |scope| #block)]
+                        quote![.case(scope, #val_tokens, |scope| {#block})]
                     })
                     .collect::<Vec<_>>();
-                quote! {{
-                    #branch::#switch(scope, #value, |scope| #default)
+                quote! {
+                    #branch::#switch(scope, #value, |scope| {#default})
                         #(#blocks)*
                         .finish(scope)
-                }}
+                }
             }
             Expression::Path { path, qself } => {
                 if let Some(qself) = qself {
@@ -495,27 +536,27 @@ impl Expression {
                 match (start, end, *inclusive) {
                     (Some(start), Some(end), false) => {
                         let range = prelude_type("RangeExpand");
-                        quote! {{#range::new(#start.into(), #end.into())}}
+                        quote! {#range::new(#start.into(), #end.into())}
                     }
                     (Some(start), None, false) => {
                         let range = prelude_type("RangeFromExpand");
-                        quote! {{#range::new(#start.into())}}
+                        quote! {#range::new(#start.into())}
                     }
                     (None, None, _) => {
                         let range = prelude_type("RangeFullExpand");
-                        quote! {{#range{}}}
+                        quote! {#range{}}
                     }
                     (Some(start), Some(end), true) => {
                         let range = prelude_type("RangeInclusiveExpand");
-                        quote! {{#range::new(#start.into(), #end.into())}}
+                        quote! {#range::new(#start.into(), #end.into())}
                     }
                     (None, Some(end), false) => {
                         let range = prelude_type("RangeToExpand");
-                        quote! {{#range::new(#end.into())}}
+                        quote! {#range::new(#end.into())}
                     }
                     (None, Some(end), true) => {
                         let range = prelude_type("RangeToInclusiveExpand");
-                        quote! {{#range::new(#end.into())}}
+                        quote! {#range::new(#end.into())}
                     }
                     _ => error!(*span, "Slice range not yet supported"),
                 }
@@ -548,6 +589,9 @@ impl Expression {
             Expression::Reference { inner } => {
                 if let Some(as_const) = inner.as_const(context) {
                     quote![&#as_const]
+                } else if let Some(name) = closure_variable(inner) {
+                    // A closure parameter has no expand form: it is borrowed as it is.
+                    quote![&#name]
                 } else if let Expression::FieldAccess { .. } = **inner {
                     // A field of a cube type is either an expand value, whose reference is the
                     // value itself, or a `#[cube(comptime)]` host value, which has no expand form:
@@ -563,6 +607,8 @@ impl Expression {
             Expression::MutReference { inner } => {
                 if let Some(as_const) = inner.as_const(context) {
                     quote![&mut #as_const]
+                } else if let Some(name) = closure_variable(inner) {
+                    quote![&mut #name]
                 } else {
                     let inner = inner.to_tokens(context);
                     quote![#inner.__expand_ref_mut_method(scope)]
@@ -629,7 +675,7 @@ impl Expression {
                 // Without knowing the closure type, we need to assume it's `FnMut`
                 let body = context.in_fn_mut(scope, |ctx| body.to_tokens(ctx));
                 quote_spanned! {*span=>
-                    |scope, #(#params),*| #body
+                    |scope, #(#params),*| {#body}
                 }
             }
             Expression::Closure {
@@ -643,7 +689,7 @@ impl Expression {
                 // Without knowing the closure type, we need to assume it's `FnMut`
                 let body = context.in_fn_mut(scope, |ctx| body.to_tokens(ctx));
                 quote_spanned! {*span=>
-                    |scope, #(#params),*| #branch::setup_early_return(scope, |scope| #body)
+                    |scope, #(#params),*| #branch::setup_early_return(scope, |scope| {#body})
                 }
             }
             Expression::Verbatim { tokens, .. } => tokens.clone(),
@@ -783,16 +829,16 @@ impl Expression {
                         Some(else_branch) if else_branch.needs_terminator() => {
                             let else_branch = else_branch.to_tokens(context);
                             quote! {
-                                #if_else_expr_expand(scope, __cond, |scope| #block).or_else(scope, |scope| #else_branch)
+                                #if_else_expr_expand(scope, __cond, |scope| {#block}).or_else(scope, |scope| {#else_branch})
                             }
                         }
                         Some(else_branch) => {
                             let else_branch = else_branch.to_tokens(context);
                             quote! {
-                                #if_else_expand(scope, __cond, |scope| #block).or_else(scope, |scope| #else_branch);
+                                #if_else_expand(scope, __cond, |scope| {#block}).or_else(scope, |scope| {#else_branch});
                             }
                         }
-                        None => quote![#if_expand(scope, __cond, |scope| #block);],
+                        None => quote![#if_expand(scope, __cond, |scope| {#block});],
                     };
 
                     quote! {{
@@ -877,7 +923,14 @@ impl Expression {
             }
             Expression::Asm(asm) => asm.to_tokens(context),
             Expression::RawMacro { path, args } => {
-                quote! {{#path!(scope, #args)}}
+                quote! {#path!(scope, #args)}
+            }
+            Expression::ReadPlace { inner } => {
+                let helper = prelude_type("PlaceHelper");
+                let inner = inner.to_tokens(context);
+                quote! {
+                    #helper(#inner).__expand_read_place(scope)
+                }
             }
         }
     }
@@ -1020,12 +1073,10 @@ impl Block {
         } else {
             quote![()]
         };
-        quote! {
-            {
+        quote! {{
                 #(#inner)*
                 #ret
-            }
-        }
+        }}
     }
 
     pub fn to_tokens_runtime_return(&self, context: &mut Context) -> TokenStream {
@@ -1100,7 +1151,15 @@ fn is_closure(expr: &Expression) -> bool {
     match expr {
         Expression::Reference { inner } | Expression::MutReference { inner } => is_closure(inner),
         Expression::Closure { .. } => true,
-        _ => false,
+        _ => closure_variable(expr).is_some(),
+    }
+}
+
+/// The name of the closure parameter `expr` reads, if it reads one.
+fn closure_variable(expr: &Expression) -> Option<&Ident> {
+    match expr {
+        Expression::Variable(var) if var.ty.as_ref().is_some_and(is_closure_ty) => Some(&var.name),
+        _ => None,
     }
 }
 
@@ -1166,6 +1225,35 @@ fn debug_position(context: &mut Context, span: Option<Span>) -> TokenStream {
     span.and_then(|span| debug_pos_call(context, span))
         .map(|call| quote![#call;])
         .unwrap_or_default()
+}
+
+/// `left && right` or `left || right` over a comptime `left`, as a host `if` that emits no op and no
+/// branch: `if left { right } else { false }` and `if left { true } else { right }`. The value is
+/// comptime when `right` is. `None` when `left` has no host value, as for a compiler intrinsic.
+fn comptime_short_circuit(
+    left: &Expression,
+    op: Operator,
+    right: &Expression,
+    context: &mut Context,
+) -> Option<TokenStream> {
+    if !left.is_const() {
+        return None;
+    }
+    let left = left.as_const(context)?;
+    let native = frontend_type("NativeExpand");
+    // The right operand runs only on one side of the host `if`.
+    let (pos, count) = (context.debug_pos, context.debug_pos_count);
+    let right = into_expand(right.to_tokens(context));
+    context.debug_pos = if context.debug_pos_count == count {
+        pos
+    } else {
+        None
+    };
+    let tokens = match op {
+        Operator::Or => quote![if #left { #native::from_lit(scope, true) } else { #right }],
+        _ => quote![if #left { #right } else { #native::from_lit(scope, false) }],
+    };
+    Some(tokens)
 }
 
 /// The debug position of the operands of one expression.
@@ -1243,8 +1331,15 @@ fn args_with_position(
     args: &[Expression],
     mut tokens: Vec<TokenStream>,
     position: Option<TokenStream>,
+    with_call_start: bool,
 ) -> TokenStream {
-    let scope = quote![scope];
+    let scope = match with_call_start {
+        true => quote![{
+            scope.start_call_args();
+            scope
+        }],
+        false => quote![scope],
+    };
     let Some(position) = position else {
         return quote![#scope, #(#tokens),*];
     };

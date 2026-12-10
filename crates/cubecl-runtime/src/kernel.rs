@@ -124,23 +124,41 @@ pub trait CubeKernel: KernelMetadata {
 /// the panic takes the path a compiler's refusal takes, and the outputs carry the failure to
 /// whoever reads them; as [`ExpansionPanicked`](CompilationError::ExpansionPanicked) it is not
 /// a refusal, so a harness that skips refused kernels reports it instead.
+///
+/// In debug builds, it also checks that the kernel's [id](KernelMetadata::id) names the float
+/// contraction and the narrow bindings its definition compiles with: the id is the cache key, so
+/// an id that missed either would hand a kernel that turned contraction off the binary of one
+/// that allows it, or a binding over 4 GiB the binary that addresses it with 32-bit offsets.
 pub fn define_kernel<K: CubeKernel + ?Sized>(
     kernel: &K,
 ) -> Result<KernelDefinition, CompilationError> {
+    let definition = expand_kernel(kernel)?;
+    debug_assert_eq!(
+        kernel.id().float_contraction(),
+        definition.settings.float_contraction,
+        "the id of kernel `{}` must name the float contraction its settings ask for, with \
+         `KernelId::with_float_contraction`",
+        kernel.name(),
+    );
+    debug_assert_eq!(
+        kernel.id().narrow_bindings(),
+        definition.settings.narrow_bindings,
+        "the id of kernel `{}` must name the narrow bindings its settings mark, with \
+         `KernelId::with_narrow_bindings`",
+        kernel.name(),
+    );
+    Ok(definition)
+}
+
+/// `kernel`'s definition, or its expansion's panic, as [`define_kernel`] describes.
+fn expand_kernel<K: CubeKernel + ?Sized>(kernel: &K) -> Result<KernelDefinition, CompilationError> {
     #[cfg(feature = "std")]
     {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| kernel.define())).map_err(
-            |payload| {
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .map(|message| String::from(*message))
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| String::from("a panic with no message"));
-                CompilationError::ExpansionPanicked {
-                    kernel: kernel.name().into(),
-                    message,
-                    backtrace: BackTrace::capture(),
-                }
+            |payload| CompilationError::ExpansionPanicked {
+                kernel: kernel.name().into(),
+                message: crate::panic_message::panic_message(&*payload),
+                backtrace: BackTrace::capture(),
             },
         )
     }

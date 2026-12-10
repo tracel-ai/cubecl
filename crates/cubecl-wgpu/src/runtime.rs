@@ -19,8 +19,6 @@ use cubecl_monitoring::{
     gpu_utilization::CardCounters,
 };
 use cubecl_server::allocator::ContiguousMemoryLayoutPolicy;
-#[cfg(not(feature = "vulkan-validate"))]
-use cubecl_server::logging::ProfileLevel;
 pub use cubecl_server::memory_management::MemoryConfiguration;
 use cubecl_server::runtime::{DeviceDescription, DeviceKind, Runtime};
 use cubecl_server::{client::Client, logging::ServerLogger};
@@ -164,7 +162,8 @@ impl<C: WgpuCompiler> Runtime for WgpuRuntime<C> {
     }
 
     /// The adapter description, from the list its graphics API enumerates: the one `request_adapter` would
-    /// select, in the order `enumerate_devices` lists them. It reports no memory size.
+    /// select, in the order `enumerate_devices` lists them. Its memory is the capacity a client on it
+    /// reports, where the graphics API states it without a device, as Vulkan does.
     fn description(device: &Self::Device) -> Option<DeviceDescription> {
         #[cfg(target_family = "wasm")]
         {
@@ -289,6 +288,7 @@ fn describe_adapter(adapter: &wgpu::Adapter) -> DeviceDescription {
     };
     let mut description = DeviceDescription::new(info.name.clone(), kind);
     description.physical = backend::physical_device(adapter, &info);
+    description.max_memory = backend::max_memory(adapter);
     // The driver's name and its own version string, e.g. `NVIDIA` and `580.82.09`; either can
     // be empty.
     let driver = [info.driver.trim(), info.driver_info.trim()]
@@ -734,6 +734,7 @@ fn try_create_server<C: WgpuCompiler>(
     let hardware_props = HardwareProperties {
         load_width: 128,
         vector_register_count: None,
+        max_unit_register_count: None,
         // On Apple Silicon, the plane size is 32,
         // though the minimum and maximum differ.
         // https://github.com/gpuweb/gpuweb/issues/3950
@@ -763,6 +764,7 @@ fn try_create_server<C: WgpuCompiler>(
         num_tensor_cores: None,
         min_tensor_cores_dim: None,
         num_cpu_cores: None, // TODO: Check if device is CPU.
+        num_cpu_physical_cores: None,
         last_level_cache_size: None,
         max_vector_size: 4,
         // Init later if extension is enabled
@@ -982,10 +984,9 @@ async fn request_adapter(
         // Debug/validation layers cost real per-dispatch CPU time, so only
         // source-level compilation logging (`full`) opts into them — `basic`
         // is passive name-only logging and must not change how kernels run.
-        match (debug.profile_level(), debug.compilation_source_activated()) {
-            (Some(ProfileLevel::Full), _) => InstanceFlags::advanced_debugging(),
-            (_, true) => InstanceFlags::debugging(),
-            (_, false) => InstanceFlags::default(),
+        match debug.compilation_source_activated() {
+            true => InstanceFlags::debugging(),
+            false => InstanceFlags::default(),
         }
     };
     #[cfg(feature = "vulkan-validate")]

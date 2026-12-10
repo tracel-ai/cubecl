@@ -4,20 +4,20 @@ use crate::compute::pipelines::MetalCompiledKernel;
 use crate::memory::MetalStorage;
 use cubecl_core::{
     MemoryConfiguration,
-    server::{DeviceCaptures, Handle, IoError, LaunchError, ProfilingToken, ServerError},
+    server::{DeviceCaptures, IoError, LaunchError, ProfilingToken, ServerError},
 };
 use cubecl_environment::sync::Mutex;
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
+    info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
     memory_management::{
         ErrorGraph, FailureId, MemoryAllocationMode, MemoryManagement, MemoryManagementOptions,
         drop_queue::PendingDropQueue,
     },
-    metadata_cache::{MetadataCachePolicy, MetadataInfoCache},
     server::BufferBinding,
     storage::BytesStorage,
-    stream::{EventStreamBackend, StreamCapture, StreamMemory},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -429,7 +429,7 @@ impl MetalQueue {
                 self.fault.clone(),
             ),
         };
-        event.wait_sync()
+        event.sync_host()
     }
 
     /// Waits on a previously submitted command buffer if total queued ops
@@ -476,10 +476,10 @@ pub struct MetalStream {
     /// the lifecycle, and the memory its recorded launches were given.
     pub capturing: StreamCapture,
     /// Always empty: a dispatch hands its metadata to the encoder, and a
-    /// recorded one to the graph it seals into, so no launch builds a
-    /// metadata buffer to cache. Held because the capture window seals and
-    /// releases what a backend caches through it.
-    pub info_cache: MetadataInfoCache<Handle>,
+    /// recorded one to the graph it seals into, so no launch stages its info
+    /// here, and no page is ever allocated. Held because the capture window
+    /// seals and releases what a backend stages through it.
+    pub info_memory: InfoMemory<MetalStorage>,
     /// The dispatches the open capture window has recorded, in order.
     pub recording: Vec<RecordedDispatch>,
 }
@@ -500,7 +500,7 @@ impl std::fmt::Debug for MetalStream {
     }
 }
 
-impl StreamMemory for MetalStream {
+impl Tainter for MetalStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management
             .failure(&binding.memory, binding.range())
@@ -604,7 +604,7 @@ impl MetalEvent {
     /// check is what turns that into the failure every dependent caller has
     /// to hear — a read reports it instead of returning garbage, a write
     /// taints its destinations with it.
-    pub fn wait_sync(self) -> Result<(), ServerError> {
+    pub fn sync_host(self) -> Result<(), ServerError> {
         let timeout_ms = 60_000;
         let result = (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms);
         if !result {
@@ -613,18 +613,11 @@ impl MetalEvent {
                 backtrace: cubecl_environment::backtrace::BackTrace::capture(),
             });
         }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        if let Some(reason) = self.fault.lock().clone() {
-            return Err(ServerError::Generic {
-                reason: format!("the Metal stream faulted at execution time: {reason}"),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
-            });
-        }
-        Ok(())
+        self.fault()
     }
 
     /// Make the work `queue` submits from here wait for this event.
-    pub fn wait_async(self, queue: &mut MetalQueue) {
+    pub fn sync_device(self, queue: &mut MetalQueue) {
         if std::ptr::eq(
             &*self.shared_event as *const _,
             &*queue.shared_event as *const _,
@@ -646,15 +639,40 @@ impl MetalEvent {
     }
 }
 
-impl cubecl_server::memory_management::drop_queue::Fence for MetalEvent {
-    fn wait(self) -> Result<(), ServerError> {
-        self.wait_sync()
+impl MetalEvent {
+    /// The stream's sticky fault slot, as the error a wait on a signaled
+    /// event fails with. Read after an acquire fence, so it sees every fault
+    /// recorded before the event was signaled.
+    fn fault(&self) -> Result<(), ServerError> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        match self.fault.lock().clone() {
+            Some(reason) => Err(ServerError::Generic {
+                reason: format!("the Metal stream faulted at execution time: {reason}"),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
+impl cubecl_server::memory_management::drop_queue::StreamSyncer for MetalEvent {
+    fn sync_host(self) -> Result<(), ServerError> {
+        self.sync_host()
+    }
+
+    /// The stream's recorded GPU-time fault answers once the event is
+    /// signaled, as [`sync_host`](MetalEvent::sync_host) reports it.
+    fn is_reached(&self) -> Result<bool, ServerError> {
+        if !self.is_complete() {
+            return Ok(false);
+        }
+        self.fault().map(|()| true)
     }
 }
 
 /// Backend for creating Metal streams
 #[derive(Debug)]
-pub struct MetalStreamBackend {
+pub struct MetalEventStreamSyncer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
@@ -663,7 +681,7 @@ pub struct MetalStreamBackend {
     captures: DeviceCaptures,
 }
 
-impl MetalStreamBackend {
+impl MetalEventStreamSyncer {
     pub fn new(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         mem_props: MemoryDeviceProperties,
@@ -681,7 +699,7 @@ impl MetalStreamBackend {
     }
 }
 
-impl EventStreamBackend for MetalStreamBackend {
+impl EventStreamSyncer for MetalEventStreamSyncer {
     type Stream = MetalStream;
     type Event = MetalEvent;
 
@@ -744,18 +762,22 @@ impl EventStreamBackend for MetalStreamBackend {
             host_memory,
             drop_queue: Default::default(),
             capturing: StreamCapture::new(&self.captures),
-            info_cache: MetadataInfoCache::new(MetadataCachePolicy::default()),
+            info_memory: InfoMemory::new(
+                MetalStorage::new(self.device.clone()),
+                &self.mem_props,
+                SlotReuse::StreamOrdered,
+            ),
             recording: Vec::new(),
         })
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
         stream.queue().flush()
     }
 
     fn handle_cursor(stream: &Self::Stream, handle: &BufferBinding) -> u64 {
         // The slice cursor the sync logic compares against the origin stream's `last_synced`
-        // to decide whether to wait. A freed/reallocated slice falls back to `u64::MAX`,
+        // to decide whether to wait. A binding never placed falls back to `u64::MAX`,
         // which conservatively forces a wait.
         stream
             .memory_management
@@ -763,12 +785,16 @@ impl EventStreamBackend for MetalStreamBackend {
             .unwrap_or(u64::MAX)
     }
 
-    fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
-        event.wait_async(&mut stream.queue());
+    fn sync_device(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
+        event.sync_device(&mut stream.queue());
         Ok(())
     }
 
-    fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
-        event.wait_sync()
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
+        event.sync_host()
+    }
+
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
+        &mut stream.capturing
     }
 }

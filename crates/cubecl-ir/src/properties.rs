@@ -8,7 +8,7 @@ use core::{
 use crate::{
     AddressType, ElemType, EnumSet, EnumSetType, OpaqueType, SemanticType, Type, TypeHash,
     VectorSize,
-    features::{AtomicUsage, ComplexUsage, Features, TypeUsage},
+    features::{AtomicUsage, ComplexUsage, EmulatedInstruction, Features, TypeUsage},
 };
 use cubecl_common::profile::TimingMethod;
 
@@ -34,6 +34,11 @@ pub struct HardwareProperties {
     /// How many `load_width`-bit vector registers a kernel may keep live, or `None` where the
     /// runtime states no budget, as a GPU does.
     pub vector_register_count: Option<u32>,
+    /// Maximum 32-bit registers one unit addresses without spilling, or `None` where the runtime
+    /// states no per-unit register limit (for example WebGPU, or a CPU whose registers are
+    /// reported in [`vector_register_count`](Self::vector_register_count)).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_unit_register_count: Option<u32>,
     /// The minimum size of a plane on this device
     pub plane_size_min: u32,
     /// The maximum size of a plane on this device
@@ -52,6 +57,11 @@ pub struct HardwareProperties {
     pub num_streaming_multiprocessors: Option<u32>,
     /// Number of available parallel cpu units, if the runtime is CPU.
     pub num_cpu_cores: Option<u32>,
+    /// The physical cores among `num_cpu_cores`, which a kernel whose units
+    /// each fill a core's arithmetic should count rather than the hardware
+    /// threads. `None` where the topology cannot be read; use
+    /// `.or(num_cpu_cores)` there.
+    pub num_cpu_physical_cores: Option<u32>,
     /// Bytes of the device's last level cache, and `None`, never `Some(0)`,
     /// where the runtime cannot read one.
     ///
@@ -115,7 +125,9 @@ impl VectorRegisters {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct MemoryDeviceProperties {
-    /// The maximum nr. of bytes that can be allocated in one go.
+    /// The maximum nr. of bytes a pool page holds, and the largest allocation
+    /// the pools serve. An allocation outside the pools is bounded by
+    /// [`max_allocation_size`](Self::max_allocation_size) instead.
     pub max_page_size: u64,
     /// The required memory offset alignment in bytes.
     pub alignment: u64,
@@ -124,6 +136,11 @@ pub struct MemoryDeviceProperties {
     /// goes through the same rule.
     #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_max_memory"))]
     max_memory: Option<u64>,
+    /// Private because [`max_allocation_size`](Self::max_allocation_size)
+    /// reads it against [`max_page_size`](Self::max_page_size), which a
+    /// runtime may still raise after stating this.
+    #[cfg_attr(feature = "serde", serde(default))]
+    max_allocation_size: Option<u64>,
 }
 
 /// A stated capacity as [`MemoryDeviceProperties::set_max_memory`] takes it: a zero is no figure.
@@ -143,7 +160,35 @@ impl MemoryDeviceProperties {
             max_page_size,
             alignment,
             max_memory: None,
+            max_allocation_size: None,
         }
+    }
+
+    /// The largest single device allocation the memory may ask for: never
+    /// less than [`max_page_size`](Self::max_page_size), and more only where
+    /// the runtime states a larger figure with
+    /// [`with_max_allocation_size`](Self::with_max_allocation_size).
+    ///
+    /// Pages are bounded by `max_page_size`; this bounds the allocations made
+    /// outside the pools, one per buffer (dedicated and persistent memory). On
+    /// a runtime whose `max_page_size` is the device's own limit (wgpu's
+    /// largest buffer, Metal's largest buffer) the two are the same. On one
+    /// whose page size is a policy below what the device allocates (CUDA and
+    /// HIP size pages at a quarter of the device), the runtime states the
+    /// larger figure, so a buffer outside the pools is not refused at a size
+    /// the device would serve.
+    pub const fn max_allocation_size(&self) -> u64 {
+        match self.max_allocation_size {
+            Some(size) if size > self.max_page_size => size,
+            _ => self.max_page_size,
+        }
+    }
+
+    /// States the largest single allocation the device serves, where it is
+    /// more than [`max_page_size`](Self::max_page_size).
+    pub const fn with_max_allocation_size(mut self, max_allocation_size: u64) -> Self {
+        self.max_allocation_size = Some(max_allocation_size);
+        self
     }
 
     /// How many bytes this memory may be asked to hold at once, or `None`,
@@ -556,6 +601,13 @@ impl DeviceProperties {
         self.features.types.emulated_arithmetic.insert(ty.into());
     }
 
+    /// Register `instruction` as lowered to a polyfill ([`Features::emulated_instructions`]).
+    ///
+    /// [`Features::emulated_instructions`]: crate::features::Features::emulated_instructions
+    pub fn register_emulated_instruction(&mut self, instruction: EmulatedInstruction) {
+        self.features.emulated_instructions.insert(instruction);
+    }
+
     /// Register complex capability families for an element type.
     pub fn register_complex_usage(
         &mut self,
@@ -620,6 +672,19 @@ pub enum FastMath {
 impl FastMath {
     pub const fn all() -> EnumSet<FastMath> {
         EnumSet::all()
+    }
+}
+
+impl HardwareProperties {
+    /// Addressable 32-bit registers per unit, from `max_unit_register_count` or
+    /// `vector_register_count * load_width / 32`, or `None` when neither is stated.
+    pub fn unit_register_count(&self) -> Option<usize> {
+        self.max_unit_register_count
+            .map(|count| count as usize)
+            .or_else(|| {
+                self.vector_register_count
+                    .map(|vectors| vectors as usize * self.load_width as usize / u32::BITS as usize)
+            })
     }
 }
 
@@ -817,6 +882,25 @@ mod tests {
         assert_eq!(props.max_memory(), None);
     }
 
+    /// The largest allocation is the page size unless a larger one is stated,
+    /// and never falls below the page size, which a runtime may raise after.
+    #[test]
+    fn the_largest_allocation_is_never_below_a_page() {
+        let props = MemoryDeviceProperties::new(1024, 32);
+        assert_eq!(props.max_allocation_size(), 1024);
+        assert_eq!(
+            props
+                .clone()
+                .with_max_allocation_size(4096)
+                .max_allocation_size(),
+            4096
+        );
+
+        let mut raised = props.with_max_allocation_size(2048);
+        raised.max_page_size = 8192;
+        assert_eq!(raised.max_allocation_size(), 8192);
+    }
+
     #[test]
     fn a_vendor_keeps_its_id_whether_named_or_not() {
         for id in [0x10de, 0x1002, 0x8086, 0x106b, 0x13b5, 0x5143, 0x1af4] {
@@ -990,6 +1074,7 @@ mod tests {
         HardwareProperties {
             load_width,
             vector_register_count,
+            max_unit_register_count: None,
             plane_size_min: 1,
             plane_size_max: 1,
             max_bindings: u32::MAX,
@@ -999,6 +1084,7 @@ mod tests {
             max_cube_dim: (16, 16, 16),
             num_streaming_multiprocessors: None,
             num_cpu_cores: Some(16),
+            num_cpu_physical_cores: None,
             last_level_cache_size: None,
             num_tensor_cores: None,
             min_tensor_cores_dim: None,
@@ -1019,5 +1105,29 @@ mod tests {
             TimingMethod::System,
             DeviceIdentity::default(),
         )
+    }
+
+    #[test]
+    fn unit_register_count_prefers_explicit_per_unit_cap() {
+        let mut props = hardware(AVX2.0, Some(AVX2.1));
+        props.max_unit_register_count = Some(255);
+        assert_eq!(props.unit_register_count(), Some(255));
+    }
+
+    #[test]
+    fn unit_register_count_derives_from_vector_registers() {
+        assert_eq!(
+            hardware(AVX2.0, Some(AVX2.1)).unit_register_count(),
+            Some(128)
+        );
+        assert_eq!(
+            hardware(AVX512.0, Some(AVX512.1)).unit_register_count(),
+            Some(512)
+        );
+    }
+
+    #[test]
+    fn unit_register_count_is_none_when_neither_stated() {
+        assert_eq!(hardware(128, None).unit_register_count(), None);
     }
 }

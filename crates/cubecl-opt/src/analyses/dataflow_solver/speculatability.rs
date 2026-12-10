@@ -7,24 +7,26 @@ use cubecl_ir::{
     interfaces::side_effects::{ConditionallySpeculatable, Speculatability},
     prelude::*,
 };
-use derive_more::{Deref, DerefMut};
 use pliron::{
     opts::dce::SideEffects,
     printable::{self, Printable},
+    utils::table::HMap,
 };
 
 use crate::{
-    BitSetExt, BitsetLatticeExt, SparseBitSet,
+    BitSetExt, SparseBitSet,
+    analyses::LazyBitSet,
     analyses::dataflow_solver::{
         ChangeResult, DataflowSolver, ProgramPoint, ReadRef, WriteRef,
         dense::{DenseBackward, DenseBackwardDataflowAnalysis, DenseLattice, LatticeValue},
-        pre::{Computes, op_transitive_kill_set, values_transitive_kill_set},
+        pre::values_computed_by,
+        value_numbering::ValueNumberLattice,
     },
 };
 
 /// Complement of speculatability, because computing it directly would require a defined universe set
-#[derive(Deref, DerefMut, PartialEq, Eq, Default)]
-pub struct NotSpeculatableSet(pub SparseBitSet);
+#[derive(PartialEq, Eq, Default)]
+pub struct NotSpeculatableSet(pub LazyBitSet);
 
 impl Printable for NotSpeculatableSet {
     fn fmt(&self, _: &Context, _: &printable::State, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -35,15 +37,46 @@ impl Printable for NotSpeculatableSet {
 
 impl LatticeValue for NotSpeculatableSet {
     fn meet(&mut self, rhs: &Self) -> ChangeResult {
-        self.unite_changed(rhs)
+        self.0.unite_changed(&rhs.0)
     }
 }
 
 pub type SpeculatableAnalysis = DenseBackward<SpeculatableBackward>;
 pub type NotSpeculatable = DenseLattice<NotSpeculatableSet>;
 
-#[derive(Default)]
-pub struct SpeculatableBackward;
+pub struct SpeculatableBackward {
+    /// From [`collect_expression_dependents`](super::pre::collect_expression_dependents).
+    expression_dependents: HMap<u64, SparseBitSet>,
+}
+
+impl SpeculatableBackward {
+    pub fn new(expression_dependents: HMap<u64, SparseBitSet>) -> SpeculatableAnalysis {
+        DenseBackward::new(Self {
+            expression_dependents,
+        })
+    }
+
+    /// The expressions using a value equal to one of `values`. The set holds expressions, not
+    /// values, so an expression enters it with every expression using it, whichever value that
+    /// use reads.
+    fn expression_kill_set(
+        &self,
+        solver: &DataflowSolver,
+        values: impl Iterator<Item = Value>,
+    ) -> SparseBitSet {
+        let mut out = SparseBitSet::new();
+        for value in values {
+            let dependents = solver
+                .lookup_state::<ValueNumberLattice>(value)
+                .and_then(|it| it.deref().value().value())
+                .and_then(|number| self.expression_dependents.get(&number));
+            if let Some(dependents) = dependents {
+                out.unite(dependents);
+            }
+        }
+        out
+    }
+}
 
 impl DenseBackwardDataflowAnalysis for SpeculatableBackward {
     type LatticeValue = NotSpeculatableSet;
@@ -56,18 +89,14 @@ impl DenseBackwardDataflowAnalysis for SpeculatableBackward {
         after: &ReadRef<DenseLattice<Self::LatticeValue>>,
         before: &WriteRef<DenseLattice<Self::LatticeValue>>,
     ) -> Result<()> {
-        let before_point = ProgramPoint::before_op(ctx, op);
-        let after_point = ProgramPoint::after_op(ctx, op);
-        let computes =
-            solver.get_or_create_for::<DenseBackward<Self>, Computes>(before_point, after_point);
+        let computes = values_computed_by(solver, ctx, op).unwrap_or_default();
 
         if after == before {
             Self::set_to_exit_state(this, solver, ctx, before);
             return Ok(());
         }
 
-        let after = after.deref();
-        let after = &after.value().0;
+        let after = after.deref().value().0.to_set();
 
         let has_side_effects = op
             .cast::<dyn SideEffects>(ctx)
@@ -75,22 +104,19 @@ impl DenseBackwardDataflowAnalysis for SpeculatableBackward {
         let is_speculatable = !has_side_effects && is_speculatable(ctx, op);
 
         let before_set = if is_speculatable {
-            after.difference(&computes.deref().value().0).into()
+            after.difference(&computes).into()
         } else {
-            let dependents = op_transitive_kill_set(solver, &computes, op.deref(ctx).results());
-            after
-                .union(&computes.deref().value().0)
-                .union(&dependents)
-                .into()
+            let dependents = this.expression_kill_set(solver, op.deref(ctx).results());
+            after.union(&computes).union(&dependents).into()
         };
         solver.update_state(ctx, before, |before| {
-            before.meet(&NotSpeculatableSet(before_set))
+            before.meet(&NotSpeculatableSet(LazyBitSet::new(before_set)))
         });
         Ok(())
     }
 
     fn visit_control_flow_transfer(
-        _: &DenseBackward<Self>,
+        this: &DenseBackward<Self>,
         solver: &DataflowSolver,
         ctx: &Context,
         _: ProgramPoint,
@@ -99,14 +125,14 @@ impl DenseBackwardDataflowAnalysis for SpeculatableBackward {
     ) -> Result<()> {
         for successor in successors {
             let anchor = successor.deref().anchor();
-            let mut succ_not_speculatable = successor.deref().value().0.clone();
+            let mut succ_not_speculatable = successor.deref().value().0.to_set();
             if anchor.is_block_start(ctx) {
                 let block = anchor.block().unwrap().deref(ctx);
                 let args = block.arguments();
-                succ_not_speculatable.unite(&values_transitive_kill_set(solver, args));
+                succ_not_speculatable.unite(&this.expression_kill_set(solver, args));
             }
             solver.update_state(ctx, before, |it| {
-                it.meet(&NotSpeculatableSet(succ_not_speculatable))
+                it.meet(&NotSpeculatableSet(LazyBitSet::new(succ_not_speculatable)))
             });
         }
         Ok(())

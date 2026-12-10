@@ -36,8 +36,8 @@ a host copy — reads normally from then on, because it has a writer again.
 |---|---|
 | [`Taint`](crates/cubecl-server/src/memory_management/taint.rs) | which byte ranges of one allocation are flagged, and by which failure |
 | [`ErrorGraph`](crates/cubecl-server/src/memory_management/error_graph.rs) | the errors themselves, refcounted by the allocations carrying them, plus the skip records that make a report a path |
-| [`Failures`](crates/cubecl-server/src/stream/failures.rs) | one store per device: the graph, and a pooled vector the scopes stage write sets in |
-| [`ExecuteScope`](crates/cubecl-server/src/stream/execute_scope.rs) | the only way a backend touches any of it |
+| [`PoolTainter`](crates/cubecl-server/src/stream/pool_tainter.rs) | one per device, inside its multi-stream: the streams, the graph, and the pooled vectors the scopes stage write sets in |
+| [`ExecuteScope`](crates/cubecl-server/src/stream/execute_scope/scope.rs) | the only way a backend touches any of it |
 
 `Taint` holds ranges rather than a whole-allocation bit because the grain
 matters: a host write covering one row of a tensor must not clear the flag on
@@ -116,7 +116,7 @@ scope inside it wrote, recorded in one place so the two cannot disagree. A
 failed or skipped exit dooms the window: the recording is missing an
 operation, `end_capture` refuses to seal it, and the buffers the recorded
 launches were given are claimed instead. A backend exposes its capture state
-through one `WriteScoped::capturing` accessor and gets all of this without
+through one `ScopedWriter::capturing_mut` accessor and gets all of this without
 wiring any of it; a server that captures nothing returns `None` and the
 reports are no-ops.
 
@@ -126,6 +126,24 @@ because every replay reads through that raw pointer again. And its write set
 is deduplicated by claim — the allocation *and* the byte range — because the
 taint bookkeeping is range-exact, and two tensors carved from one batched
 allocation are two claims, not one.
+
+## A launch that is discarded
+
+A pass that compiles without running — a `ProcessModeOverride` of
+`CompileOnly` or `CompileAndAutotune` — discards its launches, so a kernel
+that fails to compile there has no output to flag: tainting buffers the pass
+deliberately leaves alone would fail unrelated reads. Its failure goes to the
+pass's own `StatisticsCollector` instead, which lists it in `work_failures` —
+the caller that opened the pass asked for it, and holds it for as long as it
+cares. Only a kernel the work launched is listed: an autotune candidate that
+fails is the race's to drop (`LaunchPurpose::Race`), and so is a candidate run
+in place of a pick not decided yet (`LaunchPurpose::Provisional`), which the
+tune drops when it measures. A pass that wants to fail on a kernel the work
+can never run reads that list once its passes close.
+
+`crates/cubecl-core/src/runtime_tests/compile_only_failures.rs` checks both
+sides, from a test binary of its own in each backend, since the override is
+process-wide.
 
 ## What is deliberately absent
 
@@ -224,7 +242,8 @@ coarse by necessity.
   cube count on the host, including that two workflows interleaved on one stream do
   not contaminate each other, that a read reports the root cause two hops down,
   and that a rewrite makes a stale buffer readable again.
-- `crates/cubecl-server/tests/taint_property.rs` — a randomised model check
+- `crates/cubecl-server/src/stream/pool_tainter.rs` and
+  `crates/cubecl-server/src/stream/execute_scope/scope.rs` — a randomised model check
   that a read returns bytes if and only if their last writer succeeded, plus
   the scope's own properties: a mid-launch panic leaves the set claimed, a
   partial host write releases only the bytes it covers, a skip mints no

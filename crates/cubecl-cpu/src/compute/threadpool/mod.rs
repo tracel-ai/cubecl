@@ -1,22 +1,23 @@
-use crossbeam_utils::CachePadded;
 use cubecl_core::CubeDim;
 use cubecl_server::memory_management::PageUpdate;
 use cubecl_server::{
     memory_management::{ErrorGraph, MemoryManagement},
     storage::BytesStorage,
 };
-use std::sync::{Arc, OnceLock, atomic::AtomicU64};
+use std::sync::{Arc, OnceLock};
 
 use cubecl_llvm::{PlironData, PlironEngine, SharedMemories};
 
 use crate::compute::{
     schedule::BindingsResource,
     threadpool::{
+        completion_counter::LaunchProgress,
         compute_task::ComputeTask,
         scheduler::{Scheduler, SchedulerVariant},
     },
 };
 
+pub mod completion_counter;
 pub mod compute_task;
 pub mod scheduler;
 
@@ -35,12 +36,6 @@ pub struct Threadpool {
 }
 
 impl Threadpool {
-    fn init() -> Self {
-        let scheduler = Scheduler::new(SchedulerVariant::Dispatcher);
-
-        Self { scheduler }
-    }
-
     /// Resolves the global execution queue instance.
     pub fn get() -> &'static spin::Mutex<Self> {
         INSTANCE.get_or_init(|| spin::Mutex::new(Self::init()))
@@ -55,8 +50,7 @@ impl Threadpool {
         cube_count: [u32; 3],
         memory: &mut MemoryManagement<BytesStorage>,
         failures: &mut ErrorGraph,
-        next_counter_step: u64,
-        atomic_counter: &Arc<CachePadded<AtomicU64>>,
+        progress: &mut LaunchProgress,
     ) {
         let requirements = pliron_engine.requirements().clone();
 
@@ -81,12 +75,44 @@ impl Threadpool {
             .collect();
         let base_data = PlironData::new(buffer_ptrs, info.data, cube_count, keepalive);
 
+        // SAFETY: `keepalive` owns every `ManagedResource` referenced by `buffer_ptrs`, and
+        // shared-memory launches drained the stream before reserving from `memory`.
+        unsafe { self.dispatch(&pliron_engine, &base_data, cube_dim, progress) };
+    }
+}
+
+impl Threadpool {
+    fn init() -> Self {
+        let scheduler = Scheduler::new(SchedulerVariant::Dispatcher);
+
+        Self { scheduler }
+    }
+
+    /// Dispatches a pre-built launch across `cube_dim` units ordered on `progress`.
+    ///
+    /// # Guarantees
+    ///
+    /// Ensures at least `cube_dim.num_elems()` worker threads when `pliron_engine` requires
+    /// cube-wide parallelism, and orders all dispatched units after prior work on `progress`.
+    ///
+    /// # Safety
+    ///
+    /// Every pointer in `base_data.shared.buffer_ptrs` must remain valid and free of unsynchronized
+    /// aliasing until `progress` completes all units issued by this call.
+    pub(crate) unsafe fn dispatch(
+        &mut self,
+        pliron_engine: &PlironEngine,
+        base_data: &PlironData,
+        cube_dim: CubeDim,
+        progress: &mut LaunchProgress,
+    ) {
         // A cube barrier only completes if every unit of the cube is running, so such a kernel
         // needs as many workers as the cube has units.
-        if requirements.needs_parallelism {
+        if pliron_engine.requirements().needs_parallelism {
             self.scheduler.ensure_workers(cube_dim.num_elems() as usize);
         }
 
+        let next_counter_step = progress.issue(cube_dim.num_elems() as u64);
         let mut i = 0;
         for unit_pos_x in 0..cube_dim.x {
             for unit_pos_y in 0..cube_dim.y {
@@ -95,12 +121,12 @@ impl Threadpool {
                     let mut pliron_data = base_data.clone();
                     pliron_data.set_unit_pos([unit_pos_x, unit_pos_y, unit_pos_z]);
 
-                    let atomic_counter = Arc::clone(atomic_counter);
+                    let completion = Arc::clone(progress.counter());
                     let compute_task = ComputeTask {
                         pliron_engine,
-                        pliron_data,
+                        pliron_data: Some(pliron_data),
                         next_counter_step,
-                        atomic_counter,
+                        completion,
                     };
                     self.scheduler.send(i, compute_task);
                     i += 1;
@@ -144,7 +170,7 @@ fn reserve_shared_memories(
             .reserve((block.size + padding) as u64, PageUpdate::Allow, failures)
             .expect("Failed to reserve the shared memory of the launch");
         let reserved = memory
-            .get_resource(handle.clone().binding(), None, None)
+            .get_resource(handle.to_binding(), None, None)
             .expect("Failed to resolve the shared memory of the launch");
         handles.push(handle);
 

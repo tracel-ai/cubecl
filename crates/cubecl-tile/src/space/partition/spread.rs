@@ -1,8 +1,8 @@
-//! How a distributed axis's tiles are handed to a scope's instances ([`Spread`]).
+//! How a distributed dimension's tiles are handed to a scope's instances ([`Spread`]).
 
-/// How a distributed axis's tiles are handed to a scope's instances.
+/// How a distributed dimension's tiles are handed to a scope's instances.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-pub(crate) enum Spread {
+pub enum Spread {
     /// Instance `i` owns a contiguous run (cube 0 → `{0,1}`, cube 1 → `{2,3}`).
     #[default]
     Contiguous,

@@ -19,8 +19,6 @@ workspace = true
 [features]
 autotune-checks = []
 persistence = ["std", "cubecl-environment/persistence"]
-# The native caches on SQLite instead of Turso; see `cubecl-environment`.
-rusqlite = ["persistence", "cubecl-environment/rusqlite"]
 channel-cell = []
 channel-mpsc = []
 channel-mutex = []
@@ -34,6 +32,9 @@ default = [
 ]
 exclusive-memory-only = []
 profile-tracy = ["dep:tracy-client"]
+# Deprecated: native persistence is always on SQLite now, so this only turns on
+# `persistence`. Kept so that manifests naming it still build.
+rusqlite = ["persistence"]
 std = [
     "cubecl-common/std",
     "cubecl-environment/std",
@@ -43,33 +44,27 @@ std = [
 ]
 tokio = ["cubecl-environment/tokio"]
 
-tracing = ["dep:tracing", "cubecl-common/tracing", "cubecl-ir/tracing"]
 
 [dependencies]
 # Runtime Deps
 log = { workspace = true }
-tracing = { workspace = true, features = ["attributes"], optional = true }
 
 bytemuck = { workspace = true }
 cfg-if = { workspace = true }
 # `serde` and `hash` are needed unconditionally (StableHash in id/kernel/
 # compiler, PartialEq on BenchmarkComputations) — not just by the persistent
 # cache, so they can't live only in the desktop target section below.
-cubecl-common = { workspace = true, features = [
-    "serde",
-    "hash",
-] }
+cubecl-common = { workspace = true, features = ["serde", "hash"] }
 cubecl-environment = { workspace = true }
-cubecl-ir = { workspace = true, features = [
-    "serde",
-] }
-cubecl-zspace = { workspace = true }
+cubecl-ir = { workspace = true, features = ["serde"] }
 cubecl-monitoring = { workspace = true }
+cubecl-zspace = { workspace = true }
 
 derive-new = { workspace = true }
 derive_more = { workspace = true, features = ["eq"] }
 hashbrown = { workspace = true }
 itertools = { workspace = true }
+num-traits = { workspace = true }
 pliron = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 smallvec = { workspace = true }
@@ -78,18 +73,15 @@ toml = { workspace = true, optional = true }
 md-5 = { workspace = true, optional = true }
 
 foldhash = { workspace = true }
-buildid = { workspace = true }
 thiserror = { workspace = true }
 
 futures-util = { workspace = true, default-features = false }
 
 # Persistent cache deps - has to match the cfg(std_io) cfg.
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android"))'.dependencies]
-cubecl-common = { workspace = true, features = [
-    "serde",
-    "hash",
-] }
-cubecl-environment = { workspace = true }
+cubecl-common = { workspace = true, features = ["serde", "hash"] }
+# These targets already link std through serde_json.
+cubecl-environment = { workspace = true, features = ["std-time"] }
 serde_json = { workspace = true, features = ["std"] }
 
 # Tracy if enabled.

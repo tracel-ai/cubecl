@@ -1,30 +1,32 @@
-use std::sync::{Arc, atomic::AtomicU64};
-
-use crossbeam_utils::CachePadded;
+use std::sync::Arc;
 
 use cubecl_llvm::{PlironData, PlironEngine};
 
-use crate::compute::threadpool::ThreadTask;
+use crate::compute::threadpool::{ThreadTask, completion_counter::CompletionCounter};
 
 pub struct ComputeTask {
     pub pliron_engine: PlironEngine,
-    pub pliron_data: PlironData,
+    pub pliron_data: Option<PlironData>,
     pub next_counter_step: u64,
-    pub atomic_counter: Arc<CachePadded<AtomicU64>>,
+    pub completion: Arc<CompletionCounter>,
 }
 
 impl ThreadTask for ComputeTask {
     fn is_ready(&self) -> bool {
-        self.atomic_counter
-            .load(std::sync::atomic::Ordering::Acquire)
-            >= self.next_counter_step
+        self.completion.completed() >= self.next_counter_step
     }
 }
 
 impl ComputeTask {
     pub fn compute(&mut self) {
-        self.pliron_engine.run_kernel(&mut self.pliron_data);
-        self.atomic_counter
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let mut data = self
+            .pliron_data
+            .take()
+            .expect("a compute task should execute once with its data present");
+        self.pliron_engine.run_kernel(&mut data);
+        // Release `SharedData::keepalive` bindings before signaling completion so
+        // `LaunchProgress::wait` observes every keepalive binding already dropped.
+        drop(data);
+        self.completion.complete_unit();
     }
 }
