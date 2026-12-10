@@ -630,9 +630,9 @@ impl<M: Marker> DummyServer<M> {
 
     /// Fails when the buffers `handles` name carry a failure — the claim check
     /// a read makes, through the same [`ErrorGraph::reports`] a real server's
-    /// [`StreamPool::ensure_written`] goes through.
+    /// [`MultiStream::ensure_written`] goes through.
     ///
-    /// [`StreamPool::ensure_written`]: cubecl_server::stream::StreamPool::ensure_written
+    /// [`MultiStream::ensure_written`]: cubecl_server::stream::MultiStream::ensure_written
     fn ensure_written<'a>(
         &self,
         handles: impl Iterator<Item = &'a BufferBinding>,

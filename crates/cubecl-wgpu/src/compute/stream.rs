@@ -38,7 +38,7 @@ use cubecl_server::{
     info_memory::{InfoMemory, SlotId, StagedInfo},
     logging::ServerLogger,
     memory_management::{ErrorGraph, FailureId, PageUpdate, SharedMemoryBindings},
-    stream::{StreamCapture, StreamMemory},
+    stream::{StreamCapture, Tainter},
     timestamp_profiler::TimestampProfiler,
 };
 #[cfg(renderdoc)]
@@ -120,7 +120,7 @@ pub struct WgpuStream {
     recording: GraphRecording,
 }
 
-impl StreamMemory for WgpuStream {
+impl Tainter for WgpuStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory.failure(&binding.memory, binding.range())
     }

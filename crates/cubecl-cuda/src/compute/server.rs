@@ -1,7 +1,9 @@
 use super::storage::gpu::{GpuResource, GpuStorage};
 use crate::compute::driver::Cuda;
 use crate::compute::modules::CudaCompiledKernel;
-use crate::compute::{Captures, Command, Window, context::CudaContext, stream::CudaStreamBackend};
+use crate::compute::{
+    Captures, Command, Window, context::CudaContext, stream::CudaEventStreamSyncer,
+};
 use cubecl_common::device::Device;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::{DeviceCaptures, ServerStorage};
@@ -33,10 +35,7 @@ use cubecl_server::{
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
     storage::{HostRange, ManagedResource},
-    stream::{
-        ExecuteScope, FailureStore, MultiStream, ScopedOutcome, StreamCapture, WriteScoped,
-        failed_writing,
-    },
+    stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
 };
 use cudarc::driver::sys::{
     CUstream, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
@@ -48,7 +47,7 @@ use std::{ffi::c_void, sync::Arc};
 pub struct CudaServer {
     ctx: CudaContext,
     device_id: DeviceId,
-    streams: MultiStream<CudaStreamBackend>,
+    streams: MultiStream<CudaEventStreamSyncer>,
     utilities: Arc<ServerUtilities>,
     /// The groups this device has joined — see [`Collectives`].
     collectives: Collectives<Cuda, crate::compute::events::Cuda>,
@@ -85,7 +84,7 @@ unsafe impl Send for CudaServer {}
 
 impl Server for CudaServer {
     fn logger(&self) -> Arc<ServerLogger> {
-        self.streams.logger.clone()
+        self.streams.logger().clone()
     }
 
     fn staging(&mut self, sizes: &[usize], stream_id: StreamId) -> Result<Vec<Bytes>, ServerError> {
@@ -239,7 +238,7 @@ impl Server for CudaServer {
                 let mut written = self.write_set();
                 written.extend(bindings.buffers_written(io).cloned());
                 peers.failed(&err);
-                failed_writing(self, stream_id, written, err);
+                self.fail_writing(stream_id, written, err);
                 return;
             }
         };
@@ -265,7 +264,7 @@ impl Server for CudaServer {
         // input of this device would: nothing runs on its stale bytes.
         if let Some(error) = peers.input_failure() {
             peers.failed(&error);
-            failed_writing(self, stream_id, written, error);
+            self.fail_writing(stream_id, written, error);
             return;
         }
         let outcome = ExecuteScope::launching(
@@ -293,7 +292,7 @@ impl Server for CudaServer {
     }
 
     fn compile_queued(&mut self) {
-        self.ctx.compile_queued(&self.streams.logger);
+        self.ctx.compile_queued(self.streams.logger());
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -366,7 +365,7 @@ impl Server for CudaServer {
         ExecuteScope::over(self, stream_id, written)
             .execute(|server| {
                 let mut streams = server.streams.resolve(stream_id, [].into_iter())?;
-                server.graphs.replay(graph, streams.current())
+                server.graphs.replay(graph, streams.current_mut())
             })
             .into_result()
     }
@@ -387,7 +386,7 @@ impl Server for CudaServer {
         // returns at enqueue time, so one may still be running against it. A
         // failed wait means no replay is still running, so destroying is safe.
         let synced = cubecl_environment::future::block_on(self.sync(Vec::new(), stream_id));
-        let stream = self.streams.try_stream_mut(&stream_id);
+        let stream = self.streams.get_mut(&stream_id);
         self.graphs.destroy(graph, stream);
         if let Err(err) = synced {
             // Claimed rather than reported at large: work on this stream that
@@ -399,7 +398,7 @@ impl Server for CudaServer {
             // and goes unclaimed. That is deliberate: whatever else was
             // enqueued reports through its own read, and widening this to the
             // stream is exactly the contamination the claim exists to avoid.
-            failed_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         }
     }
 
@@ -463,7 +462,7 @@ impl Server for CudaServer {
 
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
         // A stream that cannot be created has no memory to report.
-        self.streams.try_stream_mut(&stream_id)?;
+        self.streams.get_mut(&stream_id)?;
         // The stream exists, so resolving it creates nothing and cannot fail.
         self.command_no_inputs(stream_id)
             .ok()
@@ -615,7 +614,7 @@ impl ServerCommunication for CudaServer {
             return;
         };
         match error {
-            Some(error) => failed_writing(self, stream, written, error),
+            Some(error) => self.fail_writing(stream, written, error),
             None => self.streams.written(written.iter()),
         }
     }
@@ -693,7 +692,7 @@ impl CollectiveServer for CudaServer {
         &mut self.ctx.profiler
     }
 
-    fn streams(&mut self) -> &mut MultiStream<CudaStreamBackend> {
+    fn streams(&mut self) -> &mut MultiStream<CudaEventStreamSyncer> {
         &mut self.streams
     }
 
@@ -718,8 +717,8 @@ impl CollectiveServer for CudaServer {
     }
 }
 
-impl WriteScoped for CudaServer {
-    type Streams = MultiStream<CudaStreamBackend>;
+impl ScopedWriter for CudaServer {
+    type Streams = MultiStream<CudaEventStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.streams
@@ -729,9 +728,9 @@ impl WriteScoped for CudaServer {
         self.profile_failure(error);
     }
 
-    fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         self.streams
-            .try_stream_mut(&stream)
+            .get_mut(&stream)
             .map(|stream| &mut stream.capturing)
     }
 }
@@ -756,7 +755,7 @@ impl CudaServer {
             device_id,
             streams: MultiStream::new(
                 utilities.logger.clone(),
-                CudaStreamBackend::new(
+                CudaEventStreamSyncer::new(
                     mem_props,
                     mem_config,
                     utilities.logger.clone(),
@@ -816,7 +815,7 @@ impl CudaServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) -> Option<CudaCompiledKernel> {
-        let err = match self.ctx.load_kernel(&*kernel, id, &self.streams.logger) {
+        let err = match self.ctx.load_kernel(&*kernel, id, self.streams.logger()) {
             Ok(loaded) => return Some(loaded),
             Err(err) => err,
         };
@@ -830,7 +829,7 @@ impl CudaServer {
             written.extend(bindings.buffers_written(None).cloned());
             let err = ServerError::Launch(err);
             PeerLaunch::new(bindings, None).failed(&err);
-            failed_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }
@@ -859,7 +858,7 @@ impl CudaServer {
     ) -> Result<cudarc::driver::sys::CUstream, ServerError> {
         self.unsafe_set_current();
         let mut streams = self.streams.resolve(stream_id, [].into_iter())?;
-        let stream = streams.current();
+        let stream = streams.current_mut();
 
         if stream.capturing.is_recording() {
             return Err(ServerError::graph_state(format!(
@@ -978,9 +977,6 @@ impl CudaServer {
         // refine this to minimize allocations.
         let mut tensor_maps = Vec::new();
 
-        // Resolving is also where a discarded launch's deferred allocations get their
-        // device backing, so this can fail on a device the measured plan does
-        // not fit — reported, not panicked.
         for resource in bindings.resources.into_iter() {
             match resource {
                 KernelResource::Buffer(binding) => {
