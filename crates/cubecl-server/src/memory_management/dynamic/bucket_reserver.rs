@@ -63,8 +63,8 @@ impl BucketReserver {
         self.buckets.get_mut(pool_index as usize)
     }
 
-    /// Reserve `size` bytes on a page a bucket already holds, else allocate one
-    /// on the smallest bucket that accepts the size.
+    /// Reserve `size` bytes on a page the smallest accepting bucket already holds,
+    /// else allocate one on that bucket.
     ///
     /// # Errors
     ///
@@ -77,33 +77,26 @@ impl BucketReserver {
         mapping: PageMapping,
         failures: &mut ErrorGraph,
     ) -> Result<ManagedMemoryHandle, IoError> {
-        if let Some(handle) = self.try_reserve(size, failures) {
-            return Ok(handle);
-        }
-        let Some(bucket) = self
-            .buckets
-            .iter_mut()
-            .find(|bucket| bucket.accepts_bytes(size))
-        else {
+        let Some(bucket) = self.bucket_for_bytes_mut(size) else {
             return Err(IoError::BufferTooBig {
                 size,
                 backtrace: BackTrace::capture(),
             });
         };
+        if let Some(handle) = bucket.try_reserve(size, failures) {
+            return Ok(handle);
+        }
         bucket.alloc(storage, size, mapping, failures)
     }
 
-    /// Reserve `size` bytes on a page a bucket already holds. `None` when
-    /// none has one free.
+    /// Reserve `size` bytes on a page the smallest accepting bucket already holds.
+    /// `None` when no bucket accepts the size or that bucket has no free page.
     pub fn try_reserve(
         &mut self,
         size: u64,
         failures: &mut ErrorGraph,
     ) -> Option<ManagedMemoryHandle> {
-        self.buckets
-            .iter_mut()
-            .filter(|bucket| bucket.accepts_bytes(size))
-            .find_map(|bucket| bucket.try_reserve(size, failures))
+        self.bucket_for_bytes_mut(size)?.try_reserve(size, failures)
     }
 
     /// Release what the buckets no longer need.
@@ -125,6 +118,15 @@ impl BucketReserver {
             .iter()
             .map(ExclusiveSliceReserver::report)
             .collect()
+    }
+}
+
+impl BucketReserver {
+    /// The smallest bucket that accepts `size` bytes.
+    fn bucket_for_bytes_mut(&mut self, size: u64) -> Option<&mut ExclusiveSliceReserver> {
+        self.buckets
+            .iter_mut()
+            .find(|bucket| bucket.accepts_bytes(size))
     }
 }
 
@@ -245,5 +247,101 @@ mod tests {
                 .sum::<u64>(),
             1
         );
+    }
+
+    /// `reserve` reuses a freed page in the same bucket rather than allocating a second page.
+    #[test_log::test]
+    fn reserve_reuses_a_freed_page_in_the_same_bucket() {
+        let mut storage = BytesStorage::default();
+        let mut buckets = buckets();
+        let first = buckets
+            .reserve(
+                &mut storage,
+                1024,
+                PageMapping::Eager,
+                &mut ErrorGraph::default(),
+            )
+            .expect("a bucket should accept the size");
+        core::mem::drop(first);
+
+        let reused = buckets
+            .reserve(
+                &mut storage,
+                1024,
+                PageMapping::Eager,
+                &mut ErrorGraph::default(),
+            )
+            .expect("the bucket should reuse its freed page");
+        assert_eq!(reused.descriptor().location().pool, 0);
+        assert_eq!(
+            buckets
+                .report()
+                .iter()
+                .map(|report| report.page_count)
+                .sum::<u64>(),
+            1
+        );
+    }
+
+    /// `try_reserve` returns `None` when no bucket accepts the size.
+    #[test_log::test]
+    fn try_reserve_returns_none_past_the_largest_bucket() {
+        let mut buckets = buckets();
+
+        assert!(
+            buckets
+                .try_reserve(16 * MIB + 1, &mut ErrorGraph::default())
+                .is_none()
+        );
+    }
+
+    /// `try_reserve` does not claim a freed page from a larger bucket.
+    #[test_log::test]
+    fn try_reserve_does_not_steal_a_larger_buckets_page() {
+        let mut storage = BytesStorage::default();
+        let mut buckets = buckets();
+        let large = buckets
+            .reserve(
+                &mut storage,
+                16 * MIB,
+                PageMapping::Eager,
+                &mut ErrorGraph::default(),
+            )
+            .expect("the largest bucket should accept the max page size");
+        core::mem::drop(large);
+
+        assert!(
+            buckets
+                .try_reserve(1024, &mut ErrorGraph::default())
+                .is_none()
+        );
+    }
+
+    /// `reserve` allocates in its own bucket even when a larger bucket holds a freed page.
+    #[test_log::test]
+    fn reserve_stays_in_its_own_bucket_when_a_larger_bucket_has_a_free_page() {
+        let mut storage = BytesStorage::default();
+        let mut buckets = buckets();
+        let large = buckets
+            .reserve(
+                &mut storage,
+                16 * MIB,
+                PageMapping::Eager,
+                &mut ErrorGraph::default(),
+            )
+            .expect("the largest bucket should accept the max page size");
+        let large_pool = large.descriptor().location().pool;
+        core::mem::drop(large);
+
+        let small = buckets
+            .reserve(
+                &mut storage,
+                1024,
+                PageMapping::Eager,
+                &mut ErrorGraph::default(),
+            )
+            .expect("the smallest bucket should accept a small reservation");
+        assert_eq!(small.descriptor().location().pool, 0);
+        assert_ne!(small.descriptor().location().pool, large_pool);
     }
 }
