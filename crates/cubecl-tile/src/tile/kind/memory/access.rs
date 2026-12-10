@@ -1354,6 +1354,154 @@ fn outside_a_load(at: usize, rank: usize, width: usize) -> bool {
 }
 
 #[cube]
+pub fn revectored<H: Numeric>(this: &Memory, #[comptime] width: usize) -> Memory {
+    let old_width = comptime!(this.store().vector_size());
+    comptime!(assert!(
+        width > 0 && width.is_multiple_of(old_width),
+        "Tile::revectored: width {width} must be a positive multiple of current vector_size {old_width}"
+    ));
+    let ratio = comptime!(width / old_width);
+    comptime!(assert!(
+        this.address() == AddressSpace::Shared,
+        "Tile::revectored: only shared-memory tiles can be revectored"
+    ));
+    comptime!(assert!(
+        this.store().packing() == Packing::Plain,
+        "Tile::revectored: only plain (unpacked) tiles can be revectored"
+    ));
+    comptime!(assert!(
+        this.store().stored_tiles().is_empty(),
+        "Tile::revectored: storage-tiled buffers cannot be revectored"
+    ));
+    comptime!(assert!(
+        this.access().storage == WindowStorage::Stored(Storage::Strided),
+        "Tile::revectored: only strided storage can be revectored"
+    ));
+    comptime!(assert!(
+        this.access().overhang == Overhang::Never,
+        "Tile::revectored: only Overhang::Never tiles can be revectored"
+    ));
+    comptime!(assert!(
+        this.projection().is_direct() && !this.layout().projection.is_tiled(),
+        "Tile::revectored: only direct, untiled projections can be revectored"
+    ));
+    comptime!(assert!(
+        this.layout().rows == RowArrangement::InOrder
+            && this.layout().order == StageOrder::AsSource,
+        "Tile::revectored: only dense, unswizzled stages in source order can be revectored"
+    ));
+    comptime!(assert!(
+        this.layout().paging.is_none()
+            && this.source_window().is_none()
+            && this.index().is_none(),
+        "Tile::revectored: paged, gathered or indexed tiles cannot be revectored"
+    ));
+    let first_line = this.store().first_line();
+    comptime!(assert!(
+        first_line.is_some_and(|line| line.is_multiple_of(ratio)),
+        "Tile::revectored: first_line {first_line:?} must be known and divisible by {ratio}"
+    ));
+    let ws = this.window_start().constant();
+    comptime!(assert!(
+        ws.is_some_and(|start| (start as usize).is_multiple_of(ratio)),
+        "Tile::revectored: window_start {ws:?} must be known and divisible by {ratio}"
+    ));
+    let rank = comptime!(this.projection().physical_rank());
+    comptime!(assert!(
+        rank >= 1,
+        "Tile::revectored: tile must have at least one axis"
+    ));
+    let last = comptime!(rank - 1);
+
+    let mut physical_shape = Coords::<u32>::new();
+    let mut physical_strides = Coords::<u32>::new();
+    let mut origin = Coords::<i32>::new();
+    let mut extent = Coords::<u32>::new();
+    let mut bound = Coords::<u32>::new();
+
+    #[unroll]
+    for p in 0..rank {
+        if comptime!(p == last) {
+            let s_val = this.layout().physical_shape.at(p).constant();
+            let st_val = this.layout().physical_strides.at(p).constant();
+            let o_val = this.window().origin.at(p).constant();
+            let e_val = this.window().extent.at(p).constant();
+            let b_val = this.window().bound.at(p).constant();
+            comptime!(assert!(
+                s_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
+                "Tile::revectored: innermost physical shape {s_val:?} must be known and divisible by {ratio}"
+            ));
+            comptime!(assert!(
+                st_val == Some(1),
+                "Tile::revectored: innermost physical stride {st_val:?} must be 1"
+            ));
+            comptime!(assert!(
+                o_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
+                "Tile::revectored: innermost window origin {o_val:?} must be known and divisible by {ratio}"
+            ));
+            comptime!(assert!(
+                e_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
+                "Tile::revectored: innermost window extent {e_val:?} must be known and divisible by {ratio}"
+            ));
+            comptime!(assert!(
+                b_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
+                "Tile::revectored: innermost window bound {b_val:?} must be known and divisible by {ratio}"
+            ));
+            physical_shape.push(comptime!((s_val.unwrap() as usize / ratio) as u32).runtime());
+            physical_strides.push(1u32);
+            origin.push(comptime!((o_val.unwrap() as usize / ratio) as i32).runtime());
+            extent.push(comptime!((e_val.unwrap() as usize / ratio) as u32).runtime());
+            bound.push(comptime!((b_val.unwrap() as usize / ratio) as u32).runtime());
+        } else {
+            let st_val = this.layout().physical_strides.at(p).constant();
+            comptime!(assert!(
+                st_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
+                "Tile::revectored: outer stride on axis {p} ({st_val:?}) must be known and divisible by {ratio}"
+            ));
+            physical_shape.push(this.layout().physical_shape.at(p));
+            physical_strides.push(comptime!((st_val.unwrap() as usize / ratio) as u32).runtime());
+            origin.push(this.window().origin.at(p));
+            extent.push(this.window().extent.at(p));
+            bound.push(this.window().bound.at(p));
+        }
+    }
+
+    if comptime!(ratio == 1) {
+        this.clone()
+    } else {
+        let size!(W) = width;
+        let store = this.store().revectored::<H, W>(ratio);
+        let layout = BufferLayout {
+            physical_shape,
+            physical_strides,
+            projection: comptime!(this.layout().projection.clone()),
+            rows: comptime!(this.layout().rows),
+            order: comptime!(this.layout().order),
+            paging: ComptimeOption::new_None(),
+        };
+        let window = Window::new(
+            origin,
+            extent,
+            bound,
+            comptime!(this.window().signed),
+            comptime!(this.window().boundaries.clone()),
+        );
+        let window_start = comptime!((ws.unwrap() as usize / ratio) as u32).runtime();
+        this.rebased(
+            store,
+            layout,
+            window,
+            comptime!(this.projection().clone()),
+            window_start,
+            RuntimeMap::integral(rank),
+            comptime!(this.access().clone()),
+            comptime!(this.unit_share()),
+            comptime!(this.split_share()),
+        )
+    }
+}
+
+#[cube]
 pub fn within(
     this: &Memory,
     #[comptime] dimension: Dimension,
@@ -2022,5 +2170,88 @@ mod tests {
         let from: NativeExpand<usize> = 0usize.into_expand(&scope);
         let until: NativeExpand<usize> = 8usize.into_expand(&scope);
         within::expand(&scope, memory, N, from, until);
+    }
+
+    #[test]
+    fn revectored_widens_dense_strided_smem_before_and_after_restricted() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let space = Space::new(&[(A, 4), (S, 2), (B, 16)]);
+        let stage = SmemStage {
+            space,
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        let wide = tile.__expand_revectored_method(&scope, 8);
+        assert_eq!(wide.__expand_vector_size_method(&scope), 8);
+        let role0 = wide.__expand_restricted_method(&scope, S, 0);
+        let role1 = wide.__expand_restricted_method(&scope, S, 1);
+        assert_eq!(role0.__expand_vector_size_method(&scope), 8);
+        assert_eq!(role1.__expand_vector_size_method(&scope), 8);
+
+        // Also valid when revectored after restriction (first_line = 16, divisible by 8).
+        let after = tile
+            .__expand_restricted_method(&scope, S, 1)
+            .__expand_revectored_method(&scope, 8);
+        assert_eq!(after.__expand_vector_size_method(&scope), 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "innermost physical shape")]
+    fn revectored_refuses_unaligned_innermost_shape() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let space = Space::new(&[(B, 12)]);
+        let stage = SmemStage {
+            space,
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        let _ = tile.__expand_revectored_method(&scope, 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "outer stride")]
+    fn revectored_refuses_unaligned_outer_stride() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let space = Space::new(&[(A, 4), (B, 12)]);
+        let stage = SmemStage {
+            space,
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        let _ = tile.__expand_revectored_method(&scope, 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "first_line")]
+    fn revectored_refuses_unaligned_first_line() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let space = Space::new(&[(A, 4), (S, 2), (B, 12)]);
+        let stage = SmemStage {
+            space,
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        let role1 = tile.__expand_restricted_method(&scope, S, 1);
+        let _ = role1.__expand_revectored_method(&scope, 8);
     }
 }
