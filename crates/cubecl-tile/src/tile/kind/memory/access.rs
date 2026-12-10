@@ -1607,7 +1607,7 @@ fn choose_widened_plan(
 #[cube]
 fn apply_widened_plan<H: Numeric>(this: &Memory, #[comptime] plan: WidenedPlan) -> Memory {
     let rank = comptime!(this.projection().physical_rank());
-    let last = comptime!(rank - 1);
+    let last = rank - 1;
     let mut physical_shape = Coords::<u32>::new();
     let mut physical_strides = Coords::<u32>::new();
     let mut origin = Coords::<i32>::new();
@@ -1617,16 +1617,16 @@ fn apply_widened_plan<H: Numeric>(this: &Memory, #[comptime] plan: WidenedPlan) 
     #[unroll]
     for p in 0..last {
         physical_shape.push(this.layout().physical_shape.at(p));
-        physical_strides.push(comptime!(plan.outer_strides_lines[p]).runtime());
+        physical_strides.push(plan.outer_strides_lines[p].runtime());
         origin.push(this.window().origin.at(p));
         extent.push(this.window().extent.at(p));
         bound.push(this.window().bound.at(p));
     }
-    physical_shape.push(comptime!(plan.inner_shape_lines).runtime());
+    physical_shape.push(plan.inner_shape_lines.runtime());
     physical_strides.push(1u32);
-    origin.push(comptime!(plan.inner_origin_lines).runtime());
-    extent.push(comptime!(plan.inner_extent_lines).runtime());
-    bound.push(comptime!(plan.inner_bound_lines).runtime());
+    origin.push(plan.inner_origin_lines.runtime());
+    extent.push(plan.inner_extent_lines.runtime());
+    bound.push(plan.inner_bound_lines.runtime());
 
     let size!(W) = plan.width_values;
     let store = this.store().widened::<H, W>();
@@ -1634,7 +1634,7 @@ fn apply_widened_plan<H: Numeric>(this: &Memory, #[comptime] plan: WidenedPlan) 
         physical_shape,
         physical_strides,
         projection: comptime!(this.layout().projection.clone()),
-        rows: comptime!(plan.rows),
+        rows: plan.rows,
         order: comptime!(this.layout().order),
         paging: ComptimeOption::new_None(),
     };
@@ -1645,7 +1645,7 @@ fn apply_widened_plan<H: Numeric>(this: &Memory, #[comptime] plan: WidenedPlan) 
         comptime!(this.window().signed),
         comptime!(this.window().boundaries.clone()),
     );
-    let window_start = comptime!(plan.window_start_lines).runtime();
+    let window_start = plan.window_start_lines.runtime();
     this.rebased(
         store,
         layout,
