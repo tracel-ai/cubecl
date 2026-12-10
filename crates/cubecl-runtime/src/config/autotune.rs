@@ -23,6 +23,14 @@ pub struct AutotuneConfig {
     #[serde(default)]
     pub level: AutotuneLevel,
 
+    /// Override for the fraction of modeled peak throughput a candidate must reach to
+    /// short-circuit a tuning round, independent of [`level`](Self::level)'s key anchoring.
+    ///
+    /// When `None`, the fraction comes from [`Thresholds::for_level`](crate::tune::Thresholds::for_level).
+    /// Ignored at [`AutotuneLevel::Full`], which stays unbounded so every candidate is measured.
+    #[serde(default)]
+    pub threshold_fraction: Option<f32>,
+
     /// Whether to disable the persistent cache of autotune results.
     ///
     /// The in-memory cache is unaffected: a key is still tuned only once per process.
@@ -32,6 +40,14 @@ pub struct AutotuneConfig {
     /// Whether to disable the short circuit logic during autotuning.
     #[serde(default)]
     pub disable_short_circuit: bool,
+
+    /// Whether to skip racing candidates and elect the first candidate in plan order that warms up
+    /// without error.
+    ///
+    /// Existing entries in the persistent store still serve their keys; an unmeasured winner is
+    /// kept in memory only and never written to the persistent store.
+    #[serde(default)]
+    pub disable_races: bool,
 
     /// Sampling budget and elimination thresholds used while benchmarking candidates.
     #[serde(default)]
@@ -250,5 +266,13 @@ mod tests {
         };
 
         assert_eq!(config.clamped_speed_factor(), 1.0);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn disable_races_is_read_from_toml() {
+        let config: AutotuneConfig = toml::from_str("disable_races = true").unwrap();
+
+        assert!(config.disable_races);
     }
 }

@@ -18,6 +18,7 @@ pub fn offline_device_properties(plane_dim: u32) -> DeviceProperties {
     let hardware = HardwareProperties {
         load_width: 128,
         vector_register_count: None,
+        max_unit_register_count: None,
         plane_size_min: plane_dim,
         plane_size_max: plane_dim,
         max_bindings: 32,

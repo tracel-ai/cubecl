@@ -53,7 +53,7 @@ const MIN_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 /// with a pool per size.
 ///
 /// What a workload allocates decides which pool serves it: zero-sized
-/// allocations and the metadata churn have a pool each, and everything else
+/// allocations and the small ones have a pool each, and everything else
 /// is carved from the [arena](ArenaReserver), whose pages follow the largest
 /// allocation served so far.
 ///
@@ -63,21 +63,20 @@ pub struct AdaptiveReserver {
     /// Zero-sized allocations, which cannot take an offset into a page (on
     /// wgpu at least).
     tiny: ExclusiveSliceReserver,
-    /// Kernel metadata — shapes, strides, scalars — churns thousands of tiny
-    /// slices. Kept off the arena's pages so they neither fragment them nor
-    /// count toward their size.
+    /// Small allocations, which churn by the thousand. Kept off the arena's
+    /// pages so they neither fragment them nor count toward their size.
     small: PagedSliceReserver,
     /// The small allocations kept apart from the room the stream's graphs share
     /// on `small`, as the separate arena keeps the larger ones apart from the
-    /// arena's: the metadata a graph keeps, and small work outside a capture
-    /// once graphs pin every page of `small`.
+    /// arena's: the small outputs and inputs a graph keeps, and small work
+    /// outside a capture once graphs pin every page of `small`.
     small_separate: PagedSliceReserver,
     /// Everything else.
     arena: ArenaReserver,
-    /// What outlives a graph capture — its outputs, the metadata its graph
-    /// keeps — apart from the arena, whose pages the stream's graphs share
-    /// (see [`AllocationKind::GraphOutput`]), and the work outside a capture that
-    /// finds no unpinned room on the arena once graphs pin it. No graph's
+    /// What outlives a graph capture — its outputs — apart from the arena,
+    /// whose pages the stream's graphs share
+    /// (see [`AllocationKind::GraphOutput`]), and work outside a capture its
+    /// pages fit, once a graph guards an arena page. No graph's
     /// replay writes its free room, so they pack together whatever pages
     /// graphs pinned. Never relocated: what it holds is pinned by the graphs
     /// that read and write it.
@@ -181,18 +180,17 @@ impl AdaptiveReserver {
     ///
     /// A capture's temporaries share the room on pinned pages of the arena or
     /// of the small pool, by size. What [`AllocationKind::GraphOutput`] asks
-    /// for, the metadata a capture's info cache keeps for every graph among it,
-    /// goes to the separate arena or the small separate pool, since a buffer
+    /// for goes to the separate arena or the small separate pool, since a buffer
     /// kept past its capture must never sit where another graph's replay
     /// writes.
     ///
     /// What [`AllocationKind::Eager`] asks for takes the unpinned room of the
     /// arena or the small pool, and the room kept apart once graphs pin every
-    /// page of the small pool, or of the arena's current pool when the pages
-    /// of both arenas fit it. A new page of the current size would hold little
-    /// more than that buffer: the arena's pages are sized to the largest
-    /// temporary, and a recording's input, kept for its graph's life and read
-    /// by it, would leave the page pinned and never empty, a page per graph.
+    /// page of the small pool, or once a graph guards a page of the arena when
+    /// the pages of both arenas fit it. Any such buffer may be a recording's
+    /// input, kept for its graph's life and read by it: on a page of the shared
+    /// pools it would leave the page pinned and never empty, a page per graph.
+    /// A buffer the separate arena's pages do not fit still takes the arena.
     /// One that outgrows the arena's pages grows them as it would.
     ///
     /// # Errors
@@ -359,8 +357,8 @@ impl AdaptiveReserver {
     ///
     /// What carves the pools kept apart is never written by a replay, so their
     /// pinned pages are its to share. Work outside a capture goes there only
-    /// once graphs pin every page it could take otherwise: before that, the
-    /// unpinned room and a new page of the shared pools serve it.
+    /// once a graph guards a page of the pool it would take otherwise: before
+    /// that, the unpinned room and a new page of the shared pools serve it.
     fn placement(&self, size: u64, kind: AllocationKind) -> Placement {
         let small = self.small.accepts_bytes(size);
         let (pool, room) = match (kind, small) {
@@ -383,12 +381,12 @@ impl AdaptiveReserver {
     }
 
     /// Whether work outside a capture of `size_bytes`, past the small pool, goes to the
-    /// separate arena: once graphs pin every page of the arena's current pool, when both
+    /// separate arena: once a graph guards a page of the arena, when both
     /// arenas' pages fit it. It never grows the separate arena's pages, whose slots nothing
     /// frees, since it is never relocated: a page size eager work took would be one graphs'
     /// outputs could not.
     fn eager_bytes_go_apart(&self, size_bytes: u64) -> bool {
-        self.arena.is_pinned()
+        self.arena.has_guarded_page()
             && self.arena.fits_bytes(size_bytes)
             && self.separate.fits_bytes(size_bytes)
     }

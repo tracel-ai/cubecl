@@ -7,128 +7,108 @@ use cubecl_std::tensor::{
     view::launch::VirtualViewLayoutLaunch,
 };
 
-use crate::*;
+use crate::launch::arg::tensor::TileTensorLaunch;
+use crate::layout::projection::base::Projection;
+use crate::space::dimension::Dimension;
+use crate::spec::base::TileSpec;
 
-/// The box a TMA descriptor moves: logical `(rows, cols)`, optional batch, and whether the
+/// The box a TMA descriptor moves: its logical row and column counts, optional batch, and whether the
 /// descriptor is transposed (column-major).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TmaBox {
-    pub rows: u32,
-    pub cols: u32,
+    pub row_count: u32,
+    pub col_count: u32,
     pub batch: Option<u32>,
     pub transposed: bool,
 }
 
-impl TileTensorLaunch {
-    /// A TMA tensor map as a tile tensor over `dimensions`: two, or three with `shape.batch` set.
-    pub fn tensor_map(
-        tensor_map: TensorMapArg<Tiled>,
-        dimensions: &[Dimension],
-        shape: TmaBox,
-    ) -> Self {
-        let layout = Self::dyn_layout(dimensions, shape);
-        Self::of_tensor_map(
-            tensor_map,
-            VirtualViewLayoutLaunch::new::<IntoDynLayout<TmaDynLayout>>(layout),
-            TileSpec::direct(dimensions),
-        )
-    }
-
-    /// The layout of a descriptor over `dimensions`.
-    fn dyn_layout(dimensions: &[Dimension], shape: TmaBox) -> TmaDynLayoutLaunch {
-        let batched = match (dimensions.len(), shape.batch) {
-            (2, None) => false,
-            (3, Some(_)) => true,
-            (r, batch) => panic!(
-                "TileTensorLaunch::tensor_map: the descriptor is (batch, row, col); {r} dimensions with \
-                 batch {batch:?} is not a matrix nor a batched one"
-            ),
-        };
-        let axes = (shape.batch.unwrap_or(1), shape.rows, shape.cols);
-        TmaDynLayoutLaunch::new(axes, batched, shape.transposed)
-    }
+pub fn tensor_map(
+    tensor_map: TensorMapArg<Tiled>,
+    dimensions: &[Dimension],
+    shape: TmaBox,
+) -> TileTensorLaunch {
+    let layout = dyn_layout(dimensions, shape);
+    TileTensorLaunch::of_tensor_map(
+        tensor_map,
+        VirtualViewLayoutLaunch::new::<IntoDynLayout<TmaDynLayout>>(layout),
+        TileSpec::direct(dimensions),
+    )
 }
 
-impl TileTensorLaunch {
-    /// A TMA tensor map as a tile tensor over `dimensions`, `extents` along each, whose descriptor
-    /// axes are not the tile's own dimensions: each descriptor coordinate is read off a position
-    /// over `dimensions` as `coordinates` says, as a block-split operand lands in a descriptor over
-    /// the matrix it splits (its `KB` and `KI` one column).
-    ///
-    /// # Panics
-    ///
-    /// Where `extents` does not give one extent a dimension, or a term reads past `dimensions`.
-    pub fn tensor_map_folded(
-        tensor_map: TensorMapArg<Tiled>,
-        dimensions: &[Dimension],
-        extents: &[u32],
-        coordinates: TmaCoordinates,
-    ) -> Self {
-        Self::with_coordinates(
-            tensor_map,
-            TileSpec::direct(dimensions),
-            extents,
-            coordinates,
-        )
-    }
+/// The layout of a descriptor over `dimensions`.
+fn dyn_layout(dimensions: &[Dimension], shape: TmaBox) -> TmaDynLayoutLaunch {
+    let batched = match (dimensions.len(), shape.batch) {
+        (2, None) => false,
+        (3, Some(_)) => true,
+        (r, batch) => panic!(
+            "TileTensorLaunch::tensor_map: the descriptor is (batch, row, col); {r} dimensions with \
+             batch {batch:?} is not a matrix nor a batched one"
+        ),
+    };
+    let axes = (shape.batch.unwrap_or(1), shape.row_count, shape.col_count);
+    TmaDynLayoutLaunch::new(axes, batched, shape.transposed)
+}
 
-    /// [`tensor_map_folded`](Self::tensor_map_folded) over an operand read through `projection`,
-    /// its dimensions the tile's, `extents` along each: what a gather of the same buffer reads,
-    /// stated for a descriptor. A stage of it is the compacted window the projection reads (a
-    /// word of scales every few blocks, say), which the engine lands as it lies: the box must be
-    /// that window, row-major.
-    ///
-    /// # Panics
-    ///
-    /// As [`tensor_map_folded`](Self::tensor_map_folded), and for a folded projection
-    /// ([`Projection::folded`]), whose windows are not boxes.
-    pub fn tensor_map_with_coordinates_through(
-        tensor_map: TensorMapArg<Tiled>,
-        projection: Projection,
-        extents: &[u32],
-        coordinates: TmaCoordinates,
-    ) -> Self {
-        assert!(
-            projection.digit_dimensions().is_empty(),
-            "TileTensorLaunch::tensor_map_with_coordinates_through: a folded operand's window \
-             covers every value of each digit, not the cells a tile reads, so it lands as no \
-             descriptor box"
-        );
-        Self::with_coordinates(tensor_map, TileSpec::new(projection), extents, coordinates)
-    }
+pub fn tensor_map_folded(
+    tensor_map: TensorMapArg<Tiled>,
+    dimensions: &[Dimension],
+    extents: &[u32],
+    coordinates: TmaCoordinates,
+) -> TileTensorLaunch {
+    with_coordinates(
+        tensor_map,
+        TileSpec::direct(dimensions),
+        extents,
+        coordinates,
+    )
+}
 
-    /// The body both descriptors with coordinates share, over `spec`'s dimensions.
-    fn with_coordinates(
-        tensor_map: TensorMapArg<Tiled>,
-        spec: TileSpec,
-        extents: &[u32],
-        coordinates: TmaCoordinates,
-    ) -> Self {
-        let dimensions = spec.projection.dimensions().to_vec();
-        assert_eq!(
-            extents.len(),
-            dimensions.len(),
-            "TileTensorLaunch::tensor_map_folded: one extent a dimension, {dimensions:?} against {extents:?}"
-        );
-        assert!(
-            coordinates
-                .axes
-                .iter()
-                .flatten()
-                .all(|term| term.position < dimensions.len()),
-            "TileTensorLaunch::tensor_map_folded: a term reads a position past {dimensions:?}"
-        );
-        let mut shape = SequenceArg::new();
-        for &extent in extents {
-            shape.push(extent);
-        }
-        let layout = TmaFoldedLayoutLaunch::new(shape, coordinates);
-        Self::of_tensor_map(
-            tensor_map,
-            VirtualViewLayoutLaunch::new::<IntoDynLayout<TmaFoldedLayout>>(layout),
-            spec,
-        )
+pub fn tensor_map_with_coordinates_through(
+    tensor_map: TensorMapArg<Tiled>,
+    projection: Projection,
+    extents: &[u32],
+    coordinates: TmaCoordinates,
+) -> TileTensorLaunch {
+    assert!(
+        projection.digit_dimensions().is_empty(),
+        "TileTensorLaunch::tensor_map_with_coordinates_through: a flattened operand's window \
+         covers every value of each digit, not the cells a tile reads, so it lands as no \
+         descriptor box"
+    );
+    with_coordinates(tensor_map, TileSpec::new(projection), extents, coordinates)
+}
+
+/// The body both descriptors with coordinates share, over `spec`'s dimensions.
+fn with_coordinates(
+    tensor_map: TensorMapArg<Tiled>,
+    spec: TileSpec,
+    extents: &[u32],
+    coordinates: TmaCoordinates,
+) -> TileTensorLaunch {
+    let dimensions = spec.projection().dimensions().to_vec();
+    assert_eq!(
+        extents.len(),
+        dimensions.len(),
+        "TileTensorLaunch::tensor_map_folded: one extent a dimension, {dimensions:?} against {extents:?}"
+    );
+    assert!(
+        coordinates
+            .axes
+            .iter()
+            .flatten()
+            .all(|term| term.position < dimensions.len()),
+        "TileTensorLaunch::tensor_map_folded: a term reads a position past {dimensions:?}"
+    );
+    let mut shape = SequenceArg::new();
+    for &extent in extents {
+        shape.push(extent);
     }
+    let layout = TmaFoldedLayoutLaunch::new(shape, coordinates);
+    TileTensorLaunch::of_tensor_map(
+        tensor_map,
+        VirtualViewLayoutLaunch::new::<IntoDynLayout<TmaFoldedLayout>>(layout),
+        spec,
+    )
 }
 
 /// One term of a descriptor coordinate: the position along the tile's `position`-th dimension,
@@ -158,7 +138,16 @@ impl TmaTerm {
     }
 
     /// This term over `divisor`: a position the box's origin only ever takes at multiples of it.
+    ///
+    /// # Assumptions
+    ///
+    /// `divisor` is at least one.
+    ///
+    /// # Panics
+    ///
+    /// Where `divisor` is zero.
     pub fn over(self, divisor: u32) -> Self {
+        assert!(divisor > 0, "TmaTerm::over: the divisor should not be zero");
         Self { divisor, ..self }
     }
 
@@ -173,13 +162,15 @@ impl TmaTerm {
 /// outermost first, the order the descriptor states its axes in.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct TmaCoordinates {
+    /// The terms of each descriptor axis, outermost first: an Arrival Usage, each axis's terms
+    /// summed in order.
     pub axes: Vec<Vec<TmaTerm>>,
 }
 
 /// In-kernel tensor-map layout landing a tile's position, over its own dimensions, in a descriptor
 /// whose axes sum them ([`TmaCoordinates`]).
 #[derive(CubeType, CubeLaunch, Clone)]
-pub(crate) struct TmaFoldedLayout {
+pub struct TmaFoldedLayout {
     /// The extent of each of the tile's dimensions.
     shape: CoordsDyn,
     #[cube(comptime)]
@@ -204,11 +195,8 @@ impl Layout for TmaFoldedLayout {
             #[unroll]
             for t in 0..terms.len() {
                 let term = comptime!(terms[t]);
-                let mut value = pos[term.position] * term.scale;
-                if term.modulus != 0 {
-                    value %= term.modulus;
-                }
-                coordinate += value / term.divisor;
+                coordinate +=
+                    folded_term(pos[term.position], term.scale, term.modulus, term.divisor);
             }
             src.push(coordinate);
         }
@@ -247,7 +235,7 @@ pub enum TmaLanding {
 /// In-kernel tensor-map layout aligning logical [`CoordsDyn`] to the descriptor's
 /// `(batch, row, col)`.
 #[derive(CubeType, CubeLaunch, Clone)]
-pub(crate) struct TmaDynLayout {
+pub struct TmaDynLayout {
     /// Logical `(batch, rows, cols)` of the operand.
     axes: (u32, u32, u32),
     #[cube(comptime)]
@@ -270,15 +258,12 @@ impl Layout for TmaDynLayout {
         } else {
             src.push(0u32);
         }
-        let (r, c) = comptime!(if self.batched { (1, 2) } else { (0, 1) });
-        // TMA discards the last stride, so a col-major descriptor is transposed; swap back.
-        if comptime!(self.transposed) {
-            src.push(pos[c]);
-            src.push(pos[r]);
-        } else {
-            src.push(pos[r]);
-            src.push(pos[c]);
-        }
+        let (first, second) = comptime!(descriptor_order(
+            row_col_positions_after_batch(self.batched),
+            self.transposed
+        ));
+        src.push(pos[first]);
+        src.push(pos[second]);
         src
     }
 
@@ -300,5 +285,104 @@ impl Layout for TmaDynLayout {
 
     fn is_in_bounds(&self, _pos: Self::Coordinates) -> bool {
         true
+    }
+}
+
+/// The positions of a [`TmaDynLayout`]'s row and column coordinates, after a batch one where
+/// `batched`.
+fn row_col_positions_after_batch(batched: bool) -> (usize, usize) {
+    if batched { (1, 2) } else { (0, 1) }
+}
+
+/// The row and column positions in the order a [`TmaDynLayout`]'s descriptor takes them: TMA
+/// discards the last stride, so a col-major descriptor is `transposed`, and its coordinates are
+/// swapped back.
+fn descriptor_order((row, col): (usize, usize), transposed: bool) -> (usize, usize) {
+    if transposed { (col, row) } else { (row, col) }
+}
+
+/// One [`TmaTerm`] of a descriptor coordinate at `position`: times `scale`, modulo `modulus`
+/// where it is not zero, over `divisor`.
+///
+/// # Assumptions
+///
+/// `divisor` is at least one.
+#[cube(harness)]
+fn folded_term(
+    position: u32,
+    #[comptime] scale: u32,
+    #[comptime] modulus: u32,
+    #[comptime] divisor: u32,
+) -> u32 {
+    let value = position * scale;
+    let wrapped = if modulus != 0 { value % modulus } else { value };
+    wrapped / divisor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl_runtime::TestRuntime;
+
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+
+    /// A term scales its position, wraps it into its modulus, then divides it.
+    #[test]
+    fn a_term_scales_wraps_then_divides() {
+        assert_eq!(folded_term::harness::<TestRuntime>(7, 3, 8, 2), 2);
+    }
+
+    /// A term of no modulus does not wrap.
+    #[test]
+    fn a_term_of_no_modulus_does_not_wrap() {
+        assert_eq!(folded_term::harness::<TestRuntime>(7, 3, 0, 2), 10);
+    }
+
+    /// A term over nothing would divide by zero.
+    #[test]
+    #[should_panic(expected = "TmaTerm::over: the divisor should not be zero")]
+    fn a_term_over_zero_panics() {
+        let _ = TmaTerm::dimension(0).over(0);
+    }
+
+    /// A descriptor reads a matrix of two dimensions or a batched one of three, nothing else.
+    #[test]
+    #[should_panic(expected = "is not a matrix nor a batched one")]
+    fn a_descriptor_of_two_dimensions_and_a_batch_panics() {
+        let _ = dyn_layout(
+            &[M, N],
+            TmaBox {
+                row_count: 8,
+                col_count: 8,
+                batch: Some(2),
+                transposed: false,
+            },
+        );
+    }
+
+    /// The row and column follow a batch coordinate where there is one.
+    #[test]
+    fn a_batched_descriptor_reads_its_row_and_column_after_the_batch() {
+        assert_eq!(row_col_positions_after_batch(true), (1, 2));
+    }
+
+    /// An unbatched descriptor reads its row and column first.
+    #[test]
+    fn an_unbatched_descriptor_reads_its_row_and_column_first() {
+        assert_eq!(row_col_positions_after_batch(false), (0, 1));
+    }
+
+    /// A transposed descriptor takes its column first.
+    #[test]
+    fn a_transposed_descriptor_takes_its_column_first() {
+        assert_eq!(descriptor_order((0, 1), true), (1, 0));
+    }
+
+    /// A descriptor as it lies takes its row first.
+    #[test]
+    fn a_descriptor_as_it_lies_takes_its_row_first() {
+        assert_eq!(descriptor_order((0, 1), false), (0, 1));
     }
 }

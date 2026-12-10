@@ -24,8 +24,7 @@ use cubecl::{
 use cubecl_common::{e2m1, e4m3};
 use cubecl_tile::kind::Field;
 use cubecl_tile::layout::PhysicalAxisMap;
-use cubecl_tile::layout::split;
-use cubecl_tile::stage::{Prefetch, RowChunks, UnitRead};
+use cubecl_tile::stage::{Pipelining, RingRoom, RowChunks, UnitRead};
 use cubecl_tile::*;
 use half::f16;
 
@@ -48,7 +47,7 @@ const KB: Dimension = Dimension(2);
 const KI: Dimension = Dimension(3);
 
 /// The register block the contractions here run under, but for the wide-lhs one.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `c = (a ⊗ s) · b`, with `s` at whatever granularity its own projection states.
 #[cube(launch)]
@@ -1806,14 +1805,14 @@ fn wide_lhs_scaled_matmul(
     c.zero();
     for region in space.over(&level) {
         let mut c_r = c.at(&region).accumulating(
-            comptime!(SoftwareMatmul::new(64).component_fanout()),
+            comptime!(SoftwareMatmul::with_register_budget(64).component_fanout()),
             Semiring::SumProd,
         );
         match side {
             Scaled::Lhs => c_r.mma(&a.at(&region).mul(&scale.at(&region)), &b.at(&region)),
             Scaled::Rhs => c_r
                 .accumulating(
-                    comptime!(SoftwareMatmul::new(64).component_fanout()),
+                    comptime!(SoftwareMatmul::with_register_budget(64).component_fanout()),
                     Semiring::SumProd,
                 )
                 .mma(&a.at(&region), &b.at(&region).mul(&scale.at(&region))),
@@ -2317,15 +2316,18 @@ enum TileScales {
     Ue4m3,
     /// `ue8m0` bytes, four to a word: what MXFP4 carries, a power of two each.
     Ue8m0,
+    /// `ue8m0` bytes stored plain, a byte each: MXFP4's scales where a word of them would span
+    /// more steps than a stage holds.
+    Ue8m0Plain,
 }
 
 impl TileScales {
-    /// Whether these scales are packed words, which a decoding fill holds as stored across a
-    /// contraction.
-    fn in_words(self) -> bool {
+    /// Whether a decoding fill holds these scales as stored across a contraction: packed words,
+    /// or plain bytes held one to a word.
+    fn held_as_stored(self) -> bool {
         match self {
             TileScales::F32 => false,
-            TileScales::Ue4m3 | TileScales::Ue8m0 => true,
+            TileScales::Ue4m3 | TileScales::Ue8m0 | TileScales::Ue8m0Plain => true,
         }
     }
 }
@@ -2448,7 +2450,10 @@ impl TileOrdered {
             .gathered(
                 Projection::axes()
                     .axis(M)
-                    .axis(split(&[(KB, self.k_tiles), (KI, self.tile)]))
+                    .axis(PhysicalAxisMap::split(&[
+                        (KB, self.k_tiles),
+                        (KI, self.tile),
+                    ]))
                     .build(),
             )
             .vectorize(32 / Self::FIELD.size_bits())
@@ -2537,6 +2542,25 @@ impl TileOrdered {
                     .build()
                     .unwrap()
             }
+            TileScales::Ue8m0Plain => {
+                let ue8m0 = ElemType::Float(cubecl::ir::FloatKind::UE8M0);
+                let bytes: Vec<u8> = self
+                    .s
+                    .iter()
+                    .map(|&v| (v.log2().round() as i32 + 127) as u8)
+                    .collect();
+                let s_t = TensorHandle::new_contiguous(
+                    shape.clone(),
+                    client.create(Bytes::from_elems(bytes)),
+                    ue8m0,
+                );
+                launcher
+                    .arg(s_t.binding(), ue8m0)
+                    .gathered(dimensions)
+                    .vectorize(served)
+                    .build()
+                    .unwrap()
+            }
             TileScales::Ue4m3 | TileScales::Ue8m0 => {
                 let per_word = 4;
                 let byte = |v: f32| match scales {
@@ -2581,7 +2605,10 @@ impl TileOrdered {
             .gathered(
                 Projection::axes()
                     .axis(M)
-                    .axis(split(&[(NB, self.n_tiles), (NI, self.tile)]))
+                    .axis(PhysicalAxisMap::split(&[
+                        (NB, self.n_tiles),
+                        (NI, self.tile),
+                    ]))
                     .build(),
             )
             .build()
@@ -2949,9 +2976,14 @@ fn decoded_tile_order_copy(
             }
             CopiedThrough::AStage => {
                 let run = cube.walk();
-                let mut stages =
-                    Stages::smem_single(&run, &decoded, StageStorage::STRIDED, 1usize, None);
-                stages.pipelined(run, |slot, stage| {
+                let mut stages = Stages::smem_single(
+                    &run,
+                    &decoded,
+                    StageStorage::STRIDED,
+                    Pipelining::SINGLE,
+                    None,
+                );
+                stages.walk(run, |slot, stage| {
                     let mut out_stage = out_cube.at(stage);
                     slot.consume(|b_stage| {
                         out_stage.copy_from(b_stage);
@@ -3043,7 +3075,7 @@ enum Unpacked {
 /// time, held as `storage` says, the weight unpacked where `unpacked` says and dequantized at
 /// `decoded` for the instruction, summing in `A`: a stage the fill decodes holds `decoded`, and
 /// words staged as they are stored are dequantized at it by each plane.
-#[cube(launch)]
+#[cube(launch, create_dummy_kernel)]
 fn staged_stepped_scaled_matmul<A: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
@@ -3053,7 +3085,8 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
     #[comptime] unpacked: Unpacked,
     #[comptime] storage: StageStorage,
     #[comptime] decoded: ElemType,
-    #[comptime] prefetch: Prefetch,
+    #[comptime] depth: usize,
+    #[comptime] room: Option<RingRoom>,
     #[comptime] in_registers: Option<bool>,
     #[define(A)] _dtype: ElemType,
 ) {
@@ -3070,24 +3103,36 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
             Unpacked::ByEachPlane => b_cube.clone(),
             Unpacked::ByTheFill => b_cube.mul(&scale_cube),
         };
-        let mut stages = Stages::smem(
-            &run,
-            &a_cube,
-            &staged,
-            storage.clone(),
-            1usize,
-            comptime!(Some(decoded)),
-        );
+        let pipelining = comptime!(crate::support::in_flight(depth));
+        let mut stages = match comptime!(room) {
+            Some(room) => Stages::smem_in(
+                &run,
+                &a_cube,
+                &staged,
+                storage.clone(),
+                pipelining,
+                room,
+                comptime!(Some(decoded)),
+            ),
+            None => Stages::smem(
+                &run,
+                &a_cube,
+                &staged,
+                storage.clone(),
+                pipelining,
+                comptime!(Some(decoded)),
+            ),
+        };
         if in_registers.is_some() {
             // The slots give the same product, so a fallback would pass on the numbers alone.
-            let held = stages.prefetches_in_registers();
+            let ring = stages.ring();
             comptime!(assert_eq!(
-                Some(held),
+                Some(ring.held),
                 in_registers,
-                "where the stage waits under {prefetch:?}"
+                "where the stage waits with {depth} stages in flight"
             ));
         }
-        stages.walk(run, prefetch, |slot, stage| {
+        stages.walk(run, |slot, stage| {
             let sum_stage = sum.at(stage);
             let scale_stage = scale_cube.at(stage);
             slot.consume(|a_stage, b_stage| {
@@ -3154,16 +3199,27 @@ impl StagesHeld {
 /// window of the staged words, scaled, once a block, and runs the block's two instructions out of
 /// the landing, summing in `f32`. The cube's planes split its rows and its columns as `planes`
 /// says: planes on the same columns land the same window of the weight, each in a landing of its
-/// own, and planes on the same rows read the same window of the activation. The next stage waits
-/// where `prefetch` says.
+/// own, and planes on the same rows read the same window of the activation, `in_flight` stages in
+/// flight.
+/// A room that fits one test stage but not two, forcing a multi-stage decoding fill into
+/// registers when its scales can be held as words.
+const ONE_SLOT_ROOM: RingRoom = RingRoom {
+    stage_bytes: 16 * 1024,
+    budget_bytes: 16 * 1024,
+};
+
 fn check_staged_stepped(
     scales: TileScales,
     elem: ElemType,
     planes: PlaneGrid,
     unpacked: Unpacked,
     stages: StagesHeld,
-    prefetch: Prefetch,
+    in_flight: usize,
 ) {
+    let room = match (unpacked, in_flight) {
+        (Unpacked::ByTheFill, 2..) => Some(ONE_SLOT_ROOM),
+        _ => None,
+    };
     check_staged_stepped_over(
         TileCounts::POWERS_OF_TWO,
         scales,
@@ -3171,7 +3227,8 @@ fn check_staged_stepped(
         planes,
         unpacked,
         stages,
-        prefetch,
+        in_flight,
+        room,
     );
 }
 
@@ -3188,9 +3245,11 @@ impl TileCounts {
     const THREES: Self = Self { n: 3, k: 3 };
 }
 
-/// [`check_staged_stepped`] over a weight of `tiles`. A fill the scales decode and the next stage
-/// asked for in registers holds that stage there wherever the scales are words, which the kernel
-/// asserts.
+/// [`check_staged_stepped`] over a weight of `tiles`, its ring laid out in `room` where stated.
+/// A fill the scales decode with more than one stage in flight holds the waiting stage in
+/// registers when `room` fits only one slot and the scales are words, and waits in slots when
+/// `room` is `None` (all slots fit); the kernel asserts which path it takes.
+#[allow(clippy::too_many_arguments)]
 fn check_staged_stepped_over(
     tiles: TileCounts,
     scales: TileScales,
@@ -3198,17 +3257,19 @@ fn check_staged_stepped_over(
     planes: PlaneGrid,
     unpacked: Unpacked,
     stages: StagesHeld,
-    prefetch: Prefetch,
+    in_flight: usize,
+    room: Option<RingRoom>,
 ) {
     let (plane_rows, n_tiles, k_tiles, fragment) = (16, tiles.n, tiles.k, 8);
     let rows = plane_rows * planes.rows;
     let w = TileOrdered::new(rows, n_tiles, k_tiles);
     let w = match scales {
-        TileScales::Ue8m0 => w.under_powers_of_two(),
+        TileScales::Ue8m0 | TileScales::Ue8m0Plain => w.under_powers_of_two(),
         TileScales::F32 | TileScales::Ue4m3 => w,
     };
-    let in_registers = match (unpacked, prefetch) {
-        (Unpacked::ByTheFill, Prefetch::InRegisters) => Some(scales.in_words()),
+    let in_registers = match (unpacked, in_flight, room) {
+        (Unpacked::ByTheFill, 2.., Some(_)) => Some(scales.held_as_stored()),
+        (Unpacked::ByTheFill, 2.., None) => Some(false),
         _ => None,
     };
     let client = cubecl::test_device().client();
@@ -3249,15 +3310,64 @@ fn check_staged_stepped_over(
         unpacked,
         stages.storage(fragment),
         elem,
-        prefetch,
+        in_flight,
+        room,
         in_registers,
         dtype,
     );
     w.check(
         &client,
         c,
-        &format!("staged stepped {scales:?} {elem:?} {unpacked:?} {stages:?} {prefetch:?}"),
+        &format!("staged stepped {scales:?} {elem:?} {unpacked:?} {stages:?} {in_flight}"),
     );
+}
+
+/// The IR hash of [`staged_stepped_scaled_matmul`] with an NVFP4 weight (`e2m1` words under
+/// `ue4m3` scales) decoded by the stage fill beside an `f16` activation, one plane, strided stages,
+/// `in_flight` stages in flight, expanded on `stub` ([`super::schedule_ir`]).
+pub(crate) fn staged_stepped_ir_hash(stub: super::schedule_ir::Stub, in_flight: usize) -> u64 {
+    let (tiles, scales, planes) = (TileCounts::POWERS_OF_TWO, TileScales::Ue4m3, PlaneGrid::ONE);
+    let elem = f16::elem_type_native();
+    let (plane_rows, fragment) = (16, 8);
+    let rows = plane_rows * planes.rows;
+    let w = TileOrdered::new(rows, tiles.n, tiles.k);
+    let client = cubecl::test_device().client();
+    let dtype = f32::elem_type_native();
+    let c = TestInput::builder(client.clone(), shape![rows, w.cols()])
+        .dtype(dtype)
+        .zeros()
+        .generate_without_host_data();
+    let levels = Levels::leaf(&[(M, fragment), (NI, fragment), (KI, fragment)])
+        .walk(&[
+            (M, plane_rows / fragment),
+            (NI, w.tile / fragment / planes.columns),
+        ])
+        .walk(&[(KI, w.tile / fragment)])
+        .planes(&[(M, planes.rows), (NI, planes.columns)])
+        .walk_every(&[KB])
+        .cubes(&[NB])
+        .build();
+    let launcher = implied(&client, Partitioning::new(w.space(), levels), Form::Static);
+    let s_op = w.s_op(&client, &launcher, scales, w.tile / planes.columns);
+    let kernel = staged_stepped_scaled_matmul::create_dummy_kernel(
+        stub.properties(),
+        std::sync::Arc::new(cubecl::ir::TargetProperties::default()),
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        w.a_op_blocked(&client, &launcher, elem).arg(),
+        w.b_op(&client, &launcher, Some(w.tile)).arg(),
+        s_op.arg(),
+        w.c_op(&launcher, &c).arg(),
+        launcher.partitioning_arg(),
+        Unpacked::ByTheFill,
+        StagesHeld::Strided.storage(fragment),
+        elem,
+        in_flight,
+        None,
+        None,
+        dtype,
+    );
+    super::schedule_ir::ir_hash(&kernel, "staged_stepped_scaled_matmul")
 }
 
 /// MXFP4's `ue8m0` block scales are words as NVFP4's are: the fill holds them across the
@@ -3270,7 +3380,21 @@ fn a_stage_decoded_out_of_registers_under_e8m0_scales_contracts_as_its_values() 
         PlaneGrid::ONE,
         Unpacked::ByTheFill,
         StagesHeld::Strided,
-        Prefetch::InRegisters,
+        2,
+    );
+}
+
+/// MXFP4's `ue8m0` block scales stored plain, a byte each, are held one to a word: the fill holds
+/// them across the contraction and decodes at the store, as it does packed ones.
+#[test]
+fn a_stage_decoded_out_of_registers_under_plain_e8m0_scales_contracts_as_its_values() {
+    check_staged_stepped(
+        TileScales::Ue8m0Plain,
+        f16::elem_type_native(),
+        PlaneGrid::ONE,
+        Unpacked::ByTheFill,
+        StagesHeld::Strided,
+        2,
     );
 }
 
@@ -3287,7 +3411,23 @@ fn a_stage_decoded_out_of_registers_over_three_tiles_each_way_contracts_as_its_v
         },
         Unpacked::ByTheFill,
         StagesHeld::Strided,
-        Prefetch::InRegisters,
+        2,
+        Some(ONE_SLOT_ROOM),
+    );
+}
+
+/// With room for every stage in flight, a decoding fill waits in slots rather than registers.
+#[test]
+fn a_stage_the_fill_decodes_waits_in_slots_when_every_stage_in_flight_fits() {
+    check_staged_stepped_over(
+        TileCounts::POWERS_OF_TWO,
+        TileScales::Ue4m3,
+        f16::elem_type_native(),
+        PlaneGrid::ONE,
+        Unpacked::ByTheFill,
+        StagesHeld::Strided,
+        2,
+        None,
     );
 }
 
@@ -3299,7 +3439,7 @@ fn a_tile_ordered_weight_staged_as_its_words_lands_a_step_at_a_time() {
         PlaneGrid::ONE,
         Unpacked::ByEachPlane,
         StagesHeld::Strided,
-        Prefetch::InSlots,
+        1,
     );
 }
 
@@ -3311,7 +3451,7 @@ fn a_tile_ordered_weight_staged_as_its_words_lands_a_step_at_a_time_under_byte_s
         PlaneGrid::ONE,
         Unpacked::ByEachPlane,
         StagesHeld::Strided,
-        Prefetch::InSlots,
+        1,
     );
 }
 
@@ -3326,7 +3466,7 @@ fn a_tile_ordered_weight_staged_as_its_words_lands_a_step_at_a_time_in_halves() 
         PlaneGrid::ONE,
         Unpacked::ByEachPlane,
         StagesHeld::Strided,
-        Prefetch::InSlots,
+        1,
     );
 }
 
@@ -3343,7 +3483,7 @@ fn a_tile_ordered_weight_staged_as_its_words_lands_a_step_at_a_time_for_every_pl
         },
         Unpacked::ByEachPlane,
         StagesHeld::Strided,
-        Prefetch::InSlots,
+        1,
     );
 }
 
@@ -3360,7 +3500,7 @@ fn a_tile_ordered_weight_staged_as_its_words_lands_a_step_at_a_time_a_window_a_p
         },
         Unpacked::ByEachPlane,
         StagesHeld::Strided,
-        Prefetch::InSlots,
+        1,
     );
 }
 
@@ -3375,7 +3515,7 @@ fn a_tile_ordered_weight_decoded_by_the_stage_fill_contracts_as_its_values() {
         PlaneGrid::ONE,
         Unpacked::ByTheFill,
         StagesHeld::Strided,
-        Prefetch::InSlots,
+        1,
     );
 }
 
@@ -3390,7 +3530,7 @@ fn a_stage_the_fill_decodes_contracts_as_its_values_when_registers_are_asked_for
         PlaneGrid::ONE,
         Unpacked::ByTheFill,
         StagesHeld::Strided,
-        Prefetch::InRegisters,
+        2,
     );
 }
 
@@ -3407,7 +3547,7 @@ fn a_stage_decoded_out_of_registers_serves_every_plane_sharing_it() {
         },
         Unpacked::ByTheFill,
         StagesHeld::Strided,
-        Prefetch::InRegisters,
+        2,
     );
 }
 
@@ -3424,7 +3564,7 @@ fn a_stage_decoded_out_of_registers_lands_in_padded_blocks() {
         },
         Unpacked::ByTheFill,
         StagesHeld::InPaddedBlocks,
-        Prefetch::InRegisters,
+        2,
     );
 }
 
@@ -3438,7 +3578,7 @@ fn a_stage_whose_scales_are_no_words_fills_its_slots_when_registers_are_asked_fo
         PlaneGrid::ONE,
         Unpacked::ByTheFill,
         StagesHeld::Strided,
-        Prefetch::InRegisters,
+        2,
     );
 }
 
@@ -3454,7 +3594,7 @@ fn a_tile_ordered_weight_decoded_by_the_stage_fill_serves_every_plane_sharing_it
         },
         Unpacked::ByTheFill,
         StagesHeld::Strided,
-        Prefetch::InSlots,
+        1,
     );
 }
 
@@ -3471,7 +3611,7 @@ fn a_tile_ordered_weight_decoded_by_the_stage_fill_lands_in_padded_blocks() {
         },
         Unpacked::ByTheFill,
         StagesHeld::InPaddedBlocks,
-        Prefetch::InSlots,
+        1,
     );
 }
 
@@ -3631,10 +3771,10 @@ fn staged_scaled_matmul(
         &a.mul(&scale),
         &b,
         StageStorage::STRIDED,
-        depth,
+        comptime!(crate::support::in_flight(depth)),
         None,
     );
-    stages.pipelined(walk, |slot, region| {
+    stages.walk(walk, |slot, region| {
         let mut c_r = c
             .at(region)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);

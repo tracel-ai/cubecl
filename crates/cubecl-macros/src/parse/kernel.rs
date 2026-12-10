@@ -12,8 +12,8 @@ use quote::{ToTokens, quote};
 use std::{collections::BTreeMap, iter};
 use syn::{
     AssocType, Attribute, ConstParam, Expr, GenericArgument, Generics, Ident, ItemFn, LitStr, Path,
-    ReturnType, Signature, Type, TypeGroup, TypeParam, TypeParen, Visibility, parse_quote,
-    punctuated::Punctuated, visit_mut::VisitMut,
+    PathArguments, ReturnType, Signature, Type, TypeGroup, TypeParam, TypeParamBound, TypeParen,
+    Visibility, parse_quote, punctuated::Punctuated, visit_mut::VisitMut,
 };
 
 use super::{desugar::Desugar, harness::HarnessGate};
@@ -416,8 +416,9 @@ impl KernelFn {
         let mut mappings = Vec::new();
         let place_expand = frontend_type("PlaceExpand");
 
+        // A closure is called, never a place: it stays the parameter it was passed as.
         for s in sig.parameters.iter() {
-            if s.mutability.is_some() {
+            if s.mutability.is_some() && !is_closure_ty(&s.ty) {
                 let name = s.name.clone();
                 let expression = Expression::Verbatim {
                     tokens: quote! {
@@ -514,10 +515,66 @@ impl Launch {
 pub fn expand_kernel_ty(mut ty: Type, is_const: bool) -> syn::Result<Type> {
     if is_const {
         Ok(ty)
+    } else if let Some(closure) = expand_closure_ty(&ty)? {
+        Ok(closure)
     } else {
         let cube_type = prelude_type("CubeType");
         map_type_normalized(&mut ty, &|ty| parse_quote![<#ty as #cube_type>::ExpandType])?;
         Ok(ty)
+    }
+}
+
+/// The expand type of a closure parameter, `impl FnMut(A, ..) -> R` becoming
+/// `impl FnMut(&Scope, <A as CubeType>::ExpandType, ..) -> <R as CubeType>::ExpandType`: the
+/// closure a `#[cube]` caller passes expands to one taking the scope first, and a call of the
+/// parameter passes it ([`is_closure_ty`]). `None` for a type that is not such a closure.
+fn expand_closure_ty(ty: &Type) -> syn::Result<Option<Type>> {
+    let mut ty = ty.clone();
+    let Type::ImplTrait(impl_trait) = &mut ty else {
+        return Ok(None);
+    };
+    let mut is_closure = false;
+    for bound in impl_trait.bounds.iter_mut() {
+        let Some(args) = closure_arguments_mut(bound) else {
+            continue;
+        };
+        for input in args.inputs.iter_mut() {
+            input.ty = expand_kernel_ty(input.ty.clone(), false)?;
+        }
+        let scope = prelude_type("Scope");
+        args.inputs.insert(0, parse_quote![&#scope]);
+        if let ReturnType::Type(_, output) = &mut args.output {
+            **output = expand_kernel_ty(*output.clone(), false)?;
+        }
+        is_closure = true;
+    }
+    Ok(is_closure.then_some(ty))
+}
+
+/// Whether `ty` is a closure parameter's type, `impl Fn(..)`, `impl FnMut(..)` or
+/// `impl FnOnce(..)`, as `#[cube]` calls it.
+pub fn is_closure_ty(ty: &Type) -> bool {
+    match ty {
+        Type::ImplTrait(impl_trait) => impl_trait.bounds.iter().any(|bound| {
+            let mut bound = bound.clone();
+            closure_arguments_mut(&mut bound).is_some()
+        }),
+        _ => false,
+    }
+}
+
+/// The parenthesized arguments of a `Fn`, `FnMut` or `FnOnce` bound.
+fn closure_arguments_mut(
+    bound: &mut TypeParamBound,
+) -> Option<&mut syn::ParenthesizedGenericArguments> {
+    let TypeParamBound::Trait(bound) = bound else {
+        return None;
+    };
+    let last = bound.path.segments.last_mut()?;
+    let is_fn = matches!(last.ident.to_string().as_str(), "Fn" | "FnMut" | "FnOnce");
+    match &mut last.arguments {
+        PathArguments::Parenthesized(args) if is_fn => Some(args),
+        _ => None,
     }
 }
 
@@ -641,6 +698,36 @@ pub fn anon_lifetime_to_static(mut ty: Type) -> Type {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tokens(ty: &Type) -> String {
+        quote::quote!(#ty).to_string()
+    }
+
+    #[test]
+    fn a_closure_parameter_takes_the_scope_first() {
+        let ty: Type = parse_quote!(impl FnMut(u32) -> u32);
+        let expanded = expand_closure_ty(&ty).unwrap().unwrap();
+        // Parsed from a string: formatting would add a trailing comma to a quoted argument list.
+        let expected: Type = syn::parse_str(
+            "impl FnMut(&cubecl::prelude::Scope, <u32 as cubecl::prelude::CubeType>::ExpandType) \
+             -> <u32 as cubecl::prelude::CubeType>::ExpandType",
+        )
+        .unwrap();
+        assert_eq!(tokens(&expanded), tokens(&expected));
+    }
+
+    #[test]
+    fn an_impl_trait_of_no_fn_bound_is_no_closure() {
+        let ty: Type = parse_quote!(impl Iterator<Item = u32>);
+        assert!(!is_closure_ty(&ty));
+        assert!(expand_closure_ty(&ty).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_fn_bound_without_arguments_is_no_closure() {
+        let ty: Type = parse_quote!(impl FnMut);
+        assert!(!is_closure_ty(&ty));
+    }
 
     // Each `HashMap` is seeded separately, so a hash-ordered expansion differs between calls.
     #[test]

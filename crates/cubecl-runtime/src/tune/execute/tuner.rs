@@ -11,6 +11,7 @@ use crate::config::autotune::AutotuneLogLevel;
 use crate::config::{CubeClRuntimeConfig, RuntimeConfig};
 use crate::device::HardwareIdentity;
 use crate::execution::{ProcessMode, TuneRegistration};
+use crate::server::ServerError;
 use crate::tune::cache::tracker::{TuneAnswer, TuneTracker};
 use crate::tune::drive::committer::TuneCommitter;
 use crate::tune::drive::driver::{DriveOptions, TuneDriver};
@@ -18,9 +19,11 @@ use crate::tune::drive::pending_unmarker::PendingUnmarker;
 use crate::tune::drive::settler::TuneSettler;
 use crate::tune::hook::hook_binder::enter_stage;
 use crate::tune::log::tune_logger::TuneLogger;
-use crate::tune::measure::candidate_gathering::CandidateGathering;
 use crate::tune::measure::candidate_sampler::CandidateSampler;
-use crate::tune::{AutotuneKey, AutotuneOutput, CheckResult, TunableSet, TuneInputs, TuneStage};
+use crate::tune::measure::tune_fn::TuneFn;
+use crate::tune::{
+    AutotuneKey, AutotuneOutput, CandidateGathering, CheckResult, TunableSet, TuneInputs, TuneStage,
+};
 
 /// Tunes the keys of one candidate list on the devices of one hardware, and keeps their tunes.
 ///
@@ -109,12 +112,19 @@ impl<K: AutotuneKey> Tuner<K> {
             Err(answer) => return check_then_answer(answer, checks),
         };
 
-        log::info!("Tuning {key}");
         // A `CompileOnly` override queues the kernels of the top of the plan and measures
         // nothing; the key stays untuned for the pass that profiles it.
         let Some((unmarker, gathered)) = opened else {
+            log::debug!("Gathering {key}");
             return check_then_answer(self.compile_plan(key, inputs, tunables, client), checks);
         };
+        log::info!("Tuning {key}");
+        if CubeClRuntimeConfig::get().autotune.disable_races {
+            return check_then_answer(
+                self.elect_first_winner(key, inputs, tunables, client, unmarker),
+                checks,
+            );
+        }
         // Sure to measure now: a tune registered nowhere yet registers with the override open.
         let settling = (unmarker, gathered.or_else(TuneRegistration::register));
         let logged = self.logger.lock().config().autotune.tunes_logged();
@@ -244,7 +254,8 @@ impl<K: AutotuneKey> Tuner<K> {
             crate::tune::drive::persister::TunePersister::new(checksum, limit, bounds, recorder),
         );
         let names = tunables.autotunables().map(|tune| tune.name());
-        let committer = TuneCommitter::new(key.clone(), names, logger, settler);
+        let plan_order = plan.order().into_iter().map(|(index, _batch)| index);
+        let committer = TuneCommitter::new(key.clone(), names, plan_order, logger, settler);
         TuneDriver::new(committer, key, tunables, inputs, test_inputs, plan, options)
     }
 
@@ -297,6 +308,78 @@ impl<K: AutotuneKey> Tuner<K> {
         }
         TuneAnswer::Compiled
     }
+
+    /// Elects the first candidate in `key`'s plan order that warms up on `client`'s device without
+    /// racing or measuring any candidate after it, and keeps the winner in memory only.
+    fn elect_first_winner<'a, F: TuneInputs, Out: AutotuneOutput, Id: Sync>(
+        &self,
+        key: &K,
+        inputs: &F::At<'a>,
+        tunables: &TunableSet<K, F, Out, Id>,
+        client: &Client,
+        unmarker: PendingUnmarker<K>,
+    ) -> TuneAnswer
+    where
+        <F as TuneInputs>::At<'a>: Clone + Send,
+    {
+        let test_inputs = tunables.generate_inputs(key, inputs);
+        let order = tunables.order_candidates(key);
+        let mut enterer = tunables.bound_stage_enterer(key, inputs);
+        let sampler = CandidateSampler::new(client, tunables.device_access());
+        let enterer = enterer.as_deref_mut();
+        let winner = sampler.hold(move || {
+            let stage = sampler.open_measuring_stage(enterer);
+            let elected = first_viable_winner(&sampler, tunables, &order, &test_inputs);
+            core::mem::drop(stage);
+            elected
+        });
+        let settled = match winner {
+            Ok(Some(winner_index)) => self.tracker.lock().track_tune(key.clone(), winner_index),
+            Ok(None) => TuneAnswer::Pending,
+            Err(err) => warn_unheld_device(key, err),
+        };
+        // Dropped after the tracker lock is released: `PendingUnmarker::drop` takes the lock.
+        unmarker.unmark();
+        settled
+    }
+}
+
+/// The first index in `order` whose candidate compiles and launches on `sampler`'s device.
+fn first_viable_winner<'a, K: AutotuneKey, F: TuneInputs, Out: AutotuneOutput, Id>(
+    sampler: &CandidateSampler<'_>,
+    tunables: &TunableSet<K, F, Out, Id>,
+    order: &[usize],
+    test_inputs: &F::At<'a>,
+) -> Option<usize>
+where
+    <F as TuneInputs>::At<'a>: Clone + Send,
+{
+    order
+        .iter()
+        .copied()
+        .find(|&index| warms_up(sampler, tunables.function_at(index), test_inputs.clone()))
+}
+
+/// Whether `operation` compiles and launches on `sampler`'s device without error.
+fn warms_up<'a, F: TuneInputs, Out: AutotuneOutput>(
+    sampler: &CandidateSampler<'_>,
+    operation: &TuneFn<F, Out>,
+    inputs: F::At<'a>,
+) -> bool
+where
+    <F as TuneInputs>::At<'a>: Send,
+{
+    #[cfg(not(target_family = "wasm"))]
+    let warmed = sampler.warmup_once(operation, inputs);
+    #[cfg(target_family = "wasm")]
+    let warmed = sampler.warmup_rounds(operation, inputs, 1);
+    warmed.is_ok()
+}
+
+/// Logs that the device could not be held while warming candidates for `key` and leaves it pending.
+fn warn_unheld_device<K: AutotuneKey>(key: &K, err: ServerError) -> TuneAnswer {
+    log::warn!("The candidates of {key} did not warm up: the device could not be held. {err}");
+    TuneAnswer::Pending
 }
 
 /// `answer`, a key answered without a tune, its candidates cross-checked uncollected: nothing

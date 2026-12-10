@@ -98,3 +98,7 @@ CUBECL_THROUGHPUT_CACHE=off cargo run --release -p throughput --example all
 Accepted values: `on` / `1` / `true` to enable (the default), `off` / `0` /
 `false` to disable.
 Disabled, each key is still measured only once per process.
+
+`CUBECL_THROUGHPUT_PROBE=off` runs no probe at all: a peak the cache does not
+hold is reported as not measured. Tests set it, since a probe takes seconds and
+no test result should depend on timing.

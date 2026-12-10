@@ -29,6 +29,7 @@
 mod bounds;
 mod device_access;
 mod error;
+mod panic_containment;
 
 #[cfg(not(target_family = "wasm"))]
 mod adaptive;
@@ -53,6 +54,7 @@ pub use cache::table::LAYOUT_PREFIX;
 pub use cache::table::{StoredTune, TuneEntry, TuneTableName};
 pub use hook::bounds_generator::BoundsGenerator;
 pub use key::anchor::Anchor;
+pub(crate) use measure::candidate_gathering::CandidateGathering;
 pub use set::autotune_output::AutotuneOutput;
 // `cubecl-common` cannot depend on `cubecl-runtime`, so `Work` lives there and
 // autotune bounds and benchmark reporting share one definition.
@@ -70,7 +72,7 @@ pub use key::autotune_key::AutotuneKey;
 pub use log::context::LoggedTune;
 pub use log::context::{AutotuneLogContext, AutotuneLogEvent, CheckResult};
 pub use measure::outcome::{AutotuneOutcome, AutotuneResult};
-pub use plan::group::{OrderedSettings, Patience, TuneGroup};
+pub use plan::group::{BoundReach, OrderedSettings, PRIORITY_LEVEL_RATIO, Patience, TuneGroup};
 pub use set::tunable::Tunable;
 pub use set::tunable_set::TunableSet;
 pub use tune_inputs::TuneInputs;

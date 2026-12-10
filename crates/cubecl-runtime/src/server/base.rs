@@ -911,7 +911,7 @@ pub trait Server:
     /// write one of these buffers failed, whichever stream it ran on — copying
     /// bytes out would hand back whatever was in memory before. Every
     /// implementation asks
-    /// `FailureStore::ensure_written` (in `cubecl-server`) before it copies
+    /// `MultiStream::ensure_written` (in `cubecl-server`) before it copies
     /// anything.
     fn read(
         &mut self,
@@ -999,12 +999,15 @@ pub trait Server:
 
     /// [`graph_prepare`](Server::graph_prepare) a retry of the recording just
     /// refused on `stream_id` for keeping a buffer it placed as a temporary,
+    /// or for missing more launch infos than its planning run left room for,
     /// and answer whether there was one: nothing is prepared otherwise.
     ///
     /// The refused recording's allocations place the retry's first planning
     /// run, so that run grows the room apart for every buffer the recording
-    /// kept. A recording follows that run, never the refused one: its window
-    /// adds no page. A capture prepared with `graph_prepare` forgets them.
+    /// kept, and the room for as many infos as it missed is made before the
+    /// next recording. A recording follows that run, never the refused one:
+    /// its window adds no page. A capture prepared with `graph_prepare`
+    /// forgets them.
     ///
     /// `false` by default, for a backend that refuses no recording that way.
     ///
@@ -1140,16 +1143,37 @@ pub trait Server:
     /// device, and a wait on a stream that records aborts its capture.
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError>;
 
+    /// Bytes the device could still allocate for the buffers of `stream_id`
+    /// beyond what this server's pools hold, as the driver reports them at the
+    /// moment of the call. An implementation answers the driver's figure for
+    /// the memory those buffers are bound to, or `None` when the driver gives
+    /// none.
+    ///
+    /// # Guarantees
+    ///
+    /// - The figure counts what other processes, the driver and the display
+    ///   hold as used.
+    /// - `Some(0)` means the device is full; `None` means the figure is
+    ///   unknown, including when the driver failed to answer.
+    fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
+        None
+    }
+
     /// Enable collecting timestamps.
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError>;
 
     /// Enable collecting timestamps from the next kernel launched on the
-    /// stream, for a window that holds one launch.
+    /// stream.
     ///
     /// A window opened where the stream is also holds the host preparing that
-    /// launch, which an idle device counts as device time. A backend that can
-    /// stamp the launch itself overrides this; the default opens the window
-    /// where the stream is, as [`start_profile`](Self::start_profile) does.
+    /// launch, which an idle device counts as device time. Opened at the
+    /// launch, the window holds that kernel and everything after it on the
+    /// stream, the host gaps between later launches included.
+    ///
+    /// A backend that can stamp the launch itself overrides this, and a window
+    /// that sees no launch then runs from where it opened. The default opens
+    /// the window where the stream is, as [`start_profile`](Self::start_profile)
+    /// does.
     fn start_profile_at_launch(
         &mut self,
         stream_id: StreamId,
@@ -1258,7 +1282,7 @@ pub struct Reduction {
 /// the same two answers the rest of the server gives: ask whether the source
 /// carries a failure on the way in (as [`read`](Server::read) does
 /// through
-/// `FailureStore::ensure_written` in `cubecl-server`),
+/// `MultiStream::ensure_written` in `cubecl-server`),
 /// and taint the destination on the way out when the operation fails (as a
 /// failed [`launch`](Server::launch) does). Skipping either lets a
 /// collective reduce stale bytes across every device in the group, or leave a
@@ -1486,7 +1510,10 @@ pub trait ServerCommunication {
     /// names, for kernels on other devices to bind.
     ///
     /// The caller keeps the allocation bound for as long as it hands the
-    /// address out, which keeps it in place.
+    /// address out, which keeps it in place. The allocation is
+    /// [shared](crate::memory_management::ManagedMemoryDescriptor::share) once
+    /// it answers: its write failures live in its record from then on, for
+    /// this device and its peers alike.
     ///
     /// # Errors
     ///
@@ -1498,15 +1525,16 @@ pub trait ServerCommunication {
         Err(ServerError::no_device_transport(Collective::PeerAccess))
     }
 
-    /// A kernel on another device finished enqueuing the writes it makes to
-    /// `written`, buffers of this device: the failure that stopped it, or
-    /// `None` when it was enqueued.
+    /// Work outside this device that was to write `written`, buffers of this
+    /// device, finished: the failure that stopped it, or `None` when it was
+    /// enqueued. Peers record their writes on shared memory instead, so the
+    /// caller is a copy between devices.
     ///
     /// A failure taints them as a failed launch here would, so a read fails
     /// on the cause, and an enqueued write releases a failure they carried.
-    /// The default does nothing: a runtime without peer access never shares
-    /// a buffer. A runtime that [imports](crate::client::Client::import_host_memory)
-    /// host memory taints them, which a host copy of a failed import relies on.
+    /// The default does nothing. A runtime that
+    /// [imports](crate::client::Client::import_host_memory) host memory taints
+    /// them, which a host copy of a failed import relies on.
     #[allow(unused_variables)]
     fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {}
 }
@@ -1827,6 +1855,22 @@ pub enum IoError {
         "Can't allocate {size} bytes: every page size the memory tracks still holds live allocations\n{backtrace}"
     )]
     PageSizesExhausted {
+        /// The size of the allocation in bytes.
+        size: u64,
+        /// The captured backtrace.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
+
+    /// An allocation needs a new page, and its pool already holds as many
+    /// pages as a memory location can number.
+    ///
+    /// A cleanup returns the pages nothing lives on, so reclaiming and
+    /// retrying is a reasonable response.
+    #[error(
+        "Can't allocate {size} bytes: its memory pool already holds the most pages a location can number\n{backtrace}"
+    )]
+    PagesExhausted {
         /// The size of the allocation in bytes.
         size: u64,
         /// The captured backtrace.

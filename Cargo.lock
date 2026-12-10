@@ -986,7 +986,7 @@ dependencies = [
  "document-features",
  "mio",
  "parking_lot",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "signal-hook",
  "signal-hook-mio",
  "winapi",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -1057,7 +1057,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-common"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bytemuck",
  "cfg_aliases",
@@ -1073,6 +1073,7 @@ dependencies = [
  "num-traits",
  "portable-atomic",
  "portable-atomic-util",
+ "rmp-serde",
  "serde",
  "serde_json",
  "spin",
@@ -1084,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-core"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1116,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cpp"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1137,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cpu"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bytemuck",
  "ciborium",
@@ -1162,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cuda"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1184,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-environment"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "allocator-api2 0.2.21",
  "async-channel",
@@ -1232,14 +1233,14 @@ dependencies = [
 
 [[package]]
 name = "cubecl-example"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
 ]
 
 [[package]]
 name = "cubecl-hip"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1273,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-inspect"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "ansi-to-tui",
  "ciborium",
@@ -1292,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-ir"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bumpalo",
  "ciborium",
@@ -1323,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-llvm"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cc",
  "cubecl-core",
@@ -1342,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-macros"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "darling 0.24.1",
  "derive-new",
@@ -1358,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-macros-internal"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -1369,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-metal"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "block2",
  "bytemuck",
@@ -1395,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-monitoring"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -1408,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-opt"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl-common",
  "cubecl-environment",
@@ -1431,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-runtime"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1466,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-server"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1498,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-spirv"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bitflags 2.13.2",
  "cubecl-common",
@@ -1520,7 +1521,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-std"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "approx",
  "cubecl-common",
@@ -1538,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-tile"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -1551,12 +1552,11 @@ dependencies = [
  "pliron",
  "rand 0.10.2",
  "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "cubecl-wgpu"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-zspace"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "serde",
  "smallvec",
@@ -1752,14 +1752,14 @@ dependencies = [
 
 [[package]]
 name = "device_identity"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
 ]
 
 [[package]]
 name = "device_sharing"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
  "half",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "execution"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
 ]
@@ -2154,7 +2154,7 @@ checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
 
 [[package]]
 name = "fusing"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
  "half",
@@ -2216,7 +2216,7 @@ dependencies = [
 
 [[package]]
 name = "gelu"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
  "half",
@@ -3246,7 +3246,7 @@ dependencies = [
 
 [[package]]
 name = "multi_device"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
 ]
@@ -3340,7 +3340,7 @@ dependencies = [
 
 [[package]]
 name = "normalization"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
  "half",
@@ -3853,7 +3853,7 @@ dependencies = [
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
 
@@ -3956,7 +3956,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "profiling_kernels"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
 ]
@@ -4313,6 +4313,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmp"
+version = "0.8.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "rmp-serde"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155"
+dependencies = [
+ "rmp",
+ "serde",
+]
+
+[[package]]
 name = "roaring"
 version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4409,9 +4428,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
@@ -4554,9 +4573,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -4866,7 +4885,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sum_things"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
  "half",
@@ -4969,7 +4988,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.3",
  "once_cell",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
 
@@ -5065,7 +5084,7 @@ dependencies = [
 
 [[package]]
 name = "throughput"
-version = "0.12.0-pre.2"
+version = "0.12.0-pre.3"
 dependencies = [
  "cubecl",
  "half",
@@ -5126,9 +5145,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.53.1"
+version = "1.53.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed"
+checksum = "ce3335fa71841cda333a58d7615b03901380ecf09d59b3296d21f8bbac0dde4e"
 dependencies = [
  "pin-project-lite",
  "tokio-macros",
@@ -5454,7 +5473,7 @@ dependencies = [
  "regex-syntax",
  "roaring",
  "rustc-hash 2.1.3",
- "rustix 1.1.4",
+ "rustix 1.1.6",
  "ryu",
  "serde_json",
  "shuttle",
@@ -6446,7 +6465,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
- "rustix 1.1.4",
+ "rustix 1.1.6",
 ]
 
 [[package]]

@@ -105,6 +105,7 @@ mod commit {
         TuneCommitter::new(
             "key".to_string(),
             ["k0", "k1"].into_iter(),
+            [0, 1].into_iter(),
             logger(),
             settler,
         )

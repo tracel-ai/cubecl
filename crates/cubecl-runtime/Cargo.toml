@@ -19,7 +19,6 @@ workspace = true
 [features]
 autotune-checks = []
 persistence = ["std", "cubecl-environment/persistence"]
-# The native caches on SQLite instead of Turso; see `cubecl-environment`.
 channel-cell = []
 channel-mpsc = []
 channel-mutex = []
@@ -33,7 +32,9 @@ default = [
 ]
 exclusive-memory-only = []
 profile-tracy = ["dep:tracy-client"]
-rusqlite = ["persistence", "cubecl-environment/rusqlite"]
+# Deprecated: native persistence is always on SQLite now, so this only turns on
+# `persistence`. Kept so that manifests naming it still build.
+rusqlite = ["persistence"]
 std = [
     "cubecl-common/std",
     "cubecl-environment/std",
@@ -79,7 +80,8 @@ futures-util = { workspace = true, default-features = false }
 # Persistent cache deps - has to match the cfg(std_io) cfg.
 [target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android"))'.dependencies]
 cubecl-common = { workspace = true, features = ["serde", "hash"] }
-cubecl-environment = { workspace = true }
+# These targets already link std through serde_json.
+cubecl-environment = { workspace = true, features = ["std-time"] }
 serde_json = { workspace = true, features = ["std"] }
 
 # Tracy if enabled.

@@ -6,11 +6,10 @@
 //! reports verbatim, NVIDIA a pair of integers.
 
 use crate::{
-    CoordinatePart, ElementIndex, ElementPositions,
-    types::matrix::{MatrixIdent, MatrixType},
+    CoordinatePart, ElemType, ElementIndex, ElementPositions, VectorSize,
+    types::matrix::MatrixIdent,
 };
 use alloc::{format, string::String, vec};
-use pliron::context::Context;
 
 /// The bits each register of an `mma.sync` fragment holds.
 const REGISTER_BITS: usize = 32;
@@ -69,7 +68,8 @@ impl SmArch {
         32
     }
 
-    /// Where the elements a lane holds of `matrix` lie in it, in the manual `mma.sync` matrix API.
+    /// Where the elements a lane holds of operand `ident`, of `elem`, lie in it, in the manual
+    /// `mma.sync` matrix API.
     ///
     /// NVIDIA documents that mapping, and every backend generating `mma.sync` has to agree with it
     /// exactly -- a kernel that indexes its own fragment differently from the way the instruction
@@ -77,8 +77,8 @@ impl SmArch {
     ///
     /// Derived from the PTX shape documentation:
     /// <https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-for-mma>
-    pub fn element_positions(ctx: &Context, matrix: &MatrixType) -> ElementPositions {
-        let register = REGISTER_BITS / matrix.unpacked_elem_size_bits(ctx);
+    pub fn element_positions(ident: MatrixIdent, elem: ElemType) -> ElementPositions {
+        let register = REGISTER_BITS / (elem.size() * 8 / elem.packing_factor());
         let (lane, nth) = (
             CoordinatePart::of(ElementIndex::Lane),
             CoordinatePart::of(ElementIndex::Nth),
@@ -88,7 +88,7 @@ impl SmArch {
         let lane_of_group = lane.counted_over(4);
         let of_register = nth.counted_over(register);
         let of_pair = |part: CoordinatePart| part.counted_over(2);
-        match matrix.ident {
+        match ident {
             MatrixIdent::A => ElementPositions {
                 row: vec![group, of_pair(nth.in_runs_of(register)).spaced_by(8)],
                 col: vec![
@@ -111,22 +111,27 @@ impl SmArch {
             },
         }
     }
+
+    /// The consecutive elements of operand `ident`, of `elem`, a lane holds in one register of
+    /// `mma.sync`: as many of A's and B's as a register packs, two of the accumulator's.
+    pub fn contiguous_elements(ident: MatrixIdent, elem: ElemType) -> VectorSize {
+        match ident {
+            MatrixIdent::A | MatrixIdent::B => REGISTER_BITS / (elem.size() * 8),
+            MatrixIdent::Accumulator => 2,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ElemType, FloatKind,
-        types::matrix::{MatrixLayout, MatrixScope, MatrixShape},
-    };
+    use crate::{FloatKind, types::matrix::MatrixShape};
     use alloc::string::ToString;
 
     /// Every cell of an operand is held once, whatever its elements' width.
     #[test]
     fn the_lanes_of_a_plane_hold_an_operand_together() {
         const LANES: usize = 32;
-        let ctx = Context::default();
         for (elem, shape) in [
             (FloatKind::F32, (16, 8, 8)),
             (FloatKind::F16, (16, 8, 16)),
@@ -134,15 +139,8 @@ mod tests {
         ] {
             let shape = MatrixShape::from(shape);
             for ident in [MatrixIdent::A, MatrixIdent::B, MatrixIdent::Accumulator] {
-                let matrix = MatrixType {
-                    ident,
-                    shape,
-                    elem_ty: ElemType::Float(elem).to_type(&ctx),
-                    layout: MatrixLayout::RowMajor,
-                    scope: MatrixScope::Plane,
-                };
                 let cells = shape.num_elems(ident);
-                let held = SmArch::element_positions(&ctx, &matrix).held_cells(
+                let held = SmArch::element_positions(ident, ElemType::Float(elem)).held_cells(
                     (shape, ident),
                     LANES,
                     cells / LANES,

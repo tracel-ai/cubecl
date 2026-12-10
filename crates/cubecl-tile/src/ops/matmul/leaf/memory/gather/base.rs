@@ -1,42 +1,23 @@
 //! N-D contraction dispatch for multiple contracted dimensions, projected operands and procedural
 //! filters.
 
-use core::fmt::{self, Display, Formatter};
-
 use cubecl::prelude::*;
 
 use super::{nd, separable};
 
 use super::super::shape::ContractShape;
+use crate::algebra::semiring::Semiring;
+use crate::layout::projection::base::Projection;
+use crate::operand::boundary::Boundary;
+use crate::operand::decline::{Decline, LhsVectorMisfit};
 use crate::ops::matmul::leaf::Side;
-use crate::*;
-
-/// Why the gather leaf cannot serve an lhs vectorized along a dimension.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LhsVectorMisfit {
-    /// The dimension is neither the fastest contracted one, the accumulator's innermost row
-    /// dimension nor its columns.
-    DimensionNotServed,
-    /// An lhs vectorized along the rows also spans the columns.
-    SpansColumns,
-    /// The vector width does not divide the accumulator's row extent.
-    RowsNotWholeVectors,
-}
-
-impl Display for LhsVectorMisfit {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::DimensionNotServed => {
-                "the lhs must be vectorized along the fastest contracted dimension, the accumulator's \
-                 innermost row dimension, or its columns"
-            }
-            Self::SpansColumns => "an lhs vectorized along the rows must not span the columns",
-            Self::RowsNotWholeVectors => {
-                "the lhs's vector width must divide the accumulator's row extent"
-            }
-        })
-    }
-}
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::procedural::normalization::{Normalization, TapSupport};
 
 /// Where the gathered lhs's vectors run, which decides what one read serves.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -54,6 +35,11 @@ impl LhsVectorDimension {
     /// The placement of an lhs vectorized `lw` wide in a contraction of `lhs` and `rhs` into `acc`,
     /// or the [`Decline`] saying why the dimension it lies along cannot be served. A one-wide
     /// vector has no direction and reads as a contracted step.
+    ///
+    /// # Errors
+    ///
+    /// [`Decline::LhsVectorNotServed`] where the dimension the vector lies along is neither
+    /// contracted nor one the instruction reads lines of.
     pub fn of(lhs: &Space, rhs: &Space, acc: &Space, lw: usize) -> Result<Self, Decline> {
         if lw == 1 {
             return Ok(LhsVectorDimension::Contracted);
@@ -92,16 +78,28 @@ impl LhsVectorDimension {
 
 /// Whether the lhs varies over the accumulator's innermost dimension.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum LhsRole {
+pub enum LhsRole {
     /// Free of the column: one read serves every cell of a row.
     FreeOfColumn,
     /// Spans the column: read per cell.
     PerCell,
 }
 
+impl LhsRole {
+    /// The role of an lhs spanning `lhs` against an accumulator whose innermost dimension is
+    /// `col`.
+    fn of(lhs: &Space, col: Dimension) -> Self {
+        if lhs.contains(col) {
+            LhsRole::PerCell
+        } else {
+            LhsRole::FreeOfColumn
+        }
+    }
+}
+
 /// How the rhs varies over the accumulator's row.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum RhsRole {
+pub enum RhsRole {
     /// Free of the row: its `nr` vectors are reused down every row.
     FreeOfRow,
     /// Varies down the rows but holds for a whole row of cells.
@@ -110,9 +108,24 @@ pub(crate) enum RhsRole {
     PerCell,
 }
 
+impl RhsRole {
+    /// The role of an rhs spanning `rhs` against an accumulator whose two innermost dimensions
+    /// are `row` and `col`.
+    fn of(rhs: &Space, row: Dimension, col: Dimension) -> Self {
+        if !rhs.contains(row) {
+            return RhsRole::FreeOfRow;
+        }
+        if rhs.contains(col) {
+            RhsRole::PerCell
+        } else {
+            RhsRole::PerRow
+        }
+    }
+}
+
 /// The accumulator scope at which one factor's complete tap walk is computed and cached.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum FactorReuse {
+pub enum FactorReuse {
     /// Once for the entire accumulator block.
     Block,
     /// Once for each accumulator row.
@@ -125,19 +138,18 @@ pub(crate) enum FactorReuse {
 
 impl FactorReuse {
     /// The scope a factor varying over these two dimensions can be cached at.
-    pub(crate) fn of(varies_row: bool, varies_col: bool) -> Self {
-        match (varies_row, varies_col) {
-            (false, false) => FactorReuse::Block,
-            (true, false) => FactorReuse::Row,
-            (false, true) => FactorReuse::Column,
-            (true, true) => FactorReuse::Cell,
-        }
+    pub fn of(varies_row: bool, varies_col: bool) -> Self {
+        let by_row_then_col = [
+            [FactorReuse::Block, FactorReuse::Column],
+            [FactorReuse::Row, FactorReuse::Cell],
+        ];
+        by_row_then_col[usize::from(varies_row)][usize::from(varies_col)]
     }
 }
 
 /// The gather-specific comptime geometry over the shared [`ContractShape`].
 #[derive(Clone, Debug)]
-pub(crate) struct GatherProblem {
+pub struct GatherProblem {
     pub block: ContractShape,
     pub lhs_space: Space,
     pub rhs_space: Space,
@@ -161,7 +173,7 @@ pub(crate) struct GatherProblem {
 impl GatherProblem {
     /// How many accumulator rows one lhs vector serves: its components when vectorized along the
     /// rows.
-    pub(crate) fn rows_per_vector(&self) -> usize {
+    pub fn rows_per_vector(&self) -> usize {
         match self.lhs_vector_dimension {
             LhsVectorDimension::Rows => self.block.lw,
             LhsVectorDimension::Contracted | LhsVectorDimension::Columns => 1,
@@ -169,7 +181,7 @@ impl GatherProblem {
     }
 
     /// The space `side` spans.
-    pub(crate) fn space(&self, side: Side) -> &Space {
+    pub fn space(&self, side: Side) -> &Space {
         match side {
             Side::Lhs => &self.lhs_space,
             Side::Rhs => &self.rhs_space,
@@ -177,7 +189,7 @@ impl GatherProblem {
     }
 
     /// The vector width `side` is read at.
-    pub(crate) fn width(&self, side: Side) -> usize {
+    pub fn width(&self, side: Side) -> usize {
         match side {
             Side::Lhs => self.block.lw,
             Side::Rhs => self.block.vw,
@@ -185,10 +197,12 @@ impl GatherProblem {
     }
 
     /// The lhs vectors one contracted step reads.
-    pub(crate) fn row_vector_count(&self) -> usize {
+    pub fn row_vector_count(&self) -> usize {
         self.block.mr / self.rows_per_vector()
     }
+}
 
+impl GatherProblem {
     #[allow(clippy::too_many_arguments)]
     fn new(
         lhs: &Space,
@@ -202,67 +216,23 @@ impl GatherProblem {
     ) -> Self {
         let rank = block.space.rank();
         let col = block.space.dimension_at(rank - 1);
-        let lhs_role = match lhs.contains(col) {
-            false => LhsRole::FreeOfColumn,
-            true => LhsRole::PerCell,
-        };
-        let rhs_role = match rhs.contains(block.space.dimension_at(rank - 2)) {
-            false => RhsRole::FreeOfRow,
-            true if rhs.contains(col) => RhsRole::PerCell,
-            true => RhsRole::PerRow,
-        };
+        let row = block.space.dimension_at(rank - 2);
+        let lhs_role = LhsRole::of(lhs, col);
+        let rhs_role = RhsRole::of(rhs, row, col);
         let lhs_vector_dimension = LhsVectorDimension::of(lhs, rhs, &block.space, block.lw)
             .unwrap_or_else(|r| panic!("{r}"));
-        if let Some(factors) = factors {
-            assert_eq!(
-                factors,
-                block.reduce.len(),
-                "contract gather: a separable lhs needs one factor per contracted dimension"
-            );
-            assert_separable_shapes(rhs_projection, &block.space, rhs.contains(col));
-        }
-        if normalization.is_some() {
-            assert!(
-                factors.is_some(),
-                "contract gather: factor normalization needs a separable lhs"
-            );
-        }
-        if let Some(normalization) = &normalization {
-            for &dimension in &block.reduce {
-                assert!(
-                    normalization.over.contains(dimension)
-                        && normalization.over.extent_raw(dimension) == lhs.extent_raw(dimension),
-                    "contract gather: a normalized factor dimension cannot be partitioned between \
-                     .normalized() and the gather leaf; calling .normalized() below a split \
-                     normalizes each chunk independently"
-                );
-            }
-        }
-        if matches!(&normalization, Some(n) if n.taps == TapSupport::InBounds) {
-            assert_factorized_mask(rhs_projection, &block.reduce);
-        }
-        let row = block.space.dimension_at(rank - 2);
-        let factor_reuse = match (factors, factor_dependencies) {
-            (Some(factors), Some(dependencies)) => {
-                assert_eq!(dependencies.len(), factors);
-                dependencies
-                    .into_iter()
-                    .enumerate()
-                    .map(|(f, (mut varies_row, mut varies_col))| {
-                        if matches!(&normalization, Some(n) if n.taps == TapSupport::InBounds) {
-                            let tap = block.reduce[f];
-                            varies_row |=
-                                masked_bound_depends_on(rhs_projection, rhs_boundaries, tap, row);
-                            varies_col |=
-                                masked_bound_depends_on(rhs_projection, rhs_boundaries, tap, col);
-                        }
-                        FactorReuse::of(varies_row, varies_col)
-                    })
-                    .collect()
-            }
-            (None, None) => Vec::new(),
-            _ => panic!("contract gather: factor dependencies must accompany the factorization"),
-        };
+        assert_separable(factors, rhs_projection, &block, rhs.contains(col));
+        assert_normalization(normalization.as_ref(), factors, rhs_projection, &block, lhs);
+        let in_bounds = matches!(&normalization, Some(n) if n.taps == TapSupport::InBounds);
+        let factor_reuse = factorization_reuses(
+            factors,
+            factor_dependencies,
+            &block.reduce,
+            in_bounds,
+            rhs_projection,
+            rhs_boundaries,
+            [row, col],
+        );
         let offsets = block
             .reduce_extents
             .iter()
@@ -337,6 +307,108 @@ impl GatherProblem {
     }
 }
 
+/// Asserts that a separable lhs of `factors` factors has one per contracted dimension of `block`,
+/// over operands the separable schedule serves.
+fn assert_separable(
+    factors: Option<usize>,
+    rhs_projection: &Projection,
+    block: &ContractShape,
+    rhs_spans_col: bool,
+) {
+    let Some(factors) = factors else {
+        return;
+    };
+    assert_eq!(
+        factors,
+        block.reduce.len(),
+        "contract gather: a separable lhs needs one factor per contracted dimension"
+    );
+    assert_separable_shapes(rhs_projection, &block.space, rhs_spans_col);
+}
+
+/// Asserts that a factor `normalization` lies on a separable lhs, over whole contracted
+/// dimensions, and that its in-bounds taps read a mask that factorizes.
+fn assert_normalization(
+    normalization: Option<&Normalization>,
+    factors: Option<usize>,
+    rhs_projection: &Projection,
+    block: &ContractShape,
+    lhs: &Space,
+) {
+    let Some(normalization) = normalization else {
+        return;
+    };
+    assert!(
+        factors.is_some(),
+        "contract gather: factor normalization needs a separable lhs"
+    );
+    for &dimension in &block.reduce {
+        assert!(
+            normalization.over.contains(dimension)
+                && normalization.over.shape().extent_raw(dimension)
+                    == lhs.shape().extent_raw(dimension),
+            "contract gather: a normalized factor dimension cannot be partitioned between \
+             .normalized() and the gather leaf; calling .normalized() below a split \
+             normalizes each chunk independently"
+        );
+    }
+    if normalization.taps == TapSupport::InBounds {
+        assert_factorized_mask(rhs_projection, &block.reduce);
+    }
+}
+
+/// [`factor_reuses`] of a factorization into `factors` factors, which `dependencies` accompany;
+/// none where there is no factorization.
+fn factorization_reuses(
+    factors: Option<usize>,
+    dependencies: Option<Vec<(bool, bool)>>,
+    reduce: &[Dimension],
+    in_bounds: bool,
+    rhs_projection: &Projection,
+    rhs_boundaries: &[Option<Boundary>],
+    row_col: [Dimension; 2],
+) -> Vec<FactorReuse> {
+    match (factors, dependencies) {
+        (Some(factors), Some(dependencies)) => factor_reuses(
+            dependencies,
+            factors,
+            reduce,
+            in_bounds,
+            rhs_projection,
+            rhs_boundaries,
+            row_col,
+        ),
+        (None, None) => Vec::new(),
+        _ => panic!("contract gather: factor dependencies must accompany the factorization"),
+    }
+}
+
+/// The reuse of each of `factors` factors' tap walks, from the accumulator dimensions each varies
+/// over, `[row, col]`, and, where its taps read only `in_bounds`, those its masked bound moves
+/// with.
+fn factor_reuses(
+    dependencies: Vec<(bool, bool)>,
+    factors: usize,
+    reduce: &[Dimension],
+    in_bounds: bool,
+    rhs_projection: &Projection,
+    rhs_boundaries: &[Option<Boundary>],
+    [row, col]: [Dimension; 2],
+) -> Vec<FactorReuse> {
+    assert_eq!(dependencies.len(), factors);
+    dependencies
+        .into_iter()
+        .enumerate()
+        .map(|(f, (varies_row, varies_col))| {
+            let masked = |dimension| {
+                in_bounds
+                    && masked_bound_depends_on(rhs_projection, rhs_boundaries, reduce[f], dimension)
+            };
+            FactorReuse::of(varies_row || masked(row), varies_col || masked(col))
+        })
+        .collect()
+}
+
 /// Whether a rectangular source mask factorizes: no physical input axis is moved by two
 /// contracted dimensions.
 fn assert_factorized_mask(rhs: &Projection, reduce: &[Dimension]) {
@@ -348,7 +420,8 @@ fn assert_factorized_mask(rhs: &Projection, reduce: &[Dimension]) {
             for &other in &reduce[(f + 1)..] {
                 assert!(
                     !rhs.physical_axis(pa)
-                        .terms()
+                        .as_stated()
+                        .terms
                         .iter()
                         .any(|term| term.dimension == other),
                     "contract gather: TapSupport::InBounds needs each contracted dimension to move distinct \
@@ -375,7 +448,8 @@ fn masked_bound_depends_on(
                 .is_some_and(Boundary::masks)
                 && rhs
                     .physical_axis(pa)
-                    .terms()
+                    .as_stated()
+                    .terms
                     .iter()
                     .any(|term| term.dimension == dimension)
         })
@@ -384,7 +458,7 @@ fn masked_bound_depends_on(
 /// N-D variant of [`direct::contract`](super::direct::contract) for multiple contracted dimensions
 /// or projected operands; a separable lhs takes its own schedule.
 #[cube]
-pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
+pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     acc: &mut Memory,
     lhs: &Tile,
     rhs: &Tile,
@@ -395,7 +469,7 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
 ) {
     let lw = lhs.vector_size();
     let rw = rhs.vector_size();
-    let aw = comptime!(acc.store.vector_size);
+    let aw = comptime!(acc.store().vector_size());
     // Anything but a matched pair or a scalar sink is refused, so this divides exactly.
     comptime!(assert!(
         rw == aw || aw == 1,
@@ -414,12 +488,12 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     );
 
     let problem = comptime!(GatherProblem::new(
-        &lhs.place.space,
-        &rhs.place.space,
+        &lhs.placement().space,
+        &rhs.placement().space,
         &rhs_projection,
         ContractShape::new(
-            &lhs.place.space,
-            &rhs.place.space,
+            &lhs.placement().space,
+            &rhs.placement().space,
             space.clone(),
             contracted_per_step,
             lw,
@@ -433,24 +507,80 @@ pub(crate) fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     ));
 
     if comptime!(factors.is_some()) {
-        // A separable lhs serves one value a step; the block is the accumulator's width.
-        comptime!(assert!(
-            contracted_per_step == 1 && lw == 1,
-            "contract gather: a separable lhs needs scalar weights, one value a step"
-        ));
-        let size!(V) = rw;
-        let size!(A) = aw;
-        separable::contract::<E, EL, ER, V, A>(acc, lhs, rhs, problem, config, semiring);
-    } else if contracted_per_step > 1 {
-        let size!(W) = contracted_per_step;
-        let size!(A) = 1usize;
-        nd::nest::<E, EL, W, ER, W, A>(acc, lhs, rhs, problem, config, semiring);
+        separable_contract::<E, EL, ER>(acc, lhs, rhs, problem, config, semiring);
     } else {
-        let size!(W) = lw;
-        let size!(V) = rw;
-        let size!(A) = aw;
-        nd::nest::<E, EL, W, ER, V, A>(acc, lhs, rhs, problem, config, semiring);
+        nd_contract::<E, EL, ER>(acc, lhs, rhs, problem, config, semiring);
     }
+}
+
+/// [`contract`] through the separable schedule.
+#[cube]
+fn separable_contract<E: Numeric, EL: Numeric, ER: Numeric>(
+    acc: &mut Memory,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] problem: GatherProblem,
+    #[comptime] config: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+) {
+    let (contracted_per_step, lw) =
+        comptime!((problem.block.contracted_per_step, problem.block.lw));
+    // A separable lhs serves one value a step; the block is the accumulator's width.
+    comptime!(assert!(
+        contracted_per_step == 1 && lw == 1,
+        "contract gather: a separable lhs needs scalar weights, one value a step"
+    ));
+    let size!(V) = problem.block.vw;
+    let size!(A) = problem.block.aw;
+    separable::contract::<E, EL, ER, V, A>(acc, lhs, rhs, problem, config, semiring);
+}
+
+/// [`contract`] through the N-D nest.
+#[cube]
+fn nd_contract<E: Numeric, EL: Numeric, ER: Numeric>(
+    acc: &mut Memory,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] problem: GatherProblem,
+    #[comptime] config: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+) {
+    if problem.block.contracted_per_step > 1 {
+        summing_nd_contract::<E, EL, ER>(acc, lhs, rhs, problem, config, semiring);
+    } else {
+        lined_nd_contract::<E, EL, ER>(acc, lhs, rhs, problem, config, semiring);
+    }
+}
+
+/// [`nd_contract`] where a step sums a run of contracted values into one accumulator value.
+#[cube]
+fn summing_nd_contract<E: Numeric, EL: Numeric, ER: Numeric>(
+    acc: &mut Memory,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] problem: GatherProblem,
+    #[comptime] config: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+) {
+    let size!(W) = problem.block.contracted_per_step;
+    let size!(A) = 1usize;
+    nd::nest::<E, EL, W, ER, W, A>(acc, lhs, rhs, problem, config, semiring);
+}
+
+/// [`nd_contract`] where a step takes one contracted value.
+#[cube]
+fn lined_nd_contract<E: Numeric, EL: Numeric, ER: Numeric>(
+    acc: &mut Memory,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] problem: GatherProblem,
+    #[comptime] config: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+) {
+    let size!(W) = problem.block.lw;
+    let size!(V) = problem.block.vw;
+    let size!(A) = problem.block.aw;
+    nd::nest::<E, EL, W, ER, V, A>(acc, lhs, rhs, problem, config, semiring);
 }
 
 /// Assert the extra operand shapes the separable schedule assumes; fails at comptime.
@@ -463,7 +593,7 @@ fn assert_separable_shapes(rhs: &Projection, acc: &Space, rhs_spans_col: bool) {
     );
     let innermost = rhs.physical_axis(rhs.physical_rank() - 1);
     assert!(
-        innermost.is_identity(col),
+        innermost.as_stated().is_identity(col),
         "contract gather: the separable schedule steps the rhs's innermost physical axis once per \
          accumulator column, so that dimension must be {col:?} at coefficient 1"
     );
@@ -472,6 +602,8 @@ fn assert_separable_shapes(rhs: &Projection, acc: &Space, rhs_spans_col: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
+    use crate::tile::kind::procedural::normalization::DivGuard;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

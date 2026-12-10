@@ -112,13 +112,23 @@ directory, and the debug data points to it (see
 it to find where kernel compilation time goes.
 
 **Register spills** (`refuse_register_spills`, default `false`): a kernel whose compiled code
-spills registers to scratch memory fails to compile with a register spill error. An autotune drops
-such a candidate, as it drops any candidate that fails to compile. A plain launch of the kernel
-fails, so it stays off by default: a kernel with no candidate that fits its registers would fail
-where it now runs slowly. HIP reports spills from the code object, and CUDA from the assembler's
-log, both for their LLVM and C++ backends. wgpu, Metal and the CPU runtime report none, so they
-never refuse a kernel. Autotune results measured with spills refused are stored apart from the
-others, so turning the option on retunes rather than serving a winner that spills.
+spills registers to scratch memory fails to compile with a register spill error, for every launch.
+An autotune drops such a candidate, as it drops any candidate that fails to compile. A plain launch
+of the kernel fails, so it stays off by default: a kernel with no candidate that fits its registers
+would fail where it now runs slowly. HIP reports spills from the code object, and CUDA from the
+assembler's log, both for their LLVM and C++ backends. wgpu, Metal and the CPU runtime report
+none, so they never refuse a kernel. Autotune results measured with spills refused are stored
+apart from the others, so turning the option on retunes rather than serving a winner that spills.
+
+**Register spills in races** (`refuse_register_spills_in_races`, default `true`): the same
+refusal, only for an autotune race's warmup of a candidate, the run that loads its kernels before
+the race measures it. The kernel loads and is stored all the same, so it never compiles twice, and
+every other launch of it, a plain launch or a measured sample, runs it with its spills. The race
+places the refused candidate again by its priority lowered for the spill, an estimated slowdown of
+5% for a few spilled values up to 15% at 128 bytes a unit and 15% more for each doubling past
+that, then measures it: a candidate that fits is measured first, and a spilling one only where the
+race still reaches it. A race whose every candidate spills measures them all and keeps the fastest
+like any winner. This option does not store its autotune results apart.
 
 **Example:**
 
@@ -241,6 +251,8 @@ CubeCL supports several environment variables to override configuration at runti
   - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
 - `CUBECL_REFUSE_REGISTER_SPILLS`: Sets `compilation.refuse_register_spills`.
   - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
+- `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`: Sets `compilation.refuse_register_spills_in_races`.
+  - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
 - `CUBECL_JIT_SYMBOLS`: The profiler symbol files of the `cpu` runtime (see
   [Profiling Kernels](./profiling.md)).
   - `"perf"`, `"perfmap"`, `"jitdump"`
@@ -248,6 +260,9 @@ CubeCL supports several environment variables to override configuration at runti
   from (see [Profiling Kernels](./profiling.md#source-files)). CubeCL searches it first, then the
   working directory and its parents.
 - `CUBECL_SOURCE_CACHE`: Sets `compilation.source_cache` to the given directory.
+- `CUBECL_CUDA_DUMP_PTX`: The `cuda` runtime writes the PTX of each kernel it loads to the given
+  directory, one `<entry point>.ptx` file per kernel. The entry point ends with a hash of the
+  kernel id, so each comptime variant of a kernel gets its own file.
 - `CUBECL_ENVIRONMENT`: Sets `environment.name`, the environment to activate.
 - `CUBECL_ENVIRONMENT_RECORDS`: Sets `environment.records.level`, how much the
   environment records of its own build.

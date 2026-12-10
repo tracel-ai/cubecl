@@ -8,11 +8,12 @@
 //! example in `clone`, `split` or copy-on-write, the copy also comes from that allocator.
 
 use super::{
-    AllocationError, AllocationProperty,
-    default_controller::{Controller, Provider},
+    AccessError, AccessPolicy, AllocationError, AllocationProperty, MemoryFacts, MemoryProvider,
 };
+use alloc::boxed::Box;
 use core::{
     alloc::{GlobalAlloc, Layout},
+    mem::MaybeUninit,
     ptr::NonNull,
 };
 
@@ -199,23 +200,158 @@ unsafe impl<A: BufferAllocator + ?Sized> BufferAllocator for &A {
     }
 }
 
-// Memory from an allocator of the application never becomes a `Vec`, because a `Vec` releases
-// its memory with the global allocator. So it takes any alignment: the allocator gives the one
-// its `Layout` asks for.
-impl Provider for &'static dyn BufferAllocator {
-    const DETACHABLE: bool = false;
-    const PROPERTY: AllocationProperty = AllocationProperty::Other;
-    const MAX_ALIGN: usize = usize::MAX;
+/// The global allocator as a [`BufferAllocator`], for [`ScratchBuffer::new`](super::ScratchBuffer::new).
+///
+/// Like `Vec`, it aborts through [`handle_alloc_error`](alloc::alloc::handle_alloc_error) when
+/// the global allocator has no memory, and never returns an error.
+pub struct Global;
+
+/// The global allocator as a `'static` value, for APIs that take `&'static dyn BufferAllocator`.
+pub static GLOBAL: Global = Global;
+
+// SAFETY: The global allocator gives the guarantees of `BufferAllocator`.
+unsafe impl BufferAllocator for Global {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocationError> {
+        // SAFETY: `BufferAllocator::allocate` never receives a layout of zero size.
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        Ok(NonNull::new(ptr).unwrap_or_else(|| alloc::alloc::handle_alloc_error(layout)))
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: The caller gives the pointer and the layout of an earlier allocation.
+        unsafe { alloc::alloc::dealloc(ptr.as_ptr(), layout) }
+    }
 }
 
-/// Allocation controller whose memory comes from a [`BufferAllocator`].
-pub(crate) type AllocatorController = Controller<&'static dyn BufferAllocator>;
+/// A pointer for an allocation of zero bytes at `align`, as an empty `Vec` has.
+pub fn dangling(align: usize) -> NonNull<u8> {
+    NonNull::new(core::ptr::without_provenance_mut(align)).expect("an alignment should not be zero")
+}
+
+/// Memory a [`BufferAllocator`] of the application gave out, freed to it when it drops.
+///
+/// It never becomes a `Vec`, which frees its memory with the global allocator, so it takes any
+/// alignment its allocator gives. Its copies, through [`alloc_like`](MemoryProvider::alloc_like),
+/// come from the same allocator.
+pub struct AllocatorMemoryProvider {
+    allocator: &'static dyn BufferAllocator,
+    /// The memory, or a dangling pointer aligned to `layout` when `layout` is empty.
+    ptr: NonNull<u8>,
+    /// What the memory was allocated with, and is freed with.
+    layout: Layout,
+}
+
+// SAFETY: The provider owns its memory alone, and `BufferAllocator` is `Send + Sync`.
+unsafe impl Send for AllocatorMemoryProvider {}
+// SAFETY: As `Send`; `&self` only reads the memory.
+unsafe impl Sync for AllocatorMemoryProvider {}
+
+impl AllocatorMemoryProvider {
+    /// `capacity` bytes from `allocator`, none of them initialized, the first aligned to
+    /// `align`. A capacity of zero allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocationError::OutOfMemory`] when `allocator` has no memory for them, or `align` is
+    /// not a power of two.
+    pub fn with_capacity(
+        allocator: &'static dyn BufferAllocator,
+        capacity: usize,
+        align: usize,
+    ) -> Result<Self, AllocationError> {
+        let layout =
+            Layout::from_size_align(capacity, align).map_err(|_| AllocationError::OutOfMemory)?;
+        let ptr = match capacity {
+            0 => dangling(align),
+            _ => allocator.allocate(layout)?,
+        };
+        Ok(Self {
+            allocator,
+            ptr,
+            layout,
+        })
+    }
+
+    /// `capacity` bytes from the same allocator, as [`with_capacity`](Self::with_capacity).
+    ///
+    /// # Errors
+    ///
+    /// As [`with_capacity`](Self::with_capacity).
+    pub fn alloc_sibling(&self, capacity: usize, align: usize) -> Result<Self, AllocationError> {
+        Self::with_capacity(self.allocator, capacity, align)
+    }
+}
+
+impl MemoryProvider for AllocatorMemoryProvider {
+    fn facts(&self) -> MemoryFacts {
+        MemoryFacts {
+            align_bytes: self.layout.align(),
+            capacity_bytes: self.layout.size(),
+            property: AllocationProperty::Other,
+            may_alias_mutable_storage: false,
+            detach_align_bytes: None,
+        }
+    }
+
+    // The memory is resident: the policy never forces a copy.
+    fn provide(&self, _policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
+        // SAFETY: `ptr` is valid for `layout.size()` bytes while `self` lives.
+        Ok(unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.layout.size()) })
+    }
+
+    unsafe fn provide_mut(
+        &mut self,
+        _policy: AccessPolicy,
+    ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
+        // SAFETY: `ptr` is valid for `layout.size()` bytes, and `&mut self` is exclusive.
+        Ok(
+            unsafe {
+                core::slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), self.layout.size())
+            },
+        )
+    }
+
+    fn grow(&mut self, size: usize, align: usize) -> Result<(), AllocationError> {
+        // Don't let the data become less aligned.
+        let align = align.max(self.layout.align());
+        let grown = Layout::from_size_align(size.next_multiple_of(align), align)
+            .map_err(|_| AllocationError::OutOfMemory)?;
+        self.ptr = match self.layout.size() {
+            0 => self.allocator.allocate(grown)?,
+            // SAFETY: `ptr` comes from `allocator` with `layout`, and `grown` is larger.
+            _ => unsafe { self.allocator.grow(self.ptr, self.layout, grown)? },
+        };
+        self.layout = grown;
+        Ok(())
+    }
+
+    // Copies stay in the same allocator.
+    fn alloc_like(
+        &self,
+        capacity: usize,
+        align: usize,
+    ) -> Option<Result<Box<dyn MemoryProvider>, AllocationError>> {
+        Some(
+            self.alloc_sibling(capacity, align)
+                .map(|provider| Box::new(provider) as Box<dyn MemoryProvider>),
+        )
+    }
+}
+
+impl Drop for AllocatorMemoryProvider {
+    fn drop(&mut self) {
+        if self.layout.size() != 0 {
+            // SAFETY: `ptr` comes from `allocator` with `layout`, and is freed once, here.
+            unsafe { self.allocator.deallocate(self.ptr, self.layout) }
+        }
+    }
+}
 
 // The tests need std (the system allocator and test_log).
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
-    use crate::bytes::{Bytes, ScratchBuffer, SplitPolicy, default_controller::MAX_ALIGN};
+    use crate::bytes::{Bytes, ScratchBuffer, SplitPolicy, native::MAX_ALIGN_BYTES as MAX_ALIGN};
     use alloc::{boxed::Box, vec};
     use core::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(feature = "dyn-stack")]
@@ -462,7 +598,7 @@ mod tests {
         let arena = Counting::leak(usize::MAX);
         // A page: a copy at `MAX_ALIGN` is this aligned only by rare chance.
         let align = 4096;
-        let shared = Bytes::zeroed_in(arena, 64, align).unwrap().shared();
+        let shared = Bytes::zeroed_in(arena, 64, align).unwrap().into_shared();
         let mut view = shared.view(0, 64).unwrap();
         view[0] = 9;
         assert_eq!(view.as_ptr().align_offset(align), 0);

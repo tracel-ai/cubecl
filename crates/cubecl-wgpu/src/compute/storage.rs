@@ -19,6 +19,8 @@ pub struct WgpuStorage {
     buffer_usages: BufferUsages,
     #[allow(unused, reason = "keep it simple")]
     vk_storage: bool,
+    /// The heap this storage's buffers are bound to, when the driver reports a budget for it.
+    budget_heap: Option<u32>,
 }
 
 impl core::fmt::Debug for WgpuStorage {
@@ -97,6 +99,7 @@ impl WgpuStorage {
         Self {
             memory: HashMap::new(),
             allocated: 0,
+            budget_heap: crate::backend::storage_heap(&device, usages, vk_storage),
             device,
             buffer_usages: usages,
             vk_storage,
@@ -179,6 +182,12 @@ impl WgpuStorage {
             return crate::backend::vulkan::create_storage_buffer(&self.device, desc);
         }
         create_wgpu_buffer(&self.device, desc).map(|buffer| WgpuMemory::new(buffer, None))
+    }
+
+    /// Bytes the device has left for the buffers this storage creates, when its driver says
+    /// so. `None` where it has no figure.
+    pub(crate) fn memory_available(&self) -> Option<u64> {
+        crate::backend::heap_available(&self.device, self.budget_heap?)
     }
 }
 

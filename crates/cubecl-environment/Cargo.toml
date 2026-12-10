@@ -28,19 +28,23 @@ allocator-api2 = ["dep:allocator-api2"]
 # `DynStackAllocator`: scratch memory for `dyn-stack` users, such as `gemm`, from a `BufferAllocator`.
 # Cost: 0.5 s of debug build time (dyn-stack 0.13.2 and dyn-stack-macros), when syn is already built.
 dyn-stack = ["dep:dyn-stack"]
+# Persistence on an embedded SQL database: SQLite, through rusqlite, on native
+# targets, and Turso in the browser. Each target compiles only its own engine.
 persistence = [
     "std",
+    "dep:rusqlite",
     "dep:turso",
     "dep:branches",
     "dep:web-sys",
     "dep:js-sys",
     "dep:wasm-bindgen",
 ]
-# Persistence on SQLite, through rusqlite, instead of Turso for the native
-# files; the browser stays on Turso. Turso is still compiled natively, since
-# features only add up, but opens nothing there.
-rusqlite = ["persistence", "dep:rusqlite"]
+# Deprecated: native persistence is always on SQLite now, so this only turns on
+# `persistence`. Kept so that manifests naming it still build.
+rusqlite = ["persistence"]
 default = ["std"]
+# Use the standard library clock independently of the other std features.
+std-time = []
 std = [
     "rand/std",
     "rand/thread_rng",
@@ -76,8 +80,6 @@ dyn-stack = { workspace = true, optional = true }
 
 # Persistence
 bytes = { workspace = true, optional = true }
-turso = { workspace = true, optional = true }
-branches = { workspace = true, optional = true }
 ciborium = { workspace = true }
 # The bundle manifest is JSON on every target: the flat format exists for the
 # ones the `cache` feature can't reach.
@@ -132,12 +134,19 @@ spin = { workspace = true, features = [
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Only ever used to resolve a cache root, which needs a file system.
 etcetera = { workspace = true, optional = true }
-rusqlite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, default-features = false, features = [
     "rt",
 ] }
 
+# The engine under the native database files, on the targets whose file
+# system persistence reaches (`std_io` in `build.rs`).
+[target.'cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android"))'.dependencies]
+rusqlite = { workspace = true, optional = true }
+
 [target.'cfg(target_family = "wasm")'.dependencies]
+# The engine under the browser's database files, on OPFS.
+turso = { workspace = true, optional = true }
+branches = { workspace = true, optional = true }
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true }
@@ -149,15 +158,15 @@ web-sys = { workspace = true, optional = true, features = [
     "FileSystemSyncAccessHandle",
 ] }
 
-# Default dependency for all targets
-[target.'cfg(not(target_os = "none"))'.dependencies]
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 web-time = { workspace = true }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
 # What a build stamp is read from and hashed with: an embedded target has no
 # executable to identify.
 buildid = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 
-# Only for true no_std / embedded targets
 [target.'cfg(target_os = "none")'.dependencies]
 embassy-time = { workspace = true }
 

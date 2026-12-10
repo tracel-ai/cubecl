@@ -60,9 +60,10 @@ fn quantized_decode(
             let x_plane = x_cube.at(&plane);
             let scale_plane = scale_cube.at(&plane);
             for unit in plane {
-                let mut out_unit = out_plane
-                    .at(&unit)
-                    .accumulating(comptime!(SoftwareMatmul::new(budget)), Semiring::SumProd);
+                let mut out_unit = out_plane.at(&unit).accumulating(
+                    comptime!(SoftwareMatmul::with_register_budget(budget)),
+                    Semiring::SumProd,
+                );
                 out_unit.mma(
                     &w_plane.at(&unit).mul(&scale_plane.at(&unit)),
                     &x_plane.at(&unit),
@@ -95,7 +96,7 @@ fn quantized_decode_promoted<E: Numeric>(
     let acc = out.register_accumulator::<E>(
         &w,
         &x,
-        comptime!(SoftwareMatmul::new(budget)),
+        comptime!(SoftwareMatmul::with_register_budget(budget)),
         Semiring::SumProd,
     );
     for cube in space {

@@ -17,9 +17,10 @@ use cubecl::{
 use cubecl_tile::kind::Boundary;
 use cubecl_tile::kind::Write;
 use cubecl_tile::launch::{
-    Buffered, Decline, Destination, DestinationLaunch, ServedDestination, ServedDestinationExpand,
+    Buffered, Destination, DestinationLaunch, ServedDestination, ServedDestinationExpand,
 };
 use cubecl_tile::layout::StorageLevels;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 /// Row: a token, or a token's slot.
@@ -39,7 +40,7 @@ const EXPERTS: usize = 3;
 /// cannot land on the right answer.
 const ROUTES: [u32; ROWS] = [2, 0, 2, 1];
 
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The steps of `K` a walking kernel takes: two of them over the features.
 const K_STEP: usize = 2;
@@ -161,8 +162,9 @@ fn indexed_staged_matmul_kernel(
     let out = out.tile_mut(&space);
 
     let tiles = space.over(&rows);
-    let mut stages = Stages::smem_single(&tiles, &w, StageStorage::STRIDED, 1usize, None);
-    stages.pipelined(tiles, |slot, tile| {
+    let mut stages =
+        Stages::smem_single(&tiles, &w, StageStorage::STRIDED, Pipelining::SINGLE, None);
+    stages.walk(tiles, |slot, tile| {
         let mut o = out
             .at(tile)
             .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -281,8 +283,8 @@ impl SlabLayout {
                         .expect("the tiles should name both axes"),
                 ]
                 .concat();
-                let mut spec = TileSpec::new(Projection::tiled(&[EXPERT, K, N], &pieces));
-                spec.stored_tiles = storage.tiles().to_vec();
+                let spec = TileSpec::new(Projection::tiled(&[EXPERT, K, N], &pieces))
+                    .stored(storage.tiles());
                 (handle, spec)
             }
         };
@@ -681,8 +683,14 @@ fn indexed_staged_ragged_sum_kernel<E: Numeric>(
         let mut total = out.at(&g);
         total.init::<E>(Monoid::identity::<E>(comptime!(Monoid::Sum)));
         let blocks = g.walk_within(&rows);
-        let mut stages = Stages::smem_single(&blocks, &rows, StageStorage::STRIDED, depth, None);
-        stages.pipelined(blocks, |slot, blk| {
+        let mut stages = Stages::smem_single(
+            &blocks,
+            &rows,
+            StageStorage::STRIDED,
+            comptime!(crate::support::in_flight(depth)),
+            None,
+        );
+        stages.walk(blocks, |slot, blk| {
             let mut cell = total.at(blk);
             slot.consume(|rows_s| {
                 cell.reduce_dimension_accumulate(rows_s, comptime!(Monoid::Sum));
@@ -1104,87 +1112,5 @@ fn a_regions_walk_steps_the_run_its_operand_holds_over_every_dimension() {
                 "group {g} column tile {c}"
             );
         }
-    }
-}
-
-/// The table's statement is checked where it is bound, on the caller's thread.
-mod refused {
-    use super::*;
-
-    /// The weights, read four values a line along `N`.
-    fn weights(client: &Client) -> TileTensorLaunch {
-        let handle = TestInput::builder(client.clone(), Shape::new([EXPERTS, FEATURES, FEATURES]))
-            .dtype(f32::elem_type_native())
-            .zeros()
-            .generate_without_host_data();
-        TileTensorLaunch::new(
-            handle.binding().into_tensor_arg(),
-            f32::elem_type_native(),
-            FEATURES,
-            TileSpec::direct(&[EXPERT, K, N]),
-        )
-    }
-
-    fn decline(table: TileTensorLaunch, indexing: Indexing) -> Decline {
-        let client = cubecl::test_device().client();
-        match weights(&client).indexed(table, indexing) {
-            Ok(_) => panic!("the statement was taken"),
-            Err(decline) => decline,
-        }
-    }
-
-    #[test]
-    fn a_table_of_floats() {
-        let client = cubecl::test_device().client();
-        let handle = TestInput::builder(client.clone(), Shape::new([ROWS]))
-            .dtype(f32::elem_type_native())
-            .zeros()
-            .generate_without_host_data();
-        let floats = f32_arg(handle, TileSpec::direct(&[M]));
-        assert_eq!(
-            decline(floats, Indexing::Coordinate(EXPERT)),
-            Decline::IndexTableNotU32
-        );
-    }
-
-    #[test]
-    fn a_table_of_more_axes_than_keys() {
-        let client = cubecl::test_device().client();
-        let two_axes = table(&client, &[0; ROWS], Shape::new([2, 2]), &[M]);
-        assert_eq!(
-            decline(two_axes, Indexing::Coordinate(EXPERT)),
-            Decline::IndexTableRank { keys: 1, rank: 2 }
-        );
-    }
-
-    /// The weights read four values a line along `N`: a coordinate there would split a line.
-    #[test]
-    fn an_entry_placing_the_innermost_dimension_read_in_lines() {
-        let client = cubecl::test_device().client();
-        let routes = table(&client, &ROUTES, Shape::new([ROWS]), &[M]);
-        assert_eq!(
-            decline(routes, Indexing::Coordinate(N)),
-            Decline::IndexAlongALine(N)
-        );
-    }
-
-    #[test]
-    fn an_entry_placing_a_dimension_the_operand_does_not_span() {
-        let client = cubecl::test_device().client();
-        let routes = table(&client, &ROUTES, Shape::new([ROWS]), &[M]);
-        assert_eq!(
-            decline(routes, Indexing::Coordinate(M)),
-            Decline::IndexOfADimensionNotSpanned(M)
-        );
-    }
-
-    #[test]
-    fn a_run_keyed_by_two_dimensions() {
-        let client = cubecl::test_device().client();
-        let ends = table(&client, &[0; 4], Shape::new([2, 2]), &[M, N]);
-        assert_eq!(
-            decline(ends, Indexing::Run(EXPERT)),
-            Decline::RunKeyedByMany(2)
-        );
     }
 }

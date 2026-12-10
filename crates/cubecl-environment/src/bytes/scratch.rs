@@ -11,7 +11,7 @@
 
 use super::{
     AllocationError, BufferAllocator,
-    default_controller::{GLOBAL, dangling},
+    allocator::{GLOBAL, dangling},
 };
 use core::{alloc::Layout, mem::MaybeUninit, ptr::NonNull};
 

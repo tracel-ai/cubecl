@@ -139,7 +139,7 @@ where
     #[cfg(feature = "autotune-checks")]
     {
         use crate::execution::{ProcessMode, StreamMode, StreamModeOverride};
-        use crate::tune::measure::candidate_gathering::CandidateGathering;
+        use crate::tune::CandidateGathering;
         use crate::tune::measure::candidate_sampler::CandidateSampler;
         use alloc::string::ToString;
         use alloc::vec::IntoIter;
@@ -153,6 +153,8 @@ where
             // Inside the hold, as a measurement's override is: the stream executes only while the
             // checks hold the device.
             let executing = StreamModeOverride::new(StreamMode::Execute, sampler.client());
+            // The checks compare every candidate the work could run, a spilling one included:
+            // their races warm nothing up, so no kernel is refused for spilling.
             let outputs: Vec<_> = operations
                 .autotunables()
                 .map(|operation| sampler.contain_race(operation, inputs.clone()))
@@ -249,7 +251,8 @@ fn execute_winner<'a, AK: AutotuneKey, I: TuneInputs, Out: 'static, Id>(
     inputs: <I as TuneInputs>::At<'a>,
 ) -> Out {
     let spare = I::spare(&inputs);
-    let rejection = match operations.function_at(decided).execute(inputs) {
+    let decided_run = operations.function_at(decided).execute(inputs);
+    let rejection = match decided_run {
         Ok(output) => return output,
         Err(rejection) => rejection,
     };
@@ -353,6 +356,25 @@ mod tests {
             )
             .ok(),
             Some(1)
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_pending_fallback_still_runs_a_candidate_whose_priority_panicked() {
+        let group = TuneGroup::<FakeAutotuneKey>::new("group", |_| 1);
+        let operations = set()
+            .with(answers("unpriced", 0).group(&group, |_| -> i8 { panic!("no estimate") }))
+            .with(fails("planned").group(&group, |_| 1));
+
+        assert_eq!(
+            execute_in_plan_order(
+                &operations,
+                &operations.order_candidates(&FakeAutotuneKey),
+                ()
+            )
+            .ok(),
+            Some(0)
         );
     }
 

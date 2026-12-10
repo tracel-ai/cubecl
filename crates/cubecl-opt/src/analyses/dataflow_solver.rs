@@ -71,7 +71,14 @@ mod solver {
 
     use super::*;
 
-    pub type SolverWorkItem = (ProgramPoint, TypeId);
+    /// An analysis loaded into one solver, numbered in the order it was loaded.
+    ///
+    /// It stands for the analysis's `TypeId` in every work item and dependency a state records,
+    /// which keeps a dependency at 24 bytes instead of 40.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub struct AnalysisId(u8);
+
+    pub type SolverWorkItem = (ProgramPoint, AnalysisId);
 
     /// Read-only ref, can read but not update state.
     pub struct ReadRef<'a, T: PrintableState> {
@@ -208,7 +215,9 @@ mod solver {
             let is_equivalent = self.is_equivalent::<T>(&anchor, dependent);
             let state = self.get_or_create::<T>(anchor);
             if !is_equivalent {
-                state.deref().add_dependency::<A>(dependent);
+                state
+                    .deref()
+                    .add_dependency((dependent, self.analysis_id::<A>()));
             }
             state
         }
@@ -260,6 +269,10 @@ mod solver {
             // However, we also need to track which analyses have been registered to allow resolving
             // cyclic dependencies. So there's a separate list of analyses that have been passed to
             // load but not yet loaded and treat them as present in `ensure_loaded`.
+            assert!(
+                self.preloaded_analyses.len() <= usize::from(u8::MAX),
+                "a solver should load at most 256 analyses"
+            );
             self.preloaded_analyses.push(key);
             analysis.on_load(self);
             self.child_analyses.insert(key, Box::new(analysis));
@@ -289,8 +302,26 @@ mod solver {
             &self.preloaded_analyses
         }
 
+        /// The id of analysis `A`, as its states record it.
+        ///
+        /// # Panics
+        ///
+        /// When `A` was never given to [`load`](Self::load).
+        pub fn analysis_id<A: 'static>(&self) -> AnalysisId {
+            let index = self
+                .preloaded_analyses
+                .iter()
+                .position(|loaded| *loaded == TypeId::of::<A>())
+                .unwrap_or_else(|| {
+                    panic!("{} should be loaded before it is named", type_name::<A>())
+                });
+            AnalysisId(index as u8)
+        }
+
+        /// Drops analysis `A`, keeping its states. Nothing visits it again.
         pub fn unload<A: DataflowAnalysis>(&mut self) {
             let key = TypeId::of::<A>();
+            self.child_analyses.shift_remove(&key);
             self.unloaded_analyses.push(key);
         }
 
@@ -345,6 +376,7 @@ mod solver {
                 let mut worklist = self.worklist.borrow_mut();
                 worklist.pop_front()
             } {
+                let analysis = self.preloaded_analyses[usize::from(analysis.0)];
                 if self.unloaded_analyses.contains(&analysis) {
                     continue;
                 }
@@ -374,6 +406,7 @@ mod solver {
                 let mut worklist = self.worklist.borrow_mut();
                 worklist.pop_front()
             } {
+                let analysis = self.preloaded_analyses[usize::from(analysis.0)];
                 if self.unloaded_analyses.contains(&analysis) {
                     continue;
                 }
@@ -592,7 +625,7 @@ pub trait AnalysisState: PrintableState + Sized + 'static {
     type Anchor: Printable + Clone + Hash + 'static;
 
     fn create(anchor: Self::Anchor) -> Self;
-    fn add_dependency<A: 'static>(&self, point: ProgramPoint);
+    fn add_dependency(&self, dependent: SolverWorkItem);
     fn on_update(&self, ctx: &Context, solver: &DataflowSolver);
 }
 

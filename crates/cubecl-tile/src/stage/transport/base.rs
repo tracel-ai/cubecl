@@ -3,10 +3,19 @@
 //! runs them: the
 //! cube's, or the plane's that owns the stage.
 
+use crate::tile::kind::memory::base::Access;
 use cubecl::prelude::*;
 
 use super::straight::fill_extent;
-use crate::*;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::operand::copy_engine::{CopyEngine, Route};
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::space::base::Space;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::window::{SourceWindow, Window};
 
 /// The line of `d` the stage line `i` of `layout` lies at, written with `value`: the one write
 /// every unit's fill makes of a stage line.
@@ -36,7 +45,7 @@ pub struct StoreForm {
     /// Whether the store has an address (a buffer, not an erased call).
     pub addressed: bool,
     /// Who moves the store's lines when it is the source of a fill ([`Access::delivery`]).
-    pub delivery: Delivery,
+    pub delivery: CopyEngine,
     /// The order a stage lays its axes down in; the source's for every other store.
     pub order: StageOrder,
 }
@@ -78,7 +87,9 @@ impl TransportKind {
         }
         kind
     }
+}
 
+impl TransportKind {
     /// Why an engine moving memory to memory cannot move `src`'s lines into `dst` by this
     /// transport, `None` where it can or where no such engine moves them. Such an engine, as the
     /// copy engine, moves a source line's bytes to one destination line, by address, without a
@@ -89,50 +100,62 @@ impl TransportKind {
         if src.delivery.route() != Route::MemoryToMemory {
             return None;
         }
-        if self == TransportKind::Transposed {
-            return Some(
+        match self {
+            TransportKind::Transposed => Some(
                 "a copy moved memory to memory moves whole source lines, and this stage lays each \
                  one's values apart along its run"
                     .to_string(),
-            );
-        }
-        if matches!(self, TransportKind::Scanned(_)) {
-            return Some(
+            ),
+            TransportKind::Scanned(_) => Some(
                 "a copy moved memory to memory fills a whole, unmasked stage that replaces, and \
                  this destination is windowed, masked, summing or a sink"
                     .to_string(),
-            );
+            ),
+            TransportKind::Packed | TransportKind::Straight => line_move_refusal(dst, src),
         }
-        if dst.vector_size != src.vector_size {
-            return Some(format!(
-                "a copy moved memory to memory moves whole source lines, but this stage is served \
-                 in {}-wide lines out of {}-wide ones",
-                dst.vector_size, src.vector_size
-            ));
-        }
-        (!src.addressed).then(|| {
-            "a copy moved memory to memory reads its source by address, and this one is an \
-             erased call"
-                .to_string()
-        })
     }
 
     /// The transport the two forms and the destination's access leave, before any claim a
     /// delivery adds.
     fn choose(dst: StoreForm, src: StoreForm, access: &Access, space: &Space) -> Self {
+        let kind = Self::claimed(dst, src, access, space);
+        kind.assert_fills(dst, src, access);
+        kind
+    }
+
+    /// The transport the two forms and the destination's access claim, before checking it can
+    /// fill the destination ([`assert_fills`](TransportKind::assert_fills)).
+    fn claimed(dst: StoreForm, src: StoreForm, access: &Access, space: &Space) -> Self {
         if !dst.packing.as_stored() {
-            assert!(
+            return TransportKind::Packed;
+        }
+        if dst.order != StageOrder::AsSource {
+            return TransportKind::Transposed;
+        }
+        if access.whole
+            && !access.overhang.masks()
+            && src.packing.as_stored()
+            && access.write == Write::Replace
+            && dst.addressed
+            && src.addressed
+        {
+            return TransportKind::Straight;
+        }
+        TransportKind::Scanned(Scan::new(dst, src, space))
+    }
+
+    /// Refuses a transport that cannot fill `dst` from `src` under `access`.
+    fn assert_fills(self, dst: StoreForm, src: StoreForm, access: &Access) {
+        match self {
+            TransportKind::Packed => assert!(
                 access.whole
                     && !access.overhang.masks()
                     && src.packing == dst.packing
                     && dst.vector_size == src.vector_size,
                 "TransportKind: a packed stage is a fresh whole buffer filled from the window it \
                  was shaped over, at the same packing and width"
-            );
-            return TransportKind::Packed;
-        }
-        if dst.order != StageOrder::AsSource {
-            assert!(
+            ),
+            TransportKind::Transposed => assert!(
                 access.whole
                     && !access.overhang.masks()
                     && access.write == Write::Replace
@@ -143,27 +166,37 @@ impl TransportKind {
                     && src.addressed,
                 "TransportKind: a stage laid along a run is a whole buffer one value a line that \
                  replaces, filled from a plain operand as it lies"
-            );
-            return TransportKind::Transposed;
-        }
-        if access.whole
-            && !access.overhang.masks()
-            && src.packing.as_stored()
-            && access.write == Write::Replace
-            && dst.addressed
-            && src.addressed
-        {
+            ),
             // A padded stage assembles each destination line from scalar source cells.
-            assert!(
+            TransportKind::Straight => assert!(
                 dst.vector_size == src.vector_size || src.vector_size == 1,
                 "TransportKind: a padded stage is filled from a plain scalar operand, but its \
                  source serves {}-wide lines",
                 src.vector_size
-            );
-            return TransportKind::Straight;
+            ),
+            TransportKind::Scanned(_) => {}
         }
-        TransportKind::Scanned(Scan::new(dst, src, space))
     }
+}
+
+/// Why an engine moving memory to memory cannot move `src`'s whole lines into `dst` one for one,
+/// `None` where it can.
+fn line_move_refusal(dst: StoreForm, src: StoreForm) -> Option<String> {
+    if dst.vector_size != src.vector_size {
+        return Some(format!(
+            "a copy moved memory to memory moves whole source lines, but this stage is served \
+             in {}-wide lines out of {}-wide ones",
+            dst.vector_size, src.vector_size
+        ));
+    }
+    if !src.addressed {
+        return Some(
+            "a copy moved memory to memory reads its source by address, and this one is an \
+             erased call"
+                .to_string(),
+        );
+    }
+    None
 }
 
 /// Cooperative cyclic copy of `src` into `dest`, whole lines at `dest`'s width.
@@ -171,55 +204,72 @@ impl TransportKind {
 /// its readers.
 #[cube]
 pub fn fill_from<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] space: &Space) {
-    let size!(W) = comptime!(dest.store.vector_size);
+    let size!(W) = comptime!(dest.store().vector_size());
     // A gathered stage records where it read from: nothing in the staged window says which taps
     // took the boundary value.
     #[comptime]
-    match &mut dest.source_window {
-        ComptimeOption::Some(source) => {
-            source.origin = src.window.origin.clone();
-            source.bound = src.window.bound.clone();
-        }
+    match dest.source_window_mut() {
+        ComptimeOption::Some(source) => record_source_window(source, src.window()),
         ComptimeOption::None => {}
     }
-    let addressed = dest.store.addressed();
-    let src_addressed = src.store.addressed();
+    let addressed = dest.store().addressed();
+    let src_addressed = src.store().addressed();
     let transport = comptime!(TransportKind::new(
         StoreForm {
-            packing: dest.store.packing,
-            vector_size: dest.store.vector_size,
-            gathered: !dest.projection.is_direct(),
-            overlaps: dest.projection.composition() != Composition::Disjoint,
-            masks: dest.access.overhang.masks(),
+            packing: dest.store().packing(),
+            vector_size: dest.store().vector_size(),
+            gathered: !dest.projection().is_direct(),
+            overlaps: dest.projection().composition() != Composition::Disjoint,
+            masks: dest.access().overhang.masks(),
             addressed,
-            delivery: dest.access.delivery,
-            order: dest.layout.order,
+            delivery: dest.access().delivery,
+            order: dest.layout().order,
         },
         StoreForm {
-            packing: src.store.packing,
-            vector_size: src.store.vector_size,
-            gathered: !src.projection.is_direct(),
-            overlaps: src.projection.composition() != Composition::Disjoint,
-            masks: src.access.overhang.masks(),
+            packing: src.store().packing(),
+            vector_size: src.store().vector_size(),
+            gathered: !src.projection().is_direct(),
+            overlaps: src.projection().composition() != Composition::Disjoint,
+            masks: src.access().overhang.masks(),
             addressed: src_addressed,
-            delivery: src.access.delivery,
-            order: src.layout.order,
+            delivery: src.access().delivery,
+            order: src.layout().order,
         },
-        &dest.access,
+        &dest.access(),
         space
     ));
     match transport {
-        TransportKind::Packed => {
-            let size!(WP) = comptime!(dest.store.packing.physical(dest.store.vector_size));
-            dest.fill_straight::<u32, WP>(src, space);
-        }
+        TransportKind::Packed => fill_packed_words(dest, src, space),
         TransportKind::Straight => dest.fill_straight::<T, W>(src, space),
-        TransportKind::Transposed => {
-            let size!(SW) = comptime!(src.store.vector_size);
-            dest.fill_transposed::<T, SW>(src, space);
-        }
+        TransportKind::Transposed => fill_transposed_at_source_width::<T>(dest, src, space),
         TransportKind::Scanned(scan) => dest.fill_scanned::<T, W>(src, comptime!(scan)),
     }
+}
+
+/// Record in a gathered stage's `source` where its fill read from: the source `window`'s origin
+/// and bound.
+#[cube]
+fn record_source_window(source: &mut SourceWindow, window: &Window) {
+    source.origin = window.origin.clone();
+    source.bound = window.bound.clone();
+}
+
+/// [`fill_from`] of a packed stage: its words, straight, at their physical width.
+#[cube]
+fn fill_packed_words(dest: &mut Memory, src: &Memory, #[comptime] space: &Space) {
+    let size!(WP) = comptime!(dest.store().packing().physical(dest.store().vector_size()));
+    dest.fill_straight::<u32, WP>(src, space);
+}
+
+/// [`fill_from`] of a stage laid along a run: read at the source's width, transposed.
+#[cube]
+fn fill_transposed_at_source_width<T: Numeric>(
+    dest: &mut Memory,
+    src: &Memory,
+    #[comptime] space: &Space,
+) {
+    let size!(SW) = comptime!(src.store().vector_size());
+    dest.fill_transposed::<T, SW>(src, space);
 }
 
 impl Scan {
@@ -250,6 +300,11 @@ impl Scan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operand::packing::Field;
+    use crate::operand::storage::Schedule;
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::level::Level;
+    use crate::tile::kind::memory::base::{Access, Overhang, WindowStorage};
     use cubecl::quant::scheme::QuantValue;
 
     const K: Dimension = Dimension(0);
@@ -266,11 +321,11 @@ mod tests {
             write: Write::Replace,
             copy: Level::copied_by_cube(64),
             storage: WindowStorage::Contiguous,
-            delivery: Delivery::SyncPerUnit,
+            delivery: CopyEngine::Units,
         }
     }
 
-    fn plain(vector_size: usize) -> StoreForm {
+    fn plain_at_width(vector_size: usize) -> StoreForm {
         StoreForm {
             packing: Packing::Plain,
             vector_size,
@@ -278,7 +333,7 @@ mod tests {
             overlaps: false,
             masks: false,
             addressed: true,
-            delivery: Delivery::SyncPerUnit,
+            delivery: CopyEngine::Units,
             order: StageOrder::AsSource,
         }
     }
@@ -290,23 +345,23 @@ mod tests {
                 dimension: K,
                 run: 8,
             },
-            ..plain(1)
+            ..plain_at_width(1)
         }
     }
 
     fn asynchronous(form: StoreForm) -> StoreForm {
         StoreForm {
-            delivery: Delivery::AsyncPerUnit,
+            delivery: CopyEngine::AsyncCopy,
             ..form
         }
     }
 
-    fn words(vector_size: usize) -> StoreForm {
+    fn words_at_width(vector_size: usize) -> StoreForm {
         StoreForm {
             packing: Packing::Packed {
                 field: Field::Quant(QuantValue::Q4F),
             },
-            ..plain(vector_size)
+            ..plain_at_width(vector_size)
         }
     }
 
@@ -316,12 +371,18 @@ mod tests {
 
     #[test]
     fn a_whole_plain_stage_is_filled_straight() {
-        assert_eq!(kind(plain(4), plain(4), &access()), TransportKind::Straight);
+        assert_eq!(
+            kind(plain_at_width(4), plain_at_width(4), &access()),
+            TransportKind::Straight
+        );
     }
 
     #[test]
     fn a_padded_stage_is_still_straight() {
-        assert_eq!(kind(plain(4), plain(1), &access()), TransportKind::Straight);
+        assert_eq!(
+            kind(plain_at_width(4), plain_at_width(1), &access()),
+            TransportKind::Straight
+        );
     }
 
     #[test]
@@ -344,7 +405,7 @@ mod tests {
         };
         for access in [windowed, masked, summing, relayed] {
             assert_eq!(
-                kind(plain(4), plain(4), &access),
+                kind(plain_at_width(4), plain_at_width(4), &access),
                 TransportKind::Scanned(Scan::Element),
                 "{access:?}"
             );
@@ -355,17 +416,20 @@ mod tests {
     fn a_whole_sink_scans() {
         let sink = StoreForm {
             addressed: false,
-            ..plain(4)
+            ..plain_at_width(4)
         };
         assert_eq!(
-            kind(sink, plain(4), &access()),
+            kind(sink, plain_at_width(4), &access()),
             TransportKind::Scanned(Scan::Element)
         );
     }
 
     #[test]
     fn a_packed_stage_moves_words_and_nothing_else() {
-        assert_eq!(kind(words(8), words(8), &access()), TransportKind::Packed);
+        assert_eq!(
+            kind(words_at_width(8), words_at_width(8), &access()),
+            TransportKind::Packed
+        );
     }
 
     #[test]
@@ -374,9 +438,12 @@ mod tests {
             whole: false,
             ..access()
         };
-        for (src, scan) in [(plain(4), Scan::Element), (words(4), Scan::Words)] {
+        for (src, scan) in [
+            (plain_at_width(4), Scan::Element),
+            (words_at_width(4), Scan::Words),
+        ] {
             assert_eq!(
-                kind(plain(4), src, &scanned),
+                kind(plain_at_width(4), src, &scanned),
                 TransportKind::Scanned(scan),
                 "{src:?}"
             );
@@ -388,11 +455,19 @@ mod tests {
     #[test]
     fn an_async_copy_rides_a_straight_or_packed_fill() {
         assert_eq!(
-            kind(plain(4), asynchronous(plain(4)), &access()),
+            kind(
+                plain_at_width(4),
+                asynchronous(plain_at_width(4)),
+                &access()
+            ),
             TransportKind::Straight
         );
         assert_eq!(
-            kind(words(8), asynchronous(words(8)), &access()),
+            kind(
+                words_at_width(8),
+                asynchronous(words_at_width(8)),
+                &access()
+            ),
             TransportKind::Packed
         );
     }
@@ -404,7 +479,7 @@ mod tests {
             overhang: Overhang::Masked,
             ..access()
         };
-        kind(plain(4), asynchronous(plain(4)), &masked);
+        kind(plain_at_width(4), asynchronous(plain_at_width(4)), &masked);
     }
 
     /// A stage laid along its run is filled by transposing its source's lines, whatever its
@@ -412,7 +487,7 @@ mod tests {
     #[test]
     fn a_stage_laid_along_a_run_is_filled_transposed() {
         assert_eq!(
-            kind(along_run(), plain(8), &access()),
+            kind(along_run(), plain_at_width(8), &access()),
             TransportKind::Transposed
         );
     }
@@ -421,14 +496,18 @@ mod tests {
     #[test]
     #[should_panic(expected = "lays each one's values apart")]
     fn an_async_copy_refuses_a_stage_laid_along_a_run() {
-        kind(along_run(), asynchronous(plain(8)), &access());
+        kind(along_run(), asynchronous(plain_at_width(8)), &access());
     }
 
     /// A padded stage assembles each line out of scalar cells, which no single copy moves.
     #[test]
     #[should_panic(expected = "memory to memory moves whole source lines")]
     fn an_async_copy_refuses_a_padded_stage() {
-        kind(plain(4), asynchronous(plain(1)), &access());
+        kind(
+            plain_at_width(4),
+            asynchronous(plain_at_width(1)),
+            &access(),
+        );
     }
 
     /// A destination whose gather partitions its buffer, as a block-split output's does, is
@@ -441,10 +520,10 @@ mod tests {
         };
         let partitioned = StoreForm {
             gathered: true,
-            ..plain(4)
+            ..plain_at_width(4)
         };
         assert_eq!(
-            kind(partitioned, plain(4), &windowed),
+            kind(partitioned, plain_at_width(4), &windowed),
             TransportKind::Scanned(Scan::Element)
         );
     }
@@ -460,9 +539,9 @@ mod tests {
         let overlapping = StoreForm {
             gathered: true,
             overlaps: true,
-            ..plain(4)
+            ..plain_at_width(4)
         };
-        kind(overlapping, plain(4), &windowed);
+        kind(overlapping, plain_at_width(4), &windowed);
     }
 
     #[test]
@@ -474,8 +553,8 @@ mod tests {
         };
         let gathered = StoreForm {
             gathered: true,
-            ..plain(4)
+            ..plain_at_width(4)
         };
-        kind(plain(4), gathered, &windowed);
+        kind(plain_at_width(4), gathered, &windowed);
     }
 }

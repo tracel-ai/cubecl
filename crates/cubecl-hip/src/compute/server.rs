@@ -2,14 +2,14 @@
 //! the graphs it has captured.
 //!
 //! Every entry point here is a [`Server`] method, and the ones that
-//! write device memory run inside a [write scope](WriteScoped) — the taint
+//! write device memory run inside a [write scope](ScopedWriter) — the taint
 //! bookkeeping is not spelled out on the failure paths, because a path that
 //! forgot it would be silent.
 
 use super::storage::gpu::{GpuResource, GpuStorage};
 use crate::compute::modules::HipCompiledKernel;
 use crate::compute::{Captures, Window};
-use crate::compute::{Command, context::HipContext, driver::Hip, stream::HipStreamBackend};
+use crate::compute::{Command, context::HipContext, driver::Hip, stream::HipEventStreamSyncer};
 use cubecl_common::device::Device;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::{DeviceCaptures, ServerStorage};
@@ -31,7 +31,6 @@ use cubecl_hip_sys::hipStream_t;
 use cubecl_server::command::{CollectiveServer, Collectives, PeerLaunch, Refused};
 use cubecl_server::compiler::ArtifactId;
 use cubecl_server::device::AmdDevice;
-use cubecl_server::metadata_cache::Lookup;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
     execution::LaunchMode,
@@ -41,10 +40,7 @@ use cubecl_server::{
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
     storage::{HostRange, ManagedResource},
-    stream::{
-        ExecuteScope, FailureStore, MultiStream, ScopedOutcome, StreamCapture, WriteScoped,
-        failed_writing,
-    },
+    stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -59,11 +55,38 @@ pub struct HipServer {
     /// enabled once per pair, the first time a kernel binds that device's
     /// memory.
     peers: HashSet<DeviceId>,
-    streams: MultiStream<HipStreamBackend>,
+    streams: MultiStream<HipEventStreamSyncer>,
     utilities: Arc<ServerUtilities>,
     collectives: Collectives<Hip, crate::compute::events::Hip>,
     /// The graphs this server has captured — see [`Captures`].
     graphs: Captures,
+}
+
+impl Drop for HipServer {
+    /// Waits for the device, frees what every stream's pools hold and destroys every graph:
+    /// nothing resets the device after, so nothing else would.
+    fn drop(&mut self) {
+        let own = AmdDevice::from_id(self.device_id).index as i32;
+        // SAFETY: selecting the device and waiting on it touch no memory of the server's.
+        let idle = unsafe {
+            checked("hipSetDevice", cubecl_hip_sys::hipSetDevice(own)).and_then(|()| {
+                checked(
+                    "hipDeviceSynchronize",
+                    cubecl_hip_sys::hipDeviceSynchronize(),
+                )
+            })
+        };
+        // A device that cannot be waited on cannot be cleaned either.
+        if idle.is_err() {
+            return;
+        }
+        for stream_id in self.stream_ids() {
+            if let Ok(mut command) = self.command_no_inputs(stream_id) {
+                let _ = command.memory_cleanup();
+            }
+        }
+        self.graphs.clear();
+    }
 }
 
 // SAFETY: `HipServer` is only accessed from one thread at a time via the `DeviceHandle`
@@ -74,7 +97,7 @@ unsafe impl Send for HipServer {}
 
 impl Server for HipServer {
     fn logger(&self) -> Arc<ServerLogger> {
-        self.streams.logger.clone()
+        self.streams.logger().clone()
     }
 
     fn utilities(&self) -> Arc<ServerUtilities> {
@@ -229,7 +252,7 @@ impl Server for HipServer {
                 let mut written = self.write_set();
                 written.extend(bindings.buffers_written(io).cloned());
                 peers.failed(&err);
-                failed_writing(self, stream_id, written, err);
+                self.fail_writing(stream_id, written, err);
                 return;
             }
         };
@@ -255,7 +278,7 @@ impl Server for HipServer {
         // input of this device would: nothing runs on its stale bytes.
         if let Some(error) = peers.input_failure() {
             peers.failed(&error);
-            failed_writing(self, stream_id, written, error);
+            self.fail_writing(stream_id, written, error);
             return;
         }
         let outcome = ExecuteScope::launching(
@@ -283,7 +306,7 @@ impl Server for HipServer {
     }
 
     fn compile_queued(&mut self) {
-        self.ctx.compile_queued(&self.streams.logger);
+        self.ctx.compile_queued(self.streams.logger());
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -356,7 +379,7 @@ impl Server for HipServer {
         ExecuteScope::over(self, stream_id, written)
             .execute(|server| {
                 let mut streams = server.streams.resolve(stream_id, [].into_iter())?;
-                server.graphs.replay(graph, streams.current())
+                server.graphs.replay(graph, streams.current_mut())
             })
             .into_result()
     }
@@ -377,7 +400,7 @@ impl Server for HipServer {
         // returns at enqueue time, so one may still be running against it. A
         // failed wait means no replay is still running, so destroying is safe.
         let synced = cubecl_environment::future::block_on(self.sync(Vec::new(), stream_id));
-        let stream = self.streams.try_stream_mut(&stream_id);
+        let stream = self.streams.get_mut(&stream_id);
         self.graphs.destroy(graph, stream);
         if let Err(err) = synced {
             // Claimed rather than reported at large: work on this stream that
@@ -389,7 +412,7 @@ impl Server for HipServer {
             // and goes unclaimed. That is deliberate: whatever else was
             // enqueued reports through its own read, and widening this to the
             // stream is exactly the contamination the claim exists to avoid.
-            failed_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         }
     }
 
@@ -415,6 +438,16 @@ impl Server for HipServer {
         // device stamps it there. See [`EventProfiler`].
         let sys = self.profiled_stream(stream_id, "start_profile")?;
         self.ctx.profiler.start(sys)
+    }
+
+    fn start_profile_at_launch(
+        &mut self,
+        stream_id: StreamId,
+    ) -> Result<ProfilingToken, ServerError> {
+        // Stamped by the launch itself, right before `hipModuleLaunchKernel`
+        // (`HipContext::execute_task`).
+        let sys = self.profiled_stream(stream_id, "start_profile_at_launch")?;
+        self.ctx.profiler.start_at_launch(sys)
     }
 
     fn end_profile(
@@ -443,7 +476,7 @@ impl Server for HipServer {
 
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
         // A stream that cannot be created has no memory to report.
-        self.streams.try_stream_mut(&stream_id)?;
+        self.streams.get_mut(&stream_id)?;
         // The stream exists, so resolving it creates nothing and cannot fail.
         self.command_no_inputs(stream_id)
             .ok()
@@ -585,7 +618,7 @@ impl ServerCommunication for HipServer {
             return;
         };
         match error {
-            Some(error) => failed_writing(self, stream, written, error),
+            Some(error) => self.fail_writing(stream, written, error),
             None => self.streams.written(written.iter()),
         }
     }
@@ -633,7 +666,7 @@ impl CollectiveServer for HipServer {
         &mut self.ctx.profiler
     }
 
-    fn streams(&mut self) -> &mut MultiStream<HipStreamBackend> {
+    fn streams(&mut self) -> &mut MultiStream<HipEventStreamSyncer> {
         &mut self.streams
     }
 
@@ -658,8 +691,8 @@ impl CollectiveServer for HipServer {
     }
 }
 
-impl WriteScoped for HipServer {
-    type Streams = MultiStream<HipStreamBackend>;
+impl ScopedWriter for HipServer {
+    type Streams = MultiStream<HipEventStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.streams
@@ -669,9 +702,9 @@ impl WriteScoped for HipServer {
         self.profile_failure(error);
     }
 
-    fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         self.streams
-            .try_stream_mut(&stream)
+            .get_mut(&stream)
             .map(|stream| &mut stream.capturing)
     }
 }
@@ -697,7 +730,7 @@ impl HipServer {
             peers: HashSet::new(),
             streams: MultiStream::new(
                 utilities.logger.clone(),
-                HipStreamBackend::new(
+                HipEventStreamSyncer::new(
                     mem_props,
                     mem_config,
                     is_integrated,
@@ -748,7 +781,7 @@ impl HipServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) -> Option<HipCompiledKernel> {
-        let err = match self.ctx.load_kernel(&*kernel, id, &self.streams.logger) {
+        let err = match self.ctx.load_kernel(&*kernel, id, self.streams.logger()) {
             Ok(loaded) => return Some(loaded),
             Err(err) => err,
         };
@@ -762,7 +795,7 @@ impl HipServer {
             written.extend(bindings.buffers_written(None).cloned());
             let err = ServerError::Launch(err);
             PeerLaunch::new(bindings, None).failed(&err);
-            failed_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }
@@ -790,7 +823,7 @@ impl HipServer {
         entry_point: &'static str,
     ) -> Result<cubecl_hip_sys::hipStream_t, ServerError> {
         let mut streams = self.streams.resolve(stream_id, [].into_iter())?;
-        let stream = streams.current();
+        let stream = streams.current_mut();
 
         if stream.capturing.is_recording() {
             return Err(ServerError::graph_state(format!(
@@ -879,7 +912,7 @@ impl HipServer {
             resources, info, ..
         } = bindings;
 
-        let info_handle = info_buffer(&mut command, info.data)?;
+        let info_resource = command.info_resource(info.data)?;
 
         // Resolving is also where a discarded launch's deferred allocations get their
         // device backing, so this can fail on a device the measured plan does
@@ -902,7 +935,7 @@ impl HipServer {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        resources.push(command.resource(info_handle.binding())?);
+        resources.push(info_resource);
         if launch_mode == LaunchMode::Resolve {
             return Ok(());
         }
@@ -911,35 +944,6 @@ impl HipServer {
         command.hold_peers(peers);
 
         Ok(())
-    }
-}
-
-/// Build — or reuse from the cache — the device buffer holding a launch's info
-/// words.
-///
-/// The info is read-only metadata with no tensor pointers in it, so sharing a
-/// buffer across launches — of different kernels, even — is sound, and it is
-/// what lets a stable-shape decode allocate and copy nothing inside a capture
-/// window. The cache's [`lookup`] makes every decision; the capture lifecycle
-/// drives its mode, so during a capture every buffer is kept and none evicted.
-///
-/// `words` is taken by value so a miss hands them to the cache as the key
-/// without cloning, and the buffer's bytes always equal the key's, so a hit is
-/// byte-identical to what the miss would have built.
-///
-/// [`lookup`]: cubecl_server::metadata_cache::MetadataInfoCache::lookup
-fn info_buffer(command: &mut Command<'_>, words: Vec<u64>) -> Result<Handle, ServerError> {
-    let stream = command.stream();
-    let mode = stream.capturing.cache_mode();
-    match stream.info_cache.lookup(mode, &words) {
-        Lookup::Hit(handle) => Ok(handle),
-        Lookup::Build { store } => {
-            let handle = command.create_metadata(bytemuck::cast_slice(&words))?;
-            if store {
-                command.stream().info_cache.store(words, handle.clone());
-            }
-            Ok(handle)
-        }
     }
 }
 

@@ -98,7 +98,7 @@ mod tests {
         let whole =
             Bytes::zeroed_aligned(2 * HOST_MEMORY_ALIGNMENT_BYTES, HOST_MEMORY_ALIGNMENT_BYTES)
                 .unwrap()
-                .shared();
+                .into_shared();
         let prefix = whole.view(0, HOST_MEMORY_ALIGNMENT_BYTES).unwrap();
         pinner.pin::<Fake>(&prefix).unwrap();
         pinner.pin::<Fake>(&whole).unwrap();

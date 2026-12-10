@@ -25,6 +25,10 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
         env_bool("CUBECL_AUTOTUNE_SHORT_CIRCUIT"),
         config.autotune.disable_short_circuit,
     );
+    config.autotune.disable_races = disabled_by(
+        env_bool("CUBECL_AUTOTUNE_RACE"),
+        config.autotune.disable_races,
+    );
     config.autotune.bench.adaptive =
         env_bool("CUBECL_AUTOTUNE_BENCH_ADAPTIVE").unwrap_or(config.autotune.bench.adaptive);
 
@@ -41,10 +45,17 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
         env_path("CUBECL_SOURCE_CACHE").or(config.compilation.source_cache);
     config.compilation.refuse_register_spills = env_bool("CUBECL_REFUSE_REGISTER_SPILLS")
         .unwrap_or(config.compilation.refuse_register_spills);
+    config.compilation.refuse_register_spills_in_races =
+        env_bool("CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES")
+            .unwrap_or(config.compilation.refuse_register_spills_in_races);
 
     config.throughput.disable_cache = disabled_by(
         env_bool("CUBECL_THROUGHPUT_CACHE"),
         config.throughput.disable_cache,
+    );
+    config.throughput.disable_probes = disabled_by(
+        env_bool("CUBECL_THROUGHPUT_PROBE"),
+        config.throughput.disable_probes,
     );
 
     config.environment.name =
@@ -96,7 +107,7 @@ fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var(name).ok().map(PathBuf::from)
 }
 
-/// Whether a cache is disabled once a variable `enabled` it or not, or `disabled` when the
+/// Whether a feature is disabled once a variable `enabled` it or not, or `disabled` when the
 /// variable is unset.
 fn disabled_by(enabled: Option<bool>, disabled: bool) -> bool {
     enabled.map_or(disabled, |enabled| !enabled)

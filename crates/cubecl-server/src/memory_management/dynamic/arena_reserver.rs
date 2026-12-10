@@ -124,10 +124,11 @@ impl ArenaReserver {
         self.sizing.fit(size_bytes, self.current_page_size) == Fit::Fits
     }
 
-    /// Whether the current pool is pinned (see
-    /// [`PagedView::is_pinned`](crate::memory_management::memory_pool::PagedView::is_pinned)).
-    pub fn is_pinned(&self) -> bool {
-        self.current().view().is_pinned()
+    /// Whether a graph guards any page the arena holds, outdated pools included.
+    pub fn has_guarded_page(&self) -> bool {
+        core::iter::once(self.current())
+            .chain(self.outdated())
+            .any(|pool| pool.view().has_guarded_page())
     }
 
     /// Whether emptying the outdated pools is wanted, on a device that holds
@@ -206,7 +207,9 @@ impl ArenaReserver {
     }
 
     /// Release what the current pool no longer needs, and drop every outdated
-    /// pool that has drained.
+    /// pool that has drained. An arena left holding no page carves the
+    /// smallest pages again: its page size follows the largest allocation
+    /// served since it was last empty, not the largest it ever served.
     pub fn cleanup<Storage: StorageAllocator>(
         &mut self,
         storage: &mut Storage,
@@ -217,6 +220,7 @@ impl ArenaReserver {
         self.current_mut()
             .cleanup(storage, reservation_count, cleanup, failures);
         self.drain(storage, failures);
+        self.shrink_once_empty();
     }
 
     /// Empty the outdated pools into the current one, so the pages they held
@@ -348,6 +352,22 @@ impl ArenaReserver {
             }
             !drained
         });
+    }
+
+    /// Carve the smallest pages again once the arena holds no page at all, so
+    /// a page that was sized for a past allocation is not allocated again for
+    /// a small one.
+    fn shrink_once_empty(&mut self) {
+        let floor = self.sizing.min_page_bytes;
+        if self.current_page_size == floor
+            || !self.outdated.is_empty()
+            || !self.current().view().pages().is_empty()
+        {
+            return;
+        }
+        let pool = self.first_index + self.current as u8;
+        self.slots[self.current] = Some(PagedSliceReserver::new(self.sizing.layout(floor, pool)));
+        self.current_page_size = floor;
     }
 
     /// Reserve a slice on the current pool for every live allocation on the

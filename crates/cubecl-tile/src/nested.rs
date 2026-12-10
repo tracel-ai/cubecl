@@ -1,7 +1,7 @@
 //! A walk of values that each hold more of their kind ([`each_and_nested`]).
 
 /// Each of `values`, each followed by what `nested` gives of it, depth first.
-pub(crate) fn each_and_nested<'a, T>(
+pub fn each_and_nested<'a, T>(
     values: &'a [T],
     nested: fn(&'a T) -> Box<dyn Iterator<Item = &'a T> + 'a>,
 ) -> Box<dyn Iterator<Item = &'a T> + 'a> {

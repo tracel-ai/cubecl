@@ -40,10 +40,30 @@ pub struct Features {
     /// Whether vectors can be read from / stored to addresses not aligned
     /// with the `vector_size`
     pub unaligned_io: bool,
+    /// Whether the compiler addresses a binding of at most
+    /// [`NarrowBindings::MAX_BYTES`](crate::settings::NarrowBindings::MAX_BYTES) with 32-bit byte
+    /// offsets when a launch marks it in its
+    /// [`NarrowBindings`](crate::settings::NarrowBindings). Only then do launches mark bindings.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub narrow_bindings: bool,
     /// Whether the device can import host memory, which a kernel then reads in place beside its
     /// device buffers.
     #[cfg_attr(feature = "serde", serde(default))]
     pub host_memory_import: bool,
+    /// Instructions the compiler lowers to a sequence of other instructions, where the device
+    /// has none of its own. The instruction still works, but a caller choosing between ways to
+    /// compute the same values can prefer one that does not reach for it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub emulated_instructions: EnumSet<EmulatedInstruction>,
+}
+
+/// An instruction a compiler may lower to a polyfill ([`Features::emulated_instructions`]).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, EnumSetType)]
+pub enum EmulatedInstruction {
+    /// `byte_permute`: four bytes picked out of two words by a selector, which CUDA's `prmt` and
+    /// AMD's `v_perm_b32` run in one instruction, and other targets as shifts and masks.
+    BytePermute,
 }
 
 /// Type support for a device
@@ -116,6 +136,25 @@ pub struct MatmulFeatures {
     pub stmatrix_forms: BTreeSet<StMatrixForm>,
     /// Whether tensor addressing is supported for CMMA load/store
     pub cmma_tensor_addressing: bool,
+    /// Whether CMMA accumulator fragments of different element types share one register layout
+    /// so `cmma::cast` casts in place, or occupy distinct layouts and must bounce through shared
+    /// memory.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cmma_accumulator_cast: CmmaAccumulatorCast,
+}
+
+/// How `cmma::cast` converts a cooperative-matrix accumulator fragment between distinct element
+/// types ([`MatmulFeatures::cmma_accumulator_cast`]).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CmmaAccumulatorCast {
+    /// Accumulator fragments of different element types at the same `(m, n)` share one per-lane
+    /// register layout, so casting runs in place in registers.
+    #[default]
+    InPlace,
+    /// Accumulator fragments of different element types occupy distinct per-lane register layouts,
+    /// so cross-type casts must bounce through shared memory.
+    DistinctLayouts,
 }
 
 /// Operations allowed for this type. CMMA is defined separately.
@@ -356,6 +395,13 @@ impl Features {
     /// Whether converting `ty` is emulated in software ([`Types::emulated_conversion`]).
     pub fn conversion_is_emulated(&self, ty: ElemType) -> bool {
         self.types.emulated_conversion.contains(&ty)
+    }
+
+    /// Whether the compiler lowers `instruction` to a polyfill
+    /// ([`Features::emulated_instructions`]).
+    #[must_use]
+    pub fn instruction_is_emulated(&self, instruction: EmulatedInstruction) -> bool {
+        self.emulated_instructions.contains(instruction)
     }
 
     /// Whether arithmetic on `ty` is emulated through a wider type

@@ -26,6 +26,12 @@ pub struct TuneGroup<K> {
 /// A priority function, of a group or of a member within it.
 pub type PriorityFunc<K> = Arc<dyn Fn(&K) -> i8 + Send + Sync>;
 
+/// How much slower than its estimate one member priority lower of an
+/// [ordered](TuneGroup::ordered) group is: its members' priorities are levels of their predicted
+/// times, one level for each ten percent. A race that learns a member is slower than its estimate
+/// said, as a kernel that spills registers is, places it again by this scale.
+pub const PRIORITY_LEVEL_RATIO: f64 = 1.1;
+
 /// Identifies a [`TuneGroup`]: two groups may share a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupId(pub u32);
@@ -44,6 +50,8 @@ enum GroupOrder {
 pub struct OrderedSettings {
     /// When to stop measuring the group's members. Without one, every member is measured.
     pub patience: Option<Patience>,
+    /// What a member confirmed under the [bounds](crate::tune::Bounds)' time limit ends.
+    pub bound_reach: BoundReach,
 }
 
 impl OrderedSettings {
@@ -51,15 +59,49 @@ impl OrderedSettings {
     pub fn with_patience(self, patience: Patience) -> Self {
         Self {
             patience: Some(patience),
+            ..self
         }
     }
+
+    /// A member confirmed under the bounds' time limit ends what `bound_reach` names.
+    pub fn with_bound_reach(self, bound_reach: BoundReach) -> Self {
+        Self {
+            bound_reach,
+            ..self
+        }
+    }
+}
+
+/// What a member of an [ordered](TuneGroup::ordered) group confirmed under the
+/// [bounds](crate::tune::Bounds)' time limit ends, in the adaptive scheduler's first pass.
+///
+/// A batch can hold the members of several groups, each a family of kernels whose best member may
+/// reach the time limit: one family's member near the roofline says nothing of whether another
+/// family's runs closer still. A group whose bound ends it alone lets the batch go on measuring the
+/// other groups' members, and the batch is then won by the fastest member confirmed under the
+/// limit, every member not confirmed having no sample under it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BoundReach {
+    /// The whole batch: its first member confirmed under the limit wins it.
+    #[default]
+    Batch,
+    /// This group alone, as running out of [`Patience`] ends it: its members after the confirmed
+    /// one are skipped, and the other groups' members are measured as if it had ended there. A
+    /// member several groups brought in is skipped once every one of them ended.
+    ///
+    /// The groups of one group priority that end alone are planned in one batch, at the level of
+    /// the best member among them, each member still placed by its own priority: a tune stops at
+    /// the first batch a member serves, so a group in a later batch would never be measured.
+    Group,
 }
 
 /// When to stop measuring an [ordered](TuneGroup::ordered) group: once at least
 /// [`min_measured_count`](Self::min_measured_count) of its members were measured and the last
 /// [`max_miss_count`](Self::max_miss_count) of them in a row missed, none faster than the group's
 /// leader by more than 2%. The leader is the first member measured, then each member that was
-/// faster than it by more than 2%.
+/// faster than it by more than 2%. When
+/// [`wait_for_priority_drop`](Self::wait_for_priority_drop) holds, the group finishes measuring
+/// candidates at the last measured priority before skipping candidates at a lower priority.
 ///
 /// The group is benchmarked best first, so a run of members that cannot beat its leader says the
 /// rest of the order is unlikely to either, and they are never measured: at most one window of
@@ -79,7 +121,9 @@ impl OrderedSettings {
 ///
 /// - One member is always measured, whatever the counts say.
 /// - A [`max_miss_count`](Self::max_miss_count) of zero stops the group at
-///   [`min_measured_count`](Self::min_measured_count), whatever its members measured.
+///   [`min_measured_count`](Self::min_measured_count) (once priority drops when
+///   [`wait_for_priority_drop`](Self::wait_for_priority_drop) holds), whatever its members
+///   measured.
 /// - The adaptive scheduler measures [`min_measured_count`](Self::min_measured_count)
 ///   candidates of the batch before the [bounds](crate::tune::Bounds)' time limit may end it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +132,8 @@ pub struct Patience {
     pub min_measured_count: usize,
     /// Members in a row that miss before the group stops.
     pub max_miss_count: usize,
+    /// Wait for the candidate priority to drop below the last measured member's before skipping.
+    pub wait_for_priority_drop: bool,
 }
 
 impl Patience {
@@ -112,6 +158,7 @@ impl Patience {
 const LEVEL_PATIENCE: Patience = Patience {
     min_measured_count: 10,
     max_miss_count: 20,
+    wait_for_priority_drop: true,
 };
 
 impl<K> TuneGroup<K> {
@@ -123,7 +170,8 @@ impl<K> TuneGroup<K> {
     }
 
     /// A group whose member priorities order one round rather than cut it off: every member with
-    /// a non-negative priority is in the batch, best first.
+    /// a non-negative priority is in the batch, best first. A member's priority is a level of its
+    /// predicted time, one lower for each [`PRIORITY_LEVEL_RATIO`] it is predicted slower.
     ///
     /// The batch is benchmarked in that order, and natively the short circuit may end it at the
     /// first candidate under the [bounds](crate::tune::Bounds)' time limit, as its [`Patience`]
@@ -156,7 +204,6 @@ impl<K> TuneGroup<K> {
         self.id
     }
 
-    #[cfg(persistence)]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -179,6 +226,11 @@ impl<K> TuneGroup<K> {
     pub(crate) fn patience(&self) -> Option<Patience> {
         self.order.patience()
     }
+
+    /// What a member under the bounds' time limit ends: the batch for a cutoff group.
+    pub(crate) fn bound_reach(&self) -> BoundReach {
+        self.order.bound_reach()
+    }
 }
 
 impl GroupOrder {
@@ -194,6 +246,13 @@ impl GroupOrder {
         match self {
             Self::Ordered(settings) => settings.patience,
             Self::Cutoff => None,
+        }
+    }
+
+    fn bound_reach(&self) -> BoundReach {
+        match self {
+            Self::Ordered(settings) => settings.bound_reach,
+            Self::Cutoff => BoundReach::Batch,
         }
     }
 }

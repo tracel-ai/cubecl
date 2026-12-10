@@ -1,4 +1,4 @@
-//! [`Delivery::AsyncPerUnit`]: each unit hands its lines to the copy engine (`cp.async`) rather
+//! [`CopyEngine::AsyncCopy`]: each unit hands its lines to the copy engine (`cp.async`) rather
 //! than loading and storing them, so they land in the stage without passing through its
 //! registers, after the fill has returned, on the arrivals the slot's barrier counts.
 //!
@@ -13,27 +13,16 @@
 //! ([`load_from`]).
 
 use cubecl::{
-    ir::DeviceProperties,
     prelude::barrier::{copy_async, copy_async_checked},
     prelude::*,
 };
 
-use cubecl_std::tensor::layout::{CoordsDyn, Layout, LayoutExpand};
+use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
-
-/// The widths of one copy the engine takes, in bytes: `cp.async` moves 4, 8 or 16.
-const COPY_BYTES: [usize; 3] = [4, 8, 16];
-
-/// What the copy engine states.
-pub const ASYNC_PER_UNIT: Engine = Engine {
-    issuer: Issuer::Unit,
-    route: Route::MemoryToMemory,
-    present: |device: &DeviceProperties| device.features.copy_async,
-    line_bytes: Some(&COPY_BYTES),
-    box_edge: None,
-    stage_alignment: 0,
-};
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::space::partition::level::{COPIED_LINE_DIMENSION, Level};
+use crate::space::walk::base::Walk;
+use crate::tile::kind::memory::view::masked::Masked;
 
 /// [`sync_lines`] with every line handed to the copy engine: the same lines per unit, dealt the
 /// same way, numbered in the source's order ([`BufferLayout::row_major_coords`]).
@@ -54,12 +43,12 @@ pub fn async_lines<I2: Numeric, W: Size>(
     let elem_size = I2::size().comptime();
     let bytes = comptime!(width * elem_size);
     comptime!(assert!(
-        COPY_BYTES.contains(&bytes),
+        crate::operand::copy_engine::ASYNC_COPY_BYTES.contains(&bytes),
         "async_lines: the copy engine moves 4, 8 or 16 bytes at once, so a stage's lines should be \
          one of those, and this one's are {bytes}: serve the operand in lines one copy moves"
     ));
     for line in Walk::copy(&fill, total) {
-        copy_line_async::<I2, W>(d, s, layout, line.coord(Level::COPIED));
+        copy_line_async::<I2, W>(d, s, layout, line.coord(COPIED_LINE_DIMENSION));
     }
 }
 
@@ -74,11 +63,11 @@ fn copy_line_async<I2: Numeric, W: Size>(
     i: usize,
 ) {
     let coords = layout.row_major_coords(i);
-    let offset = layout.to_source_pos(coords.clone());
+    let offset = layout.coordinate_offset(coords.clone());
     let run = s.item_run(coords);
     let width = W::value();
     let dst = &mut d[offset..offset + 1];
-    if comptime!(s.check) {
+    if comptime!(s.check()) {
         copy_async_checked(run, dst, comptime!(width as u32));
     } else {
         copy_async(run, dst, comptime!(width as u32));

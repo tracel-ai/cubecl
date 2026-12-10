@@ -126,6 +126,7 @@ fn failure(error: AutotuneError) -> (Option<String>, CandidateOutcome) {
         ),
         AutotuneError::HoldFailed { name, reason } => (Some(name), failed(reason)),
         AutotuneError::Unopened { name, reason } => (Some(name), failed(reason)),
+        AutotuneError::LaunchFailed { name, error } => (Some(name), failed(error.to_string())),
         AutotuneError::Launch(error) => (None, failed(error.to_string())),
     }
 }
