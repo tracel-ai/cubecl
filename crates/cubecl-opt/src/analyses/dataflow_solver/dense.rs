@@ -996,7 +996,7 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
         }
         for region in root.deref(ctx).regions() {
             for block in region.deref(ctx).iter(ctx).rev() {
-                self.visit_block(solver, ctx, block)?;
+                T::visit_block(self, solver, ctx, block)?;
                 for op in block.deref(ctx).iter(ctx).rev() {
                     self.initialize_inner(solver, ctx, op)?;
                 }
@@ -1013,7 +1013,7 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
     ) -> Result<()> {
         for region in root.deref(ctx).regions() {
             for block in region.deref(ctx).iter(ctx).rev() {
-                self.visit_block(solver, ctx, block)?;
+                T::visit_block(self, solver, ctx, block)?;
                 self.initialize_block_segments(solver, ctx, block)?;
             }
         }
@@ -1104,7 +1104,7 @@ impl<T: DenseBackwardDataflowAnalysis> DataflowAnalysis for DenseBackward<T> {
         if let Some(op) = point.next_op(ctx) {
             return self.process_operation(solver, ctx, op);
         }
-        self.visit_block(solver, ctx, point.block().unwrap())?;
+        T::visit_block(self, solver, ctx, point.block().unwrap())?;
         Ok(())
     }
 
@@ -1392,8 +1392,7 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
         let callee = self.resolve_callable(ctx, call);
         let Some(callable) = callee.and_then(|callee| callee.cast::<dyn CallableOpInterface>(ctx))
         else {
-            T::set_to_exit_state(self, solver, ctx, before);
-            return Ok(());
+            return T::visit_external_call(self, solver, ctx, call, after, before);
         };
 
         // No region means the callee is only *declared* in this module.
