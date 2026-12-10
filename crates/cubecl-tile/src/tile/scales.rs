@@ -794,10 +794,16 @@ fn packed_value_in_line<S: Numeric>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
+    use crate::layout::projection::runtime_map::RuntimeMap;
     use crate::stage::base::StageStorage;
     use crate::test_scope::test_scope;
+    use crate::tile::kind::memory::base::Memory;
+    use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
     use crate::tile::packing::decoder::SumPart;
     use cubecl::ir::Scope;
+    use cubecl::ir::types::Fp8Format;
+    use cubecl::zspace::SmallVec;
 
     const TAKEN: ScaleSplit = ScaleSplit {
         narrow_lift_log2: Some(7),
@@ -877,6 +883,135 @@ mod tests {
     fn a_column_scale_over_columns_of_runtime_extent_is_read_per_line() {
         let values = Space::new(&[(N, 1), (K, 16)]).with_dynamic(&[N]);
         assert_eq!(split_counts(values), (2, 0));
+    }
+
+    /// A stage over `space` whose cells `projection` addresses, as a gathered operand's stage is.
+    fn gathered(scope: &Scope, space: &[(Dimension, usize)], projection: Projection) -> TileExpand {
+        let stage = SmemStage {
+            space: Space::new(space),
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let map = RuntimeMap::__expand_integral(scope, projection.physical_rank());
+        Memory::__expand_smem_gathered::<f32>(
+            scope,
+            &stage,
+            projection,
+            &map,
+            false,
+            SmallVec::new(),
+        )
+    }
+
+    /// The reader a leaf builds for `values`, the rhs of a `[M, N]` sum over `K`.
+    fn read_as_rhs(scope: &Scope, values: &TileExpand) -> FactorReaderExpand {
+        let (rows, cols, depth) = (4, 4, 16);
+        let out = Space::new(&[(M, rows), (N, cols)]);
+        let lhs = Space::new(&[(M, rows), (K, depth)]);
+        let acc_dimensions = MatrixDimensions::accumulator(&out, &lhs);
+        let dimensions = MatrixDimensions::trailing(&values.placement().space);
+        let matrix = NativeExpand::from_lit(scope, 0usize);
+        reader::expand(
+            scope,
+            values,
+            dimensions,
+            matrix,
+            Side::Rhs,
+            out,
+            acc_dimensions,
+        )
+    }
+
+    /// Groups of `8` along `K` nested under block scales vary across the values, so the reader
+    /// reads them per line, where a scale that divides a dimension is refused.
+    #[test]
+    #[should_panic(expected = "divides a dimension by")]
+    fn a_coarser_scale_varying_across_the_values_refuses_dividing_a_dimension() {
+        let scope = test_scope();
+        let (cols, depth, group) = (4, 16, 8);
+        let per_group = Projection::new(
+            &[N, K],
+            &[PhysicalAxisMap::of(N), PhysicalAxisMap::of(K).over(group)],
+        );
+        let groups = gathered(&scope, &[(N, cols), (K, depth)], per_group);
+        let values = shared(&scope, &[(N, cols), (K, depth)]);
+        let blocks = shared(&scope, &[(N, cols), (K, depth)]);
+
+        let scaled =
+            values.__expand_mul_method(&scope, &blocks.__expand_mul_method(&scope, &groups));
+
+        read_as_rhs(&scope, &scaled);
+    }
+
+    /// Column scales spanning `M`, which only the lhs varies over, nested under block scales vary
+    /// across the rhs's columns, so the reader reads them per line and refuses them.
+    #[test]
+    #[should_panic(expected = "ride the rhs but span [Dimension(0)]")]
+    fn a_coarser_scale_varying_across_the_values_refuses_spanning_the_other_operand() {
+        let scope = test_scope();
+        let (rows, cols, depth) = (4, 4, 16);
+        let per_column = Projection::new(&[M, N], &[PhysicalAxisMap::of(N)]);
+        let columns = gathered(&scope, &[(M, rows), (N, cols)], per_column);
+        let values = shared(&scope, &[(N, cols), (K, depth)]);
+        let blocks = shared(&scope, &[(N, cols), (K, depth)]);
+
+        let scaled =
+            values.__expand_mul_method(&scope, &blocks.__expand_mul_method(&scope, &columns));
+
+        read_as_rhs(&scope, &scaled);
+    }
+
+    /// Scales along `K` nested under block scales that hold one scale a column vary along the
+    /// values' lines, so a line of several values lies under several of them.
+    #[test]
+    #[should_panic(expected = "which its scales address, so one line lies under several scales")]
+    fn a_coarser_scale_varying_along_a_line_refuses_a_line_of_several_values() {
+        let scope = test_scope();
+        let (cols, depth, width) = (4, 16, 4);
+        let space = Space::new(&[(N, cols), (K, depth)]);
+        let values = Tile::__expand_smem::<f32>(&scope, space, width, StageStorage::STRIDED, 0);
+        let per_column = Projection::new(&[N, K], &[PhysicalAxisMap::of(N)]);
+        let blocks = gathered(&scope, &[(N, cols), (K, depth)], per_column);
+        let depths = shared(&scope, &[(K, depth)]);
+
+        let scaled =
+            values.__expand_mul_method(&scope, &blocks.__expand_mul_method(&scope, &depths));
+
+        read_as_rhs(&scope, &scaled);
+    }
+
+    /// Words of block scales nested under block scales vary across the values, so a line reads
+    /// them one at a time, which they refuse.
+    #[test]
+    #[should_panic(expected = "these scales are words of block scales")]
+    fn a_coarser_scale_of_words_varying_across_the_values_refuses_a_read_per_line() {
+        let scope = test_scope();
+        let (cols, depth) = (4, 16);
+        let words = Packing::Words {
+            field: Field::Fp8(Fp8Format::UE8M0),
+        };
+        let columns =
+            Tile::__expand_shared::<u32>(&scope, Space::new(&[(N, cols)]), StageStorage::STRIDED)
+                .__expand_served_as_method(&scope, words);
+        let values = shared(&scope, &[(N, cols), (K, depth)]);
+        let blocks = shared(&scope, &[(N, cols), (K, depth)]);
+        let scaled =
+            values.__expand_mul_method(&scope, &blocks.__expand_mul_method(&scope, &columns));
+        let reader = read_as_rhs(&scope, &scaled);
+        let mut origin = Coords::<u32>::__expand_new(&scope);
+        for _ in 0..scaled.placement().space.rank() {
+            origin.__expand_push_method(&scope, NativeExpand::from_lit(&scope, 0u32));
+        }
+
+        reader.per_line.__expand_at_coords_method(
+            &scope,
+            &origin,
+            scaled.placement().space.clone(),
+            Guard::Checked,
+        );
     }
 
     /// Codes decoded as they load follow the split the sum decided, read where they lie or out
