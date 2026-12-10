@@ -313,14 +313,10 @@ fn pre_basic() -> Result<()> {
 
         available:
         block_start(^entry_block1v1): Available({e0, e1})
-        ab_v2 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2})
-        ab2_v3 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2})
         branch.return ab2_v3: Available({e0, e1, e2})
 
         anticipated:
         block_end(^entry_block1v1): Anticipated({})
-        branch.return ab2_v3: Anticipated({})
-        ab2_v3 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e2})
         ab_v2 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e2})
     "#]].assert_eq(&sets);
 
@@ -361,18 +357,10 @@ fn pre_basic_dependencies() -> Result<()> {
 
         available:
         block_start(^entry_block1v1): Available({e0, e1, e2})
-        ab_v3 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
-        abc_v4 = math.i_add (ab_v3, c_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4})
-        ab2_v5 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4})
-        abc2_v6 = math.i_add (ab2_v5, c_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4})
         branch.return abc2_v6: Available({e0, e1, e2, e3, e4})
 
         anticipated:
         block_end(^entry_block1v1): Anticipated({})
-        branch.return abc2_v6: Anticipated({})
-        abc2_v6 = math.i_add (ab2_v5, c_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e4})
-        ab2_v5 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3, e4})
-        abc_v4 = math.i_add (ab_v3, c_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3, e4})
         ab_v3 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3, e4})
     "#]].assert_eq(&sets);
 
@@ -410,16 +398,10 @@ fn pre_non_commutative_expressions() -> Result<()> {
 
         available:
         block_start(^entry_block1v1): Available({e0, e1})
-        ab_v2 = math.u_div (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2})
-        ba_v3 = math.u_div (b_v1, a_v0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
-        ab2_v4 = math.u_div (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
         branch.return ab2_v4: Available({e0, e1, e2, e3})
 
         anticipated:
         block_end(^entry_block1v1): Anticipated({})
-        branch.return ab2_v4: Anticipated({})
-        ab2_v4 = math.u_div (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e2})
-        ba_v3 = math.u_div (b_v1, a_v0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e2, e3})
         ab_v2 = math.u_div (a_v0, b_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e2, e3})
     "#]].assert_eq(&sets);
 
@@ -471,24 +453,18 @@ fn pre_branch_convergence() -> Result<()> {
         block_start(^entry_block1v1): Available({e0, e1, e2})
         cf.branch_conditional if cond_v0 ^left_block4v1() else ^right_block5v1(): Available({e0, e1, e2})
         block_start(^left_block4v1): Available({e0, e1, e2})
-        left_sum_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
         cf.branch ^merge_block3v3(): Available({e0, e1, e2, e3})
         block_start(^right_block5v1): Available({e0, e1, e2})
-        right_sum_v4 = math.i_add (b_v2, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
         cf.branch ^merge_block3v3(): Available({e0, e1, e2, e3})
         block_start(^merge_block3v3): Available({e0, e1, e2, e3})
-        merge_sum_v5 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
         branch.return merge_sum_v5: Available({e0, e1, e2, e3})
 
         anticipated:
         block_end(^merge_block3v3): Anticipated({})
-        branch.return merge_sum_v5: Anticipated({})
         merge_sum_v5 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3})
         block_end(^right_block5v1): Anticipated({e3})
-        cf.branch ^merge_block3v3(): Anticipated({e3})
         right_sum_v4 = math.i_add (b_v2, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3})
         block_end(^left_block4v1): Anticipated({e3})
-        cf.branch ^merge_block3v3(): Anticipated({e3})
         left_sum_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3})
         block_end(^entry_block1v1): Anticipated({e3})
         cf.branch_conditional if cond_v0 ^left_block4v1() else ^right_block5v1(): Anticipated({e3})
@@ -540,22 +516,18 @@ fn pre_partial_redundancy() -> Result<()> {
         block_start(^entry_block1v1): Available({e0, e1, e2})
         cf.branch_conditional if cond_v0 ^left_block4v1() else ^right_block5v1(): Available({e0, e1, e2})
         block_start(^left_block4v1): Available({e0, e1, e2})
-        left_sum_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
         cf.branch ^merge_block3v3(): Available({e0, e1, e2, e3})
         block_start(^right_block5v1): Available({e0, e1, e2})
         cf.branch ^merge_block3v3(): Available({e0, e1, e2})
         block_start(^merge_block3v3): Available({e0, e1, e2})
-        merge_sum_v4 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
         branch.return merge_sum_v4: Available({e0, e1, e2, e3})
 
         anticipated:
         block_end(^merge_block3v3): Anticipated({})
-        branch.return merge_sum_v4: Anticipated({})
         merge_sum_v4 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3})
         block_end(^right_block5v1): Anticipated({e3})
         cf.branch ^merge_block3v3(): Anticipated({e3})
         block_end(^left_block4v1): Anticipated({e3})
-        cf.branch ^merge_block3v3(): Anticipated({e3})
         left_sum_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3})
         block_end(^entry_block1v1): Anticipated({e3})
         cf.branch_conditional if cond_v0 ^left_block4v1() else ^right_block5v1(): Anticipated({e3})
@@ -615,30 +587,18 @@ fn pre_distinct_branch_expressions() -> Result<()> {
         block_start(^entry_block1v1): Available({e0, e1, e2, e3})
         cf.branch_conditional if cond_v0 ^left_block4v1() else ^right_block5v1(): Available({e0, e1, e2, e3})
         block_start(^left_block4v1): Available({e0, e1, e2, e3})
-        left_ab_v4 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4})
-        left_ac_v5 = math.i_add (a_v1, c_v3) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4, e5})
         cf.branch ^merge_block3v3(): Available({e0, e1, e2, e3, e4, e5})
         block_start(^right_block5v1): Available({e0, e1, e2, e3})
-        right_ab_v6 = math.i_add (b_v2, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4})
-        right_ac_v7 = math.i_add (c_v3, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4, e5})
         cf.branch ^merge_block3v3(): Available({e0, e1, e2, e3, e4, e5})
         block_start(^merge_block3v3): Available({e0, e1, e2, e3, e4, e5})
-        merge_ab_v8 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4, e5})
-        merge_ac_v9 = math.i_add (a_v1, c_v3) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4, e5})
         branch.return merge_ab_v8: Available({e0, e1, e2, e3, e4, e5})
 
         anticipated:
         block_end(^merge_block3v3): Anticipated({})
-        branch.return merge_ab_v8: Anticipated({})
-        merge_ac_v9 = math.i_add (a_v1, c_v3) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e5})
         merge_ab_v8 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e4, e5})
         block_end(^right_block5v1): Anticipated({e4, e5})
-        cf.branch ^merge_block3v3(): Anticipated({e4, e5})
-        right_ac_v7 = math.i_add (c_v3, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e4, e5})
         right_ab_v6 = math.i_add (b_v2, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e4, e5})
         block_end(^left_block4v1): Anticipated({e4, e5})
-        cf.branch ^merge_block3v3(): Anticipated({e4, e5})
-        left_ac_v5 = math.i_add (a_v1, c_v3) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e4, e5})
         left_ab_v4 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e4, e5})
         block_end(^entry_block1v1): Anticipated({e4, e5})
         cf.branch_conditional if cond_v0 ^left_block4v1() else ^right_block5v1(): Anticipated({e4, e5})
@@ -682,20 +642,10 @@ fn pre_memory_no_alias() -> Result<()> {
 
         available:
         block_start(^entry_block1v1): Available({e0})
-        b_v1 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1})
-        c_v2 = pre.memory_def Local:builtin.integer ui32: Available({e0, e1, e2})
-        b2_v3 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1, e2})
-        d_v4 = pre.memory_def Local:builtin.integer ui32: Available({e0, e1, e2, e3})
-        b3_v5 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1, e2, e3})
         branch.return a_v0: Available({e0, e1, e2, e3})
 
         anticipated:
         block_end(^entry_block1v1): Anticipated({})
-        branch.return a_v0: Anticipated({})
-        b3_v5 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e1})
-        d_v4 = pre.memory_def Local:builtin.integer ui32: Anticipated({e1})
-        b2_v3 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e1})
-        c_v2 = pre.memory_def Local:builtin.integer ui32: Anticipated({e1})
         b_v1 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e1})
     "#]]
     .assert_eq(&sets);
@@ -737,20 +687,10 @@ fn pre_memory_clobber() -> Result<()> {
 
         available:
         block_start(^entry_block1v1): Available({e0})
-        b_v1 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1})
-        c_v2 = pre.memory_def Shared:builtin.integer ui32: Available({e0, e1, e2})
-        b2_v3 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1, e2, e3})
-        d_v4 = pre.memory_def Shared:builtin.integer ui32: Available({e0, e1, e2, e3, e4})
-        b3_v5 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1, e2, e3, e4, e5})
         branch.return a_v0: Available({e0, e1, e2, e3, e4, e5})
 
         anticipated:
         block_end(^entry_block1v1): Anticipated({})
-        branch.return a_v0: Anticipated({})
-        b3_v5 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e5})
-        d_v4 = pre.memory_def Shared:builtin.integer ui32: Anticipated({})
-        b2_v3 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e3})
-        c_v2 = pre.memory_def Shared:builtin.integer ui32: Anticipated({})
         b_v1 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e1})
     "#]]
     .assert_eq(&sets);
@@ -794,18 +734,10 @@ fn pre_memory_clobber_with_dependents() -> Result<()> {
 
         available:
         block_start(^entry_block1v1): Available({e0})
-        c_v1 = pre.memory_def Shared:builtin.integer ui32: Available({e0, e1})
-        b_v2 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1, e2})
-        direct_v3 = math.i_add (b_v2, a_v0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
-        indirect_v4 = math.i_add (direct_v3, a_v0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4})
         branch.return indirect_v4: Available({e0, e1, e2, e3, e4})
 
         anticipated:
         block_end(^entry_block1v1): Anticipated({})
-        branch.return indirect_v4: Anticipated({})
-        indirect_v4 = math.i_add (direct_v3, a_v0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e4})
-        direct_v3 = math.i_add (b_v2, a_v0) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3, e4})
-        b_v2 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e2, e3, e4})
         c_v1 = pre.memory_def Shared:builtin.integer ui32: Anticipated({})
     "#]].assert_eq(&sets);
 
@@ -859,24 +791,18 @@ fn pre_region_result_convergence() -> Result<()> {
         block_start(^entry_block1v1): Available({e0, e1, e2})
         ab_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
         block_start(^then_block2v1): Available({e0, e1, e2, e3})
-        then_sum_v4 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
         branch.yield (then_sum_v4): Available({e0, e1, e2, e3})
         block_start(^else_block3v1): Available({e0, e1, e2, e3})
-        else_sum_v5 = math.i_add (b_v2, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
         branch.yield (else_sum_v5): Available({e0, e1, e2, e3})
         result_v6 = scf.if cond_v0 : builtin.integer ui32 then {..} else {..}: Available({e0, e1, e2, e3})
-        after_v7 = math.i_add (result_v6, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3, e4})
         branch.return after_v7: Available({e0, e1, e2, e3, e4})
 
         anticipated:
         block_end(^entry_block1v1): Anticipated({})
-        branch.return after_v7: Anticipated({})
         after_v7 = math.i_add (result_v6, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e4})
         block_end(^then_block2v1): Anticipated({})
-        branch.yield (then_sum_v4): Anticipated({})
         then_sum_v4 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3})
         block_end(^else_block3v1): Anticipated({})
-        branch.yield (else_sum_v5): Anticipated({})
         else_sum_v5 = math.i_add (b_v2, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3})
         result_v6 = scf.if cond_v0 : builtin.integer ui32 then {..} else {..}: Anticipated({e3})
         ab_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3})
@@ -920,12 +846,10 @@ fn pre_loop_propagates_from_immediate_dominator() -> Result<()> {
         block_start(^body_block2v1): Available({e0, e1, e2, e3, e4, e5, e6})
         branch.yield (): Available({e0, e1, e2, e3, e4, e5, e6})
         scf.for start_v0 to end_v1 step step_v2 {..}: Available({e0, e1, e2, e3, e4, e6})
-        value_after_v7 = math.i_sub (a_v3, b_v4) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Available({e0, e1, e2, e3, e4, e6, e7})
         branch.return : Available({e0, e1, e2, e3, e4, e6, e7})
 
         anticipated:
         block_end(^entry_block1v1): Anticipated({})
-        branch.return : Anticipated({})
         value_after_v7 = math.i_sub (a_v3, b_v4) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e7})
         block_end(^body_block2v1): Anticipated({e7})
         branch.yield (): Anticipated({e7})
@@ -980,24 +904,18 @@ fn pre_region_result_distinct_values() -> Result<()> {
         available:
         block_start(^entry_block1v1): Available({e0, e1, e2})
         block_start(^then_block2v1): Available({e0, e1, e2})
-        ab_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e3})
         branch.yield (ab_v3): Available({e0, e1, e2, e3})
         block_start(^else_block3v1): Available({e0, e1, e2})
-        aa_v4 = math.i_add (a_v1, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e4})
         branch.yield (aa_v4): Available({e0, e1, e2, e4})
         result_v5 = scf.if cond_v0 : builtin.integer ui32 then {..} else {..}: Available({e0, e1, e2, e5})
-        after_v6 = math.i_add (result_v5, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e5, e6})
         branch.return after_v6: Available({e0, e1, e2, e5, e6})
 
         anticipated:
         block_end(^entry_block1v1): Anticipated({})
-        branch.return after_v6: Anticipated({})
         after_v6 = math.i_add (result_v5, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e6})
         block_end(^then_block2v1): Anticipated({})
-        branch.yield (ab_v3): Anticipated({})
         ab_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e3})
         block_end(^else_block3v1): Anticipated({})
-        branch.yield (aa_v4): Anticipated({})
         aa_v4 = math.i_add (a_v1, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e4})
         result_v5 = scf.if cond_v0 : builtin.integer ui32 then {..} else {..}: Anticipated({})
     "#]].assert_eq(&sets);
@@ -1059,28 +977,18 @@ fn pre_region_memory_clobber() -> Result<()> {
         block_start(^entry_block1v1): Available({e0, e1})
         before_v2 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1, e2})
         block_start(^then_block2v1): Available({e0, e1, e2})
-        def_v3 = pre.memory_def Shared:builtin.integer ui32: Available({e0, e1, e2, e3})
-        inside_v4 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1, e2, e3, e4})
         branch.yield (inside_v4): Available({e0, e1, e2, e3, e4})
         block_start(^else_block3v1): Available({e0, e1, e2})
-        other_v5 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1, e2})
         branch.yield (other_v5): Available({e0, e1, e2})
         result_v6 = scf.if cond_v0 : builtin.integer ui32 then {..} else {..}: Available({e0, e1, e2, e6})
-        dependent_v7 = math.i_add (result_v6, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Available({e0, e1, e2, e6, e7})
-        after_v8 = pre.memory_use Shared:builtin.integer ui32: Available({e0, e1, e2, e5, e6, e7})
         branch.return result_v6: Available({e0, e1, e2, e5, e6, e7})
 
         anticipated:
         block_end(^entry_block1v1): Anticipated({})
-        branch.return result_v6: Anticipated({})
-        after_v8 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e5})
         dependent_v7 = math.i_add (result_v6, a_v1) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>: Anticipated({e5, e7})
         block_end(^then_block2v1): Anticipated({})
-        branch.yield (inside_v4): Anticipated({})
-        inside_v4 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e4})
         def_v3 = pre.memory_def Shared:builtin.integer ui32: Anticipated({})
         block_end(^else_block3v1): Anticipated({})
-        branch.yield (other_v5): Anticipated({})
         other_v5 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e2})
         result_v6 = scf.if cond_v0 : builtin.integer ui32 then {..} else {..}: Anticipated({})
         before_v2 = pre.memory_use Shared:builtin.integer ui32: Anticipated({e2})
@@ -1120,7 +1028,6 @@ fn scm_if_uniform_condition() -> Result<()> {
         block_end(^entry_block2v1): Anticipated({})
         branch.return : Anticipated({})
         block_end(^then_block3v1): Anticipated({})
-        branch.yield (value_v3): Anticipated({})
         value_v3 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e3})
         block_end(^else_block4v1): Anticipated({})
         branch.yield (a_v1): Anticipated({})
@@ -1164,7 +1071,6 @@ fn scm_if_divergent_condition() -> Result<()> {
         block_end(^entry_block2v1): Anticipated({})
         branch.return : Anticipated({})
         block_end(^then_block3v1): Anticipated({})
-        branch.yield (value_v3): Anticipated({})
         value_v3 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e3})
         block_end(^else_block4v1): Anticipated({})
         branch.yield (a_v0): Anticipated({})
@@ -1229,14 +1135,12 @@ fn scm_speculative_seed_external_fixpoint() -> Result<()> {
         block_end(^uniform_then_block4v1): Anticipated({})
         branch.yield (inner_v6): Anticipated({})
         block_end(^inner_then_block5v1): Anticipated({})
-        branch.yield (value_v5): Anticipated({})
         value_v5 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e5})
         block_end(^inner_else_block6v1): Anticipated({})
         branch.yield (a_v0): Anticipated({})
         inner_v6 = scf.if inner_cond_v4 : builtin.integer i64 then {..} else {..}: Anticipated({e5})
         inner_cond_v4 = plane.elect () [] []: <() -> (cube.bool )>: Anticipated({e5})
         block_end(^uniform_else_block7v1): Anticipated({})
-        branch.yield (fallback_value_v7): Anticipated({})
         fallback_value_v7 = math.i_add (a_v0, b_v1) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e5})
         middle_v8 = scf.if uniform_cond_v2 : builtin.integer i64 then {..} else {..}: Anticipated({e5})
         block_end(^outer_else_block8v1): Anticipated({})
@@ -1278,7 +1182,6 @@ fn scm_for_uniform_bounds() -> Result<()> {
         block_end(^entry_block2v1): Anticipated({})
         branch.return : Anticipated({})
         block_end(^body_block3v1): Anticipated({})
-        branch.yield (): Anticipated({})
         value_v6 = math.i_add (a_v3, b_v4) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e6})
         scf.for start_v0 to end_v1 step step_v2 {..}: Anticipated({})
         builtin.func @f: builtin.function <(cube.index , cube.index , cube.index , builtin.integer i64, builtin.integer i64) -> ()> 
@@ -1318,7 +1221,6 @@ fn scm_for_divergent_bounds() -> Result<()> {
         block_end(^entry_block2v1): Anticipated({})
         branch.return : Anticipated({})
         block_end(^body_block3v1): Anticipated({})
-        branch.yield (): Anticipated({})
         value_v6 = math.i_add (a_v2, b_v3) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e6})
         scf.for start_v0 to end_v4 step step_v1 {..}: Anticipated({e6})
         end_v4 = cube.read_builtin (UnitPos) : cube.index : Anticipated({e4, e6})
@@ -1363,7 +1265,6 @@ fn scm_while_uniform_condition() -> Result<()> {
         block_end(^before_block3v1): Anticipated({})
         branch.condition (cond_v0, x_v4): Anticipated({})
         block_end(^after_block4v1): Anticipated({})
-        branch.yield (value_v6): Anticipated({})
         value_v6 = math.i_add (a_v2, b_v3) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e4})
         y_v7 = scf.while init_v1 : builtin.integer i64 {..} do {..}: Anticipated({})
         builtin.func @f: builtin.function <(cube.bool , builtin.integer i64, builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)> 
@@ -1407,7 +1308,6 @@ fn scm_while_divergent_condition() -> Result<()> {
         block_end(^before_block3v1): Anticipated({e4})
         branch.condition (cond_v3, x_v4): Anticipated({e4})
         block_end(^after_block4v1): Anticipated({e4})
-        branch.yield (value_v6): Anticipated({e4})
         value_v6 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e4})
         y_v7 = scf.while init_v0 : builtin.integer i64 {..} do {..}: Anticipated({e4})
         cond_v3 = plane.elect () [] []: <() -> (cube.bool )>: Anticipated({e4})
@@ -1513,6 +1413,70 @@ fn insert_paper_example_sscm() -> Result<()> {
         ^entry_block2v1(result_v12 = scf.if outer_cond_v2 : builtin.integer i64 then {..} else {..}): {e7}
     "#]]
     .assert_eq(&actual);
+
+    Ok(())
+}
+
+#[test]
+fn pre_segment_level_omits_interior_lattices() -> Result<()> {
+    let input = r#"
+    builtin.func @f: builtin.function <(builtin.integer ui32, builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)> [] {
+      ^entry(a: builtin.integer ui32, b: builtin.integer ui32, c: builtin.integer ui32):
+      ab = math.i_add (a, b) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+      abc = math.i_add (ab, c) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+      ab2 = math.i_add (a, b) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+      abc2 = math.i_add (ab2, c) [] []: <(builtin.integer ui32, builtin.integer ui32) -> (builtin.integer ui32)>;
+
+      branch.return abc2
+    }
+  "#;
+
+    let ctx = &mut Context::default();
+    let op = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect_ok(ctx);
+    verify_operation(op, ctx)?;
+
+    let solver = compute_lcm_analyses(ctx, op, AnticipatedMode::Speculative)?;
+
+    let entry = op.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
+    assert!(
+        solver
+            .lookup_state::<Available>(ProgramPoint::at_block_start(ctx, entry))
+            .is_some()
+    );
+    assert!(
+        solver
+            .lookup_state::<Available>(ProgramPoint::at_block_end(ctx, entry))
+            .is_some()
+    );
+    assert!(
+        solver
+            .lookup_state::<Anticipated>(ProgramPoint::at_block_start(ctx, entry))
+            .is_some()
+    );
+    assert!(
+        solver
+            .lookup_state::<Anticipated>(ProgramPoint::at_block_end(ctx, entry))
+            .is_some()
+    );
+
+    let ops: Vec<_> = entry.deref(ctx).iter(ctx).collect();
+    assert_eq!(ops.len(), 5);
+    for &interior_op in &ops[..ops.len() - 1] {
+        assert!(
+            solver
+                .lookup_state::<Available>(ProgramPoint::after_op(ctx, interior_op))
+                .is_none(),
+            "interior op should not store an Available lattice"
+        );
+    }
+    for &interior_op in &ops[1..] {
+        assert!(
+            solver
+                .lookup_state::<Anticipated>(ProgramPoint::before_op(ctx, interior_op))
+                .is_none(),
+            "interior op should not store an Anticipated lattice"
+        );
+    }
 
     Ok(())
 }
