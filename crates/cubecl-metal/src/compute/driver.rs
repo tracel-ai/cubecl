@@ -9,7 +9,7 @@
 use crate::compute::capture::RecordedDispatch;
 use crate::compute::context::MetalContext;
 use crate::compute::pipelines::MetalCompiledKernel;
-use crate::compute::stream::{MetalEvent, MetalStream, MetalStreamBackend, QueueRef};
+use crate::compute::stream::{MetalEvent, MetalEventStreamSyncer, MetalStream, QueueRef};
 use crate::memory::{MetalResource, MetalStorage};
 use cubecl_common::bytes::Bytes;
 use cubecl_server::command::{CopyLayout, DeviceStream, Driver};
@@ -30,7 +30,11 @@ impl DeviceStream for MetalStream {
     type HostStorage = BytesStorage;
     type Signal = QueueRef;
 
-    fn device_memory(&mut self) -> &mut MemoryManagement<MetalStorage> {
+    fn device_memory(&self) -> &MemoryManagement<MetalStorage> {
+        &self.memory_management
+    }
+
+    fn device_memory_mut(&mut self) -> &mut MemoryManagement<MetalStorage> {
         &mut self.memory_management
     }
 
@@ -42,11 +46,19 @@ impl DeviceStream for MetalStream {
         &mut self.drop_queue
     }
 
-    fn capturing(&mut self) -> &mut StreamCapture {
+    fn capturing(&self) -> &StreamCapture {
+        &self.capturing
+    }
+
+    fn capturing_mut(&mut self) -> &mut StreamCapture {
         &mut self.capturing
     }
 
-    fn info_memory(&mut self) -> &mut InfoMemory<MetalStorage> {
+    fn info_memory(&self) -> &InfoMemory<MetalStorage> {
+        &self.info_memory
+    }
+
+    fn info_memory_mut(&mut self) -> &mut InfoMemory<MetalStorage> {
         &mut self.info_memory
     }
 
@@ -73,7 +85,7 @@ pub struct MetalBindings {
 pub(crate) struct Metal;
 
 impl Driver for Metal {
-    type Backend = MetalStreamBackend;
+    type Backend = MetalEventStreamSyncer;
     type Stream = MetalStream;
     type Context = MetalContext;
     type LaunchArgs = MetalBindings;

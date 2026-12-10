@@ -52,6 +52,34 @@ pub enum Placement {
     Pools,
 }
 
+/// The plan a capture follows, and where its runs are.
+#[derive(Clone, Copy)]
+pub struct Plan<'a> {
+    /// The run the plan was taken from: a recording follows only a planning run of its capture,
+    /// and a retry only a refused recording.
+    pub origin: PlanOrigin,
+    /// Whether a run of the work is under way: a planning run, from the capture's prepare or
+    /// `start_run` to `finish_run`, or the recorded run.
+    pub running: bool,
+    /// The plan's allocations, in order.
+    pub allocations: &'a [PlannedAllocation],
+    /// What the planning runs left alive when they ended, unheld.
+    pub kept: &'a [WeakMemoryBinding],
+}
+
+impl<'a> Plan<'a> {
+    /// The sizes of the plan's outputs, in allocation order: what a recording that follows it
+    /// places apart.
+    pub fn output_sizes(self) -> impl Iterator<Item = u64> + 'a {
+        output_sizes(self.allocations)
+    }
+
+    /// What the planning runs left alive that still is.
+    pub fn kept_alive(self) -> impl Iterator<Item = ManagedMemoryBinding> + 'a {
+        self.kept.iter().filter_map(WeakMemoryBinding::upgrade)
+    }
+}
+
 /// One allocation of the current run, as it was made.
 #[derive(Debug)]
 pub struct RunAllocation {
@@ -65,7 +93,7 @@ pub struct RunAllocation {
 
 /// The run a plan was taken from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum PlanOrigin {
+pub enum PlanOrigin {
     /// No run: every allocation goes to the pools.
     #[default]
     Nothing,
@@ -80,6 +108,20 @@ enum PlanOrigin {
 ///
 /// Built and cleared with the capture's lifecycle by
 /// [`StreamCapture`](super::StreamCapture), which is its only owner.
+///
+/// # Assumptions
+///
+/// - Every allocation of a run is noted with [`allocated`](Self::allocated), in order, placed as
+///   [`place_bytes`](Self::place_bytes) answered.
+/// - A run ends only once its deferred frees are reclaimed, so what it left alive is what
+///   something still holds.
+/// - [`finish_run`](Self::finish_run) is called only while a planning run is under way.
+///
+/// # Guarantees
+///
+/// - An allocation is placed as an output only when the plan matched it to one.
+/// - A recording diverges exactly when it keeps a buffer it placed in the pools.
+/// - The plan never keeps an allocation alive.
 #[derive(Debug, Default)]
 pub struct AllocationPlanner {
     /// The current run's allocations, in order. Arrival usage: pushed per allocation, drained
@@ -97,7 +139,9 @@ pub struct AllocationPlanner {
     ended: Vec<PlannedAllocation>,
     /// What the planning runs left alive when they ended, unheld: the outputs the caller let go
     /// of since, and whatever the work kept, a cache's buffer say, which no later run allocates
-    /// again. Arrival usage: pushed as each planning run ends, drained as the window opens.
+    /// again. Kept across captures until moved apart, since a capture given up before its window
+    /// opened moved nothing. Arrival usage: pushed as each planning run ends, read and cleared
+    /// once moved apart.
     kept: Vec<WeakMemoryBinding>,
     /// Whether a run of the work is under way: a planning run, from the capture's prepare or
     /// [`start_run`](Self::start_run) to [`finish_run`](Self::finish_run), or the recorded run.
@@ -120,6 +164,16 @@ pub struct Divergence {
 }
 
 impl AllocationPlanner {
+    /// The plan and the runs under way, as the capture reads them.
+    pub fn plan(&self) -> Plan<'_> {
+        Plan {
+            origin: self.origin,
+            running: self.running,
+            allocations: &self.last,
+            kept: &self.kept,
+        }
+    }
+
     /// Note an allocation of `size_bytes` bound to `memory` by the current run, placed as
     /// `placement` says.
     pub fn allocated(
@@ -139,12 +193,11 @@ impl AllocationPlanner {
     /// the buffers the planning run before it kept, the same sizes in the same order: what the
     /// recording's seal depends on has settled, and the recording can follow it.
     pub fn finish_run(&mut self) -> bool {
-        self.kept.extend(
-            self.run
-                .iter()
-                .filter(|allocation| allocation.memory.upgrade().is_some())
-                .map(|allocation| allocation.memory.clone()),
+        debug_assert!(
+            self.running,
+            "a planning run should be under way when finish_run is called"
         );
+        self.preserve_kept(true);
         self.end_run_log();
         self.running = false;
         let stable = self.origin == PlanOrigin::PlanningRun
@@ -153,37 +206,15 @@ impl AllocationPlanner {
         stable
     }
 
-    /// Whether a recording has a plan to follow: a planning run of this capture finished.
-    pub fn has_plan(&self) -> bool {
-        self.origin == PlanOrigin::PlanningRun
-    }
-
-    /// The sizes of the plan's outputs, in allocation order: what a recording that follows it
-    /// places apart.
-    pub fn planned_output_sizes(&self) -> impl Iterator<Item = u64> + '_ {
-        output_sizes(&self.last)
-    }
-
-    /// Whether the last recording was refused, and its allocations wait for a retry
-    /// ([`retry`](Self::retry)).
-    pub fn has_refused_recording(&self) -> bool {
-        self.origin == PlanOrigin::RefusedRecording
-    }
-
     /// Start a planning run: what the work allocates from here is logged, and placed by the
     /// plan, until [`finish_run`](Self::finish_run).
     pub fn start_run(&mut self) {
         self.running = true;
     }
 
-    /// Whether a run of the work is under way, see [`start_run`](Self::start_run).
-    pub fn is_running(&self) -> bool {
-        self.running
-    }
-
-    /// What the planning runs left alive that still is, taken as the window opens.
-    pub fn drain_kept(&mut self) -> impl Iterator<Item = ManagedMemoryBinding> + '_ {
-        self.kept.drain(..).filter_map(|memory| memory.upgrade())
+    /// Forget what the planning runs left alive, once it moved apart.
+    pub fn forget_kept(&mut self) {
+        self.kept.clear();
     }
 
     /// Start the recorded run at the plan's first allocation, its log empty: what was allocated
@@ -237,6 +268,9 @@ impl AllocationPlanner {
                 position,
                 size_bytes: allocation.size_bytes,
             });
+        // A diverged or doomed recorded run may leave behind a buffer placed in the pools (on a
+        // guarded shared page); preserve it so a later window moves it apart.
+        self.preserve_kept(false);
         self.end_run_log();
         if divergence.is_some() {
             self.adopt_ended(PlanOrigin::RefusedRecording);
@@ -250,10 +284,10 @@ impl AllocationPlanner {
     ///
     /// # Panics
     ///
-    /// When no recording was refused ([`has_refused_recording`](Self::has_refused_recording)).
+    /// When the plan was not taken from a refused recording.
     pub fn retry(&mut self) {
         assert!(
-            self.has_refused_recording(),
+            self.origin == PlanOrigin::RefusedRecording,
             "a retry follows a refused recording"
         );
         self.forget_runs();
@@ -269,13 +303,30 @@ impl AllocationPlanner {
 }
 
 impl AllocationPlanner {
-    /// Forget the runs under way and the buffers they left alive, and keep the plan.
+    /// Forget the runs under way, and keep the plan and any live buffers from the run or
+    /// earlier planning runs: those are unheld, and only moving them apart forgets them.
     fn forget_runs(&mut self) {
+        self.preserve_kept(true);
         self.run.clear();
         self.ended.clear();
-        self.kept.clear();
         self.running = false;
         self.cursor = 0;
+    }
+
+    /// Prune dead entries from `kept` and append any live bindings from `run` that may sit on
+    /// shared room (`include_outputs` includes all live entries for a planning run; `false`
+    /// keeps only `Placement::Pools` entries for a recorded run).
+    fn preserve_kept(&mut self, include_outputs: bool) {
+        self.kept.retain(|memory| memory.upgrade().is_some());
+        self.kept.extend(
+            self.run
+                .iter()
+                .filter(|allocation| {
+                    (include_outputs || allocation.placement == Placement::Pools)
+                        && allocation.memory.upgrade().is_some()
+                })
+                .map(|allocation| allocation.memory.clone()),
+        );
     }
 
     /// End the current run's log into `ended`, each allocation with whether something still
@@ -375,6 +426,7 @@ mod tests {
     /// Run `planner` once over allocations of `sizes`, keeping those `kept` names, and answer
     /// whether it settled.
     fn run(planner: &mut AllocationPlanner, sizes: &[u64], kept: &[bool]) -> (bool, Allocated) {
+        planner.start_run();
         let allocated = allocate(planner, sizes, kept);
         (planner.finish_run(), allocated)
     }
@@ -406,7 +458,7 @@ mod tests {
         );
         assert!(!run(&mut planner, &[8, 16], &[false, true]).0);
         assert!(run(&mut planner, &[8, 16], &[false, true]).0);
-        assert!(planner.has_plan());
+        assert_eq!(planner.plan().origin, PlanOrigin::PlanningRun);
     }
 
     /// Runs that keep the same buffers settle whatever temporaries they allocate around them.
@@ -428,6 +480,10 @@ mod tests {
         let (placements, divergence) = record(&mut planner, &[8, 16, 8], &[false, true, true]);
         assert_eq!(placements, [Pools, Output, Output]);
         assert_eq!(divergence, None);
+        assert!(
+            planner.plan().origin != PlanOrigin::RefusedRecording,
+            "a sealed recording waits for no retry"
+        );
     }
 
     /// A first planning run has no plan to follow: everything it allocates goes to the pools.
@@ -553,18 +609,7 @@ mod tests {
         let _refused = record(&mut planner, &[8, 8], &[true, true]);
 
         planner.retry();
-        assert!(!planner.has_plan());
-    }
-
-    /// Only a refused recording waits for a retry: one that sealed does not.
-    #[test]
-    fn a_sealed_recording_waits_for_no_retry() {
-        let mut planner = AllocationPlanner::default();
-        let _planned = run(&mut planner, &[8], &[true]);
-        let (_, divergence) = record(&mut planner, &[8], &[true]);
-        assert_eq!(divergence, None);
-
-        assert!(!planner.has_refused_recording());
+        assert_ne!(planner.plan().origin, PlanOrigin::PlanningRun);
     }
 
     /// A capture prepared afresh forgets a refused recording: nothing places its first run.
@@ -575,8 +620,23 @@ mod tests {
         let _refused = record(&mut planner, &[8, 8], &[true, true]);
 
         planner.clear();
-        assert!(!planner.has_refused_recording());
+        assert_ne!(planner.plan().origin, PlanOrigin::RefusedRecording);
         assert_eq!(planner.place_bytes(8), Pools);
+    }
+
+    /// What the planning runs kept is pruned of what was dropped since, so captures given up
+    /// over and over do not grow it.
+    #[test]
+    fn kept_buffers_dropped_since_are_pruned() {
+        let mut planner = AllocationPlanner::default();
+        for _ in 0..100 {
+            let _kept_then_dropped = run(&mut planner, &[8], &[true]);
+            planner.clear();
+        }
+
+        let _last = run(&mut planner, &[8], &[true]);
+
+        assert_eq!(planner.kept.len(), 1);
     }
 
     /// A retry of no refused recording is a caller's mistake.
@@ -588,13 +648,13 @@ mod tests {
     }
 
     /// A recorded run that keeps a planned temporary diverges there: that buffer sits on the
-    /// shared room. One that lets a planned output go does not: its graph holds that room.
+    /// shared room.
     #[test]
-    fn keeping_a_temporary_diverges_and_freeing_an_output_does_not() {
+    fn keeping_a_temporary_diverges() {
         let mut planner = AllocationPlanner::default();
         let _planned = run(&mut planner, &[8, 16], &[false, true]);
 
-        let (_, divergence) = record(&mut planner, &[8, 16], &[true, false]);
+        let (_, divergence) = record(&mut planner, &[8, 16], &[true, true]);
         assert_eq!(
             divergence,
             Some(Divergence {
@@ -602,6 +662,16 @@ mod tests {
                 size_bytes: 8
             })
         );
+    }
+
+    /// A recorded run that lets a planned output go does not diverge: its graph holds that room.
+    #[test]
+    fn freeing_an_output_does_not_diverge() {
+        let mut planner = AllocationPlanner::default();
+        let _planned = run(&mut planner, &[8, 16], &[false, true]);
+
+        let (_, divergence) = record(&mut planner, &[8, 16], &[false, false]);
+        assert_eq!(divergence, None);
     }
 
     /// A recorded run that keeps a buffer its plan never allocated diverges there: it went to the
@@ -619,5 +689,33 @@ mod tests {
                 size_bytes: 32
             })
         );
+    }
+
+    /// A planning run aborted before `finish_run` still preserves live buffers in `kept`, so a
+    /// later window moves them off shared room.
+    #[test]
+    fn an_aborted_planning_run_preserves_its_kept_buffers() {
+        let mut planner = AllocationPlanner::default();
+        planner.start_run();
+        let _allocated = allocate(&mut planner, &[8, 16], &[false, true]);
+
+        planner.clear();
+
+        assert_eq!(planner.plan().kept_alive().count(), 1);
+    }
+
+    /// A recorded run that diverges after keeping a `Pools` buffer preserves it in `kept`, so a
+    /// retry or later capture moves it off shared room.
+    #[test]
+    fn a_diverged_recording_preserves_its_kept_temporary() {
+        let mut planner = AllocationPlanner::default();
+        let _planned = run(&mut planner, &[8], &[false]);
+        planner.forget_kept();
+
+        planner.start_recording();
+        let _kept = allocate(&mut planner, &[8], &[true]);
+        assert!(planner.finish_recording().is_some());
+
+        assert_eq!(planner.plan().kept_alive().count(), 1);
     }
 }
