@@ -980,10 +980,10 @@ fn load_deep<T: Numeric, N: Size>(
 }
 
 /// Manual load out of a window whose rows step by one stride ([`Tile::rows_step_by_stride`]): the
-/// view places the step's first cell, the window's offset along `k` into a window deeper than one
-/// instruction, and each unit reads its cells at their row times the stride plus their column past
-/// it. Those offsets depend on the unit alone, so every step of a deep fragment shares them, where
-/// a read through the view works each cell's place out again.
+/// view places the line holding the step's first cell, the window's offset along `k` into a window
+/// deeper than one instruction, and each unit reads its cells at their row times the stride plus
+/// their column past it. Those offsets depend on the unit alone, so every step of a deep fragment
+/// shares them, where a read through the view works each cell's place out again.
 #[cube]
 fn load_strided<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     src: &Tile,
@@ -1009,6 +1009,9 @@ fn load_strided<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeri
     let transposed = comptime!(col_major(layout, "a manual fragment load"));
     let stride = memory_row_stride(src, rank);
     let row_cells = stride.constant();
+    // The step's first line starts at or before its offset along `k`: a line wider than an
+    // instruction's depth holds several steps.
+    let skew = comptime!(k_cells_along_lines(ident, transposed, k_offset) % served);
     // A register vector along the lines starts at a multiple of its size: it is one load where
     // every row does too. Rows read in a run's order are not consecutive, so each is read on its
     // own.
@@ -1016,7 +1019,10 @@ fn load_strided<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeri
         let rows_start_whole = served.is_multiple_of(vector_size)
             || vector_size.is_multiple_of(served)
                 && row_cells.is_some_and(|row| row.is_multiple_of(vector_size as u64));
-        vector_layout == layout && keys == KeyOrder::AsLaid && rows_start_whole
+        vector_layout == layout
+            && keys == KeyOrder::AsLaid
+            && rows_start_whole
+            && skew.is_multiple_of(vector_size)
     });
     let view = window_view::<T, W>(src, rows, cols, transposed);
     let (first_row, first_col) = along_k(0u32, 0u32, ident, k_offset);
@@ -1029,10 +1035,12 @@ fn load_strided<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeri
     #[unroll]
     for i in 0..num_vectors {
         let vector = if whole_vectors {
-            strided_vector::<T, W, N, A, B, CD>(step, def, unit_id, stride, i, ident, transposed)
+            strided_vector::<T, W, N, A, B, CD>(
+                step, def, unit_id, stride, i, ident, transposed, skew,
+            )
         } else {
             strided_cells::<T, W, N, A, B, CD>(
-                step, def, unit_id, stride, i, ident, transposed, keys,
+                step, def, unit_id, stride, i, ident, transposed, keys, skew,
             )
         };
         fragment[i] = vector;
@@ -1056,7 +1064,8 @@ fn memory_row_stride(src: &Tile, #[comptime] rank: usize) -> u32 {
 }
 
 /// [`load_strided`]'s register vector `i` of an `ident` fragment, read whole out of `step`, the
-/// window's lines from the step's first cell, its rows `stride` cells apart.
+/// window's lines from the line holding the step's first cell, `skew` cells into it, its rows
+/// `stride` cells apart.
 #[cube]
 fn strided_vector<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     step: &[Vector<T, W>],
@@ -1066,11 +1075,13 @@ fn strided_vector<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Nume
     #[comptime] i: usize,
     #[comptime] ident: MatrixIdent,
     #[comptime] transposed: bool,
+    #[comptime] skew: usize,
 ) -> Vector<T, N> {
     let vector_size = def.vector_size(ident);
     let vectors = step.with_vector_size::<N>();
     let (row, col) = def.position_of_nth(unit_id, comptime!(i * vector_size) as u32, ident);
-    vectors[(strided_cell(row, col, stride, transposed) / comptime!(vector_size as u32)) as usize]
+    vectors[(strided_cell(row, col, stride, transposed, skew) / comptime!(vector_size as u32))
+        as usize]
 }
 
 /// [`load_strided`]'s register vector `i` of an `ident` fragment, read a cell at a time out of
@@ -1085,6 +1096,7 @@ fn strided_cells<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numer
     #[comptime] ident: MatrixIdent,
     #[comptime] transposed: bool,
     #[comptime] keys: KeyOrder,
+    #[comptime] skew: usize,
 ) -> Vector<T, N> {
     let vector_size = def.vector_size(ident);
     let mut vector = Vector::empty();
@@ -1096,19 +1108,39 @@ fn strided_cells<T: Numeric, W: Size, N: Size, A: Numeric, B: Numeric, CD: Numer
         let row = key_row(row, keys);
         vector.insert(
             e,
-            cells[strided_cell(row, col, stride, transposed) as usize].extract(0usize),
+            cells[strided_cell(row, col, stride, transposed, skew) as usize].extract(0usize),
         );
     }
     vector
 }
 
 /// The cell at `(row, col)` of a fragment in a window whose rows lie `stride` cells apart, counted
-/// from the window's first cell: the window holds the fragment transposed where it is
-/// `transposed`.
+/// from `skew` cells before the window's first cell: the window holds the fragment transposed
+/// where it is `transposed`.
 #[cube(harness)]
-fn strided_cell(row: u32, col: u32, stride: u32, #[comptime] transposed: bool) -> u32 {
+fn strided_cell(
+    row: u32,
+    col: u32,
+    stride: u32,
+    #[comptime] transposed: bool,
+    #[comptime] skew: usize,
+) -> u32 {
     let (line_row, cell) = window_cell(row, col, transposed);
-    line_row * stride + cell
+    let at = line_row * stride + cell;
+    if skew == 0 {
+        at
+    } else {
+        at + comptime!(skew as u32)
+    }
+}
+
+/// The cells along the window's lines that a step `k_offset` into an `ident` fragment starts
+/// past: its offset where `k` runs along the lines, none where `k` counts the window's rows.
+fn k_cells_along_lines(ident: MatrixIdent, transposed: bool, k_offset: usize) -> usize {
+    match (ident, transposed) {
+        (MatrixIdent::A, false) | (MatrixIdent::B, true) => k_offset,
+        (MatrixIdent::A, true) | (MatrixIdent::B, false) | (MatrixIdent::Accumulator, _) => 0,
+    }
 }
 
 /// The row a `B` fragment reads for its cell at `row` under `keys`: the row itself, or, where its
@@ -1631,12 +1663,28 @@ mod tests {
     /// A cell lies its row's stride on from the window's first cell, then its column on.
     #[test]
     fn a_strided_cell_lies_rows_of_stride_then_its_column_on() {
-        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, false), 35);
+        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, false, 0), 35);
     }
 
     /// In a window holding the fragment transposed, the cell's column counts the window's rows.
     #[test]
     fn a_transposed_strided_cell_steps_rows_by_its_column() {
-        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, true), 50);
+        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, true, 0), 50);
+    }
+
+    /// A step starting inside a line counts its cells from that line's start.
+    #[test]
+    fn a_skewed_strided_cell_counts_from_its_lines_start() {
+        assert_eq!(strided_cell::harness::<TestRuntime>(2, 3, 16, true, 8), 58);
+    }
+
+    /// `k` runs along the lines of a row-major `A` and of a col-major `B`, and counts the rows of
+    /// the others.
+    #[test]
+    fn a_step_starts_along_the_lines_only_where_k_runs_along_them() {
+        assert_eq!(k_cells_along_lines(MatrixIdent::A, false, 8), 8);
+        assert_eq!(k_cells_along_lines(MatrixIdent::B, true, 8), 8);
+        assert_eq!(k_cells_along_lines(MatrixIdent::A, true, 8), 0);
+        assert_eq!(k_cells_along_lines(MatrixIdent::B, false, 8), 0);
     }
 }
