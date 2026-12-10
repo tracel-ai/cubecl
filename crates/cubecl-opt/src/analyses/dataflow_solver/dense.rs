@@ -15,10 +15,10 @@ use derive_more::{Deref, DerefMut};
 use pliron::{
     basic_block::BasicBlock,
     graph::{ControlFlowGraph, walkers::uninterruptible::immutable::walk_op},
-    linked_list::ContainsLinkedList,
+    linked_list::{ContainsLinkedList, LinkedList},
     printable::Printable,
     symbol_table::SymbolTableCollection,
-    utils::table::SmallSet,
+    utils::table::{HMap, SmallSet},
 };
 use smallvec::SmallVec;
 
@@ -28,6 +28,43 @@ use crate::analyses::dataflow_solver::{
 };
 
 use super::{DataflowSolver, ProgramPoint};
+
+/// Whether `op` breaks a basic block's straight-line sequence into separate segments.
+pub fn is_segment_barrier(ctx: &Context, op: Ptr<Operation>) -> bool {
+    op.impls::<dyn RegionBranchOpInterface>(ctx)
+        || op.impls::<dyn CallOpInterface>(ctx)
+        || op.deref(ctx).num_regions() > 0
+}
+
+/// Iterates the straight-line operations in `[start, end)` in forward order.
+pub fn segment_ops(
+    ctx: &Context,
+    start: ProgramPoint,
+    end: ProgramPoint,
+) -> impl Iterator<Item = Ptr<Operation>> + '_ {
+    let stop = end.next_op(ctx);
+    let mut cur = start.next_op(ctx);
+    core::iter::from_fn(move || {
+        let op = cur.filter(|&op| Some(op) != stop)?;
+        cur = op.deref(ctx).get_next();
+        Some(op)
+    })
+}
+
+/// Iterates the straight-line operations in `[start, end)` in reverse order.
+pub fn segment_ops_rev(
+    ctx: &Context,
+    start: ProgramPoint,
+    end: ProgramPoint,
+) -> impl Iterator<Item = Ptr<Operation>> + '_ {
+    let stop = start.prev_op(ctx);
+    let mut cur = end.prev_op(ctx);
+    core::iter::from_fn(move || {
+        let op = cur.filter(|&op| Some(op) != stop)?;
+        cur = op.deref(ctx).get_prev();
+        Some(op)
+    })
+}
 
 pub trait LatticeValue: Default + PartialEq + Printable + Sized + 'static {
     fn join(&mut self, rhs: &Self) -> ChangeResult {
@@ -108,6 +145,11 @@ impl<T: LatticeValue> AnalysisState for DenseLattice<T> {
 pub trait DenseForwardDataflowAnalysis: Sized + 'static {
     type LatticeValue: LatticeValue;
 
+    /// When true, straight-line operations between control-flow barriers are transferred as whole
+    /// segments via [`visit_segment`](Self::visit_segment) instead of creating per-operation
+    /// lattice states.
+    const SEGMENT_LEVEL: bool = false;
+
     fn on_load(&self, solver: &mut DataflowSolver) {
         let _ = solver;
     }
@@ -127,6 +169,18 @@ pub trait DenseForwardDataflowAnalysis: Sized + 'static {
         before: &ReadRef<DenseLattice<Self::LatticeValue>>,
         after: &WriteRef<DenseLattice<Self::LatticeValue>>,
     ) -> Result<()>;
+
+    /// Transfers state across the straight-line segment `[start, end)`.
+    fn visit_segment(
+        this: &DenseForward<Self>,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<()> {
+        let _ = (this, solver, ctx, start, end);
+        unreachable!("visit_segment should only be called when SEGMENT_LEVEL is true")
+    }
 
     fn set_to_entry_state(
         this: &DenseForward<Self>,
@@ -240,6 +294,8 @@ pub struct DenseForward<T: DenseForwardDataflowAnalysis> {
     #[deref]
     inner: T,
     symbol_table: RefCell<SymbolTableCollection>,
+    /// Start point of each straight-line segment, keyed by its end point: Keyed Usage.
+    segment_starts: RefCell<HMap<ProgramPoint, ProgramPoint>>,
 }
 
 impl<T: DenseForwardDataflowAnalysis> DenseForward<T> {
@@ -247,7 +303,77 @@ impl<T: DenseForwardDataflowAnalysis> DenseForward<T> {
         Self {
             inner,
             symbol_table: Default::default(),
+            segment_starts: Default::default(),
         }
+    }
+
+    fn initialize_segments(
+        &self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        root: Ptr<Operation>,
+    ) -> Result<()> {
+        self.process_operation(solver, ctx, root)?;
+        for region in root.deref(ctx).regions() {
+            for block in region.deref(ctx).iter(ctx) {
+                T::visit_block(self, solver, ctx, block);
+                self.initialize_block_segments(solver, ctx, block)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn initialize_block_segments(
+        &self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        block: Ptr<BasicBlock>,
+    ) -> Result<()> {
+        let mut seg_first: Option<Ptr<Operation>> = None;
+        for op in block.deref(ctx).iter(ctx) {
+            if is_segment_barrier(ctx, op) {
+                if let Some(first) = seg_first.take() {
+                    let start = ProgramPoint::before_op(ctx, first);
+                    let end = ProgramPoint::before_op(ctx, op);
+                    self.record_and_visit_segment(solver, ctx, start, end)?;
+                }
+                self.initialize_segments(solver, ctx, op)?;
+                continue;
+            }
+            if seg_first.is_none() {
+                seg_first = Some(op);
+            }
+        }
+        if let Some(first) = seg_first {
+            let start = ProgramPoint::before_op(ctx, first);
+            let end = ProgramPoint::at_block_end(ctx, block);
+            self.record_and_visit_segment(solver, ctx, start, end)?;
+        }
+        Ok(())
+    }
+
+    fn record_and_visit_segment(
+        &self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<()> {
+        self.segment_starts.borrow_mut().insert(end, start);
+        self.process_segment(solver, ctx, start, end)
+    }
+
+    fn process_segment(
+        &self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<()> {
+        if !is_block_live::<Self>(solver, end) {
+            return Ok(());
+        }
+        T::visit_segment(self, solver, ctx, start, end)
     }
 }
 
@@ -268,6 +394,10 @@ impl<T: DenseForwardDataflowAnalysis> DataflowAnalysis for DenseForward<T> {
         ctx: &Context,
         root: Ptr<Operation>,
     ) -> Result<()> {
+        if T::SEGMENT_LEVEL {
+            return self.initialize_segments(solver, ctx, root);
+        }
+
         self.process_operation(solver, ctx, root)?;
 
         for region in root.deref(ctx).regions() {
@@ -282,6 +412,11 @@ impl<T: DenseForwardDataflowAnalysis> DataflowAnalysis for DenseForward<T> {
     }
 
     fn visit(&self, solver: &DataflowSolver, ctx: &Context, point: ProgramPoint) -> Result<()> {
+        if T::SEGMENT_LEVEL
+            && let Some(&start) = self.segment_starts.borrow().get(&point)
+        {
+            return self.process_segment(solver, ctx, start, point);
+        }
         if let Some(op) = point.prev_op(ctx) {
             return self.process_operation(solver, ctx, op);
         }
@@ -607,6 +742,11 @@ impl<T: DenseForwardDataflowAnalysis> DenseForward<T> {
 pub trait DenseBackwardDataflowAnalysis: Sized + 'static {
     type LatticeValue: LatticeValue;
 
+    /// When true, straight-line operations between control-flow barriers are transferred as whole
+    /// segments via [`visit_segment`](Self::visit_segment) instead of creating per-operation
+    /// lattice states.
+    const SEGMENT_LEVEL: bool = false;
+
     fn on_load(&self, solver: &mut DataflowSolver) {
         let _ = solver;
     }
@@ -644,6 +784,18 @@ pub trait DenseBackwardDataflowAnalysis: Sized + 'static {
         after: &ReadRef<DenseLattice<Self::LatticeValue>>,
         before: &WriteRef<DenseLattice<Self::LatticeValue>>,
     ) -> Result<()>;
+
+    /// Transfers state backward across the straight-line segment `[start, end)`.
+    fn visit_segment(
+        this: &DenseBackward<Self>,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<()> {
+        let _ = (this, solver, ctx, start, end);
+        unreachable!("visit_segment should only be called when SEGMENT_LEVEL is true")
+    }
 
     fn set_to_exit_state(
         this: &DenseBackward<Self>,
@@ -767,6 +919,8 @@ pub struct DenseBackward<T: DenseBackwardDataflowAnalysis> {
     #[deref_mut]
     inner: T,
     symbol_table: RefCell<SymbolTableCollection>,
+    /// End point of each straight-line segment, keyed by its start point: Keyed Usage.
+    segment_ends: RefCell<HMap<ProgramPoint, ProgramPoint>>,
 }
 
 impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
@@ -774,6 +928,7 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
         Self {
             inner,
             symbol_table: Default::default(),
+            segment_ends: Default::default(),
         }
     }
 
@@ -788,6 +943,9 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
         ctx: &Context,
         root: Ptr<Operation>,
     ) -> Result<()> {
+        if T::SEGMENT_LEVEL {
+            return self.initialize_segments(solver, ctx, root);
+        }
         for region in root.deref(ctx).regions() {
             for block in region.deref(ctx).iter(ctx).rev() {
                 self.visit_block(solver, ctx, block)?;
@@ -797,6 +955,74 @@ impl<T: DenseBackwardDataflowAnalysis> DenseBackward<T> {
             }
         }
         self.process_operation(solver, ctx, root)
+    }
+
+    fn initialize_segments(
+        &self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        root: Ptr<Operation>,
+    ) -> Result<()> {
+        for region in root.deref(ctx).regions() {
+            for block in region.deref(ctx).iter(ctx).rev() {
+                self.visit_block(solver, ctx, block)?;
+                self.initialize_block_segments(solver, ctx, block)?;
+            }
+        }
+        self.process_operation(solver, ctx, root)
+    }
+
+    fn initialize_block_segments(
+        &self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        block: Ptr<BasicBlock>,
+    ) -> Result<()> {
+        let mut seg_end: Option<ProgramPoint> = None;
+        let mut seg_first: Option<Ptr<Operation>> = None;
+        for op in block.deref(ctx).iter(ctx).rev() {
+            if is_segment_barrier(ctx, op) {
+                if let (Some(first), Some(end)) = (seg_first.take(), seg_end.take()) {
+                    let start = ProgramPoint::before_op(ctx, first);
+                    self.record_and_visit_segment(solver, ctx, start, end)?;
+                }
+                self.initialize_segments(solver, ctx, op)?;
+                continue;
+            }
+            if seg_end.is_none() {
+                seg_end = Some(ProgramPoint::after_op(ctx, op));
+            }
+            seg_first = Some(op);
+        }
+        if let (Some(first), Some(end)) = (seg_first, seg_end) {
+            let start = ProgramPoint::before_op(ctx, first);
+            self.record_and_visit_segment(solver, ctx, start, end)?;
+        }
+        Ok(())
+    }
+
+    fn record_and_visit_segment(
+        &self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<()> {
+        self.segment_ends.borrow_mut().insert(start, end);
+        self.process_segment(solver, ctx, start, end)
+    }
+
+    fn process_segment(
+        &self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<()> {
+        if !is_block_live::<Self>(solver, start) {
+            return Ok(());
+        }
+        T::visit_segment(self, solver, ctx, start, end)
     }
 }
 
@@ -821,6 +1047,11 @@ impl<T: DenseBackwardDataflowAnalysis> DataflowAnalysis for DenseBackward<T> {
     }
 
     fn visit(&self, solver: &DataflowSolver, ctx: &Context, point: ProgramPoint) -> Result<()> {
+        if T::SEGMENT_LEVEL
+            && let Some(&end) = self.segment_ends.borrow().get(&point)
+        {
+            return self.process_segment(solver, ctx, point, end);
+        }
         if let Some(op) = point.next_op(ctx) {
             return self.process_operation(solver, ctx, op);
         }

@@ -35,6 +35,7 @@ use crate::{
     analyses::dataflow_solver::{
         DataflowSolver, ProgramPoint,
         dead_code::{CFGEdge, ControlFlowAnchor, Executable},
+        dense::is_segment_barrier,
         pre::{
             AnticipatedMode, Available, InsertMode, compute_lcm_analyses,
             compute_pruned_insertion_points, release_insertion,
@@ -393,56 +394,17 @@ fn compute_leaders(
     Ok(leaders)
 }
 
-fn compute_op_leaders(
+fn record_op_result_leaders(
     ctx: &Context,
     op: Ptr<Operation>,
+    block_end: ProgramPoint,
     solver: &DataflowSolver,
-    dom_info: &mut DomInfo,
-    insertions: &IMap<ProgramPoint, SparseBitSet>,
+    mut is_new: impl FnMut(u64) -> bool,
     leaders: &mut Leaders,
 ) {
-    let Some(block) = op.deref(ctx).get_parent_block() else {
-        return;
-    };
-
-    let before = ProgramPoint::before_op(ctx, op);
-    let after = ProgramPoint::after_op(ctx, op);
-    let block_end = ProgramPoint::at_block_end(ctx, block);
-
-    if let Some(insertions) = insertions.get(&before) {
-        let after = ProgramPoint::at_block_end(ctx, op.deref(ctx).get_parent_block().unwrap());
-        for insertion in insertions {
-            let value = insertion as u64;
-            leaders
-                .leaders
-                .insert(after, value, Leader::Insertion(before));
-        }
-    }
-
-    // Region ops should snapshot the state before the region entry because it may be an insertion point
-    if op.impls::<dyn RegionBranchOpInterface>(ctx) {
-        let before = ProgramPoint::before_op(ctx, op);
-        let after = ProgramPoint::at_block_end(ctx, op.deref(ctx).get_parent_block().unwrap());
-        leaders.leaders.snapshot(after, before);
-    }
-
-    for region in op.deref(ctx).regions() {
-        compute_region_leaders(ctx, region, solver, dom_info, insertions, leaders);
-    }
-
-    let avail_before = solver.lookup_state::<Available>(before).unwrap();
-    let avail_before = avail_before.deref();
-    let avail_after = solver.lookup_state::<Available>(after).unwrap();
-    let avail_after = avail_after.deref();
-    let new_values: SparseBitSet = avail_after
-        .value()
-        .unwrap()
-        .difference(avail_before.value().unwrap())
-        .into();
-
     for result in op.deref(ctx).results() {
         let value = number_of_value(solver, result).unwrap();
-        if new_values.contains(value as usize) {
+        if is_new(value) {
             leaders
                 .leaders
                 .insert(block_end, value, Leader::Material(result));
@@ -461,6 +423,82 @@ fn compute_op_leaders(
             leaders.constant_like.insert(value, op);
         }
     }
+}
+
+fn compute_op_leaders(
+    ctx: &Context,
+    op: Ptr<Operation>,
+    solver: &DataflowSolver,
+    dom_info: &mut DomInfo,
+    insertions: &IMap<ProgramPoint, SparseBitSet>,
+    running_avail: &mut SparseBitSet,
+    leaders: &mut Leaders,
+) {
+    let Some(block) = op.deref(ctx).get_parent_block() else {
+        return;
+    };
+
+    let before = ProgramPoint::before_op(ctx, op);
+    let after = ProgramPoint::after_op(ctx, op);
+    let block_end = ProgramPoint::at_block_end(ctx, block);
+
+    if let Some(insertions) = insertions.get(&before) {
+        let after = ProgramPoint::at_block_end(ctx, op.deref(ctx).get_parent_block().unwrap());
+        for insertion in insertions {
+            let value = insertion as u64;
+            leaders
+                .leaders
+                .insert(after, value, Leader::Insertion(before));
+        }
+        running_avail.unite(insertions);
+    }
+
+    if !is_segment_barrier(ctx, op) {
+        record_op_result_leaders(
+            ctx,
+            op,
+            block_end,
+            solver,
+            |value| {
+                let absent = !running_avail.contains(value as usize);
+                if absent {
+                    running_avail.insert(value as usize);
+                }
+                absent
+            },
+            leaders,
+        );
+        return;
+    }
+
+    // Region ops should snapshot the state before the region entry because it may be an insertion point
+    if op.impls::<dyn RegionBranchOpInterface>(ctx) {
+        let before = ProgramPoint::before_op(ctx, op);
+        let after = ProgramPoint::at_block_end(ctx, op.deref(ctx).get_parent_block().unwrap());
+        leaders.leaders.snapshot(after, before);
+    }
+
+    for region in op.deref(ctx).regions() {
+        compute_region_leaders(ctx, region, solver, dom_info, insertions, leaders);
+    }
+
+    let avail_before = solver.lookup_state::<Available>(before).unwrap();
+    let avail_before = avail_before.deref();
+    let avail_after = solver.lookup_state::<Available>(after).unwrap();
+    let avail_after = avail_after.deref();
+    let avail_after_set = avail_after.value().unwrap();
+    let new_values: SparseBitSet = avail_after_set
+        .difference(avail_before.value().unwrap())
+        .into();
+
+    record_op_result_leaders(
+        ctx,
+        op,
+        block_end,
+        solver,
+        |value| new_values.contains(value as usize),
+        leaders,
+    );
 
     for new_value in new_values.iter() {
         leaders.leaders.insert_absent(
@@ -469,6 +507,7 @@ fn compute_op_leaders(
             Leader::RegionArg(op, RegionSuccessor::AfterOp),
         );
     }
+    *running_avail = avail_after_set.clone();
 }
 
 fn compute_region_leaders(
@@ -512,9 +551,15 @@ fn compute_region_leaders(
                 .insert_absent(point, value, Leader::Material(arg));
         }
 
+        let mut running_avail = solver
+            .lookup_state::<Available>(start)
+            .unwrap()
+            .deref()
+            .value()
+            .unwrap()
+            .clone();
         // Available values not transferred from a dominator need a block arg
-        let available = solver.lookup_state::<Available>(start).unwrap();
-        for value in available.deref().value().unwrap().iter() {
+        for value in running_avail.iter() {
             let leader = match block.is_entry_block(ctx) {
                 true => Leader::RegionArg(parent, region.into()),
                 false => Leader::BlockArg(block),
@@ -523,7 +568,15 @@ fn compute_region_leaders(
         }
 
         for op in block.deref(ctx).iter(ctx) {
-            compute_op_leaders(ctx, op, solver, dom_info, insertions, leaders);
+            compute_op_leaders(
+                ctx,
+                op,
+                solver,
+                dom_info,
+                insertions,
+                &mut running_avail,
+                leaders,
+            );
         }
 
         if let Some(insertions) = insertions.get(&point) {
