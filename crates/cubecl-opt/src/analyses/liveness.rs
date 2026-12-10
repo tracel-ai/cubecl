@@ -1,13 +1,26 @@
+use alloc::{boxed::Box, vec::Vec};
 use cubecl_ir::{
+    dialect::OperationPtrExt,
     interfaces::aliasing::PointerExt,
     prelude::{AnalysisManager, Context, Operation, Ptr, Result, pass_name},
 };
 use hashbrown::HashMap;
-use pliron::{pass::Analysis, value::Value};
+use pliron::{
+    linked_list::ContainsLinkedList, opts::mem2reg::PromotableAllocationInterface, pass::Analysis,
+    utils::table::SmallSet, value::Value,
+};
+use smallvec::SmallVec;
 
-use crate::analyses::dataflow_solver::{
-    DataflowSolver, ProgramPoint, SolverConfig,
-    pointer_liveness::{LivenessLattice, PointerLivenessAnalysis},
+use crate::{
+    SparseBitSet,
+    analyses::{
+        LazyBitSet,
+        dataflow_solver::{
+            DataflowSolver, ProgramPoint, SolverConfig, SolverWorkItem,
+            dead_code::DeadCodeAnalysis,
+            pointer_liveness::{LivenessLattice, PointerLivenessAnalysis},
+        },
+    },
 };
 
 /// Shared memory liveness analysis and allocation
@@ -334,43 +347,362 @@ pub mod shared {
     }
 }
 
+const INLINE_SEGMENT_CAPACITY: usize = 4;
+
+#[derive(Default)]
+enum RootMembers {
+    #[default]
+    Empty,
+    Single(usize),
+    Merged(Box<SparseBitSet>),
+}
+
+impl RootMembers {
+    fn intersects(&self, live: &LazyBitSet) -> bool {
+        let Some(live) = live.as_set() else {
+            return false;
+        };
+        match self {
+            Self::Empty => false,
+            Self::Single(id) => live.contains(*id),
+            Self::Merged(members) => !live.intersection(&**members).is_empty(),
+        }
+    }
+
+    fn unite(&mut self, other: Self) {
+        match (core::mem::take(self), other) {
+            (Self::Empty, rhs) => *self = rhs,
+            (lhs, Self::Empty) => *self = lhs,
+            (Self::Single(a), Self::Single(b)) if a == b => *self = Self::Single(a),
+            (Self::Single(a), Self::Single(b)) => {
+                *self = Self::Merged(Box::new(bitset_of_two(a, b)))
+            }
+            (Self::Merged(set), Self::Single(id)) | (Self::Single(id), Self::Merged(set)) => {
+                *self = Self::Merged(insert_into(set, id))
+            }
+            (Self::Merged(lhs), Self::Merged(rhs)) => {
+                *self = Self::Merged(unite_bitsets(lhs, &rhs))
+            }
+        }
+    }
+}
+
+fn bitset_of_two(first: usize, second: usize) -> SparseBitSet {
+    let mut set = SparseBitSet::new();
+    set.insert(first);
+    set.insert(second);
+    set
+}
+
+fn insert_into(mut set: Box<SparseBitSet>, id: usize) -> Box<SparseBitSet> {
+    set.insert(id);
+    set
+}
+
+fn unite_bitsets(mut lhs: Box<SparseBitSet>, rhs: &SparseBitSet) -> Box<SparseBitSet> {
+    lhs.unite(rhs);
+    lhs
+}
+
+enum SegmentLastUses {
+    /// Inline `(segment_id, last_op_pos)` pairs for roots used in few segments: Keyed Usage.
+    Small(SmallVec<[(usize, u32); INLINE_SEGMENT_CAPACITY]>),
+    /// Map from segment id to last op position for roots used across many segments: Keyed Usage.
+    Large(HashMap<usize, u32>),
+}
+
+impl Default for SegmentLastUses {
+    fn default() -> Self {
+        Self::Small(SmallVec::new())
+    }
+}
+
+impl SegmentLastUses {
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(entries) => entries.len(),
+            Self::Large(map) => map.len(),
+        }
+    }
+
+    fn get(&self, seg_id: usize) -> Option<u32> {
+        match self {
+            Self::Small(entries) => entries
+                .iter()
+                .find_map(|&(id, pos)| (id == seg_id).then_some(pos)),
+            Self::Large(map) => map.get(&seg_id).copied(),
+        }
+    }
+
+    fn update_max(&mut self, seg_id: usize, pos: u32) {
+        match self {
+            Self::Small(_) => self.update_max_small(seg_id, pos),
+            Self::Large(map) => update_map_max(map, seg_id, pos),
+        }
+    }
+
+    fn update_max_small(&mut self, seg_id: usize, pos: u32) {
+        if let Self::Small(entries) = self {
+            if let Some((_, existing)) = entries.iter_mut().find(|(id, _)| *id == seg_id) {
+                *existing = (*existing).max(pos);
+                return;
+            }
+            let len = entries.len();
+            if len < INLINE_SEGMENT_CAPACITY {
+                entries.push((seg_id, pos));
+                return;
+            }
+            let mut map: HashMap<usize, u32> = HashMap::with_capacity(len + 1);
+            for &(id, p) in entries.iter() {
+                map.insert(id, p);
+            }
+            map.insert(seg_id, pos);
+            *self = Self::Large(map);
+        }
+    }
+
+    fn merge_max(&mut self, other: Self) {
+        match other {
+            Self::Small(entries) => {
+                for (seg_id, pos) in entries {
+                    self.update_max(seg_id, pos);
+                }
+            }
+            Self::Large(map) => {
+                for (seg_id, pos) in map {
+                    self.update_max(seg_id, pos);
+                }
+            }
+        }
+    }
+}
+
+fn update_map_max(map: &mut HashMap<usize, u32>, seg_id: usize, pos: u32) {
+    map.entry(seg_id)
+        .and_modify(|existing| *existing = (*existing).max(pos))
+        .or_insert(pos);
+}
+
+#[derive(Default)]
+struct RootClass {
+    members: RootMembers,
+    /// Last op position in each segment where any member of this class is used: Keyed Usage.
+    segment_last_uses: SegmentLastUses,
+}
+
+impl RootClass {
+    fn singleton(root_id: usize) -> Self {
+        Self {
+            members: RootMembers::Single(root_id),
+            segment_last_uses: SegmentLastUses::default(),
+        }
+    }
+
+    fn weight(&self) -> usize {
+        self.segment_last_uses.len()
+    }
+
+    fn last_use_in(&self, seg_id: usize) -> Option<u32> {
+        self.segment_last_uses.get(seg_id)
+    }
+
+    fn intersects(&self, live: &LazyBitSet) -> bool {
+        self.members.intersects(live)
+    }
+
+    fn absorb(&mut self, other: Self) {
+        self.members.unite(other.members);
+        self.segment_last_uses.merge_max(other.segment_last_uses);
+    }
+}
+
+/// Backward liveness of local promotable allocation root pointers.
+///
+/// # Guarantees
+///
+/// [`is_live_after`](Self::is_live_after) returns `true` whenever a reachable op after `op` may
+/// access `ptr`'s root allocation, and conservatively returns `true` for untracked pointers or
+/// unreachable blocks.
 pub struct PointerLiveness {
     root: Ptr<Operation>,
     solver: DataflowSolver,
+    /// Maps each promotable root value to its active class (`Some`), or `None` once all its uses
+    /// have been merged into another root: Keyed Usage.
+    root_classes: HashMap<Value, Option<usize>>,
+    /// Original promotable root value indexed by dense solver root id: Position Usage.
+    root_values: Vec<Value>,
+    /// Per-class liveness metadata indexed by class id: Position Usage.
+    classes: Vec<RootClass>,
+    has_roots: bool,
 }
 
 impl PointerLiveness {
+    /// Returns whether `ptr`'s root allocation is live immediately after `op`.
     pub fn is_live_after(&self, ctx: &Context, op: Ptr<Operation>, ptr: Value) -> bool {
+        if !self.has_roots {
+            return true;
+        }
+        let Some(&class_slot) = self.root_classes.get(&ptr.get_root_ptr(ctx)) else {
+            return true;
+        };
+        let Some(class_id) = class_slot else {
+            return false;
+        };
+        let class = &self.classes[class_id];
         let analysis = self
             .solver
             .get_analysis::<PointerLivenessAnalysis>()
-            .unwrap();
-        let Some(&root_id) = analysis.roots.get(&ptr.get_root_ptr(ctx)) else {
+            .expect("PointerLivenessAnalysis should be loaded");
+        let index = analysis.segment_index.borrow();
+
+        let exit_point = match index.op_positions.get(&op) {
+            Some(&(seg_id, pos)) => {
+                let seg = &index.segments[seg_id];
+                if seg.last_unknown.is_some_and(|last| last > pos)
+                    || class.last_use_in(seg_id).is_some_and(|last| last > pos)
+                {
+                    return true;
+                }
+                seg.end
+            }
+            None => ProgramPoint::after_op(ctx, op),
+        };
+        drop(index);
+
+        let Some(liveness) = self.solver.lookup_state::<LivenessLattice>(exit_point) else {
             return true;
         };
-        let point = ProgramPoint::after_op(ctx, op);
-        let Some(liveness) = self.solver.lookup_state::<LivenessLattice>(point) else {
-            return true;
-        };
-        liveness.deref().value().contains(root_id)
+        class.intersects(&liveness.deref().value().0)
     }
 
+    /// Updates liveness in constant amortized time after replacing all uses of `replaced` with
+    /// `replacement`.
+    ///
+    /// # Assumptions
+    ///
+    /// Every use of `replaced` in the analyzed IR has been replaced with `replacement`, and no
+    /// operations were inserted, moved, or erased since this analysis was computed.
+    ///
+    /// # Guarantees
+    ///
+    /// Subsequent [`is_live_after`](Self::is_live_after) queries for `replacement` include all
+    /// uses formerly attributed to `replaced`.
+    pub fn merge_replaced_root(&mut self, ctx: &Context, replaced: Value, replacement: Value) {
+        if !self.has_roots {
+            return;
+        }
+        let replaced_root = replaced.get_root_ptr(ctx);
+        let replacement_root = replacement.get_root_ptr(ctx);
+        if replaced_root == replacement_root {
+            return;
+        }
+        let Some(replaced_slot) = self.root_classes.get(&replaced_root).copied() else {
+            self.root_classes.remove(&replacement_root);
+            return;
+        };
+        let Some(replaced_class) = replaced_slot else {
+            return;
+        };
+        let Some(replacement_slot) = self.root_classes.get(&replacement_root).copied() else {
+            self.root_classes.insert(replaced_root, None);
+            return;
+        };
+        let Some(replacement_class) = replacement_slot else {
+            self.root_classes
+                .insert(replacement_root, Some(replaced_class));
+            self.root_classes.insert(replaced_root, None);
+            return;
+        };
+        if replaced_class == replacement_class {
+            self.root_classes.insert(replaced_root, None);
+            return;
+        }
+
+        let (winner, loser) = match self.classes[replacement_class].weight()
+            >= self.classes[replaced_class].weight()
+        {
+            true => (replacement_class, replaced_class),
+            false => (replaced_class, replacement_class),
+        };
+        let loser_class = core::mem::take(&mut self.classes[loser]);
+        self.classes[winner].absorb(loser_class);
+        self.root_classes.insert(replacement_root, Some(winner));
+        self.root_classes.insert(replaced_root, None);
+    }
+
+    /// Recomputes liveness incrementally for segments and barrier operations containing
+    /// `changed_ops`.
     pub fn update_in_place(
         &mut self,
         ctx: &Context,
         changed_ops: impl IntoIterator<Item = Ptr<Operation>>,
     ) {
-        let analysis = self.solver.analysis_id::<PointerLivenessAnalysis>();
+        if !self.has_roots {
+            return;
+        }
+        let analysis_id = self.solver.analysis_id::<PointerLivenessAnalysis>();
+        let mut dirty_segments = SmallSet::<usize, 8>::new();
+        let mut work_items = Vec::<SolverWorkItem>::new();
+
+        {
+            let analysis = self
+                .solver
+                .get_analysis::<PointerLivenessAnalysis>()
+                .expect("PointerLivenessAnalysis should be loaded");
+            let index = analysis.segment_index.borrow();
+            for op in changed_ops {
+                match index.op_positions.get(&op) {
+                    Some(&(seg_id, _)) => {
+                        dirty_segments.insert(seg_id);
+                    }
+                    None => work_items.push((ProgramPoint::before_op(ctx, op), analysis_id)),
+                }
+            }
+        }
+
+        for seg_id in dirty_segments {
+            let (start, updated) = {
+                let analysis = self
+                    .solver
+                    .get_analysis::<PointerLivenessAnalysis>()
+                    .expect("PointerLivenessAnalysis should be loaded");
+                analysis.refresh_segment(ctx, seg_id)
+            };
+            for (root_id, pos) in updated {
+                if let Some(class_id) = self
+                    .root_classes
+                    .get(&self.root_values[root_id])
+                    .copied()
+                    .flatten()
+                {
+                    self.classes[class_id]
+                        .segment_last_uses
+                        .update_max(seg_id, pos);
+                }
+            }
+            work_items.push((start, analysis_id));
+        }
+
         self.solver
-            .recompute_from_program_points(
-                ctx,
-                self.root,
-                changed_ops
-                    .into_iter()
-                    .map(|op| (ProgramPoint::after_op(ctx, op), analysis)),
-            )
-            .expect("Failed to recompute");
+            .recompute_from_program_points(ctx, self.root, work_items)
+            .expect("PointerLiveness recomputation should succeed");
     }
+}
+
+fn has_promotable_alloc(ctx: &Context, op: Ptr<Operation>) -> bool {
+    if op.impls::<dyn PromotableAllocationInterface>(ctx) {
+        return true;
+    }
+    for region in op.deref(ctx).regions() {
+        for block in region.deref(ctx).iter(ctx) {
+            for child in block.deref(ctx).iter(ctx) {
+                if has_promotable_alloc(ctx, child) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[pass_name]
@@ -380,9 +712,58 @@ impl Analysis for PointerLiveness {
         Self: Sized,
     {
         let mut solver = DataflowSolver::new(SolverConfig::default());
-        solver.load(PointerLivenessAnalysis::default());
-        solver.initialize_and_run(ctx, op)?;
+        if !has_promotable_alloc(ctx, op) {
+            return Ok(Self {
+                root: op,
+                solver,
+                root_classes: HashMap::new(),
+                root_values: Vec::new(),
+                classes: Vec::new(),
+                has_roots: false,
+            });
+        }
 
-        Ok(Self { root: op, solver })
+        solver.load(DeadCodeAnalysis::default());
+        solver.initialize_and_run(ctx, op)?;
+        solver.load(PointerLivenessAnalysis::default());
+        solver.initialize_filtered_and_run(ctx, op, |analysis| {
+            analysis.is::<PointerLivenessAnalysis>()
+        })?;
+
+        let (root_classes, root_values, classes) = {
+            let analysis = solver
+                .get_analysis::<PointerLivenessAnalysis>()
+                .expect("PointerLivenessAnalysis should be loaded");
+            let root_count = analysis.roots.len();
+            let mut root_classes = HashMap::with_capacity(root_count);
+            let mut root_values = Vec::new();
+            let mut classes = (0..root_count)
+                .map(RootClass::singleton)
+                .collect::<Vec<_>>();
+            let mut ordered = Vec::with_capacity(root_count);
+            for (&val, &root_id) in &analysis.roots {
+                root_classes.insert(val, Some(root_id));
+                ordered.push((root_id, val));
+            }
+            ordered.sort_unstable_by_key(|&(root_id, _)| root_id);
+            root_values.extend(ordered.into_iter().map(|(_, val)| val));
+
+            let mut index = analysis.segment_index.borrow_mut();
+            for (seg_id, seg) in index.segments.iter_mut().enumerate() {
+                for (root_id, pos) in seg.last_uses.drain() {
+                    classes[root_id].segment_last_uses.update_max(seg_id, pos);
+                }
+            }
+            (root_classes, root_values, classes)
+        };
+
+        Ok(Self {
+            root: op,
+            solver,
+            root_classes,
+            root_values,
+            classes,
+            has_roots: true,
+        })
     }
 }

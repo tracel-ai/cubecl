@@ -28,7 +28,6 @@ use pliron::{
 use crate::analyses::{
     alias_analysis::{self, AliasAnalysisStack, AliasResult},
     liveness::PointerLiveness,
-    slices::get_value_transitive_users,
 };
 
 /// Eliminates moves between stack variables. A move requires the following:
@@ -88,9 +87,8 @@ impl Pass for RemoveStackMoves {
                             return;
                         }
                     }
-                    let affected = get_value_transitive_users(ctx, to);
                     to.replace_all_uses_with(ctx, &from);
-                    liveness.update_in_place(ctx, affected);
+                    liveness.merge_replaced_root(ctx, to, from);
                     to_erase.push(op);
                 }
             },
@@ -155,6 +153,7 @@ fn is_from_promotable_alloc(ctx: &Context, ptr: Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyses::slices::get_value_transitive_users;
     use pliron::{
         irfmt::parsers::spaced, linked_list::ContainsLinkedList, operation::verify_operation,
         parsable::parse_from_str, pass::Analysis, result::ExpectOk,
