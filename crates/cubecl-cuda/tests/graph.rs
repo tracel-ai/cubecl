@@ -67,6 +67,15 @@ fn cuda_graph_capture_replay() {
     assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
 }
 
+/// Capturing a window that enqueues no device work seals and replays as a no-op
+/// without querying `cuGraphGetNodes` with an empty buffer or instantiating an
+/// empty driver executable.
+#[test]
+fn cuda_graph_empty_capture_replay() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    capture_status::an_empty_capture_seals_and_replays::<CudaRuntime>();
+}
+
 /// A capture window that has to grow the memory pool must be REJECTED, not handed back.
 ///
 /// The server rejects storage growth while recording, so every replay uses buffers

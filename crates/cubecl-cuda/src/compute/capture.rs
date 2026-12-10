@@ -13,15 +13,19 @@ use cubecl_server::command::GraphDriver;
 use cubecl_server::server::ServerError;
 use cudarc::driver::sys::{CUgraph, CUgraphExec, CUgraphNode, CUresult, CUstream};
 
-/// An instantiated CUDA executable graph, destroyed on drop.
-pub struct Executable(CUgraphExec);
+/// An instantiated CUDA executable graph, destroyed on drop, or a no-op for an
+/// empty recording that enqueued no device work.
+pub struct Executable(Option<CUgraphExec>);
 
 impl Drop for Executable {
     fn drop(&mut self) {
+        let Some(exec) = self.0 else {
+            return;
+        };
         // SAFETY: produced by `cuGraphInstantiateWithFlags` and destroyed
         // exactly once here; the handle is never copied out.
         unsafe {
-            cudarc::driver::sys::cuGraphExecDestroy(self.0);
+            cudarc::driver::sys::cuGraphExecDestroy(exec);
         }
     }
 }
@@ -54,9 +58,12 @@ impl GraphDriver for Cuda {
     }
 
     fn upload(exec: &Executable, stream: &mut Stream) {
+        let Some(exec) = exec.0 else {
+            return;
+        };
         // SAFETY: `exec` was instantiated above and `sys` is this stream; the
         // upload is enqueued stream-ordered.
-        let uploaded = unsafe { cudarc::driver::sys::cuGraphUpload(exec.0, stream.sys) };
+        let uploaded = unsafe { cudarc::driver::sys::cuGraphUpload(exec, stream.sys) };
         if let Err(err) = checked("cuGraphUpload", uploaded) {
             log::warn!(
                 "Pre-uploading the captured graph failed; \
@@ -66,9 +73,12 @@ impl GraphDriver for Cuda {
     }
 
     fn replay(exec: &Executable, stream: &mut Stream) -> Result<(), ServerError> {
+        let Some(exec) = exec.0 else {
+            return Ok(());
+        };
         // SAFETY: `exec` is a valid instantiated graph; launching it on the
         // stream re-runs the recorded sequence.
-        let status = unsafe { cudarc::driver::sys::cuGraphLaunch(exec.0, stream.sys) };
+        let status = unsafe { cudarc::driver::sys::cuGraphLaunch(exec, stream.sys) };
         checked("cuGraphLaunch", status)
     }
 }
@@ -105,7 +115,15 @@ unsafe fn instantiate_recording(
             cudarc::driver::sys::cuGraphDestroy(graph);
             return Err(doomed);
         }
-        let alloc_nodes = count_memory_nodes(graph);
+        let Some(num_nodes) = graph_node_count(graph) else {
+            // Driver failed to report node count; skip memory-node inspection and instantiate.
+            return instantiate_graph(graph);
+        };
+        if num_nodes == 0 {
+            cudarc::driver::sys::cuGraphDestroy(graph);
+            return Ok(Executable(None));
+        }
+        let alloc_nodes = count_memory_nodes(graph, num_nodes);
         if alloc_nodes > 0 {
             cudarc::driver::sys::cuGraphDestroy(graph);
             return Err(ServerError::graph_state(format!(
@@ -114,28 +132,33 @@ unsafe fn instantiate_recording(
                  pages held before the capture should have served this allocation)"
             )));
         }
+        instantiate_graph(graph)
+    }
+}
+
+/// Instantiate `graph` into an executable and destroy the intermediate graph handle.
+///
+/// # Safety
+///
+/// `graph` must be a valid, not-yet-destroyed `CUgraph`.
+unsafe fn instantiate_graph(graph: CUgraph) -> Result<Executable, ServerError> {
+    unsafe {
         let mut exec: CUgraphExec = std::ptr::null_mut();
         let instantiated = checked(
             "cuGraphInstantiateWithFlags",
             cudarc::driver::sys::cuGraphInstantiateWithFlags(&mut exec, graph, 0),
         );
         cudarc::driver::sys::cuGraphDestroy(graph);
-        instantiated.map(|_| Executable(exec))
+        instantiated.map(|_| Executable(Some(exec)))
     }
 }
 
-/// Count the memory-allocation/free nodes recorded in `graph`.
-///
-/// A captured graph is only replayable if it owns no memory nodes: CUDA
-/// refuses to relaunch a graph whose allocation nodes have not been freed.
-/// Every allocation the capture window needs must therefore be served by the
-/// pages warmed before it. The server refuses to allocate while recording, so
-/// a memory node here means something went around it.
+/// Count the top-level nodes recorded in `graph`, or `None` if the driver rejects the query.
 ///
 /// # Safety
 ///
 /// `graph` must be a valid, not-yet-destroyed `CUgraph`.
-unsafe fn count_memory_nodes(graph: CUgraph) -> usize {
+unsafe fn graph_node_count(graph: CUgraph) -> Option<usize> {
     let mut num_nodes: usize = 0;
     // SAFETY: `graph` is a valid `CUgraph` per this function's contract. A null
     // node array asks the driver for the node count only, written to
@@ -145,12 +168,27 @@ unsafe fn count_memory_nodes(graph: CUgraph) -> usize {
     };
     if let Err(err) = checked("cuGraphGetNodes", counted) {
         log::warn!("{err} while counting the graph's nodes; skipping the memory-node check");
-        return 0;
+        return None;
     }
+    Some(num_nodes)
+}
+
+/// Count the top-level memory-allocation/free nodes recorded in `graph`.
+///
+/// A captured graph is only replayable if it owns no memory nodes: CUDA
+/// refuses to relaunch a graph whose allocation nodes have not been freed.
+/// Every allocation the capture window needs must therefore be served by the
+/// pages warmed before it. The server refuses to allocate while recording, so
+/// a memory node here means something went around it.
+///
+/// # Safety
+///
+/// `graph` must be a valid, not-yet-destroyed `CUgraph` containing `num_nodes > 0` nodes.
+unsafe fn count_memory_nodes(graph: CUgraph, num_nodes: usize) -> usize {
     let mut nodes: Vec<CUgraphNode> = vec![std::ptr::null_mut(); num_nodes];
     let mut num_read = num_nodes;
     // SAFETY: `graph` is valid per this function's contract, and `nodes` has
-    // room for `num_read` entries — the count the call above reported.
+    // room for `num_read` entries — the node count passed in by the caller.
     let read =
         unsafe { cudarc::driver::sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &mut num_read) };
     if let Err(err) = checked("cuGraphGetNodes", read) {
