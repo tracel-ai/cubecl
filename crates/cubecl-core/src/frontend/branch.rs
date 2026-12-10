@@ -884,7 +884,7 @@ impl WhileBuilder {
         } = self;
 
         let body = while_op.after_block(scope.ctx());
-        let body = scope.loop_child(OpInserter::new_at_block_start(body));
+        let body = scope.loop_child(OpInserter::new_at_block_end(body));
         block(&body);
         body.terminate_yield();
 
@@ -928,11 +928,7 @@ pub(crate) fn register_range_loop<I: Int>(scope: &Scope, for_op: &RangeLoopOp, b
         may_return,
         may_break,
         may_continue,
-        inv_terminate_flag,
-        inv_return_flag,
-        inv_break_flag,
-        inv_continue_flag: _,
-        return_value: _,
+        ..
     } = body.expand_state().clone();
     if !may_break && !may_return && !may_terminate {
         body.terminate_yield();
@@ -978,23 +974,23 @@ pub(crate) fn register_range_loop<I: Int>(scope: &Scope, for_op: &RangeLoopOp, b
 
     let mut cond = I::__expand_native_lt(&cond_scope, iter_var, end.into());
     if may_break {
-        let inv_break_flag = inv_break_flag
+        let inv_break_flag = body
+            .break_flag()
             .expect("loop should have break flag")
-            .get_or_init(scope.ctx_mut())
             .into();
         cond = binary_expand(&cond_scope, cond, inv_break_flag, BoolAndOp::new);
     }
     if may_return {
-        let inv_return_flag = inv_return_flag
+        let inv_return_flag = body
+            .return_flag()
             .expect("scope should have return flag")
-            .get_or_init(scope.ctx_mut())
             .into();
         cond = binary_expand(&cond_scope, cond, inv_return_flag, BoolAndOp::new);
     }
     if may_terminate {
-        let inv_terminate_flag = inv_terminate_flag
+        let inv_terminate_flag = body
+            .terminate_flag()
             .expect("scope should have terminate flag")
-            .get_or_init(scope.ctx_mut())
             .into();
         cond = binary_expand(&cond_scope, cond, inv_terminate_flag, BoolAndOp::new);
     }

@@ -220,7 +220,7 @@ pub fn compute_pruned_insertion_points(
 
 /// Returns the available value numbers at `point`, reconstructing them from the enclosing
 /// straight-line segment's start boundary when `point` lies inside a segment.
-pub fn available_at_point(
+fn available_at_point(
     solver: &DataflowSolver,
     ctx: &Context,
     point: ProgramPoint,
@@ -309,8 +309,22 @@ pub(crate) struct SegmentSummary {
     pub killed: LazyBitSet,
 }
 
+impl SegmentSummary {
+    /// Applies `(after \ killed) ∪ generated` to `after`.
+    pub(crate) fn apply(&self, after: &SparseBitSet) -> SparseBitSet {
+        let mut out: SparseBitSet = match self.killed.as_set() {
+            Some(killed) => after.difference(killed).into(),
+            None => after.clone(),
+        };
+        if let Some(generated) = self.generated.as_set() {
+            out.unite(generated);
+        }
+        out
+    }
+}
+
 /// Union of all value numbers computed by straight-line operations in `[start, end)`.
-pub(crate) fn segment_computed_values(
+fn segment_computed_values(
     solver: &DataflowSolver,
     ctx: &Context,
     start: ProgramPoint,
@@ -751,7 +765,9 @@ impl AnticipatedBackwards {
             segment_summaries: Default::default(),
         })
     }
+}
 
+impl AnticipatedBackwards {
     fn compute_segment_summary(
         &self,
         solver: &DataflowSolver,
@@ -864,15 +880,7 @@ impl DenseBackwardDataflowAnalysis for AnticipatedBackwards {
             let computed = this.compute_segment_summary(solver, ctx, start, end)?;
             summaries.insert(start, computed);
         }
-        let summary = &summaries[&start];
-
-        let mut before_set: SparseBitSet = match summary.killed.as_set() {
-            Some(killed) => after.difference(killed).into(),
-            None => after.clone(),
-        };
-        if let Some(generated) = summary.generated.as_set() {
-            before_set.unite(generated);
-        }
+        let before_set = summaries[&start].apply(after);
         drop(summaries);
         let _ = after;
 

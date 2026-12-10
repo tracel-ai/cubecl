@@ -31,6 +31,7 @@ use pliron::{
     dict_key,
     identifier::Identifier,
     irbuild::inserter::{IRInserter, Inserter, OpInsertionPoint},
+    linked_list::ContainsLinkedList,
     op::Op,
     operation::Operation,
     printable::Printable,
@@ -144,9 +145,7 @@ impl ControlFlag {
         }))
     }
 
-    /// Returns the flag's local variable pointer, inserting its declaration at the start of its
-    /// owning block on first use.
-    pub fn get_or_init(&self, ctx: &mut Context) -> Value {
+    fn get_or_init(&self, ctx: &mut Context) -> Value {
         if let Some(value) = self.0.value.get() {
             return value;
         }
@@ -154,6 +153,18 @@ impl ControlFlag {
         let value = init_bool_flag(ctx, &mut inserter, self.0.name);
         self.0.value.set(Some(value));
         value
+    }
+}
+
+/// Anchors an `AtBlockStart` cursor to a stable position (`BeforeOperation(head)` or `AtBlockEnd`)
+/// so lazy [`ControlFlag`] declarations inserted at the front of the block always dominate
+/// subsequent operations emitted through `inserter`.
+fn normalize_block_start(ctx: &Context, inserter: &mut dyn Inserter) {
+    if let OpInsertionPoint::AtBlockStart(block) = inserter.get_insertion_point() {
+        match block.deref(ctx).get_head() {
+            Some(first) => inserter.set_insertion_point_before_operation(first),
+            None => inserter.set_insertion_point_to_block_end(block),
+        }
     }
 }
 
@@ -675,24 +686,44 @@ impl Scope {
     }
 
     /// Materializes and returns the active terminate flag, if this scope can terminate.
+    ///
+    /// # Guarantees
+    ///
+    /// Declares `inv_terminate_flag` at the start of its owning block at most once and returns the
+    /// same local pointer on every subsequent call.
     pub fn terminate_flag(&self) -> Option<Value> {
         let flag = self.expand_state().inv_terminate_flag.clone()?;
         Some(flag.get_or_init(self.ctx_mut()))
     }
 
     /// Materializes and returns the active early-return flag, if this scope has one.
+    ///
+    /// # Guarantees
+    ///
+    /// Declares `inv_return_flag` at the start of its owning block at most once and returns the
+    /// same local pointer on every subsequent call.
     pub fn return_flag(&self) -> Option<Value> {
         let flag = self.expand_state().inv_return_flag.clone()?;
         Some(flag.get_or_init(self.ctx_mut()))
     }
 
     /// Materializes and returns the active loop break flag, if this scope is inside a loop.
+    ///
+    /// # Guarantees
+    ///
+    /// Declares `inv_break_flag` at the start of its owning block at most once and returns the
+    /// same local pointer on every subsequent call.
     pub fn break_flag(&self) -> Option<Value> {
         let flag = self.expand_state().inv_break_flag.clone()?;
         Some(flag.get_or_init(self.ctx_mut()))
     }
 
     /// Materializes and returns the active loop continue flag, if this scope is inside a loop.
+    ///
+    /// # Guarantees
+    ///
+    /// Declares `inv_continue_flag` at the start of its owning block at most once and returns the
+    /// same local pointer on every subsequent call.
     pub fn continue_flag(&self) -> Option<Value> {
         let flag = self.expand_state().inv_continue_flag.clone()?;
         Some(flag.get_or_init(self.ctx_mut()))
@@ -744,10 +775,10 @@ impl Scope {
         let predication = IfOp::new(ctx, cond);
         let then_block = predication.then_block(ctx);
         let else_block = predication.else_block(ctx);
-        let yield_ = YieldOp::new(ctx).get_operation();
-        yield_.insert_at_back(then_block, ctx);
-        let yield_ = YieldOp::new(ctx).get_operation();
-        yield_.insert_at_back(else_block, ctx);
+        let then_yield = YieldOp::new(ctx).get_operation();
+        then_yield.insert_at_back(then_block, ctx);
+        let else_yield = YieldOp::new(ctx).get_operation();
+        else_yield.insert_at_back(else_block, ctx);
         self.register(&predication);
         // The insertion cursor can sit inside a block that already ends with a
         // terminator — e.g. the then-block of an earlier predication, whose
@@ -756,7 +787,7 @@ impl Scope {
         // fails module verification. Only terminate the block if it isn't yet.
         self.terminate_yield();
         self.inserter()
-            .set_insertion_point_to_block_start(then_block);
+            .set_insertion_point_before_operation(then_yield);
     }
 
     /// Add a value to the global arena so we can create a kernel-wide reference to it.
@@ -842,7 +873,8 @@ impl Scope {
     }
 
     /// Create an empty child scope for branching ops that don't need new flags, i.e. if/else.
-    pub fn branch_child(&self, inserter: impl Inserter + 'static) -> Self {
+    pub fn branch_child(&self, mut inserter: impl Inserter + 'static) -> Self {
+        normalize_block_start(self.ctx(), &mut inserter);
         Self {
             ctx: self.ctx.clone(),
             inserter: InserterHandle::owned(inserter),
@@ -860,8 +892,14 @@ impl Scope {
         }
     }
 
-    /// Create a child scope with a new break condition.
-    pub fn loop_child(&self, inserter: impl Inserter + 'static) -> Self {
+    /// Create a child scope with lazy break and continue flags.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either `self` or `inserter` has no insertion block.
+    pub fn loop_child(&self, mut inserter: impl Inserter + 'static) -> Self {
+        normalize_block_start(self.ctx(), self.inserter());
+        normalize_block_start(self.ctx(), &mut inserter);
         let parent_block = self
             .inserter()
             .get_insertion_block(self.ctx())
@@ -889,8 +927,13 @@ impl Scope {
         }
     }
 
-    /// Create a child scope with a new break condition.
+    /// Create a child scope for an unrolled loop with lazy break and continue flags.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` has no insertion block.
     pub fn unrolled_loop_child(&self) -> Self {
+        normalize_block_start(self.ctx(), self.inserter());
         let parent_block = self
             .inserter()
             .get_insertion_block(self.ctx())
@@ -916,12 +959,18 @@ impl Scope {
         }
     }
 
-    /// Create a child that's at the root of a new inlined function and sets up a new early return flag.
+    /// Create a child at the root of an inlined function with a lazy early-return flag.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `inserter` has no insertion block.
     pub fn inlined_func_child(
         &self,
-        inserter: impl Inserter + 'static,
+        mut inserter: impl Inserter + 'static,
         return_value: Option<Value>,
     ) -> Self {
+        normalize_block_start(self.ctx(), self.inserter());
+        normalize_block_start(self.ctx(), &mut inserter);
         let block = inserter
             .get_insertion_block(self.ctx())
             .expect("inlined function should have an insertion block");
@@ -944,10 +993,15 @@ impl Scope {
         }
     }
 
-    /// Create a child that's at the root of a new non-inlined function.
-    /// `terminate!()` won't work for now so if non-inlined functions are ever made user accessible
-    /// we need to deal with that.
-    pub fn func_child(&self, inserter: impl Inserter + 'static) -> Self {
+    /// Create a child at the root of a non-inlined function with a lazy terminate flag.
+    ///
+    /// `terminate!()` is not yet supported across non-inlined functions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `inserter` has no insertion block.
+    pub fn func_child(&self, mut inserter: impl Inserter + 'static) -> Self {
+        normalize_block_start(self.ctx(), &mut inserter);
         let block = inserter
             .get_insertion_block(self.ctx())
             .expect("function should have an insertion block");
@@ -1167,7 +1221,6 @@ impl Drop for SizeDefinition<'_> {
 mod tests {
     use super::*;
     use crate::settings::{Dim3, ExecutionMode};
-    use pliron::linked_list::ContainsLinkedList;
 
     #[test]
     fn unrolled_loop_child_emits_no_flags_until_used() {
@@ -1182,5 +1235,46 @@ mod tests {
         let second = child.break_flag().expect("loop should reuse break flag");
         assert_eq!(first, second);
         assert_eq!(entry.deref(scope.ctx()).iter(scope.ctx()).count(), 1);
+    }
+
+    #[test]
+    fn lazy_flag_dominates_ops_inserted_from_block_start() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let entry = scope.state().entry_func.get_entry_block(scope.ctx());
+        let child = scope.loop_child(OpInserter::new_at_block_start(entry));
+        let flag = child
+            .continue_flag()
+            .expect("loop should have continue flag");
+        let val = child.const_bool(false);
+        child.register(&StoreOp::new(child.ctx_mut(), flag, val));
+        child.terminate_yield();
+
+        pliron::operation::verify_operation(scope.state().entry_func.get_operation(), scope.ctx())
+            .expect("lazy flag declaration should dominate store in block");
+    }
+
+    #[test]
+    fn lazy_flag_dominates_after_predication_at_block_start() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let outer = scope.unrolled_loop_child();
+        let outer_flag = outer
+            .break_flag()
+            .expect("outer loop should have break flag");
+        outer.predicate_on_flag(outer_flag);
+
+        let inner = outer.unrolled_loop_child();
+        let inner_flag = inner
+            .break_flag()
+            .expect("inner loop should have break flag");
+        let val = inner.const_bool(false);
+        inner.register(&StoreOp::new(inner.ctx_mut(), inner_flag, val));
+        scope.terminate_yield();
+
+        pliron::operation::verify_operation(scope.state().entry_func.get_operation(), scope.ctx())
+            .expect("inner lazy flag declaration should dominate store after predication");
     }
 }

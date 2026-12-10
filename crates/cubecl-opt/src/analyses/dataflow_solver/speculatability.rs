@@ -61,7 +61,9 @@ impl SpeculatableBackward {
             segment_summaries: Default::default(),
         })
     }
+}
 
+impl SpeculatableBackward {
     fn compute_segment_summary(
         &self,
         solver: &DataflowSolver,
@@ -167,13 +169,8 @@ impl DenseBackwardDataflowAnalysis for SpeculatableBackward {
             .entry(start)
             .or_insert_with(|| this.compute_segment_summary(solver, ctx, start, end));
 
-        let mut before_set = after.deref().value().0.to_set();
-        if let Some(killed) = summary.killed.as_set() {
-            before_set = before_set.difference(killed).into();
-        }
-        if let Some(generated) = summary.generated.as_set() {
-            before_set.unite(generated);
-        }
+        let after_set = after.deref().value().0.to_set();
+        let before_set = summary.apply(&after_set);
         drop(summaries);
 
         solver.update_state(ctx, &before, |before| {
