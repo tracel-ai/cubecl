@@ -9,7 +9,7 @@ use crate::compute::modules::HipCompiledKernel;
 use crate::compute::status::checked;
 use crate::compute::storage::cpu::PinnedMemoryStorage;
 use crate::compute::storage::gpu::GpuStorage;
-use crate::compute::stream::{HipStreamBackend, Stream};
+use crate::compute::stream::{HipEventStreamSyncer, Stream};
 use cubecl_common::bytes::Bytes;
 use cubecl_hip_sys::{
     hipMemcpyKind_hipMemcpyDeviceToHost, hipMemcpyKind_hipMemcpyHostToDevice, ihipStream_t,
@@ -29,7 +29,11 @@ impl DeviceStream for Stream {
     type HostStorage = PinnedMemoryStorage;
     type Signal = *mut ihipStream_t;
 
-    fn device_memory(&mut self) -> &mut MemoryManagement<GpuStorage> {
+    fn device_memory(&self) -> &MemoryManagement<GpuStorage> {
+        &self.memory_management_gpu
+    }
+
+    fn device_memory_mut(&mut self) -> &mut MemoryManagement<GpuStorage> {
         &mut self.memory_management_gpu
     }
 
@@ -41,11 +45,19 @@ impl DeviceStream for Stream {
         &mut self.drop_queue
     }
 
-    fn capturing(&mut self) -> &mut StreamCapture {
+    fn capturing(&self) -> &StreamCapture {
+        &self.capturing
+    }
+
+    fn capturing_mut(&mut self) -> &mut StreamCapture {
         &mut self.capturing
     }
 
-    fn info_memory(&mut self) -> &mut InfoMemory<GpuStorage> {
+    fn info_memory(&self) -> &InfoMemory<GpuStorage> {
+        &self.info_memory
+    }
+
+    fn info_memory_mut(&mut self) -> &mut InfoMemory<GpuStorage> {
         &mut self.info_memory
     }
 
@@ -62,7 +74,7 @@ impl DeviceStream for Stream {
 pub struct Hip;
 
 impl Driver for Hip {
-    type Backend = HipStreamBackend;
+    type Backend = HipEventStreamSyncer;
     type Stream = Stream;
     type Context = HipContext;
     type LaunchArgs = [GpuResource];

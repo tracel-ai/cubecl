@@ -10,9 +10,8 @@ use cubecl_llvm::PlironEngine;
 use cubecl_server::{
     logging::ServerLogger,
     memory_management::ErrorGraph,
-    server::ServerError,
     storage::{BytesResource, ManagedResource},
-    stream::{StreamFactory, scheduler::SchedulerStreamBackend},
+    stream::TaskEnqueuer,
 };
 use std::sync::Arc;
 
@@ -86,35 +85,34 @@ pub struct BindingsResource {
 
 /// Represents a cpu backend for scheduling tasks on streams.
 #[derive(Debug)]
-pub struct ScheduledCpuBackend {
-    /// Factory for creating cpu streams.
-    factory: CpuStreamFactory,
+pub struct CpuTaskEnqueuer {
+    /// Creates the backend's streams.
+    creator: CpuStreamCreator,
 }
 
-/// Factory for creating cpu streams with specific configurations.
+/// Creates CPU streams with the device's configuration. Never fails.
 #[derive(Debug)]
-pub struct CpuStreamFactory {
+struct CpuStreamCreator {
     memory_properties: MemoryDeviceProperties,
     memory_config: MemoryConfiguration,
     logger: Arc<ServerLogger>,
     captures: DeviceCaptures,
 }
 
-impl StreamFactory for CpuStreamFactory {
-    type Stream = CpuStream;
-
-    fn create(&mut self) -> Result<Self::Stream, ServerError> {
-        Ok(CpuStream::new(
+impl CpuStreamCreator {
+    /// A new stream.
+    fn create(&mut self) -> CpuStream {
+        CpuStream::new(
             self.memory_properties.clone(),
             self.memory_config.clone(),
             self.logger.clone(),
             &self.captures,
-        ))
+        )
     }
 }
 
-impl ScheduledCpuBackend {
-    /// Creates a new [`ScheduledCpuBackend`] with the given configurations.
+impl CpuTaskEnqueuer {
+    /// Creates a new [`CpuTaskEnqueuer`] with the given configurations.
     pub fn new(
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
@@ -122,7 +120,7 @@ impl ScheduledCpuBackend {
         captures: DeviceCaptures,
     ) -> Self {
         Self {
-            factory: CpuStreamFactory {
+            creator: CpuStreamCreator {
                 memory_properties,
                 memory_config,
                 logger,
@@ -132,21 +130,20 @@ impl ScheduledCpuBackend {
     }
 }
 
-impl SchedulerStreamBackend for ScheduledCpuBackend {
+impl TaskEnqueuer for CpuTaskEnqueuer {
     type Task = ScheduleTask;
     type Stream = CpuStream;
-    type Factory = CpuStreamFactory;
 
     fn enqueue(task: Self::Task, stream: &mut Self::Stream, failures: &mut ErrorGraph) {
         stream.enqueue_task(task, failures);
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) {
+    fn flush(stream: &mut Self::Stream) {
         stream.submit();
     }
 
-    fn factory(&mut self) -> &mut Self::Factory {
-        &mut self.factory
+    fn create_stream(&mut self) -> Self::Stream {
+        self.creator.create()
     }
 
     fn requires_isolation(stream: &Self::Stream) -> bool {
