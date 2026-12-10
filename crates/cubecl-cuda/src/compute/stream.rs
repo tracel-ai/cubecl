@@ -147,16 +147,17 @@ impl EventStreamBackend for CudaStreamBackend {
             self.logger.clone(),
             MemoryManagementOptions::new("Main GPU Memory"),
         );
-        // We use the same page size and memory pools configuration for CPU pinned memory, since we
-        // expect the CPU to have at least the same amount of RAM as GPU memory.
-        // The host was never measured, so this pool states no capacity.
+        // Pinned host memory is a staging pool: using `Adaptive` lets a single multi-GiB
+        // file-backed weight load grow the arena page size permanently to several GiB, so every
+        // later >64 KiB staging reservation after periodic cleanup pays a multi-second
+        // `cuMemAllocHost_v2` of that full page size. Use `ExclusivePages` per `policy.rs`.
         let memory_management_cpu = MemoryManagement::from_configuration(
             PinnedMemoryStorage::new(),
             &MemoryDeviceProperties::new(
                 self.mem_props.max_page_size,
                 PINNED_MEMORY_ALIGNMENT as u64,
             ),
-            self.mem_config.clone(),
+            MemoryConfiguration::ExclusivePages,
             self.logger.clone(),
             MemoryManagementOptions::new("Pinned CPU Memory").mode(MemoryAllocationMode::Auto),
         );
