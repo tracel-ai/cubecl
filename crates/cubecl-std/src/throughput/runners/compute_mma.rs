@@ -188,7 +188,7 @@ fn seed_vector<T: Scalar, N: Size>(
     seed_bits: u64,
 ) -> Vector<T, N> {
     let n = N::value().comptime();
-    let vec_bytes = comptime!(n * elem_bytes);
+    let vec_bytes = n * elem_bytes;
     match vec_bytes {
         1 => Vector::<T, N>::reinterpret(seed_word as u8),
         2 => Vector::<T, N>::reinterpret(seed_word as u16),
@@ -205,7 +205,7 @@ fn seed_wide_vector<T: Scalar, N: Size>(
     seed_word: u32,
     seed_bits: u64,
 ) -> Vector<T, N> {
-    if comptime!(vec_bytes > 0 && vec_bytes.is_multiple_of(8)) {
+    if vec_bytes > 0 && vec_bytes.is_multiple_of(8) {
         seed_u64_vector::<T, N>(vec_bytes, seed_bits)
     } else {
         seed_u32_vector::<T, N>(vec_bytes, seed_word)
@@ -218,7 +218,7 @@ fn seed_u64_vector<T: Scalar, N: Size>(
     #[comptime] vec_bytes: usize,
     seed_bits: u64,
 ) -> Vector<T, N> {
-    let size!(NW) = comptime!(vec_bytes / 8usize);
+    let size!(NW) = vec_bytes / 8usize;
     Vector::<T, N>::reinterpret(Vector::<u64, NW>::new(seed_bits))
 }
 
@@ -232,7 +232,7 @@ fn seed_u32_vector<T: Scalar, N: Size>(
         vec_bytes > 0 && vec_bytes.is_multiple_of(4),
         "wide matrix operand vector byte width should be a non-zero multiple of 4"
     ));
-    let size!(NW) = comptime!(vec_bytes / 4usize);
+    let size!(NW) = vec_bytes / 4usize;
     Vector::<T, N>::reinterpret(Vector::<u32, NW>::new(seed_word))
 }
 
