@@ -233,19 +233,19 @@ impl<E: Float> OnlineSoftmax<E> {
 
     /// [`normalizer`](OnlineSoftmax::normalizer) with each slice's logit in `sinks` folded in once,
     /// after the planes merge: a logit with no value, which a logsumexp written afterwards counts.
-    /// `sinks` is a window of one cell a slice in slice order, in the units of
-    /// `score · scale + bias`, and `score` the tile the state was taken in from.
     ///
     /// # Assumptions
     ///
     /// - Those of [`normalizer`](OnlineSoftmax::normalizer).
-    /// - `sinks` is written before the call, in the units of `score · scale + bias`.
-    /// - It is called once, after the last [`step`](OnlineSoftmax::step), with no `step` after it.
+    /// - `score` is the tile the state was taken in from.
+    /// - `sinks` is a window of one cell a slice in slice order, written before the call, in the
+    ///   units of `score · scale + bias`.
+    /// - It is called once, after the last [`step`](OnlineSoftmax::step).
     ///
     /// # Guarantees
     ///
     /// - A logsumexp stored afterwards counts the logit.
-    /// - A slice every plane masked gives zero, and its logit as its logsumexp.
+    /// - A slice whose every cell was masked gives zero, and its logit as its logsumexp.
     /// - The planes are read in plane order, as [`normalizer`](OnlineSoftmax::normalizer) promises.
     pub fn normalizer_with_sinks(
         &mut self,
@@ -265,19 +265,21 @@ impl<E: Float> OnlineSoftmax<E> {
 
     /// [`recip_l`](OnlineSoftmax::recip_l) with one more logit a slice folded in, as
     /// [`normalizer_with_sinks`](OnlineSoftmax::normalizer_with_sinks) folds it: what the sum of
-    /// probabilities times values is multiplied by, zero for a slice whose every cell was masked.
+    /// probabilities times values is multiplied by.
     ///
     /// # Assumptions
     ///
-    /// - `sinks` is written before the call, in the units of `score · scale + bias`.
-    /// - It is called once, after the last block.
-    /// - No other plane holds part of these slices: a state whose planes split the dimension must
-    ///   use [`normalizer_with_sinks`](OnlineSoftmax::normalizer_with_sinks).
+    /// - `score` is the tile the state was taken in from.
+    /// - `sinks` is a window of one cell a slice in slice order, written before the call, in the
+    ///   units of `score · scale + bias`.
+    /// - It is called once, after the last [`step`](OnlineSoftmax::step).
+    /// - This plane holds every cell of its slices; where planes split the dimension,
+    ///   [`normalizer_with_sinks`](OnlineSoftmax::normalizer_with_sinks) is used.
     ///
     /// # Guarantees
     ///
     /// - A logsumexp stored afterwards counts the logit.
-    /// - A slice every plane masked gives zero, and its logit as its logsumexp.
+    /// - A slice whose every cell was masked gives zero, and its logit as its logsumexp.
     pub fn recip_l_with_sinks(&mut self, score: &Tile, sinks: &Tile) -> Array<E> {
         let sinks = self.held_sinks(score, sinks);
         self.folded_recip_l(&sinks)

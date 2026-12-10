@@ -289,8 +289,9 @@ fn copy_rows(
 /// instruction `m × n` along the queries and keys, and the value contracts the keys as deep as the
 /// level above the leaf steps them: `n`, or a run of the score's fragments read as one `A`.
 ///
-/// Where `sunk`, a normalized ending folds in each query's logit from `sinks` and writes its
-/// logsumexp into `lse`, as [`plane_attention`] does with `plane_rows` rows a plane.
+/// Where `sunk`, the kernel folds in each query's logit from `sinks` and writes its logsumexp into
+/// `lse`, as [`plane_attention`] does with `plane_rows` rows a plane; the host never asks it for an
+/// undivided ending, whose rows are written before any fold.
 #[cube(launch)]
 fn register_plane_attention<E: Float>(
     q: &TileTensor<'_>,
@@ -419,17 +420,9 @@ fn register_plane_attention<E: Float>(
                         Tile::scratch::<f32>(&rows_walk, comptime!(vec![Q]), StageStorage::STRIDED);
                     softmax.store_rows(&logits, &mut max_w, &mut sum_w);
                     sync_plane();
-                    let (max_r, sum_r) =
-                        (max_w.flat::<f32, Const<1>>(), sum_w.flat::<f32, Const<1>>());
                     let first = plane.origin(Q);
-                    let mut r = UNIT_POS_PLANE as usize;
-                    while r < plane_rows {
-                        if first + r < queries as usize {
-                            max[first + r] = max_r.read(r).extract(0usize);
-                            sum[first + r] = sum_r.read(r).extract(0usize);
-                        }
-                        r += PLANE_DIM as usize;
-                    }
+                    copy_rows(&max_w, max, first, queries, plane_rows);
+                    copy_rows(&sum_w, sum, first, queries, plane_rows);
                 }
             }
             out_cube.drain(&acc, &plane);
@@ -1422,7 +1415,6 @@ fn check_sunk(
     v_data: &HostData,
     case: &Case,
 ) {
-    let tolerance = SUNK_TOLERANCE;
     let Case {
         queries,
         keys,
@@ -1434,8 +1426,9 @@ fn check_sunk(
         ..
     } = *case;
     let lse = HostData::from_tensor_handle(client, lse, HostDataType::F32);
-    let close =
-        |actual: f64, expected: f64| (actual - expected).abs() <= tolerance * (1. + expected.abs());
+    let close = |actual: f64, expected: f64| {
+        (actual - expected).abs() <= SUNK_TOLERANCE * (1. + expected.abs())
+    };
     for (i, sink) in sink.logits(queries).into_iter().enumerate() {
         let (row_max, row_sum, row) = reference_row(
             i, q_data, k_data, v_data, queries, keys, attended, head, value, causal, false,
@@ -2167,11 +2160,7 @@ fn plane_attention_folds_a_valueless_logit_into_one_plane() {
 #[test]
 fn plane_attention_folds_a_valueless_logit_once_across_planes() {
     for sink in [SUNK_AMONG, SUNK_HIGH] {
-        run::<half::f16>(Case {
-            planes: 2,
-            sink,
-            ..SPLIT_KEYS
-        });
+        run::<half::f16>(Case { sink, ..SPLIT_KEYS });
     }
 }
 
@@ -2216,7 +2205,6 @@ fn plane_attention_folds_a_valueless_logit_under_a_probability_scale() {
             ..PREFILL
         });
         run::<half::f16>(Case {
-            planes: 2,
             sink,
             probability_scale_exponent: 15,
             ..SPLIT_KEYS
@@ -2253,6 +2241,12 @@ fn register_plane_attention_folds_a_valueless_logit_into_its_held_rows() {
             1,
         );
     }
+}
+
+/// A manual-mma grid's row that sees no key, its every cell masked causally, gives zero and its
+/// logit as its logsumexp.
+#[test]
+fn register_plane_attention_folds_a_valueless_logit_into_a_row_that_saw_no_key() {
     run_registers::<half::f16>(
         Case {
             attended: 40,
