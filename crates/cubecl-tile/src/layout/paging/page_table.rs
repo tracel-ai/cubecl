@@ -75,39 +75,6 @@ pub struct PageList {
     unit: usize,
 }
 
-/// The strides and extents of a page table read as `[sequences, pages_per_sequence]`.
-#[derive(CubeType, CubeTypeMut, Clone, Copy)]
-#[expand(derive(Clone, Copy))]
-struct TableShape {
-    pub sequence_stride: u32,
-    pub page_stride: u32,
-    pub sequences: u32,
-    pub pages_per_sequence: u32,
-}
-
-#[cube]
-impl TableShape {
-    /// The shape of a table of no rows.
-    fn empty() -> TableShape {
-        TableShape {
-            sequence_stride: 0u32,
-            page_stride: 0u32,
-            sequences: 0u32,
-            pages_per_sequence: 0u32,
-        }
-    }
-
-    /// The shape of `table`, a rank-2 tensor.
-    fn of(table: &Tensor<u32>) -> TableShape {
-        TableShape {
-            sequence_stride: table.stride(0) as u32,
-            page_stride: table.stride(1) as u32,
-            sequences: table.shape(0) as u32,
-            pages_per_sequence: table.shape(1) as u32,
-        }
-    }
-}
-
 /// Positions one step of a page's position axis covers: a line's `width` where the axis is the
 /// `innermost`, which is addressed in lines; one elsewhere.
 fn position_unit(innermost: bool, width: usize) -> usize {
@@ -118,6 +85,18 @@ fn position_unit(innermost: bool, width: usize) -> usize {
 impl PageTable {
     /// `table` resolving `paging`'s dimensions, which `projection` carries, over a pool of
     /// `pool_pages` pages, an operand read `width` values a line along its innermost axis.
+    ///
+    /// # Assumptions
+    ///
+    /// - `table` has rank 2 (`[sequences, pages_per_sequence]`) and holds at least one entry
+    ///   (`sequences >= 1`, `pages_per_sequence >= 1`).
+    /// - `pool_pages` is at least 1.
+    /// - `paging`'s sequence and position dimensions are carried by `projection`
+    ///   ([`Paging::axes`]).
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, when `paging` does not match `projection`.
     pub fn new(
         table: &Tensor<u32>,
         pool_pages: u32,
@@ -134,17 +113,10 @@ impl PageTable {
             position_axis == projection.physical_rank() - 1,
             width
         ));
-        // Only `[sequences, pages_per_sequence]` names a page per sequence and column; any other
-        // rank reads as a table of no rows, so every line is masked rather than an axis past the
-        // table's rank read for its extent.
-        let mut shape = TableShape::empty();
-        if table.rank() == 2 {
-            shape = TableShape::of(table);
-        }
-        let sequence_stride = shape.sequence_stride;
-        let page_stride = shape.page_stride;
-        let sequences = shape.sequences;
-        let pages_per_sequence = shape.pages_per_sequence;
+        let sequence_stride = table.stride(0) as u32;
+        let page_stride = table.stride(1) as u32;
+        let sequences = table.shape(0) as u32;
+        let pages_per_sequence = table.shape(1) as u32;
         let last_entry = entry_at(
             last_index(sequences),
             last_index(pages_per_sequence),
@@ -497,8 +469,8 @@ fn entry_at(sequence: u32, column: u32, sequence_stride: u32, page_stride: u32) 
         .plus(column.times(page_stride))
 }
 
-/// The last of `count` indices: `0` for a count of none as for a count of one, so a table of no
-/// rows or a pool stated with no pages reads its first cell rather than underflow.
+/// The last of `count` indices: `0` for `count <= 1`, keeping subtraction off underflow if a
+/// caller breaks the non-empty Assumption on the device.
 #[cube(harness)]
 fn last_index(count: u32) -> u32 {
     count.max_with(1u32).minus(1u32)

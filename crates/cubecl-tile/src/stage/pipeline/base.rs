@@ -19,7 +19,7 @@ use crate::stage::base::StageStorage;
 use crate::stage::pipeline::async_stage;
 use crate::stage::pipeline::async_stage::AsyncStage;
 use crate::stage::pipeline::payload::pair::StagedOperands;
-use crate::stage::pipeline::pipelining::{PipelineBoundary, Pipelining};
+use crate::stage::pipeline::pipelining::Pipelining;
 use crate::stage::pipeline::plan::Refill;
 use crate::stage::pipeline::room::{RingFill, RingRoom};
 use crate::stage::pipeline::schedule;
@@ -54,9 +54,9 @@ pub struct Stages<T: CubeType> {
     /// Planes that only fill these slots.
     #[cube(comptime)]
     fillers: usize,
-    /// The stages in flight at once ([`Pipelining`]).
+    /// The pipelining setting these stages were built for ([`Pipelining`]).
     #[cube(comptime)]
-    in_flight: usize,
+    pipelining: Pipelining,
     /// Whether the stages waiting behind the one contracted are held in the units' registers,
     /// one register buffer each, rather than in slots.
     #[cube(comptime)]
@@ -78,7 +78,7 @@ impl<T: CubeType> Stages<T> {
     /// the ring out for the stages' [`Pipelining`] on the device the kernel expands for.
     pub fn ring(&self) -> comptime_type!(RingShape) {
         comptime!(RingShape {
-            in_flight: self.in_flight,
+            in_flight: self.pipelining.stage_count(),
             slot_count: self.depth,
             held: self.held,
         })
@@ -399,6 +399,11 @@ impl Stages<OperandPair> {
 
 #[cube]
 impl<T: CubeType> Stages<T> {
+    /// The pipelining setting these stages were built for.
+    pub(crate) fn pipelining(&self) -> comptime_type!(Pipelining) {
+        comptime!(self.pipelining)
+    }
+
     /// [`role`](Stages::role) in a cube that sets planes aside to fill: theirs past the units
     /// that read the slots.
     fn role_beside_fillers(&self) -> Role {
@@ -413,6 +418,7 @@ impl<T: CubeType> Stages<T> {
     fn wrap(
         slots: Sequence<Slot<T>>,
         sources: T,
+        #[comptime] pipelining: Pipelining,
         #[comptime] ring: RingShape,
         #[comptime] fillers: usize,
     ) -> Stages<T> {
@@ -425,7 +431,7 @@ impl<T: CubeType> Stages<T> {
             sources,
             depth: ring.slot_count,
             fillers,
-            in_flight: ring.in_flight,
+            pipelining,
             held: ring.held,
         }
     }
@@ -447,16 +453,6 @@ impl RingShape {
     /// The register buffers the waiting stages are held in: none where they wait in slots.
     pub fn register_buffer_count(&self) -> usize {
         if self.held { self.in_flight - 1 } else { 0 }
-    }
-}
-
-impl RingShape {
-    /// The boundary between this ring's stages: marked only where more than one is in flight.
-    pub fn boundary(&self) -> PipelineBoundary {
-        match self.in_flight {
-            1 => PipelineBoundary::UNPIPELINED,
-            _ => PipelineBoundary::BETWEEN_STEPS,
-        }
     }
 }
 
@@ -589,7 +585,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
             spec.clone(),
             ring.slot_count,
         );
-        Stages::wrap(slots, sources.clone(), ring, plan.fillers())
+        Stages::wrap(slots, sources.clone(), pipelining, ring, plan.fillers())
     }
 
     /// The rendezvous of `count` slots as `plan` says.

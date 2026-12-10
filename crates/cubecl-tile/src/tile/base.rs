@@ -1685,6 +1685,16 @@ impl Tile {
         scales::unscaled(self)
     }
 
+    /// This tile stripped of its carried scales, together with the one whole scale every value
+    /// shared (`1` when unscaled).
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, when any carried scale varies along a dimension.
+    pub(crate) fn take_whole_scale(&self) -> (Tile, f32) {
+        scales::take_whole_scale(self)
+    }
+
     /// The innermost level of the scales these values carry, alone: what a block-scaled
     /// instruction reads a scale of per block.
     pub(crate) fn innermost_factor(&self) -> Factor {

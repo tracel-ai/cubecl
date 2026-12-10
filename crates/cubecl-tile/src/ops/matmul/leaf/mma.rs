@@ -115,12 +115,14 @@ fn contracts_as_it_loads<L: Numeric, R: Numeric>(
     #[comptime] rhs_spec: MmaFragmentSpec,
     #[comptime] load: DeepLoad,
 ) -> comptime_type!(bool) {
+    let depth = instruction_depth::<L>(lhs_spec.shape);
     let (lhs_memory, rhs_memory) = (lhs.is_memory(), rhs.is_memory());
     let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
     let lhs_decline = steps_decline::<L>(lhs, MatrixIdent::A, lhs_spec.layout, lhs_spec.shape);
     let rhs_decline = steps_decline::<R>(rhs, MatrixIdent::B, rhs_spec.layout, rhs_spec.shape);
     comptime!(
-        lhs_spec.operands.block_scaled().is_none()
+        lhs_spec.shape.k > depth
+            && lhs_spec.operands.block_scaled().is_none()
             && load == DeepLoad::Steps
             && lhs_memory
             && rhs_memory

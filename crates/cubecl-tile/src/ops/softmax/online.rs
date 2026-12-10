@@ -135,10 +135,10 @@ impl<E: Float> OnlineSoftmax<E> {
     /// ([`with_probability_scale`](Self::with_probability_scale)).
     ///
     /// A `score` that carries a per-tensor factor, taken out of an operand it was summed over
-    /// ([`Tile::factor`]) and put back on it ([`Tile::scaled`]), is read under it: the factor,
+    /// ([`Tile::factor`]) and put back on it ([`Tile::mul`]), is read under it: the factor,
     /// positive as `scale` is, multiplies `scale`, so a key cache scaled per tensor costs the
     /// softmax nothing. The probabilities it leaves are whole, so read them from the tile
-    /// [`Tile::scaled`] was called on, not from the one it returned, which would apply the factor
+    /// [`Tile::mul`] was called on, not from the one it returned, which would apply the factor
     /// again.
     ///
     /// `bias` is a procedural tile windowed to the same region as `score`. A masked cell's bias is
@@ -148,12 +148,13 @@ impl<E: Float> OnlineSoftmax<E> {
     /// multiply-add and one exponential, `score · scale` never stored. On a plane's window the
     /// caller also meets the plane before it.
     pub fn step(&mut self, score: &Tile, bias: &Tile, scale: E) -> Array<E> {
-        let scale = scale * E::cast_from(score.carried_scales().whole());
+        let (unscaled, whole) = score.take_whole_scale();
+        let scale = scale * E::cast_from(whole);
         let unbiased = bias.is_zero();
         if comptime!(unbiased) {
-            self.step_unbiased(score, scale)
+            self.step_unbiased(&unscaled, scale)
         } else {
-            self.step_biased(score, bias, scale)
+            self.step_biased(&unscaled, bias, scale)
         }
     }
 
