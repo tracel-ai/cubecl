@@ -973,16 +973,7 @@ fn run<E: Float + CubeElement>(case: Case) {
         Sink::Absent => check(
             &out, &q_data, &k_data, &v_data, queries, keys, attended, head, value, causal, false,
         ),
-        Sink::Around(_) => check_sunk(
-            &client,
-            &out,
-            lse_handle,
-            &q_data,
-            &k_data,
-            &v_data,
-            &case,
-            SUNK_TOLERANCE,
-        ),
+        Sink::Around(_) => check_sunk(&client, &out, lse_handle, &q_data, &k_data, &v_data, &case),
     }
 }
 
@@ -1163,16 +1154,9 @@ fn run_registers_at(e_ty: ElemType, case: Case, ending: Ending, run: usize) {
     );
     let out = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
     match (case.sink, ending) {
-        (Sink::Around(_), _) => check_sunk(
-            &client,
-            &out,
-            lse_handle,
-            &q_data,
-            &k_data,
-            &v_data,
-            &case,
-            SUNK_TOLERANCE,
-        ),
+        (Sink::Around(_), _) => {
+            check_sunk(&client, &out, lse_handle, &q_data, &k_data, &v_data, &case)
+        }
         // Operands and probabilities of `e_ty`: a few of its ulps through two contractions, three
         // bits of mantissa an 8-bit float's.
         (Sink::Absent, Ending::Normalized) => check_within(
@@ -1428,7 +1412,7 @@ fn check_within(
 /// `out` and the `lse` handle's rows against the attention computed on the host
 /// ([`reference_row`]) with each row's logit of `case`'s sink taken in as one more score with no
 /// value: a row that saw no key holds a zero output and its logit as its logsumexp. Each within
-/// `tolerance` of the host's relative to one plus its size.
+/// [`SUNK_TOLERANCE`] of the host's relative to one plus its size.
 fn check_sunk(
     client: &Client,
     out: &HostData,
@@ -1437,8 +1421,8 @@ fn check_sunk(
     k_data: &HostData,
     v_data: &HostData,
     case: &Case,
-    tolerance: f64,
 ) {
+    let tolerance = SUNK_TOLERANCE;
     let Case {
         queries,
         keys,
