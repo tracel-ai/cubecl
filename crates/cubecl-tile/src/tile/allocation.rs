@@ -66,3 +66,9 @@ pub fn smem_box(this: &Tile) -> Tile {
     });
     Memory::smem_owned::<Served>(&stage).nested_like(this)
 }
+
+#[cube]
+pub fn local_box(this: &Tile) -> Tile {
+    let define!(Served) = this.element();
+    Memory::local_owned::<Served>(&comptime!(this.placement().space.clone())).nested_like(this)
+}

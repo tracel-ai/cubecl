@@ -680,6 +680,12 @@ impl Tile {
         Memory::smem::<T>(&space, vector_size, storage, units)
     }
 
+    /// A unit-local register-backed box over this tile's space, one element a line, using no
+    /// shared memory.
+    pub fn local_box(&self) -> Tile {
+        allocation::local_box(self)
+    }
+
     /// A shared-memory tile over this tile's box, one element a line, its rows dense and in order,
     /// at this tile's place in its nest: what a bulk store moves out whole
     /// ([`copy_from`](Tile::copy_from) into a tile a tensor map backs), and what an accumulator
@@ -850,6 +856,18 @@ impl Tile {
 
 #[cube]
 impl Tile {
+    /// Add a procedural tile `bias` cell-wise to this tile in registers, local memory, or shared
+    /// scratch without touching global memory.
+    pub fn add_procedural(&self, bias: &Tile) -> Tile {
+        accumulator::add_procedural(self, bias)
+    }
+
+    /// Multiply this tile cell-wise by a procedural tile `scale` in registers, local memory, or
+    /// shared scratch without touching global memory.
+    pub fn mul_procedural(&self, scale: &Tile) -> Tile {
+        accumulator::mul_procedural(self, scale)
+    }
+
     /// The pair of these values and `scale`: their product, taken where it is read. It reads as
     /// the values do with each multiplied by the one `scale` Broadcasts to it, so every dimension
     /// `scale` varies along must be one of the values'; one it spans without varying along is read
@@ -1266,7 +1284,7 @@ impl Tile {
     }
 
     /// Whether this tile is a memory window.
-    pub(crate) fn is_memory(&self) -> comptime_type!(bool) {
+    pub fn is_memory(&self) -> comptime_type!(bool) {
         queries::is_memory(self)
     }
 

@@ -253,6 +253,26 @@ impl PlaneTile {
     }
 
     /// This accumulator tile, whose first cell lies at `origin` of the sum's window, with each
+    /// cell combined with `rhs` via `op` where it is held.
+    pub(crate) fn apply_procedural<T: Numeric>(
+        &mut self,
+        rhs: &Procedural,
+        #[comptime] space: &Space,
+        #[comptime] origin: (usize, usize),
+        #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+    ) {
+        match self {
+            PlaneTile::Cmma(d) => d.apply_procedural::<T>(rhs, space, origin, op),
+            PlaneTile::Mma(d) => d.apply_procedural::<T>(rhs, space, origin, op),
+            PlaneTile::Registers(d) => d.apply_procedural::<T>(rhs, space, op),
+            PlaneTile::Wgmma(_) => panic!(
+                "PlaneTile::apply_procedural: a plane group accumulator is written by the MMAs in \
+                 flight and should drain before applying a procedural transform"
+            ),
+        }
+    }
+
+    /// This accumulator tile, whose first cell lies at `origin` of the sum's window, with each
     /// cell under its `scales` where it is held.
     pub fn scale<T: Numeric>(
         &mut self,
@@ -755,6 +775,61 @@ impl PlanePartition {
             PlaneTiles::Cmma(_) | PlaneTiles::Mma(_) | PlaneTiles::Wgmma(_) => {
                 panic!("PlaneTile::init: a hardware mma fragment has no fill other than zero")
             }
+        }
+    }
+
+    /// This grid with each cell combined with `rhs` via `op` where it is held.
+    pub(crate) fn apply_procedural<T: Numeric>(
+        &self,
+        rhs: &Procedural,
+        #[comptime] space: &Space,
+        #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+    ) {
+        match &self.tiles {
+            PlaneTiles::Cmma(grid) =>
+            {
+                #[unroll]
+                for mi in 0..self.m_tiles {
+                    #[unroll]
+                    for ni in 0..self.n_tiles {
+                        let fragment = grid.frags.index(comptime!(mi * self.n_tiles + ni));
+                        fragment.apply_procedural::<T>(
+                            rhs,
+                            space,
+                            comptime!((mi * self.rows, ni * self.cols)),
+                            op,
+                        );
+                    }
+                }
+            }
+            PlaneTiles::Mma(frags) =>
+            {
+                #[unroll]
+                for mi in 0..self.m_tiles {
+                    #[unroll]
+                    for ni in 0..self.n_tiles {
+                        let mut fragment = frags.index(comptime!(mi * self.n_tiles + ni)).clone();
+                        fragment.apply_procedural::<T>(
+                            rhs,
+                            space,
+                            comptime!((mi * self.rows, ni * self.cols)),
+                            op,
+                        );
+                    }
+                }
+            }
+            PlaneTiles::Registers(blocks) => {
+                let total = comptime!(self.m_tiles * self.n_tiles);
+                #[unroll]
+                for i in 0..total {
+                    let mut block = blocks.index(i).clone();
+                    block.apply_procedural::<T>(rhs, space, op);
+                }
+            }
+            PlaneTiles::Wgmma(_) => panic!(
+                "PlanePartition::apply_procedural: a plane group accumulator is written by the MMAs \
+                 in flight and should drain before applying a procedural transform"
+            ),
         }
     }
 

@@ -68,6 +68,36 @@ impl MmaSlicer {
         }
     }
 
+    pub(crate) fn apply_procedural<E: Numeric>(
+        &mut self,
+        rhs: &Procedural,
+        #[comptime] space: &Space,
+        #[comptime] origin: (usize, usize),
+        #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+    ) {
+        let def = self.definition::<E>();
+        let vector_size = def.vector_size(MatrixIdent::Accumulator);
+        let acc = self.registers.at_mut::<E>();
+        #[unroll]
+        for i in 0..acc.len() {
+            let mut vector = acc[i];
+            #[unroll]
+            for e in 0..vector_size {
+                let (row, col) = held_cell(&def, comptime!(i * vector_size + e), origin);
+                let cell = rhs.value_at::<E>(row, col, space);
+                vector.insert(
+                    e,
+                    crate::tile::kind::procedural::kind::combine_procedural::<E>(
+                        vector.extract(e),
+                        cell,
+                        op,
+                    ),
+                );
+            }
+            acc[i] = vector;
+        }
+    }
+
     /// `self[r, c] = self[r, c] · exp(bias[r, c])` over this fragment, which lies at `origin` of a
     /// tile over `space` ([`DimensionSlices::mul_exp`]).
     pub fn mul_exp_along<E: Float>(

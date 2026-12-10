@@ -140,6 +140,10 @@ impl ServedDestination for AttendingServed {
         }
     }
 
+    fn writes_directly(&self) -> comptime_type!(bool) {
+        comptime!(false)
+    }
+
     fn finish(&self) {}
 }
 

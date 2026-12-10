@@ -372,6 +372,18 @@ impl MmaData {
         slicer.scale_add_along::<E>(scale, bias, space, origin)
     }
 
+    /// [`MmaSlicer::apply_procedural`] on this accumulator fragment.
+    pub(crate) fn apply_procedural<E: Numeric>(
+        &mut self,
+        rhs: &Procedural,
+        #[comptime] space: &Space,
+        #[comptime] origin: (usize, usize),
+        #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+    ) {
+        let mut slicer = self.slicer();
+        slicer.apply_procedural::<E>(rhs, space, origin, op)
+    }
+
     /// [`MmaSlicer::mul_exp_along`] on this accumulator fragment.
     pub fn mul_exp_along<E: Float>(
         &mut self,
