@@ -386,11 +386,17 @@ fn landed_cols(window: &Space, out: &Space) -> usize {
 }
 
 /// The accumulator's [`MatrixDimensions`] read off one factor alone.
+///
+/// A one-wide dimension goes with the columns from either side, so both factors agree on the
+/// fragment's edges where only one of them holds it, or neither does.
 fn accumulator_dimensions(side: Side, out: &Space, own: &Space) -> MatrixDimensions {
     let mut col_split = out.rank() - 1;
-    let in_columns = |dimension: Dimension| match side {
-        Side::Lhs => !own.contains(dimension),
-        Side::Rhs => own.contains(dimension),
+    let in_columns = |dimension: Dimension| {
+        out.extent(dimension) == 1
+            || match side {
+                Side::Lhs => !own.contains(dimension),
+                Side::Rhs => own.contains(dimension),
+            }
     };
     while col_split > 1 && in_columns(out.dimension_at(col_split - 1)) {
         col_split -= 1;
