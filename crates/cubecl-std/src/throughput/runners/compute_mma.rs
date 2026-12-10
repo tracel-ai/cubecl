@@ -100,13 +100,14 @@ fn build_verified_sampler(
 ) -> Result<KernelSampler, ThroughputError> {
     let plane_size = mma_plane_size(client, config);
     let ops_count = ops_per_pass(config, plane_size, dims).ok_or(ThroughputError::Unsupported)?;
+    let out_len = plane_size.max(config.plane_size);
     let client = client.clone();
-    let out = client.empty(plane_size * acc_type.size());
+    let out = client.empty(out_len * acc_type.size());
 
     let (verifier, written) = (client.clone(), out.clone());
     let sample = Box::new(move |iterations: usize| {
         let start = cubecl_common::profile::Instant::now();
-        launch(&client, out.clone(), plane_size, iterations);
+        launch(&client, out.clone(), out_len, iterations);
         // A failure is not this sync's to report: `verify` checks the output buffer.
         let _ = cubecl_core::future::block_on(client.sync());
         start.elapsed()
@@ -135,7 +136,11 @@ fn ops_per_pass(config: LaunchConfig, plane_size: usize, dims: CmmaDims) -> Opti
     if planes_per_cube == 0 {
         return None;
     }
-    let ops_per_mma = dims.num_elems().checked_mul(2)?;
+    let ops_per_mma = dims
+        .m
+        .checked_mul(dims.n)?
+        .checked_mul(dims.k)?
+        .checked_mul(2)?;
     CHAIN_COUNT
         .checked_mul(config.cube_count)?
         .checked_mul(planes_per_cube)?
@@ -200,17 +205,35 @@ fn seed_wide_vector<T: Scalar, N: Size>(
     seed_word: u32,
     seed_bits: u64,
 ) -> Vector<T, N> {
-    if comptime!(vec_bytes.is_multiple_of(8)) {
-        let size!(NW) = comptime!(vec_bytes / 8usize);
-        Vector::<T, N>::reinterpret(Vector::<u64, NW>::new(seed_bits))
+    if comptime!(vec_bytes > 0 && vec_bytes.is_multiple_of(8)) {
+        seed_u64_vector::<T, N>(vec_bytes, seed_bits)
     } else {
-        comptime!(assert!(
-            vec_bytes.is_multiple_of(4),
-            "wide matrix operand vector byte width should be a multiple of 4"
-        ));
-        let size!(NW) = comptime!(vec_bytes / 4usize);
-        Vector::<T, N>::reinterpret(Vector::<u32, NW>::new(seed_word))
+        seed_u32_vector::<T, N>(vec_bytes, seed_word)
     }
+}
+
+/// Reinterprets a vector of 64-bit seed words into a `Vector<T, N>` of `vec_bytes` bytes.
+#[cube]
+fn seed_u64_vector<T: Scalar, N: Size>(
+    #[comptime] vec_bytes: usize,
+    seed_bits: u64,
+) -> Vector<T, N> {
+    let size!(NW) = comptime!(vec_bytes / 8usize);
+    Vector::<T, N>::reinterpret(Vector::<u64, NW>::new(seed_bits))
+}
+
+/// Reinterprets a vector of 32-bit seed words into a `Vector<T, N>` of `vec_bytes` bytes.
+#[cube]
+fn seed_u32_vector<T: Scalar, N: Size>(
+    #[comptime] vec_bytes: usize,
+    seed_word: u32,
+) -> Vector<T, N> {
+    comptime!(assert!(
+        vec_bytes > 0 && vec_bytes.is_multiple_of(4),
+        "wide matrix operand vector byte width should be a non-zero multiple of 4"
+    ));
+    let size!(NW) = comptime!(vec_bytes / 4usize);
+    Vector::<T, N>::reinterpret(Vector::<u32, NW>::new(seed_word))
 }
 
 /// Fills an operand register array of `count` vectors with the bitcast seed.
@@ -334,7 +357,7 @@ pub fn compute_mma_throughput<I: Numeric, ACC: Numeric>(
         def.execute_inplace(&a, &b, &mut c3);
     }
 
-    if ABSOLUTE_POS < PLANE_DIM as usize {
+    if ABSOLUTE_POS < PLANE_DIM as usize && (UNIT_POS_PLANE as usize) < output.len() {
         output[UNIT_POS_PLANE as usize] = sum_chains(&c0, &c1, &c2, &c3, acc_count);
     }
 }
@@ -397,7 +420,7 @@ pub fn compute_scaled_mma_throughput<I: Numeric, S: Numeric, ACC: Numeric>(
         copy_accumulator(&mut c3, &d3, acc_count);
     }
 
-    if ABSOLUTE_POS < PLANE_DIM as usize {
+    if ABSOLUTE_POS < PLANE_DIM as usize && (UNIT_POS_PLANE as usize) < output.len() {
         output[UNIT_POS_PLANE as usize] = sum_chains(&c0, &c1, &c2, &c3, acc_count);
     }
 }

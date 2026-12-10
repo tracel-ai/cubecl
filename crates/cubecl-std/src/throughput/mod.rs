@@ -19,7 +19,7 @@ use operands::{Arithmetic, MatrixInstruction};
 use peak_set::DevicePeakSet;
 use pooling::PooledProbes;
 use repeat::fastest_of;
-use runners::compute_mma;
+use runners::{compute_cmma, compute_mma};
 pub(crate) use sampler::KernelSampler;
 use shape::ShapeSweep;
 use workers::WorkerSweep;

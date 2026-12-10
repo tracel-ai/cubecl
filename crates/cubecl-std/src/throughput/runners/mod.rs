@@ -1,5 +1,5 @@
 pub mod cache_read;
-pub mod compute_cmma;
+pub(crate) mod compute_cmma;
 pub mod compute_direct;
 pub(crate) mod compute_mma;
 pub mod launch_overhead;

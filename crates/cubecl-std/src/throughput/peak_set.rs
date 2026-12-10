@@ -278,15 +278,18 @@ fn symmetric_matrix_entries(
         .cmma
         .iter()
         .chain(features.matmul.mma.iter())
-        .filter(|it| it.a_type == it.b_type && it.a_type != ElemType::Float(FloatKind::E2M1))
-        .map(|it| (it.a_type, it.cd_type, CmmaDims::from(it)));
+        .map(|it| (it.a_type, it.b_type, it.cd_type, CmmaDims::from(it)));
     let scaled = features
         .matmul
         .scaled_mma
         .iter()
-        .filter(|it| it.a_type == it.b_type && it.a_type != ElemType::Float(FloatKind::E2M1))
-        .map(|it| (it.a_type, it.cd_type, CmmaDims::from(it)));
-    unscaled.chain(scaled)
+        .map(|it| (it.a_type, it.b_type, it.cd_type, CmmaDims::from(it)));
+    unscaled
+        .chain(scaled)
+        .filter(|&(a_type, b_type, _, _)| {
+            a_type == b_type && a_type != ElemType::Float(FloatKind::E2M1)
+        })
+        .map(|(a_type, _, cd_type, dims)| (a_type, cd_type, dims))
 }
 
 /// The instruction the matrix rate of `(canonical, accumulator_type)` is measured at, on a device
