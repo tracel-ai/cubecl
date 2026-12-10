@@ -560,22 +560,22 @@ impl Tile {
         navigation::restricted_parts(self, dimension, index)
     }
 
-    /// Re-view this dense, unswizzled shared-memory tile at `width` values per line without
-    /// copying.
+    /// Re-view this tile at the widest vector width the scope's device properties, buffer
+    /// alignment, and layout allow, without copying.
     ///
     /// # Assumptions
     ///
-    /// - This tile is a plain, untiled, unswizzled shared-memory window in source order with
-    ///   `Overhang::Never` and no scales.
-    /// - `width` is a positive multiple of the tile's current vector size, and the innermost
-    ///   physical shape, outer strides, window bounds, and buffer offset are divisible by the
-    ///   widening factor.
+    /// - None: any tile may be passed.
     ///
-    /// # Panics
+    /// # Guarantees
     ///
-    /// As the kernel expands, where any Assumption is broken.
-    pub fn revectored(&self, #[comptime] width: usize) -> Tile {
-        navigation::revectored_parts(self, width)
+    /// - The result has the same Space, placement, element, and scales as `self`, aliasing the
+    ///   same values at a vector width greater than or equal to `self`'s.
+    /// - Leaves `self` unchanged at its current vector width when the device lacks memory
+    ///   reinterpretation or the tile's kind, scales, alignment, or layout admit no wider load.
+    /// - Allocates, copies, and synchronizes nothing.
+    pub fn widened(&self) -> Tile {
+        navigation::widened_parts(self)
     }
 
     /// Cuts `region` and returns the page table entry that window was cut with, loaded from the
@@ -2083,5 +2083,36 @@ mod tests {
         let scale = shared(&scope, &[(COL, 8)]);
 
         values.__expand_mul_method(&scope, &scale);
+    }
+
+    #[test]
+    fn a_scaled_tile_stays_at_its_width_when_widened() {
+        use std::sync::Arc;
+        let scope = test_scope();
+        let mut device = crate::test_scope::bare_device();
+        device.features.memory_reinterpret = true;
+        device.features.alignment = true;
+        scope.state_mut().device_properties = Some(Arc::new(device));
+        let values = shared(&scope, &[(ROW, 4), (COL, 16)]);
+        let scale = shared(&scope, &[(ROW, 4), (COL, 16)]);
+        let scaled = values.__expand_mul_method(&scope, &scale);
+
+        let widened = scaled.__expand_widened_method(&scope);
+        assert_eq!(widened.__expand_vector_size_method(&scope), 1);
+    }
+
+    #[test]
+    fn a_non_memory_tile_stays_unchanged_when_widened() {
+        use std::sync::Arc;
+        let scope = test_scope();
+        let mut device = crate::test_scope::bare_device();
+        device.features.memory_reinterpret = true;
+        device.features.alignment = true;
+        scope.state_mut().device_properties = Some(Arc::new(device));
+        let recipe = Procedural::__expand_zero::<f32>(&scope, Space::new(&[(ROW, 4), (COL, 16)]))
+            .__expand_tile_method::<f32>(&scope);
+
+        let widened = recipe.__expand_widened_method(&scope);
+        assert_eq!(widened.place.space, recipe.place.space);
     }
 }

@@ -7,7 +7,7 @@
 use crate::algebra::constant::{Integer, IntegerExpand};
 use crate::layout::projection::carriers::dimension_offset;
 use crate::tile::kind::base::TileKindExpand;
-use crate::tile::kind::memory::base::{Access, Guard, Overhang, WindowStorage};
+use crate::tile::kind::memory::base::{Access, Guard, MemoryExpand, Overhang, WindowStorage};
 use crate::tile::kind::memory::view::projected::dimension_projection;
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
@@ -56,6 +56,7 @@ use crate::tile::kind::memory::view::matrix::{MatrixViewMut, ProjectedMatrix, Ti
 use crate::tile::kind::memory::view::projected::TileLayout;
 use crate::tile::kind::memory::view::windowed::{PastEdge, WindowedView, WindowedViewMut};
 use crate::tile::kind::memory::window::Window;
+use crate::tile::kind::raw::SliceGeometry;
 use crate::tile::packing::view::PackedView;
 
 #[cube]
@@ -1353,64 +1354,260 @@ fn outside_a_load(at: usize, rank: usize, width: usize) -> bool {
     width == 1 || at + 1 < rank
 }
 
-#[cube]
-pub fn revectored<H: Numeric>(this: &Memory, #[comptime] width: usize) -> Memory {
-    let old_width = comptime!(this.store().vector_size());
-    comptime!(assert!(
-        width > 0 && width.is_multiple_of(old_width),
-        "Tile::revectored: width {width} must be a positive multiple of current vector_size {old_width}"
-    ));
-    let ratio = width / old_width;
-    comptime!(assert!(
-        this.address() == AddressSpace::Shared,
-        "Tile::revectored: only shared-memory tiles can be revectored"
-    ));
-    comptime!(assert!(
-        this.store().packing() == Packing::Plain,
-        "Tile::revectored: only plain (unpacked) tiles can be revectored"
-    ));
-    comptime!(assert!(
-        this.store().stored_tiles().is_empty(),
-        "Tile::revectored: storage-tiled buffers cannot be revectored"
-    ));
-    comptime!(assert!(
-        this.access().storage == WindowStorage::Stored(Storage::Strided),
-        "Tile::revectored: only strided storage can be revectored"
-    ));
-    comptime!(assert!(
-        this.access().overhang == Overhang::Never,
-        "Tile::revectored: only Overhang::Never tiles can be revectored"
-    ));
-    comptime!(assert!(
-        this.projection().is_direct() && !this.layout().projection.is_tiled(),
-        "Tile::revectored: only direct, untiled projections can be revectored"
-    ));
-    comptime!(assert!(
-        this.layout().rows == RowArrangement::InOrder
-            && this.layout().order == StageOrder::AsSource,
-        "Tile::revectored: only dense, unswizzled stages in source order can be revectored"
-    ));
-    comptime!(assert!(
-        this.layout().paging.is_none() && this.source_window().is_none() && this.index().is_none(),
-        "Tile::revectored: paged, gathered or indexed tiles cannot be revectored"
-    ));
-    let first_line = this.store().first_line();
-    comptime!(assert!(
-        first_line.is_some_and(|line| line.is_multiple_of(ratio)),
-        "Tile::revectored: first_line {first_line:?} must be known and divisible by {ratio}"
-    ));
-    let ws = this.window_start().constant();
-    comptime!(assert!(
-        ws.is_some_and(|start| (start as usize).is_multiple_of(ratio)),
-        "Tile::revectored: window_start {ws:?} must be known and divisible by {ratio}"
-    ));
-    let rank = comptime!(this.projection().physical_rank());
-    comptime!(assert!(
-        rank >= 1,
-        "Tile::revectored: tile must have at least one axis"
-    ));
-    let last = rank - 1;
+/// Snapshot of a [`Memory`] window's comptime layout and backing geometry used to pick a wider
+/// load width for [`Memory::widened`].
+struct WidenedWindow<'a> {
+    pub address: AddressSpace,
+    pub old_width_values: usize,
+    pub elem_bytes: usize,
+    pub packing: Packing,
+    pub has_stored_tiles: bool,
+    pub storage: WindowStorage,
+    pub overhang: Overhang,
+    pub projection: &'a Projection,
+    pub layout_projection: &'a Projection,
+    pub rows: RowArrangement,
+    pub order: StageOrder,
+    pub paged: bool,
+    pub gathered_or_indexed: bool,
+    pub signed: bool,
+    pub has_boundaries: bool,
+    pub slice: Option<SliceGeometry>,
+    pub window_start_lines: Option<u64>,
+    pub logical_inner_extent_values: Option<usize>,
+    pub inner_shape_lines: Option<u64>,
+    pub inner_stride_lines: Option<u64>,
+    pub inner_origin_lines: Option<u64>,
+    pub inner_extent_lines: Option<u64>,
+    pub inner_bound_lines: Option<u64>,
+    pub outer_strides_lines: SmallVec<[Option<u64>; MAX_RANK]>,
+}
 
+/// Rescaled layout values for [`widened`] once a target width has been selected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WidenedPlan {
+    pub width_values: usize,
+    pub rows: RowArrangement,
+    pub window_start_lines: u32,
+    pub inner_shape_lines: u32,
+    pub inner_origin_lines: i32,
+    pub inner_extent_lines: u32,
+    pub inner_bound_lines: u32,
+    pub outer_strides_lines: SmallVec<[u32; MAX_RANK]>,
+}
+
+impl WidenedPlan {
+    /// Widest legal power-of-two widening plan for `window` under `properties`, or `None` when
+    /// `properties` lack memory reinterpretation/alignment support or no wider width satisfies the
+    /// layout and alignment requirements.
+    fn choose(
+        window: &WidenedWindow<'_>,
+        properties: Option<&cubecl::ir::DeviceProperties>,
+    ) -> Option<Self> {
+        let properties = properties?;
+        let supported = properties.features.memory_reinterpret
+            && (properties.features.alignment || properties.features.unaligned_io);
+        if !supported || !widening_eligible(window) {
+            return None;
+        }
+        properties
+            .io_optimized_vector_sizes(window.elem_bytes)
+            .filter(|&width| width > window.old_width_values)
+            .find_map(|width| Self::at_width(window, width))
+    }
+
+    /// Rescaled plan for `window` at `width`, or `None` if `width` does not satisfy alignment,
+    /// slice geometry, or divisibility invariants.
+    fn at_width(window: &WidenedWindow<'_>, width: usize) -> Option<Self> {
+        if !width.is_power_of_two() || !width.is_multiple_of(window.old_width_values) {
+            return None;
+        }
+        let ratio = width / window.old_width_values;
+        let logical = window.logical_inner_extent_values?;
+        if !logical.is_multiple_of(width) {
+            return None;
+        }
+        let slice = window.slice?;
+        if !slice_admits(
+            slice,
+            window.old_width_values,
+            width * window.elem_bytes,
+            ratio,
+        ) {
+            return None;
+        }
+        let rows = widened_rows(window.rows, ratio)?;
+        let outer_strides_lines = window
+            .outer_strides_lines
+            .iter()
+            .map(|&stride| div_exact::<u32>(stride, ratio))
+            .collect::<Option<SmallVec<[u32; MAX_RANK]>>>()?;
+        Some(Self {
+            width_values: width,
+            rows,
+            window_start_lines: div_exact::<u32>(window.window_start_lines, ratio)?,
+            inner_shape_lines: div_exact::<u32>(window.inner_shape_lines, ratio)?,
+            inner_origin_lines: div_exact::<i32>(window.inner_origin_lines, ratio)?,
+            inner_extent_lines: div_exact::<u32>(window.inner_extent_lines, ratio)?,
+            inner_bound_lines: div_exact::<u32>(window.inner_bound_lines, ratio)?,
+            outer_strides_lines,
+        })
+    }
+}
+
+/// Whether `window`'s kind, layout, and logical extent permit widening to a larger line width.
+fn widening_eligible(window: &WidenedWindow<'_>) -> bool {
+    let basic = window.address == AddressSpace::Shared
+        && window.packing == Packing::Plain
+        && !window.has_stored_tiles
+        && window.storage == WindowStorage::Stored(Storage::Strided)
+        && window.overhang == Overhang::Never
+        && window.projection.is_direct()
+        && !window.layout_projection.is_tiled()
+        && window.order == StageOrder::AsSource
+        && !window.paged
+        && !window.gathered_or_indexed
+        && !window.signed
+        && !window.has_boundaries;
+    let valid_inner = window.old_width_values > 0
+        && window.old_width_values.is_power_of_two()
+        && window.inner_stride_lines == Some(1)
+        && window
+            .inner_shape_lines
+            .and_then(|lines| usize::try_from(lines).ok())
+            .and_then(|lines| lines.checked_mul(window.old_width_values))
+            == window.logical_inner_extent_values;
+    basic && valid_inner
+}
+
+/// Whether `slice`'s backing vector width, alignment, and static line extents admit reinterpreting
+/// at `required_align` bytes and dividing lines by `ratio`.
+fn slice_admits(
+    slice: SliceGeometry,
+    old_width_values: usize,
+    required_align: usize,
+    ratio: usize,
+) -> bool {
+    let width_matches = slice.vector_width_values == Some(old_width_values);
+    let aligned = slice
+        .alignment_bytes
+        .is_some_and(|align| align >= required_align);
+    let divisible = slice.offset_lines.is_some_and(|v| v.is_multiple_of(ratio))
+        && slice.length_lines.is_some_and(|v| v.is_multiple_of(ratio))
+        && slice.array_lines.is_some_and(|v| v.is_multiple_of(ratio));
+    width_matches && aligned && divisible
+}
+
+/// Rescaled row arrangement for `rows` widened by `ratio`, admitting both in-order and padded
+/// stages whose padded line count stays divisible.
+fn widened_rows(rows: RowArrangement, ratio: usize) -> Option<RowArrangement> {
+    match rows {
+        RowArrangement::InOrder => Some(RowArrangement::InOrder),
+        RowArrangement::Padded { lines } if lines.is_multiple_of(ratio) => {
+            Some(RowArrangement::Padded {
+                lines: lines / ratio,
+            })
+        }
+        RowArrangement::Padded { .. } | RowArrangement::Swizzled(_) => None,
+    }
+}
+
+/// Divides a static non-negative coordinate by `ratio` when known and exact, fitting in `T`.
+fn div_exact<T: TryFrom<usize>>(value: Option<u64>, ratio: usize) -> Option<T> {
+    let raw = usize::try_from(value?).ok()?;
+    raw.is_multiple_of(ratio)
+        .then(|| T::try_from(raw / ratio).ok())
+        .flatten()
+}
+
+/// Innermost logical extent of `space` when non-empty and static.
+fn static_inner_extent(space: &Space) -> Option<usize> {
+    let rank = space.rank();
+    if rank == 0 {
+        return None;
+    }
+    let dim = space.dimension_at(rank - 1);
+    (!space.is_dynamic(dim)).then(|| space.extent(dim))
+}
+
+/// Chooses a [`WidenedPlan`] from `scope`'s device properties and `this`'s geometry.
+fn choose_widened_plan(
+    scope: &Scope,
+    this: &MemoryExpand,
+    space: &Space,
+    elem_bytes: usize,
+) -> Option<WidenedPlan> {
+    let rank = this.projection().physical_rank();
+    let layout = this.layout();
+    let window_ref = this.window();
+    if rank == 0
+        || space.rank() != rank
+        || layout.physical_shape.__expand_len_method(scope) != rank
+        || layout.physical_strides.__expand_len_method(scope) != rank
+        || window_ref.origin.__expand_len_method(scope) != rank
+        || window_ref.extent.__expand_len_method(scope) != rank
+        || window_ref.bound.__expand_len_method(scope) != rank
+    {
+        return None;
+    }
+    let last = rank - 1;
+    let store = this.store();
+    let outer_strides_lines = (0..last)
+        .map(|p| {
+            crate::algebra::constant::constant(
+                &layout.physical_strides.__expand_at_method(scope, p.into()),
+            )
+        })
+        .collect::<SmallVec<[Option<u64>; MAX_RANK]>>();
+    let window = WidenedWindow {
+        address: this.address(),
+        old_width_values: store.vector_size(),
+        elem_bytes,
+        packing: store.packing(),
+        has_stored_tiles: !store.stored_tiles().is_empty(),
+        storage: this.access().storage,
+        overhang: this.access().overhang,
+        projection: this.projection(),
+        layout_projection: &layout.projection,
+        rows: layout.rows,
+        order: layout.order,
+        paged: layout.paging.is_some(),
+        gathered_or_indexed: this.source_window().is_some() || this.index().is_some(),
+        signed: window_ref.signed,
+        has_boundaries: window_ref.boundaries.iter().any(Option::is_some),
+        slice: store.slice_geometry(scope),
+        window_start_lines: crate::algebra::constant::constant(
+            &this.__expand_window_start_method(scope),
+        ),
+        logical_inner_extent_values: static_inner_extent(space),
+        inner_shape_lines: crate::algebra::constant::constant(
+            &layout.physical_shape.__expand_at_method(scope, last.into()),
+        ),
+        inner_stride_lines: crate::algebra::constant::constant(
+            &layout
+                .physical_strides
+                .__expand_at_method(scope, last.into()),
+        ),
+        inner_origin_lines: crate::algebra::constant::constant(
+            &window_ref.origin.__expand_at_method(scope, last.into()),
+        ),
+        inner_extent_lines: crate::algebra::constant::constant(
+            &window_ref.extent.__expand_at_method(scope, last.into()),
+        ),
+        inner_bound_lines: crate::algebra::constant::constant(
+            &window_ref.bound.__expand_at_method(scope, last.into()),
+        ),
+        outer_strides_lines,
+    };
+    WidenedPlan::choose(&window, scope.state().device_properties.as_deref())
+}
+
+/// Applies a validated [`WidenedPlan`] to `this`, re-viewing its shared-memory backing at
+/// `plan.width_values` values per line.
+#[cube]
+fn apply_widened_plan<H: Numeric>(this: &Memory, #[comptime] plan: WidenedPlan) -> Memory {
+    let rank = comptime!(this.projection().physical_rank());
+    let last = comptime!(rank - 1);
     let mut physical_shape = Coords::<u32>::new();
     let mut physical_strides = Coords::<u32>::new();
     let mut origin = Coords::<i32>::new();
@@ -1418,84 +1615,70 @@ pub fn revectored<H: Numeric>(this: &Memory, #[comptime] width: usize) -> Memory
     let mut bound = Coords::<u32>::new();
 
     #[unroll]
-    for p in 0..rank {
-        if p == last {
-            let s_val = this.layout().physical_shape.at(p).constant();
-            let st_val = this.layout().physical_strides.at(p).constant();
-            let o_val = this.window().origin.at(p).constant();
-            let e_val = this.window().extent.at(p).constant();
-            let b_val = this.window().bound.at(p).constant();
-            comptime!(assert!(
-                s_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
-                "Tile::revectored: innermost physical shape {s_val:?} must be known and divisible by {ratio}"
-            ));
-            comptime!(assert!(
-                st_val == Some(1),
-                "Tile::revectored: innermost physical stride {st_val:?} must be 1"
-            ));
-            comptime!(assert!(
-                o_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
-                "Tile::revectored: innermost window origin {o_val:?} must be known and divisible by {ratio}"
-            ));
-            comptime!(assert!(
-                e_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
-                "Tile::revectored: innermost window extent {e_val:?} must be known and divisible by {ratio}"
-            ));
-            comptime!(assert!(
-                b_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
-                "Tile::revectored: innermost window bound {b_val:?} must be known and divisible by {ratio}"
-            ));
-            physical_shape.push(comptime!((s_val.unwrap() as usize / ratio) as u32).runtime());
-            physical_strides.push(1u32);
-            origin.push(comptime!((o_val.unwrap() as usize / ratio) as i32).runtime());
-            extent.push(comptime!((e_val.unwrap() as usize / ratio) as u32).runtime());
-            bound.push(comptime!((b_val.unwrap() as usize / ratio) as u32).runtime());
-        } else {
-            let st_val = this.layout().physical_strides.at(p).constant();
-            comptime!(assert!(
-                st_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
-                "Tile::revectored: outer stride on axis {p} ({st_val:?}) must be known and divisible by {ratio}"
-            ));
-            physical_shape.push(this.layout().physical_shape.at(p));
-            physical_strides.push(comptime!((st_val.unwrap() as usize / ratio) as u32).runtime());
-            origin.push(this.window().origin.at(p));
-            extent.push(this.window().extent.at(p));
-            bound.push(this.window().bound.at(p));
-        }
+    for p in 0..last {
+        physical_shape.push(this.layout().physical_shape.at(p));
+        physical_strides.push(comptime!(plan.outer_strides_lines[p]).runtime());
+        origin.push(this.window().origin.at(p));
+        extent.push(this.window().extent.at(p));
+        bound.push(this.window().bound.at(p));
     }
+    physical_shape.push(comptime!(plan.inner_shape_lines).runtime());
+    physical_strides.push(1u32);
+    origin.push(comptime!(plan.inner_origin_lines).runtime());
+    extent.push(comptime!(plan.inner_extent_lines).runtime());
+    bound.push(comptime!(plan.inner_bound_lines).runtime());
 
-    if ratio == 1 {
-        this.clone()
+    let size!(W) = plan.width_values;
+    let store = this.store().widened::<H, W>();
+    let layout = BufferLayout {
+        physical_shape,
+        physical_strides,
+        projection: comptime!(this.layout().projection.clone()),
+        rows: comptime!(plan.rows),
+        order: comptime!(this.layout().order),
+        paging: ComptimeOption::new_None(),
+    };
+    let window = Window::new(
+        origin,
+        extent,
+        bound,
+        comptime!(this.window().signed),
+        comptime!(this.window().boundaries.clone()),
+    );
+    let window_start = comptime!(plan.window_start_lines).runtime();
+    this.rebased(
+        store,
+        layout,
+        window,
+        comptime!(this.projection().clone()),
+        window_start,
+        RuntimeMap::integral(rank),
+        comptime!(this.access().clone()),
+        comptime!(this.unit_share()),
+        comptime!(this.split_share()),
+    )
+}
+
+/// Queries [`choose_widened_plan`] during kernel expansion.
+#[cube]
+fn widened_plan(
+    this: &Memory,
+    #[comptime] space: &Space,
+    #[comptime] elem_bytes: usize,
+) -> comptime_type!(Option<WidenedPlan>) {
+    intrinsic!(|scope| choose_widened_plan(scope, this, space, elem_bytes))
+}
+
+/// Re-views `this` at the widest vector width the scope's device properties, buffer alignment, and
+/// layout allow, returning `this` unchanged when widening does not apply.
+#[cube]
+pub fn widened<H: Numeric>(this: &Memory, #[comptime] space: &Space) -> Memory {
+    let elem_bytes = H::size().comptime();
+    let plan = widened_plan(this, space, elem_bytes);
+    if comptime!(plan.is_some()) {
+        apply_widened_plan::<H>(this, comptime!(plan.unwrap()))
     } else {
-        let size!(W) = width;
-        let store = this.store().revectored::<H, W>(ratio);
-        let layout = BufferLayout {
-            physical_shape,
-            physical_strides,
-            projection: comptime!(this.layout().projection.clone()),
-            rows: comptime!(this.layout().rows),
-            order: comptime!(this.layout().order),
-            paging: ComptimeOption::new_None(),
-        };
-        let window = Window::new(
-            origin,
-            extent,
-            bound,
-            comptime!(this.window().signed),
-            comptime!(this.window().boundaries.clone()),
-        );
-        let window_start = comptime!((ws.unwrap() as usize / ratio) as u32).runtime();
-        this.rebased(
-            store,
-            layout,
-            window,
-            comptime!(this.projection().clone()),
-            window_start,
-            RuntimeMap::integral(rank),
-            comptime!(this.access().clone()),
-            comptime!(this.unit_share()),
-            comptime!(this.split_share()),
-        )
+        this.clone()
     }
 }
 
@@ -2170,11 +2353,65 @@ mod tests {
         within::expand(&scope, memory, N, from, until);
     }
 
-    #[test]
-    fn revectored_widens_dense_strided_smem_before_and_after_restricted() {
-        use crate::test_scope::test_scope;
-        let scope = test_scope();
-        let space = Space::new(&[(A, 4), (S, 2), (B, 16)]);
+    fn device_with_reinterpret(max_vector_size: usize) -> cubecl::ir::DeviceProperties {
+        let mut device = crate::test_scope::bare_device();
+        device.features.memory_reinterpret = true;
+        device.features.alignment = true;
+        device.hardware.max_vector_size = max_vector_size;
+        device
+    }
+
+    fn scope_with_reinterpret(max_vector_size: usize) -> Scope {
+        use std::sync::Arc;
+        let scope = crate::test_scope::test_scope();
+        scope.state_mut().device_properties =
+            Some(Arc::new(device_with_reinterpret(max_vector_size)));
+        scope
+    }
+
+    fn scope_without_reinterpret() -> Scope {
+        use std::sync::Arc;
+        let scope = crate::test_scope::test_scope();
+        scope.state_mut().device_properties = Some(Arc::new(crate::test_scope::bare_device()));
+        scope
+    }
+
+    fn plain_widened_window(projection: &Projection) -> WidenedWindow<'_> {
+        WidenedWindow {
+            address: AddressSpace::Shared,
+            old_width_values: 1,
+            elem_bytes: 2,
+            packing: Packing::Plain,
+            has_stored_tiles: false,
+            storage: WindowStorage::Stored(Storage::Strided),
+            overhang: Overhang::Never,
+            projection,
+            layout_projection: projection,
+            rows: RowArrangement::InOrder,
+            order: StageOrder::AsSource,
+            paged: false,
+            gathered_or_indexed: false,
+            signed: false,
+            has_boundaries: false,
+            slice: Some(SliceGeometry {
+                offset_lines: Some(0),
+                length_lines: Some(64),
+                array_lines: Some(64),
+                vector_width_values: Some(1),
+                alignment_bytes: Some(128),
+            }),
+            window_start_lines: Some(0),
+            logical_inner_extent_values: Some(16),
+            inner_shape_lines: Some(16),
+            inner_stride_lines: Some(1),
+            inner_origin_lines: Some(0),
+            inner_extent_lines: Some(16),
+            inner_bound_lines: Some(16),
+            outer_strides_lines: SmallVec::from_slice(&[Some(16)]),
+        }
+    }
+
+    fn dense_smem_bf16(scope: &Scope, space: Space) -> crate::tile::base::TileExpand {
         let stage = SmemStage {
             space,
             vector_size: 1,
@@ -2183,73 +2420,200 @@ mod tests {
             alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
             owner: StageOwner::CUBE,
         };
-        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
-        let wide = tile.__expand_revectored_method(&scope, 8);
+        Memory::__expand_smem_owned::<half::bf16>(scope, &stage)
+    }
+
+    #[test]
+    fn widened_raises_dense_strided_smem_to_io_width() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let tile = dense_smem_bf16(&scope, Space::new(&[(A, 4), (S, 2), (B, 16)]));
+        let wide = tile.__expand_widened_method(&scope);
         assert_eq!(wide.__expand_vector_size_method(&scope), 8);
+    }
+
+    #[test]
+    fn widened_is_idempotent_across_repeated_calls() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let tile = dense_smem_bf16(&scope, Space::new(&[(A, 4), (S, 2), (B, 16)]));
+        let first = tile.__expand_widened_method(&scope);
+        let second = first.__expand_widened_method(&scope);
+        assert_eq!(second.__expand_vector_size_method(&scope), 8);
+    }
+
+    #[test]
+    fn widened_tile_preserves_width_through_restriction() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let tile = dense_smem_bf16(&scope, Space::new(&[(A, 4), (S, 2), (B, 16)]));
+        let wide = tile.__expand_widened_method(&scope);
         let role0 = wide.__expand_restricted_method(&scope, S, 0);
         let role1 = wide.__expand_restricted_method(&scope, S, 1);
         assert_eq!(role0.__expand_vector_size_method(&scope), 8);
         assert_eq!(role1.__expand_vector_size_method(&scope), 8);
-
-        // Also valid when revectored after restriction (first_line = 16, divisible by 8).
-        let after = tile
-            .__expand_restricted_method(&scope, S, 1)
-            .__expand_revectored_method(&scope, 8);
-        assert_eq!(after.__expand_vector_size_method(&scope), 8);
     }
 
     #[test]
-    #[should_panic(expected = "innermost physical shape")]
-    fn revectored_refuses_unaligned_innermost_shape() {
-        use crate::test_scope::test_scope;
-        let scope = test_scope();
-        let space = Space::new(&[(B, 12)]);
-        let stage = SmemStage {
-            space,
-            vector_size: 1,
-            storage: StageStorage::STRIDED,
-            units: None,
-            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
-            owner: StageOwner::CUBE,
-        };
-        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
-        let _ = tile.__expand_revectored_method(&scope, 8);
-    }
-
-    #[test]
-    #[should_panic(expected = "outer stride")]
-    fn revectored_refuses_unaligned_outer_stride() {
-        use crate::test_scope::test_scope;
-        let scope = test_scope();
-        let space = Space::new(&[(A, 4), (B, 12)]);
-        let stage = SmemStage {
-            space,
-            vector_size: 1,
-            storage: StageStorage::STRIDED,
-            units: None,
-            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
-            owner: StageOwner::CUBE,
-        };
-        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
-        let _ = tile.__expand_revectored_method(&scope, 8);
-    }
-
-    #[test]
-    #[should_panic(expected = "first_line")]
-    fn revectored_refuses_unaligned_first_line() {
-        use crate::test_scope::test_scope;
-        let scope = test_scope();
-        let space = Space::new(&[(A, 4), (S, 2), (B, 12)]);
-        let stage = SmemStage {
-            space,
-            vector_size: 1,
-            storage: StageStorage::STRIDED,
-            units: None,
-            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
-            owner: StageOwner::CUBE,
-        };
-        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+    fn widened_after_restriction_uses_widest_dividing_offset() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let tile = dense_smem_bf16(&scope, Space::new(&[(A, 4), (S, 2), (B, 12)]));
         let role1 = tile.__expand_restricted_method(&scope, S, 1);
-        let _ = role1.__expand_revectored_method(&scope, 8);
+        let wide = role1.__expand_widened_method(&scope);
+        assert_eq!(wide.__expand_vector_size_method(&scope), 4);
+    }
+
+    #[test]
+    fn widened_leaves_tile_unchanged_without_memory_reinterpret() {
+        let scope = scope_without_reinterpret();
+        let tile = dense_smem_bf16(&scope, Space::new(&[(A, 4), (S, 2), (B, 16)]));
+        let wide = tile.__expand_widened_method(&scope);
+        assert_eq!(wide.__expand_vector_size_method(&scope), 1);
+    }
+
+    #[test]
+    fn widened_leaves_tile_unchanged_without_alignment_support() {
+        use std::sync::Arc;
+        let scope = crate::test_scope::test_scope();
+        let mut device = crate::test_scope::bare_device();
+        device.features.memory_reinterpret = true;
+        device.features.alignment = false;
+        device.features.unaligned_io = false;
+        scope.state_mut().device_properties = Some(Arc::new(device));
+        let tile = dense_smem_bf16(&scope, Space::new(&[(A, 4), (S, 2), (B, 16)]));
+        let wide = tile.__expand_widened_method(&scope);
+        assert_eq!(wide.__expand_vector_size_method(&scope), 1);
+    }
+
+    #[test]
+    fn widened_caps_width_at_device_max_vector_size() {
+        let scope = scope_with_reinterpret(4);
+        let tile = dense_smem_bf16(&scope, Space::new(&[(A, 4), (B, 16)]));
+        let wide = tile.__expand_widened_method(&scope);
+        assert_eq!(wide.__expand_vector_size_method(&scope), 4);
+    }
+
+    #[test]
+    fn widened_composes_with_padded_row_arrangement() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.rows = RowArrangement::Padded { lines: 8 };
+        window.slice = Some(SliceGeometry {
+            offset_lines: Some(0),
+            length_lines: Some(96),
+            array_lines: Some(96),
+            vector_width_values: Some(1),
+            alignment_bytes: Some(128),
+        });
+        window.outer_strides_lines = SmallVec::from_slice(&[Some(24)]);
+        let plan = WidenedPlan::choose(&window, Some(&device)).expect("padded window should widen");
+        assert_eq!(plan.width_values, 8);
+        assert_eq!(plan.rows, RowArrangement::Padded { lines: 1 });
+        assert_eq!(plan.outer_strides_lines.as_slice(), &[3]);
+    }
+
+    #[test]
+    fn widened_caps_width_at_padded_row_divisibility() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.rows = RowArrangement::Padded { lines: 6 };
+        window.slice = Some(SliceGeometry {
+            offset_lines: Some(0),
+            length_lines: Some(88),
+            array_lines: Some(88),
+            vector_width_values: Some(1),
+            alignment_bytes: Some(128),
+        });
+        window.outer_strides_lines = SmallVec::from_slice(&[Some(22)]);
+        let plan = WidenedPlan::choose(&window, Some(&device)).expect("padded window should cap");
+        assert_eq!(plan.width_values, 2);
+        assert_eq!(plan.rows, RowArrangement::Padded { lines: 3 });
+        assert_eq!(plan.outer_strides_lines.as_slice(), &[11]);
+    }
+
+    #[test]
+    fn widened_refuses_underaligned_landing_buffer() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let (tile, _shared) =
+            Memory::__expand_landing::<half::bf16>(&scope, &Space::new(&[(A, 4), (B, 16)]), 32, 2);
+        let wide = tile.__expand_widened_method(&scope);
+        assert_eq!(wide.__expand_vector_size_method(&scope), 1);
+    }
+
+    #[test]
+    fn widened_refuses_plane_owned_runtime_slice_offset() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let stage = SmemStage {
+            space: Space::new(&[(A, 2), (B, 16)]),
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::Plane { planes: 2 },
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        let wide = tile.__expand_widened_method(&scope);
+        assert_eq!(wide.__expand_vector_size_method(&scope), 1);
+    }
+
+    #[test]
+    fn widened_refuses_non_divisible_logical_inner_extent() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let stage = SmemStage {
+            space: Space::new(&[(A, 2), (B, 15)]),
+            vector_size: 2,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<f32>(&scope, &stage);
+        let wide = tile.__expand_widened_method(&scope);
+        assert_eq!(wide.__expand_vector_size_method(&scope), 2);
+    }
+
+    #[test]
+    fn widened_plan_rejects_boundary_clamp() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.has_boundaries = true;
+        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+    }
+
+    #[test]
+    fn widened_plan_rejects_global_address_space() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.address = AddressSpace::Global;
+        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+    }
+
+    #[test]
+    fn widened_plan_rejects_swizzled_rows() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        let swizzle = crate::layout::row_arrangement::ChunkSwizzle::new(
+            &[8, 64],
+            crate::layout::row_arrangement::LineBytes(16),
+            2,
+        )
+        .expect("8x64 of 16B lines should swizzle");
+        window.rows = RowArrangement::Swizzled(swizzle);
+        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+    }
+
+    #[test]
+    fn widened_plan_rejects_mismatched_slice_vector_width() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.old_width_values = 2;
+        window.inner_shape_lines = Some(8);
+        window.inner_extent_lines = Some(8);
+        window.inner_bound_lines = Some(8);
+        window.outer_strides_lines = SmallVec::from_slice(&[Some(8)]);
+        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
     }
 }
