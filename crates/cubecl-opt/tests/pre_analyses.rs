@@ -1354,7 +1354,6 @@ fn scm_while_divergent_condition_likely_uniform() -> Result<()> {
         block_end(^before_block3v1): Anticipated({})
         branch.condition (cond_v3, x_v4): Anticipated({})
         block_end(^after_block4v1): Anticipated({})
-        branch.yield (value_v6): Anticipated({})
         value_v6 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e4})
         y_v7 = scf.while init_v0 : builtin.integer i64 {..} do {..}: Anticipated({})
         cond_v3 = plane.elect () [] []: <() -> (cube.bool )>: Anticipated({})
