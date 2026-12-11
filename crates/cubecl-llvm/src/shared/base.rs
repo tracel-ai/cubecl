@@ -497,6 +497,7 @@ fn lower(
     target.epilogue(&mut func_passes);
     func_passes.add_pass(BranchToSCFPass::default());
     func_passes.add_pass(DCEPass);
+    func_passes.add_pass(Mem2RegPass);
     func_passes.add_pass(RemoveStackMoves);
     func_passes.add_pass(DCEPass);
     func_passes.add_pass(SROAPass);
