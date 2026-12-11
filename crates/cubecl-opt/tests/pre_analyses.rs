@@ -1277,25 +1277,7 @@ fn scm_while_uniform_condition() -> Result<()> {
 
 #[test]
 fn scm_while_divergent_condition() -> Result<()> {
-    let input = r#"
-    builtin.module @module {
-      ^module_block():
-      builtin.func @f: builtin.function <(builtin.integer i64, builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)> [] {
-        ^entry(init: builtin.integer i64, a: builtin.integer i64, b: builtin.integer i64):
-          cond = plane.elect () [] []: <() -> (cube.bool)>;
-          y = scf.while init : builtin.integer i64 {
-            ^before(x: builtin.integer i64):
-              branch.condition (cond, x)
-          } do {
-            ^after(x2: builtin.integer i64):
-              value = math.i_add (a, b) [] []:
-                  <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>;
-              branch.yield (value)
-          };
-          branch.return y
-      }
-    }
-  "#;
+    let input = while_divergent_condition_input();
 
     let ctx = &mut Context::new();
     let actual = run_speculative_pre_analyses_on_text(ctx, input)?;
@@ -1316,6 +1298,76 @@ fn scm_while_divergent_condition() -> Result<()> {
     .assert_eq(&actual);
 
     Ok(())
+}
+
+fn while_divergent_condition_input() -> &'static str {
+    r#"
+    builtin.module @module {
+      ^module_block():
+      builtin.func @f: builtin.function <(builtin.integer i64, builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)> [] {
+        ^entry(init: builtin.integer i64, a: builtin.integer i64, b: builtin.integer i64):
+          cond = plane.elect () [] []: <() -> (cube.bool)>;
+          y = scf.while init : builtin.integer i64 {
+            ^before(x: builtin.integer i64):
+              branch.condition (cond, x)
+          } do {
+            ^after(x2: builtin.integer i64):
+              value = math.i_add (a, b) [] []:
+                  <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>;
+              branch.yield (value)
+          };
+          branch.return y
+      }
+    }
+  "#
+}
+
+#[test]
+fn scm_while_divergent_condition_likely_uniform() -> Result<()> {
+    let ctx = &mut Context::new();
+    let op = parse_from_str(
+        spaced(Operation::top_level_parser()),
+        ctx,
+        while_divergent_condition_input(),
+    )
+    .expect_ok(ctx);
+    let func = region_ops(ctx, op)[0];
+    let while_op = region_ops(ctx, func)
+        .into_iter()
+        .find(|op| Operation::get_opid(*op, ctx).to_string() == "scf.while")
+        .unwrap();
+    while_op.set_attr(
+        ctx,
+        &pliron::ident!("likely_uniform"),
+        pliron::builtin::attributes::UnitAttr::new(),
+    );
+    verify_operation(op, ctx)?;
+
+    let solver = compute_lcm_analyses(ctx, op, AnticipatedMode::Speculative)?;
+    let actual = display_sorted_anticipated(ctx, &solver, op);
+
+    // The marked loop is treated as uniform, so nothing is anticipated past its condition
+    expect![[r#"
+        block_end(^module_block_block1v1): Anticipated({})
+        block_end(^entry_block2v1): Anticipated({})
+        branch.return y_v7: Anticipated({})
+        block_end(^before_block3v1): Anticipated({})
+        branch.condition (cond_v3, x_v4): Anticipated({})
+        block_end(^after_block4v1): Anticipated({})
+        value_v6 = math.i_add (a_v1, b_v2) [] []: <(builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)>: Anticipated({e4})
+        y_v7 = scf.while init_v0 : builtin.integer i64 {..} do {..}: Anticipated({})
+        cond_v3 = plane.elect () [] []: <() -> (cube.bool )>: Anticipated({})
+        builtin.func @f: builtin.function <(builtin.integer i64, builtin.integer i64, builtin.integer i64) -> (builtin.integer i64)> {..}: Anticipated({})
+    "#]]
+    .assert_eq(&actual);
+
+    Ok(())
+}
+
+/// The ops in the entry block of the first region of `op`.
+fn region_ops(ctx: &Context, op: Ptr<Operation>) -> Vec<Ptr<Operation>> {
+    let block = op.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
+    block.deref(ctx).iter(ctx).collect()
 }
 
 // Example from the Branch Divergence Reduction Based on Code Motion paper to validate the different

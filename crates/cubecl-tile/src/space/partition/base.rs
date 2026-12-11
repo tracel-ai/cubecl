@@ -279,7 +279,20 @@ impl Iterable for PartitioningExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        RegionExpand::__expand_root(scope, &self).expand(scope, body)
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
+        RegionExpand::__expand_root(scope, &self).expand_with_likely_uniform(
+            scope,
+            likely_uniform,
+            body,
+        )
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
@@ -292,7 +305,20 @@ impl Iterable for &PartitioningExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        RegionExpand::__expand_root(scope, self).expand(scope, body)
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
+        RegionExpand::__expand_root(scope, self).expand_with_likely_uniform(
+            scope,
+            likely_uniform,
+            body,
+        )
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {

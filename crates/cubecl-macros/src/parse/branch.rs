@@ -9,7 +9,7 @@ use crate::{
     expression::{Block, Expression, MatchArm},
     parse::{
         expression::{add_variables_from_pat, is_runtime_compatible_variant, unwrap_noop},
-        helpers::is_comptime_attr,
+        helpers::{is_comptime_attr, is_likely_uniform_attr},
     },
     scope::{ClosureScope, Context},
     statement::Statement,
@@ -23,6 +23,7 @@ pub fn expand_for_loop(
 ) -> syn::Result<Expression> {
     let span = for_loop.span();
     let unroll = Unroll::from_attributes(&for_loop.attrs, context)?;
+    let likely_uniform = for_loop.attrs.iter().any(is_likely_uniform_attr);
     let var = parse_pat(*for_loop.pat)?;
     let is_mut_owned = !var.is_ref && var.mutability.is_some();
 
@@ -65,6 +66,7 @@ pub fn expand_for_loop(
         var_ty: var.ty,
         block,
         scope,
+        likely_uniform,
     })
 }
 
@@ -93,6 +95,7 @@ fn expand_for_in_loop(
 }
 
 pub fn expand_while_loop(while_loop: ExprWhile, context: &mut Context) -> syn::Result<Expression> {
+    let likely_uniform = while_loop.attrs.iter().any(is_likely_uniform_attr);
     let (cond, cond_scope) =
         context.in_scope(|ctx| Expression::from_expr_value(*while_loop.cond, ctx))?;
     let (body, scope) = context.in_scope(|ctx| {
@@ -105,20 +108,27 @@ pub fn expand_while_loop(while_loop: ExprWhile, context: &mut Context) -> syn::R
         cond_scope,
         body,
         scope,
+        likely_uniform,
     })
 }
 
 pub fn expand_loop(loop_expr: ExprLoop, context: &mut Context) -> syn::Result<Expression> {
+    let likely_uniform = loop_expr.attrs.iter().any(is_likely_uniform_attr);
     let (block, scope) = context.in_scope(|ctx| {
         ctx.in_closure_scope(ClosureScope::NestedWithoutValue, |ctx| {
             Block::from_block(loop_expr.body, ctx)
         })
     })?;
-    Ok(Expression::Loop { block, scope })
+    Ok(Expression::Loop {
+        block,
+        scope,
+        likely_uniform,
+    })
 }
 
 pub fn expand_if(if_expr: ExprIf, context: &mut Context) -> syn::Result<Expression> {
     let span = if_expr.span();
+    let likely_uniform = if_expr.attrs.iter().any(is_likely_uniform_attr);
     let condition = Expression::from_branch_selector_value(*if_expr.cond, context)
         .map_err(|_| syn::Error::new(span, "Unsupported if condition"))?;
 
@@ -161,6 +171,7 @@ pub fn expand_if(if_expr: ExprIf, context: &mut Context) -> syn::Result<Expressi
         condition: Box::new(condition),
         then_block,
         else_branch,
+        likely_uniform,
     })
 }
 

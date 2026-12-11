@@ -1918,11 +1918,20 @@ impl Iterable for TileExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
         let walk = self.__expand_walk_method(scope);
         if walk.const_len() == Some(1) {
             walk.expand_unroll(scope, body)
         } else {
-            walk.expand(scope, body)
+            walk.expand_with_likely_uniform(scope, likely_uniform, body)
         }
     }
 
@@ -1936,7 +1945,17 @@ impl Iterable for &TileExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.clone().expand(scope, body)
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
+        self.clone()
+            .expand_with_likely_uniform(scope, likely_uniform, body)
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {

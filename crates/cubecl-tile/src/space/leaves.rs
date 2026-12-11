@@ -38,11 +38,20 @@ impl Iterable for LeavesExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        each_leaf(self.region, scope, body, false);
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
+        each_leaf(self.region, scope, body, false, likely_uniform);
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        each_leaf(self.region, scope, body, true);
+        each_leaf(self.region, scope, body, true, false);
     }
 }
 
@@ -52,11 +61,12 @@ fn each_leaf(
     scope: &Scope,
     body: &mut dyn FnMut(&Scope, RegionExpand),
     unroll: bool,
+    likely_uniform: bool,
 ) {
     if region.path().at_bottom() {
         body(scope, region)
     } else {
-        each_leaf_below(region, scope, body, unroll)
+        each_leaf_below(region, scope, body, unroll, likely_uniform)
     }
 }
 
@@ -67,7 +77,9 @@ fn each_leaf_below(
     scope: &Scope,
     body: &mut dyn FnMut(&Scope, RegionExpand),
     unroll: bool,
+    likely_uniform: bool,
 ) {
-    let mut below = |scope: &Scope, child: RegionExpand| each_leaf(child, scope, body, unroll);
-    each_below(region, scope, &mut below, unroll)
+    let mut below =
+        |scope: &Scope, child: RegionExpand| each_leaf(child, scope, body, unroll, likely_uniform);
+    each_below(region, scope, &mut below, unroll, likely_uniform)
 }

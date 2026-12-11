@@ -405,6 +405,7 @@ impl Expression {
                 var_ty,
                 block,
                 scope,
+                likely_uniform,
             } => {
                 let for_ty = frontend_type("branch");
 
@@ -416,29 +417,35 @@ impl Expression {
                 let block = context.in_fn_mut(scope, |ctx| block.to_tokens(ctx));
                 let var_ty = var_ty.as_ref().map(|it| quote![: #it]);
 
-                quote![#for_ty::for_expand(scope, #range, #unroll, |scope, #var_name #var_ty| {#block})]
+                quote![#for_ty::for_expand_with_likely_uniform(scope, #range, #unroll, #likely_uniform, |scope, #var_name #var_ty| {#block})]
             }
             Expression::WhileLoop {
                 cond,
                 cond_scope,
                 body,
                 scope,
+                likely_uniform,
             } => {
                 let loop_ty = frontend_type("WhileBuilder");
                 let cond = context.in_fn_mut(cond_scope, |ctx| cond.to_tokens(ctx));
                 let block = context.in_fn_mut(scope, |ctx| body.to_tokens(ctx));
-                quote![#loop_ty::new(scope, |scope| #cond).with_body(scope, |scope| {#block})]
+                quote![#loop_ty::new_with_likely_uniform(scope, #likely_uniform, |scope| #cond).with_body(scope, |scope| {#block})]
             }
-            Expression::Loop { block, scope } => {
+            Expression::Loop {
+                block,
+                scope,
+                likely_uniform,
+            } => {
                 let loop_ty = frontend_type("branch");
                 let block = context.in_fn_mut(scope, |ctx| block.to_tokens(ctx));
 
-                quote![#loop_ty::loop_expand(scope, |scope| {#block})]
+                quote![#loop_ty::loop_expand_with_likely_uniform(scope, #likely_uniform, |scope| {#block})]
             }
             Expression::If {
                 condition,
                 then_block,
                 else_branch,
+                ..
             } if condition.is_const() => {
                 let as_const = condition.as_const(context).unwrap();
                 let then_block = then_block.to_tokens(context);
@@ -452,13 +459,14 @@ impl Expression {
                 condition,
                 then_block,
                 else_branch: Some(else_branch),
+                likely_uniform,
             } if then_block.ret.is_some() && else_branch.needs_terminator() => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
                 quote! {
-                    #path::branch::if_else_expr_expand(scope, #condition, |scope| {#then_block})
+                    #path::branch::if_else_expr_expand_with_likely_uniform(scope, #condition, #likely_uniform, |scope| {#then_block})
                         .or_else(scope, |scope| {#else_branch})
                 }
             }
@@ -466,26 +474,28 @@ impl Expression {
                 condition,
                 then_block,
                 else_branch: Some(else_branch),
+                likely_uniform,
             } => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
                 quote! {
-                    #path::branch::if_else_expand(scope, #condition, |scope| {#then_block})
+                    #path::branch::if_else_expand(scope, #condition, #likely_uniform, |scope| {#then_block})
                         .or_else(scope, |scope| {#else_branch})
                 }
             }
             Expression::If {
                 condition,
                 then_block,
+                likely_uniform,
                 ..
             } => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 quote! {
-                    #path::branch::if_expand(scope, #condition, |scope| {#then_block})
+                    #path::branch::if_expand(scope, #condition, #likely_uniform, |scope| {#then_block})
                 }
             }
             Expression::Switch {
@@ -835,10 +845,10 @@ impl Expression {
                         Some(else_branch) => {
                             let else_branch = else_branch.to_tokens(context);
                             quote! {
-                                #if_else_expand(scope, __cond, |scope| {#block}).or_else(scope, |scope| {#else_branch});
+                                #if_else_expand(scope, __cond, false, |scope| {#block}).or_else(scope, |scope| {#else_branch});
                             }
                         }
-                        None => quote![#if_expand(scope, __cond, |scope| {#block});],
+                        None => quote![#if_expand(scope, __cond, false, |scope| {#block});],
                     };
 
                     quote! {{

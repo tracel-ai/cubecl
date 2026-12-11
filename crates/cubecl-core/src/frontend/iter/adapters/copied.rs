@@ -14,10 +14,20 @@ where
     type Item = T;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, T)) {
-        self.iter.expand(scope, &mut |scope, item| {
-            let value = item.__expand_deref_method(scope);
-            body(scope, value);
-        });
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, T),
+    ) {
+        self.iter
+            .expand_with_likely_uniform(scope, likely_uniform, &mut |scope, item| {
+                let value = item.__expand_deref_method(scope);
+                body(scope, value);
+            });
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, T)) {
