@@ -1,5 +1,5 @@
 use super::{
-    HostAtomicRange, HostMemoryApi, HostRange, StorageHandle, StorageId, StorageUtilization,
+    HostAtomicRange, HostImport, HostMemoryApi, StorageHandle, StorageId, StorageUtilization,
 };
 use crate::device_events::{Event, EventApi};
 use crate::driver::DriverError;
@@ -27,7 +27,7 @@ pub struct HostImporter<A: HostMemoryApi> {
 /// What an import keeps alive, and pins, for as long as a device reads it.
 #[derive(Clone)]
 pub enum HeldMemory {
-    /// The whole memory of a [`HostRange`].
+    /// The whole memory of a [`HostRange`](super::HostRange).
     Range(Arc<Bytes>),
     /// The words of a [`HostAtomicRange`].
     AtomicRange(HostAtomicRange),
@@ -73,16 +73,20 @@ impl<A: HostMemoryApi> HostImporter<A> {
     }
 
     /// Imports `host`, which the device reads until its id is released.
-    pub fn import(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
-        let held = HeldMemory::Range(host.memory().clone());
-        let first = host.memory().as_ptr().wrapping_add(host.offset() as usize);
-        self.import_held(held, first, host.len())
-    }
-
-    /// Imports `host`, which the device reads until its id is released.
-    pub fn import_atomic(&mut self, host: &HostAtomicRange) -> Result<StorageHandle, IoError> {
-        let held = HeldMemory::AtomicRange(host.clone());
-        self.import_held(held, host.as_ptr(), host.size_bytes() as u64)
+    pub fn import(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
+        let (held, first) = match host {
+            HostImport::Range(range) => (
+                HeldMemory::Range(range.memory().clone()),
+                range
+                    .memory()
+                    .as_ptr()
+                    .wrapping_add(range.offset() as usize),
+            ),
+            HostImport::AtomicRange(words) => {
+                (HeldMemory::AtomicRange(words.clone()), words.as_ptr())
+            }
+        };
+        self.import_held(held, first, host.size_bytes())
     }
 
     /// The device's address of import `id`, or `None` when it is no import.
@@ -240,22 +244,22 @@ mod tests {
     #[test]
     fn an_atomic_range_import_spans_its_pages() {
         let (_, mut first, _) = devices();
-        let host = HostAtomicRange::zeroed(1);
-        let handle = first.import_atomic(&host).unwrap();
-        assert_eq!(handle.size(), host.size_bytes() as u64);
+        let host = HostImport::from(HostAtomicRange::zeroed(1));
+        let handle = first.import(&host).unwrap();
+        assert_eq!(handle.size(), host.size_bytes());
     }
 
     #[test]
     fn an_atomic_range_registers_once() {
         let (driver, mut first, _) = devices();
-        first.import_atomic(&HostAtomicRange::zeroed(1)).unwrap();
+        first.import(&HostAtomicRange::zeroed(1).into()).unwrap();
         assert_eq!(driver.pins.get(), 1);
     }
 
     #[test]
     fn the_last_release_of_an_atomic_range_unpins_it() {
         let (driver, mut first, _) = devices();
-        let handle = first.import_atomic(&HostAtomicRange::zeroed(1)).unwrap();
+        let handle = first.import(&HostAtomicRange::zeroed(1).into()).unwrap();
         first.release_after_stream(&[handle.id]);
         assert_eq!(driver.unpins.get(), 1);
     }
@@ -264,7 +268,7 @@ mod tests {
     fn an_import_spans_its_range() {
         let (_, mut first, _) = devices();
         let handle = first.import(&host()).unwrap();
-        assert_eq!(handle.size(), host().len());
+        assert_eq!(handle.size(), host().size_bytes());
     }
 
     #[test]

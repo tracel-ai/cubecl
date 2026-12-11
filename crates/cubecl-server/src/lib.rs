@@ -42,7 +42,7 @@
 //!
 //! A runtime imports host memory through its [`storage::HostMemoryApi`], the driver's pinning
 //! calls: a [`storage::HostImports`] in each stream's storage imports a
-//! [`storage::HostRange`] for its device, and the runtime's [`storage::HostPins`] pins each
+//! [`storage::HostImport`] for its device, and the runtime's [`storage::HostPins`] pins each
 //! memory once for all of them.
 
 #[cfg(feature = "std")]

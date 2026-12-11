@@ -7,7 +7,7 @@ use core::sync::atomic::AtomicU32;
 const WORD_BYTES: usize = core::mem::size_of::<AtomicU32>();
 
 /// Host memory of [`AtomicU32`] words a device imports
-/// ([`Client::import_host_atomic_range`](crate::client::Client::import_host_atomic_range)) and its
+/// ([`Client::import_host_memory`](crate::client::Client::import_host_memory)) and its
 /// kernels read in place, while the host stores to it.
 ///
 /// The words are shared behind an [`Arc`]: the host stores through [`AtomicU32`], so a device

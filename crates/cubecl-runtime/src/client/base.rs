@@ -22,12 +22,11 @@ use crate::{
         MemoryLayoutDescriptor, PeerAccess, ProfileError, ReduceOperation, Server, ServerError,
         ServerStorage, ServerUtilities,
     },
-    storage::{ManagedResource, StorageAllocator},
+    storage::{HostImport, ManagedResource, StorageAllocator},
     throughput::{ThroughputError, ThroughputKey, ThroughputValue},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
-use core::ops::Range;
 use cubecl_common::{
     bytes::Bytes,
     device::{DeviceId, ServiceId},
@@ -490,8 +489,9 @@ impl Client {
         BufferCreator::new(self).empty_contiguous(size)
     }
 
-    /// A handle to `range` of `host`, the [`HostRange`](crate::storage::HostRange) this device's
-    /// kernels read in place: nothing is copied to the device.
+    /// A handle to `host`, a [`HostRange`](crate::storage::HostRange) or a
+    /// [`HostAtomicRange`](crate::storage::HostAtomicRange) this device's kernels read in place:
+    /// nothing is copied to the device.
     ///
     /// One device may import several ranges of a memory, and each device imports on its own:
     /// [sharing](Self::share_with_peers) an import and collectives refuse it.
@@ -504,8 +504,9 @@ impl Client {
     ///
     /// # Assumptions
     ///
-    /// No [resource](Self::get_resource) of the handle outlives its device's service, which lets go
-    /// of the import as it closes.
+    /// - No [resource](Self::get_resource) of the handle outlives its device's service, which
+    ///   lets go of the import as it closes.
+    /// - For a [`HostAtomicRange`](crate::storage::HostAtomicRange), those of the type.
     ///
     /// # Guarantees
     ///
@@ -522,52 +523,10 @@ impl Client {
     /// # Errors
     ///
     /// [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused) when the device
-    /// lacks [`Features::host_memory_import`], when a stream of the device records a graph, when
-    /// `host` and `range` make no [`HostRange`](crate::storage::HostRange), or when the driver
-    /// refuses it, such as past a limit on the memory it pins.
-    pub fn import_host_memory(
-        &self,
-        host: &Arc<Bytes>,
-        range: Range<u64>,
-    ) -> Result<Handle, ServerError> {
-        BufferCreator::new(self).import_host_memory(host, range)
-    }
-
-    /// A handle to `host`, the [`HostAtomicRange`](crate::storage::HostAtomicRange) this device's
-    /// kernels read in place while the host stores to it.
-    ///
-    /// Kernels read its words with a system-scope atomic load, `Atomic::load_at` at
-    /// `SyncScope::System`.
-    ///
-    /// # Assumptions
-    ///
-    /// - A kernel that spins on a word sees the exit value stored before the device is
-    ///   synchronized or dropped, since dropping the device waits for its work.
-    /// - Kernels read the words only with `Atomic::load_at(SyncScope::System)`: a plain read may
-    ///   be hoisted or cached and never see a store.
-    /// - No resource of the handle outlives its device's service, as
-    ///   [`import_host_memory`](Self::import_host_memory) assumes.
-    ///
-    /// Only per-word visibility is promised: a host `Relaxed` store with a device relaxed
-    /// system-scope load orders nothing across words, so a protocol that writes data and then
-    /// raises a flag needs a `Release` store on the host and an acquire load on the device.
-    ///
-    /// # Guarantees
-    ///
-    /// As [`import_host_memory`](Self::import_host_memory), for the memory of `host`: it stays
-    /// pinned and alive until the last work reading the handle completes, and the handle is
-    /// read-only on the device.
-    ///
-    /// # Errors
-    ///
-    /// [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused) when the device
     /// lacks [`Features::host_memory_import`], when a stream of the device records a graph, or
     /// when the driver refuses it, such as past a limit on the memory it pins.
-    pub fn import_host_atomic_range(
-        &self,
-        host: &crate::storage::HostAtomicRange,
-    ) -> Result<Handle, ServerError> {
-        BufferCreator::new(self).import_host_atomic_range(host)
+    pub fn import_host_memory(&self, host: impl Into<HostImport>) -> Result<Handle, ServerError> {
+        BufferCreator::new(self).import_host_memory(host.into())
     }
 
     /// Reserves `shape` in the storage, and returns a tensor handle for it.

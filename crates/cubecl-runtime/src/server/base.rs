@@ -1,6 +1,6 @@
 use super::{CaptureStatus, DeviceCaptures, Handle};
 use crate::kernel::BufferIOAttr;
-use crate::storage::{HostAtomicRange, HostRange};
+use crate::storage::HostImport;
 use crate::{
     client::Client,
     compiler::CompilationError,
@@ -874,31 +874,7 @@ pub trait Server:
     /// default, a stream records a graph, or the driver refuses it.
     fn import_host_memory(
         &mut self,
-        host: HostRange,
-        stream_id: StreamId,
-    ) -> Result<Handle, ServerError> {
-        let _ = stream_id;
-        Err(IoError::HostMemoryRefused {
-            reason: alloc::format!("this runtime imports no host memory ({host:?})").into(),
-            backtrace: BackTrace::capture(),
-        }
-        .into())
-    }
-
-    /// A handle to `host`, which this device's kernels then read in place, on the given
-    /// [stream](StreamId), while the host stores to it.
-    ///
-    /// # Guarantees
-    ///
-    /// As [`import_host_memory`](Self::import_host_memory), for the memory of `host`.
-    ///
-    /// # Errors
-    ///
-    /// [`IoError::HostMemoryRefused`] when the device imports no host memory, which is the
-    /// default, a stream records a graph, or the driver refuses it.
-    fn import_host_atomic_range(
-        &mut self,
-        host: HostAtomicRange,
+        host: HostImport,
         stream_id: StreamId,
     ) -> Result<Handle, ServerError> {
         let _ = stream_id;

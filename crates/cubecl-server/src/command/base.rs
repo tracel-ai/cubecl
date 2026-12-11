@@ -26,9 +26,7 @@ use crate::memory_management::{Cleanup, release_or_leak};
 use crate::server::{
     BufferBinding, CopyDescriptor, Handle, IoError, LaunchError, PeerBinding, ServerError,
 };
-use crate::storage::{
-    HostAtomicRange, HostRange, ManagedResource, StorageAllocator, StorageHandle,
-};
+use crate::storage::{HostImport, ManagedResource, StorageAllocator, StorageHandle};
 use crate::stream::ResolvedStreams;
 use crate::stream::{Placement, TouchedPage};
 use alloc::boxed::Box;
@@ -363,23 +361,9 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// [`IoError::HostMemoryRefused`] when a stream of the device records a graph, the device
     /// imports no host memory, or its driver refuses the range.
-    pub fn import_host_memory(&mut self, host: &HostRange) -> Result<Handle, IoError> {
-        self.import_host(host.len(), |storage| storage.import_host_memory(host))
-    }
-
-    /// A handle to `host`, which the device's kernels read in place, imported into the current
-    /// stream's memory.
-    ///
-    /// # Guarantees
-    ///
-    /// As [`import_host_memory`](Self::import_host_memory).
-    ///
-    /// # Errors
-    ///
-    /// As [`import_host_memory`](Self::import_host_memory).
-    pub fn import_host_atomic_range(&mut self, host: &HostAtomicRange) -> Result<Handle, IoError> {
-        self.import_host(host.size_bytes() as u64, |storage| {
-            storage.import_host_atomic_range(host)
+    pub fn import_host_memory(&mut self, host: &HostImport) -> Result<Handle, IoError> {
+        self.import_host(host.size_bytes(), |storage| {
+            storage.import_host_memory(host)
         })
     }
 

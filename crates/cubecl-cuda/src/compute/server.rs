@@ -34,7 +34,7 @@ use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
-    storage::{HostAtomicRange, HostRange, ManagedResource},
+    storage::{HostImport, ManagedResource},
     stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
 };
 use cudarc::driver::sys::{
@@ -122,22 +122,12 @@ impl Server for CudaServer {
 
     fn import_host_memory(
         &mut self,
-        host: HostRange,
+        host: HostImport,
         stream_id: StreamId,
     ) -> Result<Handle, ServerError> {
         Ok(self
             .command_no_inputs(stream_id)?
             .import_host_memory(&host)?)
-    }
-
-    fn import_host_atomic_range(
-        &mut self,
-        host: HostAtomicRange,
-        stream_id: StreamId,
-    ) -> Result<Handle, ServerError> {
-        Ok(self
-            .command_no_inputs(stream_id)?
-            .import_host_atomic_range(&host)?)
     }
 
     fn initialize_memory(

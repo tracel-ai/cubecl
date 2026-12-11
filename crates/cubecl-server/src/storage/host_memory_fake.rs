@@ -2,7 +2,7 @@
 
 extern crate std;
 
-use super::{HostImports, HostMemoryApi, HostPins, HostRange};
+use super::{HostImport, HostImports, HostMemoryApi, HostPins, HostRange};
 use crate::device_events::EventApi;
 use crate::driver::DriverError;
 use alloc::boxed::Box;
@@ -141,8 +141,10 @@ pub fn devices() -> (&'static Driver, HostImports<Fake>, HostImports<Fake>) {
 }
 
 /// One chunk of aligned host memory, whole.
-pub fn host() -> HostRange {
+pub fn host() -> HostImport {
     let bytes =
         Bytes::zeroed_aligned(HOST_MEMORY_ALIGNMENT_BYTES, HOST_MEMORY_ALIGNMENT_BYTES).unwrap();
-    HostRange::new(Arc::new(bytes), 0..HOST_MEMORY_ALIGNMENT_BYTES as u64).unwrap()
+    HostRange::new(Arc::new(bytes), 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
+        .unwrap()
+        .into()
 }

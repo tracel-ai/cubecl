@@ -9,10 +9,9 @@ use crate::{
         CopyDescriptor, Handle, IoError, MemoryLayout, MemoryLayoutDescriptor,
         MemoryLayoutStrategy, Server, ServerError,
     },
-    storage::{HostAtomicRange, HostRange},
+    storage::HostImport,
 };
-use alloc::{format, sync::Arc, vec, vec::Vec};
-use core::ops::Range;
+use alloc::{format, vec, vec::Vec};
 use cubecl_common::{
     bytes::{AllocationProperty, Bytes},
     device_handle::DeviceHandle,
@@ -180,25 +179,11 @@ impl<'a> BufferCreator<'a> {
         });
     }
 
-    /// A handle to `range` of `host`, which the device reads in place.
-    pub fn import_host_memory(
-        &self,
-        host: &Arc<Bytes>,
-        range: Range<u64>,
-    ) -> Result<Handle, ServerError> {
+    /// A handle to `host`, which the device reads in place.
+    pub fn import_host_memory(&self, host: HostImport) -> Result<Handle, ServerError> {
         self.require_host_memory_import()?;
-        let host = HostRange::new(host.clone(), range)?;
         on_stream(self.client, move |server, stream_id| {
             server.import_host_memory(host, stream_id)
-        })
-    }
-
-    /// A handle to `host`, which the device reads in place.
-    pub fn import_host_atomic_range(&self, host: &HostAtomicRange) -> Result<Handle, ServerError> {
-        self.require_host_memory_import()?;
-        let host = host.clone();
-        on_stream(self.client, move |server, stream_id| {
-            server.import_host_atomic_range(host, stream_id)
         })
     }
 
