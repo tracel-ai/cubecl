@@ -89,6 +89,36 @@ pub fn restricted_parts(
     )
 }
 
+/// [`Tile::revectored`]: a dense, unswizzled shared-memory window re-viewed at `width` values per
+/// line.
+#[cube]
+pub fn revectored_parts(this: &Tile, #[comptime] width: usize) -> Tile {
+    let define!(H) = this.element();
+    let scaled = this.carried_scales().scaled();
+    if comptime!(scaled) {
+        panic!(
+            "Tile::revectored: these values carry scales, which cannot be revectored directly; \
+             take them out first (`Tile::factor`)"
+        )
+    }
+    let kind = match &this.kind() {
+        TileKind::Memory(g) => TileKind::new_Memory(g.revectored::<H>(width)),
+        TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_) => panic!(
+            "Tile::revectored: only a shared-memory tile can be revectored"
+        ),
+    };
+    Tile::from_parts(
+        kind,
+        this.carried_scales().clone(),
+        comptime!(this.placement().clone()),
+        comptime!(this.element()),
+    )
+}
+
 /// The scales `this` carries over the run from `from` until `until` along `dimension`: all of
 /// them where the run starts at the first cell.
 #[cube]

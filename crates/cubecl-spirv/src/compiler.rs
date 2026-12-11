@@ -254,6 +254,7 @@ impl SpirvCompiler {
 
         func_passes.add_pass(Mem2RegPass);
         func_passes.add_pass(SROAPass);
+        func_passes.add_pass(Mem2RegPass);
         func_passes.add_pass(DCEPass);
 
         passes.add_pass(NestedOpsPass::new(func_passes));

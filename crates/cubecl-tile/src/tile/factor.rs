@@ -355,15 +355,29 @@ impl FactorExpand {
         }
     }
 
+    /// The factor as a reader of `values` reads it: the levels it reads at each line, the
+    /// innermost and every coarser one that varies across `values`, and the levels it reads once,
+    /// each one value over `values`.
+    pub fn split_over(&self, scope: &Scope, values: &Space) -> (FactorExpand, FactorExpand) {
+        let (per_line, once): (Vec<_>, Vec<_>) = self
+            .alone()
+            .enumerate()
+            .partition(|(level, scale)| read_per_line(scope, *level, scale, values));
+        let factor = |levels: Vec<(usize, TileExpand)>| FactorExpand {
+            scales: levels.into_iter().map(|(_, scale)| scale).collect(),
+            ..FactorExpand::default()
+        };
+        (factor(per_line), factor(once))
+    }
+
+    /// The product of its scales, each read at its origin.
+    pub fn at_origin(&self, scope: &Scope) -> NativeExpand<f32> {
+        product_at_origin(scope, self.leaves())
+    }
+
     /// [`Factor::coarse`] as the kernel expands.
     pub fn coarse(&self, scope: &Scope) -> NativeExpand<f32> {
-        let mut scaled: NativeExpand<f32> =
-            ExpandValue::constant(1u64.into(), f32::elem_type(scope)).into();
-        for scale in self.leaves().skip(1) {
-            let one = scale_at_origin(scope, scale);
-            scaled = MulExpand::__expand_mul_method(scaled, scope, one);
-        }
-        scaled
+        product_at_origin(scope, self.leaves().skip(1))
     }
 
     /// This factor with `place` applied to every scale that spans `dimension`, which carries its
@@ -549,18 +563,14 @@ impl FactorExpand {
 
     /// [`Factor::whole`] as the kernel expands.
     fn product_of_wholes(&self, scope: &Scope) -> NativeExpand<f32> {
-        let mut product: NativeExpand<f32> =
-            ExpandValue::constant(1u64.into(), f32::elem_type(scope)).into();
         for scale in self.leaves() {
             assert!(
                 !addresses_any(scope, scale),
                 "Factor::whole: a scale that varies across the output is applied where the output \
                  is written through memory, not on the sum's fragments"
             );
-            let one = scale_at_origin(scope, scale);
-            product = MulExpand::__expand_mul_method(product, scope, one);
         }
-        product
+        self.at_origin(scope)
     }
 
     /// The field of the words the innermost scales hold, `None` where they hold scales.
@@ -704,6 +714,36 @@ fn refuse_varying_coarser(scope: &Scope, scale: TileExpand) -> TileExpand {
     scale
 }
 
+/// Whether `scale` varies along a dimension `values` spans more than one position of, a
+/// dimension of runtime extent counting as one: a scale that does not is one value over them,
+/// which a read at the origin gets right.
+fn varies_across(scope: &Scope, scale: &TileExpand, values: &Space) -> bool {
+    values.dimensions().any(|dimension| {
+        scale.varies_along(scope, dimension)
+            && (values.is_dynamic(dimension) || values.extent(dimension) > 1)
+    })
+}
+
+/// Whether a reader of `values` reads `scale`, the factor's level `level` counted from the
+/// innermost, at each line: the innermost always, a coarser one where it varies across `values`.
+fn read_per_line(scope: &Scope, level: usize, scale: &TileExpand, values: &Space) -> bool {
+    level == 0 || varies_across(scope, scale, values)
+}
+
+/// The product of `scales`, each read at its origin.
+fn product_at_origin<'a>(
+    scope: &Scope,
+    scales: impl IntoIterator<Item = &'a TileExpand>,
+) -> NativeExpand<f32> {
+    let mut product: NativeExpand<f32> =
+        ExpandValue::constant(1u64.into(), f32::elem_type(scope)).into();
+    for scale in scales {
+        let one = scale_at_origin(scope, scale);
+        product = MulExpand::__expand_mul_method(product, scope, one);
+    }
+    product
+}
+
 /// Whether `scale` varies along any dimension it spans.
 fn addresses_any(scope: &Scope, scale: &TileExpand) -> bool {
     let projection = scale.clone().__expand_projection_method(scope);
@@ -746,14 +786,16 @@ fn origin_of(scope: &Scope, space: &Space) -> CoordsExpand<u32> {
     origin
 }
 
-/// A factor as a leaf reads it: the innermost level per line, coarser levels as one value.
+/// A factor as a leaf reads it: the innermost level and every coarser one that varies across the
+/// tile per line, the others as one value.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct FactorReader {
-    /// The innermost level, or nothing at all.
-    pub inner: Factor,
-    /// Every coarser level, already met.
-    pub coarse: f32,
+    /// The levels read per line: the innermost and every coarser one that varies across the
+    /// values, or nothing at all.
+    pub per_line: Factor,
+    /// The product of every other level, each one value over the values, read once.
+    pub once: f32,
     /// The values' space, which a line's `(row, col)` resolves to a coordinate through.
     #[cube(comptime)]
     pub values: Space,
@@ -775,8 +817,8 @@ impl FactorReader {
         self.apply_scale::<E, V>(value, self.scale_at_pos(pos))
     }
 
-    /// The scale covering the line at `pos` of the values' matrix (innermost scale times `coarse`),
-    /// or `1.0` when unscaled.
+    /// The scale covering the line at `pos` of the values' matrix (`per_line` at the line times
+    /// `once`), or `1.0` when unscaled.
     pub fn scale_at_pos(&self, pos: Coords2d) -> f32 {
         if comptime!(self.scaled) {
             self.scaled_factor_at_pos(pos)
@@ -828,19 +870,19 @@ impl FactorReader {
         self.scale_at(&coords)
     }
 
-    /// The scale covering the line at `coords` (innermost scale times `coarse`).
+    /// The scale covering the line at `coords` (`per_line` at the line times `once`).
     fn scale_at(&self, coords: &Coords<u32>) -> f32 {
-        let scale = self.inner.at_coords(
+        let scale = self.per_line.at_coords(
             coords,
             comptime!(self.values.clone()),
             comptime!(Guard::Checked),
         );
-        scale * self.coarse
+        scale * self.once
     }
 
     /// Multiply `value` by `scale` in registers.
     fn scale_value<E: Numeric, V: Size>(&self, value: Vector<E, V>, scale: f32) -> Vector<E, V> {
-        // A placed value's lift is already in `coarse` ([`Tile::reader`]), so the decoder adds
+        // A placed value's lift is already in `once` ([`Tile::reader`]), so the decoder adds
         // none: its values are taken as they are served.
         Decoder::new(comptime!(Packing::Plain), comptime!(DecodeSite::Registers))
             .scaled::<E, E, V>(value, scale)

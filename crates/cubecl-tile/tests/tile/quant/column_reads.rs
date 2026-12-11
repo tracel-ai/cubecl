@@ -55,6 +55,41 @@ fn column_one_row_product<E: Numeric>(
     }
 }
 
+/// [`column_one_row_product`] with the block scales under one scale a column:
+/// `W ⊗ (s ⊗ g)`.
+#[cube(launch)]
+fn column_scaled_one_row_product<E: Numeric>(
+    x: &TileTensor<'_>,
+    w: &TileTensor<'_>,
+    scale: &TileTensor<'_>,
+    column: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[define(E)] _dtype: ElemType,
+) {
+    let x = x.tile(&space);
+    let values = w.tile(&space);
+    let w = values.mul(&scale.tile(&space).mul(&column.tile(&space)));
+    let c = c.tile_mut(&space);
+    for cube in space {
+        let x = x.at(&cube);
+        let values = values.at(&cube);
+        let w = w.at(&cube);
+        let c = c.at(&cube);
+        let acc = c.register_accumulator::<E>(
+            &x,
+            &values,
+            comptime!(SoftwareMatmul::with_register_budget(64)),
+            Semiring::SumProd,
+        );
+        for step in cube {
+            let mut acc_s = acc.at(&step);
+            acc_s.mma(&x.at(&step), &w.at(&step));
+        }
+        acc.drained_into(&c);
+    }
+}
+
 /// [`column_one_row_product`] with the accumulator in memory: the output zeroed once, and every
 /// step's block seeded from it and committed back ([`Tile::mma`]).
 #[cube(launch)]
@@ -145,16 +180,30 @@ fn scales(
     (handle, spec, 2 * columns)
 }
 
-/// `columns` columns a load, `leaf_columns` a leaf: the weight `[N, KB, KI]` stored a word of 8
-/// along `KI`, then `columns` columns, the rest `N`-major so a group of columns keeps its whole
-/// `K` together. The scales plain, or stored `scale_columns` columns a load.
+/// The kernel [`one_row_product_against_the_reference`] launches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Product {
+    /// [`column_one_row_product`]: a register block under the block scales.
+    Registers,
+    /// [`column_one_row_product_in_memory`]: the accumulator in memory.
+    InMemory,
+    /// [`column_scaled_one_row_product`]: a register block under block scales nested in one
+    /// scale a column, `2^(n % 5 - 2)`.
+    ColumnScaled,
+}
+
+/// `columns` columns a load, `leaf_columns` a leaf, `cols` columns in all, contracted by
+/// `product`: the weight `[N, KB, KI]` stored a word of 8 along `KI`, then `columns` columns, the
+/// rest `N`-major so a group of columns keeps its whole `K` together. The scales plain, or stored
+/// `scale_columns` columns a load.
 fn one_row_product_against_the_reference(
     columns: usize,
     leaf_columns: usize,
-    in_memory: bool,
+    cols: usize,
+    product: Product,
     scale_columns: Option<usize>,
 ) {
-    let (cols, blocks) = (16, 8);
+    let blocks = 8;
     let client = cubecl::test_device().client();
 
     let dimensions = [N, KB, KI];
@@ -195,6 +244,16 @@ fn one_row_product_against_the_reference(
         .custom(x.clone())
         .generate_with_f32_host_data();
     let (s_tensor, s_spec, scale_width) = scales(&client, &s, (cols, blocks), scale_columns);
+    let g: Vec<f32> = (0..cols)
+        .map(|n| match product {
+            Product::Registers | Product::InMemory => 1.0,
+            Product::ColumnScaled => 2f32.powi((n % 5) as i32 - 2),
+        })
+        .collect();
+    let (g_tensor, _) = TestInput::builder(client.clone(), shape![cols])
+        .dtype(dtype)
+        .custom(g.clone())
+        .generate_with_f32_host_data();
     let c = TestInput::builder(client.clone(), shape![1, cols])
         .dtype(dtype)
         .zeros()
@@ -215,7 +274,7 @@ fn one_row_product_against_the_reference(
     let w_spec = stored_tiles_spec(&dimensions, &storage, &geometry).packed(QuantValue::E2M1);
     // One statement of the arguments, for either kernel.
     macro_rules! launch {
-        ($kernel:ident $(, $dtype:expr)?) => {
+        ($kernel:ident $(, $column:expr)? ; $($dtype:expr)?) => {
             $kernel::launch(
                 &client,
                 launcher.cube_count(),
@@ -238,6 +297,7 @@ fn one_row_product_against_the_reference(
                     scale_width,
                     s_spec,
                 ),
+                $($column,)?
                 TileTensorLaunch::new(
                     c.clone().binding().into_tensor_arg(),
                     dtype,
@@ -249,9 +309,18 @@ fn one_row_product_against_the_reference(
             )
         };
     }
-    match in_memory {
-        true => launch!(column_one_row_product_in_memory),
-        false => launch!(column_one_row_product, dtype),
+    let column = || {
+        TileTensorLaunch::new(
+            g_tensor.binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::direct(&[N]),
+        )
+    };
+    match product {
+        Product::InMemory => launch!(column_one_row_product_in_memory;),
+        Product::Registers => launch!(column_one_row_product; dtype),
+        Product::ColumnScaled => launch!(column_scaled_one_row_product, column(); dtype),
     }
 
     let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
@@ -262,7 +331,8 @@ fn one_row_product_against_the_reference(
                 let w = e2m1::from_bits(code(n, kb, ki) as u8).to_f32();
                 x[kb * BLOCK + ki] * w * s[n * blocks + kb]
             })
-            .sum();
+            .sum::<f32>()
+            * g[n];
         let have = got.get_f32(&[0, n]);
         assert!(
             (have - want).abs() < 1e-3,
@@ -274,42 +344,51 @@ fn one_row_product_against_the_reference(
 /// One column a load: the word alone, the path every untiled weight already takes.
 #[test]
 fn one_column_a_load_is_a_word_along_k() {
-    one_row_product_against_the_reference(1, 4, false, None);
+    one_row_product_against_the_reference(1, 4, 16, Product::Registers, None);
 }
 
 /// Two words a load, one of each column, split into their runs along `K`.
 #[test]
 fn two_columns_a_load_split_into_their_runs() {
-    one_row_product_against_the_reference(2, 4, false, None);
+    one_row_product_against_the_reference(2, 4, 16, Product::Registers, None);
 }
 
 /// Four words a load, the leaf's every column in one read.
 #[test]
 fn four_columns_a_load_cover_the_leaf() {
-    one_row_product_against_the_reference(4, 4, false, None);
+    one_row_product_against_the_reference(4, 4, 16, Product::Registers, None);
 }
 
 /// A leaf of eight columns reads two loads of four per step of `K`.
 #[test]
 fn a_leaf_wider_than_a_load_reads_several() {
-    one_row_product_against_the_reference(4, 8, false, None);
+    one_row_product_against_the_reference(4, 8, 16, Product::Registers, None);
 }
 
 /// The accumulator in memory takes the same loads the same way.
 #[test]
 fn an_accumulator_in_memory_splits_the_same_loads() {
-    one_row_product_against_the_reference(4, 8, true, None);
+    one_row_product_against_the_reference(4, 8, 16, Product::InMemory, None);
 }
 
 /// The scales stored 2 blocks by 2 columns: one load a pair of columns' scales.
 #[test]
 fn scales_stored_across_columns_read_a_load_for_several() {
-    one_row_product_against_the_reference(4, 4, false, Some(2));
+    one_row_product_against_the_reference(4, 4, 16, Product::Registers, Some(2));
 }
 
 /// Four columns' scales a load, beside four columns' values a load, both accumulators.
 #[test]
 fn scales_and_values_both_read_four_columns_a_load() {
-    one_row_product_against_the_reference(4, 8, false, Some(4));
-    one_row_product_against_the_reference(4, 8, true, Some(4));
+    one_row_product_against_the_reference(4, 8, 16, Product::Registers, Some(4));
+    one_row_product_against_the_reference(4, 8, 16, Product::InMemory, Some(4));
+}
+
+/// A scale a column nested in the block scales, two and four columns a load over twelve columns:
+/// each column of a load is read under its own column scale.
+#[test]
+fn a_column_scale_over_the_block_scales_scales_each_column_of_a_load() {
+    for columns in [2, 4] {
+        one_row_product_against_the_reference(columns, 4, 12, Product::ColumnScaled, None);
+    }
 }
