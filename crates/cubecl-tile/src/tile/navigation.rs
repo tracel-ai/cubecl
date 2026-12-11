@@ -89,6 +89,36 @@ pub fn restricted_parts(
     )
 }
 
+/// [`Tile::widened`]: re-view a shared-memory tile at the widest vector width the scope's device
+/// properties, buffer alignment, and layout allow.
+#[cube]
+pub fn widened_parts(this: &Tile) -> Tile {
+    if comptime!(this.carried_scales().scaled()) {
+        this.clone()
+    } else {
+        widened_unscaled(this)
+    }
+}
+
+/// Re-views an unscaled memory tile, leaving non-memory tiles unchanged.
+#[cube]
+fn widened_unscaled(this: &Tile) -> Tile {
+    let define!(H) = this.element();
+    match &this.kind() {
+        TileKind::Memory(g) => Tile::from_parts(
+            TileKind::new_Memory(g.widened::<H>(&this.placement().space)),
+            this.carried_scales().clone(),
+            comptime!(this.placement().clone()),
+            comptime!(this.element()),
+        ),
+        TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_) => this.clone(),
+    }
+}
+
 /// The scales `this` carries over the run from `from` until `until` along `dimension`: all of
 /// them where the run starts at the first cell.
 #[cube]

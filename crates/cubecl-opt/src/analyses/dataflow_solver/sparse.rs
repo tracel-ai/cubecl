@@ -45,7 +45,7 @@ pub trait LatticeValue: Default + PartialEq + Printable + Sized + 'static {
 pub struct SparseLattice<T: LatticeValue> {
     anchor: Value,
     pub value: T,
-    dependents: RefCell<SmallSet<SolverWorkItem, 1>>,
+    dependents: RefCell<SmallSet<SolverWorkItem, 2>>,
     use_def_subscribers: RefCell<SmallSet<AnalysisId, 4>>,
 }
 

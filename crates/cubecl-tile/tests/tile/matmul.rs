@@ -3804,6 +3804,141 @@ fn check_b_fragments_two_at_a_time(depth: usize) {
     }
 }
 
+/// [`staged_matmul_on_either_sum`] with the stages' fill decoding packed operands into `decoded`.
+#[cube(launch)]
+fn staged_matmul_over_a_decoded_stage<E: Numeric>(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[comptime] level: Level,
+    #[comptime] decoded: Option<ElemType>,
+    #[define(E)] _dtype: ElemType,
+) {
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let c = c.tile_mut(&space);
+    let acc = c.accumulator::<E>(&a, &b, Semiring::SumProd);
+    let walk = space.over(&level);
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        decoded,
+    );
+    stages.walk(walk, |slot, region| {
+        let mut acc_r = acc.at(region);
+        slot.consume(|a_s, b_s| {
+            acc_r.mma(a_s, b_s);
+        });
+    });
+    acc.drained_into(&c);
+}
+
+/// `A · Bᵀ` with `B` in `e4m3`, its rows contiguous along `K` and read sixteen at a time, decoded
+/// by the stage's fill into `f16`: a stage line holds more cells than a fragment steps along `K`,
+/// and every step reads its own cells of it.
+#[test]
+fn a_decoded_stage_wider_than_one_step_loads_every_step() {
+    let client = cubecl::test_device().client();
+    let (f16_ty, f32_ty) = (f16::elem_type_native(), f32::elem_type_native());
+    let offers = |k: u32| {
+        client.properties().features.matmul.mma.iter().any(|cfg| {
+            cfg.a_type == f16_ty
+                && cfg.b_type == f16_ty
+                && cfg.cd_type == f32_ty
+                && (cfg.m, cfg.n, cfg.k) == (16, 8, k)
+        })
+    };
+    // A 16-deep instruction loads the leaf in one step, which starts on a line.
+    if !offers(8) || offers(16) {
+        ValidationResult::Skipped("device offers no 16x8x8 f16 manual mma alone".to_string())
+            .enforce();
+        return;
+    }
+    let lines = 16;
+    if client.properties().hardware.max_vector_size < lines {
+        ValidationResult::Skipped(format!("device vectors cap below {lines} values")).enforce();
+        return;
+    }
+
+    let (m, n, k) = (32usize, 32usize, 32usize);
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (K, k)]),
+            Levels::leaf(&[(M, 16), (N, 8), (K, 16)])
+                .walk(&[(M, m / 16), (N, n / 8)])
+                .walk(&[(K, k / 16)])
+                .build(),
+        ),
+        Form::Static,
+    );
+    // Small integers and halves, every one exact in `e4m3`, so the sums are exact in `f32`.
+    let a_at = |i: usize, p: usize| ((i * 3 + p) % 7) as f32 - 3.0;
+    let b_at = |j: usize, p: usize| (((p * 5 + j) % 9) as f32 - 4.0) / 2.0;
+    let a_values = (0..m * k).map(|at| a_at(at / k, at % k)).collect();
+    let a = TestInput::builder(client.clone(), shape![m, k])
+        .dtype(f16_ty)
+        .custom(a_values)
+        .generate_without_host_data();
+    let bytes: Vec<u8> = (0..n * k)
+        .map(|at| cubecl_common::e4m3::from_f32(b_at(at / k, at % k)).to_bits())
+        .collect();
+    let words: Vec<u32> = bytes
+        .chunks(4)
+        .map(|word| {
+            word.iter()
+                .enumerate()
+                .fold(0u32, |acc, (j, &byte)| acc | (u32::from(byte) << (j * 8)))
+        })
+        .collect();
+    let b = TensorHandle::new_contiguous(
+        vec![n, k],
+        client.create(cubecl::bytes::Bytes::from_elems(words)),
+        u32::elem_type_native(),
+    );
+    let a = launcher
+        .arg(a.binding(), f16_ty)
+        .dimensions(&[M, K])
+        .vectorize(1)
+        .build()
+        .unwrap_or_else(|decline| panic!("the operand binds: {decline}"));
+    let b = launcher
+        .arg(b.binding(), u32::elem_type_native())
+        .dimensions(&[N, K])
+        .packed(cubecl::ir::FloatKind::E4M3)
+        .vectorize(lines)
+        .build()
+        .unwrap_or_else(|decline| panic!("the operand binds: {decline}"));
+    // Poisoned, not zeroed: the kernel zeroes the accumulator fragments.
+    let c = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
+        .untiled()
+        .uniform(4242, 10., 100.);
+    staged_matmul_over_a_decoded_stage::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        a.arg(),
+        b.arg(),
+        c.arg(&launcher, 1),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        Some(f16_ty),
+        f32_ty,
+    );
+    let output = HostData::from_tensor_handle(&client, c.handle(), HostDataType::F32);
+    let expected: Vec<f32> = (0..m * n)
+        .map(|at| (0..k).map(|p| a_at(at / n, p) * b_at(at % n, p)).sum())
+        .collect();
+    let (_, reference) = TestInput::builder(client.clone(), shape![m, n])
+        .custom(expected)
+        .generate_with_f32_host_data();
+    assert_equals_approx(&output, &reference, 0.0).enforce();
+}
+
 /// The staged body at a register block, which every device runs.
 #[test]
 fn one_staged_body_at_a_software_matmul() {

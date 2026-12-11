@@ -502,6 +502,8 @@ fn lower(
     func_passes.add_pass(DCEPass);
     func_passes.add_pass(SROAPass);
     func_passes.add_pass(DCEPass);
+    func_passes.add_pass(Mem2RegPass);
+    func_passes.add_pass(DCEPass);
 
     let mut after_pre_func_passes = OpPass::<FuncOp, Passes>::default();
     after_pre_func_passes.add_pass(SCCPPass);
