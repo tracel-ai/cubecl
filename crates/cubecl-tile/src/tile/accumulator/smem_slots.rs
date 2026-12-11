@@ -8,6 +8,8 @@
 //! [`SmemCyclicAccumulation`] synchronizes, which a box of fewer fragments than writers lands one
 //! writer at a time.
 
+use crate::tile::accumulator::base::line_cell;
+use crate::tile::kind::memory::base::Overhang;
 use core::marker::PhantomData;
 
 use cubecl::ir::{ExpandValue, VectorSize};
@@ -17,7 +19,16 @@ use cubecl_std::tensor::{
     WritesLines,
 };
 
-use crate::*;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::LineBytes;
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::space::partition::level::Level;
+use crate::stage::base::StageStorage;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::{Backing, Memory};
+use crate::tile::kind::memory::stage::StageForm;
+use crate::tile::kind::raw::RawCall;
 
 /// A cube's shared-memory accumulator over one box, summing in `A` and read back as `T`, with a
 /// slot of its own for each of `writers` writers.
@@ -46,7 +57,6 @@ pub fn smem_slots_accumulation<A: Numeric>(
     let define!(Served) = this.element();
     let space = comptime!(this.placement().space.clone());
     let width = this.vector_size();
-    let size!(W) = width;
     let form = comptime!(StageForm::dense(
         &space,
         width,
@@ -64,9 +74,9 @@ pub fn smem_slots_accumulation<A: Numeric>(
         &space,
         width,
         comptime!(Level::copied_by_cube(units)),
-        Backing::new_ReadCall(RawCall::of::<Served>(
-            smem_slots_sum_source::<A, Served, W>(&values, writers),
-        )),
+        Backing::new_ReadCall(RawCall::of::<Served>(smem_slots_sum_source::<A, Served>(
+            &values, writers, width,
+        ))),
         comptime!(Packing::Plain),
         form.clone(),
         RuntimeMap::integral(form.physical_rank()),
@@ -106,7 +116,6 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
     fn sink_of_writer(&self, writer: usize) -> Tile {
         let space = comptime!(self.like.placement().space.clone());
         let width = self.like.vector_size();
-        let size!(W) = width;
         let form = comptime!(StageForm::dense(
             &space,
             width,
@@ -119,10 +128,11 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
             &space,
             width,
             comptime!(Level::copied_by_cube(units)),
-            Backing::new_WriteCall(RawCall::of::<A>(smem_slot_sink::<A, W>(
+            Backing::new_WriteCall(RawCall::of::<A>(smem_slot_sink::<A>(
                 &self.values,
                 writer * slot,
                 slot,
+                width,
             ))),
             comptime!(Packing::Plain),
             form.clone(),
@@ -171,54 +181,61 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
     }
 }
 
+// The line width a slot backing reads or writes at, re-bound before every access so accumulators
+// of distinct widths in one kernel never alias each other's scope slot.
+define_size!(SlotWidth);
+
 /// The sink that replaces cells of the slot `len` scalars long starting at `start` in `values`, in
-/// lines `W` scalars wide.
+/// lines `width` scalars wide.
 #[cube]
-#[allow(clippy::extra_unused_type_parameters)] // `W` is the line width, which the expand reads.
-fn smem_slot_sink<E: Numeric, W: Size>(
+fn smem_slot_sink<E: Numeric>(
     values: &Shared<[E]>,
     start: usize,
     #[comptime] len: usize,
+    #[comptime] width: VectorSize,
 ) -> ErasedTensor<E, WriteOnly> {
-    intrinsic!(|_| ErasedTensorExpand::new(SmemSlot::<E, W> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemSlot::<E> {
         values: ExpandTypeClone::clone_unchecked(values),
         start,
         len,
+        width,
         _e: PhantomData,
     }))
 }
 
 /// The source that sums the `writers` slots of `values`, a shared buffer of plain `A`, cast to
-/// `T`, in lines `W` scalars wide.
+/// `T`, in lines `width` scalars wide.
 #[cube]
-#[allow(clippy::extra_unused_type_parameters)] // `W` is the line width, which the expand reads.
-fn smem_slots_sum_source<A: Numeric, T: Numeric, W: Size>(
+fn smem_slots_sum_source<A: Numeric, T: Numeric>(
     values: &Shared<[A]>,
     #[comptime] writers: usize,
+    #[comptime] width: VectorSize,
 ) -> ErasedTensor<T, ReadOnly> {
-    intrinsic!(|_| ErasedTensorExpand::new(SmemSlotsSum::<A, T, W> {
+    intrinsic!(|_| ErasedTensorExpand::new(SmemSlotsSum::<A, T> {
         values: ExpandTypeClone::clone_unchecked(values),
         writers,
+        width,
         _t: PhantomData,
     }))
 }
 
-/// A backing that replaces cells of one slot of a shared buffer, in lines `W` scalars wide.
-struct SmemSlot<E: Numeric, W: Size> {
+/// A backing that replaces cells of one slot of a shared buffer, in lines `width` scalars wide.
+struct SmemSlot<E: Numeric> {
     values: <Shared<[E]> as CubeType>::ExpandType,
     start: NativeExpand<usize>,
     /// Scalars a slot holds.
     len: usize,
-    _e: PhantomData<(E, W)>,
+    width: VectorSize,
+    _e: PhantomData<E>,
 }
 
-impl<E: Numeric, W: Size> ErasedTensorOperationsExpand<E> for SmemSlot<E, W> {
-    fn __expand_vector_size_method(&self, scope: &Scope) -> VectorSize {
-        W::__expand_value(scope)
+impl<E: Numeric> ErasedTensorOperationsExpand<E> for SmemSlot<E> {
+    fn __expand_vector_size_method(&self, _scope: &Scope) -> VectorSize {
+        self.width
     }
 
     fn __expand_lines_method(&self, scope: &Scope) -> NativeExpand<usize> {
-        (self.len / W::__expand_value(scope)).__expand_runtime_method(scope)
+        (self.len / self.width).__expand_runtime_method(scope)
     }
 
     fn __expand_write_line_method(
@@ -227,7 +244,8 @@ impl<E: Numeric, W: Size> ErasedTensorOperationsExpand<E> for SmemSlot<E, W> {
         index: NativeExpand<usize>,
         value: ExpandValue,
     ) {
-        SmemSlotsAccumulation::<E>::__expand_store_line::<W>(
+        scope.register_size::<SlotWidth>(self.width);
+        SmemSlotsAccumulation::<E>::__expand_store_line::<SlotWidth>(
             scope,
             &mut self.values,
             self.start,
@@ -237,29 +255,31 @@ impl<E: Numeric, W: Size> ErasedTensorOperationsExpand<E> for SmemSlot<E, W> {
     }
 }
 
-impl<E: Numeric, W: Size> WritesLines<E> for SmemSlot<E, W> {}
+impl<E: Numeric> WritesLines<E> for SmemSlot<E> {}
 
-/// A backing that sums the slots of a shared buffer of plain `A` in lines `W` scalars wide,
+/// A backing that sums the slots of a shared buffer of plain `A` in lines `width` scalars wide,
 /// casting to `T`.
-struct SmemSlotsSum<A: Numeric, T: Numeric, W: Size> {
+struct SmemSlotsSum<A: Numeric, T: Numeric> {
     values: <Shared<[A]> as CubeType>::ExpandType,
     writers: usize,
-    _t: PhantomData<(T, W)>,
+    width: VectorSize,
+    _t: PhantomData<T>,
 }
 
-impl<A: Numeric, T: Numeric, W: Size> ErasedTensorOperationsExpand<T> for SmemSlotsSum<A, T, W> {
-    fn __expand_vector_size_method(&self, scope: &Scope) -> VectorSize {
-        W::__expand_value(scope)
+impl<A: Numeric, T: Numeric> ErasedTensorOperationsExpand<T> for SmemSlotsSum<A, T> {
+    fn __expand_vector_size_method(&self, _scope: &Scope) -> VectorSize {
+        self.width
     }
 
     fn __expand_lines_method(&self, scope: &Scope) -> NativeExpand<usize> {
         let scalars = self.values.__expand_len_method(scope);
-        let per_line = (self.writers * W::__expand_value(scope)).__expand_runtime_method(scope);
+        let per_line = (self.writers * self.width).__expand_runtime_method(scope);
         scalars.__expand_div_method(scope, per_line)
     }
 
     fn __expand_read_line_method(&self, scope: &Scope, index: NativeExpand<usize>) -> ExpandValue {
-        SmemSlotsAccumulation::<A>::__expand_sum_line::<T, W>(
+        scope.register_size::<SlotWidth>(self.width);
+        SmemSlotsAccumulation::<A>::__expand_sum_line::<T, SlotWidth>(
             scope,
             &self.values,
             self.writers,
@@ -269,4 +289,39 @@ impl<A: Numeric, T: Numeric, W: Size> ErasedTensorOperationsExpand<T> for SmemSl
     }
 }
 
-impl<A: Numeric, T: Numeric, W: Size> ReadsLines<T> for SmemSlotsSum<A, T, W> {}
+impl<A: Numeric, T: Numeric> ReadsLines<T> for SmemSlotsSum<A, T> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_scope::test_scope;
+
+    /// The width of the line one read of `source` at `index` produces.
+    fn read_width(
+        scope: &Scope,
+        source: &impl ErasedTensorOperationsExpand<f32>,
+        index: usize,
+    ) -> usize {
+        let index: NativeExpand<usize> = index.into_expand(scope);
+        let line: NativeExpand<f32> = source.__expand_read_line_method(scope, index).into();
+        line.__expand_vector_size_method(scope)
+    }
+
+    /// Two sources of one kernel read at their own widths, however their reads interleave: each
+    /// read binds its width, rather than the last source built.
+    #[test]
+    fn interleaved_reads_keep_their_own_width() {
+        let scope = test_scope();
+        let values = Shared::<[f32]>::__expand_new_slice(&scope, 16usize);
+        let source = |width| SmemSlotsSum::<f32, f32> {
+            values: ExpandTypeClone::clone_unchecked(&values),
+            writers: 2,
+            width,
+            _t: PhantomData,
+        };
+        let (wide, narrow) = (source(4), source(1));
+        assert_eq!(read_width(&scope, &wide, 0), 4);
+        assert_eq!(read_width(&scope, &narrow, 0), 1);
+        assert_eq!(read_width(&scope, &wide, 1), 4);
+    }
+}

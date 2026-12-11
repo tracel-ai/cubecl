@@ -1,8 +1,15 @@
 //! The one-operand payload.
 
+use crate::tile::base::TileExpand;
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::space::partition::level::Level;
+use crate::space::region::Region;
+use crate::stage::pipeline::plan::Refill;
+use crate::stage::pipeline::room::RingFill;
+use crate::stage::rendezvous::base::Meeting;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::stage::StageOwner;
 
 use super::base::{
     Payload, PayloadExpand, StageOperand, StageRequest, StageSpec, bring_if_refilled,
@@ -38,14 +45,15 @@ impl Payload<Tile> for Tile {
         &self,
         #[comptime] level: Level,
         #[comptime] request: StageRequest,
+        #[comptime] owner: StageOwner,
     ) -> Tile {
-        moved_by_lowering(self, &level, &request)
+        moved_by_lowering(self, &level, &request, owner)
     }
 
     /// A sole operand's waiting stages take slots of their own: its register-held schedule is a
     /// pair's.
-    fn holds_fill_in_registers(&self, _src: &Tile) -> comptime_type!(bool) {
-        comptime!(false)
+    fn ring_fill(&self, _src: &Tile) -> comptime_type!(RingFill) {
+        comptime!(RingFill::Unheld)
     }
 
     fn stage_bytes(&self) -> comptime_type!(usize) {

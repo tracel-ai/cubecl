@@ -5,7 +5,9 @@ use cubecl::prelude::*;
 
 use super::Unbound;
 use crate::launch::arg::output::{self, OutputArgs};
-use crate::{Boundary, Decline, Geometry, Indexing, TileSpec, TileTensorLaunch};
+use crate::operand::boundary::Boundary;
+use crate::operand::decline::Decline;
+use crate::{Geometry, Indexing, TileSpec, TileTensorLaunch};
 
 /// A bound operand: its tensor argument and the element its buffer holds, comptime [`TileSpec`] and
 /// served width.
@@ -29,7 +31,7 @@ impl Bound {
     ///
     /// # Assumptions
     ///
-    /// The operand holds a tensor: an [`Arg`] built with a binding.
+    /// The operand holds a tensor: an [`Arg`](super::Arg) built with a binding.
     ///
     /// # Panics
     ///
@@ -68,7 +70,7 @@ impl Bound {
     ///
     /// # Assumptions
     ///
-    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it.
+    /// The operand holds a tensor: an [`Arg`](super::Arg) built with a binding, and no table places it.
     ///
     /// # Panics
     ///
@@ -102,10 +104,8 @@ impl Bound {
     /// [`Decline::UncheckableVectorEdge`] where it adds a check on the innermost dimension of an
     /// operand served wider than one value a line, or turns a masking check there into a clamp;
     /// [`Decline::MixedEdgeFills`] where its masking modes are then of two different monoids;
-    /// and
-    /// [`Decline::IdentityEdgePastDelivery`], [`Decline::IdentityEdgeOfPackedValues`] or
-    /// [`Decline::CheckedInsideStorageTile`] where the edges read through its delivery, packing
-    /// or storage tiles as no launch can serve.
+    /// and [`Decline::IdentityEdgeOfPackedValues`] or [`Decline::CheckedInsideStorageTile`] where
+    /// the edges read through its packing or storage tiles as no launch can serve.
     ///
     /// # Panics
     ///
@@ -145,7 +145,7 @@ impl Bound {
     ///
     /// # Assumptions
     ///
-    /// The operand holds a tensor: an [`Arg`] built with a binding.
+    /// The operand holds a tensor: an [`Arg`](super::Arg) built with a binding.
     ///
     /// # Panics
     ///
@@ -158,7 +158,7 @@ impl Bound {
     ///
     /// # Assumptions
     ///
-    /// The operand holds a tensor: an [`Arg`] built with a binding, and no table places it. Its
+    /// The operand holds a tensor: an [`Arg`](super::Arg) built with a binding, and no table places it. Its
     /// buffer arrives holding zero.
     ///
     /// # Panics

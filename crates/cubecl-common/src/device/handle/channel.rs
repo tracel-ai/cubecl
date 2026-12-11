@@ -122,6 +122,10 @@ impl DeviceHandleSpec for ChannelDeviceHandle {
     fn close<S: DeviceService>(device_id: DeviceId) -> Result<(), ServiceCloseError> {
         close_service_of::<S>(device_id, Release::Drop, SHUTDOWN_JOIN_TIMEOUT)
     }
+
+    fn release<S: DeviceService>(device_id: DeviceId) -> Result<(), ServiceCloseError> {
+        release_service_of::<S>(device_id, SHUTDOWN_JOIN_TIMEOUT)
+    }
 }
 
 const SEND_FLUSH: bool = true;
@@ -277,6 +281,51 @@ enum ServiceSlot {
     /// Closed by [`close_service`]: every call to it is refused, and it is never started again,
     /// since the runtime under it is being torn down.
     Closed,
+}
+
+/// Why a service did not start on its runner, answered to the call that asked for it.
+enum StartFailure {
+    /// Refused before the service was built, for the reason given.
+    Refused(&'static str),
+    /// Building the service panicked. The payload travels to the caller, whose thread drops it,
+    /// as it does the panic of any call it waits on.
+    Panicked(CallError),
+}
+
+impl StartFailure {
+    fn into_creation_error<S>(self) -> ServiceCreationError {
+        match self {
+            Self::Refused(reason) => ServiceCreationError::new(reason.into()),
+            Self::Panicked(error) => ServiceCreationError::new(std::format!(
+                "the initialization of the device service {} panicked: {}",
+                core::any::type_name::<S>(),
+                error.message().unwrap_or("a payload that is not a string")
+            )),
+        }
+    }
+}
+
+/// Starts `S` on this runner, from `service` or else from `S::init`, and keeps it in `services`.
+///
+/// A panic while building it is caught here and answered to the call that asked for it. Left to
+/// unwind into the runner, it would be held as the panic of a task nobody waits on, and answered
+/// to the next call of whichever other service this runner serves.
+fn start_service<S: DeviceService>(
+    services: &mut HashMap<TypeId, ServiceSlot>,
+    device_id: DeviceId,
+    service: Option<S>,
+) -> Result<ServerUtilitiesHandle, StartFailure> {
+    let (service, utilities) = catch_unwind(AssertUnwindSafe(|| {
+        let service = service.unwrap_or_else(|| S::init(device_id));
+        let utilities = service.utilities();
+        (service, utilities)
+    }))
+    .map_err(|payload| StartFailure::Panicked(CallError::from_panic(payload)))?;
+    services.insert(
+        TypeId::of::<S>(),
+        ServiceSlot::Open(RefCell::new(Box::new(service))),
+    );
+    Ok(utilities)
 }
 
 /// Internal runner logic to manage background thread spawning.
@@ -436,9 +485,11 @@ impl ChannelDeviceState {
                 };
 
                 let started = match map.get(&type_id) {
-                    Some(ServiceSlot::Closed) => Err("the service was closed"),
+                    Some(ServiceSlot::Closed) => {
+                        Err(StartFailure::Refused("the service was closed"))
+                    }
                     Some(ServiceSlot::Open(_)) if service.is_some() => {
-                        Err("Service already initialized.")
+                        Err(StartFailure::Refused("Service already initialized."))
                     }
                     Some(ServiceSlot::Open(state)) => Ok(state
                         .borrow()
@@ -446,13 +497,10 @@ impl ChannelDeviceState {
                         .expect("State type mismatch in the device registry")
                         .utilities()),
                     // Refused before `S::init`, which would reach a runtime being torn down.
-                    None if exit::is_exiting() => Err("the process is exiting"),
-                    None => {
-                        let service = service.unwrap_or_else(|| S::init(device_id));
-                        let utilities = service.utilities();
-                        map.insert(type_id, ServiceSlot::Open(RefCell::new(Box::new(service))));
-                        Ok(utilities)
+                    None if exit::is_exiting() => {
+                        Err(StartFailure::Refused("the process is exiting"))
                     }
+                    None => start_service(&mut map, device_id, service),
                 };
                 callback
                     .send(started.map(|utilities| ChannelService { type_id, utilities }))
@@ -481,20 +529,20 @@ impl ChannelDeviceState {
             ))
         })?;
 
-        let service = match service {
-            Ok(service) => service,
-            Err(reason) => return Err(ServiceCreationError::new(reason.into())),
-        };
-
-        let channel = Self {
-            client: device_client,
-            service,
-        };
-
-        channels.insert(key, channel.clone());
-        // Released before asking for the exit close, which may close the service right away and
-        // wait on its runner, whose queued work may need a handle of its own.
+        let channel = service.map(|service| {
+            let channel = Self {
+                client: device_client,
+                service,
+            };
+            channels.insert(key, channel.clone());
+            channel
+        });
+        // Released before `into_creation_error` drops any captured panic payload, and before
+        // asking for the exit close, which may close the service right away and wait on its
+        // runner, whose queued work may need a handle of its own.
         drop(guard_channel);
+
+        let channel = channel.map_err(StartFailure::into_creation_error::<S>)?;
 
         // Asked here, once per service, rather than by each handle: started, the service has
         // loaded its runtime's libraries, so the close runs ahead of their exit teardown.
@@ -618,10 +666,18 @@ pub(crate) fn shutdown_device(device_id: DeviceId) {
     #[cfg(multi_threading)]
     exit::forget_device(device_id);
 
-    for (runner_id, runner) in runners {
-        runner.client.request_shutdown();
-        drop(runner.client);
-        join_runner(runner_id, runner.thread);
+    // One runner's service may hold another's client. Drop them all before joining.
+    let threads: Vec<_> = runners
+        .into_iter()
+        .map(|(runner_id, runner)| {
+            runner.client.request_shutdown();
+            drop(runner.client);
+            (runner_id, runner.thread)
+        })
+        .collect();
+
+    for (runner_id, thread) in threads {
+        join_runner(runner_id, thread);
 
         // Cleared even on a timeout, otherwise every later handle for this device would
         // wait on a runner that is never coming back.
@@ -643,6 +699,22 @@ enum Release {
     /// Leaks it. The process is exiting and frees everything anyway, while a drop would run the
     /// runtime's teardown as its libraries are being torn down too.
     Leak,
+    /// Drops it and frees its place, so the next handle starts it anew.
+    Reset,
+}
+
+impl Release {
+    /// Takes the service `type_id` out of `services`, leaving it closed unless it is reset.
+    fn take_from(
+        self,
+        services: &mut HashMap<TypeId, ServiceSlot>,
+        type_id: TypeId,
+    ) -> Option<ServiceSlot> {
+        match self {
+            Release::Drop | Release::Leak => services.insert(type_id, ServiceSlot::Closed),
+            Release::Reset => services.remove(&type_id),
+        }
+    }
 }
 
 /// Closes `S` on `device_id` as the process exits, waiting up to `timeout` for its runner: the
@@ -667,13 +739,34 @@ fn close_service_of<S: DeviceService>(
     close_service(runner_id, TypeId::of::<S>(), release, timeout)
 }
 
-/// Closes the service `type_id` on `runner_id`, though clients of it remain, waiting up to
-/// `timeout` for the runner to reach the close.
+/// Drops `S` on `device_id` and forgets it, so the next handle starts it anew, waiting up to
+/// `timeout` for its runner to reach the release.
+fn release_service_of<S: DeviceService>(
+    device_id: DeviceId,
+    timeout: Duration,
+) -> Result<(), ServiceCloseError> {
+    let runner_id = RunnerId {
+        device: device_id,
+        stage: S::stage(),
+    };
+    let type_id = TypeId::of::<S>();
+    // Forgotten first, so the next handle starts the service rather than reaching this one.
+    let cached = CHANNELS
+        .lock()
+        .as_mut()
+        .and_then(|registry| registry.channels.remove(&(runner_id, type_id)));
+    drop(cached);
+    close_service(runner_id, type_id, Release::Reset, timeout)
+}
+
+/// Closes the service `type_id` on `runner_id` as `release` says, though clients of it remain,
+/// waiting up to `timeout` for the runner to reach the close.
 ///
 /// The close is one more task on the runner, so everything queued ahead of it runs first, and
-/// every call queued after it is answered [`CallError::closed`]: no caller is left waiting. The
-/// runner keeps serving its other services, which may belong to another runtime on a colliding
-/// [`DeviceId`]. A runner never started, or already gone, has nothing to close.
+/// unless the service is reset, every call queued after it is answered [`CallError::closed`]:
+/// no caller is left waiting. The runner keeps serving its other services, which may belong to
+/// another runtime on a colliding [`DeviceId`]. A runner never started, or already gone, has
+/// nothing to close.
 fn close_service(
     runner_id: RunnerId,
     type_id: TypeId,
@@ -709,17 +802,17 @@ fn close_service(
     }
 }
 
-/// Takes the service `type_id` out of this runner thread, leaves it closed, and releases it.
+/// Takes the service `type_id` out of this runner thread and releases it as `release` says.
 fn remove_service(type_id: TypeId, release: Release) -> Result<(), ServiceCloseError> {
     let open = STATES.with(|states| match states.try_borrow_mut() {
-        Ok(mut map) => Ok(map.insert(type_id, ServiceSlot::Closed)),
+        Ok(mut map) => Ok(release.take_from(&mut map, type_id)),
         Err(_) => Err(ServiceCloseError::new(
             "a service cannot be closed from inside a call on its own runner".into(),
         )),
     })?;
     // Released once the map is: dropping a service may call another one on this thread.
     match release {
-        Release::Drop => drop(open),
+        Release::Drop | Release::Reset => drop(open),
         Release::Leak => core::mem::forget(open),
     }
     Ok(())
@@ -1461,6 +1554,47 @@ mod tests {
         }
     }
 
+    /// Set once a [`DownstreamProbe`] drops. Only one test starts that service.
+    static DOWNSTREAM_PROBE_DROPPED: AtomicBool = AtomicBool::new(false);
+
+    /// A downstream service that records its drop.
+    struct DownstreamProbe;
+
+    impl DeviceService for DownstreamProbe {
+        fn init(_id: DeviceId) -> Self {
+            Self
+        }
+
+        fn utilities(&self) -> ServerUtilitiesHandle {
+            Arc::new(())
+        }
+    }
+
+    impl Drop for DownstreamProbe {
+        fn drop(&mut self) {
+            DOWNSTREAM_PROBE_DROPPED.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// An upstream service holding a client of the downstream service on its device.
+    struct UpstreamService {
+        downstream: Option<DeviceHandle<DownstreamProbe, ChannelDeviceHandle>>,
+    }
+
+    impl DeviceService for UpstreamService {
+        fn init(_id: DeviceId) -> Self {
+            Self { downstream: None }
+        }
+
+        fn utilities(&self) -> ServerUtilitiesHandle {
+            Arc::new(())
+        }
+
+        fn stage() -> DeviceServiceStage {
+            DeviceServiceStage::Upstream
+        }
+    }
+
     /// A [`MockService`] handle on a device of its own, whose runner is shut down when
     /// the returned value drops.
     fn mock_fixture() -> DeviceFixture<DeviceHandle<MockService, ChannelDeviceHandle>> {
@@ -1595,6 +1729,24 @@ mod tests {
 
         drop(handle);
         shutdown_device(device_id);
+    }
+
+    #[test]
+    fn test_shutdown_drops_a_downstream_service_an_upstream_one_holds() {
+        let device_id = crate::device::handle::next_test_device_id();
+        DeviceHandle::<UpstreamService, ChannelDeviceHandle>::new(device_id)
+            .submit_blocking(move |state| {
+                let downstream = DeviceHandle::new(device_id);
+                downstream
+                    .submit_blocking(|_| {})
+                    .expect("the downstream service should start");
+                state.downstream = Some(downstream);
+            })
+            .expect("the upstream service should run the task");
+
+        shutdown_device(device_id);
+
+        assert!(DOWNSTREAM_PROBE_DROPPED.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -2267,6 +2419,72 @@ mod tests {
         assert!(handle.submit_blocking(|_| ()).is_ok());
     }
 
+    /// A release drops the service on its runner before it returns.
+    #[test]
+    fn test_release_drops_the_service() {
+        observed_service!(Released, DROPPED);
+        let handle = mock_fixture();
+        let device_id = handle.device_id();
+        DeviceHandle::<Released, ChannelDeviceHandle>::new(device_id)
+            .submit_blocking(|_| ())
+            .unwrap();
+
+        DeviceHandle::<Released, ChannelDeviceHandle>::release(device_id).unwrap();
+
+        assert!(DROPPED.load(Ordering::SeqCst));
+    }
+
+    /// Unlike a closed service, a released one is started anew by the next handle to it.
+    #[test]
+    fn test_a_released_service_starts_again() {
+        static STARTS: AtomicUsize = AtomicUsize::new(0);
+
+        struct Restarted;
+
+        impl DeviceService for Restarted {
+            fn init(_id: DeviceId) -> Self {
+                STARTS.fetch_add(1, Ordering::SeqCst);
+                Self
+            }
+
+            fn utilities(&self) -> ServerUtilitiesHandle {
+                Arc::new(())
+            }
+        }
+
+        let handle = mock_fixture();
+        let device_id = handle.device_id();
+        DeviceHandle::<Restarted, ChannelDeviceHandle>::new(device_id)
+            .submit_blocking(|_| ())
+            .unwrap();
+        DeviceHandle::<Restarted, ChannelDeviceHandle>::release(device_id).unwrap();
+
+        let restarted = DeviceHandle::<Restarted, ChannelDeviceHandle>::new(device_id);
+
+        assert!(restarted.submit_blocking(|_| ()).is_ok());
+        assert_eq!(STARTS.load(Ordering::SeqCst), 2);
+    }
+
+    /// Runtimes number their devices alike, so one runner serves several runtimes' services:
+    /// releasing one leaves the others serving, with their state.
+    #[test]
+    fn test_releasing_one_service_leaves_the_runner_serving_the_others() {
+        observed_service!(Released, DROPPED);
+        let handle = mock_fixture();
+        handle.submit_blocking(|state| state.counter += 1).unwrap();
+        DeviceHandle::<Released, ChannelDeviceHandle>::new(handle.device_id())
+            .submit_blocking(|_| ())
+            .unwrap();
+
+        DeviceHandle::<Released, ChannelDeviceHandle>::release(handle.device_id()).unwrap();
+
+        let counted = handle.submit_blocking(|state| {
+            state.counter += 1;
+            state.counter
+        });
+        assert_eq!(counted.unwrap(), 2);
+    }
+
     /// A panic payload whose `Drop` panics with another such payload, `depth` deep.
     struct PanicsAsItDrops(u32);
 
@@ -2406,5 +2624,87 @@ mod tests {
         for (index, count) in runs.iter().enumerate() {
             assert_eq!(count.load(Ordering::SeqCst), 1, "task {index}");
         }
+    }
+
+    #[test]
+    fn test_start_failure_non_string_panic_uses_fallback_message() {
+        let error = StartFailure::Panicked(CallError::from_panic(Box::new(42u32)))
+            .into_creation_error::<MockService>();
+        let debug = std::format!("{error:?}");
+        assert!(
+            debug.contains("a payload that is not a string"),
+            "unexpected creation error: {debug}"
+        );
+    }
+
+    #[test]
+    fn test_insert_utilities_panic_returns_error_and_leaves_other_services_serving() {
+        struct PanickingUtilitiesService;
+
+        impl DeviceService for PanickingUtilitiesService {
+            fn init(_device_id: DeviceId) -> Self {
+                Self
+            }
+
+            fn utilities(&self) -> ServerUtilitiesHandle {
+                panic!("utilities failed");
+            }
+        }
+
+        let handle = mock_fixture();
+        let error = DeviceHandle::<PanickingUtilitiesService, ChannelDeviceHandle>::insert(
+            handle.device_id(),
+            PanickingUtilitiesService,
+        )
+        .err()
+        .expect("inserting a service whose utilities panics should fail");
+
+        let debug = std::format!("{error:?}");
+        assert!(
+            debug.contains("utilities failed"),
+            "unexpected creation error: {debug}"
+        );
+        assert_eq!(handle.submit_blocking(|state| state.counter).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_start_panic_payload_drops_after_channels_lock_is_released() {
+        struct ReenteringDropPayload(DeviceId);
+
+        impl Drop for ReenteringDropPayload {
+            fn drop(&mut self) {
+                let _ = DeviceHandle::<MockService, ChannelDeviceHandle>::new(self.0);
+            }
+        }
+
+        struct ReenteringStartPanicService;
+
+        impl DeviceService for ReenteringStartPanicService {
+            fn init(device_id: DeviceId) -> Self {
+                std::panic::panic_any(ReenteringDropPayload(device_id));
+            }
+
+            fn utilities(&self) -> ServerUtilitiesHandle {
+                Arc::new(())
+            }
+        }
+
+        let handle = mock_fixture();
+        let device_id = handle.device_id();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = ChannelDeviceState::init::<ReenteringStartPanicService>(device_id, None);
+            let _ = done.send(result.err().map(|error| std::format!("{error:?}")));
+        });
+
+        let debug = finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dropping a start panic payload should not deadlock on CHANNELS")
+            .expect("starting a panicking service should return an error");
+        assert!(
+            debug.contains("a payload that is not a string"),
+            "unexpected creation error: {debug}"
+        );
+        assert_eq!(handle.submit_blocking(|state| state.counter).unwrap(), 0);
     }
 }

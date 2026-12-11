@@ -278,21 +278,29 @@ impl<A: EventApi> EventProfiler<A> {
         self.open.remove(&token);
     }
 
-    /// Mark every open window invalid because device work failed.
+    /// Mark the innermost open window invalid because device work failed.
     ///
     /// This is what keeps a tuning candidate that failed from benchmarking at
-    /// close to zero and winning the tune. A no-op with no window open, so a
-    /// failure path calls it unconditionally and pays nothing for the common
-    /// case of no measurement in flight.
+    /// close to zero and winning the tune, without poisoning an outer window
+    /// that wraps a nested autotune race whose failure is handled inside the
+    /// inner window. A no-op with no window open, so a failure path calls it
+    /// unconditionally and pays nothing for the common case of no measurement
+    /// in flight.
+    ///
+    /// # Assumptions
+    ///
+    /// - Open windows are nested in LIFO order by their [`ProfilingToken::id`].
+    ///
+    /// # Guarantees
+    ///
+    /// - Only the most recently opened window is invalidated; outer open windows
+    ///   stay valid.
+    /// - When no window is open, the profiler state is unchanged.
     pub fn failure(&mut self, error: &ServerError) {
-        if self.open.is_empty() {
+        let Some((_, state)) = self.open.iter_mut().max_by_key(|(token, _)| token.id) else {
             return;
-        }
-
-        let error = ProfileError::from(error);
-        self.open
-            .values_mut()
-            .for_each(|state| *state = Err(error.clone()));
+        };
+        *state = Err(ProfileError::from(error));
     }
 
     /// The anchor a window opening now measures against, refreshed when the
@@ -571,5 +579,69 @@ mod tests {
             window_at_launch(stream, 2, (other, 10), 15),
             Duration::from_micros(13)
         );
+    }
+
+    #[test]
+    fn a_failure_invalidates_only_the_innermost_open_window() {
+        let stream = 8;
+        let mut profiler = EventProfiler::<Fake>::default();
+        CLOCK.lock()[stream as usize] = 1;
+        let outer = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 3;
+        let inner = profiler.start(stream).unwrap();
+
+        profiler.failure(&ServerError::Generic {
+            reason: "candidate launch failed".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        CLOCK.lock()[stream as usize] = 5;
+        assert!(profiler.stop(stream, inner).is_err());
+        CLOCK.lock()[stream as usize] = 10;
+        assert_eq!(
+            read(profiler.stop(stream, outer).unwrap()),
+            Duration::from_micros(9)
+        );
+    }
+
+    #[test]
+    fn a_failure_with_no_open_window_leaves_subsequent_windows_valid() {
+        let stream = 9;
+        let mut profiler = EventProfiler::<Fake>::default();
+        profiler.failure(&ServerError::Generic {
+            reason: "failure outside any window".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        CLOCK.lock()[stream as usize] = 2;
+        let token = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 7;
+        assert_eq!(
+            read(profiler.stop(stream, token).unwrap()),
+            Duration::from_micros(5)
+        );
+    }
+
+    #[test]
+    fn a_failure_after_an_inner_window_closes_invalidates_the_outer_window() {
+        let stream = 10;
+        let mut profiler = EventProfiler::<Fake>::default();
+        CLOCK.lock()[stream as usize] = 1;
+        let outer = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 2;
+        let inner = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 4;
+        assert_eq!(
+            read(profiler.stop(stream, inner).unwrap()),
+            Duration::from_micros(2)
+        );
+
+        profiler.failure(&ServerError::Generic {
+            reason: "outer launch failed".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        CLOCK.lock()[stream as usize] = 6;
+        assert!(profiler.stop(stream, outer).is_err());
     }
 }

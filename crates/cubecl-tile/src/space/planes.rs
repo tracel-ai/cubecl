@@ -3,7 +3,9 @@
 use cubecl::{prelude::*, unexpanded};
 
 use super::region::each_below;
-use crate::{ComputeScope, Coverage, Region, RegionExpand};
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::coverage::Coverage;
+use crate::{Region, RegionExpand};
 
 /// The planes below one region, each once ([`Region::planes`]).
 #[derive(CubeType, Clone)]

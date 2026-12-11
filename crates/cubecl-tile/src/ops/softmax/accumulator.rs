@@ -5,7 +5,7 @@ use core::f64::consts::LN_2;
 use cubecl::prelude::*;
 
 use super::online::OnlineSoftmaxState;
-use crate::{Integer, IntegerExpand};
+use crate::algebra::constant::{Integer, IntegerExpand};
 
 /// Accumulates the running max and sum of each of `slices` slices of a score, block after block,
 /// in its holder's registers.
@@ -113,27 +113,20 @@ impl<E: Float> SoftmaxAccumulator<E> {
         floor
     }
 
-    /// Each slice's running max raised to a block's `raw` max times `scale`.
-    pub fn raised_to(&self, raw: &Array<E>, scale: E) -> Array<E> {
-        let mut max = Array::<E>::new(self.slices);
-        #[unroll]
-        for i in 0..self.slices {
-            max[i] = self.state.max[i].max(raw[i] * scale);
-        }
-        max
-    }
-
-    /// The max each slice moves on to, `max` its scores': its own max where `max` is within
-    /// `headroom` octaves of it.
-    pub fn followed(&self, max: &Array<E>, #[comptime] headroom: u32) -> Array<E> {
+    /// The max each slice moves on to past a block whose own max is `raw · scale`: the block's
+    /// max less `probability_scale_exponent · ln 2` where that rises above the slice's, the slice's
+    /// otherwise, so every probability under it is at most `2^probability_scale_exponent`.
+    pub fn followed(
+        &self,
+        raw: &Array<E>,
+        scale: E,
+        #[comptime] probability_scale_exponent: u32,
+    ) -> Array<E> {
         let mut followed = Array::<E>::new(self.slices);
-        let room = E::new(comptime!(headroom as f64 * LN_2));
+        let offset = E::new(comptime!(probability_scale_exponent as f64 * LN_2));
         #[unroll]
         for i in 0..self.slices {
-            followed[i] = match headroom {
-                0 => max[i],
-                _ => max_past_headroom::<E>(max[i], self.state.max[i], room),
-            };
+            followed[i] = followed_max::<E>(self.state.max[i], raw[i] * scale, offset);
         }
         followed
     }
@@ -164,17 +157,6 @@ impl<E: Float> SoftmaxAccumulator<E> {
         max
     }
 
-    /// Whether any slice's `max` rose past its own, every factor set to one.
-    pub fn moved_past(&self, factors: &mut Array<E>, max: &Array<E>) -> bool {
-        let mut moved = false;
-        #[unroll]
-        for i in 0..self.slices {
-            moved = moved || max[i] > self.state.max[i];
-            factors[i] = E::from_int(1);
-        }
-        moved
-    }
-
     /// Adds a block's `sum` to each slice's.
     pub fn accumulate_sums(&mut self, sum: &Array<E>) {
         #[unroll]
@@ -183,12 +165,11 @@ impl<E: Float> SoftmaxAccumulator<E> {
         }
     }
 
-    /// Every slice's sum and max moved on to `max`, `factors` set to each slice's
-    /// `exp(max before − max after)`.
-    pub fn accumulate_moved_on(&mut self, factors: &mut Array<E>, max: &Array<E>) {
+    /// Every slice's max moved on to `max`, its sum multiplied by its `factors`, the slice's
+    /// [`corrections_to`](Self::corrections_to) `max`.
+    pub fn accumulate_moved_on(&mut self, factors: &Array<E>, max: &Array<E>) {
         #[unroll]
         for i in 0..self.slices {
-            factors[i] = (self.state.max[i] - max[i]).exp();
             self.state.sum[i] *= factors[i];
             self.state.max[i] = max[i];
         }
@@ -260,11 +241,12 @@ fn exp2_offset<E: Float>(max: E, log2_e: E) -> E {
     select(live, max * log2_e, E::new(f64::INFINITY))
 }
 
-/// The max a slice moves on to: its scores' `max` where it rises more than `headroom` above the
-/// running `m`, `m` otherwise.
+/// The max a slice moves on to from its `kept` max past a block whose max is `block_max`: the
+/// block's max less `offset` where that is higher. A masked block's `block_max`, the minimum value,
+/// less `offset` rounds to at most the minimum value, so it leaves `kept`.
 #[cube(harness)]
-fn max_past_headroom<E: Float>(max: E, m: E, headroom: E) -> E {
-    select(max - m > headroom, max, m)
+fn followed_max<E: Float>(kept: E, block_max: E, offset: E) -> E {
+    kept.max(block_max - offset)
 }
 
 /// The slot of slice `slice` of plane `plane` in a cube's shared list of `slices` slots a plane,
@@ -323,19 +305,45 @@ mod tests {
         );
     }
 
+    /// A block whose max rises half a unit past the slice's, `1 + 2`, moves the kept max: no
+    /// rise is too small to follow.
     #[test]
-    fn a_max_past_the_headroom_is_followed() {
+    fn a_rise_of_the_scores_moves_the_kept_max_however_small() {
         assert_eq!(
-            max_past_headroom::harness::<TestRuntime, f32>(5.0, 1.0, 2.0),
-            5.0
+            followed_max::harness::<TestRuntime, f32>(1.0, 3.5, 2.0),
+            1.5
         );
     }
 
     #[test]
-    fn a_max_within_the_headroom_keeps_the_running_max() {
+    fn scores_under_the_slices_max_keep_the_kept_max() {
         assert_eq!(
-            max_past_headroom::harness::<TestRuntime, f32>(3.0, 1.0, 2.0),
+            followed_max::harness::<TestRuntime, f32>(1.0, 2.5, 2.0),
             1.0
+        );
+    }
+
+    #[test]
+    fn a_first_live_block_places_the_kept_max_its_offset_below() {
+        assert_eq!(
+            followed_max::harness::<TestRuntime, f32>(f32::MIN, 5.0, 2.0),
+            3.0
+        );
+    }
+
+    #[test]
+    fn a_masked_block_leaves_the_kept_max() {
+        assert_eq!(
+            followed_max::harness::<TestRuntime, f32>(1.0, f32::MIN, 2.0),
+            1.0
+        );
+    }
+
+    #[test]
+    fn a_masked_block_leaves_a_slice_with_nothing_live_at_the_minimum_value() {
+        assert_eq!(
+            followed_max::harness::<TestRuntime, f32>(f32::MIN, f32::MIN, 2.0),
+            f32::MIN
         );
     }
 }

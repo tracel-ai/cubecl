@@ -1448,6 +1448,41 @@ fn pre_does_not_speculate_users_of_loop_results() -> Result<()> {
     })
 }
 
+#[test]
+fn pre_does_not_speculate_users_of_non_deterministic_results() -> Result<()> {
+    let input = r#"
+    builtin.func @f: builtin.function <(
+        cube.f32, builtin.integer ui32, cube.index
+    ) -> (cube.f32)> [] {
+      ^entry(a: cube.f32, mask: builtin.integer ui32, end: cube.index):
+        start = builtin.constant <cube.index 0> : cube.index;
+        step = builtin.constant <cube.index 1> : cube.index;
+
+        looped = scf.for start to end step step iter_args(a) {
+          ^body(iv: cube.index, acc: cube.f32):
+            next = cmp.f_max_nan (acc, a) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+            branch.yield (next)
+        };
+
+        shuffled = plane.shuffle_xor (a, mask) [] []:
+            <(cube.f32, builtin.integer ui32) -> (cube.f32)>;
+        max = cmp.f_max_nan (a, shuffled) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+        sum = math.f_add (max, looped) [] []: <(cube.f32, cube.f32) -> (cube.f32)>;
+        branch.return sum
+    }
+    "#;
+
+    // `max` is anticipated above the loop only if `shuffled` is, and a shuffle is never moved:
+    // `max` stays below the shuffle it reads.
+    assert_sscm_result(input, IRStatus::Unchanged, |ctx, op| {
+        let shuffle = find_single_op_in(ctx, op, "entry", "plane.shuffle_xor");
+        let max = find_ops_in(ctx, op, "entry", "cmp.f_max_nan");
+
+        assert_eq!(max.len(), 1);
+        assert_eq!(max[0].operand(ctx, 1), shuffle.result(ctx));
+    })
+}
+
 #[pliron_op(
     name = "pre.opaque_read",
     format = "`:` type($0)",

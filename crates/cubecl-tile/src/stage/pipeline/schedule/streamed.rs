@@ -1,10 +1,12 @@
 //! [`StreamedSlotFiller`]: a slot filled through its own refill.
 
+use crate::comptime_only;
 use cubecl::prelude::*;
 
 use super::slot_filler::{Reach, SlotFiller, SlotFillerExpand};
+use crate::space::region::Region;
+use crate::stage::pipeline::base::Stages;
 use crate::stage::pipeline::payload::base::Payload;
-use crate::*;
 
 /// Fills a slot through its own refill, each unit's loads and stores interleaved.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

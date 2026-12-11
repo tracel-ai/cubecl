@@ -546,6 +546,35 @@ fn spec_derives_what_a_bound_operand_derives() {
     assert_eq!(&derived.spec, bound.spec());
 }
 
+#[test]
+fn tiled_unbound_derives_what_a_tiled_bound_operand_derives() {
+    use cubecl::zspace::Tiling;
+
+    let client = test_cubecl::test_device().client();
+    let launch = {
+        let (space, levels) = batched_space(1, 1, 64, 64, 16);
+        implied(&client, Partitioning::new(space, levels), Form::Static)
+    };
+    let mut tensor = binding(&client, &[16, 4, 4, 4]);
+    tensor.tiling = Tiling::new(&[2, 2]).unwrap();
+    let geometry = Geometry::from(&tensor);
+
+    let bound = launch
+        .arg(tensor, f32::elem_type_native())
+        .dimensions(&[M, K])
+        .vectorize(4)
+        .build()
+        .unwrap();
+    let derived = launch
+        .unbound(&geometry)
+        .dimensions(&[M, K])
+        .vectorize(4)
+        .build_spec()
+        .unwrap();
+
+    assert_eq!(&derived.spec, bound.spec());
+}
+
 /// A bound operand tunes the same knobs an unbound one does, so what comes back is the builder,
 /// not a finished spec. A fused operand that knows its bounds better than the concrete overhang
 /// states it *on* the derivation; a spec hand-built beside it is the drift `build_spec` removes.

@@ -12,7 +12,7 @@ use crate::memory_management::drop_queue::{PendingDropQueue, StreamSyncer};
 use crate::memory_management::{ManagedMemoryBinding, MemoryManagement};
 use crate::server::{IoError, LaunchError, ServerError};
 use crate::storage::StorageAllocator;
-use crate::stream::{EventStreamBackend, StreamCapture};
+use crate::stream::{EventStreamSyncer, StreamCapture};
 use cubecl_common::bytes::Bytes;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_zspace::{Shape, Strides, striding::has_pitched_row_major_strides};
@@ -34,7 +34,10 @@ pub trait DeviceStream {
 
     /// The memory this stream's kernels see. Allocations are per stream, so a
     /// buffer resolves to the stream that created it and nowhere else.
-    fn device_memory(&mut self) -> &mut MemoryManagement<Self::DeviceStorage>;
+    fn device_memory(&self) -> &MemoryManagement<Self::DeviceStorage>;
+
+    /// [`device_memory`](Self::device_memory), mutably.
+    fn device_memory_mut(&mut self) -> &mut MemoryManagement<Self::DeviceStorage>;
 
     /// The pinned host memory this stream stages transfers through.
     fn host_memory(&mut self) -> &mut MemoryManagement<Self::HostStorage>;
@@ -43,10 +46,16 @@ pub trait DeviceStream {
     fn drop_queue(&mut self) -> &mut PendingDropQueue<Self::Fence>;
 
     /// Where this stream sits in the graph-capture lifecycle.
-    fn capturing(&mut self) -> &mut StreamCapture;
+    fn capturing(&self) -> &StreamCapture;
+
+    /// [`capturing`](Self::capturing), mutably.
+    fn capturing_mut(&mut self) -> &mut StreamCapture;
 
     /// The device memory this stream's launches read their info from, on a storage of its own.
-    fn info_memory(&mut self) -> &mut InfoMemory<Self::DeviceStorage>;
+    fn info_memory(&self) -> &InfoMemory<Self::DeviceStorage>;
+
+    /// [`info_memory`](Self::info_memory), mutably.
+    fn info_memory_mut(&mut self) -> &mut InfoMemory<Self::DeviceStorage>;
 
     /// A cheap, copyable identifier for this stream.
     ///
@@ -117,7 +126,7 @@ impl<'a> CopyLayout<'a> {
 /// queue may be flushed — is the same whichever driver is underneath.
 pub trait Driver: Sized {
     /// The multi-stream backend whose streams this driver drives.
-    type Backend: EventStreamBackend<Stream = Self::Stream>;
+    type Backend: EventStreamSyncer<Stream = Self::Stream>;
     /// The backend's stream.
     type Stream: DeviceStream;
     /// Whatever the backend needs to launch a compiled kernel — its loaded

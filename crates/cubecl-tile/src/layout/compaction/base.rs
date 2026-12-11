@@ -1,10 +1,11 @@
 //! The smallest physical box a gathered operand's sub-tile can be staged in, and its mapping.
 
-use crate::MAX_RANK;
+use crate::space::base::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 use crate::algebra::gcd;
-use crate::{Dimension, DimensionTerm, Divisor, Offset, PhysicalAxisMap, Projection, Scale};
+use crate::layout::projection::axis_map::{DimensionTerm, Divisor, Offset, PhysicalAxisMap, Scale};
+use crate::{Dimension, Projection};
 
 /// The compacted stage of a [`Projection`]: per physical axis, its cell count and source step,
 /// plus the projection addressing it.
@@ -254,7 +255,7 @@ fn integral_axis(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Divisor, Offset};
+    use crate::layout::projection::axis_map::{Divisor, Offset};
 
     const OH: Dimension = Dimension(0);
     const RH: Dimension = Dimension(1);

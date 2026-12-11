@@ -481,7 +481,7 @@ impl Expression {
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
                 quote! {
-                    #path::branch::if_else_expand_with_no_speculate(scope, #condition, #no_speculate, |scope| {#then_block})
+                    #path::branch::if_else_expand(scope, #condition, #no_speculate, |scope| {#then_block})
                         .or_else(scope, |scope| {#else_branch})
                 }
             }
@@ -495,7 +495,7 @@ impl Expression {
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 quote! {
-                    #path::branch::if_expand_with_no_speculate(scope, #condition, #no_speculate, |scope| {#then_block})
+                    #path::branch::if_expand(scope, #condition, #no_speculate, |scope| {#then_block})
                 }
             }
             Expression::Switch {
@@ -845,10 +845,10 @@ impl Expression {
                         Some(else_branch) => {
                             let else_branch = else_branch.to_tokens(context);
                             quote! {
-                                #if_else_expand(scope, __cond, |scope| {#block}).or_else(scope, |scope| {#else_branch});
+                                #if_else_expand(scope, __cond, false, |scope| {#block}).or_else(scope, |scope| {#else_branch});
                             }
                         }
-                        None => quote![#if_expand(scope, __cond, |scope| {#block});],
+                        None => quote![#if_expand(scope, __cond, false, |scope| {#block});],
                     };
 
                     quote! {{

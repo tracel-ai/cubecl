@@ -2,11 +2,15 @@
 
 use cubecl::{prelude::*, unexpanded};
 
-use crate::{ComputeScope, Dimension, Level, LevelTable, Region, RegionExpand, Space, Walk};
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::Level;
+use crate::space::partition::table::LevelTable;
+use crate::space::region::{Region, RegionExpand};
+use crate::space::walk::base::Walk;
 
 use super::StatedPartitioning;
-use crate::launch::arg::last_arrival;
-use crate::launch::arg::relay;
 
 /// A space with the levels that partition it, outermost first: what a kernel's loops iterate.
 ///
@@ -101,6 +105,23 @@ impl Partitioning {
         Self { space, levels }
     }
 
+    /// This partitioning with the listed dimensions flipped to `Dynamic`
+    /// (see [`Space::with_dynamic`]).
+    ///
+    /// # Assumptions
+    ///
+    /// Its space holds every listed dimension.
+    ///
+    /// # Panics
+    ///
+    /// Where a listed dimension breaks that Assumption.
+    pub fn with_dynamic(self, dimensions: &[Dimension]) -> Self {
+        Partitioning {
+            space: self.space.with_dynamic(dimensions),
+            levels: self.levels,
+        }
+    }
+
     /// This partitioning with every extent `Dynamic`.
     pub fn all_dynamic(self) -> Self {
         Partitioning {
@@ -163,6 +184,20 @@ impl Partitioning {
         self.as_stated().cube_count()
     }
 
+    /// The cube grid these levels distribute to on a device whose hardware caps the grid at
+    /// `hardware.max_cube_count`.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every extent counted by a cube or launch-spanning level is static.
+    ///
+    /// # Panics
+    ///
+    /// Where a counted extent breaks that Assumption.
+    pub fn cube_count_for(&self, hardware: &cubecl::ir::HardwareProperties) -> CubeCount {
+        self.as_stated().cube_count_for(hardware.max_cube_count)
+    }
+
     /// Planes one cube holds: the levels' plane cuts, each plane group's planes, plus any that
     /// only fill; where the planes or units span the launch, the cubes their order groups them in.
     pub fn planes_per_cube(&self) -> u32 {
@@ -191,7 +226,7 @@ impl Partitioning {
     /// The arrival counters a [`LastArrival`](crate::launch::LastArrival) under this partitioning counts its runs in through:
     /// one `u32` a box of its shared cube level, holding zero.
     pub fn arrival_counters(&self) -> usize {
-        last_arrival::arrival_counters(self)
+        self.as_stated().arrival_counters()
     }
 
     /// The shape of a [`LastArrival`](crate::launch::LastArrival)'s slots for an output over `dimensions`, in that order: two
@@ -202,13 +237,13 @@ impl Partitioning {
     /// Where the outermost level shares no grid, or does not cut the first of `dimensions` by a
     /// stated tile.
     pub fn arrival_slots(&self, dimensions: &[Dimension]) -> cubecl::zspace::Shape {
-        last_arrival::arrival_slots(self, dimensions)
+        self.as_stated().arrival_slots(dimensions)
     }
 
     /// The turn counters a [`Relay`](crate::launch::Relay) under this partitioning passes its boxes on through: one
     /// `u32` a cube, holding zero.
     pub fn relay_counters(&self) -> usize {
-        relay::relay_counters(self)
+        self.as_stated().relay_counters()
     }
 }
 
@@ -295,12 +330,20 @@ impl Partitioning {
             levels: &self.levels,
         }
     }
+
+    /// The space the slots of a `LastArrival` for an output over `dimensions` are boxes of, cut
+    /// by these levels.
+    pub(crate) fn arrival_slots_space(&self, dimensions: &[Dimension]) -> Partitioning {
+        self.as_stated().arrival_slots_space(dimensions)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Coverage, CubeAxis, Levels};
+    use crate::Levels;
+    use crate::space::partition::coverage::Coverage;
+    use crate::space::partition::cube_axis::CubeAxis;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -445,5 +488,25 @@ mod tests {
     fn overhangs_with_no_level_never() {
         // No level: nothing to misdivide.
         assert!(!Partitioning::new(Space::new(&[(M, 7)]), vec![]).overhangs(M));
+    }
+
+    #[test]
+    fn with_dynamic_flips_only_listed_dimensions_and_keeps_levels() {
+        let base = staged_with_fillers(1);
+        let levels = base.levels().to_vec();
+        let dynamic = base.with_dynamic(&[M, K]);
+
+        assert!(dynamic.space().is_dynamic(M));
+        assert!(!dynamic.space().is_dynamic(N));
+        assert_eq!(dynamic.space().extent(N), 256);
+        assert!(dynamic.space().is_dynamic(K));
+        assert_eq!(dynamic.levels(), levels.as_slice());
+    }
+
+    #[test]
+    #[should_panic(expected = "should be a dimension of this space")]
+    fn with_dynamic_panics_on_unknown_dimension() {
+        let unknown = Dimension(99);
+        let _ = staged_with_fillers(0).with_dynamic(&[unknown]);
     }
 }

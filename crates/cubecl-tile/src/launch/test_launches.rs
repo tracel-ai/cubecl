@@ -24,19 +24,12 @@ pub enum Form<'a> {
 /// A launch whose grid the levels imply, over the partitioning's own extents as the concrete ones.
 pub fn implied(client: &Client, partitioning: Partitioning, form: Form<'_>) -> Launcher {
     let concrete = partitioning.space().clone();
-    let space = concrete.clone();
     let kernel = match form {
-        Form::Static => space,
-        Form::Dynamic => space.all_dynamic(),
-        Form::DynamicAlong(dimensions) => space.with_dynamic(dimensions),
+        Form::Static => partitioning,
+        Form::Dynamic => partitioning.all_dynamic(),
+        Form::DynamicAlong(dimensions) => partitioning.with_dynamic(dimensions),
     };
-    Launcher::new(
-        client,
-        Partitioning::new(kernel, partitioning.levels().to_vec()),
-        &concrete,
-        Grid::FromLevels,
-    )
-    .unwrap()
+    Launcher::new(client, kernel, &concrete, Grid::FromLevels).unwrap()
 }
 
 /// A launch of one cube of one unit over `kernel`, cut by no level, its dynamic dimensions sized

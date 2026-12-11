@@ -2,8 +2,9 @@
 
 use cubecl::prelude::*;
 
+use crate::space::region::Region;
+use crate::stage::pipeline::base::Stages;
 use crate::stage::pipeline::payload::base::Payload;
-use crate::*;
 
 /// Which sources a fill reads: the stages' own, or the ones a walk proves its region inside the
 /// runs of ([`Stages::fill_inside_run`]).

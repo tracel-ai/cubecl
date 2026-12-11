@@ -221,6 +221,38 @@ pub fn physical_device(adapter: &Adapter, info: &wgpu::AdapterInfo) -> Option<Ph
     Some(physical)
 }
 
+/// What the card behind `adapter` can hold at once, as a client on it would
+/// report, where its graphics API says so without opening a device: Vulkan
+/// does, from its memory heaps.
+#[cfg_attr(not(feature = "spirv"), expect(unused_variables))]
+pub fn max_memory(adapter: &Adapter) -> Option<u64> {
+    #[cfg(feature = "spirv")]
+    if let Some(capacity) = vulkan::max_memory(adapter) {
+        return Some(capacity);
+    }
+    None
+}
+
+/// The heap a storage buffer of `usage` is bound to, when the device's driver reports a budget
+/// for it: only Vulkan does. `vk_storage` says whether the buffer is created through Vulkan
+/// directly rather than through wgpu.
+#[cfg_attr(not(vulkan_memory), expect(unused_variables))]
+pub fn storage_heap(device: &Device, usage: wgpu::BufferUsages, vk_storage: bool) -> Option<u32> {
+    #[cfg(vulkan_memory)]
+    return super::vulkan_memory::storage_heap(device, usage, vk_storage);
+    #[cfg(not(vulkan_memory))]
+    None
+}
+
+/// What the driver's budget leaves on `heap`, as [`storage_heap`] found it on `device`.
+#[cfg_attr(not(vulkan_memory), expect(unused_variables))]
+pub fn heap_available(device: &Device, heap: u32) -> Option<u64> {
+    #[cfg(vulkan_memory)]
+    return super::vulkan_memory::heap_available(device, heap);
+    #[cfg(not(vulkan_memory))]
+    None
+}
+
 #[cfg(feature = "spirv")]
 fn is_vulkan(adapter: &Adapter) -> bool {
     unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>().is_some() }

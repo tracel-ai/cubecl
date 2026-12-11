@@ -299,6 +299,7 @@ where
         func_passes.add_pass(SimpleCSEPass::without_memory());
         func_passes.add_pass(SimplifyOpsPass::default());
         func_passes.add_pass(DCEPass);
+        func_passes.add_pass(Mem2RegPass);
         func_passes.add_pass(RemoveStackMoves);
         func_passes.add_pass(DCEPass);
         func_passes.add_pass(SROAPass);
@@ -498,8 +499,8 @@ mod shared_memory_tests {
         prelude::*,
     };
 
-    use super::CompilationOptions;
-    use crate::MslCompiler;
+    use super::{CompilationOptions, CppCompiler};
+    use crate::{MslCompiler, target::Cuda};
 
     /// How `two_arrays` frees its first array and waits for the cube before using its second.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -548,18 +549,38 @@ mod shared_memory_tests {
         second[UNIT_POS as usize] = 2.0;
     }
 
-    /// The shared memory `two_arrays` compiles to under `freed`.
-    fn shared_bytes(freed: Freed) -> usize {
+    fn two_arrays_kernel(freed: Freed) -> KernelDefinition {
         let builder = KernelBuilder::new(KernelSettings::new(
             Dim3::new_1d(256),
             ExecutionMode::Checked,
             AddressType::U32,
         ));
         two_arrays::expand(&builder.scope, freed);
+        builder.build()
+    }
+
+    fn shared_bytes(freed: Freed) -> usize {
         MslCompiler::default()
-            .compile(builder.build(), &CompilationOptions::default())
+            .compile(two_arrays_kernel(freed), &CompilationOptions::default())
             .expect("the kernel compiles")
             .shared_memory_size
+    }
+
+    #[test]
+    fn cuda_shared_arrays_generate_stable_source() {
+        let compile = || {
+            CppCompiler::<Cuda>::default()
+                .compile(
+                    two_arrays_kernel(Freed::Never),
+                    &CompilationOptions::default(),
+                )
+                .expect("the shared-array kernel should compile")
+                .to_string()
+        };
+        let expected = compile();
+        for _ in 0..16 {
+            assert_eq!(compile(), expected);
+        }
     }
 
     /// An array declared after another is freed takes the freed one's bytes: a kernel that holds

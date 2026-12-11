@@ -1,6 +1,7 @@
 //! Which transports a manual-mma tile loads through ([`MmaIo`]).
 
 use cubecl::cmma::MatrixIdent;
+use cubecl::prelude::*;
 
 /// Which transports a manual-mma tile may load through; every unit stores its own cells, since
 /// `stmatrix` does not reach a tile's memory window. `LoadMatrix` lets an operand
@@ -12,13 +13,12 @@ use cubecl::cmma::MatrixIdent;
 pub struct MmaIo {
     pub lhs_load_method: LoadMethod,
     pub rhs_load_method: LoadMethod,
-    pub acc_load_method: LoadMethod,
     /// The order the `B` fragment reads its `k` rows in, to meet its `A`.
     pub rhs_keys: KeyOrder,
 }
 
 /// The order a `B` fragment reads its `k` rows in. A run of 8-bit accumulators reread as the `A`
-/// operand (`accumulators_as_a`) holds its
+/// operand (`MmaData::from_accumulators_as_a`) holds its
 /// columns where its rows lie, not where the instruction puts each `k`: the `B` reads, for each
 /// `k`, the row of the column the `A` holds there, and the sum over `k` is the same.
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
@@ -52,6 +52,15 @@ impl KeyOrder {
     }
 }
 
+/// The accumulator column an `A` built from a run of 8-bit accumulators holds at `k = row`
+/// under [`KeyOrder::AccumulatorRun`]: each 16-wide half holds two accumulators' vectors side
+/// by side, so `within = group · 4 + parity · 2 + cell` maps to `parity · 8 + group · 2 + cell`.
+#[cube]
+pub fn accumulator_run_row(row: u32) -> u32 {
+    let within = row % 16u32;
+    (row - within) + ((within >> 1u32) & 1u32) * 8u32 + (within >> 2u32) * 2u32 + (within & 1u32)
+}
+
 /// How a fragment's units move it between memory and their registers.
 #[derive(Copy, Clone, Debug, Hash, PartialEq, Eq)]
 pub enum LoadMethod {
@@ -69,28 +78,18 @@ impl Default for MmaIo {
         Self {
             lhs_load_method: LoadMethod::LoadMatrix,
             rhs_load_method: LoadMethod::LoadMatrix,
-            ..Self::manual()
+            rhs_keys: KeyOrder::AsLaid,
         }
     }
 }
 
 impl MmaIo {
-    /// A config forcing the manual path for every role: what a test of that path asks for.
-    pub fn manual() -> Self {
-        Self {
-            lhs_load_method: LoadMethod::Manual,
-            rhs_load_method: LoadMethod::Manual,
-            acc_load_method: LoadMethod::Manual,
-            rhs_keys: KeyOrder::AsLaid,
-        }
-    }
-
     /// The transport `ident` may load through.
     pub fn load_method(&self, ident: MatrixIdent) -> LoadMethod {
         match ident {
             MatrixIdent::A => self.lhs_load_method,
             MatrixIdent::B => self.rhs_load_method,
-            MatrixIdent::Accumulator => self.acc_load_method,
+            MatrixIdent::Accumulator => LoadMethod::Manual,
         }
     }
 }

@@ -64,12 +64,17 @@ impl<'a, D: Driver> Command<'a, D> {
         }
     }
 
+    /// The logical stream this command is issued on.
+    pub fn stream_id(&self) -> StreamId {
+        self.streams.current_id()
+    }
+
     /// The stream this command is issued on.
     ///
     /// The one part of the resolution a backend reaches for directly: the
     /// driver calls take a stream, and this is the one they take.
     pub fn stream(&mut self) -> &mut D::Stream {
-        self.streams.current()
+        self.streams.current_mut()
     }
 
     /// The device allocation `binding` names, resolved on the stream that
@@ -85,12 +90,11 @@ impl<'a, D: Driver> Command<'a, D> {
     /// the end of its memory.
     pub fn resource(&mut self, binding: BufferBinding) -> Result<DeviceResource<D>, IoError> {
         self.streams
-            .current()
-            .capturing()
+            .current_mut()
+            .capturing_mut()
             .touch(binding.stream, binding.memory.descriptor().location());
-        self.streams
-            .get(&binding.stream)
-            .device_memory()
+        self.owner_of(&binding.stream)?
+            .device_memory_mut()
             .get_resource(binding.memory, binding.offset_start, binding.offset_end)
     }
 
@@ -108,9 +112,8 @@ impl<'a, D: Driver> Command<'a, D> {
         &mut self,
         binding: BufferBinding,
     ) -> Result<ManagedResource<DeviceResource<D>>, IoError> {
-        self.streams
-            .get(&binding.stream)
-            .device_memory()
+        self.owner_of(&binding.stream)?
+            .device_memory_mut()
             .managed_resource(binding.memory, binding.offset_start, binding.offset_end)
     }
 
@@ -121,8 +124,8 @@ impl<'a, D: Driver> Command<'a, D> {
             .iter()
             .filter_map(|page| {
                 self.streams
-                    .get(&page.stream)
-                    .device_memory()
+                    .get_mut(&page.stream)?
+                    .device_memory_mut()
                     .guard(page.location)
             })
             .collect()
@@ -131,7 +134,7 @@ impl<'a, D: Driver> Command<'a, D> {
     /// Everything the current stream's device memory holds, pool by pool.
     pub fn memory_report(&mut self) -> StreamMemoryReport {
         StreamMemoryReport {
-            stream: self.streams.current,
+            stream: self.streams.current_id(),
             pools: self.streams.current().device_memory().memory_report(),
             auxiliary: vec![self.streams.current().info_memory().report()],
         }
@@ -146,14 +149,14 @@ impl<'a, D: Driver> Command<'a, D> {
     /// the device, and a wait on a stream that records aborts its capture.
     pub fn memory_cleanup(&mut self) -> Result<(), ServerError> {
         self.refuse_while_recording()?;
-        let stream = self.streams.current();
+        let stream = self.streams.current_mut();
         // Deferred frees sit in the drop queue until a fenced flush, so an
         // explicit cleanup must drain it first or the pools still see those
         // slices as live.
         let signal = stream.signal();
         stream.drop_queue().drain(|| D::Stream::fence(signal));
         // An explicit cleanup gives back every info page no live graph pins a slot of.
-        stream.info_memory().clear_unpinned();
+        stream.info_memory_mut().clear_unpinned();
 
         DeviceRelocator::reclaim(self)?;
         let (stream, failures) = self.streams.current_and_failures();
@@ -170,7 +173,7 @@ impl<'a, D: Driver> Command<'a, D> {
     /// path a server has to the queue, so no call site can rebuild the flush
     /// without the guard.
     pub fn flush_drops(&mut self) {
-        let stream = self.streams.current();
+        let stream = self.streams.current_mut();
         if stream.capturing().is_recording() {
             return;
         }
@@ -180,7 +183,7 @@ impl<'a, D: Driver> Command<'a, D> {
 
     /// Set the [`MemoryAllocationMode`] for the current stream.
     pub fn allocation_mode(&mut self, mode: MemoryAllocationMode) {
-        self.streams.current().device_memory().mode(mode)
+        self.streams.current_mut().device_memory_mut().mode(mode)
     }
 
     /// Allocate `size` bytes of device memory on the current stream.
@@ -190,7 +193,7 @@ impl<'a, D: Driver> Command<'a, D> {
     /// [`IoError::BufferTooBig`] when no device could ever fit it, and
     /// whatever the allocator reports when a reclaim-and-retry still cannot.
     fn reserve(&mut self, size: u64) -> Result<ManagedMemoryHandle, IoError> {
-        let current = self.streams.current;
+        let current = self.streams.current_id();
         let kind = self.streams.current().capturing().allocation_kind(current);
         self.reserve_as(size, kind)
     }
@@ -212,13 +215,13 @@ impl<'a, D: Driver> Command<'a, D> {
 
         let (stream, failures) = self.streams.current_and_failures();
         match stream
-            .device_memory()
+            .device_memory_mut()
             .reserve_as(size, update, kind, failures)
         {
             Ok(handle) => Ok(handle),
             // The recording now misses whatever this memory was for.
             Err(err @ IoError::PageUpdateForbidden { .. }) => {
-                stream.capturing().fail(err.clone().into());
+                stream.capturing_mut().fail(err.clone().into());
                 Err(err)
             }
             Err(err) if update != PageUpdate::Allow || !err.may_succeed_after_reclaim() => Err(err),
@@ -233,7 +236,7 @@ impl<'a, D: Driver> Command<'a, D> {
                 self.make_room(&err, kind);
                 let (stream, failures) = self.streams.current_and_failures();
                 stream
-                    .device_memory()
+                    .device_memory_mut()
                     .reserve_as(size, PageUpdate::Allow, kind, failures)
             }
         }
@@ -300,8 +303,12 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// Whatever the reservation or the bind reports. `memory` is dropped then.
     pub fn allocate(&mut self, size: u64, memory: ManagedMemoryHandle) -> Result<(), IoError> {
-        let current = self.streams.current;
-        let placement = self.streams.current().capturing().place(current, size);
+        let current = self.streams.current_id();
+        let placement = self
+            .streams
+            .current_mut()
+            .capturing_mut()
+            .place(current, size);
         self.allocate_at(size, memory, placement)
     }
 
@@ -319,10 +326,10 @@ impl<'a, D: Driver> Command<'a, D> {
         // command: the graph it seals into writes the buffer on every replay, in stream order.
         let binding = memory.to_binding();
         self.bind(reserved, memory);
-        let current = self.streams.current;
+        let current = self.streams.current_id();
         self.streams
-            .current()
-            .capturing()
+            .current_mut()
+            .capturing_mut()
             .allocated(current, size, binding, placement);
         Ok(())
     }
@@ -337,9 +344,9 @@ impl<'a, D: Driver> Command<'a, D> {
         if self.device_records() {
             return;
         }
-        let stream = self.streams.current();
-        stream.device_memory().storage().flush();
-        stream.info_memory().flush_storage();
+        let stream = self.streams.current_mut();
+        stream.device_memory_mut().storage().flush();
+        stream.info_memory_mut().flush_storage();
     }
 
     /// A handle to `host`, which the device's kernels read in place, imported into the current
@@ -362,9 +369,9 @@ impl<'a, D: Driver> Command<'a, D> {
                 backtrace: BackTrace::capture(),
             });
         }
-        let handle = Handle::new(self.service, self.streams.current, host.len());
+        let handle = Handle::new(self.service, self.streams.current_id(), host.len());
         let (stream, failures) = self.streams.current_and_failures();
-        let device_memory = stream.device_memory();
+        let device_memory = stream.device_memory_mut();
         // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
         device_memory.cleanup(Cleanup::Periodic, failures);
         let storage = device_memory.storage().import_host_memory(host)?;
@@ -375,7 +382,7 @@ impl<'a, D: Driver> Command<'a, D> {
 
     /// The current stream's cursor.
     pub fn cursor(&self) -> u64 {
-        self.streams.cursor
+        self.streams.cursor()
     }
 
     /// Allocate `size` bytes of device memory and a handle naming it.
@@ -384,7 +391,7 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// Whatever the allocation or the bind reports.
     pub fn empty(&mut self, size: u64) -> Result<Handle, IoError> {
-        let handle = Handle::new(self.service, self.streams.current, size);
+        let handle = Handle::new(self.service, self.streams.current_id(), size);
         self.allocate(size, handle.memory.clone())?;
 
         Ok(handle)
@@ -400,7 +407,9 @@ impl<'a, D: Driver> Command<'a, D> {
     fn bind(&mut self, reserved: ManagedMemoryHandle, new: ManagedMemoryHandle) {
         let cursor = self.cursor();
         let (stream, failures) = self.streams.current_and_failures();
-        stream.device_memory().bind(reserved, new, cursor, failures);
+        stream
+            .device_memory_mut()
+            .bind(reserved, new, cursor, failures);
     }
 
     /// `size` bytes of host memory, pinned when the pool can serve it.
@@ -417,7 +426,7 @@ impl<'a, D: Driver> Command<'a, D> {
     /// serve it.
     fn reserve_pinned(&mut self, size: usize, origin: Option<StreamId>) -> Option<Bytes> {
         let (stream, failures) = match origin {
-            Some(id) => self.streams.get_and_failures(&id),
+            Some(id) => self.streams.get_and_failures(&id)?,
             None => self.streams.current_and_failures(),
         };
         // A stream recording a graph stages from what the pool holds, and
@@ -429,7 +438,7 @@ impl<'a, D: Driver> Command<'a, D> {
             .ok()?;
 
         let binding = handle.binding();
-        stream.capturing().prime(&binding);
+        stream.capturing_mut().prime(&binding);
         let resource = stream
             .host_memory()
             .get_resource(binding.clone(), None, None)
@@ -546,8 +555,8 @@ impl<'a, D: Driver> Command<'a, D> {
         let layout = CopyLayout::of(&shape, &strides, elem_size)?;
         let resource = self.resource(binding)?;
         let stream = match stream_id {
-            Some(id) => self.streams.get(&id),
-            None => self.streams.current(),
+            Some(id) => self.owner_of(&id)?,
+            None => self.streams.current_mut(),
         };
 
         // SAFETY: `resource` is a live device allocation the manager just
@@ -616,7 +625,7 @@ impl<'a, D: Driver> Command<'a, D> {
             false => data,
         };
 
-        let current = self.streams.current();
+        let current = self.streams.current_mut();
 
         // SAFETY: `resource` is a live device allocation, `data` is a valid
         // host buffer, and either the drop queue or the capture window below
@@ -631,7 +640,7 @@ impl<'a, D: Driver> Command<'a, D> {
             // ride the window onto the graph rather than the drop queue —
             // which frees them when the window closes, exactly when the graph
             // starts needing them.
-            current.capturing().retain_host(data);
+            current.capturing_mut().retain_host(data);
         } else {
             current.drop_queue().push(data);
             if staging.flush_after || current.drop_queue().should_flush() {
@@ -659,7 +668,7 @@ impl<'a, D: Driver> Command<'a, D> {
         staging.copy_from_slice(data);
 
         let size = staging.len() as u64;
-        let handle = Handle::new(self.service, self.streams.current, size);
+        let handle = Handle::new(self.service, self.streams.current_id(), size);
         self.allocate(size, handle.memory.clone())?;
 
         self.write_to_gpu(
@@ -690,27 +699,27 @@ impl<'a, D: Driver> Command<'a, D> {
     /// [`IoError::PageUpdateForbidden`] while recording, for a miss the room left cannot serve,
     /// which also fails the recording; whatever the storage or the copy refuses.
     pub fn info_resource(&mut self, words: Vec<u64>) -> Result<DeviceResource<D>, IoError> {
-        let stream = self.streams.current();
+        let stream = self.streams.current_mut();
         let mode = stream.capturing().cache_mode();
         let update = stream.capturing().page_update();
-        let staged = match stream.info_memory().stage(&words, mode, update) {
+        let staged = match stream.info_memory_mut().stage(&words, mode, update) {
             Ok(staged) => staged,
             Err(err @ IoError::PageUpdateForbidden { .. }) => {
-                stream.capturing().fail(err.clone().into());
+                stream.capturing_mut().fail(err.clone().into());
                 return Err(err);
             }
             Err(err) => return Err(err),
         };
         let (slot, keep) = match staged {
-            StagedInfo::Hit(slot) => return Ok(stream.info_memory().resolve(slot)),
+            StagedInfo::Hit(slot) => return Ok(stream.info_memory_mut().resolve(slot)),
             StagedInfo::Miss { slot, keep } => (slot, keep),
         };
-        let resource = stream.info_memory().resolve(slot);
+        let resource = stream.info_memory_mut().resolve(slot);
         if let Err(err) = self.upload_info(&resource, &words) {
-            self.streams.current().info_memory().release(slot);
+            self.streams.current_mut().info_memory_mut().release(slot);
             return Err(err);
         }
-        let info = self.streams.current().info_memory();
+        let info = self.streams.current_mut().info_memory_mut();
         match keep {
             true => info.keep(words, slot),
             // Released before the launch reads it: its next upload is enqueued after the launch.
@@ -744,7 +753,7 @@ impl<'a, D: Driver> Command<'a, D> {
         // owner until a flush releases it, so a sync, after which nothing here
         // may be running, releases it rather than leave it pinned while the
         // stream idles.
-        let stream = self.streams.current();
+        let stream = self.streams.current_mut();
         if !stream.capturing().is_recording() && stream.drop_queue().holds_peers() {
             let signal = stream.signal();
             stream.drop_queue().drain(|| D::Stream::fence(signal));
@@ -760,11 +769,11 @@ impl<'a, D: Driver> Command<'a, D> {
     /// tells them the memory is still in use. While the stream records a
     /// graph, the graph holds them instead, for as long as it can be replayed.
     pub fn hold_peers(&mut self, peers: impl IntoIterator<Item = PeerBinding>) {
-        let stream = self.streams.current();
+        let stream = self.streams.current_mut();
         let recording = stream.capturing().is_recording();
         for peer in peers {
             match recording {
-                true => stream.capturing().retain_peer(peer.into_binding()),
+                true => stream.capturing_mut().retain_peer(peer.into_binding()),
                 false => stream.drop_queue().hold_peer(peer.into_binding()),
             }
         }
@@ -786,7 +795,7 @@ impl<'a, D: Driver> Command<'a, D> {
         count: (u32, u32, u32),
         args: &mut D::LaunchArgs,
     ) -> Result<(), LaunchError> {
-        let stream = self.streams.current();
+        let stream = self.streams.current_mut();
         let result = D::launch(self.ctx, stream, id, kernel, count, args);
 
         // A fenced flush during capture would abort it; defer until the capture
@@ -817,7 +826,9 @@ impl<D: Driver> DeviceRelocator for Command<'_, D> {
 
     fn cleanup_memory(&mut self) {
         let (stream, failures) = self.streams.current_and_failures();
-        stream.device_memory().cleanup(Cleanup::Explicit, failures);
+        stream
+            .device_memory_mut()
+            .cleanup(Cleanup::Explicit, failures);
     }
 
     fn relocate_memory(&mut self, scope: RelocationScope, reason: RelocationReason) {
@@ -825,8 +836,8 @@ impl<D: Driver> DeviceRelocator for Command<'_, D> {
             return;
         }
         let stream_ids: Vec<_> = match scope {
-            RelocationScope::Stream => alloc::vec![self.streams.current],
-            RelocationScope::Device => self.streams.stream_ids(),
+            RelocationScope::Stream => alloc::vec![self.streams.current_id()],
+            RelocationScope::Device => self.streams.stream_ids().collect(),
         };
         for stream_id in stream_ids {
             self.relocate_stream(stream_id, reason);
@@ -835,6 +846,29 @@ impl<D: Driver> DeviceRelocator for Command<'_, D> {
 }
 
 impl<D: Driver> Command<'_, D> {
+    /// Grow the room apart on the current stream until it holds outputs of `sizes` at once, and
+    /// leave it free for them. A run places an output apart only where its plan does, so the last
+    /// planning run may have kept one on the shared room, and the room apart the recording places
+    /// it in was then never grown.
+    ///
+    /// # Guarantees
+    ///
+    /// The room stays free for an output of each size until a page is released, which no
+    /// reservation of a recording does.
+    ///
+    /// # Errors
+    ///
+    /// When the device is out of memory, or the room apart has no page size left
+    /// ([`IoError::PageSizesExhausted`]).
+    pub fn reserve_room_apart(&mut self, sizes: &[u64]) -> Result<(), IoError> {
+        let reserved = sizes
+            .iter()
+            .map(|&size| self.reserve_as(size, AllocationKind::GraphOutput))
+            .collect::<Result<Vec<_>, _>>()?;
+        core::mem::drop(reserved);
+        Ok(())
+    }
+
     /// Move every allocation of `kept` that sits on a page a graph guards, in the current
     /// stream's memory, onto room no graph's replay writes, with the copies queued on that
     /// stream (see [`MemoryManagement::move_apart`](crate::memory_management::MemoryManagement::move_apart)).
@@ -848,11 +882,11 @@ impl<D: Driver> Command<'_, D> {
             return Ok(());
         }
         self.refuse_while_recording()?;
-        let current = self.streams.current;
+        let current = self.streams.current_id();
         let mut copier = StreamRelocationCopier::<D>::new(&mut self.streams, current, self.ctx);
         let (stream, failures) = self.streams.current_and_failures();
         stream
-            .device_memory()
+            .device_memory_mut()
             .move_apart(kept, &mut copier, failures)
     }
 
@@ -871,11 +905,28 @@ impl<D: Driver> Command<'_, D> {
     /// Move what `stream_id`'s memory holds on outdated pages, with the copies
     /// queued on that stream.
     fn relocate_stream(&mut self, stream_id: StreamId, reason: RelocationReason) {
+        // A stream never created holds nothing to move.
+        if self.streams.get(&stream_id).is_none() {
+            return;
+        }
         let mut copier = StreamRelocationCopier::<D>::new(&mut self.streams, stream_id, self.ctx);
-        let (stream, failures) = self.streams.get_and_failures(&stream_id);
+        let (stream, failures) = self
+            .streams
+            .get_and_failures(&stream_id)
+            .expect("the relocating stream should be created");
         stream
-            .device_memory()
+            .device_memory_mut()
             .relocate(&mut copier, reason, failures);
+    }
+
+    /// The stream whose memory holds what `stream` allocated: created by that allocation.
+    fn owner_of(&mut self, stream: &StreamId) -> Result<&mut D::Stream, IoError> {
+        self.streams
+            .get_mut(stream)
+            .ok_or_else(|| IoError::NotFound {
+                backtrace: BackTrace::capture(),
+                reason: "the binding's stream was never created on this device".into(),
+            })
     }
 }
 

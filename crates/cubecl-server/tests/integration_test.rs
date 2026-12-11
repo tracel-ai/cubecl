@@ -24,7 +24,7 @@ use cubecl_server::server::{
 };
 use cubecl_server::{
     local_tuner,
-    tune::{LocalTuner, TunableSet},
+    tune::{BoundReach, LocalTuner, TunableSet},
 };
 use dummy::*;
 use std::sync::Arc;
@@ -151,6 +151,7 @@ fn a_handle_from_another_runtime_on_the_same_device_id_is_refused() {
 #[test_log::test]
 #[serial_test::parallel]
 #[should_panic(expected = "was used on")]
+#[serial_test::parallel]
 fn writing_through_a_foreign_handle_panics() {
     let client = test_client(&DummyDevice);
     let handle = handle_of(ServiceId::of::<()>(DeviceId::new(0, 0)));
@@ -163,6 +164,7 @@ fn writing_through_a_foreign_handle_panics() {
 #[test_log::test]
 #[serial_test::parallel]
 #[should_panic(expected = "was used on")]
+#[serial_test::parallel]
 fn transferring_a_foreign_handle_to_another_client_panics() {
     let mut client = test_client(&DummyDevice);
     let destination = client.clone();
@@ -204,6 +206,7 @@ fn a_refused_send_fails_the_read_of_what_its_peer_received() {
 #[test_log::test]
 #[serial_test::parallel]
 #[should_panic(expected = "no transport between its devices")]
+#[serial_test::parallel]
 fn a_transfer_without_a_device_transport_panics_on_the_caller() {
     let mut source = test_client(&DummyDevice);
     let destination = Client::load::<DummyServer>(DeviceId::new(0, 1));
@@ -2474,6 +2477,60 @@ fn autotune_bounds_unreachable_limit_benchmarks_all() {
     assert_eq!(obtained, vec![4, 5, 6]);
 }
 
+/// A generous bound in a group whose bound ends it alone stops that group only: the other
+/// group's faster, correct `add` is still measured, and wins.
+#[test_log::test]
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[serial_test::serial]
+fn autotune_bound_ending_its_group_lets_the_other_group_measure() {
+    static TUNER: LocalTuner<String, String> = local_tuner!("autotune_bound_ending_its_group");
+
+    let client = test_client(&DummyDevice);
+
+    let lhs = client.create_from_slice(&[0, 1, 2]);
+    let rhs = client.create_from_slice(&[4, 4, 4]);
+    let out = client.empty(3);
+    let handles = vec![lhs, rhs, out.clone()];
+
+    let test_set = TUNER.init(&"test".to_string(), || {
+        let client = test_client(&DummyDevice);
+        let shapes = vec![vec![1, 3], vec![1, 3], vec![1, 3]];
+        dummy::bounded_addition_set_in_two_groups(client, shapes, BoundReach::Group)
+    });
+    TUNER.execute(&"test".to_string(), &client, test_set, handles);
+
+    let obtained = client.read_one(out).unwrap().to_vec();
+
+    assert_eq!(obtained, vec![4, 5, 6]);
+}
+
+/// The default bound ends the whole batch: the first group's slow candidate under the limit
+/// wins, and the other group's is never measured.
+#[test_log::test]
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[serial_test::serial]
+fn autotune_bound_ending_the_batch_stops_every_group() {
+    static TUNER: LocalTuner<String, String> = local_tuner!("autotune_bound_ending_the_batch");
+
+    let client = test_client(&DummyDevice);
+
+    let lhs = client.create_from_slice(&[0, 1, 2]);
+    let rhs = client.create_from_slice(&[4, 4, 4]);
+    let out = client.empty(3);
+    let handles = vec![lhs, rhs, out.clone()];
+
+    let test_set = TUNER.init(&"test".to_string(), || {
+        let client = test_client(&DummyDevice);
+        let shapes = vec![vec![1, 3], vec![1, 3], vec![1, 3]];
+        dummy::bounded_addition_set_in_two_groups(client, shapes, BoundReach::Batch)
+    });
+    TUNER.execute(&"test".to_string(), &client, test_set, handles);
+
+    let obtained = client.read_one(out).unwrap().to_vec();
+
+    assert_eq!(obtained, vec![0, 1, 2]);
+}
+
 /// `with_short_circuit(false)` disables early exit even when the bound is generous.
 /// The slow+wrong kernel is first, but since short-circuit is off, the tuner benchmarks
 /// all candidates and the faster correct `add` wins.
@@ -2784,6 +2841,7 @@ fn profile_returns_ok_on_success() {
 #[test_log::test]
 #[serial_test::parallel]
 #[cfg(feature = "std")]
+#[serial_test::parallel]
 fn exclusive_stays_recoverable_on_task_panic() {
     use cubecl_server::server::ServerError;
 
@@ -2896,12 +2954,14 @@ fn autotune_patience_stops_measuring_the_group() {
     let patience = |min_measured| Patience {
         min_measured_count: min_measured,
         max_miss_count: 0,
+        wait_for_priority_drop: false,
     };
     let slow = match adaptive() {
         true => vec![0, 1, 2],
         false => vec![4, 5, 6],
     };
 
+    #[allow(unused)]
     let (written, calls) = tune_ranked(
         &TUNER,
         patience(1),
@@ -2941,6 +3001,7 @@ fn autotune_patience_counts_misses_in_a_row_and_not_failures() {
     let patience = Patience {
         min_measured_count: 1,
         max_miss_count: 2,
+        wait_for_priority_drop: false,
     };
     let candidates = vec![
         (Add, Ranked),
@@ -2950,6 +3011,7 @@ fn autotune_patience_counts_misses_in_a_row_and_not_failures() {
         (Add, Ranked),
     ];
 
+    #[allow(unused)]
     let (written, calls) = tune_ranked(&TUNER, patience, candidates);
 
     assert_eq!(written, vec![4, 5, 6]);
@@ -2981,6 +3043,7 @@ fn autotune_patience_measures_the_skipped_when_the_measured_fail() {
     let patience = Patience {
         min_measured_count: 1,
         max_miss_count: 0,
+        wait_for_priority_drop: false,
     };
     // A warmup and a sample in the first pass, then it fails in the first round.
     let candidates = vec![(FailsAfter(2), Ranked), (Add, Ranked)];
@@ -3467,6 +3530,7 @@ fn gather_ranked_key(
     let patience = Patience {
         min_measured_count: count,
         max_miss_count: count,
+        wait_for_priority_drop: false,
     };
 
     let client = test_client(&DummyDevice);
@@ -4064,6 +4128,7 @@ fn a_key_reached_while_candidates_compile_together_is_not_tuned_there() {
     OUTER.execute(&"nested-outer".to_string(), &client, set, handles);
 
     let runs = RUNS.lock().unwrap().clone();
+    #[cfg(not(feature = "autotune-checks"))]
     let first_pass: Vec<_> = runs
         .iter()
         .skip(1)

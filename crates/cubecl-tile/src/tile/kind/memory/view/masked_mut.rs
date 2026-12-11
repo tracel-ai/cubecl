@@ -3,7 +3,7 @@ use cubecl_std::tensor::{ViewMut, layout::Coordinates};
 
 use super::masked::far_corner;
 
-/// The mutable twin of [`Masked`](crate::Masked).
+/// The mutable twin of [`Masked`](crate::kind::Masked).
 #[derive(CubeType)]
 pub struct MaskedMut<'a, T: CubePrimitive, C: Coordinates + 'a> {
     view: ViewMut<'a, T, C>,

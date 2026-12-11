@@ -116,7 +116,7 @@ pub trait IteratorExpand: Iterable {
         let mut found = false.__expand_runtime_method(scope).create_mut_place(scope);
         self.expand(scope, &mut |scope, item| {
             let matched = f(scope, item);
-            if_expand(scope, matched, |scope| {
+            if_expand(scope, matched, false, |scope| {
                 found.__expand_assign_method(scope, true.into());
                 break_expand(scope);
             });

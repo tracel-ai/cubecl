@@ -1,11 +1,20 @@
 //! Handing a fill to the engine its delivery names ([`move_lines`]), and a blocking fill that
 //! waits for it ([`load_from`]).
 
+use crate::stage::transport::base::fill_from;
 use cubecl::{prelude::barrier::Barrier, prelude::*};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::operand::copy_engine::{CopyEngine, Landing};
+use crate::space::base::Space;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::Level;
+use crate::stage::engine::async_per_unit::async_lines;
+use crate::stage::engine::sync_per_unit::sync_lines;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
 
 /// Move the stage's `total` whole lines out of `s` into `d`, dealt to the units `fill` names
 /// ([`Walk::copy`]), by the engine `delivery` names.
@@ -63,4 +72,16 @@ fn load_on_arrivals<T: Numeric>(dest: &mut Memory, src: &Memory, #[comptime] spa
     fill_from::<T>(dest, src, space);
     landed.commit_copy_async();
     landed.arrive_and_wait();
+    end_blocking_barrier(&landed);
+}
+
+/// End the barrier a blocking fill waited on: the cube meets once every unit has waited, so none
+/// still waits on it when a fill run again in its place, as a fill in a loop is, initializes it
+/// anew, and one unit invalidates it.
+#[cube]
+pub fn end_blocking_barrier(barrier: &Shared<Barrier>) {
+    sync_cube();
+    if UNIT_POS == 0 {
+        barrier.invalidate();
+    }
 }

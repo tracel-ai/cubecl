@@ -1,10 +1,11 @@
 //! In-kernel evaluation of a [`Compaction`]'s steps ([`CompactionStep`]).
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::space::coords::Coords;
 
 /// A [`Layout`] scaling a physical coordinate by one step per axis: `src[pa] = pos[pa] * step`.
 #[derive(CubeType, Clone)]

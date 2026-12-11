@@ -1,11 +1,20 @@
 //! A [`Tile`] filled from another, as stored, decoded, quantized or cast.
 
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use crate::dialect::{CopyOp, DequantizeOp};
-use crate::*;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::stage::engine::base::load_from;
+use crate::stage::engine::tma::load_box;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::memory::tma::TmaData;
+use crate::tile::kind::plane::mma::base::DeepLoad;
 
 #[cube]
 pub fn copy_from(this: &mut Tile, src: &Tile) {

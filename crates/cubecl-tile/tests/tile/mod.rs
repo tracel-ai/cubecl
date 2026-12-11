@@ -40,6 +40,7 @@ mod reduce_scaled;
 mod references;
 mod register_attention;
 mod relay;
+mod restricted;
 mod routed;
 mod row_chunks;
 mod scaled;
@@ -60,6 +61,7 @@ mod top_values;
 mod vector_tile;
 mod wgmma;
 mod wide_window;
+mod widened;
 mod written_operands;
 
 use cubecl::prelude::*;

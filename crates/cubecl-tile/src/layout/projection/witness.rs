@@ -34,7 +34,8 @@ impl Witness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PhysicalAxisMap, Projection};
+    use crate::Projection;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
 
     const A: Dimension = Dimension(0);
     const B: Dimension = Dimension(1);

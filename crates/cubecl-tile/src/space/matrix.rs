@@ -2,7 +2,8 @@
 
 use core::fmt::{self, Display, Formatter};
 
-use crate::{Extent, Space};
+use crate::Space;
+use crate::space::extent::Extent;
 
 /// Which of a tile's dimensions form a 2-D matrix: a batch prefix, then the row group, then the
 /// column group.
@@ -121,18 +122,29 @@ impl MatrixDimensions {
     ///
     /// Where the column dimensions cover no run of `values` whole.
     pub fn col_run(&self, space: &Space, values: usize) -> Vec<usize> {
+        assert!(
+            values > 0,
+            "MatrixDimensions::col_run: a run of 0 values along the columns is empty"
+        );
         let mut run = vec![1; space.rank()];
         let mut left = values;
         for p in (self.col_split..space.rank()).rev() {
             let taken = space.extent_at(p).min(left);
             assert!(
-                left.is_multiple_of(taken),
+                taken > 0 && left.is_multiple_of(taken),
                 "MatrixDimensions::col_run: a run of {values} values along the columns, which these \
                  dimensions do not cover whole"
             );
             run[p] = taken;
             left /= taken;
         }
+        assert_eq!(
+            left,
+            1,
+            "MatrixDimensions::col_run: a run of {values} values along the columns exceeds the \
+             column extent ({})",
+            self.cols(space)
+        );
         run
     }
 
@@ -307,5 +319,19 @@ mod tests {
     fn a_partial_innermost_line_is_refused() {
         let s = Space::new(&[(OH, 8), (CI, 6)]);
         MatrixDimensions::whole(&s, 8, 6, 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds the column extent")]
+    fn col_run_refuses_values_exceeding_cols() {
+        let s = Space::new(&[(OH, 8), (CI, 4)]);
+        MatrixDimensions::trailing(&s).col_run(&s, 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "run of 0 values")]
+    fn col_run_refuses_zero_values() {
+        let s = Space::new(&[(OH, 8), (CI, 4)]);
+        MatrixDimensions::trailing(&s).col_run(&s, 0);
     }
 }

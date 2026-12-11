@@ -1,7 +1,7 @@
 //! What receives a kernel named by a value once prepared for a sink: the [`SinkLaunchVisitor`].
 
-use crate::Decline;
 use crate::launch::arg::destination::SinkLaunch;
+use crate::operand::decline::Decline;
 
 /// What a kernel named by a value rather than a type is handed to, once prepared for a sink: each
 /// value prepares a launch of its own type, so what receives it takes any [`SinkLaunch`].

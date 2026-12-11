@@ -1,5 +1,9 @@
 //! What a [`Memory`] is: its [`Backing`], its [`Store`], and how it may be touched ([`Access`]).
 
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::storage::{Schedule, Storage};
+use crate::space::extent::Extent;
+use crate::tile::kind::memory::view::windowed::PastEdge;
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 
@@ -8,20 +12,58 @@ use cubecl_std::tensor::{
     layout::{Coordinates, Coords1d, CoordsDyn},
 };
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::algebra::unit_share::UnitShare;
+use crate::layout::compaction::step::CompactionStep;
+use crate::layout::paging::page_entry::PageEntry;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::buffer_layout::{BufferLayout, BufferLayoutExpand};
+use crate::layout::projection::in_kernel::ProjectionInKernel;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::Boundary;
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::{MAX_RANK, Space};
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::Level;
+use crate::space::share::SplitShare;
+use crate::space::step::Step;
+use crate::stage::base::StageStorage;
 use crate::stage::pipeline::payload::base::StageRequest;
 use crate::stage::staged;
+use crate::stage::staged::StageElement;
 use crate::stage::transport::base::Scan;
 use crate::stage::transport::prefetch;
 use crate::stage::transport::scanned;
 use crate::stage::transport::straight;
 use crate::stage::transport::transposed;
 use crate::stage::transport::transposed::RunBlocks;
+use crate::tile::accumulator::accumulate_view::{AccumulateView, InitFrom};
+use crate::tile::base::Tile;
 use crate::tile::index;
+use crate::tile::index::IndexTable;
 use crate::tile::kind::memory::access;
+use crate::tile::kind::memory::codebook::{Codebook, CodebookExpand};
 use crate::tile::kind::memory::global;
+use crate::tile::kind::memory::global::GlobalOperand;
 use crate::tile::kind::memory::slices;
 use crate::tile::kind::memory::stage;
-use crate::*;
+use crate::tile::kind::memory::stage::{SmemStage, StageForm, StageOwner};
+use crate::tile::kind::memory::view::flat::{FlatView, FlatViewMut};
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::kind::memory::view::matrix::{MatrixViewMut, ProjectedMatrix};
+use crate::tile::kind::memory::view::projected::TileLayout;
+use crate::tile::kind::memory::window::{SourceWindow, Window, WindowExpand};
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::raw::{Raw, RawCall, Slice, SliceGeometry};
+use crate::tile::slices::Broadcast;
 
 /// A lifetime-erased buffer, its fixed `layout`, and the window this tile looks at. The buffer
 /// holds its element as data; what reads or writes it names the element ([`Store::buffer`]).
@@ -50,27 +92,76 @@ pub struct Memory {
     /// How this store may be touched; decided at construction.
     #[cube(comptime)]
     access: Access,
+    /// What this window holds for accumulation and contraction.
+    #[cube(comptime)]
+    accumulation: AccumulationState,
+    /// Optional source metadata attached to this window (gathered source, codebook, index table).
+    decorations: SourceDecorations,
+}
+
+/// What a [`Memory`] window holds for accumulation and contraction: unit and instance sharing,
+/// initial fill, and any stated contraction.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct AccumulationState {
     /// What the plane's units are to these cells, stamped across [`at`](Tile::at)s.
-    #[cube(comptime)]
-    unit_share: UnitShare,
+    pub unit_share: UnitShare,
     /// What one instance holds of these cells; read by accumulators only.
-    #[cube(comptime)]
-    split_share: SplitShare,
+    pub split_share: SplitShare,
     /// What the accumulation being lowered starts from ([`InitFrom`]).
-    #[cube(comptime)]
-    init_from: InitFrom,
+    pub init_from: InitFrom,
     /// How a contraction into this window runs ([`Tile::accumulating`](crate::Tile::accumulating));
     /// `None` until stated.
-    #[cube(comptime)]
-    contraction: Option<WindowContraction>,
+    pub contraction: Option<WindowContraction>,
+}
+
+impl AccumulationState {
+    /// A fresh accumulation state held as `split_share` says, repeated across units, starting from
+    /// existing cells, with no stated contraction.
+    pub fn new(split_share: SplitShare) -> Self {
+        Self {
+            unit_share: UnitShare::Repeated,
+            split_share,
+            init_from: InitFrom::Cell,
+            contraction: None,
+        }
+    }
+
+    /// This state with updated `unit_share` and `split_share`, keeping `init_from` and
+    /// `contraction`.
+    pub fn with_shares(self, unit_share: UnitShare, split_share: SplitShare) -> Self {
+        Self {
+            unit_share,
+            split_share,
+            ..self
+        }
+    }
+}
+
+/// Optional source metadata attached to a [`Memory`] tile: where a gathered stage came from, any
+/// codebook its codes index, and any table placing its window.
+#[derive(CubeType, Clone)]
+#[expand(derive(Clone))]
+pub struct SourceDecorations {
     /// Where this tile's cells sit in the buffer they were filled from; `Some` only for a gathered
     /// stage.
-    source_window: ComptimeOption<SourceWindow>,
+    pub source_window: ComptimeOption<SourceWindow>,
     /// The table these values index ([`Tile::lookup`](crate::Tile::lookup)); empty when none.
-    codebook: Codebook,
-    /// The table that places this window ([`Indexing`]); `None` for an operand read where its
-    /// windows are cut.
-    index: ComptimeOption<IndexTable>,
+    pub codebook: Codebook,
+    /// The table that places this window ([`Indexing`](crate::Indexing)); `None` for an operand
+    /// read where its windows are cut.
+    pub index: ComptimeOption<IndexTable>,
+}
+
+#[cube]
+impl SourceDecorations {
+    /// Decorations carrying `source_window`, with no codebook or index table.
+    pub fn from_source_window(source_window: ComptimeOption<SourceWindow>) -> SourceDecorations {
+        SourceDecorations {
+            source_window,
+            codebook: Codebook::none(),
+            index: ComptimeOption::new_None(),
+        }
+    }
 }
 
 /// How a contraction into a memory window runs: the software matmul a unit's share is contracted
@@ -125,6 +216,10 @@ pub struct Store {
     /// How the buffer's values sit in it, from [`TileSpec::packed`].
     #[cube(comptime)]
     packing: Packing,
+    /// Whether float codes in this store are read placed (un-lifted), their lift carried by the
+    /// reader's factor ([`Tile::placed`](crate::Tile::placed)).
+    #[cube(comptime)]
+    placed: bool,
     /// How the buffer is stored: its stated storage tiles, finest first
     /// ([`TileSpec::stored_tiles`]); empty for a plain buffer and every stage. What one load of it
     /// covers follows from these and the width ([`Tile::vector_tile`]). Read in order.
@@ -163,13 +258,8 @@ impl Memory {
             offsets,
             window_start: 0u32,
             access,
-            unit_share: comptime!(UnitShare::Repeated),
-            split_share,
-            init_from: comptime!(InitFrom::Cell),
-            contraction: comptime!(None),
-            source_window,
-            codebook: Codebook::none(),
-            index: ComptimeOption::new_None(),
+            accumulation: comptime!(AccumulationState::new(split_share)),
+            decorations: SourceDecorations::from_source_window(source_window),
         }
     }
 
@@ -185,24 +275,17 @@ impl Memory {
         #[comptime] unit_share: UnitShare,
         #[comptime] split_share: SplitShare,
     ) -> Memory {
-        Memory {
-            address: comptime!(self.address),
-            store: self.store.clone(),
+        self.rebased(
+            self.store.clone(),
             layout,
             window,
-            projection: comptime!(self.projection.clone()),
-            source_window: self.source_window.clone(),
-            map,
-            offsets: self.offsets.clone(),
+            comptime!(self.projection.clone()),
             window_start,
+            map,
             access,
             unit_share,
             split_share,
-            init_from: comptime!(self.init_from),
-            contraction: comptime!(self.contraction),
-            codebook: self.codebook.clone(),
-            index: self.index.clone(),
-        }
+        )
     }
 
     /// Which memory the bytes sit in.
@@ -263,56 +346,56 @@ impl Memory {
 
     /// What the plane's units are to these cells.
     pub fn unit_share(&self) -> comptime_type!(UnitShare) {
-        comptime!(self.unit_share)
+        comptime!(self.accumulation.unit_share)
     }
 
     /// What one instance holds of these cells.
     pub fn split_share(&self) -> comptime_type!(SplitShare) {
-        comptime!(self.split_share)
+        comptime!(self.accumulation.split_share)
     }
 
     /// What the accumulation being lowered starts from.
     pub fn init_from(&self) -> comptime_type!(InitFrom) {
-        comptime!(self.init_from)
+        comptime!(self.accumulation.init_from)
     }
 
     /// How a contraction into this window runs, where stated.
     pub fn contraction(&self) -> comptime_type!(Option<WindowContraction>) {
-        comptime!(self.contraction)
+        comptime!(self.accumulation.contraction)
     }
 
     /// Where this tile's cells sit in the buffer they were filled from; `Some` only for a
     /// gathered stage.
     pub fn source_window(&self) -> &ComptimeOption<SourceWindow> {
-        &self.source_window
+        &self.decorations.source_window
     }
 
     /// Where this tile's cells sit in the buffer they were filled from, to move.
     pub fn source_window_mut(&mut self) -> &mut ComptimeOption<SourceWindow> {
-        &mut self.source_window
+        &mut self.decorations.source_window
     }
 
     /// The table these values index; empty when none.
     pub fn codebook(&self) -> &Codebook {
-        &self.codebook
+        &self.decorations.codebook
     }
 
     /// The table that places this window; `None` for an operand read where its windows are cut.
     pub fn index(&self) -> &ComptimeOption<IndexTable> {
-        &self.index
+        &self.decorations.index
     }
 
     /// State what the accumulation being lowered starts from.
     pub fn set_init_from(&mut self, #[comptime] init_from: InitFrom) {
         comptime!({
-            self.init_from = init_from;
+            self.accumulation.init_from = init_from;
         });
     }
 
     /// State how a contraction into this window runs.
     pub fn set_contraction(&mut self, #[comptime] contraction: WindowContraction) {
         comptime!({
-            self.contraction = Some(contraction);
+            self.accumulation.contraction = Some(contraction);
         });
     }
 
@@ -352,7 +435,7 @@ impl Memory {
     /// How a contraction into this window runs, as stated with
     /// [`Tile::accumulating`](crate::Tile::accumulating). Refuses a window never stated.
     pub fn stated_contraction(&self) -> comptime_type!(WindowContraction) {
-        comptime!(self.contraction.unwrap_or_else(|| panic!(
+        comptime!(self.accumulation.contraction.unwrap_or_else(|| panic!(
             "Tile::mma: a memory window contracts under the register block and semiring it is \
              stated with; state them with Tile::accumulating(block, semiring)"
         )))
@@ -645,6 +728,45 @@ impl Memory {
     /// `from` known at expansion to be 0 keeps the window's pages.
     pub fn within(&self, #[comptime] dimension: Dimension, from: usize, until: usize) -> Memory {
         access::within(self, dimension, from, until)
+    }
+
+    /// This window at `index` along `dimension`, as a window of the same buffer over its other
+    /// dimensions: the buffer from the line that index lands on, read through the map and the
+    /// window without `dimension`'s axis. `H` is the element the buffer holds.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`Tile::restricted`](crate::Tile::restricted)'s.
+    ///
+    /// # Guarantees
+    ///
+    /// The same buffer, its origin moved by `index` along `dimension`, which no coordinate
+    /// reaches any more.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, as [`Tile::restricted`](crate::Tile::restricted) says.
+    pub fn restricted<H: Numeric>(
+        &self,
+        #[comptime] dimension: Dimension,
+        #[comptime] index: usize,
+    ) -> Memory {
+        access::restricted::<H>(self, dimension, index)
+    }
+
+    /// This shared-memory window re-viewed at the widest vector width the scope's device
+    /// properties, buffer alignment, and layout allow, without copying.
+    ///
+    /// # Assumptions
+    ///
+    /// - `H` is the element this memory's buffer holds, and `space` is this tile's logical Space.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns an alias of `self` with `vector_size >= self.store().vector_size()` over the same
+    ///   cells, leaving `self` unchanged when widening does not apply.
+    pub fn widened<H: Numeric>(&self, #[comptime] space: &Space) -> Memory {
+        access::widened::<H>(self, space)
     }
 
     /// The memory tile a launched operand becomes, its top window boxed over the physical axes.
@@ -947,7 +1069,8 @@ impl Memory {
     /// source lines along the run dealt to the units the fill names ([`Walk::copy`]), each block
     /// transposed in registers and stored a line of the run a column. Every unit reads all of its
     /// blocks before it stores any where each takes as many, its turns are written out and their
-    /// lines fit the registers a prefetch may hold ([`MOST_FETCHED_REGISTERS`](crate::stage::transport::prefetch::MOST_FETCHED_REGISTERS)); block by block
+    /// lines fit the device's prefetch register budget
+    /// ([`register_budget`](crate::stage::transport::prefetch::register_budget)); block by block
     /// otherwise.
     pub fn fill_transposed<T: Numeric, SW: Size>(
         &mut self,
@@ -1039,18 +1162,18 @@ impl MemoryExpand {
     /// Where this tile's cells sit in the buffer they were filled from, readable as the kernel
     /// expands.
     pub fn source_window(&self) -> &ComptimeOptionExpand<SourceWindow> {
-        &self.source_window
+        &self.decorations.source_window
     }
 
     /// Where this tile's cells sit in the buffer they were filled from, to move as the kernel
     /// expands.
     pub fn source_window_mut(&mut self) -> &mut ComptimeOptionExpand<SourceWindow> {
-        &mut self.source_window
+        &mut self.decorations.source_window
     }
 
     /// The table that places this window, readable as the kernel expands.
     pub fn index(&self) -> &ComptimeOptionExpand<IndexTable> {
-        &self.index
+        &self.decorations.index
     }
 
     /// How the tile's dimensions address the buffer's physical ones, readable as the kernel
@@ -1071,37 +1194,80 @@ impl MemoryExpand {
 
     /// What the plane's units are to these cells, readable as the kernel expands.
     pub fn unit_share(&self) -> UnitShare {
-        self.unit_share
+        self.accumulation.unit_share
     }
 
     /// What one instance holds of these cells, readable as the kernel expands.
     pub fn split_share(&self) -> SplitShare {
-        self.split_share
+        self.accumulation.split_share
     }
 
     /// What the accumulation being lowered starts from, readable as the kernel expands.
     pub fn init_from(&self) -> InitFrom {
-        self.init_from
+        self.accumulation.init_from
     }
 
     /// How a contraction into this window runs, readable as the kernel expands.
     pub fn contraction(&self) -> Option<WindowContraction> {
-        self.contraction
+        self.accumulation.contraction
     }
 
     /// The table these values index, readable as the kernel expands.
     pub fn codebook(&self) -> &CodebookExpand {
-        &self.codebook
+        &self.decorations.codebook
     }
 
     /// Gives these values `codebook` to index.
     pub fn set_codebook(&mut self, codebook: CodebookExpand) {
-        self.codebook = codebook;
+        self.decorations.codebook = codebook;
     }
 
     /// Places this window through `index`.
     pub fn set_index(&mut self, index: ComptimeOptionExpand<IndexTable>) {
-        self.index = index;
+        self.decorations.index = index;
+    }
+}
+
+#[cube]
+impl Memory {
+    /// This window over `store`, laid by `layout` as `window` cuts it and addressed through
+    /// `projection` and `map` from line `window_start` on, touched as `access` says and shared as
+    /// `unit_share` and `split_share` say: the rest carried as it is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebased(
+        &self,
+        store: Store,
+        layout: BufferLayout,
+        window: Window,
+        #[comptime] projection: Projection,
+        window_start: u32,
+        map: RuntimeMap,
+        #[comptime] access: Access,
+        #[comptime] unit_share: UnitShare,
+        #[comptime] split_share: SplitShare,
+    ) -> Memory {
+        Memory {
+            address: comptime!(self.address),
+            store,
+            layout,
+            window,
+            projection,
+            map,
+            offsets: self.offsets.clone(),
+            window_start,
+            access,
+            accumulation: comptime!(self.accumulation.with_shares(unit_share, split_share)),
+            decorations: self.decorations.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl MemoryExpand {
+    /// Moves this window into `address`: a test's stand-in for a buffer of global memory, which
+    /// only a launch argument binds.
+    pub(crate) fn set_address(&mut self, address: AddressSpace) {
+        self.address = address;
     }
 }
 
@@ -1119,6 +1285,7 @@ impl Store {
             backing,
             vector_size,
             packing,
+            placed: false,
             stored_tiles,
         }
     }
@@ -1140,6 +1307,12 @@ impl Store {
     /// How the buffer's values sit in it.
     pub fn packing(&self) -> comptime_type!(Packing) {
         comptime!(self.packing)
+    }
+
+    /// Whether float codes in this store are read placed (un-lifted), their lift carried by the
+    /// reader's factor.
+    pub fn is_placed(&self) -> comptime_type!(bool) {
+        comptime!(self.placed)
     }
 
     /// The buffer's stated storage tiles, finest first; empty for a plain buffer and every stage.
@@ -1266,6 +1439,102 @@ impl Store {
     }
 }
 
+#[cube]
+impl Store {
+    /// This store's buffer from line `start` on, held at `H`: the same bytes, read and written
+    /// as before, its first line moved to `start`. A slice of the buffer counts in its lines,
+    /// [`vector_size`](StoreExpand::vector_size) values each.
+    ///
+    /// # Assumptions
+    ///
+    /// - The store is backed by a buffer, not reached through a call, as a fused read or write
+    ///   is.
+    /// - The buffer holds `H` and `start` lies in it.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the first Assumption is broken: a call has no address to
+    /// move.
+    pub fn starting_at_line<H: Numeric>(&self, start: usize) -> Store {
+        let backing = match &self.backing {
+            Backing::Buffer(buffer) => Backing::new_Buffer(raw_from::<H>(buffer, start)),
+            Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_from::<H>(buffer, start)),
+            Backing::WriteCall(_) | Backing::ReadCall(_) => panic!(
+                "Store::starting_at_line: this tile's backing is reached through a call, which has no \
+                 address to move; restrict the buffer the call writes or reads instead"
+            ),
+        };
+        Store::new(
+            backing,
+            comptime!(self.vector_size),
+            comptime!(self.packing),
+            comptime!(self.stored_tiles.clone()),
+        )
+    }
+
+    /// This store's buffer re-viewed at `W` values per line.
+    ///
+    /// # Assumptions
+    ///
+    /// - The store is backed by a plain (unpacked) buffer holding `H`, aligned to at least
+    ///   `W * size_of::<H>()` bytes, whose underlying slice vector size matches
+    ///   [`vector_size`](Self::vector_size), and whose slice offset, length, and backing array
+    ///   length are divisible by `W / self.vector_size()`.
+    /// - `W` is a positive power-of-two multiple of [`vector_size`](Self::vector_size), and the
+    ///   target supports reinterpreting the backing pointer at width `W`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns a `Store` aliasing the same buffer at line width `W`, preserving its read/write
+    ///   backing kind, packing, placed state, and stored tiles.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, if the store is packed, if `W` is not a positive power-of-two
+    /// multiple of [`vector_size`](Self::vector_size), or if the store is call-backed.
+    pub fn widened<H: Numeric, W: Size>(&self) -> Store {
+        let target = W::value();
+        comptime!(assert!(
+            self.packing == Packing::Plain,
+            "Store::widened: packed stores cannot be widened directly"
+        ));
+        comptime!(assert!(
+            target > 0 && target.is_power_of_two() && target.is_multiple_of(self.vector_size),
+            "Store::widened: target width {target} must be a positive power-of-two multiple of {}",
+            self.vector_size
+        ));
+        let backing = match &self.backing {
+            Backing::Buffer(buffer) => Backing::new_Buffer(raw_widened::<H, W>(buffer)),
+            Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_widened::<H, W>(buffer)),
+            Backing::WriteCall(_) | Backing::ReadCall(_) => panic!(
+                "Store::widened: this tile's backing is reached through a call, which has no \
+                 buffer to widen"
+            ),
+        };
+        Store {
+            backing,
+            vector_size: comptime!(target),
+            packing: comptime!(self.packing),
+            placed: comptime!(self.placed),
+            stored_tiles: comptime!(self.stored_tiles.clone()),
+        }
+    }
+}
+
+/// `buffer`, holding `H`, from line `start` to its end.
+#[cube]
+fn raw_from<H: Numeric>(buffer: &Raw<Slice>, start: usize) -> Raw<Slice> {
+    let all = buffer.at::<H>();
+    Raw::<Slice>::of::<H>(unsafe { all.slice(start, all.len()).as_boxed_unchecked() })
+}
+
+/// `buffer`, holding `H`, re-viewed at `W` values per line.
+#[cube]
+fn raw_widened<H: Numeric, W: Size>(buffer: &Raw<Slice>) -> Raw<Slice> {
+    let widened = buffer.at::<H>().as_vectorized().with_vector_size::<W>();
+    Raw::<Slice>::of::<H>(unsafe { widened.downcast_unchecked::<H>().as_boxed_unchecked() })
+}
+
 impl StoreExpand {
     /// Physical line size of the destination, readable as the kernel expands.
     pub fn vector_size(&self) -> usize {
@@ -1282,14 +1551,30 @@ impl StoreExpand {
         &self.stored_tiles
     }
 
+    /// Whether float codes in this store are read placed (un-lifted), readable as the kernel
+    /// expands.
+    pub fn is_placed(&self) -> bool {
+        self.placed
+    }
+
     /// Serves the buffer's values as sitting in it by `packing`.
     pub fn set_packing(&mut self, packing: Packing) {
         self.packing = packing;
     }
 
-    /// Serves the buffer's values placed ([`Packing::placed`]).
+    /// Serves the buffer's values placed (un-lifted), leaving their lift to the reader's factor.
     pub fn serve_placed(&mut self) {
-        self.packing = self.packing.placed();
+        self.placed = true;
+    }
+
+    /// Static slice geometry of a buffer backing, or `None` for a call backing.
+    pub fn slice_geometry(&self, scope: &Scope) -> Option<SliceGeometry> {
+        match &self.backing {
+            BackingExpand::Buffer(buffer) | BackingExpand::ReadBuffer(buffer) => {
+                Some(buffer.slice_geometry(scope))
+            }
+            BackingExpand::WriteCall(_) | BackingExpand::ReadCall(_) => None,
+        }
     }
 }
 
@@ -1309,35 +1594,6 @@ pub struct Access {
     /// Who moves this tile's lines into a stage filled from it. Stated by the operand's spec and
     /// carried down its windows; a stage copied onward is copied by its units.
     pub delivery: CopyEngine,
-}
-
-/// What a write to a store does to the cell it lands on; stated by the binding operand. `Replace`
-/// is the writer's own cell, `Accumulate` adds atomically so writers need not know of each other,
-/// `Exclusive` adds with a plain read and write, one writer at a cell at a time in the order its
-/// [`Schedule`] sets.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Write {
-    /// Replaces the cell.
-    Replace,
-    /// Adds into the cell, atomically: the writers' partials land in any order.
-    Accumulate,
-    /// Replaces the cell on its first writer's turn and adds into it, reading it and writing the
-    /// sum back a line at a time, on every later one. One writer reaches a cell at a time, in the
-    /// order the schedule sets, so the sum is the same bits from run to run.
-    Exclusive(Schedule),
-}
-
-/// The order a destination's [`Exclusive`](Write::Exclusive) writers take their turns at a cell in.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Schedule {
-    /// One writer at a time over the whole box, in the order of their runs, handed on through a
-    /// counter: the cubes of a split taking turns at a [`Relay`](crate::launch::Relay)'s carry.
-    Sequential,
-    /// Every writer every round, each on its own chunk of the box: in round `r`, writer `w` takes
-    /// chunk `(w + r) mod writers`, a cube barrier between rounds. The planes of one cube meeting
-    /// in shared memory ([`SmemCyclicAccumulation`](crate::kind::SmemCyclicAccumulation)), where a
-    /// barrier orders them.
-    Cyclic,
 }
 
 /// An accumulation drained into a write: the write, how the accumulation's cells are split, and
@@ -1386,7 +1642,7 @@ impl AccumulationDrain {
                  would write the same line at once and lose each other's partial. \
                  Drain into an atomic destination (bind it as an `AccumulateArg`), or combine \
                  the planes' partials in the cube before its turn at the relay, atomically or in \
-                 cyclic rounds (`smem_cyclic_accumulation`)."
+                 cyclic rounds (`planes_output`)."
             ),
             (SplitShare::PartialAcrossCubes | SplitShare::PartialAcrossPlanes, Write::Replace) => {
                 panic!(
@@ -1419,65 +1675,6 @@ pub enum Overhang {
     Run,
 }
 
-/// Boundary handling mode for out-of-bounds reads/writes, carried by `Window`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Boundary {
-    /// Out-of-bounds reads return zero; writes are skipped.
-    Zero,
-    /// Out-of-bounds reads return the identity of the monoid that combines the operand, so a read
-    /// past the problem's edge leaves the combined value unchanged; writes are skipped.
-    Identity(Monoid),
-    /// Out-of-bounds reads clamp to the edge cell; an operand bound so is never written.
-    Clamp,
-}
-
-impl Boundary {
-    /// Whether a position past the edge is masked (read as a fill, written nowhere), as `Zero` and
-    /// `Identity` mask it, rather than clamped onto the edge cell.
-    pub const fn masks(self) -> bool {
-        !matches!(self, Boundary::Clamp)
-    }
-}
-
-/// An operand's boundary mode along each of its coordinate dimensions, as data: what its edges
-/// fill past the edge.
-#[derive(Clone, Copy, Debug)]
-pub struct BoundaryModes<'a> {
-    /// The mode of each coordinate dimension, `None` where unchecked: an Arrival Usage, read in
-    /// order.
-    pub modes: &'a [Option<Boundary>],
-}
-
-impl BoundaryModes<'_> {
-    /// The monoid whose identity a read past the edge returns: the one an
-    /// [`Identity`](Boundary::Identity) names, or `None` where every edge reads zero, the sum's
-    /// identity included, or clamps.
-    ///
-    /// # Assumptions
-    ///
-    /// The modes name at most one monoid, as a servable spec's do: no edge mixes two fills.
-    pub fn identity(&self) -> Option<Monoid> {
-        self.filled_sum_as_zero(true)
-            .find_map(|boundary| match boundary {
-                Boundary::Identity(monoid) => Some(monoid),
-                Boundary::Zero | Boundary::Clamp => None,
-            })
-    }
-
-    /// Each stated boundary, the sum's identity spelled as [`Zero`](Boundary::Zero) where
-    /// `sum_as_zero`: the value a plain operand fills past the edge, which a packed word's raw
-    /// fill is not.
-    pub fn filled_sum_as_zero(&self, sum_as_zero: bool) -> impl Iterator<Item = Boundary> + '_ {
-        self.modes
-            .iter()
-            .flatten()
-            .map(move |&boundary| match boundary {
-                Boundary::Identity(Monoid::Sum) if sum_as_zero => Boundary::Zero,
-                other => other,
-            })
-    }
-}
-
 impl Overhang {
     /// The flag a [`Masked`] is built with.
     pub fn masks(&self) -> bool {
@@ -1499,16 +1696,6 @@ impl Guard {
     pub fn checks(self) -> bool {
         matches!(self, Guard::Checked)
     }
-}
-
-/// How an operand's buffer is stored: what a launched spec states.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Storage {
-    /// Untiled storage: every window lies inside the one storage tile.
-    Strided,
-    /// Storage-tiled, and the window may span several tiles.
-    /// The level is the one whose tile the storage tile is; `None` if no level's.
-    Tiled(Option<usize>),
 }
 
 /// What a storage tile is to the window an operand is read through.
@@ -1566,6 +1753,8 @@ impl WindowStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::operand::storage::Schedule;
 
     fn admit(write: Write, split: SplitShare, monoid: Monoid) {
         AccumulationDrain {
@@ -1669,30 +1858,52 @@ mod tests {
         }
     }
 
-    /// The sum's identity reads zero, so edges filled with it read no monoid's identity.
     #[test]
-    fn the_sums_identity_edge_reads_no_identity() {
-        let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
-        assert_eq!(BoundaryModes { modes: &modes }.identity(), None);
+    fn accumulation_state_new_starts_repeated_from_cell_with_no_contraction() {
+        let state = AccumulationState::new(SplitShare::PartialAcrossPlanes);
+        assert_eq!(state.unit_share, UnitShare::Repeated);
+        assert_eq!(state.split_share, SplitShare::PartialAcrossPlanes);
+        assert_eq!(state.init_from, InitFrom::Cell);
+        assert_eq!(state.contraction, None);
     }
 
-    /// An edge filled with a max's identity reads it.
     #[test]
-    fn a_max_identity_edge_reads_the_max() {
-        let modes = [Some(Boundary::Zero), Some(Boundary::Identity(Monoid::Max))];
-        assert_eq!(
-            BoundaryModes { modes: &modes }.identity(),
-            Some(Monoid::Max)
+    fn accumulation_state_with_shares_preserves_init_from_and_contraction() {
+        let contraction = WindowContraction {
+            matmul: SoftwareMatmul::with_register_budget(16),
+            semiring: Semiring::SumProd,
+        };
+        let state = AccumulationState {
+            unit_share: UnitShare::Repeated,
+            split_share: SplitShare::Whole,
+            init_from: InitFrom::Identity,
+            contraction: Some(contraction),
+        };
+        let updated = state.with_shares(UnitShare::Plane, SplitShare::PartialAcrossCubes);
+        assert_eq!(updated.unit_share, UnitShare::Plane);
+        assert_eq!(updated.split_share, SplitShare::PartialAcrossCubes);
+        assert_eq!(updated.init_from, InitFrom::Identity);
+        assert_eq!(updated.contraction, Some(contraction));
+    }
+
+    #[test]
+    #[should_panic(expected = "positive power-of-two multiple")]
+    fn store_widened_refuses_non_power_of_two_width() {
+        use crate::tile::kind::base::TileKindExpand;
+
+        let scope = crate::test_scope::test_scope();
+        let tile = Memory::__expand_smem::<f32>(
+            &scope,
+            &Space::new(&[(Dimension(0), 12)]),
+            1,
+            StageStorage::STRIDED,
+            0,
         );
-    }
-
-    /// A packed word's fill is not the value zero, so the sum's identity is kept as stated.
-    #[test]
-    fn the_sums_identity_is_kept_where_not_read_as_zero() {
-        let modes = [None, Some(Boundary::Identity(Monoid::Sum))];
-        let filled: Vec<Boundary> = BoundaryModes { modes: &modes }
-            .filled_sum_as_zero(false)
-            .collect();
-        assert_eq!(filled, vec![Boundary::Identity(Monoid::Sum)]);
+        let TileKindExpand::Memory(memory) = tile.kind() else {
+            panic!("expected memory tile");
+        };
+        let _ = memory
+            .store
+            .__expand_widened_method::<f32, Const<3>>(&scope);
     }
 }

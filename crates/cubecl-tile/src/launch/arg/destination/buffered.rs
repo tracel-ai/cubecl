@@ -1,9 +1,12 @@
 //! The default destination, an output buffer: [`Buffered`].
 
+use crate::launch::arg::output::OutputArgs;
 use cubecl::prelude::*;
 
 use crate::launch::arg::destination::{Destination, DestinationLaunch};
-use crate::{Bound, Output, OutputArgs, Partitioning, Tile, kind::Write};
+use crate::launch::arg::output::Output;
+use crate::launch::binding::Bound;
+use crate::{Partitioning, Tile, kind::Write};
 
 /// The default [`Destination`]: an [`Output`] buffer.
 pub struct Buffered;

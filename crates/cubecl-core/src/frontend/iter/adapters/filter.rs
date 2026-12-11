@@ -27,14 +27,14 @@ where
         self.iter
             .expand_with_no_speculate(scope, no_speculate, &mut |scope, item| {
                 let keep = (self.predicate)(scope, &item);
-                if_expand(scope, keep, |scope| body(scope, item));
+                if_expand(scope, keep, false, |scope| body(scope, item));
             });
     }
 
     fn expand_unroll(mut self, scope: &Scope, body: &mut dyn FnMut(&Scope, I::Item)) {
         self.iter.expand_unroll(scope, &mut |scope, item| {
             let keep = (self.predicate)(scope, &item);
-            if_expand(scope, keep, |scope| body(scope, item));
+            if_expand(scope, keep, false, |scope| body(scope, item));
         });
     }
 }

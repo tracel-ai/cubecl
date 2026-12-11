@@ -4,7 +4,10 @@ use cubecl::prelude::*;
 
 use super::base::Scan;
 use super::straight::fill_extent;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::partition::level::COPIED_LINE_DIMENSION;
+use crate::space::walk::base::Walk;
+use crate::tile::kind::memory::base::Memory;
 
 #[cube]
 pub fn fill_scanned<T: Numeric, W: Size>(this: &mut Memory, src: &Memory, #[comptime] scan: Scan) {

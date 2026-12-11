@@ -7,7 +7,7 @@ use crate::compute::events::{Fence, driver_error, poisons_device};
 use crate::compute::modules::CudaCompiledKernel;
 use crate::compute::storage::cpu::PinnedMemoryStorage;
 use crate::compute::storage::gpu::{GpuResource, GpuStorage};
-use crate::compute::stream::{CudaStreamBackend, Stream};
+use crate::compute::stream::{CudaEventStreamSyncer, Stream};
 use cubecl_common::bytes::Bytes;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::command::{CopyLayout, DeviceStream, Driver};
@@ -16,7 +16,7 @@ use cubecl_server::info_memory::InfoMemory;
 use cubecl_server::memory_management::drop_queue::PendingDropQueue;
 use cubecl_server::memory_management::{ManagedMemoryBinding, MemoryManagement};
 use cubecl_server::server::{IoError, LaunchError, ServerError};
-use cubecl_server::storage::{PinnedMemoryAllocController, StorageAllocator};
+use cubecl_server::storage::{PinnedMemoryProvider, StorageAllocator};
 use cubecl_server::stream::StreamCapture;
 use cudarc::driver::sys::{CUDA_MEMCPY2D_st, CUmemorytype, CUstream_st, cuMemcpy2DAsync_v2};
 use std::ffi::c_void;
@@ -27,7 +27,11 @@ impl DeviceStream for Stream {
     type HostStorage = PinnedMemoryStorage;
     type Signal = *mut CUstream_st;
 
-    fn device_memory(&mut self) -> &mut MemoryManagement<GpuStorage> {
+    fn device_memory(&self) -> &MemoryManagement<GpuStorage> {
+        &self.memory_management_gpu
+    }
+
+    fn device_memory_mut(&mut self) -> &mut MemoryManagement<GpuStorage> {
         &mut self.memory_management_gpu
     }
 
@@ -39,11 +43,19 @@ impl DeviceStream for Stream {
         &mut self.drop_queue
     }
 
-    fn capturing(&mut self) -> &mut StreamCapture {
+    fn capturing(&self) -> &StreamCapture {
+        &self.capturing
+    }
+
+    fn capturing_mut(&mut self) -> &mut StreamCapture {
         &mut self.capturing
     }
 
-    fn info_memory(&mut self) -> &mut InfoMemory<GpuStorage> {
+    fn info_memory(&self) -> &InfoMemory<GpuStorage> {
+        &self.info_memory
+    }
+
+    fn info_memory_mut(&mut self) -> &mut InfoMemory<GpuStorage> {
         &mut self.info_memory
     }
 
@@ -60,7 +72,7 @@ impl DeviceStream for Stream {
 pub struct Cuda;
 
 impl Driver for Cuda {
-    type Backend = CudaStreamBackend;
+    type Backend = CudaEventStreamSyncer;
     type Stream = Stream;
     type Context = CudaContext;
     /// The driver takes an array of pointers to the arguments, so a tensor-map
@@ -73,10 +85,15 @@ impl Driver for Cuda {
         resource: <PinnedMemoryStorage as StorageAllocator>::Resource,
         size: usize,
     ) -> Bytes {
-        let controller = Box::new(PinnedMemoryAllocController::init(binding, resource));
+        let provider = Box::new(PinnedMemoryProvider::init_owned(
+            binding,
+            resource.memory,
+            resource.context,
+        ));
         // SAFETY: the caller guarantees `binding` names initialized memory of
-        // at least `size` bytes.
-        unsafe { Bytes::from_controller(controller, size) }
+        // at least `size` bytes, within the resource, and the provider never
+        // hands it over.
+        unsafe { Bytes::from_provider(provider, size) }
     }
 
     unsafe fn copy_to_host(

@@ -70,6 +70,15 @@ fn hip_graph_capture_replay() {
     assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
 }
 
+/// Capturing a window that enqueues no device work seals and replays as a no-op
+/// without querying `hipGraphGetNodes` with an empty buffer or instantiating an
+/// empty driver executable.
+#[test]
+fn hip_graph_empty_capture_replay() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    capture_status::an_empty_capture_seals_and_replays::<HipRuntime>();
+}
+
 /// A capture window that has to grow the memory pool must be REJECTED, not handed back.
 ///
 /// A stream-ordered allocation issued while recording is captured as a memory node, and a graph
@@ -462,6 +471,13 @@ fn hip_graph_recording_allocating_a_temporary_its_plan_did_not_seals() {
 fn hip_graph_recording_skipping_a_temporary_its_plan_made_seals() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     graph_sharing::a_recording_skipping_a_temporary_its_plan_made_seals::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals`].
+#[test]
+fn hip_graph_first_run_with_more_temporaries_than_the_next_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals::<HipRuntime>();
 }
 
 /// See [`graph_streams::a_graph_holds_another_streams_input_until_it_drops`].

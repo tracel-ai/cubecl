@@ -111,7 +111,7 @@ impl<T: Numeric, N: Size> ViewOperationsMutExpand<Vector<T, N>, Coords1d>
     ) {
         let len = self.clone().__expand_buffer_len_method(scope);
         let in_bounds = pos.__expand_lt_method(scope, &len);
-        if_expand(scope, in_bounds, |scope| {
+        if_expand(scope, in_bounds, false, |scope| {
             self.__expand_write_method(scope, pos, value)
         })
     }

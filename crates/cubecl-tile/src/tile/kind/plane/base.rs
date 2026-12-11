@@ -1,14 +1,46 @@
 //! The plane-level tile ([`PlaneTile`]) and the grid of them one plane owns
 //! ([`PlanePartition`]).
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::plane::mma::base::MmaFragmentExpand;
+use crate::tile::kind::plane::mma::block_scaled::assert_block_scaled;
+use crate::tile::kind::plane::mma::lane_runs::{lane_run_steps, loads_one_deep_run};
+use crate::tile::kind::plane::registers::assert_whole_cells;
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout},
     prelude::*,
 };
 
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
+use crate::operand::packing::Packing;
+use crate::ops::matmul::instruction::{BlockScaledOperands, Instruction, MmaShape};
+use crate::ops::matmul::leaf::scale::Side;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::level::Level;
+use crate::space::partition::levels::Levels;
+use crate::space::region::Region;
+use crate::space::step::Step;
+use crate::tile::accumulator::base::{GridShape, Scratch};
+use crate::tile::base::Tile;
+use crate::tile::cell_scales::CellScales;
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::plane::cells::CellLines;
+use crate::tile::kind::plane::cmma::CmmaData;
 use crate::tile::kind::plane::load_matrix::PairAxis;
+use crate::tile::kind::plane::matrix_grid::MatrixGrid;
+use crate::tile::kind::plane::mma::base::{DeepLoad, MmaData, MmaFragment, MmaFragmentSpec};
+use crate::tile::kind::plane::registers::{Accumulation, RegisterData};
+use crate::tile::kind::plane::wgmma::WgmmaData;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::placement::Placement;
+use crate::tile::slices::Broadcast;
 use crate::tile::slices::DimensionSlicesKind;
-use crate::*;
 
 /// How a plane-resident accumulator holds its sum.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -91,13 +123,7 @@ impl PlaneTile {
     /// they lie ([`MmaData::reorders_as_a`]).
     pub fn reorders_as_a<E: Numeric>(&self) -> comptime_type!(bool) {
         match self {
-            PlaneTile::Mma(data) => match data.fragment() {
-                MmaFragment::Acc(_) => data.reorders_as_a::<E>(),
-                MmaFragment::Lhs(_)
-                | MmaFragment::Rhs(_)
-                | MmaFragment::LhsBlockScaled(..)
-                | MmaFragment::RhsBlockScaled(..) => comptime!(false),
-            },
+            PlaneTile::Mma(data) => mma_reorders_as_a::<E>(data),
             PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(false),
         }
     }
@@ -111,72 +137,13 @@ impl PlaneTile {
         }
     }
 
-    /// An uninitialized accumulator tile over the whole `m × n` MMA tile of `shape`, held as
-    /// `spec` says.
-    pub fn acc<T: Numeric>(
-        #[comptime] shape: MmaShape,
-        #[comptime] dimensions: MatrixDimensions,
-        #[comptime] spec: AccumulatorSpec,
-    ) -> PlaneTile {
-        let MmaShape { m, n, .. } = shape;
-        match spec.form {
-            Instruction::Cmma => PlaneTile::new_Cmma(CmmaData::alloc::<T>(
-                MatrixIdent::Accumulator,
-                shape,
-                MatrixLayout::RowMajor,
-            )),
-            Instruction::Mma { io, operands } => {
-                PlaneTile::new_Mma(MmaData::acc::<T>(comptime!(MmaFragmentSpec {
-                    shape,
-                    layout: MatrixLayout::RowMajor,
-                    io,
-                    operands,
-                })))
-            }
-            Instruction::Registers { config } => {
-                let cells = spec.register_cells.expect(
-                    "PlaneTile::acc: a register block's spec should state its cells' shape",
-                );
-                PlaneTile::new_Registers(RegisterData::alloc::<T>(
-                    m,
-                    n,
-                    dimensions,
-                    cells.vector_size,
-                    cells.contracted_per_step,
-                    config,
-                    spec.accumulation,
-                ))
-            }
-            Instruction::Wgmma => PlaneTile::new_Wgmma(WgmmaData::new::<T>(m, n, dimensions)),
-        }
-    }
-
-    /// An uninitialized operand tile in role `ident`, loaded in `layout`, of the form `form`
-    /// names. `shape.k` is the operand's own contraction depth, not the instruction's.
-    pub fn operand<T: Numeric>(
-        #[comptime] form: Instruction,
-        #[comptime] ident: MatrixIdent,
-        #[comptime] shape: MmaShape,
-        #[comptime] layout: MatrixLayout,
-    ) -> PlaneTile {
-        match form {
-            Instruction::Cmma => PlaneTile::new_Cmma(CmmaData::alloc::<T>(ident, shape, layout)),
-            Instruction::Mma { io, operands } => PlaneTile::new_Mma(MmaData::operand::<T>(
-                ident,
-                comptime!(MmaFragmentSpec {
-                    shape,
-                    layout,
-                    io,
-                    operands,
-                }),
-            )),
-            Instruction::Registers { .. } => {
-                panic!("PlaneTile::operand: the software form stages no operand plane tile")
-            }
-            Instruction::Wgmma => panic!(
-                "PlaneTile::operand: a plane group MMA reads its operands out of shared memory, \
-                 into no fragment"
-            ),
+    /// The instruction this fragment or block contracts through.
+    pub fn instruction(&self) -> comptime_type!(Instruction) {
+        match self {
+            PlaneTile::Cmma(_) => comptime!(Instruction::Cmma),
+            PlaneTile::Mma(d) => d.instruction(),
+            PlaneTile::Registers(r) => comptime!(Instruction::Registers { config: r.config() }),
+            PlaneTile::Wgmma(_) => comptime!(Instruction::Wgmma),
         }
     }
 
@@ -197,7 +164,7 @@ impl PlaneTile {
 
     /// `self[i, :] *= factors[first + i]` for every row `i` of the tile, `factors` holding every
     /// row in every unit: a manual-mma fragment reads the factor of each row its unit holds cells
-    /// of ([`MmaData::mul_every_row`]); a register block and a cmma fragment index every row
+    /// of ([`MmaData::held_rows`]); a register block and a cmma fragment index every row
     /// already, as [`mul_along`](Self::mul_along) does.
     pub fn mul_every_row<T: Numeric>(&self, factors: &Array<T>, #[comptime] first: usize) {
         match self {
@@ -205,19 +172,6 @@ impl PlaneTile {
             PlaneTile::Registers(_) | PlaneTile::Cmma(_) | PlaneTile::Wgmma(_) => {
                 self.mul_along(factors, first)
             }
-        }
-    }
-
-    /// The factors of the rows this tile's unit holds, from `factors` holding every row from
-    /// `first` on, as [`mul_along`](Self::mul_along) reads them: a manual-mma fragment's own rows
-    /// ([`MmaData::held_rows`]).
-    pub fn held_rows<T: Numeric>(&self, factors: &Array<T>, #[comptime] first: usize) -> Array<T> {
-        match self {
-            PlaneTile::Mma(fragment) => fragment.held_rows(factors, first),
-            PlaneTile::Registers(_) | PlaneTile::Cmma(_) | PlaneTile::Wgmma(_) => panic!(
-                "PlaneTile::held_rows: only a manual-mma fragment holds rows of its own; any other \
-                 tile indexes every row"
-            ),
         }
     }
 
@@ -230,29 +184,6 @@ impl PlaneTile {
                 "Tile::cast: a manual-mma accumulator is cast in its registers; a cmma fragment, \
                  a register block or a plane group accumulator is cast as it drains"
             ),
-        }
-    }
-
-    /// Rows of this tile one unit keeps a factor for: a manual fragment's rows the unit holds
-    /// cells of, every row of a cmma fragment or a register block.
-    pub fn rows_per_unit<T: Numeric>(&self) -> comptime_type!(usize) {
-        match self {
-            PlaneTile::Mma(fragment) => fragment.rows_per_unit::<T>(),
-            PlaneTile::Cmma(_) | PlaneTile::Registers(_) => self.shape().0,
-            PlaneTile::Wgmma(_) => panic!(
-                "PlaneTile::rows_per_unit: a plane group accumulator's slices are not read in \
-                 place; drain it first"
-            ),
-        }
-    }
-
-    /// This tile carrying its partition's scratch. Only a cmma tile bounces.
-    pub fn with_scratch<T: Numeric>(self, scratch: Shared<[T]>) -> PlaneTile {
-        match self {
-            PlaneTile::Cmma(d) => PlaneTile::new_Cmma(d.with_scratch(scratch)),
-            PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-                panic!("PlaneTile::with_scratch: only a cmma tile bounces through a scratch")
-            }
         }
     }
 
@@ -287,16 +218,6 @@ impl PlaneTile {
             PlaneTile::Wgmma(d) => commit_group::<T>(d),
             PlaneTile::Cmma(_) | PlaneTile::Mma(_) | PlaneTile::Registers(_) => {
                 panic!("Tile::commit: only a plane group's accumulator contracts asynchronously")
-            }
-        }
-    }
-
-    /// The tile's `(m, n)`; only a cmma tile carries it.
-    pub fn shape(&self) -> comptime_type!((usize, usize)) {
-        match self {
-            PlaneTile::Cmma(d) => d.shape(),
-            PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-                panic!("PlaneTile::shape: only a cmma tile states its shape")
             }
         }
     }
@@ -371,56 +292,13 @@ impl PlaneTile {
         #[comptime] row: usize,
     ) {
         match self {
-            PlaneTile::Cmma(d) => match &src.kind() {
-                TileKind::Memory(m) => d.load_window::<T>(m, &src.placement().space, row),
-                TileKind::PlaneTile(_)
-                | TileKind::PlanePartition(_)
-                | TileKind::TmaGmem(_)
-                | TileKind::Procedural(_)
-                | TileKind::Lines(_) => {
-                    panic!("PlaneTile::load_window: a cmma fragment loads from memory")
-                }
-            },
+            PlaneTile::Cmma(d) => load_cmma_window::<T>(d, src, row),
             PlaneTile::Mma(d) => d.load_window::<T>(src, load),
             PlaneTile::Registers(_) => {
                 panic!("PlaneTile::load_window: a register accumulator is not a fill sink")
             }
             PlaneTile::Wgmma(_) => {
                 panic!("PlaneTile::load_window: a plane group accumulator is not a fill sink")
-            }
-        }
-    }
-
-    /// Whether this tile loads out of `src`, its window, beside its neighbour along `along` in
-    /// one instruction ([`MmaData::pairs_from`]).
-    pub fn pairs_from<T: Numeric>(
-        &self,
-        src: &Tile,
-        #[comptime] along: PairAxis,
-    ) -> comptime_type!(bool) {
-        match self {
-            PlaneTile::Mma(data) => data.pairs_from::<T>(src, along),
-            PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(false),
-        }
-    }
-
-    /// This tile and `second`, its neighbour along `along` in `src`, a window over both, loaded
-    /// together ([`MmaData::load_pair_window`]).
-    pub fn load_pair_window<T: Numeric>(
-        &mut self,
-        second: &mut PlaneTile,
-        src: &Tile,
-        #[comptime] along: PairAxis,
-    ) {
-        match self {
-            PlaneTile::Mma(first) => match second {
-                PlaneTile::Mma(other) => first.load_pair_window::<T>(other, src, along),
-                PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-                    panic!("PlaneTile::load_pair_window: a manual-mma tile pairs with its like")
-                }
-            },
-            PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-                panic!("PlaneTile::load_pair_window: only manual-mma tiles load in pairs")
             }
         }
     }
@@ -449,16 +327,69 @@ impl PlaneTile {
             PlaneTile::Wgmma(d) => d.store_cast_window::<T, Out>(mem, space),
         }
     }
+
+    /// This tile's slices along its columns: a register block's, or one fragment's.
+    pub fn slices(&self) -> DimensionSlicesKind {
+        match self {
+            PlaneTile::Registers(block) => register_slices(block),
+            PlaneTile::Cmma(_) | PlaneTile::Mma(_) => {
+                DimensionSlicesKind::new_Fragment(self.clone())
+            }
+            PlaneTile::Wgmma(_) => panic!(
+                "Tile::along: a plane group accumulator's slices are not read in place; drain it \
+                 first"
+            ),
+        }
+    }
+
+    /// This tile's manual-mma fragment, whose cells are read where its units hold them. A cmma
+    /// fragment's cells lie where the instruction keeps them, unknown to the program, and are
+    /// read after draining it into its plane's window.
+    pub fn manual_fragment(&self) -> MmaData {
+        match self {
+            PlaneTile::Mma(fragment) => fragment.clone(),
+            PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => panic!(
+                "PlaneTile: a cmma fragment's slices are read after draining it into its plane's \
+                 window; a manual-mma fragment's are read in place"
+            ),
+        }
+    }
 }
 
-/// The `m_tiles × n_tiles` grid of plane tiles one plane owns, row-major: or one plane group, for
-/// a plane group MMA, whose grid is its one accumulator.
+/// A homogeneous grid of cmma fragments and how much of it the plane's scratch holds.
+#[derive(CubeType, Clone)]
+#[expand(derive(Clone))]
+struct CmmaGrid {
+    /// The grid's fragments, row-major, read by position.
+    pub frags: Sequence<CmmaData>,
+    /// How much of this grid the scratch holds.
+    #[cube(comptime)]
+    pub held: Scratch,
+}
+
+/// The homogeneous tiles a [`PlanePartition`] owns, row-major; a plane group MMA holds its one
+/// accumulator directly.
+#[derive(CubeType, Clone)]
+#[expand(derive(Clone))]
+#[allow(dead_code)] // Built through the derived `new_*` expand constructors.
+enum PlaneTiles {
+    Cmma(CmmaGrid),
+    /// Manual-mma fragments, row-major, read by position.
+    Mma(Sequence<MmaData>),
+    /// Register blocks, row-major, read by position.
+    Registers(Sequence<RegisterData>),
+    /// A plane group's single MMA accumulator.
+    Wgmma(WgmmaData),
+}
+
+/// The `m_tiles × n_tiles` grid of homogeneous plane tiles one plane owns, row-major: or one plane
+/// group, for a plane group MMA, whose grid is its one accumulator.
 /// `Clone` duplicates the handles, not the tiles.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
 pub struct PlanePartition {
-    /// The grid's tiles, row-major, read by position.
-    frags: Sequence<PlaneTile>,
+    /// The grid's tiles, row-major, one kind per partition.
+    tiles: PlaneTiles,
     #[cube(comptime)]
     m_tiles: usize,
     #[cube(comptime)]
@@ -468,26 +399,6 @@ pub struct PlanePartition {
     rows: usize,
     #[cube(comptime)]
     cols: usize,
-    /// This plane's one-tile window of shared memory that a row-wise op bounces through, at the
-    /// element the grid holds.
-    scratch: ComptimeOption<Raw<SharedSlice>>,
-    /// How much of this grid the scratch holds.
-    #[cube(comptime)]
-    held: Scratch,
-}
-
-#[cube]
-impl PlaneTile {
-    /// The instruction this fragment or block contracts through.
-    #[allow(dead_code)] // Reached through its expand, from `Tile::sum_instruction`.
-    pub fn instruction(&self) -> comptime_type!(Instruction) {
-        match self {
-            PlaneTile::Cmma(_) => comptime!(Instruction::Cmma),
-            PlaneTile::Mma(d) => d.instruction(),
-            PlaneTile::Registers(r) => comptime!(Instruction::Registers { config: r.config() }),
-            PlaneTile::Wgmma(_) => comptime!(Instruction::Wgmma),
-        }
-    }
 }
 
 #[cube]
@@ -496,64 +407,130 @@ impl PlanePartition {
     /// it holds one.
     pub fn grid(&self) -> comptime_type!(Option<Instruction>) {
         let several = comptime!(self.m_tiles * self.n_tiles > 1);
-        match self.frags.index(0usize) {
-            PlaneTile::Cmma(_) => comptime!(grid_of_several(several, Instruction::Cmma)),
-            PlaneTile::Mma(d) => comptime!(grid_of_several(several, d.instruction())),
-            PlaneTile::Registers(_) => comptime!(None),
-            PlaneTile::Wgmma(_) => comptime!(group_accumulator_grid_of_several(several)),
+        match &self.tiles {
+            PlaneTiles::Cmma(_) => comptime!(grid_of_several(several, Instruction::Cmma)),
+            PlaneTiles::Mma(frags) => mma_grid(frags, several),
+            PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => comptime!(None),
         }
     }
 
     /// Whether this grid's tiles are backed by a scratch, the one form that drains through one.
     pub fn takes_scratch(&self) -> comptime_type!(bool) {
-        self.frags.index(0usize).takes_scratch()
+        match &self.tiles {
+            PlaneTiles::Cmma(_) => comptime!(true),
+            PlaneTiles::Mma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => {
+                comptime!(false)
+            }
+        }
     }
 
-    /// A grid of `frags`, `tiles` of them along its rows and columns, each `edges` along the
-    /// window's trailing two dimensions, with no scratch.
-    pub fn new(
-        frags: Sequence<PlaneTile>,
+    /// Whether this grid contracts through the device's manual MMA.
+    pub fn contracts_through_mma(&self) -> comptime_type!(bool) {
+        match &self.tiles {
+            PlaneTiles::Mma(_) => comptime!(true),
+            PlaneTiles::Cmma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => {
+                comptime!(false)
+            }
+        }
+    }
+
+    /// Whether this grid contracts through the block-scaled instruction, which reads its factors'
+    /// packed codes as they are stored.
+    pub fn reads_codes_as_stored(&self) -> comptime_type!(bool) {
+        match &self.tiles {
+            PlaneTiles::Mma(frags) => mma_reads_codes_as_stored(frags.index(0usize)),
+            PlaneTiles::Cmma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => {
+                comptime!(false)
+            }
+        }
+    }
+
+    /// The semiring this grid contracts under: a hardware instruction runs the sum of products
+    /// alone, a register block the one it was opened with.
+    pub fn semiring(&self) -> comptime_type!(Semiring) {
+        match &self.tiles {
+            PlaneTiles::Cmma(_) | PlaneTiles::Mma(_) | PlaneTiles::Wgmma(_) => {
+                comptime!(Semiring::SumProd)
+            }
+            PlaneTiles::Registers(blocks) => register_semiring(blocks.index(0usize)),
+        }
+    }
+
+    /// Whether a contraction rereading this grid as its `A` reads its columns in another order
+    /// than they lie ([`MmaData::reorders_as_a`]).
+    pub fn reorders_as_a<E: Numeric>(&self) -> comptime_type!(bool) {
+        match &self.tiles {
+            PlaneTiles::Mma(frags) => mma_reorders_as_a::<E>(frags.index(0usize)),
+            PlaneTiles::Cmma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => {
+                comptime!(false)
+            }
+        }
+    }
+
+    /// A grid of manual-mma operand fragments in role `ident`, `tiles` along its rows and columns,
+    /// each `edges` along the window's trailing two dimensions.
+    pub fn mma_operands<T: Numeric>(
+        #[comptime] ident: MatrixIdent,
+        #[comptime] spec: MmaFragmentSpec,
         #[comptime] tiles: (usize, usize),
         #[comptime] edges: (usize, usize),
     ) -> PlanePartition {
         PlanePartition {
-            frags,
+            tiles: mma_operand_tiles::<T>(ident, spec, tiles.0 * tiles.1),
             m_tiles: tiles.0,
             n_tiles: tiles.1,
             rows: edges.0,
             cols: edges.1,
-            scratch: ComptimeOption::new_None(),
-            held: Scratch::None,
         }
     }
 
-    /// This grid's shape over `frags`, each backed by `scratch`, this plane's one-tile window a
-    /// row-wise op bounces through, which holds `held` of the grid.
-    pub fn with_scratch(
+    /// This cmma grid with each fragment backed by its slot in `shared` (from `plane_start`,
+    /// `cells` per slot), which holds `held` of the grid.
+    pub fn with_scratch<T: Numeric>(
         &self,
-        frags: Sequence<PlaneTile>,
-        scratch: Raw<SharedSlice>,
+        shared: Shared<[T]>,
+        plane_start: usize,
+        #[comptime] cells: usize,
         #[comptime] held: Scratch,
     ) -> PlanePartition {
-        PlanePartition {
-            frags,
-            m_tiles: comptime!(self.m_tiles),
-            n_tiles: comptime!(self.n_tiles),
-            rows: comptime!(self.rows),
-            cols: comptime!(self.cols),
-            scratch: ComptimeOption::new_Some(scratch),
-            held,
+        match &self.tiles {
+            PlaneTiles::Cmma(grid) => {
+                self.cmma_with_scratch(&grid.frags, shared, plane_start, cells, held)
+            }
+            PlaneTiles::Mma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => {
+                panic!("PlanePartition::with_scratch: only a cmma grid bounces through a scratch")
+            }
         }
     }
 
-    /// The grid's tiles, row-major.
-    pub fn fragments(&self) -> &Sequence<PlaneTile> {
-        &self.frags
+    /// One fragment's `(m, n)` shape; only a cmma grid carries it.
+    pub fn cmma_shape(&self) -> comptime_type!((usize, usize)) {
+        match &self.tiles {
+            PlaneTiles::Cmma(grid) => grid.frags.index(0usize).shape(),
+            PlaneTiles::Mma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => {
+                panic!("PlanePartition::cmma_shape: only a cmma grid states its fragment shape")
+            }
+        }
+    }
+
+    /// This manual-mma grid's fragments, row-major.
+    pub fn mma_fragments(&self) -> &Sequence<MmaData> {
+        match &self.tiles {
+            PlaneTiles::Mma(frags) => frags,
+            PlaneTiles::Cmma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => panic!(
+                "PlanePartition::mma_fragments: only a manual-mma grid holds manual-mma fragments"
+            ),
+        }
     }
 
     /// The instruction each of the grid's tiles contracts through.
     pub fn fragment_instruction(&self) -> comptime_type!(Instruction) {
-        self.frags.index(0usize).instruction()
+        match &self.tiles {
+            PlaneTiles::Cmma(_) => comptime!(Instruction::Cmma),
+            PlaneTiles::Mma(frags) => frags.index(0usize).instruction(),
+            PlaneTiles::Registers(blocks) => register_instruction(blocks.index(0usize)),
+            PlaneTiles::Wgmma(_) => comptime!(Instruction::Wgmma),
+        }
     }
 
     /// The grid's `(m_tiles, n_tiles)`.
@@ -568,12 +545,29 @@ impl PlanePartition {
 
     /// How much of this grid the scratch holds.
     pub fn held(&self) -> comptime_type!(Scratch) {
-        comptime!(self.held)
+        match &self.tiles {
+            PlaneTiles::Cmma(grid) => comptime!(grid.held),
+            PlaneTiles::Mma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => {
+                comptime!(Scratch::None)
+            }
+        }
     }
 
     /// The `(mi, ni)` tile (a handle clone); comptime indices only.
     pub fn at(&self, #[comptime] mi: usize, #[comptime] ni: usize) -> PlaneTile {
-        self.frags.index(comptime!(mi * self.n_tiles + ni)).clone()
+        comptime!(assert!(
+            mi < self.m_tiles && ni < self.n_tiles,
+            "PlanePartition::at: ({mi}, {ni}) out of bounds for {} x {}",
+            self.m_tiles,
+            self.n_tiles
+        ));
+        let index = comptime!(mi * self.n_tiles + ni);
+        match &self.tiles {
+            PlaneTiles::Cmma(grid) => PlaneTile::new_Cmma(grid.frags.index(index).clone()),
+            PlaneTiles::Mma(frags) => PlaneTile::new_Mma(frags.index(index).clone()),
+            PlaneTiles::Registers(blocks) => PlaneTile::new_Registers(blocks.index(index).clone()),
+            PlaneTiles::Wgmma(acc) => PlaneTile::new_Wgmma(acc.clone()),
+        }
     }
 
     /// The one fragment of a `1 × 1` partition.
@@ -604,47 +598,43 @@ impl PlanePartition {
         }
     }
 
-    /// This grid with each cell cast to `E`, fragment for fragment ([`PlaneTile::cast`]).
+    /// This grid with each cell cast to `E`, fragment for fragment ([`MmaData::cast`]).
     pub fn cast<T: Numeric, E: Numeric>(&self) -> PlanePartition {
-        let mut frags = Sequence::<PlaneTile>::new();
-        #[unroll]
-        for i in 0..comptime!(self.m_tiles * self.n_tiles) {
-            frags.push(self.frags.index(i).cast::<T, E>());
-        }
-        PlanePartition {
-            frags,
-            m_tiles: comptime!(self.m_tiles),
-            n_tiles: comptime!(self.n_tiles),
-            rows: comptime!(self.rows),
-            cols: comptime!(self.cols),
-            scratch: ComptimeOption::new_None(),
-            held: Scratch::None,
+        match &self.tiles {
+            PlaneTiles::Mma(frags) => self.cast_mma::<T, E>(frags),
+            PlaneTiles::Cmma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => panic!(
+                "Tile::cast: a manual-mma accumulator is cast in its registers; a cmma fragment, \
+                 a register block or a plane group accumulator is cast as it drains"
+            ),
         }
     }
 
     /// `self[i, :] *= factors[i]` for every slice `i` along the grid's columns, counted down the
-    /// whole grid. Each tile is scaled where it is held ([`PlaneTile::mul_along`]), unless the
-    /// scratch holds every fragment of the grid at once: then the plane spills them all, meets
-    /// once, scales, meets once, and reloads them all.
+    /// whole grid. Each tile is scaled where it is held, unless a cmma scratch holds every
+    /// fragment of the grid at once: then the plane spills them all, meets once, scales, meets
+    /// once, and reloads them all.
     pub fn mul_along<T: Numeric>(&self, factors: &Array<T>) {
-        // Only a cmma grid is opened with a scratch, so one that holds the whole grid is one.
-        if comptime!(self.held == Scratch::WholeGrid) {
-            self.mul_along_whole_grid(factors);
-        } else {
-            self.mul_along_each_tile(factors);
+        match &self.tiles {
+            PlaneTiles::Cmma(grid) => self.mul_cmma_along(grid, factors),
+            PlaneTiles::Mma(frags) => self.mul_mma_along(frags, factors),
+            PlaneTiles::Registers(blocks) => self.mul_registers_along(blocks, factors),
+            PlaneTiles::Wgmma(_) => panic!(
+                "PlaneTile::mul_along: a plane group accumulator is written by the MMAs in flight, \
+                 and scaled only once they are done, at its drain"
+            ),
         }
     }
 
     /// `self[i, :] *= factors[i]` for every row `i` of the whole grid, `factors` holding every row
-    /// in every unit: a grid of manual-mma fragments picks each unit's rows once for every row of
-    /// tiles ([`PlaneTile::held_rows`]); any other indexes every row, as
+    /// in every unit: a grid of manual-mma accumulators picks each unit's rows once for every row
+    /// of tiles ([`MmaData::held_rows`]); any other indexes every row, as
     /// [`mul_along`](Self::mul_along) does.
     pub fn mul_every_row<T: Numeric>(&self, factors: &Array<T>) {
-        let mma = self.at(0usize, 0usize).is_mma_accumulator();
-        if comptime!(mma) {
-            self.mul_held_rows(factors);
-        } else {
-            self.mul_along(factors);
+        match &self.tiles {
+            PlaneTiles::Mma(frags) => self.mul_mma_every_row(frags, factors),
+            PlaneTiles::Cmma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => {
+                self.mul_along(factors)
+            }
         }
     }
 
@@ -658,25 +648,25 @@ impl PlanePartition {
     ) -> Tile {
         let (m_tiles, n_tiles) = grid.tiles;
         let MmaShape { m, n, .. } = grid.shape;
-
-        let mut frags = Sequence::<PlaneTile>::new();
-        #[unroll]
-        for _mi in 0..m_tiles {
-            #[unroll]
-            for _ni in 0..n_tiles {
-                frags.push(PlaneTile::acc::<T>(grid.shape, dimensions, spec));
+        let count = m_tiles * n_tiles;
+        let tiles = match spec.form {
+            Instruction::Cmma => cmma_acc_tiles::<T>(grid.shape, count),
+            Instruction::Mma { io, operands } => {
+                mma_acc_tiles::<T>(grid.shape, io, operands, count)
             }
-        }
+            Instruction::Registers { config } => {
+                register_acc_tiles::<T>(m, n, dimensions, spec, config, count)
+            }
+            Instruction::Wgmma => wgmma_acc_tile::<T>(m, n, dimensions, count),
+        };
         // A `Dynamic` extent here is never read; fragments were sized from the statement.
         Tile::from_parts(
             TileKind::new_PlanePartition(PlanePartition {
-                frags,
+                tiles,
                 m_tiles,
                 n_tiles,
                 rows: m,
                 cols: n,
-                scratch: ComptimeOption::new_None(),
-                held: Scratch::None,
             }),
             Factor::none(),
             place.clone(),
@@ -711,37 +701,17 @@ impl PlanePartition {
     /// [`fill_from`](Self::fill_from) with every cell cast from `R`, the element `src` serves, one
     /// `A` fragment at a time ([`MmaData::load_cast_window`]).
     pub fn fill_cast_from<T: Numeric, R: Numeric>(&self, src: &Tile) {
-        let level = comptime!(fragment_level(
-            &src.placement().space,
-            (self.rows, self.cols),
-            (self.m_tiles, self.n_tiles)
-        ));
-        let edges = comptime!(grid_dimensions(
-            &src.placement().space,
-            (self.rows, self.cols),
-            (self.m_tiles, self.n_tiles)
-        ));
-        #[unroll]
-        for mi in 0..comptime!(self.m_tiles) {
-            #[unroll]
-            for ni in 0..comptime!(self.n_tiles) {
-                let window = src.at(&Region::cell(
-                    comptime!(src.placement().depth),
-                    &src.placement().space,
-                    &level,
-                    edges,
-                    mi,
-                    ni,
-                ));
-                let mut fragment = self.at(mi, ni);
-                fragment.load_cast_window::<T, R>(&window);
+        match &self.tiles {
+            PlaneTiles::Mma(frags) => self.fill_mma_cast_from::<T, R>(frags, src),
+            PlaneTiles::Cmma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => {
+                panic!("PlaneTile::load_cast_window: only a manual-mma fragment is held cast")
             }
         }
     }
 
     /// Fill each tile from its window of `src`, in row-major order, manual-mma tiles deeper than
-    /// their instruction as `load` says. Tiles that load beside a neighbour
-    /// ([`PlaneTile::pairs_from`]) load two at a time, along the grid's columns where they come
+    /// their instruction as `load` says. Manual-mma tiles that load beside a neighbour
+    /// ([`MmaData::pairs_from`]) load two at a time, along the grid's columns where they come
     /// in pairs, its rows otherwise, out of windows of two tiles each.
     pub fn fill_from<T: Numeric>(&self, src: &Tile, #[comptime] load: DeepLoad) {
         let level = comptime!(fragment_level(
@@ -754,71 +724,62 @@ impl PlanePartition {
             (self.rows, self.cols),
             (self.m_tiles, self.n_tiles)
         ));
-        let along = comptime!(match (self.m_tiles % 2, self.n_tiles % 2) {
-            (_, 0) => Some(PairAxis::Cols),
-            (0, _) => Some(PairAxis::Rows),
-            _ => None,
-        });
-        let first = src.at(&Region::cell(
-            comptime!(src.placement().depth),
-            &src.placement().space,
-            &level,
-            edges,
-            0usize,
-            0usize,
-        ));
-        let pairs = match along {
-            Some(dimension) => self.at(0usize, 0usize).pairs_from::<T>(&first, dimension),
-            None => comptime!(false),
-        };
-        match comptime!(along.filter(|_| pairs)) {
-            Some(along) => self.fill_pairs_from::<T>(src, along, edges),
-            None => self.fill_each_from::<T>(src, load, &level, edges),
+        match &self.tiles {
+            PlaneTiles::Mma(frags) => self.fill_mma_from::<T>(frags, src, load, &level, edges),
+            PlaneTiles::Cmma(grid) => self.fill_cmma_from::<T>(&grid.frags, src, &level, edges),
+            PlaneTiles::Registers(_) => {
+                panic!("PlaneTile::load_window: a register accumulator is not a fill sink")
+            }
+            PlaneTiles::Wgmma(_) => {
+                panic!("PlaneTile::load_window: a plane group accumulator is not a fill sink")
+            }
         }
     }
 
     /// Zero every tile.
     pub fn zero<T: Numeric>(&self) {
-        #[unroll]
-        for i in 0..comptime!(self.m_tiles * self.n_tiles) {
-            let mut frag = self.frags.index(i).clone();
-            frag.zero::<T>();
+        let count = comptime!(self.m_tiles * self.n_tiles);
+        match &self.tiles {
+            PlaneTiles::Cmma(grid) => zero_cmma::<T>(&grid.frags, count),
+            PlaneTiles::Mma(frags) => zero_mma::<T>(frags, count),
+            PlaneTiles::Registers(blocks) => zero_registers::<T>(blocks, count),
+            PlaneTiles::Wgmma(acc) => zero_wgmma::<T>(acc),
         }
     }
 
     /// Initialize every tile with `val`.
     pub fn init<T: Numeric>(&self, val: T) {
-        #[unroll]
-        for i in 0..comptime!(self.m_tiles * self.n_tiles) {
-            let mut frag = self.frags.index(i).clone();
-            frag.init::<T>(val);
+        let count = comptime!(self.m_tiles * self.n_tiles);
+        match &self.tiles {
+            PlaneTiles::Registers(blocks) => init_registers::<T>(blocks, count, val),
+            PlaneTiles::Cmma(_) | PlaneTiles::Mma(_) | PlaneTiles::Wgmma(_) => {
+                panic!("PlaneTile::init: a hardware mma fragment has no fill other than zero")
+            }
         }
     }
 
     /// This grid with each cell under its `scales` where it is held.
     pub fn scale<T: Numeric>(&self, scales: &mut CellScales) {
-        #[unroll]
-        for mi in 0..self.m_tiles {
-            #[unroll]
-            for ni in 0..self.n_tiles {
-                self.at(mi, ni)
-                    .scale::<T>(scales, comptime!((mi * self.rows, ni * self.cols)));
-            }
+        match &self.tiles {
+            PlaneTiles::Cmma(grid) => self.scale_cmma::<T>(&grid.frags, scales),
+            PlaneTiles::Mma(frags) => self.scale_mma::<T>(frags, scales),
+            PlaneTiles::Registers(blocks) => self.scale_registers::<T>(blocks, scales),
+            PlaneTiles::Wgmma(_) => panic!(
+                "PlaneTile::scale: a plane group accumulator is written by the MMAs in flight, and \
+                 scaled only once they are done, at its drain"
+            ),
         }
     }
-}
 
-#[cube]
-impl PlanePartition {
     /// This grid's slices along its columns: a unit's register block where the grid is one, the
     /// fragments otherwise.
     pub fn slices(&self) -> DimensionSlicesKind {
-        match self.at(0usize, 0usize) {
-            PlaneTile::Registers(block) => self.block_slices(&block),
-            PlaneTile::Cmma(_) | PlaneTile::Mma(_) => {
+        match &self.tiles {
+            PlaneTiles::Registers(blocks) => self.block_slices(blocks.index(0usize)),
+            PlaneTiles::Cmma(_) | PlaneTiles::Mma(_) => {
                 DimensionSlicesKind::new_Fragments(self.clone())
             }
-            PlaneTile::Wgmma(_) => panic!(
+            PlaneTiles::Wgmma(_) => panic!(
                 "Tile::along: a plane group accumulator's slices are not read in place; drain it \
                  first"
             ),
@@ -833,11 +794,12 @@ impl PlanePartition {
         bias: &Procedural,
         #[comptime] space: &Space,
     ) {
+        let frags = self.manual_fragments();
         #[unroll]
         for mi in 0..self.m_tiles {
             #[unroll]
             for ni in 0..self.n_tiles {
-                let mut fragment = self.at(mi, ni).manual_fragment();
+                let mut fragment = frags.index(comptime!(mi * self.n_tiles + ni)).clone();
                 fragment.scale_add_along::<E>(
                     scale,
                     bias,
@@ -850,11 +812,12 @@ impl PlanePartition {
 
     /// [`MmaData::mul_exp_along`] over every fragment, each at its place in the grid.
     pub fn mul_exp_along<E: Float>(&self, bias: &Procedural, #[comptime] space: &Space) {
+        let frags = self.manual_fragments();
         #[unroll]
         for mi in 0..self.m_tiles {
             #[unroll]
             for ni in 0..self.n_tiles {
-                let mut fragment = self.at(mi, ni).manual_fragment();
+                let mut fragment = frags.index(comptime!(mi * self.n_tiles + ni)).clone();
                 fragment.mul_exp_along::<E>(
                     bias,
                     space,
@@ -866,35 +829,38 @@ impl PlanePartition {
 
     /// Each row's max, starting from `seed`'s: every fragment's cells on it, then the units'.
     pub fn maxima_along<E: Float>(&self, seed: &Array<E>) -> Array<E> {
-        let rows = self.at(0usize, 0usize).rows_per_unit::<E>();
+        let frags = self.manual_fragments();
+        let rows = frags.index(0usize).rows_per_unit::<E>();
         let mut maxima = Array::<E>::new(comptime!(self.m_tiles * rows));
         #[unroll]
         for i in 0..comptime!(self.m_tiles * rows) {
             maxima[i] = seed[i];
         }
-        self.reduce_along(&mut maxima, Monoid::Max);
+        self.reduce_along(frags, &mut maxima, Monoid::Max);
         maxima
     }
 
     /// Each row's sum: every fragment's cells on it, then the units'.
     pub fn sums_along<E: Float>(&self) -> Array<E> {
-        let rows = self.at(0usize, 0usize).rows_per_unit::<E>();
+        let frags = self.manual_fragments();
+        let rows = frags.index(0usize).rows_per_unit::<E>();
         let mut sums = Array::<E>::new(comptime!(self.m_tiles * rows));
         #[unroll]
         for i in 0..comptime!(self.m_tiles * rows) {
             sums[i] = E::from_int(0);
         }
-        self.reduce_along(&mut sums, Monoid::Sum);
+        self.reduce_along(frags, &mut sums, Monoid::Sum);
         sums
     }
 
     /// `values`, a slot for every row a unit holds cells of, written at the rows of `window`, one
     /// cell a row, each row by one unit ([`MmaData::store_along`]).
     pub fn store_along<E: Float>(&self, values: &Array<E>, window: &mut Memory) {
-        let rows = self.at(0usize, 0usize).rows_per_unit::<E>();
+        let frags = self.manual_fragments();
+        let rows = frags.index(0usize).rows_per_unit::<E>();
         #[unroll]
         for mi in 0..self.m_tiles {
-            self.at(mi, 0usize).manual_fragment().store_along::<E>(
+            frags.index(comptime!(mi * self.n_tiles)).store_along::<E>(
                 values,
                 window,
                 comptime!(mi * rows),
@@ -912,11 +878,12 @@ impl PlanePartition {
         #[comptime] space: &Space,
         #[comptime] broadcast: Broadcast,
     ) {
+        let frags = self.manual_fragments();
         #[unroll]
         for mi in 0..self.m_tiles {
             #[unroll]
             for ni in 0..self.n_tiles {
-                let mut fragment = self.at(mi, ni).manual_fragment();
+                let mut fragment = frags.index(comptime!(mi * self.n_tiles + ni)).clone();
                 fragment.probabilities_along::<E>(
                     scale,
                     bias,
@@ -937,13 +904,32 @@ impl PlanePartition {
         delta: &Memory,
         #[comptime] broadcast: Broadcast,
     ) {
+        comptime!(assert!(
+            self.m_tiles == probabilities.m_tiles
+                && self.n_tiles == probabilities.n_tiles
+                && self.rows == probabilities.rows
+                && self.cols == probabilities.cols,
+            "PlanePartition::softmax_gradient_along: probability grid ({}, {}) of ({}, {}) does \
+             not match ({}, {}) of ({}, {})",
+            probabilities.m_tiles,
+            probabilities.n_tiles,
+            probabilities.rows,
+            probabilities.cols,
+            self.m_tiles,
+            self.n_tiles,
+            self.rows,
+            self.cols,
+        ));
+        let frags = self.manual_fragments();
+        let probs = probabilities.manual_fragments();
         #[unroll]
         for mi in 0..self.m_tiles {
             #[unroll]
             for ni in 0..self.n_tiles {
-                let mut fragment = self.at(mi, ni).manual_fragment();
+                let idx = comptime!(mi * self.n_tiles + ni);
+                let mut fragment = frags.index(idx).clone();
                 fragment.softmax_gradient_along::<E>(
-                    &probabilities.at(mi, ni).manual_fragment(),
+                    probs.index(idx),
                     delta,
                     broadcast.clone(),
                     comptime!((mi * self.rows, ni * self.cols)),
@@ -954,12 +940,13 @@ impl PlanePartition {
 
     /// `self[r, c] = 2^(self[r, c] · scale − offsets[r])` over every fragment.
     pub fn exp2_scaled_minus_along<E: Float>(&self, scale: E, offsets: &Array<E>) {
-        let rows = self.at(0usize, 0usize).rows_per_unit::<E>();
+        let frags = self.manual_fragments();
+        let rows = frags.index(0usize).rows_per_unit::<E>();
         #[unroll]
         for mi in 0..self.m_tiles {
             #[unroll]
             for ni in 0..self.n_tiles {
-                let mut fragment = self.at(mi, ni).manual_fragment();
+                let mut fragment = frags.index(comptime!(mi * self.n_tiles + ni)).clone();
                 fragment.exp2_scaled_minus_along(scale, offsets, comptime!(mi * rows));
             }
         }
@@ -967,55 +954,70 @@ impl PlanePartition {
 }
 
 #[cube]
-impl PlaneTile {
-    /// This tile's slices along its columns: a register block's, or one fragment's.
-    pub fn slices(&self) -> DimensionSlicesKind {
-        match self {
-            PlaneTile::Registers(block) => register_slices(block),
-            PlaneTile::Cmma(_) | PlaneTile::Mma(_) => {
-                DimensionSlicesKind::new_Fragment(self.clone())
-            }
-            PlaneTile::Wgmma(_) => panic!(
-                "Tile::along: a plane group accumulator's slices are not read in place; drain it \
-                 first"
-            ),
-        }
-    }
-
-    /// This tile's manual-mma fragment, whose cells are read where its units hold them. A cmma
+impl PlanePartition {
+    /// This grid's manual-mma fragments, whose cells are read where their units hold them. A cmma
     /// fragment's cells lie where the instruction keeps them, unknown to the program, and are
     /// read after draining it into its plane's window.
-    pub fn manual_fragment(&self) -> MmaData {
-        match self {
-            PlaneTile::Mma(fragment) => fragment.clone(),
-            PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => panic!(
+    fn manual_fragments(&self) -> &Sequence<MmaData> {
+        match &self.tiles {
+            PlaneTiles::Mma(frags) => frags,
+            PlaneTiles::Cmma(_) | PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => panic!(
                 "PlaneTile: a cmma fragment's slices are read after draining it into its plane's \
                  window; a manual-mma fragment's are read in place"
             ),
         }
     }
-}
 
-#[cube]
-impl PlaneTile {
-    /// Whether this tile is a manual-mma accumulator, which a contraction may reread as its `A`
-    /// ([`accumulators_as_a`]).
-    fn is_mma_accumulator(&self) -> comptime_type!(bool) {
-        match self {
-            PlaneTile::Mma(data) => match data.fragment() {
-                MmaFragment::Acc(_) => comptime!(true),
-                MmaFragment::Lhs(_)
-                | MmaFragment::Rhs(_)
-                | MmaFragment::LhsBlockScaled(..)
-                | MmaFragment::RhsBlockScaled(..) => comptime!(false),
-            },
-            PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(false),
+    /// [`with_scratch`](Self::with_scratch) over a cmma grid's fragments.
+    fn cmma_with_scratch<T: Numeric>(
+        &self,
+        frags: &Sequence<CmmaData>,
+        shared: Shared<[T]>,
+        plane_start: usize,
+        #[comptime] cells: usize,
+        #[comptime] held: Scratch,
+    ) -> PlanePartition {
+        comptime!(assert!(
+            held != Scratch::None,
+            "PlanePartition::with_scratch: a scratch holds at least one tile"
+        ));
+        let tiles = comptime!(self.m_tiles * self.n_tiles);
+        // Each fragment carries its own slot, so drain order doesn't matter.
+        let mut backed = Sequence::<CmmaData>::new();
+        #[unroll]
+        for i in 0..tiles {
+            let start = plane_start + (cells * held.slot_of(i, tiles));
+            let slot = shared.clone().map(|s| &s[start..start + cells]);
+            backed.push(frags.index(i).clone().with_scratch(slot));
+        }
+        PlanePartition {
+            tiles: PlaneTiles::new_Cmma(CmmaGrid {
+                frags: backed,
+                held,
+            }),
+            m_tiles: comptime!(self.m_tiles),
+            n_tiles: comptime!(self.n_tiles),
+            rows: comptime!(self.rows),
+            cols: comptime!(self.cols),
         }
     }
-}
 
-#[cube]
-impl PlanePartition {
+    /// [`cast`](Self::cast) over a manual-mma grid's fragments.
+    fn cast_mma<T: Numeric, E: Numeric>(&self, frags: &Sequence<MmaData>) -> PlanePartition {
+        let mut cast = Sequence::<MmaData>::new();
+        #[unroll]
+        for i in 0..comptime!(self.m_tiles * self.n_tiles) {
+            cast.push(frags.index(i).cast::<T, E>());
+        }
+        PlanePartition {
+            tiles: PlaneTiles::new_Mma(cast),
+            m_tiles: comptime!(self.m_tiles),
+            n_tiles: comptime!(self.n_tiles),
+            rows: comptime!(self.rows),
+            cols: comptime!(self.cols),
+        }
+    }
+
     /// The edges of this grid a step reads in `space`. A grid of instruction fragments may span a
     /// contraction over several dimensions; a register block's edges are its own, and it reads
     /// the window's trailing pair.
@@ -1031,9 +1033,9 @@ impl PlanePartition {
     /// Whether this grid holds instruction fragments, rather than register blocks or a plane
     /// group's accumulator.
     fn holds_fragments(&self) -> comptime_type!(bool) {
-        match self.frags.index(0usize) {
-            PlaneTile::Cmma(_) | PlaneTile::Mma(_) => comptime!(true),
-            PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => comptime!(false),
+        match &self.tiles {
+            PlaneTiles::Cmma(_) | PlaneTiles::Mma(_) => comptime!(true),
+            PlaneTiles::Registers(_) | PlaneTiles::Wgmma(_) => comptime!(false),
         }
     }
 
@@ -1045,22 +1047,47 @@ impl PlanePartition {
         #[comptime] m_tiles: usize,
         #[comptime] n_tiles: usize,
     ) -> PlanePartition {
-        let mut frags = Sequence::<PlaneTile>::new();
-        #[unroll]
-        for i in 0..m_tiles {
-            #[unroll]
-            for j in 0..n_tiles {
-                frags.push(self.at(mi + i, ni + j));
-            }
-        }
         PlanePartition {
-            frags,
+            tiles: self.window_tiles(mi, ni, m_tiles, n_tiles),
             m_tiles,
             n_tiles,
             rows: comptime!(self.rows),
             cols: comptime!(self.cols),
-            scratch: self.scratch.clone(),
-            held: comptime!(self.held),
+        }
+    }
+
+    /// The homogeneous tiles of the `m_tiles × n_tiles` sub-partition at `(mi, ni)`.
+    fn window_tiles(
+        &self,
+        #[comptime] mi: usize,
+        #[comptime] ni: usize,
+        #[comptime] m_tiles: usize,
+        #[comptime] n_tiles: usize,
+    ) -> PlaneTiles {
+        match &self.tiles {
+            PlaneTiles::Cmma(grid) => PlaneTiles::new_Cmma(CmmaGrid {
+                frags: window_sequence(&grid.frags, self.n_tiles, mi, ni, m_tiles, n_tiles),
+                held: comptime!(grid.held),
+            }),
+            PlaneTiles::Mma(frags) => PlaneTiles::new_Mma(window_sequence(
+                frags,
+                self.n_tiles,
+                mi,
+                ni,
+                m_tiles,
+                n_tiles,
+            )),
+            PlaneTiles::Registers(blocks) => PlaneTiles::new_Registers(window_sequence(
+                blocks,
+                self.n_tiles,
+                mi,
+                ni,
+                m_tiles,
+                n_tiles,
+            )),
+            PlaneTiles::Wgmma(_) => {
+                panic!("PlanePartition::window: a plane group holds one accumulator")
+            }
         }
     }
 
@@ -1103,63 +1130,150 @@ impl PlanePartition {
         TileKind::new_PlanePartition(self.clone())
     }
 
-    /// [`mul_along`](Self::mul_along) one tile at a time, each scaled where it is held.
-    fn mul_along_each_tile<T: Numeric>(&self, factors: &Array<T>) {
-        #[unroll]
-        for mi in 0..self.m_tiles {
-            #[unroll]
-            for ni in 0..self.n_tiles {
-                let tile = self.at(mi, ni);
-                let rows = tile.rows_per_unit::<T>();
-                tile.mul_along(factors, comptime!(mi * rows));
-            }
-        }
-    }
-
-    /// [`mul_every_row`](Self::mul_every_row) over a grid of manual-mma accumulators: the rows a
-    /// unit holds are the same in every tile of a row of tiles, so they are picked once.
-    fn mul_held_rows<T: Numeric>(&self, factors: &Array<T>) {
-        #[unroll]
-        for mi in 0..self.m_tiles {
-            let held = self
-                .at(mi, 0usize)
-                .held_rows(factors, comptime!(mi * self.rows));
-            #[unroll]
-            for ni in 0..self.n_tiles {
-                self.at(mi, ni).mul_along(&held, 0usize);
-            }
+    /// [`mul_along`](Self::mul_along) over a cmma grid.
+    fn mul_cmma_along<T: Numeric>(&self, grid: &CmmaGrid, factors: &Array<T>) {
+        if comptime!(grid.held == Scratch::WholeGrid) {
+            self.mul_cmma_whole_grid(&grid.frags, factors);
+        } else {
+            self.mul_cmma_each(&grid.frags, factors);
         }
     }
 
     /// [`mul_along`](Self::mul_along) over a grid of cmma fragments each with a slot of its own.
-    fn mul_along_whole_grid<T: Numeric>(&self, factors: &Array<T>) {
+    fn mul_cmma_whole_grid<T: Numeric>(&self, frags: &Sequence<CmmaData>, factors: &Array<T>) {
         #[unroll]
         for i in 0..comptime!(self.m_tiles * self.n_tiles) {
-            self.cmma_at(i).spill_to_scratch::<T>();
+            frags.index(i).spill_to_scratch::<T>();
         }
         sync_plane();
         #[unroll]
         for mi in 0..self.m_tiles {
             #[unroll]
             for ni in 0..self.n_tiles {
-                self.cmma_at(comptime!(mi * self.n_tiles + ni))
+                frags
+                    .index(comptime!(mi * self.n_tiles + ni))
                     .mul_spilled(factors, comptime!(mi * self.rows));
             }
         }
         sync_plane();
         #[unroll]
         for i in 0..comptime!(self.m_tiles * self.n_tiles) {
-            self.cmma_at(i).reload_from_scratch::<T>();
+            frags.index(i).reload_from_scratch::<T>();
         }
         sync_plane();
     }
 
-    /// The `i`-th tile of a grid of cmma fragments, in row-major order.
-    fn cmma_at(&self, #[comptime] i: usize) -> CmmaData {
-        match self.frags.index(i).clone() {
-            PlaneTile::Cmma(fragment) => fragment,
-            PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-                panic!("PlanePartition: a grid holds one kind of tile")
+    /// [`mul_along`](Self::mul_along) over a cmma grid one fragment at a time.
+    fn mul_cmma_each<T: Numeric>(&self, frags: &Sequence<CmmaData>, factors: &Array<T>) {
+        #[unroll]
+        for mi in 0..self.m_tiles {
+            #[unroll]
+            for ni in 0..self.n_tiles {
+                frags
+                    .index(comptime!(mi * self.n_tiles + ni))
+                    .mul_along(factors, comptime!(mi * self.rows));
+            }
+        }
+    }
+
+    /// [`mul_along`](Self::mul_along) over a manual-mma grid, one fragment at a time.
+    fn mul_mma_along<T: Numeric>(&self, frags: &Sequence<MmaData>, factors: &Array<T>) {
+        let rows = frags.index(0usize).rows_per_unit::<T>();
+        #[unroll]
+        for mi in 0..self.m_tiles {
+            #[unroll]
+            for ni in 0..self.n_tiles {
+                mul_fragment_along(
+                    frags.index(comptime!(mi * self.n_tiles + ni)),
+                    factors,
+                    comptime!(mi * rows),
+                );
+            }
+        }
+    }
+
+    /// [`mul_every_row`](Self::mul_every_row) over a manual-mma grid: accumulators pick each
+    /// unit's rows once per row of tiles; any other manual-mma grid scales directly.
+    fn mul_mma_every_row<T: Numeric>(&self, frags: &Sequence<MmaData>, factors: &Array<T>) {
+        let is_acc = is_mma_accumulator(frags.index(0usize));
+        if comptime!(is_acc) {
+            self.mul_held_rows(frags, factors);
+        } else {
+            self.mul_mma_along(frags, factors);
+        }
+    }
+
+    /// [`mul_every_row`](Self::mul_every_row) over a grid of manual-mma accumulators: the rows a
+    /// unit holds are the same in every tile of a row of tiles, so they are picked once.
+    fn mul_held_rows<T: Numeric>(&self, frags: &Sequence<MmaData>, factors: &Array<T>) {
+        #[unroll]
+        for mi in 0..self.m_tiles {
+            let held = frags
+                .index(comptime!(mi * self.n_tiles))
+                .held_rows(factors, comptime!(mi * self.rows));
+            #[unroll]
+            for ni in 0..self.n_tiles {
+                mul_fragment_along(
+                    frags.index(comptime!(mi * self.n_tiles + ni)),
+                    &held,
+                    0usize,
+                );
+            }
+        }
+    }
+
+    /// [`mul_along`](Self::mul_along) over a register-block grid, in place.
+    fn mul_registers_along<T: Numeric>(&self, blocks: &Sequence<RegisterData>, factors: &Array<T>) {
+        #[unroll]
+        for mi in 0..self.m_tiles {
+            #[unroll]
+            for ni in 0..self.n_tiles {
+                mul_block_along(
+                    blocks.index(comptime!(mi * self.n_tiles + ni)),
+                    factors,
+                    comptime!(mi * self.rows),
+                );
+            }
+        }
+    }
+
+    /// [`scale`](Self::scale) over a cmma grid.
+    fn scale_cmma<T: Numeric>(&self, frags: &Sequence<CmmaData>, scales: &mut CellScales) {
+        #[unroll]
+        for mi in 0..self.m_tiles {
+            #[unroll]
+            for ni in 0..self.n_tiles {
+                frags
+                    .index(comptime!(mi * self.n_tiles + ni))
+                    .scale::<T>(scales, comptime!((mi * self.rows, ni * self.cols)));
+            }
+        }
+    }
+
+    /// [`scale`](Self::scale) over a manual-mma grid.
+    fn scale_mma<T: Numeric>(&self, frags: &Sequence<MmaData>, scales: &mut CellScales) {
+        #[unroll]
+        for mi in 0..self.m_tiles {
+            #[unroll]
+            for ni in 0..self.n_tiles {
+                let mut frag = frags.index(comptime!(mi * self.n_tiles + ni)).clone();
+                frag.scale::<T>(scales, comptime!((mi * self.rows, ni * self.cols)));
+            }
+        }
+    }
+
+    /// [`scale`](Self::scale) over a register-block grid.
+    fn scale_registers<T: Numeric>(
+        &self,
+        blocks: &Sequence<RegisterData>,
+        scales: &mut CellScales,
+    ) {
+        #[unroll]
+        for mi in 0..self.m_tiles {
+            #[unroll]
+            for ni in 0..self.n_tiles {
+                let mut block = blocks.index(comptime!(mi * self.n_tiles + ni)).clone();
+                block.scale::<T>(scales, comptime!((mi * self.rows, ni * self.cols)));
             }
         }
     }
@@ -1182,23 +1296,34 @@ impl PlanePartition {
             edges: (e0, e1),
         } = comptime!(OperandFragments::of(&place.space, out, grid, m, n));
 
-        let mut frags = Sequence::<PlaneTile>::new();
-        #[unroll]
-        for _i in 0..t0 {
-            #[unroll]
-            for _j in 0..t1 {
-                frags.push(PlaneTile::operand::<T>(form, ident, shape, layout));
+        let count = t0 * t1;
+        let tiles = match form {
+            Instruction::Cmma => cmma_operand_tiles::<T>(ident, shape, layout, count),
+            Instruction::Mma { io, operands } => mma_operand_tiles::<T>(
+                ident,
+                comptime!(MmaFragmentSpec {
+                    shape,
+                    layout,
+                    io,
+                    operands,
+                }),
+                count,
+            ),
+            Instruction::Registers { .. } => {
+                panic!("PlanePartition::store: the software form stages no operand plane tile")
             }
-        }
+            Instruction::Wgmma => panic!(
+                "PlanePartition::store: a plane group MMA reads its operands out of shared \
+                 memory, into no fragment"
+            ),
+        };
         Tile::from_parts(
             TileKind::new_PlanePartition(PlanePartition {
-                frags,
+                tiles,
                 m_tiles: t0,
                 n_tiles: t1,
                 rows: e0,
                 cols: e1,
-                scratch: ComptimeOption::new_None(),
-                held: Scratch::None,
             }),
             Factor::none(),
             place.clone(),
@@ -1329,9 +1454,73 @@ impl PlanePartition {
         sync_plane();
     }
 
-    /// [`fill_from`](Self::fill_from) one tile at a time, each out of its cell of `level`.
-    fn fill_each_from<T: Numeric>(
+    /// [`fill_cast_from`](Self::fill_cast_from) over a manual-mma grid's fragments.
+    fn fill_mma_cast_from<T: Numeric, R: Numeric>(&self, frags: &Sequence<MmaData>, src: &Tile) {
+        let level = comptime!(fragment_level(
+            &src.placement().space,
+            (self.rows, self.cols),
+            (self.m_tiles, self.n_tiles)
+        ));
+        let edges = comptime!(grid_dimensions(
+            &src.placement().space,
+            (self.rows, self.cols),
+            (self.m_tiles, self.n_tiles)
+        ));
+        #[unroll]
+        for mi in 0..comptime!(self.m_tiles) {
+            #[unroll]
+            for ni in 0..comptime!(self.n_tiles) {
+                let window = src.at(&Region::cell(
+                    comptime!(src.placement().depth),
+                    &src.placement().space,
+                    &level,
+                    edges,
+                    mi,
+                    ni,
+                ));
+                let mut fragment = frags.index(comptime!(mi * self.n_tiles + ni)).clone();
+                fragment.load_cast_window::<T, R>(&window);
+            }
+        }
+    }
+
+    /// [`fill_from`](Self::fill_from) over a manual-mma grid: pairs where supported, else one
+    /// fragment at a time.
+    fn fill_mma_from<T: Numeric>(
         &self,
+        frags: &Sequence<MmaData>,
+        src: &Tile,
+        #[comptime] load: DeepLoad,
+        #[comptime] level: &Level,
+        #[comptime] edges: MatrixDimensions,
+    ) {
+        let along = comptime!(match (self.m_tiles % 2, self.n_tiles % 2) {
+            (_, 0) => Some(PairAxis::Cols),
+            (0, _) => Some(PairAxis::Rows),
+            _ => None,
+        });
+        let first = src.at(&Region::cell(
+            comptime!(src.placement().depth),
+            &src.placement().space,
+            level,
+            edges,
+            0usize,
+            0usize,
+        ));
+        let pairs = match along {
+            Some(dimension) => frags.index(0usize).pairs_from::<T>(&first, dimension),
+            None => comptime!(false),
+        };
+        match comptime!(along.filter(|_| pairs)) {
+            Some(along) => self.fill_mma_pairs_from::<T>(frags, src, along, edges),
+            None => self.fill_mma_each_from::<T>(frags, src, load, level, edges),
+        }
+    }
+
+    /// [`fill_from`](Self::fill_from) over a manual-mma grid, one tile at a time.
+    fn fill_mma_each_from<T: Numeric>(
+        &self,
+        frags: &Sequence<MmaData>,
         src: &Tile,
         #[comptime] load: DeepLoad,
         #[comptime] level: &Level,
@@ -1341,7 +1530,7 @@ impl PlanePartition {
         for mi in 0..comptime!(self.m_tiles) {
             #[unroll]
             for ni in 0..comptime!(self.n_tiles) {
-                let mut frag = self.at(mi, ni);
+                let mut frag = frags.index(comptime!(mi * self.n_tiles + ni)).clone();
                 let window = src.at(&Region::cell(
                     comptime!(src.placement().depth),
                     &src.placement().space,
@@ -1350,20 +1539,16 @@ impl PlanePartition {
                     mi,
                     ni,
                 ));
-                frag.load_window::<T>(
-                    &window,
-                    load,
-                    comptime!(edges.row_dimension(&src.placement().space)),
-                );
+                frag.load_window::<T>(&window, load);
             }
         }
     }
 
-    /// [`fill_from`](Self::fill_from) two tiles at a time, neighbours along `along`, each pair out
-    /// of its window of `src`: the level cutting the window into the grid's tiles, its cells two
-    /// tiles long along `along`.
-    fn fill_pairs_from<T: Numeric>(
+    /// [`fill_from`](Self::fill_from) over a manual-mma grid, two neighbours at a time along
+    /// `along`.
+    fn fill_mma_pairs_from<T: Numeric>(
         &self,
+        frags: &Sequence<MmaData>,
         src: &Tile,
         #[comptime] along: PairAxis,
         #[comptime] edges: MatrixDimensions,
@@ -1389,9 +1574,36 @@ impl PlanePartition {
                     PairAxis::Rows => ((2 * pi, pj), (2 * pi + 1, pj)),
                     PairAxis::Cols => ((pi, 2 * pj), (pi, 2 * pj + 1)),
                 });
-                let mut first = self.at(mi, ni);
-                let mut second = self.at(mj, nj);
+                let mut first = frags.index(comptime!(mi * self.n_tiles + ni)).clone();
+                let mut second = frags.index(comptime!(mj * self.n_tiles + nj)).clone();
                 first.load_pair_window::<T>(&mut second, &window, along);
+            }
+        }
+    }
+
+    /// [`fill_from`](Self::fill_from) over a cmma grid, one tile at a time.
+    fn fill_cmma_from<T: Numeric>(
+        &self,
+        frags: &Sequence<CmmaData>,
+        src: &Tile,
+        #[comptime] level: &Level,
+        #[comptime] edges: MatrixDimensions,
+    ) {
+        let row = comptime!(edges.row_dimension(&src.placement().space));
+        #[unroll]
+        for mi in 0..comptime!(self.m_tiles) {
+            #[unroll]
+            for ni in 0..comptime!(self.n_tiles) {
+                let mut frag = frags.index(comptime!(mi * self.n_tiles + ni)).clone();
+                let window = src.at(&Region::cell(
+                    comptime!(src.placement().depth),
+                    &src.placement().space,
+                    level,
+                    edges,
+                    mi,
+                    ni,
+                ));
+                load_cmma_window::<T>(&mut frag, &window, row);
             }
         }
     }
@@ -1408,24 +1620,276 @@ impl PlanePartition {
     /// `slots` combined under `monoid` with every fragment's cells on each row, the unit's own
     /// first and then across the units that share the row: one exchange a row, however many
     /// fragments it spans.
-    fn reduce_along<E: Float>(&self, slots: &mut Array<E>, #[comptime] monoid: Monoid) {
-        let rows = self.at(0usize, 0usize).rows_per_unit::<E>();
+    fn reduce_along<E: Float>(
+        &self,
+        frags: &Sequence<MmaData>,
+        slots: &mut Array<E>,
+        #[comptime] monoid: Monoid,
+    ) {
+        let rows = frags.index(0usize).rows_per_unit::<E>();
         #[unroll]
         for mi in 0..self.m_tiles {
             #[unroll]
             for ni in 0..self.n_tiles {
-                self.at(mi, ni).manual_fragment().reduce_own_cells(
-                    slots,
-                    comptime!(mi * rows),
-                    monoid,
-                );
+                frags
+                    .index(comptime!(mi * self.n_tiles + ni))
+                    .reduce_own_cells(slots, comptime!(mi * rows), monoid);
             }
-            self.at(mi, 0usize).manual_fragment().reduce_across_units(
-                slots,
-                comptime!(mi * rows),
-                monoid,
-            );
+            frags
+                .index(comptime!(mi * self.n_tiles))
+                .reduce_across_units(slots, comptime!(mi * rows), monoid);
         }
+    }
+}
+
+/// Whether `data` is a manual-mma accumulator whose columns reorder when reread as `A`.
+#[cube]
+fn mma_reorders_as_a<E: Numeric>(data: &MmaData) -> comptime_type!(bool) {
+    match data.fragment() {
+        MmaFragment::Acc(_) => data.reorders_as_a::<E>(),
+        MmaFragment::Lhs(_)
+        | MmaFragment::Rhs(_)
+        | MmaFragment::LhsBlockScaled(..)
+        | MmaFragment::RhsBlockScaled(..) => comptime!(false),
+    }
+}
+
+/// Whether `data` is a manual-mma accumulator.
+#[cube]
+fn is_mma_accumulator(data: &MmaData) -> comptime_type!(bool) {
+    match data.fragment() {
+        MmaFragment::Acc(_) => comptime!(true),
+        MmaFragment::Lhs(_)
+        | MmaFragment::Rhs(_)
+        | MmaFragment::LhsBlockScaled(..)
+        | MmaFragment::RhsBlockScaled(..) => comptime!(false),
+    }
+}
+
+/// [`PlanePartition::grid`] of a manual-mma grid.
+#[cube]
+fn mma_grid(
+    frags: &Sequence<MmaData>,
+    #[comptime] several: bool,
+) -> comptime_type!(Option<Instruction>) {
+    let instruction = frags.index(0usize).instruction();
+    comptime!(grid_of_several(several, instruction))
+}
+
+/// Whether `data` contracts through the block-scaled instruction.
+#[cube]
+fn mma_reads_codes_as_stored(data: &MmaData) -> comptime_type!(bool) {
+    comptime!(data.operands().block_scaled().is_some())
+}
+
+/// The semiring a register block contracts under.
+#[cube]
+fn register_semiring(block: &RegisterData) -> comptime_type!(Semiring) {
+    comptime!(block.accumulation().semiring("PlaneTile::mma"))
+}
+
+/// [`PlanePartition::fragment_instruction`] of a register-block grid.
+#[cube]
+fn register_instruction(block: &RegisterData) -> comptime_type!(Instruction) {
+    comptime!(Instruction::Registers {
+        config: block.config()
+    })
+}
+
+/// Load a cmma fragment from a memory window `src`, stepping rows along `row`.
+#[cube]
+fn load_cmma_window<T: Numeric>(d: &mut CmmaData, src: &Tile, #[comptime] row: usize) {
+    match &src.kind() {
+        TileKind::Memory(m) => d.load_window::<T>(m, &src.placement().space, row),
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!("PlaneTile::load_window: a cmma fragment loads from memory")
+        }
+    }
+}
+
+/// Allocate `count` uninitialized cmma accumulator fragments of `shape`.
+#[cube]
+fn cmma_acc_tiles<T: Numeric>(#[comptime] shape: MmaShape, #[comptime] count: usize) -> PlaneTiles {
+    let mut frags = Sequence::<CmmaData>::new();
+    #[unroll]
+    for _i in 0..count {
+        frags.push(CmmaData::alloc::<T>(
+            MatrixIdent::Accumulator,
+            shape,
+            MatrixLayout::RowMajor,
+        ));
+    }
+    PlaneTiles::new_Cmma(CmmaGrid {
+        frags,
+        held: Scratch::None,
+    })
+}
+
+/// Allocate `count` uninitialized manual-mma accumulator fragments of `shape`.
+#[cube]
+fn mma_acc_tiles<T: Numeric>(
+    #[comptime] shape: MmaShape,
+    #[comptime] io: crate::ops::matmul::mma_io::MmaIo,
+    #[comptime] operands: crate::ops::matmul::instruction::MmaOperands,
+    #[comptime] count: usize,
+) -> PlaneTiles {
+    let spec = comptime!(MmaFragmentSpec {
+        shape,
+        layout: MatrixLayout::RowMajor,
+        io,
+        operands,
+    });
+    let mut frags = Sequence::<MmaData>::new();
+    #[unroll]
+    for _i in 0..count {
+        frags.push(MmaData::acc::<T>(spec));
+    }
+    PlaneTiles::new_Mma(frags)
+}
+
+/// Allocate `count` uninitialized register-block accumulators.
+#[cube]
+fn register_acc_tiles<T: Numeric>(
+    #[comptime] m: usize,
+    #[comptime] n: usize,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] spec: AccumulatorSpec,
+    #[comptime] config: crate::ops::matmul::software_matmul::SoftwareMatmul,
+    #[comptime] count: usize,
+) -> PlaneTiles {
+    let cells = spec
+        .register_cells
+        .expect("PlanePartition::mirror: a register block's spec should state its cells' shape");
+    let mut blocks = Sequence::<RegisterData>::new();
+    #[unroll]
+    for _i in 0..count {
+        blocks.push(RegisterData::alloc::<T>(
+            m,
+            n,
+            dimensions,
+            cells.vector_size,
+            cells.contracted_per_step,
+            config,
+            spec.accumulation,
+        ));
+    }
+    PlaneTiles::new_Registers(blocks)
+}
+
+/// Allocate the single plane-group MMA accumulator; a plane group holds one accumulator.
+#[cube]
+fn wgmma_acc_tile<T: Numeric>(
+    #[comptime] m: usize,
+    #[comptime] n: usize,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] count: usize,
+) -> PlaneTiles {
+    comptime!(assert!(
+        count == 1,
+        "PlanePartition: a plane group holds one accumulator"
+    ));
+    PlaneTiles::new_Wgmma(WgmmaData::new::<T>(m, n, dimensions))
+}
+
+/// Allocate `count` uninitialized cmma operand fragments.
+#[cube]
+fn cmma_operand_tiles<T: Numeric>(
+    #[comptime] ident: MatrixIdent,
+    #[comptime] shape: MmaShape,
+    #[comptime] layout: MatrixLayout,
+    #[comptime] count: usize,
+) -> PlaneTiles {
+    let mut frags = Sequence::<CmmaData>::new();
+    #[unroll]
+    for _i in 0..count {
+        frags.push(CmmaData::alloc::<T>(ident, shape, layout));
+    }
+    PlaneTiles::new_Cmma(CmmaGrid {
+        frags,
+        held: Scratch::None,
+    })
+}
+
+/// Allocate `count` uninitialized manual-mma operand fragments.
+#[cube]
+fn mma_operand_tiles<T: Numeric>(
+    #[comptime] ident: MatrixIdent,
+    #[comptime] spec: MmaFragmentSpec,
+    #[comptime] count: usize,
+) -> PlaneTiles {
+    let mut frags = Sequence::<MmaData>::new();
+    #[unroll]
+    for _i in 0..count {
+        frags.push(MmaData::operand::<T>(ident, spec));
+    }
+    PlaneTiles::new_Mma(frags)
+}
+
+#[cube]
+fn zero_cmma<T: Numeric>(frags: &Sequence<CmmaData>, #[comptime] count: usize) {
+    #[unroll]
+    for i in 0..count {
+        let mut frag = frags.index(i).clone();
+        frag.zero::<T>();
+    }
+}
+
+#[cube]
+fn zero_mma<T: Numeric>(frags: &Sequence<MmaData>, #[comptime] count: usize) {
+    #[unroll]
+    for i in 0..count {
+        let mut frag = frags.index(i).clone();
+        frag.zero::<T>();
+    }
+}
+
+#[cube]
+fn zero_registers<T: Numeric>(blocks: &Sequence<RegisterData>, #[comptime] count: usize) {
+    #[unroll]
+    for i in 0..count {
+        let mut block = blocks.index(i).clone();
+        block.zero::<T>();
+    }
+}
+
+#[cube]
+fn zero_wgmma<T: Numeric>(acc: &WgmmaData) {
+    let mut acc = acc.clone();
+    acc.zero::<T>();
+}
+
+/// The row-major `m_tiles × n_tiles` sub-sequence of `seq` (stride `stride`) starting at `(mi, ni)`.
+#[cube]
+fn window_sequence<T: Clone + CubeType<ExpandType: Clone>>(
+    seq: &Sequence<T>,
+    #[comptime] stride: usize,
+    #[comptime] mi: usize,
+    #[comptime] ni: usize,
+    #[comptime] m_tiles: usize,
+    #[comptime] n_tiles: usize,
+) -> Sequence<T> {
+    let mut sub = Sequence::<T>::new();
+    #[unroll]
+    for i in 0..m_tiles {
+        #[unroll]
+        for j in 0..n_tiles {
+            let idx = (mi + i) * stride + (ni + j);
+            sub.push(seq.index(idx).clone());
+        }
+    }
+    sub
+}
+
+#[cube]
+fn init_registers<T: Numeric>(blocks: &Sequence<RegisterData>, #[comptime] count: usize, val: T) {
+    #[unroll]
+    for i in 0..count {
+        let mut block = blocks.index(i).clone();
+        block.init::<T>(val);
     }
 }
 
@@ -1573,16 +2037,6 @@ fn contracted_and_free(a0: Dimension, a1: Dimension, out: &Space) -> (Dimension,
          other is the accumulator's"
     );
     if out.contains(a1) { (a0, a1) } else { (a1, a0) }
-}
-
-/// [`PlanePartition::grid`] of a plane group's accumulator, which is one: `several` tiles are
-/// refused.
-fn group_accumulator_grid_of_several(several: bool) -> Option<Instruction> {
-    assert!(
-        !several,
-        "PlanePartition: a plane group holds one accumulator"
-    );
-    None
 }
 
 /// How a window's operand fragments lie under a contraction: their role, layout, shape, count
@@ -1765,6 +2219,141 @@ impl PlanePartitionExpand {
 
     /// How much of this grid the scratch holds, readable as the kernel expands.
     pub fn held(&self) -> Scratch {
-        self.held
+        match &self.tiles {
+            PlaneTilesExpand::Cmma(grid) => grid.held,
+            PlaneTilesExpand::Mma(_)
+            | PlaneTilesExpand::Registers(_)
+            | PlaneTilesExpand::Wgmma(_) => Scratch::None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::matmul::software_matmul::SoftwareMatmul;
+    use crate::test_scope::test_scope;
+
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+
+    fn register_partition(scope: &Scope, tiles: (usize, usize)) -> PlanePartitionExpand {
+        let space = Space::new(&[(M, 4 * tiles.0), (N, 4 * tiles.1)]);
+        let place = Placement::new(space.clone(), 0, Vec::new());
+        let dimensions = MatrixDimensions::edges(&space);
+        let grid = GridShape {
+            tiles,
+            shape: MmaShape::new(4, 4, 4),
+        };
+        let spec = AccumulatorSpec {
+            form: Instruction::Registers {
+                config: SoftwareMatmul::with_register_budget(16),
+            },
+            register_cells: Some(RegisterCellShape {
+                vector_size: 1,
+                contracted_per_step: 1,
+            }),
+            accumulation: Accumulation::Contraction(Semiring::SumProd),
+        };
+        let tile = PlanePartition::__expand_mirror::<f32>(scope, &place, dimensions, grid, spec);
+        match tile.kind().clone() {
+            TileKindExpand::PlanePartition(partition) => partition,
+            _ => panic!("PlanePartition::mirror should build a PlanePartition"),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a plane group holds one accumulator")]
+    fn wgmma_mirror_refuses_several_tiles() {
+        let scope = test_scope();
+        let space = Space::new(&[(M, 128), (N, 16)]);
+        let place = Placement::new(space.clone(), 0, Vec::new());
+        let dimensions = MatrixDimensions::edges(&space);
+        let grid = GridShape {
+            tiles: (2, 1),
+            shape: MmaShape::new(64, 16, 16),
+        };
+        let spec = AccumulatorSpec {
+            form: Instruction::Wgmma,
+            register_cells: None,
+            accumulation: Accumulation::Contraction(Semiring::SumProd),
+        };
+        let _ = PlanePartition::__expand_mirror::<f32>(&scope, &place, dimensions, grid, spec);
+    }
+
+    #[test]
+    fn non_cmma_partition_reports_grid_shape() {
+        let scope = test_scope();
+        let partition = register_partition(&scope, (2, 1));
+        assert_eq!(partition.tiles(), (2, 1));
+        assert_eq!(partition.edges(), (4, 4));
+    }
+
+    #[test]
+    fn non_cmma_partition_holds_no_scratch() {
+        let scope = test_scope();
+        let partition = register_partition(&scope, (2, 1));
+        assert_eq!(partition.held(), Scratch::None);
+        assert!(!partition.__expand_takes_scratch_method(&scope));
+    }
+
+    #[test]
+    fn register_partition_does_not_contract_through_mma() {
+        let scope = test_scope();
+        let partition = register_partition(&scope, (1, 1));
+        assert!(!partition.__expand_contracts_through_mma_method(&scope));
+    }
+
+    #[test]
+    #[should_panic(expected = "only a manual-mma grid holds manual-mma fragments")]
+    fn non_mma_partition_refuses_mma_fragments() {
+        let scope = test_scope();
+        let partition = register_partition(&scope, (1, 1));
+        let _ = partition.__expand_mma_fragments_method(&scope);
+    }
+
+    #[test]
+    #[should_panic(expected = "only a cmma grid states its fragment shape")]
+    fn non_cmma_partition_refuses_cmma_shape() {
+        let scope = test_scope();
+        let partition = register_partition(&scope, (1, 1));
+        let _ = partition.__expand_cmma_shape_method(&scope);
+    }
+
+    #[test]
+    #[should_panic(expected = "a manual-mma accumulator is cast in its registers")]
+    fn non_mma_partition_refuses_cast() {
+        let scope = test_scope();
+        let partition = register_partition(&scope, (1, 1));
+        let _ = partition.__expand_cast_method::<f32, half::f16>(&scope);
+    }
+
+    #[test]
+    #[should_panic(expected = "a register block's spec should state its cells' shape")]
+    fn register_mirror_requires_register_cells() {
+        let scope = test_scope();
+        let space = Space::new(&[(M, 4), (N, 4)]);
+        let place = Placement::new(space.clone(), 0, Vec::new());
+        let dimensions = MatrixDimensions::edges(&space);
+        let grid = GridShape {
+            tiles: (1, 1),
+            shape: MmaShape::new(4, 4, 4),
+        };
+        let spec = AccumulatorSpec {
+            form: Instruction::Registers {
+                config: SoftwareMatmul::with_register_budget(16),
+            },
+            register_cells: None,
+            accumulation: Accumulation::Contraction(Semiring::SumProd),
+        };
+        let _ = PlanePartition::__expand_mirror::<f32>(&scope, &place, dimensions, grid, spec);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds for 1 x 1")]
+    fn partition_at_rejects_out_of_bounds_index() {
+        let scope = test_scope();
+        let partition = register_partition(&scope, (1, 1));
+        let _ = partition.__expand_at_method(&scope, 1, 0);
     }
 }

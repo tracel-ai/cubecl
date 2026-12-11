@@ -132,15 +132,30 @@ fn set_no_speculate(scope: &Scope, op: Ptr<Operation>) {
     op.set_attr(scope.ctx(), &NO_SPECULATE_ATTR, UnitAttr::new());
 }
 
-pub fn if_expand(scope: &Scope, condition: NativeExpand<bool>, block: impl FnOnce(&Scope)) {
-    if_expand_with_no_speculate(scope, condition, false, block);
-}
-
-pub fn if_expand_with_no_speculate(
+/// Expand an `if` without an `else`.
+///
+/// Like [`for_expand`], this is a shim: every `if` has a block of its own
+/// closure type, so it erases the block to a trait object and hands off to
+/// `if_expand_dyn`, which expands once. The block is `FnOnce`, so it rides in
+/// an `Option` taken by `call_once`.
+pub fn if_expand(
     scope: &Scope,
     condition: NativeExpand<bool>,
     no_speculate: bool,
     block: impl FnOnce(&Scope),
+) {
+    let mut block = Some(block);
+    if_expand_dyn(scope, condition, no_speculate, &mut |scope| {
+        call_once(&mut block, scope)
+    });
+}
+
+/// Calls `block` at most once.
+fn if_expand_dyn(
+    scope: &Scope,
+    condition: NativeExpand<bool>,
+    no_speculate: bool,
+    block: &mut dyn FnMut(&Scope),
 ) {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
     match comptime_cond {
@@ -202,7 +217,16 @@ pub enum IfElseExpand {
 }
 
 impl IfElseExpand {
+    /// Expand the `else` block. A shim over `or_else_dyn`, as [`if_expand`] is.
     pub fn or_else(self, scope: &Scope, else_block: impl FnOnce(&Scope)) {
+        let mut else_block = Some(else_block);
+        self.or_else_dyn(scope, &mut |scope| call_once(&mut else_block, scope));
+    }
+}
+
+impl IfElseExpand {
+    /// Calls `else_block` at most once.
+    fn or_else_dyn(self, scope: &Scope, else_block: &mut dyn FnMut(&Scope)) {
         match self {
             Self::Runtime {
                 if_op, then_child, ..
@@ -221,19 +245,26 @@ impl IfElseExpand {
     }
 }
 
+/// Expand the `then` block of an `if` with an `else`. A shim over
+/// `if_else_expand_dyn`, as [`if_expand`] is.
 pub fn if_else_expand(
-    scope: &Scope,
-    condition: NativeExpand<bool>,
-    then_block: impl FnOnce(&Scope),
-) -> IfElseExpand {
-    if_else_expand_with_no_speculate(scope, condition, false, then_block)
-}
-
-pub fn if_else_expand_with_no_speculate(
     scope: &Scope,
     condition: NativeExpand<bool>,
     no_speculate: bool,
     then_block: impl FnOnce(&Scope),
+) -> IfElseExpand {
+    let mut then_block = Some(then_block);
+    if_else_expand_dyn(scope, condition, no_speculate, &mut |scope| {
+        call_once(&mut then_block, scope)
+    })
+}
+
+/// Calls `then_block` at most once.
+fn if_else_expand_dyn(
+    scope: &Scope,
+    condition: NativeExpand<bool>,
+    no_speculate: bool,
+    then_block: &mut dyn FnMut(&Scope),
 ) -> IfElseExpand {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
     match comptime_cond {
@@ -257,6 +288,14 @@ pub fn if_else_expand_with_no_speculate(
             }
         }
     }
+}
+
+/// Runs the `FnOnce` block an erased `FnMut` holds.
+fn call_once(block: &mut Option<impl FnOnce(&Scope)>, scope: &Scope) {
+    let block = block
+        .take()
+        .expect("an expanded block should be called at most once");
+    block(scope)
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -789,28 +828,21 @@ pub fn match_expand_expr<T: CubeEnum, C: RuntimeAssign>(
 }
 
 pub fn continue_expand(scope: &Scope) {
-    let inv_continue_flag = scope
-        .expand_state()
-        .inv_continue_flag
-        .expect("Should be in loop");
+    let inv_continue_flag = scope.continue_flag().expect("Should be in loop");
     let false_ = false.__expand_runtime_method(scope).expand;
     assign::expand_element(scope, false_, inv_continue_flag.into());
     scope.expand_state_mut().may_continue = true;
 }
 
 pub fn break_expand(scope: &Scope) {
-    let inv_break_flag = scope
-        .expand_state()
-        .inv_break_flag
-        .expect("Should be in loop");
+    let inv_break_flag = scope.break_flag().expect("Should be in loop");
     let false_ = false.__expand_runtime_method(scope).expand;
     assign::expand_element(scope, false_, inv_break_flag.into());
     scope.expand_state_mut().may_break = true;
 }
 
 pub fn return_expand(scope: &Scope) {
-    let inv_return_flag = scope.expand_state().inv_return_flag;
-    if let Some(inv_return_flag) = inv_return_flag {
+    if let Some(inv_return_flag) = scope.return_flag() {
         let false_ = false.__expand_runtime_method(scope).expand;
         assign::expand_element(scope, false_, inv_return_flag.into());
         scope.expand_state_mut().may_return = true;
@@ -824,8 +856,7 @@ pub fn return_with_value_expand<T: CubePrimitive>(
     scope: &Scope,
     value: NativeExpand<T>,
 ) -> NativeExpand<T> {
-    let inv_return_flag = scope.expand_state().inv_return_flag;
-    if let Some(inv_return_flag) = inv_return_flag {
+    if let Some(inv_return_flag) = scope.return_flag() {
         let return_value = scope.expand_state().return_value.expect("Should exist");
         let false_ = false.__expand_runtime_method(scope).expand;
 
@@ -839,8 +870,7 @@ pub fn return_with_value_expand<T: CubePrimitive>(
 }
 
 pub fn terminate_expand(scope: &Scope) {
-    let inv_terminate_flag = scope.expand_state().inv_terminate_flag;
-    if let Some(inv_terminate_flag) = inv_terminate_flag {
+    if let Some(inv_terminate_flag) = scope.terminate_flag() {
         let false_ = false.__expand_runtime_method(scope).expand;
         assign::expand_element(scope, false_, inv_terminate_flag.into());
         scope.expand_state_mut().may_terminate = true;
@@ -949,20 +979,27 @@ impl WhileBuilder {
         block(&body);
         body.terminate_yield();
 
-        let expand_state = *body.expand_state();
-        let break_flag = expand_state.inv_break_flag.unwrap().into();
-        let return_flag = expand_state.inv_return_flag.map(Into::into);
-        let terminate_flag = expand_state.inv_terminate_flag.map(Into::into);
+        let expand_state = body.expand_state().clone();
 
         if expand_state.may_break {
+            let break_flag = body
+                .break_flag()
+                .expect("loop should have break flag")
+                .into();
             cond = binary_expand(&cond_scope, cond, break_flag, BoolAndOp::new);
         }
         if expand_state.may_return {
-            let return_flag = return_flag.unwrap();
+            let return_flag = body
+                .return_flag()
+                .expect("scope should have return flag")
+                .into();
             cond = binary_expand(&cond_scope, cond, return_flag, BoolAndOp::new);
         }
         if expand_state.may_terminate {
-            let terminate_flag = terminate_flag.unwrap();
+            let terminate_flag = body
+                .terminate_flag()
+                .expect("scope should have terminate flag")
+                .into();
             cond = binary_expand(&cond_scope, cond, terminate_flag, BoolAndOp::new);
         }
 
@@ -982,12 +1019,8 @@ pub(crate) fn register_range_loop<I: Int>(scope: &Scope, for_op: &RangeLoopOp, b
         may_return,
         may_break,
         may_continue,
-        inv_terminate_flag,
-        inv_return_flag,
-        inv_break_flag,
-        inv_continue_flag: _,
-        return_value: _,
-    } = *body.expand_state();
+        ..
+    } = body.expand_state().clone();
     let no_speculate = for_op
         .get_operation()
         .get_attr::<UnitAttr>(ctx, &NO_SPECULATE_ATTR)
@@ -1036,15 +1069,24 @@ pub(crate) fn register_range_loop<I: Int>(scope: &Scope, for_op: &RangeLoopOp, b
 
     let mut cond = I::__expand_native_lt(&cond_scope, iter_var, end.into());
     if may_break {
-        let inv_break_flag = inv_break_flag.unwrap().into();
+        let inv_break_flag = body
+            .break_flag()
+            .expect("loop should have break flag")
+            .into();
         cond = binary_expand(&cond_scope, cond, inv_break_flag, BoolAndOp::new);
     }
     if may_return {
-        let inv_return_flag = inv_return_flag.unwrap().into();
+        let inv_return_flag = body
+            .return_flag()
+            .expect("scope should have return flag")
+            .into();
         cond = binary_expand(&cond_scope, cond, inv_return_flag, BoolAndOp::new);
     }
     if may_terminate {
-        let inv_terminate_flag = inv_terminate_flag.unwrap().into();
+        let inv_terminate_flag = body
+            .terminate_flag()
+            .expect("scope should have terminate flag")
+            .into();
         cond = binary_expand(&cond_scope, cond, inv_terminate_flag, BoolAndOp::new);
     }
 

@@ -261,6 +261,16 @@ pub trait DeviceHandleSpec: Sized + Clone {
         let _ = device_id;
         Ok(())
     }
+
+    /// Drops `S` on `device_id` where it lives, so the next handle to it starts it anew. The
+    /// device's other services keep serving.
+    ///
+    /// A transport whose calls run on the caller's thread has no runner to release it on, and
+    /// keeps it.
+    fn release<S: DeviceService>(device_id: DeviceId) -> Result<(), ServiceCloseError> {
+        let _ = device_id;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

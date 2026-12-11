@@ -98,6 +98,24 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
     pub fn close(device_id: DeviceId) -> Result<(), ServiceCloseError> {
         I::close::<S>(device_id)
     }
+
+    /// Drops `S` on `device_id` on its runner, once everything queued ahead of it has run. The
+    /// next handle to `S` starts it anew; the device's other services, another runtime's on a
+    /// colliding [`DeviceId`] included, keep serving.
+    ///
+    /// Only the threaded transport releases; any other keeps `S`.
+    ///
+    /// # Assumptions
+    ///
+    /// Nothing holds a handle to `S` on `device_id`.
+    ///
+    /// # Errors
+    ///
+    /// When called from inside a call on the service's own runner, which holds the service, or
+    /// when the runner does not reach the release in time. The service may still be serving.
+    pub fn release(device_id: DeviceId) -> Result<(), ServiceCloseError> {
+        I::release::<S>(device_id)
+    }
 }
 
 #[allow(missing_docs)]

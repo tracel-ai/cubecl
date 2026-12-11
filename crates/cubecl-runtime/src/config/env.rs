@@ -25,6 +25,10 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
         env_bool("CUBECL_AUTOTUNE_SHORT_CIRCUIT"),
         config.autotune.disable_short_circuit,
     );
+    config.autotune.disable_races = disabled_by(
+        env_bool("CUBECL_AUTOTUNE_RACE"),
+        config.autotune.disable_races,
+    );
     config.autotune.bench.adaptive =
         env_bool("CUBECL_AUTOTUNE_BENCH_ADAPTIVE").unwrap_or(config.autotune.bench.adaptive);
 

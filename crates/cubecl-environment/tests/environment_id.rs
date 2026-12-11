@@ -81,6 +81,19 @@ fn a_fork_copies_what_its_source_holds_now() {
     assert_eq!(read(&fork, "after"), None);
 }
 
+/// The active environment forks before anything wrote to it, its file not created yet: the
+/// fork is empty, not an error.
+#[test]
+#[serial_test::serial]
+fn a_fork_of_the_untouched_active_environment_is_empty() {
+    let _root = rooted();
+
+    let fork =
+        EnvironmentId::create("fork", EnvironmentOrigin::Fork(EnvironmentId::active())).unwrap();
+
+    assert_eq!(read(&fork, "kernel"), None);
+}
+
 /// A merge brings in the keys the environment lacks and leaves the ones it
 /// holds as they were: it adds what another environment computed, and never
 /// changes a value something may already have read.

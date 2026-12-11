@@ -1,5 +1,6 @@
 //! A shared-memory destination planes add into atomically, and a tile that reads the sum back.
 
+use crate::tile::kind::memory::base::Overhang;
 use core::marker::PhantomData;
 
 use cubecl::ir::{ExpandValue, VectorSize};
@@ -9,7 +10,16 @@ use cubecl_std::tensor::{
     WritesLines,
 };
 
-use crate::*;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::LineBytes;
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::space::partition::level::Level;
+use crate::stage::base::StageStorage;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::{Backing, Memory};
+use crate::tile::kind::memory::stage::StageForm;
+use crate::tile::kind::raw::RawCall;
 
 /// A cube's shared-memory accumulator over one box, summing in the element it was opened with,
 /// read back at the element of the tile it was opened over.

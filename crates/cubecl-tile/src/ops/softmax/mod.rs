@@ -3,9 +3,7 @@
 
 pub(crate) mod accumulator;
 pub(crate) mod online;
-pub(crate) mod rescale;
 
 pub use online::{
     OnlineSoftmax, OnlineSoftmaxExpand, OnlineSoftmaxState, OnlineSoftmaxStateExpand,
 };
-pub use rescale::{Rescale, RescaleExpand};
