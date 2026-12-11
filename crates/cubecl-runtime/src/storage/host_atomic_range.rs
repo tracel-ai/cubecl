@@ -12,12 +12,26 @@ const WORD_BYTES: usize = core::mem::size_of::<AtomicU32>();
 ///
 /// The words are shared behind an [`Arc`]: the host stores through [`AtomicU32`], so a device
 /// reading them concurrently sees whole words, and the memory stays pinned while any clone or
-/// import lives.
+/// import lives. It is not built on `Bytes`, which hands out `&[u8]` while the host stores
+/// through atomics.
+///
+/// # Assumptions
+///
+/// - A kernel that spins on a word sees the exit value stored before the device is synchronized
+///   or dropped, since dropping the device waits for its work.
+/// - Kernels read the words only with `Atomic::load_at(SyncScope::System)`: a plain read may be
+///   hoisted or cached and never see a store.
+/// - No resource of an import outlives its device's service, as
+///   [`Client::import_host_memory`](crate::client::Client::import_host_memory) assumes.
 ///
 /// # Guarantees
 ///
 /// The memory is resident, zeroed on creation, starts at [`HOST_MEMORY_ALIGNMENT_BYTES`], and
 /// spans a whole number of [`HOST_MEMORY_ALIGNMENT_BYTES`] pages.
+///
+/// Only per-word visibility is promised: a host `Relaxed` store with a device relaxed system-scope
+/// load orders nothing across words, so a protocol that writes data and then raises a flag needs
+/// a `Release` store on the host and an acquire load on the device.
 ///
 /// # Examples
 ///
@@ -37,13 +51,20 @@ pub struct HostAtomicRange {
 impl HostAtomicRange {
     /// At least `words` zeroed words, rounded up to whole [`HOST_MEMORY_ALIGNMENT_BYTES`] pages.
     ///
+    /// # Assumptions
+    ///
+    /// `words`, in bytes and rounded up to whole pages, fits the largest allocation.
+    ///
     /// # Panics
     ///
-    /// When the size overflows the largest allocation.
+    /// When the size in bytes overflows `usize` or the largest allocation, which breaks the
+    /// Assumption.
     pub fn zeroed(words: usize) -> Self {
-        let bytes = (words * WORD_BYTES)
-            .max(1)
-            .next_multiple_of(HOST_MEMORY_ALIGNMENT_BYTES);
+        let bytes = words
+            .checked_mul(WORD_BYTES)
+            .map(|bytes| bytes.max(1))
+            .and_then(|bytes| bytes.checked_next_multiple_of(HOST_MEMORY_ALIGNMENT_BYTES))
+            .expect("the size in bytes rounded up to whole pages should fit a usize");
         let layout = Layout::from_size_align(bytes, HOST_MEMORY_ALIGNMENT_BYTES)
             .expect("the size should fit the largest allocation");
         // SAFETY: the layout has a non-zero size.
@@ -63,7 +84,7 @@ impl HostAtomicRange {
         unsafe { core::slice::from_raw_parts(self.allocation.ptr.as_ptr(), self.len()) }
     }
 
-    /// The number of words.
+    /// The number of words, at least a page's worth and so possibly more than `zeroed` was asked.
     pub fn len(&self) -> usize {
         self.allocation.layout.size() / WORD_BYTES
     }
@@ -108,32 +129,25 @@ mod tests {
     use core::sync::atomic::Ordering;
 
     #[test]
-    fn a_range_spans_whole_pages_from_an_aligned_start() {
+    fn a_range_rounds_up_to_whole_pages() {
+        let page_words = HOST_MEMORY_ALIGNMENT_BYTES / WORD_BYTES;
+        for (words, pages) in [(0, 1), (1, 1), (page_words, 1), (page_words + 1, 2)] {
+            let range = HostAtomicRange::zeroed(words);
+            assert_eq!(range.size_bytes(), pages * HOST_MEMORY_ALIGNMENT_BYTES);
+            assert_eq!(range.len(), pages * page_words);
+        }
+    }
+
+    #[test]
+    fn a_range_starts_page_aligned() {
         let range = HostAtomicRange::zeroed(1);
-        assert_eq!(range.size_bytes(), HOST_MEMORY_ALIGNMENT_BYTES);
-        assert_eq!(range.len(), HOST_MEMORY_ALIGNMENT_BYTES / WORD_BYTES);
         assert!((range.as_ptr() as usize).is_multiple_of(HOST_MEMORY_ALIGNMENT_BYTES));
     }
 
     #[test]
-    fn words_past_a_page_take_a_second_page() {
-        let words = HOST_MEMORY_ALIGNMENT_BYTES / WORD_BYTES;
-        assert_eq!(
-            HostAtomicRange::zeroed(words).size_bytes(),
-            HOST_MEMORY_ALIGNMENT_BYTES
-        );
-        assert_eq!(
-            HostAtomicRange::zeroed(words + 1).size_bytes(),
-            2 * HOST_MEMORY_ALIGNMENT_BYTES
-        );
-    }
-
-    #[test]
-    fn no_words_still_take_a_page() {
-        assert_eq!(
-            HostAtomicRange::zeroed(0).size_bytes(),
-            HOST_MEMORY_ALIGNMENT_BYTES
-        );
+    #[should_panic(expected = "should fit a usize")]
+    fn a_size_overflowing_usize_panics() {
+        HostAtomicRange::zeroed(usize::MAX);
     }
 
     #[test]

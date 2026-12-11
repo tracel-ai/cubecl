@@ -539,6 +539,19 @@ impl Client {
     /// Kernels read its words with a system-scope atomic load, `Atomic::load_at` at
     /// `SyncScope::System`.
     ///
+    /// # Assumptions
+    ///
+    /// - A kernel that spins on a word sees the exit value stored before the device is
+    ///   synchronized or dropped, since dropping the device waits for its work.
+    /// - Kernels read the words only with `Atomic::load_at(SyncScope::System)`: a plain read may
+    ///   be hoisted or cached and never see a store.
+    /// - No resource of the handle outlives its device's service, as
+    ///   [`import_host_memory`](Self::import_host_memory) assumes.
+    ///
+    /// Only per-word visibility is promised: a host `Relaxed` store with a device relaxed
+    /// system-scope load orders nothing across words, so a protocol that writes data and then
+    /// raises a flag needs a `Release` store on the host and an acquire load on the device.
+    ///
     /// # Guarantees
     ///
     /// As [`import_host_memory`](Self::import_host_memory), for the memory of `host`: it stays

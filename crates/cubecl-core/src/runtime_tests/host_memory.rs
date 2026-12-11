@@ -42,6 +42,11 @@ pub fn kernel_spin_on_word(flag: &[Atomic<u32>], spins: &mut [u32], cap: u32) {
     spins[0] = count;
 }
 
+#[cube(launch_unchecked)]
+pub fn kernel_store_to_word(flag: &[Atomic<u32>]) {
+    flag[0].store_at(1u32, SyncScope::System);
+}
+
 fn host_words(chunks: usize) -> Arc<Bytes> {
     let size = chunks * HOST_MEMORY_ALIGNMENT_BYTES;
     let mut memory = Bytes::zeroed_aligned(size, HOST_MEMORY_ALIGNMENT_BYTES).unwrap();
@@ -435,14 +440,12 @@ pub fn test_graph_sees_host_store_to_atomic_range(client: Client) {
     );
 }
 
-/// An atomic range is imported whole, from an address aligned to the page the runtime pins at.
-pub fn test_atomic_range_is_page_aligned(client: Client) {
+/// An imported atomic range is read-only on the device.
+pub fn test_atomic_range_is_not_mutable(client: Client) {
     if skips(&client) {
         return;
     }
-    let range = HostAtomicRange::zeroed(WORD_COUNT + 1);
-    assert!((range.as_ptr() as usize).is_multiple_of(HOST_MEMORY_ALIGNMENT_BYTES));
-    assert_eq!(range.size_bytes(), 2 * HOST_MEMORY_ALIGNMENT_BYTES);
+    let range = atomic_words();
     let handle = client.import_host_atomic_range(&range).unwrap();
     assert!(!handle.can_mut());
 }
@@ -473,6 +476,30 @@ pub fn test_kernel_output_to_atomic_range_fails(client: Client) {
     let ones = client.create_from_slice(&vec![0xff; WORD_COUNT * 4]);
     copy(&client, ones, output.clone());
     assert!(client.read_one(output).is_err());
+    assert!(
+        range
+            .words()
+            .iter()
+            .all(|word| word.load(Ordering::Relaxed) == 0)
+    );
+}
+
+/// A kernel that stores to an imported atomic range fails the handle without reaching the host.
+pub fn test_kernel_atomic_store_to_atomic_range_fails(client: Client) {
+    if skips(&client) {
+        return;
+    }
+    let range = atomic_words();
+    let handle = client.import_host_atomic_range(&range).unwrap();
+    unsafe {
+        kernel_store_to_word::launch_unchecked(
+            &client,
+            CubeCount::new_single(),
+            CubeDim::new_single(),
+            BufferArg::from_raw_parts(handle.clone(), WORD_COUNT),
+        )
+    };
+    assert!(client.read_one(handle).is_err());
     assert!(
         range
             .words()
@@ -564,9 +591,9 @@ macro_rules! testgen_host_memory {
             }
 
             #[$crate::runtime_tests::test_log::test]
-            fn test_atomic_range_is_page_aligned() {
+            fn test_atomic_range_is_not_mutable() {
                 let client = TestRuntime::client(&Default::default());
-                cubecl_core::runtime_tests::host_memory::test_atomic_range_is_page_aligned(client);
+                cubecl_core::runtime_tests::host_memory::test_atomic_range_is_not_mutable(client);
             }
 
             #[$crate::runtime_tests::test_log::test]
@@ -579,6 +606,12 @@ macro_rules! testgen_host_memory {
             fn test_kernel_output_to_atomic_range_fails() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::host_memory::test_kernel_output_to_atomic_range_fails(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_kernel_atomic_store_to_atomic_range_fails() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::host_memory::test_kernel_atomic_store_to_atomic_range_fails(client);
             }
 
             #[$crate::runtime_tests::test_log::test]
