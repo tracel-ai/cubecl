@@ -429,7 +429,7 @@ pub struct Derived {
 }
 
 /// What [`build_spec`](Arg::build_spec) settles for an operand with no tensor to bind.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Unbound {
     pub spec: TileSpec,
     /// Served width (values per line).

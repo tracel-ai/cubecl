@@ -18,8 +18,11 @@ pub use crate::operand::decline::{Decline, LhsVectorMisfit};
 pub use crate::spec::vectorization::{MaskedExtent, VectorRequirement, Vectorization};
 pub use arg::accumulate::{AccumulateArg, AccumulateArgLaunch};
 pub use arg::destination::{
-    Buffered, Destination, DestinationLaunch, OpenedDestination, OpenedDestinationExpand,
-    ServedDestination, ServedDestinationExpand, SinkLaunch, SinkLaunchVisitor, TmaStored,
+    Buffered, ChainedServed, ChainedTransform, Destination, DestinationLaunch, InputSlot,
+    MappedDestination, MappedOpenedDestination, MappedServedDestination, OpenedDestination,
+    OpenedDestinationExpand, OperandPort, OwnerContract, ServedDestination,
+    ServedDestinationExpand, SinkLaunch, SinkLaunchVisitor, TileLaunchReceiver, TileLaunchSpec,
+    TileLauncher, TileTransform, TileTransformLaunch, TmaStored,
 };
 pub use arg::last_arrival::LastArrival;
 pub use arg::output::{Output, OutputArgs};

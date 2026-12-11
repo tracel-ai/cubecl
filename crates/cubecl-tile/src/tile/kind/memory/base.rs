@@ -776,6 +776,28 @@ impl Memory {
         global::global(operand)
     }
 
+    /// A fresh unit-local tile over `space`, serving one value a line, using no shared memory.
+    pub fn local_owned<T: Numeric>(#[comptime] space: &Space) -> Tile {
+        stage::local_owned::<T>(space)
+    }
+
+    /// Whether this memory tile is backed by a writable buffer (as opposed to a read-only call or
+    /// read-only buffer).
+    pub fn is_writable_buffer(&self) -> comptime_type!(bool) {
+        self.store.is_writable_buffer()
+    }
+
+    /// Combine every cell of this window over `space` with `rhs` via `op`, executed by `holder`.
+    pub(crate) fn apply_procedural<T: Numeric>(
+        &mut self,
+        rhs: &Procedural,
+        #[comptime] space: &Space,
+        #[comptime] holder: ComputeScope,
+        #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+    ) {
+        slices::apply_procedural::<T>(self, rhs, space, holder, op)
+    }
+
     /// `self[i, s] = self[i, s] · scale + bias[i, s]` over this window over `space`, `dimension`
     /// its innermost.
     pub fn scale_add_along<E: Float>(
@@ -1372,6 +1394,16 @@ impl Store {
                 comptime!(PastEdge::Clamp)
             }
             Backing::ReadCall(_) => comptime!(PastEdge::Skip),
+        }
+    }
+
+    /// Whether these values sit in a writable buffer.
+    pub fn is_writable_buffer(&self) -> comptime_type!(bool) {
+        match &self.backing {
+            Backing::Buffer(_) => comptime!(true),
+            Backing::ReadBuffer(_) | Backing::WriteCall(_) | Backing::ReadCall(_) => {
+                comptime!(false)
+            }
         }
     }
 

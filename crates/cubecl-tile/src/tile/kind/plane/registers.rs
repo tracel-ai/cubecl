@@ -320,6 +320,40 @@ impl RegisterData {
 /// partials of one ([`assert_whole_cells`]).
 #[cube]
 impl RegisterData {
+    /// Combine every cell in registers with `rhs` via `op`, read at the cell of a tile over
+    /// `space` that the block holds.
+    pub(crate) fn apply_procedural<T: Numeric>(
+        &mut self,
+        rhs: &Procedural,
+        #[comptime] space: &Space,
+        #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+    ) {
+        register_line_width(self.vector_size);
+        let data = self.data.at_mut::<T>();
+        #[unroll]
+        for r in 0..self.mr {
+            #[unroll]
+            for n in 0..self.nr {
+                let at = self.line_index(r, n);
+                let mut line = data[at];
+                #[unroll]
+                for j in 0..self.vector_size {
+                    let column = self.column_index(n, j);
+                    let cell = rhs.value_at::<T>(r as u32, column as u32, space);
+                    line.insert(
+                        j,
+                        crate::tile::kind::procedural::kind::combine_procedural::<T>(
+                            line.extract(j),
+                            cell,
+                            op,
+                        ),
+                    );
+                }
+                data[at] = line;
+            }
+        }
+    }
+
     /// `self[i, s] = self[i, s] · scale + bias[i, s]` at every cell, the bias read at the cell of
     /// a tile over `space` that the block holds.
     pub fn scale_add_along<E: Float>(
@@ -552,15 +586,127 @@ impl RegisterData {
         let mem_write = comptime!(mem.access().write);
         let unit_share = comptime!(mem.unit_share());
         let monoid = comptime!(self.accumulation.monoid());
-        let mut sink = mem.matrix_mut::<Out, A>(0usize, comptime!(self.dimensions), space);
+        let a_val = A::value();
+        let mem_vec = mem.store().vector_size();
+        let scalar_sink = comptime!(mem_vec == 1 && a_val > 1);
 
-        // Split at comptime: a per-line `match` plus a unit guard breaks the CPU backend.
-        match comptime!(Drain::of(unit_share, mem_write)) {
-            Drain::EachUnit => self.drain_each_unit::<T, Out, A>(data, &mut sink),
-            Drain::UnitZero => self.drain_from_unit_zero::<T, Out, A>(data, &mut sink),
-            Drain::PlaneReduce => self.drain_plane_reduced::<T, Out, A>(data, &mut sink, monoid),
-            Drain::GroupReduce { unit_bits } => {
-                self.drain_group_reduced::<T, Out, A>(data, &mut sink, monoid, unit_bits)
+        if comptime!(scalar_sink) {
+            let mut sink =
+                mem.matrix_mut::<Out, Const<1>>(0usize, comptime!(self.dimensions), space);
+            match comptime!(Drain::of(unit_share, mem_write)) {
+                Drain::EachUnit => self.drain_each_unit_scalar::<T, Out, A>(data, &mut sink),
+                Drain::UnitZero => self.drain_from_unit_zero_scalar::<T, Out, A>(data, &mut sink),
+                Drain::PlaneReduce => {
+                    self.drain_plane_reduced_scalar::<T, Out, A>(data, &mut sink, monoid)
+                }
+                Drain::GroupReduce { unit_bits } => {
+                    self.drain_group_reduced_scalar::<T, Out, A>(data, &mut sink, monoid, unit_bits)
+                }
+            }
+        } else {
+            let mut sink = mem.matrix_mut::<Out, A>(0usize, comptime!(self.dimensions), space);
+
+            // Split at comptime: a per-line `match` plus a unit guard breaks the CPU backend.
+            match comptime!(Drain::of(unit_share, mem_write)) {
+                Drain::EachUnit => self.drain_each_unit::<T, Out, A>(data, &mut sink),
+                Drain::UnitZero => self.drain_from_unit_zero::<T, Out, A>(data, &mut sink),
+                Drain::PlaneReduce => {
+                    self.drain_plane_reduced::<T, Out, A>(data, &mut sink, monoid)
+                }
+                Drain::GroupReduce { unit_bits } => {
+                    self.drain_group_reduced::<T, Out, A>(data, &mut sink, monoid, unit_bits)
+                }
+            }
+        }
+    }
+
+    fn write_scalar_lanes<Out: Numeric, A: Size>(
+        sink: &mut MatrixViewMut<'_, Vector<Out, Const<1>>>,
+        #[comptime] row: usize,
+        #[comptime] line_col: usize,
+        cell: Vector<Out, A>,
+    ) {
+        let a_val = A::value();
+        #[unroll]
+        for j in 0..a_val {
+            let col = comptime!(line_col * a_val + j);
+            sink.write(
+                ((row as u32).runtime(), (col as u32).runtime()),
+                Vector::<Out, Const<1>>::new(cell.extract(j)),
+            );
+        }
+    }
+
+    fn drain_each_unit_scalar<T: Numeric, Out: Numeric, A: Size>(
+        &self,
+        data: &Array<Vector<T, RA>>,
+        sink: &mut MatrixViewMut<'_, Vector<Out, Const<1>>>,
+    ) {
+        #[unroll]
+        for i in 0..comptime!(self.mr) {
+            #[unroll]
+            for n in 0..comptime!(self.nr) {
+                let cell = self.drained::<T, Out, A>(data[self.line_index(i, n)]);
+                Self::write_scalar_lanes::<Out, A>(sink, i, n, cell);
+            }
+        }
+    }
+
+    fn drain_from_unit_zero_scalar<T: Numeric, Out: Numeric, A: Size>(
+        &self,
+        data: &Array<Vector<T, RA>>,
+        sink: &mut MatrixViewMut<'_, Vector<Out, Const<1>>>,
+    ) {
+        #[unroll]
+        for i in 0..comptime!(self.mr) {
+            #[unroll]
+            for n in 0..comptime!(self.nr) {
+                let cell = self.drained::<T, Out, A>(data[self.line_index(i, n)]);
+                if UNIT_POS_X == 0 {
+                    Self::write_scalar_lanes::<Out, A>(sink, i, n, cell);
+                }
+            }
+        }
+    }
+
+    fn drain_plane_reduced_scalar<T: Numeric, Out: Numeric, A: Size>(
+        &self,
+        data: &Array<Vector<T, RA>>,
+        sink: &mut MatrixViewMut<'_, Vector<Out, Const<1>>>,
+        #[comptime] monoid: Monoid,
+    ) {
+        #[unroll]
+        for i in 0..comptime!(self.mr) {
+            #[unroll]
+            for n in 0..comptime!(self.nr) {
+                let combined =
+                    UnitShare::Plane.reduce::<Vector<T, RA>>(data[self.line_index(i, n)], monoid);
+                let cell = self.drained::<T, Out, A>(combined);
+                if UNIT_POS_X == 0 {
+                    Self::write_scalar_lanes::<Out, A>(sink, i, n, cell);
+                }
+            }
+        }
+    }
+
+    fn drain_group_reduced_scalar<T: Numeric, Out: Numeric, A: Size>(
+        &self,
+        data: &Array<Vector<T, RA>>,
+        sink: &mut MatrixViewMut<'_, Vector<Out, Const<1>>>,
+        #[comptime] monoid: Monoid,
+        #[comptime] unit_bits: usize,
+    ) {
+        #[unroll]
+        for i in 0..comptime!(self.mr) {
+            #[unroll]
+            for n in 0..comptime!(self.nr) {
+                let combined = comptime!(UnitShare::Group { unit_bits })
+                    .reduce::<Vector<T, RA>>(data[self.line_index(i, n)], monoid);
+                let cell = self.drained::<T, Out, A>(combined);
+                let unit_in_group = UNIT_POS_X & comptime!(unit_bits as u32);
+                if unit_in_group == 0 {
+                    Self::write_scalar_lanes::<Out, A>(sink, i, n, cell);
+                }
             }
         }
     }

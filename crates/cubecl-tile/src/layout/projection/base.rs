@@ -527,8 +527,18 @@ impl Projection {
         self.dimensions.len()
     }
 
-    pub(crate) fn dimensions(&self) -> &[Dimension] {
+    /// Logical dimensions spanned by this projection, in coordinate order.
+    pub fn dimensions(&self) -> &[Dimension] {
         &self.dimensions
+    }
+
+    /// The logical dimension each physical axis maps to directly, in physical axis order, or
+    /// `None` when any physical axis is gathered, broadcast, or non-identity.
+    pub fn physical_dimensions(&self) -> Option<Vec<Dimension>> {
+        self.physical
+            .iter()
+            .map(|m| m.as_stated().identity_dimension())
+            .collect()
     }
 
     pub(crate) fn physical_axis(&self, pa: usize) -> &PhysicalAxisMap {
