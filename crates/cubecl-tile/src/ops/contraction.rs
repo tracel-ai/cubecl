@@ -1,10 +1,13 @@
 //! Where a contraction reads its operands: each operand's coordinate from the output's and the
 //! reduced dimensions', which matmul, `product` and `reduce` all resolve the same way.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
 
 /// What the output's coordinates handed to [`resolve_nd_coords`] count along the innermost
 /// dimension.

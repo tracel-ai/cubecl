@@ -1,10 +1,20 @@
 //! The general N-D gather nest, K-major with each operand read hoisted to its widest reuse scope.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
 use super::super::super::registers::{self, block_cell};
-use crate::*;
+use crate::algebra::semiring::Semiring;
+use crate::ops::line_position::LinePosition;
+use crate::ops::matmul::leaf::registers::RegisterBlock;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
 
 use super::base::{GatherProblem, LhsRole, LhsVectorDimension, RhsRole};
 use super::coords::{cell_read, step_coords};
@@ -136,7 +146,9 @@ fn box_in_bounds<T: Numeric, W: Size>(
     #[comptime] width: usize,
 ) -> bool {
     let rank = space.rank();
-    let extents = comptime!(crate::line_extents(space, width, 0, rank));
+    let extents = comptime!(crate::tile::kind::memory::view::projected::line_extents(
+        space, width, 0, rank
+    ));
 
     let mut near = CoordsDyn::new();
     let mut far = CoordsDyn::new();

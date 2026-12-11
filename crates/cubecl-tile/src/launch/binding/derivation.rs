@@ -7,12 +7,13 @@ use cubecl::prelude::CubeDim;
 use hashbrown::{Equivalent, HashMap};
 
 use super::base::{ArgData, Derived};
-use crate::{
-    BoundaryPolicy, Decline, Dimension, Geometry, Packing, Partitioning, Projection, Space,
-};
+use crate::operand::boundary::BoundaryPolicy;
+use crate::operand::decline::Decline;
+use crate::operand::packing::Packing;
+use crate::{Dimension, Geometry, Partitioning, Projection, Space};
 
 /// Every input [`Arg::realize`](super::Arg) derives an operand's spec and settled geometry from:
-/// the operand as labelled, its packing as read on the device, its buffer's stored tiling, and the
+/// the operand as labelled, its storage packing, its buffer's stored tiling, and the
 /// launch's partitioning, real extents and cube. The tensor's address is left out, since the
 /// derivation never reads it.
 ///
@@ -33,6 +34,7 @@ pub struct Derivation {
     partitioning: Partitioning,
     space: Space,
     cube_dim: CubeDim,
+    overhanging: Vec<Dimension>,
 }
 
 /// A [`Derivation`] borrowed from the operand being bound: what a lookup hashes and compares, so
@@ -50,20 +52,21 @@ pub struct DerivationView<'a> {
     partitioning: &'a Partitioning,
     space: &'a Space,
     cube_dim: CubeDim,
+    overhanging: &'a [Dimension],
 }
 
 /// Derivations kept at most; past it the map starts over. A process binds a bounded set of
 /// operands over a bounded set of launches, a prompt's lengths aside, which this bounds.
 const KEPT: usize = 4096;
 
-/// The derivations made so far, across every client: a derivation reads the device only through
-/// the packing, which its key holds as read.
+/// The derivations made so far, across every client: a derivation depends only on the operand's
+/// storage description and the launch's partitioning, space, cube dimensions, and overhangs.
 static KEPT_DERIVATIONS: LazyLock<Mutex<HashMap<Derivation, Result<Derived, Decline>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl Derivation {
-    /// The derivation `data` asks for, its packing read as `packing`.
-    pub fn view<'a>(data: &'a ArgData<'a>, packing: Packing) -> DerivationView<'a> {
+    /// The derivation `data` asks for.
+    pub fn view<'a>(data: &'a ArgData<'a>) -> DerivationView<'a> {
         DerivationView {
             geometry: &data.geometry,
             dimensions: data.dimensions,
@@ -71,11 +74,12 @@ impl Derivation {
             projection: &data.projection,
             width: data.vector_value_count,
             boundary: data.boundary,
-            packing,
+            packing: data.packing,
             in_stride_order: data.in_stride_order,
             partitioning: data.launch.partitioning(),
             space: data.launch.space(),
             cube_dim: data.launch.cube_dim(),
+            overhanging: data.launch.overhangs(),
         }
     }
 }
@@ -119,6 +123,7 @@ impl DerivationView<'_> {
             partitioning: self.partitioning.clone(),
             space: self.space.clone(),
             cube_dim: self.cube_dim,
+            overhanging: self.overhanging.to_vec(),
         }
     }
 }
@@ -136,5 +141,6 @@ impl Equivalent<Derivation> for DerivationView<'_> {
             && *self.partitioning == kept.partitioning
             && *self.space == kept.space
             && self.cube_dim == kept.cube_dim
+            && self.overhanging == kept.overhanging
     }
 }

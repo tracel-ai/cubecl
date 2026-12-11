@@ -1550,7 +1550,6 @@ dependencies = [
  "pliron",
  "rand 0.10.2",
  "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]

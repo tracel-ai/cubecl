@@ -15,7 +15,7 @@ use cubecl_std::tensor::{
     WriteOnly, WritesLines,
 };
 
-use crate::Held;
+use crate::tile::held::Held;
 
 /// Which type a [`Raw`] value is, at whatever element it holds.
 pub trait RawKind: 'static {
@@ -66,7 +66,7 @@ impl<K: RawKind> Raw<K> {
         intrinsic!(|scope| RawExpand {
             value: value.expand,
             held: T::elem_type(scope),
-            _kind: PhantomData,
+            _kind: PhantomData
         })
     }
 
@@ -103,6 +103,31 @@ impl Raw<Slice> {
     pub fn declared_bytes(&self) -> comptime_type!(usize) {
         intrinsic!(|scope| declared_bytes(scope, self.value.value(scope)))
     }
+}
+
+impl RawExpand<Slice> {
+    /// Static offset, length, declared array length, element vector size, and shared-memory
+    /// alignment of this slice, read directly from its IR representation.
+    pub fn slice_geometry(&self, scope: &Scope) -> SliceGeometry {
+        slice_geometry(scope, self.value)
+    }
+}
+
+/// Static slice offset, length, array extent, vector size, and shared-memory alignment read from a
+/// [`Raw<Slice>`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SliceGeometry {
+    /// Static slice start offset in lines, when constant at expansion.
+    pub offset_lines: Option<usize>,
+    /// Static slice length in lines, when constant at expansion.
+    pub length_lines: Option<usize>,
+    /// Declared length of the backing array in lines, when statically sized.
+    pub array_lines: Option<usize>,
+    /// Vector width of each line in the backing pointer type, when statically typed.
+    pub vector_width_values: Option<usize>,
+    /// Declared byte alignment of the backing shared-memory allocation, when backed by one with
+    /// zero pointer offset.
+    pub alignment_bytes: Option<usize>,
 }
 
 impl<K: RawKind> RawExpand<K> {
@@ -149,7 +174,7 @@ impl<IO: RenamedIo> RawCall<IO> {
     pub fn of<T: Numeric>(call: ErasedTensor<T, IO>) -> RawCall<IO> {
         intrinsic!(|scope| RawCallExpand {
             call: IO::renamed(call),
-            held: T::elem_type(scope),
+            held: T::elem_type(scope)
         })
     }
 
@@ -333,6 +358,216 @@ fn declared_bytes(scope: &Scope, slice: cubecl::ir::pliron::value::Value) -> usi
         .expect("Raw::declared_bytes: a shared list's length is fixed where it is declared")
 }
 
+/// Static offset, length, backing array length, vector size, and shared-memory byte alignment of
+/// `value`.
+///
+/// Inspects the slice's defining IR directly without emitting any new IR operations.
+fn slice_geometry(scope: &Scope, value: ExpandValue) -> SliceGeometry {
+    use cubecl::ir::{
+        SliceMetadata,
+        dialect::{OperationPtrExt, vector::CompositeConstructOp},
+        interfaces::TypedExt,
+        pliron::r#type::Typed,
+        types::{ArrayType, PointerType},
+    };
+
+    let empty = SliceGeometry {
+        offset_lines: None,
+        length_lines: None,
+        array_lines: None,
+        vector_width_values: None,
+        alignment_bytes: None,
+    };
+    let ExpandValue::Value(slice_val) = value else {
+        return empty;
+    };
+    let ctx = scope.ctx();
+    let Some(construct) = slice_val
+        .defining_op()
+        .filter(|op| op.as_op::<CompositeConstructOp>(ctx).is_some())
+    else {
+        return empty;
+    };
+
+    let list = construct.operand(ctx, SliceMetadata::LIST);
+    let offset_lines = eval_const_usize(ctx, construct.operand(ctx, SliceMetadata::OFFSET));
+    let length_lines = eval_const_usize(ctx, construct.operand(ctx, SliceMetadata::LENGTH));
+    let vector_width_values = list.try_get_vector_size(ctx);
+
+    let array_lines = list
+        .get_type(ctx)
+        .deref(ctx)
+        .downcast_ref::<PointerType>()
+        .and_then(|ptr| {
+            ptr.inner
+                .deref(ctx)
+                .downcast_ref::<ArrayType>()
+                .map(|arr| arr.length)
+        });
+
+    let alignment_bytes = shared_base_alignment(ctx, list);
+
+    SliceGeometry {
+        offset_lines,
+        length_lines,
+        array_lines,
+        vector_width_values,
+        alignment_bytes,
+    }
+}
+
+/// Declared byte alignment of a shared-memory allocation reachable from `ptr` through zero-offset
+/// pointer-preserving operations only (`ReinterpretCastOp`, `CopyOp`, `CompositeExtractOp` from
+/// `CompositeConstructOp`).
+fn shared_base_alignment(
+    ctx: &cubecl::ir::pliron::context::Context,
+    mut ptr: cubecl::ir::pliron::value::Value,
+) -> Option<usize> {
+    use cubecl::ir::{
+        AddressSpace, dialect::memory::DeclareVariableOp, pliron::operation::Operation,
+    };
+
+    loop {
+        let op = ptr.defining_op()?;
+        let op_dyn = Operation::get_op_dyn(op, ctx);
+        if let Some(declare) = op_dyn.downcast_ref::<DeclareVariableOp>() {
+            return (declare.addr_space(ctx).0 == AddressSpace::Shared)
+                .then(|| declare.alignment(ctx).0);
+        }
+        ptr = zero_offset_source_ptr(ctx, &*op_dyn)?;
+    }
+}
+
+/// Immediate zero-offset pointer source of `op_dyn`, or `None` for any offset-bearing or unknown
+/// operation.
+fn zero_offset_source_ptr(
+    ctx: &cubecl::ir::pliron::context::Context,
+    op_dyn: &dyn cubecl::ir::pliron::op::Op,
+) -> Option<cubecl::ir::pliron::value::Value> {
+    use cubecl::ir::dialect::{
+        OperationPtrExt,
+        general::{CopyOp, ReinterpretCastOp},
+        vector::{CompositeConstructOp, CompositeExtractOp},
+    };
+
+    op_dyn
+        .downcast_ref::<ReinterpretCastOp>()
+        .map(|cast| cast.input(ctx))
+        .or_else(|| op_dyn.downcast_ref::<CopyOp>().map(|copy| copy.value(ctx)))
+        .or_else(|| {
+            let extract = op_dyn.downcast_ref::<CompositeExtractOp>()?;
+            let aggregate = extract
+                .composite(ctx)
+                .defining_op()
+                .filter(|def| def.as_op::<CompositeConstructOp>(ctx).is_some())?;
+            aggregate.operands(ctx).get(extract.index(ctx).0).copied()
+        })
+}
+
+/// Evaluates an IR index/integer value to a constant `usize` across slice extracts and arithmetic.
+fn eval_const_usize(
+    ctx: &cubecl::ir::pliron::context::Context,
+    value: cubecl::ir::pliron::value::Value,
+) -> Option<usize> {
+    use cubecl::ir::{
+        dialect::{
+            OperationPtrExt,
+            vector::{CompositeConstructOp, CompositeExtractOp},
+        },
+        pliron::{builtin::ops::ConstantOp, operation::Operation},
+    };
+
+    let op = value.defining_op()?;
+    let op_dyn = Operation::get_op_dyn(op, ctx);
+    op_dyn
+        .downcast_ref::<ConstantOp>()
+        .and_then(|c| constant_op_usize(ctx, c))
+        .or_else(|| {
+            let extract = op_dyn.downcast_ref::<CompositeExtractOp>()?;
+            let aggregate = extract
+                .composite(ctx)
+                .defining_op()
+                .filter(|def| def.as_op::<CompositeConstructOp>(ctx).is_some())?;
+            let field = aggregate.operands(ctx).get(extract.index(ctx).0).copied()?;
+            eval_const_usize(ctx, field)
+        })
+        .or_else(|| eval_binary_usize(ctx, op, &*op_dyn))
+}
+
+/// Extracts a `usize` from a [`ConstantOp`] holding an `IndexAttr` or unsigned `IntegerAttr`.
+fn constant_op_usize(
+    ctx: &cubecl::ir::pliron::context::Context,
+    constant: &cubecl::ir::pliron::builtin::ops::ConstantOp,
+) -> Option<usize> {
+    use cubecl::ir::{
+        attributes::IndexAttr,
+        pliron::{attribute::Attribute, builtin::attributes::IntegerAttr},
+    };
+
+    let attr = constant.get_value(ctx);
+    let attr_ref: &dyn Attribute = &*attr;
+    attr_ref
+        .downcast_ref::<IndexAttr>()
+        .map(|a| a.0)
+        .or_else(|| {
+            attr_ref.downcast_ref::<IntegerAttr>().and_then(|a| {
+                (!a.get_type().deref(ctx).is_signed())
+                    .then(|| usize::try_from(a.value().to_u64()).ok())
+                    .flatten()
+            })
+        })
+}
+
+/// Bit width of an unsigned IR result type (`IndexType` or unsigned `IntegerType`), or `None` for
+/// signed or non-integer types.
+fn unsigned_result_bits(
+    ctx: &cubecl::ir::pliron::context::Context,
+    op: cubecl::ir::pliron::context::Ptr<cubecl::ir::pliron::operation::Operation>,
+) -> Option<u32> {
+    use cubecl::ir::{
+        pliron::{builtin::types::IntegerType, r#type::Typed},
+        types::scalar::IndexType,
+    };
+
+    let ty = op.deref(ctx).get_result(0).get_type(ctx);
+    let ty_ref = ty.deref(ctx);
+    ty_ref
+        .downcast_ref::<IndexType>()
+        .map(|_| usize::BITS)
+        .or_else(|| {
+            ty_ref
+                .downcast_ref::<IntegerType>()
+                .filter(|it| !it.is_signed())
+                .map(|it| it.width())
+        })
+}
+
+/// Evaluates an unsigned integer binary arithmetic op (`IAddOp`, `ISubOp`, `IMulOp`, `UDivOp`) to
+/// a `usize`, declining any overflow past the IR result's bit width.
+fn eval_binary_usize(
+    ctx: &cubecl::ir::pliron::context::Context,
+    op: cubecl::ir::pliron::context::Ptr<cubecl::ir::pliron::operation::Operation>,
+    op_dyn: &dyn cubecl::ir::pliron::op::Op,
+) -> Option<usize> {
+    use cubecl::ir::dialect::{
+        OperationPtrExt,
+        math::{IAddOp, IMulOp, ISubOp, UDivOp},
+    };
+
+    let bits = unsigned_result_bits(ctx, op)?;
+    let combine: fn(usize, usize) -> Option<usize> = op_dyn
+        .is::<IAddOp>()
+        .then_some(usize::checked_add as fn(usize, usize) -> Option<usize>)
+        .or_else(|| op_dyn.is::<ISubOp>().then_some(usize::checked_sub))
+        .or_else(|| op_dyn.is::<IMulOp>().then_some(usize::checked_mul))
+        .or_else(|| op_dyn.is::<UDivOp>().then_some(usize::checked_div))?;
+    let lhs = eval_const_usize(ctx, op.operand(ctx, 0))?;
+    let rhs = eval_const_usize(ctx, op.operand(ctx, 1))?;
+    let res = combine(lhs, rhs)?;
+    let fits = bits >= usize::BITS || res < (1usize << bits);
+    fits.then_some(res)
+}
+
 #[cfg(test)]
 mod tests {
     use half::f16;
@@ -402,5 +637,96 @@ mod tests {
         let scope = test_scope();
         let read = RawCall::<ReadOnly>::__expand_of::<f16>(&scope, ErasedTensorExpand::new(Unread));
         let _ = read.__expand_call_method::<f32>(&scope);
+    }
+
+    #[cube]
+    fn aligned_shared_raw(#[comptime] len: usize, #[comptime] align: usize) -> Raw<Slice> {
+        let smem = Shared::<[f16]>::new_aligned_slice(len, align);
+        Raw::<Slice>::of::<f16>(unsafe { smem.inner_ref().as_boxed_unchecked() })
+    }
+
+    #[cube]
+    fn sub_sliced_shared_raw(#[comptime] len: usize, start: usize) -> Raw<Slice> {
+        let smem = Shared::<[f16]>::new_aligned_slice(len, 128usize);
+        let sub = smem.slice(start, len);
+        Raw::<Slice>::of::<f16>(unsafe { sub.as_boxed_unchecked() })
+    }
+
+    #[cube]
+    fn sub_sliced_dynamic_shared_raw(#[comptime] len: usize) -> Raw<Slice> {
+        let smem = Shared::<[f16]>::new_aligned_slice(len, 128usize);
+        let sub = smem.slice(UNIT_POS as usize, len);
+        Raw::<Slice>::of::<f16>(unsafe { sub.as_boxed_unchecked() })
+    }
+
+    #[test]
+    fn slice_geometry_reads_declared_shared_array_and_alignment() {
+        let scope = test_scope();
+        let raw = aligned_shared_raw::expand(&scope, 32, 128);
+        assert_eq!(
+            raw.slice_geometry(&scope),
+            SliceGeometry {
+                offset_lines: Some(0),
+                length_lines: Some(32),
+                array_lines: Some(32),
+                vector_width_values: Some(1),
+                alignment_bytes: Some(128),
+            }
+        );
+    }
+
+    #[test]
+    fn slice_geometry_folds_constant_subslice_offset_and_length() {
+        let scope = test_scope();
+        let raw = sub_sliced_shared_raw::expand(&scope, 32, 8usize.into());
+        assert_eq!(
+            raw.slice_geometry(&scope),
+            SliceGeometry {
+                offset_lines: Some(8),
+                length_lines: Some(24),
+                array_lines: Some(32),
+                vector_width_values: Some(1),
+                alignment_bytes: Some(128),
+            }
+        );
+    }
+
+    #[test]
+    fn slice_geometry_returns_none_for_runtime_subslice_offset() {
+        let scope = test_scope();
+        let raw = sub_sliced_dynamic_shared_raw::expand(&scope, 32);
+        assert_eq!(
+            raw.slice_geometry(&scope),
+            SliceGeometry {
+                offset_lines: None,
+                length_lines: None,
+                array_lines: Some(32),
+                vector_width_values: Some(1),
+                alignment_bytes: Some(128),
+            }
+        );
+    }
+
+    #[test]
+    fn slice_geometry_returns_none_for_non_slice_constant_value() {
+        let scope = test_scope();
+        let empty = slice_geometry(&scope, 0usize.into_expand(&scope).expand);
+        assert_eq!(
+            empty,
+            SliceGeometry {
+                offset_lines: None,
+                length_lines: None,
+                array_lines: None,
+                vector_width_values: None,
+                alignment_bytes: None,
+            }
+        );
+    }
+
+    #[test]
+    fn eval_const_usize_rejects_negative_signed_constant() {
+        let scope = test_scope();
+        let neg = (-4i32).into_expand(&scope).read_value(&scope);
+        assert_eq!(eval_const_usize(scope.ctx(), neg), None);
     }
 }

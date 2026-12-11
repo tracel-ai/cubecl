@@ -1,6 +1,6 @@
 //! The order the cube level hands its boxes to the grid ([`CubeOrder`]).
 
-use crate::{Integer, IntegerExpand};
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::Coords2d;
 

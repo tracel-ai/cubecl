@@ -1,10 +1,14 @@
 //! Addressing the bytes: [`Window`] and [`SourceWindow`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 use cubecl_std::tensor::layout::{CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::operand::boundary::Boundary;
+use crate::space::base::MAX_RANK;
+use crate::space::coords::Coords;
 
 /// The layout [`Tile::at`] applies: shift every axis to `origin` and crop it to `extent`.
 #[derive(CubeType, Clone)]
@@ -93,6 +97,29 @@ impl Window {
         valid
     }
 
+    /// This window without axis `position`: its origin, extent, bound and boundary there dropped,
+    /// the other axes in order. What a window reads once that axis is held at one index folded
+    /// into its buffer's base ([`Memory::restricted`]).
+    ///
+    /// # Assumptions
+    ///
+    /// - `position` is one of the window's axes, and its bound states one extent per axis.
+    /// - Nothing along that axis is masked or clamped: its bound and boundary go with it, so a
+    ///   cell past its edge there is read and written as any other.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the first Assumption is broken.
+    pub fn without_axis(&self, #[comptime] position: usize) -> Window {
+        Window {
+            origin: self.origin.without_at(position),
+            extent: self.extent.without_at(position),
+            bound: self.bound.without_at(position),
+            signed: comptime!(self.signed),
+            boundaries: comptime!(boundaries_without(&self.boundaries, position)),
+        }
+    }
+
     /// This window under `guard`: [`Guard::Proved`] drops clamping and [`Boundary`] modes.
     pub fn with_guard(self, #[comptime] guard: Guard) -> Window {
         Window {
@@ -160,6 +187,19 @@ impl Window {
         // Both arms evaluate: a zero-extent axis's wrapped `bound - 1` is discarded.
         select(bound == 0u32, 0u32, edge)
     }
+}
+
+/// `boundaries` without the one of axis `position`; none stated stays none.
+fn boundaries_without(
+    boundaries: &SmallVec<[Option<Boundary>; MAX_RANK]>,
+    position: usize,
+) -> SmallVec<[Option<Boundary>; MAX_RANK]> {
+    boundaries
+        .iter()
+        .enumerate()
+        .filter(|&(axis, _)| axis != position)
+        .map(|(_, &boundary)| boundary)
+        .collect()
 }
 
 /// Where a gathered stage sits inside the buffer it was filled from; invariant under

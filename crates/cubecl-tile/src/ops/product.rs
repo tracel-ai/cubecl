@@ -1,12 +1,18 @@
 //! `dst.product(&a, &b)`: the elementwise product of two tiles, each broadcasting over the
 //! dimensions it omits.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::view::projected::line_extents;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{CoordsDyn, Layout, LayoutExpand};
 
+use crate::layout::projection::walk_units::WalkUnits;
 use crate::ops::contraction::{AccCoords, resolve_nd_coords};
-use crate::*;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::tile::base::Tile;
 
 #[cube]
 pub fn product(this: &mut Tile, a: &Tile, b: &Tile) {

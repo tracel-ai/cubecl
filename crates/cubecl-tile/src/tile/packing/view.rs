@@ -16,19 +16,24 @@ use cubecl::quant::scheme::QuantValue;
 use cubecl::{e2m1x2, e4m3, e5m2};
 use cubecl_std::quant::fp4::{e2m1_packed_bits_to_float, float_to_e2m1_bits};
 
-use crate::{Field, FieldDecode, Packing};
+use crate::operand::packing::{Field, Packing};
+use crate::tile::packing::decoder::{
+    DecodeFacts, FieldDecode, PackingDecode, field_decode, packing_decode,
+};
 use cubecl::prelude::*;
 use cubecl_std::tensor::{
     View, ViewExpand, ViewOperations, ViewOperationsExpand, layout::Coordinates,
 };
 
-/// Unpack one line of `NQ` stored words into its `NF` values, fields from each word's low bits.
-#[cube(harness)]
-pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
+/// Unpack one line of `NQ` stored words into its `NF` values, fields from each word's low bits,
+/// using the lowering decode `decode`.
+#[cube]
+pub fn unpack_line_as<F: Numeric, NQ: Size, NF: Size>(
     words: Vector<u32, NQ>,
     #[comptime] field: Field,
+    #[comptime] decode: FieldDecode,
 ) -> Vector<F, NF> {
-    match field.decode() {
+    match decode {
         FieldDecode::SignExtended => unpack_int_line::<F, NQ, NF>(words, field),
         FieldDecode::Unsigned => unpack_index_line::<F, NQ, NF>(words, field),
         FieldDecode::Reinterpreted => unpack_fp4_line::<F, NQ, NF>(words),
@@ -49,22 +54,47 @@ pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
     }
 }
 
-/// The `NF` values starting at `offset` of one stored line, read as `packing` lays them.
+/// Unpack one line of `NQ` stored words into its `NF` values, fields from each word's low bits,
+/// decoded as the device the kernel expands for reads `field`.
+#[cube(harness)]
+pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
+    words: Vector<u32, NQ>,
+    #[comptime] field: Field,
+) -> Vector<F, NF> {
+    let decode = field_decode(field, false);
+    unpack_line_as::<F, NQ, NF>(words, field, decode)
+}
+
+/// The `NF` values starting at `offset` of one stored line, read under lowering decode `decode`.
+#[cube]
+pub fn values_at_decoded<F: Numeric, I: Numeric, WP: Size, NF: Size>(
+    line: Vector<I, WP>,
+    #[comptime] offset: usize,
+    #[comptime] decode: PackingDecode,
+) -> Vector<F, NF> {
+    let nf = NF::value();
+    let wp = WP::value();
+    match decode {
+        PackingDecode::AsStored if comptime!(offset == 0 && wp == nf) => {
+            Vector::<F, NF>::cast_from(line)
+        }
+        PackingDecode::AsStored => stored_values_at::<F, I, WP, NF>(line, offset),
+        PackingDecode::Packed { field, decode } => {
+            packed_values_at::<F, I, WP, NF>(line, offset, field, decode)
+        }
+    }
+}
+
+/// The `NF` values starting at `offset` of one stored line, read as `packing` lays them on the
+/// device the kernel expands for.
 #[cube(harness)]
 pub fn values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     #[comptime] offset: usize,
     #[comptime] packing: Packing,
 ) -> Vector<F, NF> {
-    let nf = NF::value();
-    let wp = WP::value();
-    match packing {
-        Packing::Plain | Packing::Words { .. } if comptime!(offset == 0 && wp == nf) => {
-            Vector::<F, NF>::cast_from(line)
-        }
-        Packing::Plain | Packing::Words { .. } => stored_values_at::<F, I, WP, NF>(line, offset),
-        Packing::Packed { field } => packed_values_at::<F, I, WP, NF>(line, offset, field),
-    }
+    let decode = packing_decode(packing, false);
+    values_at_decoded::<F, I, WP, NF>(line, offset, decode)
 }
 
 /// [`values_at`] of a line storing its values as they are, cast one by one.
@@ -82,12 +112,13 @@ fn stored_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     out
 }
 
-/// [`values_at`] of a line packing its values into words as `field`.
+/// [`values_at_decoded`] of a line packing its values into words as `field`.
 #[cube]
 fn packed_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     #[comptime] offset: usize,
     #[comptime] field: Field,
+    #[comptime] decode: FieldDecode,
 ) -> Vector<F, NF> {
     let nf = NF::value();
     let wp = WP::value();
@@ -101,7 +132,7 @@ fn packed_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     for w in 0..nq {
         words.insert(w, u32::cast_from(line.extract(first + w)) >> shift);
     }
-    unpack_line::<F, NQ, NF>(words, field)
+    unpack_line_as::<F, NQ, NF>(words, field, decode)
 }
 
 /// Asserts that `nf` packed fields starting at `offset` in a `words`-word line of `per_word`
@@ -216,20 +247,32 @@ fn packed_placed_at<I: Numeric, WP: Size, NF: Size>(
 /// Each of `values` as the code `field` stores it, in the low bits: what [`pack_line`] packs.
 #[cube(harness)]
 fn codes_of<NF: Size>(values: Vector<f32, NF>, #[comptime] field: Field) -> Vector<u32, NF> {
-    match field.decode() {
+    match field {
         // Two's complement; the field keeps the low bits.
-        FieldDecode::SignExtended => {
-            Vector::<u32, NF>::reinterpret(Vector::<i32, NF>::cast_from(values))
+        Field::Quant(
+            QuantValue::Q8F
+            | QuantValue::Q8S
+            | QuantValue::Q4F
+            | QuantValue::Q4S
+            | QuantValue::Q2F
+            | QuantValue::Q2S,
+        ) => Vector::<u32, NF>::reinterpret(Vector::<i32, NF>::cast_from(values)),
+        Field::Index { .. }
+        | Field::Quant(QuantValue::Index8 | QuantValue::Index4 | QuantValue::Index2) => {
+            Vector::<u32, NF>::cast_from(values)
         }
-        FieldDecode::Unsigned => Vector::<u32, NF>::cast_from(values),
-        FieldDecode::Reinterpreted | FieldDecode::Converted | FieldDecode::Placed { .. } => {
-            float_to_e2m1_bits::<f32, NF>(values)
+        Field::Quant(QuantValue::E2M1) => float_to_e2m1_bits::<f32, NF>(values),
+        Field::Fp8(Fp8Format::UE8M0) => f32_to_ue8m0_bits::<NF>(values),
+        Field::Quant(QuantValue::E4M3) | Field::Fp8(Fp8Format::E4M3) => {
+            f32_to_fp8_bits::<NF>(values, comptime!(Fp8Format::E4M3))
         }
-        FieldDecode::Byte(Fp8Format::UE8M0) => f32_to_ue8m0_bits::<NF>(values),
-        FieldDecode::Byte(format)
-        | FieldDecode::PlacedByte { format, .. }
-        | FieldDecode::ConvertedByte(format) => f32_to_fp8_bits::<NF>(values, format),
-        FieldDecode::Bits(kind) => float_codes_of::<NF>(values, kind),
+        Field::Quant(QuantValue::E5M2) | Field::Fp8(Fp8Format::E5M2) => {
+            f32_to_fp8_bits::<NF>(values, comptime!(Fp8Format::E5M2))
+        }
+        Field::Float(kind) => float_codes_of::<NF>(values, kind),
+        Field::Quant(QuantValue::F32) => float_codes_of::<NF>(values, comptime!(FloatKind::F32)),
+        Field::Quant(QuantValue::F16) => float_codes_of::<NF>(values, comptime!(FloatKind::F16)),
+        Field::Quant(QuantValue::BF16) => float_codes_of::<NF>(values, comptime!(FloatKind::BF16)),
     }
 }
 
@@ -568,15 +611,22 @@ pub struct PackedView<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'stat
     #[cube(comptime)]
     field: Field,
     #[cube(comptime)]
+    placed: bool,
+    #[cube(comptime)]
     _ty: PhantomData<(F, NF)>,
 }
 
 #[cube]
 impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a, NQ, F, NF, C> {
-    pub fn new(words: View<'a, Vector<u32, NQ>, C>, #[comptime] field: Field) -> Self {
+    pub fn new(
+        words: View<'a, Vector<u32, NQ>, C>,
+        #[comptime] field: Field,
+        #[comptime] placed: bool,
+    ) -> Self {
         PackedView::<'a, NQ, F, NF, C> {
             words,
             field,
+            placed,
             _ty: PhantomData,
         }
     }
@@ -608,7 +658,8 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
         scope: &Scope,
         words: NativeExpand<Vector<u32, NQ>>,
     ) -> NativeExpand<Vector<F, NF>> {
-        unpack_line::expand::<F, NQ, NF>(scope, words, self.field)
+        let decode = DecodeFacts::of_scope(scope).decode(self.field, self.placed);
+        unpack_line_as::expand::<F, NQ, NF>(scope, words, self.field, decode)
     }
 }
 

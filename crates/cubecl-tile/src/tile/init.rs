@@ -1,8 +1,12 @@
 //! A [`Tile`]'s values set to zero, or to an identity, before a sum.
 
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::algebra::monoid::Monoid;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
 
 #[cube]
 pub fn zero(this: &mut Tile) {

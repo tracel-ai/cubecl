@@ -1,12 +1,17 @@
 //! The promoted accumulator form of the register nest: the `mr × nr` block is the accumulator,
 //! kept in `T` across calls and drained once.
 
+use crate::tile::kind::plane::registers::{RA, assert_whole_cells, register_line_width};
 use cubecl::prelude::*;
 
 use super::registers::{self, block_cell};
 use super::scale::Side;
 use crate::ops::matmul::base::contracted_matrix;
-use crate::*;
+use crate::ops::matmul::leaf::registers::RegisterBlock;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::plane::registers::RegisterData;
 
 /// [`RegisterData::mma`]: `this += lhs · rhs` over the block.
 #[cube]

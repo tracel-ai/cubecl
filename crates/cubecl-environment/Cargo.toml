@@ -37,6 +37,8 @@ persistence = [
 # `persistence`. Kept so that manifests naming it still build.
 rusqlite = ["persistence"]
 default = ["std"]
+# Use the standard library clock independently of the other std features.
+std-time = []
 std = [
     "rand/std",
     "rand/thread_rng",
@@ -146,15 +148,15 @@ web-sys = { workspace = true, optional = true, features = [
     "FileSystemSyncAccessHandle",
 ] }
 
-# Default dependency for all targets
-[target.'cfg(not(target_os = "none"))'.dependencies]
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 web-time = { workspace = true }
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
 # What a build stamp is read from and hashed with: an embedded target has no
 # executable to identify.
 buildid = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 
-# Only for true no_std / embedded targets
 [target.'cfg(target_os = "none")'.dependencies]
 embassy-time = { workspace = true }
 

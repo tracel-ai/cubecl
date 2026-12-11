@@ -151,6 +151,7 @@ fn a_handle_from_another_runtime_on_the_same_device_id_is_refused() {
 #[test_log::test]
 #[serial_test::parallel]
 #[should_panic(expected = "was used on")]
+#[serial_test::parallel]
 fn writing_through_a_foreign_handle_panics() {
     let client = test_client(&DummyDevice);
     let handle = handle_of(ServiceId::of::<()>(DeviceId::new(0, 0)));
@@ -163,6 +164,7 @@ fn writing_through_a_foreign_handle_panics() {
 #[test_log::test]
 #[serial_test::parallel]
 #[should_panic(expected = "was used on")]
+#[serial_test::parallel]
 fn transferring_a_foreign_handle_to_another_client_panics() {
     let mut client = test_client(&DummyDevice);
     let destination = client.clone();
@@ -204,6 +206,7 @@ fn a_refused_send_fails_the_read_of_what_its_peer_received() {
 #[test_log::test]
 #[serial_test::parallel]
 #[should_panic(expected = "no transport between its devices")]
+#[serial_test::parallel]
 fn a_transfer_without_a_device_transport_panics_on_the_caller() {
     let mut source = test_client(&DummyDevice);
     let destination = Client::load::<DummyServer>(DeviceId::new(0, 1));
@@ -2838,6 +2841,7 @@ fn profile_returns_ok_on_success() {
 #[test_log::test]
 #[serial_test::parallel]
 #[cfg(feature = "std")]
+#[serial_test::parallel]
 fn exclusive_stays_recoverable_on_task_panic() {
     use cubecl_server::server::ServerError;
 
@@ -2950,12 +2954,14 @@ fn autotune_patience_stops_measuring_the_group() {
     let patience = |min_measured| Patience {
         min_measured_count: min_measured,
         max_miss_count: 0,
+        wait_for_priority_drop: false,
     };
     let slow = match adaptive() {
         true => vec![0, 1, 2],
         false => vec![4, 5, 6],
     };
 
+    #[allow(unused)]
     let (written, calls) = tune_ranked(
         &TUNER,
         patience(1),
@@ -2995,6 +3001,7 @@ fn autotune_patience_counts_misses_in_a_row_and_not_failures() {
     let patience = Patience {
         min_measured_count: 1,
         max_miss_count: 2,
+        wait_for_priority_drop: false,
     };
     let candidates = vec![
         (Add, Ranked),
@@ -3004,6 +3011,7 @@ fn autotune_patience_counts_misses_in_a_row_and_not_failures() {
         (Add, Ranked),
     ];
 
+    #[allow(unused)]
     let (written, calls) = tune_ranked(&TUNER, patience, candidates);
 
     assert_eq!(written, vec![4, 5, 6]);
@@ -3035,6 +3043,7 @@ fn autotune_patience_measures_the_skipped_when_the_measured_fail() {
     let patience = Patience {
         min_measured_count: 1,
         max_miss_count: 0,
+        wait_for_priority_drop: false,
     };
     // A warmup and a sample in the first pass, then it fails in the first round.
     let candidates = vec![(FailsAfter(2), Ranked), (Add, Ranked)];
@@ -3521,6 +3530,7 @@ fn gather_ranked_key(
     let patience = Patience {
         min_measured_count: count,
         max_miss_count: count,
+        wait_for_priority_drop: false,
     };
 
     let client = test_client(&DummyDevice);
@@ -4118,6 +4128,7 @@ fn a_key_reached_while_candidates_compile_together_is_not_tuned_there() {
     OUTER.execute(&"nested-outer".to_string(), &client, set, handles);
 
     let runs = RUNS.lock().unwrap().clone();
+    #[cfg(not(feature = "autotune-checks"))]
     let first_pass: Vec<_> = runs
         .iter()
         .skip(1)

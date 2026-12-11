@@ -156,6 +156,28 @@ impl<K: StoreKey, V: StoreValue> Store<K, V> {
         self.persister.namespace()
     }
 
+    /// The value stored for `key` under `namespace` in `bundle`, decoded as `V`, or `None` when
+    /// absent or unreadable.
+    ///
+    /// # Assumptions
+    ///
+    /// - Keys serialize: see [`StoreKey`].
+    ///
+    /// # Guarantees
+    ///
+    /// - Reads `bundle` directly without activating or modifying any environment.
+    ///
+    /// # Panics
+    ///
+    /// When the key fails to serialize, which breaks the Assumption above.
+    pub fn get_from_bundle(
+        bundle: &dyn crate::bundle::Bundle,
+        namespace: &Namespace,
+        key: &K,
+    ) -> Option<V> {
+        bundle_entry(bundle, namespace, key)
+    }
+
     /// Fetch an item from memory.
     ///
     /// Never touches the keeper: on an eager store the map is complete, so a miss is a
@@ -813,6 +835,16 @@ impl<V> WriteOutcome<V> {
 #[cfg(all(test, native_cache, not(miri)))]
 mod medium_tests;
 
+/// Reads and decodes one entry of `namespace` from `bundle`.
+fn bundle_entry<K: StoreKey, V: StoreValue>(
+    bundle: &dyn crate::bundle::Bundle,
+    namespace: &Namespace,
+    key: &K,
+) -> Option<V> {
+    let bytes = bundle.get(namespace.as_str(), &encode(key))?;
+    decode(&bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
@@ -1093,5 +1125,74 @@ mod tests {
         let mut visited = Vec::new();
         store.scan(|key, value| visited.push((key, value)));
         assert_eq!(visited, alloc::vec![(key(), 1)]);
+    }
+
+    /// A bundle exposing one keeper's entries under a fixed namespace, for testing
+    /// `Store::get_from_bundle` against what `Store::insert` writes.
+    #[derive(Debug)]
+    struct KeeperBundle {
+        namespace: Namespace,
+        keeper: CountingEntryKeeper,
+    }
+
+    impl crate::bundle::Bundle for KeeperBundle {
+        fn get(&self, namespace: &str, key: &[u8]) -> Option<Bytes> {
+            (namespace == self.namespace.as_str())
+                .then(|| self.keeper.get(key))
+                .flatten()
+        }
+
+        fn scan(&self, _namespace: &str, _visit: &mut dyn FnMut(&[u8], &[u8])) {}
+
+        fn namespaces(&self) -> Vec<String> {
+            alloc::vec![self.namespace.as_str().to_string()]
+        }
+
+        fn describe(&self) -> String {
+            String::from("keeper")
+        }
+    }
+
+    /// `Store::get_from_bundle` decodes the exact key and value bytes that `Store::insert`
+    /// writes to its keeper.
+    #[test]
+    fn get_from_bundle_reads_what_insert_writes_to_the_keeper() {
+        let keeper = CountingEntryKeeper::accepting();
+        let mut store = keeper.store(CacheOption::Eager);
+        let namespace = store
+            .namespace()
+            .expect("keeper store should have a namespace")
+            .clone();
+        store.insert(key(), 42).unwrap();
+        let bundle = KeeperBundle {
+            namespace: namespace.clone(),
+            keeper,
+        };
+
+        assert_eq!(
+            Store::<String, u32>::get_from_bundle(&bundle, &namespace, &key()),
+            Some(42)
+        );
+    }
+
+    /// Corrupted value bytes under a matching key read back as `None`.
+    #[test]
+    fn get_from_bundle_rejects_corrupted_value_bytes() {
+        let keeper = CountingEntryKeeper::accepting();
+        let namespace = Namespace::from("counted/ns");
+        keeper.keep(
+            &encode(&key()),
+            Bytes::from_elems(alloc::vec![0xffu8]),
+            Origin::Local,
+        );
+        let bundle = KeeperBundle {
+            namespace: namespace.clone(),
+            keeper,
+        };
+
+        assert_eq!(
+            Store::<String, u32>::get_from_bundle(&bundle, &namespace, &key()),
+            None
+        );
     }
 }

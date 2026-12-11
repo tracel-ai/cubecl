@@ -13,33 +13,16 @@
 //! ([`load_from`]).
 
 use cubecl::{
-    ir::DeviceProperties,
     prelude::barrier::{copy_async, copy_async_checked},
     prelude::*,
 };
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
-
-/// The widths of one copy the engine takes, in bytes: `cp.async` moves 4, 8 or 16.
-const COPY_BYTES: [usize; 3] = [4, 8, 16];
-
-/// What the copy engine states: it reads global memory and writes shared memory, each source line
-/// whole into one line of the stage.
-pub const ASYNC_PER_UNIT: Engine = Engine {
-    routes: &[(MemoryKind::Global, MemoryKind::Shared)],
-    issuer: Issuer::Unit,
-    route: Route::MemoryToMemory,
-    present: |device: &DeviceProperties| device.features.copy_async,
-    moves_element: |_, _| true,
-    line_bytes: Some(&COPY_BYTES),
-    reads_in_order: true,
-    keeps_line_width: true,
-    reads_tensor_map: false,
-    box_edge: None,
-    stage_alignment: 0,
-};
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::space::partition::level::{COPIED_LINE_DIMENSION, Level};
+use crate::space::walk::base::Walk;
+use crate::tile::kind::memory::view::masked::Masked;
 
 /// [`sync_lines`] with every line handed to the copy engine: the same lines per unit, dealt the
 /// same way, numbered in the source's order ([`BufferLayout::row_major_coords`]).
@@ -60,7 +43,7 @@ pub fn async_lines<I2: Numeric, W: Size>(
     let elem_size = I2::size().comptime();
     let bytes = comptime!(width * elem_size);
     comptime!(assert!(
-        COPY_BYTES.contains(&bytes),
+        crate::operand::copy_engine::ASYNC_COPY_BYTES.contains(&bytes),
         "async_lines: the copy engine moves 4, 8 or 16 bytes at once, so a stage's lines should be \
          one of those, and this one's are {bytes}: serve the operand in lines one copy moves"
     ));

@@ -2,7 +2,11 @@
 
 use std::fmt::{self, Display, Formatter};
 
-use crate::{ComputeScope, Count, Coverage, Dimension, Level, Partitioning, Space, Spread};
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::coverage::Coverage;
+use crate::space::partition::spread::Spread;
+use crate::{Dimension, Level, Partitioning, Space};
 
 /// The leaf row's glyph.
 const LEAF: char = '◦';

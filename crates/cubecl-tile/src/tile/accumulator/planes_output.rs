@@ -3,15 +3,17 @@
 
 use cubecl::prelude::*;
 
+use crate::space::dimension::Dimension;
+use crate::space::region::Region;
 use crate::tile::accumulator::smem_cyclic::SmemCyclicAccumulation;
-use crate::*;
+use crate::tile::base::Tile;
 
 /// The output of one cube, reached by its planes.
 ///
 /// Where the partitioning hands every plane a box of the output of its own, a plane's sum drains
 /// into its box. Where it splits a dimension the output lacks across the planes, the contracted
 /// dimension of a sum they each hold part of, the planes holding the same box drain into a
-/// shared-memory accumulator on the cyclic schedule ([`SmemCyclicAccumulation`]) and [`write`]
+/// shared-memory accumulator on the cyclic schedule and [`write`]
 /// stores the sum. The tile says which from the partitioning it was cut by: the caller states
 /// nothing.
 ///

@@ -1,6 +1,6 @@
 //! The opaque dimension label every layout and space concept is keyed on.
 
-use crate::MAX_RANK;
+use crate::space::base::MAX_RANK;
 use cubecl::zspace::SmallVec;
 use serde::{Deserialize, Serialize};
 

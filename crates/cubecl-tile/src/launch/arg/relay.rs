@@ -1,13 +1,23 @@
 //! A destination the cubes of a split contraction write in turns: the [`Relay`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 
 use crate::launch::arg::adding::adding_tile;
+use crate::launch::arg::tensor::TileTensor;
 use crate::space::partition::GridCount;
+use crate::space::partition::base::Partitioning;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::coverage::Coverage;
+use crate::space::partition::level::Level;
+use crate::space::partition::spread::Spread;
+use crate::space::walk::base::Walk;
 use crate::space::walk::distribution::quotient_rounded_up;
-use crate::*;
+use crate::spec::base::TileSpec;
+use crate::tile::base::Tile;
 
-/// One output box, relayed by the cubes a [`Levels::across`] split hands it: each contracts its
+/// One output box, relayed by the cubes a [`Levels::across`](crate::Levels::across) split hands it: each contracts its
 /// own run, then takes its turn at the box's carry in the order of the runs. The first turn writes
 /// its partial, each after adds its own into what is there a line at a time, and the last hands the
 /// sum on to the output. The carry is the [`TileTensor`] the relay was opened on; the turns are
@@ -281,14 +291,12 @@ fn counted_in(counter: usize, radix: usize, position: usize) -> usize {
     counter.times(radix).plus(position)
 }
 
-pub fn relay_counters(this: &Partitioning) -> usize {
-    this.as_stated()
-        .instances(Coverage::Distribute(ComputeScope::Cube)) as usize
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::base::Space;
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::levels::Levels;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 

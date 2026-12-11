@@ -3,8 +3,9 @@
 use cubecl::ir::dialect::math::IsNanOp;
 use cubecl::prelude::*;
 
-use crate::space::UnitShare;
-use crate::{Carrier, Monoid};
+use super::carrier::Carrier;
+use super::monoid::Monoid;
+use super::unit_share::UnitShare;
 
 /// A value with the index it was read at, pointwise on vectors: `Monoid::Max` over it is the
 /// argmax, `Monoid::Min` the argmin.

@@ -1,10 +1,12 @@
 //! Assembling one destination line out of scalar source cells, for a padded stage.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::space::coords::Coords;
+use crate::tile::kind::memory::view::masked::Masked;
 
 /// What a padded fill needs beyond the two boxes: source cells per line and the padding extent.
 #[derive(Clone, Copy, Debug)]

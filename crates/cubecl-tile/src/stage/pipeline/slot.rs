@@ -4,7 +4,10 @@ use cubecl::prelude::*;
 
 use super::payload::base::{Payload, PayloadExpand};
 use super::payload::pair::OperandPair;
-use crate::*;
+use crate::space::region::Region;
+use crate::stage::pipeline::plan::Refill;
+use crate::stage::rendezvous::base::Meeting;
+use crate::tile::base::Tile;
 
 pub const FIRST_SLOT: usize = 0;
 

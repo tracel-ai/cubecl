@@ -8,37 +8,13 @@ use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::space::partition::level::Level;
+use crate::space::walk::base::Walk;
 use crate::stage::transport::base::store_line;
+use crate::stage::transport::padded::Padding;
 use crate::stage::transport::padded::read_stage_line;
-use crate::*;
-
-/// Every route the units' own loads and stores serve: out of global or shared memory into a stage,
-/// a unit's lines or a fragment.
-const UNIT_ROUTES: [(MemoryKind, MemoryKind); 8] = [
-    (MemoryKind::Global, MemoryKind::Shared),
-    (MemoryKind::Global, MemoryKind::Registers),
-    (MemoryKind::Global, MemoryKind::OperandFragment),
-    (MemoryKind::Global, MemoryKind::AccumulatorFragment),
-    (MemoryKind::Shared, MemoryKind::Shared),
-    (MemoryKind::Shared, MemoryKind::Registers),
-    (MemoryKind::Shared, MemoryKind::OperandFragment),
-    (MemoryKind::Shared, MemoryKind::AccumulatorFragment),
-];
-
-/// What the units' own loads and stores state.
-pub const SYNC_PER_UNIT: Engine = Engine {
-    routes: &UNIT_ROUTES,
-    issuer: Issuer::Unit,
-    route: Route::Registers,
-    present: |_| true,
-    moves_element: |_, _| true,
-    line_bytes: None,
-    reads_in_order: false,
-    keeps_line_width: false,
-    reads_tensor_map: false,
-    box_edge: None,
-    stage_alignment: 0,
-};
+use crate::tile::kind::memory::view::masked::Masked;
 
 /// Write the stage's `total` lines into `d`, dealt to the units `fill` names ([`Walk::copy`]):
 /// each the source's line at the coordinates the stage holds it at, assembled out of narrower

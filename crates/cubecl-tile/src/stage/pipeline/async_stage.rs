@@ -1,10 +1,17 @@
 //! A compute plane's walk over stages whose reads outlast the consume that issues them
 //! ([`Stages::consume_async`]), a plane group MMA's.
 
+use crate::stage::pipeline::slot::slot_before;
 use cubecl::prelude::*;
 
 use super::payload::pair::OperandPair;
-use crate::*;
+use crate::operand::copy_engine::CopyEngine;
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::stage::pipeline::base::Stages;
+use crate::stage::pipeline::payload::pair::StagedOperands;
+use crate::stage::pipeline::slot::Slot;
+use crate::tile::base::Tile;
 
 /// What a compute plane does with each stage of a walk whose reads run on after it returns: it
 /// issues them, and hands back their completion, which frees the stage once it resolves.

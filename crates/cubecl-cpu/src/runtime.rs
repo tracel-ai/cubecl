@@ -204,6 +204,7 @@ impl DeviceService for CpuServer {
         let topology = HardwareProperties {
             load_width,
             vector_register_count: vector_registers.count,
+            max_unit_register_count: None,
             plane_size_min: 1,
             plane_size_max: 1,
             max_bindings: u32::MAX,
@@ -256,9 +257,11 @@ impl DeviceService for CpuServer {
         if !native_f16 {
             device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::F16));
         }
+        // CPUs have no general scalar or vector bf16 arithmetic instructions, so LLVM emulates
+        // bf16 arithmetic via f32 conversions.
+        device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::BF16));
 
-        // No graph capture on this backend: nothing updates the captures.
-        let (utilities, _captures) = ServerUtilities::init(
+        let (utilities, captures) = ServerUtilities::init(
             cubecl_common::device::ServiceId::of::<Self>(device_id),
             "cpu",
             device_props,
@@ -278,6 +281,7 @@ impl DeviceService for CpuServer {
             options.memory_config,
             f16_evaluation,
             Arc::new(utilities),
+            captures,
             #[cfg(compilation_cache)]
             store,
         )
@@ -341,6 +345,15 @@ mod tests {
         );
         // Emulated or not, f16 keeps every usage: kernels in f16 still run.
         assert_eq!(client.properties().type_usage(f16), TypeUsage::all());
+    }
+
+    #[test]
+    fn test_bf16_arithmetic_is_emulated() {
+        let client = CpuRuntime::client(&CpuDevice);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        assert!(client.properties().features.arithmetic_is_emulated(bf16));
+        // Emulated or not, bf16 keeps every usage: kernels in bf16 still run.
+        assert_eq!(client.properties().type_usage(bf16), TypeUsage::all());
     }
 
     /// The host is described from what the system and LLVM report, the same name the server

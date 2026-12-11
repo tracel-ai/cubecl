@@ -1,11 +1,30 @@
 //! The scales a [`Tile`] carries: multiplied in, read, staged and freed.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::ops::matmul::leaf::scale::{check_scales_omit_rather_than_divide, check_scales_ride};
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 
+use crate::layout::projection::base::Projection;
+use crate::operand::packing::{Field, Packing};
 use crate::ops::matmul::base::decodes_codes_as_loaded;
 use crate::ops::matmul::instruction::FragmentSource;
+use crate::ops::matmul::leaf::scale::Side;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
 use crate::stage::pipeline::payload::base::{StageOperand, StageSpec};
-use crate::*;
+use crate::stage::rendezvous::base::Meeting;
+use crate::tile::base::{Tile, TileExpand};
+use crate::tile::factor::{FactorExpand, FactorReader, FactorReaderExpand};
+use crate::tile::kind::base::{TileKind, TileKindExpand};
+use crate::tile::kind::memory::base::MemoryExpand;
+use crate::tile::kind::memory::codebook::CodebookExpand;
+use crate::tile::kind::plane::base::{PlanePartitionExpand, PlaneTileExpand};
+use crate::tile::kind::procedural::erased::Identity;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::packing::decoder::{DecodeFacts, DecodeSite, Decoder, ScaleSplit};
 
 /// [`Tile::mul`].
 #[cube]
@@ -106,9 +125,10 @@ pub fn reader(
         // columns is read as their runs, each placed at its own column.
         let vector_size = this.clone().__expand_vector_tile_method(scope).extents()[0].1;
         let factor = this.carried_scales().clone();
-        if let Some(inner) = factor.innermost_tile() {
-            check_innermost_scales(
-                &inner,
+        let (per_line, once) = factor.split_over(scope, &values);
+        for scale in per_line.each_alone() {
+            check_scales_read_per_line(
+                &scale,
                 scope,
                 side,
                 &values,
@@ -117,13 +137,18 @@ pub fn reader(
                 vector_size,
             );
         }
-        // A tile read placed carries its values' lift in its factor: one multiply of the coarse
-        // levels, met once, and every value read under the factor even where it has no scale.
-        let lift = this.__expand_packing_method(scope).lift();
-        let coarse = coarse_under_lift(scope, factor.coarse(scope), lift);
+        // A tile read placed carries its values' lift in its factor: one multiply of the levels
+        // read once, and every value read under the factor even where it has no scale.
+        let placed = matches!(
+            this.kind(),
+            TileKindExpand::Memory(memory) if memory.store().is_placed()
+        );
+        let lift =
+            DecodeFacts::of_scope(scope).packing_lift(this.__expand_packing_method(scope), placed);
+        let once = once_under_lift(scope, once.at_origin(scope), lift);
         FactorReaderExpand {
-            coarse,
-            inner: factor.innermost(),
+            once,
+            per_line,
             scaled: factor.scaled() || lift != 1.0,
             values,
             dimensions,
@@ -133,11 +158,11 @@ pub fn reader(
     })
 }
 
-/// Refuses innermost scales `inner` a leaf cannot read under `values`: scales that divide a
-/// dimension, that do not ride `side` of `out`, or that one line of `vector_size` values spans
-/// several of.
-fn check_innermost_scales(
-    inner: &TileExpand,
+/// Refuses scales `scale`, a level a leaf reads per line, that it cannot read under `values`:
+/// scales that divide a dimension, that do not ride `side` of `out`, or that one line of
+/// `vector_size` values spans several of.
+fn check_scales_read_per_line(
+    scale: &TileExpand,
     scope: &Scope,
     side: Side,
     values: &Space,
@@ -145,9 +170,9 @@ fn check_innermost_scales(
     acc_dimensions: MatrixDimensions,
     vector_size: usize,
 ) {
-    let projection = inner.clone().__expand_projection_method(scope);
+    let projection = scale.clone().__expand_projection_method(scope);
     check_scales_omit_rather_than_divide(&projection);
-    check_scales_ride(side, &inner.placement().space, out, acc_dimensions);
+    check_scales_ride(side, &scale.placement().space, out, acc_dimensions);
     let innermost = values.dimension_at(values.rank() - 1);
     assert!(
         vector_size == 1 || !projection.addresses(innermost),
@@ -157,20 +182,20 @@ fn check_innermost_scales(
     );
 }
 
-/// `coarse` under the values' `lift`: as it is where the lift is one.
-fn coarse_under_lift(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
+/// `once`, the levels read once, under the values' `lift`: as it is where the lift is one.
+fn once_under_lift(scope: &Scope, once: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
     if lift == 1.0 {
-        coarse
+        once
     } else {
-        lifted(scope, coarse, lift)
+        lifted(scope, once, lift)
     }
 }
 
-/// `coarse` times the values' `lift`.
-fn lifted(scope: &Scope, coarse: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
+/// `once` times the values' `lift`.
+fn lifted(scope: &Scope, once: NativeExpand<f32>, lift: f64) -> NativeExpand<f32> {
     let lift: NativeExpand<f32> =
         cubecl::ir::ExpandValue::constant((lift as u64).into(), f32::elem_type(scope)).into();
-    MulExpand::__expand_mul_method(coarse, scope, lift)
+    MulExpand::__expand_mul_method(once, scope, lift)
 }
 
 /// [`Tile::served_as`].
@@ -198,6 +223,15 @@ pub fn placed(this: &Tile) -> Tile {
     })
 }
 
+/// [`Tile::is_placed`].
+#[cube]
+pub fn is_placed(this: &Tile) -> comptime_type!(bool) {
+    intrinsic!(|_| matches!(
+        this.kind(),
+        TileKindExpand::Memory(memory) if memory.store().is_placed()
+    ))
+}
+
 /// Whether these values index a table ([`Tile::lookup`]).
 pub fn looks_up(this: &TileExpand) -> bool {
     match &this.kind() {
@@ -216,6 +250,13 @@ pub fn quantized(this: &Tile) -> comptime_type!(bool) {
 #[cube]
 pub fn unscaled(this: &Tile) -> Tile {
     intrinsic!(|_| this.with_factor(FactorExpand::default()))
+}
+
+/// [`Tile::take_whole_scale`].
+#[cube]
+pub fn take_whole_scale(this: &Tile) -> (Tile, f32) {
+    let whole = this.carried_scales().whole();
+    (this.unscaled(), whole)
 }
 
 /// [`Tile::decodes`].
@@ -261,12 +302,8 @@ fn values_fragment_source(this: &TileExpand, scope: &Scope, landed: bool) -> Fra
             Some(code) if this.carried_scales().is_kept_beside() => {
                 FragmentSource::StoredCodes(code)
             }
-            // Decoded by the fill: the element its stage holds where the reader stated it,
-            // which then names the fragments whatever the other operand is.
-            _ => match this.carried_scales().decoded_element() {
-                Some(element) => FragmentSource::Values(element),
-                None => FragmentSource::Decoded,
-            },
+            // Decoded by the fill: no single element is stated ahead of the partner operand.
+            _ => FragmentSource::Decoded,
         },
     }
 }
@@ -764,8 +801,16 @@ fn packed_value_in_line<S: Numeric>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
+    use crate::layout::projection::runtime_map::RuntimeMap;
+    use crate::stage::base::StageStorage;
     use crate::test_scope::test_scope;
+    use crate::tile::kind::memory::base::Memory;
+    use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
+    use crate::tile::packing::decoder::SumPart;
     use cubecl::ir::Scope;
+    use cubecl::ir::types::Fp8Format;
+    use cubecl::zspace::SmallVec;
 
     const TAKEN: ScaleSplit = ScaleSplit {
         narrow_lift_log2: Some(7),
@@ -805,10 +850,7 @@ mod tests {
         let codes = shared(scope, &[(M, 4), (K, 16)]).__expand_served_as_method(
             scope,
             Packing::Packed {
-                field: Field::Placed {
-                    value: cubecl::quant::scheme::QuantValue::E2M1,
-                    lifted: true,
-                },
+                field: Field::Quant(cubecl::quant::scheme::QuantValue::E2M1),
             },
         );
         let blocks = shared(scope, &[(M, 4), (K, 16)]);
@@ -816,6 +858,167 @@ mod tests {
         codes
             .__expand_mul_method(scope, &blocks)
             .__expand_mul_method(scope, &global)
+    }
+
+    /// `[N, K]` values under block scales nested in one scale a column.
+    fn under_column_scales(scope: &Scope) -> TileExpand {
+        let values = shared(scope, &[(N, 4), (K, 16)]);
+        let blocks = shared(scope, &[(N, 4), (K, 16)]);
+        let columns = shared(scope, &[(N, 4)]);
+        values.__expand_mul_method(scope, &blocks.__expand_mul_method(scope, &columns))
+    }
+
+    /// The levels `split_over` reads per line and once over `values`, counted.
+    fn split_counts(values: Space) -> (usize, usize) {
+        let scope = test_scope();
+        let factor = under_column_scales(&scope).carried_scales().clone();
+        let (per_line, once) = factor.split_over(&scope, &values);
+        (per_line.each_alone().len(), once.each_alone().len())
+    }
+
+    #[test]
+    fn a_column_scale_over_several_columns_is_read_per_line() {
+        assert_eq!(split_counts(Space::new(&[(N, 4), (K, 16)])), (2, 0));
+    }
+
+    #[test]
+    fn a_column_scale_over_one_column_is_read_once() {
+        assert_eq!(split_counts(Space::new(&[(N, 1), (K, 16)])), (1, 1));
+    }
+
+    #[test]
+    fn a_column_scale_over_columns_of_runtime_extent_is_read_per_line() {
+        let values = Space::new(&[(N, 1), (K, 16)]).with_dynamic(&[N]);
+        assert_eq!(split_counts(values), (2, 0));
+    }
+
+    /// A stage over `space` whose cells `projection` addresses, as a gathered operand's stage is.
+    fn gathered(scope: &Scope, space: &[(Dimension, usize)], projection: Projection) -> TileExpand {
+        let stage = SmemStage {
+            space: Space::new(space),
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let map = RuntimeMap::__expand_integral(scope, projection.physical_rank());
+        Memory::__expand_smem_gathered::<f32>(
+            scope,
+            &stage,
+            projection,
+            &map,
+            false,
+            SmallVec::new(),
+        )
+    }
+
+    /// The reader a leaf builds for `values`, the rhs of a `[M, N]` sum over `K`.
+    fn read_as_rhs(scope: &Scope, values: &TileExpand) -> FactorReaderExpand {
+        let (rows, cols, depth) = (4, 4, 16);
+        let out = Space::new(&[(M, rows), (N, cols)]);
+        let lhs = Space::new(&[(M, rows), (K, depth)]);
+        let acc_dimensions = MatrixDimensions::accumulator(&out, &lhs);
+        let dimensions = MatrixDimensions::trailing(&values.placement().space);
+        let matrix = NativeExpand::from_lit(scope, 0usize);
+        reader::expand(
+            scope,
+            values,
+            dimensions,
+            matrix,
+            Side::Rhs,
+            out,
+            acc_dimensions,
+        )
+    }
+
+    /// Groups of `8` along `K` nested under block scales vary across the values, so the reader
+    /// reads them per line, where a scale that divides a dimension is refused.
+    #[test]
+    #[should_panic(expected = "divides a dimension by")]
+    fn a_coarser_scale_varying_across_the_values_refuses_dividing_a_dimension() {
+        let scope = test_scope();
+        let (cols, depth, group) = (4, 16, 8);
+        let per_group = Projection::new(
+            &[N, K],
+            &[PhysicalAxisMap::of(N), PhysicalAxisMap::of(K).over(group)],
+        );
+        let groups = gathered(&scope, &[(N, cols), (K, depth)], per_group);
+        let values = shared(&scope, &[(N, cols), (K, depth)]);
+        let blocks = shared(&scope, &[(N, cols), (K, depth)]);
+
+        let scaled =
+            values.__expand_mul_method(&scope, &blocks.__expand_mul_method(&scope, &groups));
+
+        read_as_rhs(&scope, &scaled);
+    }
+
+    /// Column scales spanning `M`, which only the lhs varies over, nested under block scales vary
+    /// across the rhs's columns, so the reader reads them per line and refuses them.
+    #[test]
+    #[should_panic(expected = "ride the rhs but span [Dimension(0)]")]
+    fn a_coarser_scale_varying_across_the_values_refuses_spanning_the_other_operand() {
+        let scope = test_scope();
+        let (rows, cols, depth) = (4, 4, 16);
+        let per_column = Projection::new(&[M, N], &[PhysicalAxisMap::of(N)]);
+        let columns = gathered(&scope, &[(M, rows), (N, cols)], per_column);
+        let values = shared(&scope, &[(N, cols), (K, depth)]);
+        let blocks = shared(&scope, &[(N, cols), (K, depth)]);
+
+        let scaled =
+            values.__expand_mul_method(&scope, &blocks.__expand_mul_method(&scope, &columns));
+
+        read_as_rhs(&scope, &scaled);
+    }
+
+    /// Scales along `K` nested under block scales that hold one scale a column vary along the
+    /// values' lines, so a line of several values lies under several of them.
+    #[test]
+    #[should_panic(expected = "which its scales address, so one line lies under several scales")]
+    fn a_coarser_scale_varying_along_a_line_refuses_a_line_of_several_values() {
+        let scope = test_scope();
+        let (cols, depth, width) = (4, 16, 4);
+        let space = Space::new(&[(N, cols), (K, depth)]);
+        let values = Tile::__expand_smem::<f32>(&scope, space, width, StageStorage::STRIDED, 0);
+        let per_column = Projection::new(&[N, K], &[PhysicalAxisMap::of(N)]);
+        let blocks = gathered(&scope, &[(N, cols), (K, depth)], per_column);
+        let depths = shared(&scope, &[(K, depth)]);
+
+        let scaled =
+            values.__expand_mul_method(&scope, &blocks.__expand_mul_method(&scope, &depths));
+
+        read_as_rhs(&scope, &scaled);
+    }
+
+    /// Words of block scales nested under block scales vary across the values, so a line reads
+    /// them one at a time, which they refuse.
+    #[test]
+    #[should_panic(expected = "these scales are words of block scales")]
+    fn a_coarser_scale_of_words_varying_across_the_values_refuses_a_read_per_line() {
+        let scope = test_scope();
+        let (cols, depth) = (4, 16);
+        let words = Packing::Words {
+            field: Field::Fp8(Fp8Format::UE8M0),
+        };
+        let columns =
+            Tile::__expand_shared::<u32>(&scope, Space::new(&[(N, cols)]), StageStorage::STRIDED)
+                .__expand_served_as_method(&scope, words);
+        let values = shared(&scope, &[(N, cols), (K, depth)]);
+        let blocks = shared(&scope, &[(N, cols), (K, depth)]);
+        let scaled =
+            values.__expand_mul_method(&scope, &blocks.__expand_mul_method(&scope, &columns));
+        let reader = read_as_rhs(&scope, &scaled);
+        let mut origin = Coords::<u32>::__expand_new(&scope);
+        for _ in 0..scaled.placement().space.rank() {
+            origin.__expand_push_method(&scope, NativeExpand::from_lit(&scope, 0u32));
+        }
+
+        reader.per_line.__expand_at_coords_method(
+            &scope,
+            &origin,
+            scaled.placement().space.clone(),
+            Guard::Checked,
+        );
     }
 
     /// Codes decoded as they load follow the split the sum decided, read where they lie or out
@@ -866,5 +1069,30 @@ mod tests {
         let scope = test_scope();
         let kept = nvfp4_codes(&scope).carried_scales().kept_by_decode(&scope);
         assert_eq!(kept.depth(), 2);
+    }
+
+    /// Absorbing a tile's whole scale strips its carried scales from the returned tile.
+    #[test]
+    fn take_whole_scale_strips_carried_scale() {
+        let scope = test_scope();
+        let values = shared(&scope, &[(M, 4), (K, 16)]);
+        let global = Procedural::__expand_constant_tile::<f32>(&scope, 0.5);
+        let scaled = values.__expand_mul_method(&scope, &global);
+        assert!(scaled.carried_scales().scaled());
+
+        let (stripped, _whole) = take_whole_scale::expand(&scope, &scaled);
+        assert!(!stripped.carried_scales().scaled());
+    }
+
+    /// Absorbing a whole scale from a tile whose scale varies along a dimension panics at
+    /// expansion.
+    #[test]
+    #[should_panic]
+    fn take_whole_scale_refuses_varying_scale() {
+        let scope = test_scope();
+        let values = shared(&scope, &[(M, 4), (K, 16)]);
+        let varying = shared(&scope, &[(M, 4), (K, 16)]);
+        let scaled = values.__expand_mul_method(&scope, &varying);
+        let _ = take_whole_scale::expand(&scope, &scaled);
     }
 }

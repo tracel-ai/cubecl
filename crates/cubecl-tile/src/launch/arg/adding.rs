@@ -12,7 +12,12 @@ use cubecl_std::tensor::{
 };
 
 use crate::kind::Write;
-use crate::*;
+use crate::launch::arg::tensor::TileTensor;
+use crate::layout::storage::runtime_geometry::RuntimeGeometry;
+use crate::operand::storage::Schedule;
+use crate::space::partition::base::Partitioning;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::global::GlobalOperand;
 
 /// `arg` under `partitioning` as a tile whose writes replace each line where `first` and add into
 /// it otherwise: a relay's carry, which its first turn replaces and every later one adds into, and

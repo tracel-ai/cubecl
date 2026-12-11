@@ -1,9 +1,27 @@
 //! Allocating the tile an operand is staged into, and filling a stage from a procedural source.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
+use crate::layout::projection::base::Projection;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::packing::Packing;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::partition::level::Level;
+use crate::space::walk::base::Walk;
+use crate::stage::base::{FactorStage, StageSource, StageStorage, UnitRead};
 use crate::stage::pipeline::payload::base::StageRequest;
-use crate::*;
+use crate::tile::base::Tile;
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
+use crate::tile::kind::plane::lines::Lines;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::placement::Placement;
 
 /// What a stage of an operand holds, and so how its fill lands it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -318,8 +336,11 @@ fn decoded_vector_size(space: &Space, below: &[Level], source_width: usize) -> u
 
 #[cfg(test)]
 mod tests {
+    use crate::space::base::Space;
+    use crate::space::dimension::Dimension;
+    use crate::stage::base::{FactorStage, StageStorage};
     use crate::test_scope::test_scope;
-    use crate::*;
+    use crate::tile::base::Tile;
 
     use super::StageElement;
 

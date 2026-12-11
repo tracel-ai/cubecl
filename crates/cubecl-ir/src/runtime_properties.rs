@@ -165,8 +165,24 @@ impl MmaProperties {
 impl MmaProperties {
     /// Whether every lane's cell `c` of the `A` of a `16 × 16 × 16` contraction of 16-bit values
     /// is the accumulator's cell `c / 2` of the lane at its place in the half `c % 2` of the
-    /// plane: [`AccumulatorAsA::HalvesByParity`].
+    /// plane: [`AccumulatorAsA::HalvesByParity`], memoized per `MmaProperties`.
     fn halves_by_parity(&self) -> bool {
+        const MAX_CACHED_TARGET_COUNT: usize = 64;
+        static CACHE: cubecl_environment::sync::RwLock<alloc::vec::Vec<(MmaProperties, bool)>> =
+            cubecl_environment::sync::RwLock::new(alloc::vec::Vec::new());
+
+        if let Some((_, matched)) = CACHE.read().iter().find(|(kept, _)| kept == self) {
+            return *matched;
+        }
+        let matched = self.check_halves_by_parity();
+        let mut cache = CACHE.write();
+        if cache.len() < MAX_CACHED_TARGET_COUNT && !cache.iter().any(|(kept, _)| kept == self) {
+            cache.push((self.clone(), matched));
+        }
+        matched
+    }
+
+    fn check_halves_by_parity(&self) -> bool {
         let shape = MatrixShape {
             m: 16,
             n: 16,

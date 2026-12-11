@@ -1,8 +1,7 @@
 //! How many laps of a ring a walk takes, and the loop that runs them.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
-
-use crate::*;
 
 /// Laps of `depth` regions each that cover a walk of `total`: `ceil(total / depth)`.
 #[cube(harness)]

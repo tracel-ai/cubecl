@@ -6,7 +6,7 @@ use crate::compute::threadpool::{ThreadTask, completion_counter::CompletionCount
 
 pub struct ComputeTask {
     pub pliron_engine: PlironEngine,
-    pub pliron_data: PlironData,
+    pub pliron_data: Option<PlironData>,
     pub next_counter_step: u64,
     pub completion: Arc<CompletionCounter>,
 }
@@ -19,7 +19,14 @@ impl ThreadTask for ComputeTask {
 
 impl ComputeTask {
     pub fn compute(&mut self) {
-        self.pliron_engine.run_kernel(&mut self.pliron_data);
+        let mut data = self
+            .pliron_data
+            .take()
+            .expect("a compute task should execute once with its data present");
+        self.pliron_engine.run_kernel(&mut data);
+        // Release `SharedData::keepalive` bindings before signaling completion so
+        // `LaunchProgress::wait` observes every keepalive binding already dropped.
+        drop(data);
         self.completion.complete_unit();
     }
 }

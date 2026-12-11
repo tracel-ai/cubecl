@@ -2,7 +2,10 @@
 
 use cubecl::prelude::*;
 
-use crate::{ComputeScope, Coverage, CubeAxis, Level, Region, Walk};
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::coverage::Coverage;
+use crate::space::partition::cube_axis::CubeAxis;
+use crate::{Level, Region, Walk};
 
 /// The regions this instance touches and how much of the first and last is its own.
 /// Counted in the level below's joint steps.

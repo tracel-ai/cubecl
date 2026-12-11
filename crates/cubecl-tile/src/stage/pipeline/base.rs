@@ -2,15 +2,35 @@
 //! waiting in a [`Slot`] or in the units' registers, as the Lowering chooses; built, filled and
 //! consumed here, driven by the [`schedule`](super::schedule).
 
+use crate::stage::transport::prefetch::{fits_registers, register_budget, straight_registers};
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
 use super::payload::base::{Payload, PayloadExpand, StageRequest, StageSpec};
 use super::payload::pair::OperandPair;
 use super::plan::StagePlan;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::operand::copy_engine::CopyEngine;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::stage::base::StageStorage;
 use crate::stage::pipeline::async_stage;
+use crate::stage::pipeline::async_stage::AsyncStage;
+use crate::stage::pipeline::payload::pair::StagedOperands;
+use crate::stage::pipeline::pipelining::Pipelining;
+use crate::stage::pipeline::plan::Refill;
+use crate::stage::pipeline::room::{RingFill, RingRoom};
 use crate::stage::pipeline::schedule;
+use crate::stage::pipeline::slot::{FIRST_SLOT, Slot};
+use crate::stage::pipeline::step_contractor::StepContractor;
+use crate::stage::rendezvous::base::{Meeting, Rendezvous};
 use crate::stage::transport::transposed::RunBlocks;
-use crate::*;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::stage::StageOwner;
 
 /// What a plane does with the stages' slots.
 #[derive(CubeType, CubeTypeMut, IntoRuntime)]
@@ -34,9 +54,9 @@ pub struct Stages<T: CubeType> {
     /// Planes that only fill these slots.
     #[cube(comptime)]
     fillers: usize,
-    /// The stages in flight at once ([`Pipelining`]).
+    /// The pipelining setting these stages were built for ([`Pipelining`]).
     #[cube(comptime)]
-    in_flight: usize,
+    pipelining: Pipelining,
     /// Whether the stages waiting behind the one contracted are held in the units' registers,
     /// one register buffer each, rather than in slots.
     #[cube(comptime)]
@@ -58,7 +78,7 @@ impl<T: CubeType> Stages<T> {
     /// the ring out for the stages' [`Pipelining`] on the device the kernel expands for.
     pub fn ring(&self) -> comptime_type!(RingShape) {
         comptime!(RingShape {
-            in_flight: self.in_flight,
+            in_flight: self.pipelining.stage_count(),
             slot_count: self.depth,
             held: self.held,
         })
@@ -83,7 +103,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
     /// Free the shared memory every slot holds, for what the kernel declares after it to take:
     /// once the walk is over, nothing reads a stage again. Every unit of the cube reaches it, and
     /// a cube barrier comes before any unit touches what is declared in its place, as
-    /// [`Tile::smem_accumulation`] and [`Tile::smem_cyclic_accumulation`] open with. The slots'
+    /// [`Tile::smem_accumulation`] and [`Tile::planes_output`] open with. The slots'
     /// rendezvous end with them, so a ring built again in their place, in a loop, meets on new
     /// barriers.
     pub fn free(&self) {
@@ -379,6 +399,11 @@ impl Stages<OperandPair> {
 
 #[cube]
 impl<T: CubeType> Stages<T> {
+    /// The pipelining setting these stages were built for.
+    pub(crate) fn pipelining(&self) -> comptime_type!(Pipelining) {
+        comptime!(self.pipelining)
+    }
+
     /// [`role`](Stages::role) in a cube that sets planes aside to fill: theirs past the units
     /// that read the slots.
     fn role_beside_fillers(&self) -> Role {
@@ -393,6 +418,7 @@ impl<T: CubeType> Stages<T> {
     fn wrap(
         slots: Sequence<Slot<T>>,
         sources: T,
+        #[comptime] pipelining: Pipelining,
         #[comptime] ring: RingShape,
         #[comptime] fillers: usize,
     ) -> Stages<T> {
@@ -405,7 +431,7 @@ impl<T: CubeType> Stages<T> {
             sources,
             depth: ring.slot_count,
             fillers,
-            in_flight: ring.in_flight,
+            pipelining,
             held: ring.held,
         }
     }
@@ -427,16 +453,6 @@ impl RingShape {
     /// The register buffers the waiting stages are held in: none where they wait in slots.
     pub fn register_buffer_count(&self) -> usize {
         if self.held { self.in_flight - 1 } else { 0 }
-    }
-}
-
-impl RingShape {
-    /// The boundary between this ring's stages: marked only where more than one is in flight.
-    pub fn boundary(&self) -> PipelineBoundary {
-        match self.in_flight {
-            1 => PipelineBoundary::UNPIPELINED,
-            _ => PipelineBoundary::BETWEEN_STEPS,
-        }
     }
 }
 
@@ -535,7 +551,8 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
         #[comptime] room: Option<RingRoom>,
     ) -> Stages<P> {
         let level = walk.level();
-        let owner = walk.stage_owner();
+        let walk_scope = walk.walk_scope();
+        let owner = comptime!(StageOwner::of_walk(walk_scope));
         let sources = sources.moved_by_lowering(comptime!(level.clone()), request.clone(), owner);
         let operands = sources.operands();
         let plan = comptime!(StagePlan::new(
@@ -568,7 +585,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
             spec.clone(),
             ring.slot_count,
         );
-        Stages::wrap(slots, sources.clone(), ring, plan.fillers())
+        Stages::wrap(slots, sources.clone(), pipelining, ring, plan.fillers())
     }
 
     /// The rendezvous of `count` slots as `plan` says.
@@ -963,8 +980,8 @@ pub fn ring_fill_of(stage: &Tile, src: &Tile) -> comptime_type!(RingFill) {
 #[cube]
 impl Stages<OperandPair> {
     /// Whether every unit can hold its share of both operands' fill of a slot in registers
-    /// between the fill's loads and its stores, within [`MOST_FETCHED_REGISTERS`]: what one
-    /// stage in flight batches its fill's loads ahead of its stores under.
+    /// between the fill's loads and its stores, within the device's prefetch register budget: what
+    /// one stage in flight batches its fill's loads ahead of its stores under.
     #[allow(dead_code)] // Reached through its expand, from the walk.
     pub(crate) fn fills_through_registers(&self) -> comptime_type!(bool) {
         let staged = self.slots.index(FIRST_SLOT);
@@ -972,11 +989,12 @@ impl Stages<OperandPair> {
         let fixed = staged.has_fixed();
         let lhs = registers_holding_fill(&staged.data().lhs, &self.sources.lhs);
         let rhs = registers_holding_fill(&staged.data().rhs, &self.sources.rhs);
+        let budget = register_budget();
         comptime!(
             operands == StagedOperands::Both
                 && !fixed
                 && self.fillers == 0
-                && matches!((lhs, rhs), (Some(l), Some(r)) if fits_registers(l + r))
+                && matches!((lhs, rhs), (Some(l), Some(r)) if fits_registers(l + r, budget))
         )
     }
 

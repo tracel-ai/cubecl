@@ -1,5 +1,5 @@
 use alloc::format;
-use core::fmt;
+use core::{cell::RefCell, fmt};
 use itertools::Itertools;
 
 use cubecl_ir::{
@@ -18,8 +18,11 @@ use crate::{
     analyses::LazyBitSet,
     analyses::dataflow_solver::{
         ChangeResult, DataflowSolver, ProgramPoint, ReadRef, WriteRef,
-        dense::{DenseBackward, DenseBackwardDataflowAnalysis, DenseLattice, LatticeValue},
-        pre::values_computed_by,
+        dense::{
+            DenseBackward, DenseBackwardDataflowAnalysis, DenseLattice, LatticeValue,
+            segment_ops_rev,
+        },
+        pre::{SegmentSummary, values_computed_by},
         value_numbering::ValueNumberLattice,
     },
 };
@@ -45,15 +48,49 @@ pub type SpeculatableAnalysis = DenseBackward<SpeculatableBackward>;
 pub type NotSpeculatable = DenseLattice<NotSpeculatableSet>;
 
 pub struct SpeculatableBackward {
-    /// From [`collect_expression_dependents`](super::pre::collect_expression_dependents).
+    /// From [`collect_expression_dependents`](super::pre::collect_expression_dependents): Keyed Usage.
     expression_dependents: HMap<u64, SparseBitSet>,
+    /// Cached backward transfer summary of each straight-line segment by its start point: Keyed Usage.
+    segment_summaries: RefCell<HMap<ProgramPoint, SegmentSummary>>,
 }
 
 impl SpeculatableBackward {
     pub fn new(expression_dependents: HMap<u64, SparseBitSet>) -> SpeculatableAnalysis {
         DenseBackward::new(Self {
             expression_dependents,
+            segment_summaries: Default::default(),
         })
+    }
+}
+
+impl SpeculatableBackward {
+    fn compute_segment_summary(
+        &self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> SegmentSummary {
+        let mut generated = SparseBitSet::new();
+        let mut killed = SparseBitSet::new();
+        for op in segment_ops_rev(ctx, start, end) {
+            let computes = values_computed_by(solver, ctx, op).unwrap_or_default();
+            let has_side_effects = op
+                .cast::<dyn SideEffects>(ctx)
+                .is_none_or(|op| op.has_side_effects(ctx));
+            if !has_side_effects && is_speculatable(ctx, op) {
+                killed.unite(&computes);
+                generated = generated.difference(&computes).into();
+            } else {
+                let dependents = self.expression_kill_set(solver, op.deref(ctx).results());
+                generated.unite(&computes);
+                generated.unite(&dependents);
+            }
+        }
+        SegmentSummary {
+            generated: LazyBitSet::new(generated),
+            killed: LazyBitSet::new(killed),
+        }
     }
 
     /// The expressions using a value equal to one of `values`. The set holds expressions, not
@@ -80,6 +117,8 @@ impl SpeculatableBackward {
 
 impl DenseBackwardDataflowAnalysis for SpeculatableBackward {
     type LatticeValue = NotSpeculatableSet;
+
+    const SEGMENT_LEVEL: bool = true;
 
     fn visit_operation(
         this: &DenseBackward<Self>,
@@ -110,6 +149,31 @@ impl DenseBackwardDataflowAnalysis for SpeculatableBackward {
             after.union(&computes).union(&dependents).into()
         };
         solver.update_state(ctx, before, |before| {
+            before.meet(&NotSpeculatableSet(LazyBitSet::new(before_set)))
+        });
+        Ok(())
+    }
+
+    fn visit_segment(
+        this: &DenseBackward<Self>,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<()> {
+        let before = this.get_lattice_mut(solver, start);
+        let after = this.get_lattice_for(solver, start, end);
+
+        let mut summaries = this.segment_summaries.borrow_mut();
+        let summary = summaries
+            .entry(start)
+            .or_insert_with(|| this.compute_segment_summary(solver, ctx, start, end));
+
+        let after_set = after.deref().value().0.to_set();
+        let before_set = summary.apply(&after_set);
+        drop(summaries);
+
+        solver.update_state(ctx, &before, |before| {
             before.meet(&NotSpeculatableSet(LazyBitSet::new(before_set)))
         });
         Ok(())

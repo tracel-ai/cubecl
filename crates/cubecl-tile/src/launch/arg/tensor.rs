@@ -3,6 +3,7 @@
 //! values are read through: the table that places them, the table they index and the scales they
 //! are under, each a [`TileTensor`] of its own.
 
+use crate::tile::held::Held;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -19,10 +20,31 @@ use cubecl_std::tensor::{
 };
 
 use crate::launch::arg::last_arrival;
+use crate::launch::arg::last_arrival::LastArrival;
 use crate::launch::arg::relay;
+use crate::launch::arg::relay::Relay;
 use crate::launch::arg::tma;
-use crate::tile::packing::base::Packing;
-use crate::*;
+use crate::launch::arg::tma::{TmaBox, TmaCoordinates};
+use crate::layout::paging::base::Paging;
+use crate::layout::projection::base::Projection;
+use crate::operand::boundary::Boundary;
+use crate::operand::decline::Decline;
+use crate::operand::packing::Field;
+use crate::operand::packing::Packing;
+use crate::space::base::Space;
+use crate::space::coords::{Coords, CoordsExpand};
+use crate::space::dimension::Dimension;
+use crate::space::partition::base::{Partitioning, PartitioningExpand};
+use crate::space::walk::portion::Portion;
+use crate::spec::base::TileSpec;
+use crate::spec::indexing::Indexing;
+use crate::tile::base::{Tile, TileExpand};
+use crate::tile::index::IndexTable;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::global::GlobalOperand;
+use crate::tile::kind::memory::tma::TmaData;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::placement::Placement;
 
 /// An operand as a single launch argument: its values, a buffer or a TMA tensor map, its comptime
 /// [`TileSpec`], the element its buffer holds, and the scales they are read under.
@@ -99,7 +121,7 @@ impl<'a> TileTensor<'a> {
     }
 
     /// This operand as the slots of a [`LastArrival`] at the `i`-th box `portion` touches, under
-    /// `partitioning`, whose cube level shares its steps ([`shared_by`](Levels::shared_by)). The
+    /// `partitioning`, whose cube level shares its steps ([`shared_by`](crate::Levels::shared_by)). The
     /// operand is laid out as [`Partitioning::arrival_slots`] says for its dimensions.
     pub fn last_arrival<'t, V: Size>(
         &mut self,
@@ -112,7 +134,7 @@ impl<'a> TileTensor<'a> {
     }
 
     /// This operand as the carry of a [`Relay`]: the box the cubes splitting the contraction along
-    /// its [`across`](Levels::across) dimension take their turns at, under `partitioning`, whose
+    /// its [`across`](crate::Levels::across) dimension take their turns at, under `partitioning`, whose
     /// first level is the cube level. `turns` arrives holding zero and is left holding zero.
     pub fn relay<'t, V: Size>(
         &mut self,
@@ -549,8 +571,7 @@ impl TileTensorLaunch {
 
     /// This tensor map's cells read as the words `field` values are packed in, eight `e2m1` to
     /// a word: what a TMA engine moves of a packed operand, which a stage holds as it lies.
-    /// `field` is read as stated: the field as the device reads it is
-    /// [`Field::read_on`]'s.
+    /// The device's decode strategy for `field` is resolved during kernel lowering.
     ///
     /// # Panics
     ///
@@ -1188,6 +1209,7 @@ mod tests {
     use cubecl::zspace;
 
     use super::*;
+    use crate::space::partition::level::Level;
 
     /// Queries packed end to end viewed once per sequence repeat their buffer at stride zero, so
     /// the view's shape counts `2^33` values a `u32` launch cannot hold, though its buffer holds

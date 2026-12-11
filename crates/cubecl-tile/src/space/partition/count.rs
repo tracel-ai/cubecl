@@ -1,6 +1,7 @@
 //! [`Count`]: how many tiles a level takes along one of its dimensions.
 
-use crate::{ComputeScope, Extent};
+use crate::space::extent::Extent;
+use crate::space::partition::compute_scope::ComputeScope;
 
 /// How many tiles a level takes along one of its dimensions.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

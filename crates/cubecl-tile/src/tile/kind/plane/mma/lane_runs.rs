@@ -30,6 +30,7 @@
 //! holding whatever those units read: the rows a store drops, and that a fused consumer of the
 //! accumulator masks as it masks any cell past the product's edge.
 
+use crate::tile::kind::memory::base::Guard;
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MatrixShape, MmaDefinition},
     ir::{ElemType, FloatKind, TargetProperties, types::Fp8Format},
@@ -37,10 +38,16 @@ use cubecl::{
 };
 
 use super::widths::*;
-use crate::*;
+use crate::operand::packing::Packing;
+use crate::ops::matmul::instruction::MmaShape;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::view::matrix::TileMatrix;
+use crate::tile::kind::plane::mma::base::DeepLoad;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
 
 /// `e2m1` values one stored word holds.
-pub const E2M1_PER_WORD: usize = 8;
+use crate::operand::packing::E2M1_PER_WORD;
 
 /// How a target's 16-bit manual-mma instruction lays `k` out across a plane's units: unit `u`
 /// holds one of `units_per_row` parts of the instruction's `k` along one of `rows_spanned` rows
@@ -80,42 +87,23 @@ pub enum LaneOrder {
     RowsFirst,
 }
 
-/// NVIDIA's `m16n8k16`: unit `u` holds quad `u % 4` of `k`, an `A`'s rows `u / 4` and
-/// `u / 4 + 8`, a `B`'s column `u / 4`.
-pub const NVIDIA_M16N8K16: LaneMap = LaneMap {
-    edges: (16, 8),
-    depths: &[16],
-    units_per_row: 4,
-    rows_spanned: 8,
-    rows_per_a_unit: 2,
-    order: LaneOrder::PartsFirst,
-    own_order_is_run: false,
-};
+impl LaneOrder {
+    /// The row of `A` (first held row) or column of `B` that unit `u` holds.
+    fn row_of(self, u: usize, units_per_row: usize, rows_spanned: usize) -> usize {
+        match self {
+            LaneOrder::PartsFirst => (u / units_per_row) % rows_spanned,
+            LaneOrder::RowsFirst => u % rows_spanned,
+        }
+    }
 
-/// RDNA3's `16 × 16`, sixteen or thirty-two deep: unit `u` holds every value of `k` along row
-/// `u % 16` of an `A`, or that column of a `B`, in order, the plane's two halves holding the
-/// same.
-pub const RDNA3_16X16: LaneMap = LaneMap {
-    edges: (16, 16),
-    depths: &[16, 32],
-    units_per_row: 1,
-    rows_spanned: 16,
-    rows_per_a_unit: 1,
-    order: LaneOrder::PartsFirst,
-    own_order_is_run: true,
-};
-
-/// RDNA4's `16 × 16`, sixteen or thirty-two deep: unit `u` holds half `u / 16` of the `k` along
-/// row `u % 16` of an `A`, or that column of a `B`, in order, every cell held once.
-pub const RDNA4_16X16: LaneMap = LaneMap {
-    edges: (16, 16),
-    depths: &[16, 32],
-    units_per_row: 2,
-    rows_spanned: 16,
-    rows_per_a_unit: 1,
-    order: LaneOrder::RowsFirst,
-    own_order_is_run: true,
-};
+    /// Which part of `k` unit `u` holds along its row.
+    fn part_of(self, u: usize, units_per_row: usize, rows_spanned: usize) -> usize {
+        match self {
+            LaneOrder::PartsFirst => u % units_per_row,
+            LaneOrder::RowsFirst => (u / rows_spanned) % units_per_row,
+        }
+    }
+}
 
 impl LaneMap {
     /// Units of the plane a lane map lays out: the plane a kernel reading lane runs is launched
@@ -142,46 +130,163 @@ impl LaneMap {
 impl TryFrom<&TargetProperties> for LaneMap {
     type Error = &'static str;
 
-    /// The lane map `target` lays its 16-bit instruction out in: a 32-unit plane of 32-bit
-    /// registers, `A` along its rows and `B` along its columns, every cell held by both halves of
-    /// the plane (RDNA3's `16 × 16`) or once: the plane's second half starting the columns of a
-    /// `16 × 16` `B` over again where each half holds its own part of `k` (RDNA4's), NVIDIA's
-    /// `m16n8k16` otherwise.
+    /// The lane map `target` lays its 16-bit instruction out in, derived from its stated per-lane
+    /// element positions (`MmaProperties::element_positions_of`): a 32-unit plane of 32-bit
+    /// registers, `A` along its rows and `B` along its columns, every unit holding one column of
+    /// `B` and `m / n` rows of `A` spaced `n` apart across the same `k` slots.
     ///
     /// # Errors
     ///
-    /// A target laying its registers out otherwise, which lane runs do not read.
+    /// A target with unstated element positions or whose 16-bit instruction lays out its registers
+    /// otherwise, which lane runs do not read.
     fn try_from(target: &TargetProperties) -> Result<Self, Self::Error> {
-        let mma = &target.mma;
-        let laid_out = mma.const_plane_lane_count as usize == Self::PLANE_UNITS
-            && mma.register_size_bits == 32
-            && mma.register_layout_a == MatrixLayout::RowMajor
-            && mma.register_layout_b == MatrixLayout::ColMajor;
-        let refused = "the target lays out no 16-bit instruction lane runs read: NVIDIA's \
-                       m16n8k16, RDNA3's 16x16 or RDNA4's 16x16";
-        match (mma.register_copy_count_a, mma.register_copy_count_b) {
-            _ if !laid_out => Err(refused),
-            (1, 1) if halves_split_k(target) => Ok(RDNA4_16X16),
-            (1, 1) => Ok(NVIDIA_M16N8K16),
-            (2, 2) => Ok(RDNA3_16X16),
-            _ => Err(refused),
-        }
+        cached_lane_map(target)
     }
 }
 
-/// Whether the second half of `target`'s plane holds the first column of a 16-bit `16 × 16 × 16`
-/// `B` again, each half its own part of `k`, as its stated element positions place it: RDNA4's
-/// layout, where NVIDIA's `m16n8k16` gives unit 16 a column of its own.
-fn halves_split_k(target: &TargetProperties) -> bool {
-    let shape = MatrixShape::from((16, 16, 16));
-    let half = ElemType::Float(FloatKind::F16);
-    target
-        .mma
-        .element_positions_of(MatrixIdent::B, shape, half)
-        .is_some_and(|positions| {
-            let (row, col) = positions.of_nth(LaneMap::PLANE_UNITS / 2, 0);
-            col == 0 && row > 0
-        })
+/// Cached [`LaneMap`] per target: a target's lane map depends only on its static MMA properties,
+/// while kernel planning reads it for every candidate.
+fn cached_lane_map(target: &TargetProperties) -> Result<LaneMap, &'static str> {
+    const MAX_CACHED_TARGET_COUNT: usize = 64;
+    static CACHE: cubecl::environment::sync::RwLock<
+        Vec<(TargetProperties, Result<LaneMap, &'static str>)>,
+    > = cubecl::environment::sync::RwLock::new(Vec::new());
+
+    if let Some((_, map)) = CACHE.read().iter().find(|(kept, _)| kept == target) {
+        return *map;
+    }
+    let map = derive_lane_map(target);
+    let mut cache = CACHE.write();
+    if cache.len() < MAX_CACHED_TARGET_COUNT && !cache.iter().any(|(kept, _)| kept == target) {
+        cache.push((target.clone(), map));
+    }
+    map
+}
+
+fn derive_lane_map(target: &TargetProperties) -> Result<LaneMap, &'static str> {
+    let mma = &target.mma;
+    let refused = "the target states no 16-bit manual-mma element layout that lane runs read";
+    if mma.const_plane_lane_count as usize != LaneMap::PLANE_UNITS
+        || mma.register_size_bits != 32
+        || mma.register_layout_a != MatrixLayout::RowMajor
+        || mma.register_layout_b != MatrixLayout::ColMajor
+        || mma.register_copy_count_a != mma.register_copy_count_b
+    {
+        return Err(refused);
+    }
+    for (m, n) in [(16, 8), (16, 16)] {
+        if let Some(base) = lane_map_for_shape(mma, m, n, 16) {
+            let depths: &'static [usize] = match lane_map_for_shape(mma, m, n, 32) {
+                Some(deep) if deep == base => &[16, 32],
+                _ => &[16],
+            };
+            return Ok(LaneMap { depths, ..base });
+        }
+    }
+    Err(refused)
+}
+
+/// Derives and verifies a [`LaneMap`] for `mma`'s 16-bit `(m, n, k)` instruction directly from its
+/// per-lane element positions (`element_positions_of`). Returns `None` if positions are unstated
+/// or do not match a lane-run layout.
+fn lane_map_for_shape(
+    mma: &cubecl::ir::MmaProperties,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Option<LaneMap> {
+    let lanes = LaneMap::PLANE_UNITS;
+    let copies = mma.register_copy_count_a;
+    if copies == 0 || !lanes.is_multiple_of(copies) || !m.is_multiple_of(n) {
+        return None;
+    }
+    let elem = ElemType::Float(FloatKind::F16);
+    let shape = MatrixShape::from((m, n, k));
+    let pos_a = mma.element_positions_of(MatrixIdent::A, shape, elem)?;
+    let pos_b = mma.element_positions_of(MatrixIdent::B, shape, elem)?;
+    let a_cells = mma.elems_per_lane(MatrixIdent::A, m * k);
+    let b_cells = mma.elems_per_lane(MatrixIdent::B, k * n);
+    if b_cells == 0 || !k.is_multiple_of(b_cells) {
+        return None;
+    }
+    let rows_spanned = n;
+    let units_per_row = k / b_cells;
+    let rows_per_a_unit = m / rows_spanned;
+    if a_cells != rows_per_a_unit * b_cells || units_per_row * rows_spanned * copies != lanes {
+        return None;
+    }
+    let order = [LaneOrder::PartsFirst, LaneOrder::RowsFirst]
+        .into_iter()
+        .find(|&candidate| {
+            (0..lanes).all(|u| {
+                let expected_col = candidate.row_of(u, units_per_row, rows_spanned);
+                (0..b_cells).all(|nth| pos_b.of_nth(u, nth).1 == expected_col)
+            })
+        })?;
+    let mut b_covered = vec![0usize; k * n];
+    let mut part_k: Vec<Option<Vec<usize>>> = vec![None; units_per_row];
+    for u in 0..lanes {
+        let part = order.part_of(u, units_per_row, rows_spanned);
+        let mut ks = Vec::with_capacity(b_cells);
+        for nth in 0..b_cells {
+            let (k_idx, col) = pos_b.of_nth(u, nth);
+            if k_idx >= k || col >= n {
+                return None;
+            }
+            b_covered[k_idx * n + col] += 1;
+            ks.push(k_idx);
+        }
+        match &part_k[part] {
+            Some(prev) if *prev != ks => return None,
+            Some(_) => {}
+            None => part_k[part] = Some(ks),
+        }
+    }
+    if !b_covered.iter().all(|&count| count == copies) {
+        return None;
+    }
+    let part_k: Vec<Vec<usize>> = part_k.into_iter().collect::<Option<_>>()?;
+    let a_vec = mma.vector_size(MatrixIdent::A, shape, elem);
+    let b_vec = mma.vector_size(MatrixIdent::B, shape, elem);
+    if a_vec == 0 || b_vec == 0 || !b_cells.is_multiple_of(a_vec) || !b_cells.is_multiple_of(b_vec)
+    {
+        return None;
+    }
+    let mut a_covered = vec![0usize; m * k];
+    for u in 0..lanes {
+        let row0 = order.row_of(u, units_per_row, rows_spanned);
+        let part = order.part_of(u, units_per_row, rows_spanned);
+        for nth in 0..a_cells {
+            let vec_idx = nth / a_vec;
+            let in_vec = nth % a_vec;
+            let held_row = vec_idx % rows_per_a_unit;
+            let k_slot = (vec_idx / rows_per_a_unit) * a_vec + in_vec;
+            let expected_row = row0 + held_row * rows_spanned;
+            let expected_k = part_k[part][k_slot];
+            let (row, col) = pos_a.of_nth(u, nth);
+            if (row, col) != (expected_row, expected_k) {
+                return None;
+            }
+            a_covered[row * k + col] += 1;
+        }
+    }
+    if !a_covered.iter().all(|&count| count == copies) {
+        return None;
+    }
+    let own_order_is_run = part_k.iter().enumerate().all(|(part, ks)| {
+        ks.iter()
+            .enumerate()
+            .all(|(i, &k_idx)| k_idx == part * b_cells + i)
+    });
+    Some(LaneMap {
+        edges: (m, n),
+        depths: &[16],
+        units_per_row,
+        rows_spanned,
+        rows_per_a_unit,
+        order,
+        own_order_is_run,
+    })
 }
 
 #[cube]
@@ -729,10 +834,10 @@ pub fn mma_execute_lane_runs<L: Numeric, R: Numeric, A: Numeric>(
 ) {
     let a_registers = def.vectors_per_lane(MatrixIdent::A);
     let b_registers = def.vectors_per_lane(MatrixIdent::B);
+    let mut a = Array::<Vector<L, NL>>::new(a_registers);
+    let mut b = Array::<Vector<R, NR>>::new(b_registers);
     #[unroll]
     for s in 0..steps {
-        let mut a = Array::<Vector<L, NL>>::new(a_registers);
-        let mut b = Array::<Vector<R, NR>>::new(b_registers);
         #[unroll]
         for i in 0..a_registers {
             a[i] = lhs[comptime!(s * a_registers + i)];
@@ -748,8 +853,34 @@ pub fn mma_execute_lane_runs<L: Numeric, R: Numeric, A: Numeric>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl::ir::amd::{AmdMatrixCore, AmdMfma, AmdWmma};
+    use cubecl::ir::{MmaLanes, MmaProperties};
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
+
+    fn mma_sync_map() -> LaneMap {
+        LaneMap::try_from(&TargetProperties {
+            mma: MmaProperties {
+                lanes: MmaLanes::MmaSync,
+                ..Default::default()
+            },
+        })
+        .expect("MmaSync should derive a LaneMap")
+    }
+
+    fn rdna3_map() -> LaneMap {
+        LaneMap::try_from(&TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna3).mma_properties(),
+        })
+        .expect("RDNA3 should derive a LaneMap")
+    }
+
+    fn rdna4_map() -> LaneMap {
+        LaneMap::try_from(&TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
+        })
+        .expect("RDNA4 should derive a LaneMap")
+    }
 
     /// A run two sixteen-deep instructions deep on `map`.
     fn two_steps(
@@ -775,13 +906,16 @@ mod tests {
     /// RDNA3 or RDNA4 one's eights in order.
     #[test]
     fn each_register_takes_one_vector_of_the_run() {
+        let mma_sync = mma_sync_map();
+        let rdna3 = rdna3_map();
+        let rdna4 = rdna4_map();
         for (map, ident, registers_per_step, cells_per_register) in [
-            (NVIDIA_M16N8K16, MatrixIdent::A, 4, 2),
-            (NVIDIA_M16N8K16, MatrixIdent::B, 2, 2),
-            (RDNA3_16X16, MatrixIdent::A, 2, 8),
-            (RDNA3_16X16, MatrixIdent::B, 2, 8),
-            (RDNA4_16X16, MatrixIdent::A, 1, 8),
-            (RDNA4_16X16, MatrixIdent::B, 1, 8),
+            (mma_sync, MatrixIdent::A, 4, 2),
+            (mma_sync, MatrixIdent::B, 2, 2),
+            (rdna3, MatrixIdent::A, 2, 8),
+            (rdna3, MatrixIdent::B, 2, 8),
+            (rdna4, MatrixIdent::A, 1, 8),
+            (rdna4, MatrixIdent::B, 1, 8),
         ] {
             let run = two_steps(map, ident, registers_per_step, cells_per_register);
             let mut registers: Vec<_> = (0..run.rows_per_unit())
@@ -798,12 +932,12 @@ mod tests {
                 "{map:?}, {ident:?}"
             );
         }
-        let a = two_steps(NVIDIA_M16N8K16, MatrixIdent::A, 4, 2);
+        let a = two_steps(mma_sync, MatrixIdent::A, 4, 2);
         assert_eq!(
             (a.register(0, 0), a.register(0, 1), a.register(2, 0)),
             (0, 1, 2)
         );
-        let a = two_steps(RDNA3_16X16, MatrixIdent::A, 2, 8);
+        let a = two_steps(rdna3, MatrixIdent::A, 2, 8);
         assert_eq!(
             (a.register(0, 0), a.register(8, 0), a.register(16, 0)),
             (0, 1, 2)
@@ -814,59 +948,140 @@ mod tests {
     /// on RDNA3; a window of fewer is short.
     #[test]
     fn a_window_of_fewer_rows_than_the_units_cover_is_short() {
+        let mma_sync = mma_sync_map();
+        let rdna3 = rdna3_map();
+        let rdna4 = rdna4_map();
         let run = |map, ident, rows| LaneRun {
             rows,
             ..two_steps(map, ident, 2, 2)
         };
-        assert_eq!(run(NVIDIA_M16N8K16, MatrixIdent::A, 16).covered_rows(), 16);
-        assert_eq!(run(NVIDIA_M16N8K16, MatrixIdent::B, 8).covered_rows(), 8);
-        assert_eq!(run(RDNA3_16X16, MatrixIdent::B, 16).covered_rows(), 16);
-        assert!(run(RDNA3_16X16, MatrixIdent::B, 8).short());
-        assert!(!run(NVIDIA_M16N8K16, MatrixIdent::B, 8).short());
-        assert_eq!(run(RDNA4_16X16, MatrixIdent::A, 16).covered_rows(), 16);
+        assert_eq!(run(mma_sync, MatrixIdent::A, 16).covered_rows(), 16);
+        assert_eq!(run(mma_sync, MatrixIdent::B, 8).covered_rows(), 8);
+        assert_eq!(run(rdna3, MatrixIdent::B, 16).covered_rows(), 16);
+        assert!(run(rdna3, MatrixIdent::B, 8).short());
+        assert!(!run(mma_sync, MatrixIdent::B, 8).short());
+        assert_eq!(run(rdna4, MatrixIdent::A, 16).covered_rows(), 16);
     }
 
-    /// A target that holds each `16 × 16` cell once is RDNA4's where its plane's second half starts
-    /// the columns of a `B` over again, NVIDIA's `m16n8k16` where it holds columns of its own.
+    /// Supported 32-lane targets derive their lane maps purely from stated element positions.
     #[test]
-    fn a_target_holding_each_cell_once_is_told_apart_by_its_positions() {
-        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
-        let rdna4 = TargetProperties {
-            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
+    fn targets_derive_their_lane_maps_from_stated_positions() {
+        assert_eq!(
+            mma_sync_map(),
+            LaneMap {
+                edges: (16, 8),
+                depths: &[16],
+                units_per_row: 4,
+                rows_spanned: 8,
+                rows_per_a_unit: 2,
+                order: LaneOrder::PartsFirst,
+                own_order_is_run: false,
+            }
+        );
+        assert_eq!(
+            rdna3_map(),
+            LaneMap {
+                edges: (16, 16),
+                depths: &[16, 32],
+                units_per_row: 1,
+                rows_spanned: 16,
+                rows_per_a_unit: 1,
+                order: LaneOrder::PartsFirst,
+                own_order_is_run: true,
+            }
+        );
+        assert_eq!(
+            rdna4_map(),
+            LaneMap {
+                edges: (16, 16),
+                depths: &[16, 32],
+                units_per_row: 2,
+                rows_spanned: 16,
+                rows_per_a_unit: 1,
+                order: LaneOrder::RowsFirst,
+                own_order_is_run: true,
+            }
+        );
+    }
+
+    #[test]
+    fn unstated_positions_derive_no_lane_map() {
+        assert!(LaneMap::try_from(&TargetProperties::default()).is_err());
+    }
+
+    #[test]
+    fn simdgroup_layout_derives_no_lane_map() {
+        assert!(
+            LaneMap::try_from(&TargetProperties {
+                mma: MmaProperties {
+                    lanes: MmaLanes::Simdgroup,
+                    ..Default::default()
+                },
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn non_32_lane_target_derives_no_lane_map() {
+        assert!(
+            LaneMap::try_from(&TargetProperties {
+                mma: AmdMatrixCore::Mfma(AmdMfma::Cdna3).mma_properties(),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mismatched_register_properties_derive_no_lane_map() {
+        let base = MmaProperties {
+            lanes: MmaLanes::MmaSync,
+            ..Default::default()
         };
-        let rdna3 = TargetProperties {
-            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna3).mma_properties(),
-        };
-        let nvidia = TargetProperties {
-            mma: cubecl::ir::MmaProperties {
-                lanes: cubecl::ir::MmaLanes::MmaSync,
-                ..Default::default()
+        for invalid in [
+            MmaProperties {
+                register_size_bits: 64,
+                ..base.clone()
             },
-        };
-        assert_eq!(LaneMap::try_from(&rdna4), Ok(RDNA4_16X16));
-        assert_eq!(LaneMap::try_from(&rdna3), Ok(RDNA3_16X16));
-        assert_eq!(LaneMap::try_from(&nvidia), Ok(NVIDIA_M16N8K16));
+            MmaProperties {
+                register_layout_a: MatrixLayout::ColMajor,
+                ..base.clone()
+            },
+            MmaProperties {
+                register_layout_b: MatrixLayout::RowMajor,
+                ..base.clone()
+            },
+            MmaProperties {
+                register_copy_count_b: 2,
+                ..base
+            },
+        ] {
+            assert!(LaneMap::try_from(&TargetProperties { mma: invalid }).is_err());
+        }
     }
 
-    /// A unit of NVIDIA's `m16n8k16` holds quad `u % 4` of `k` along row `u / 4`.
+    /// A unit of `m16n8k16` holds quad `u % 4` of `k` along row `u / 4`.
     #[test]
-    fn an_nvidia_unit_counts_its_quad_first() {
-        assert_eq!(lane_part::harness::<TestRuntime>(13, NVIDIA_M16N8K16), 1);
-        assert_eq!(lane_row::harness::<TestRuntime>(13, NVIDIA_M16N8K16), 3);
+    fn an_m16n8k16_unit_counts_its_quad_first() {
+        let map = mma_sync_map();
+        assert_eq!(lane_part::harness::<TestRuntime>(13, map), 1);
+        assert_eq!(lane_row::harness::<TestRuntime>(13, map), 3);
     }
 
     /// A unit of RDNA3's `16 × 16` holds the whole `k` of row `u % 16`, the plane's halves alike.
     #[test]
     fn an_rdna3_unit_holds_all_of_k_along_its_row() {
-        assert_eq!(lane_part::harness::<TestRuntime>(17, RDNA3_16X16), 0);
-        assert_eq!(lane_row::harness::<TestRuntime>(17, RDNA3_16X16), 1);
+        let map = rdna3_map();
+        assert_eq!(lane_part::harness::<TestRuntime>(17, map), 0);
+        assert_eq!(lane_row::harness::<TestRuntime>(17, map), 1);
     }
 
     /// A unit of RDNA4's `16 × 16` holds half `u / 16` of `k` along row `u % 16`.
     #[test]
     fn an_rdna4_unit_holds_half_of_k_along_its_row() {
-        assert_eq!(lane_part::harness::<TestRuntime>(17, RDNA4_16X16), 1);
-        assert_eq!(lane_row::harness::<TestRuntime>(17, RDNA4_16X16), 1);
-        assert_eq!(lane_part::harness::<TestRuntime>(3, RDNA4_16X16), 0);
+        let map = rdna4_map();
+        assert_eq!(lane_part::harness::<TestRuntime>(17, map), 1);
+        assert_eq!(lane_row::harness::<TestRuntime>(17, map), 1);
+        assert_eq!(lane_part::harness::<TestRuntime>(3, map), 0);
     }
 }
