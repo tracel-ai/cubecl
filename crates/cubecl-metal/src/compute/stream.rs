@@ -17,7 +17,7 @@ use cubecl_server::{
     },
     server::BufferBinding,
     storage::BytesStorage,
-    stream::{EventStreamBackend, StreamCapture, StreamMemory},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -500,7 +500,7 @@ impl std::fmt::Debug for MetalStream {
     }
 }
 
-impl StreamMemory for MetalStream {
+impl Tainter for MetalStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management
             .failure(&binding.memory, binding.range())
@@ -613,14 +613,7 @@ impl MetalEvent {
                 backtrace: cubecl_environment::backtrace::BackTrace::capture(),
             });
         }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        if let Some(reason) = self.fault.lock().clone() {
-            return Err(ServerError::Generic {
-                reason: format!("the Metal stream faulted at execution time: {reason}"),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
-            });
-        }
-        Ok(())
+        self.fault()
     }
 
     /// Make the work `queue` submits from here wait for this event.
@@ -646,15 +639,40 @@ impl MetalEvent {
     }
 }
 
+impl MetalEvent {
+    /// The stream's sticky fault slot, as the error a wait on a signaled
+    /// event fails with. Read after an acquire fence, so it sees every fault
+    /// recorded before the event was signaled.
+    fn fault(&self) -> Result<(), ServerError> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        match self.fault.lock().clone() {
+            Some(reason) => Err(ServerError::Generic {
+                reason: format!("the Metal stream faulted at execution time: {reason}"),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
 impl cubecl_server::memory_management::drop_queue::StreamSyncer for MetalEvent {
     fn sync_host(self) -> Result<(), ServerError> {
         self.sync_host()
+    }
+
+    /// The stream's recorded GPU-time fault answers once the event is
+    /// signaled, as [`sync_host`](MetalEvent::sync_host) reports it.
+    fn is_reached(&self) -> Result<bool, ServerError> {
+        if !self.is_complete() {
+            return Ok(false);
+        }
+        self.fault().map(|()| true)
     }
 }
 
 /// Backend for creating Metal streams
 #[derive(Debug)]
-pub struct MetalStreamBackend {
+pub struct MetalEventStreamSyncer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
@@ -663,7 +681,7 @@ pub struct MetalStreamBackend {
     captures: DeviceCaptures,
 }
 
-impl MetalStreamBackend {
+impl MetalEventStreamSyncer {
     pub fn new(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         mem_props: MemoryDeviceProperties,
@@ -681,7 +699,7 @@ impl MetalStreamBackend {
     }
 }
 
-impl EventStreamBackend for MetalStreamBackend {
+impl EventStreamSyncer for MetalEventStreamSyncer {
     type Stream = MetalStream;
     type Event = MetalEvent;
 
@@ -753,7 +771,7 @@ impl EventStreamBackend for MetalStreamBackend {
         })
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
         stream.queue().flush()
     }
 
@@ -767,16 +785,16 @@ impl EventStreamBackend for MetalStreamBackend {
             .unwrap_or(u64::MAX)
     }
 
-    fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
+    fn sync_device(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
         event.sync_device(&mut stream.queue());
         Ok(())
     }
 
-    fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
         event.sync_host()
     }
 
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
     }
 }

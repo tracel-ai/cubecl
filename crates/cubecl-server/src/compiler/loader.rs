@@ -1046,9 +1046,7 @@ mod tests {
     use alloc::vec;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use cubecl_environment::backtrace::BackTrace;
-    use cubecl_environment::persistence::{
-        CacheOption, MemoryStorage, Namespace, Store, StoreOptions,
-    };
+    use cubecl_environment::persistence::{CacheOption, Namespace, Store, StoreOptions};
     use std::sync::Mutex;
 
     /// Nothing compiles before something asks: queuing is free, and a load
@@ -1947,11 +1945,11 @@ mod tests {
             in_races: false,
         };
         let number = LOADERS.fetch_add(1, Ordering::Relaxed);
-        let storage = MemoryStorage::new(&alloc::format!("work-launches-{number}"));
+        let namespace = Namespace::from(alloc::format!("work-launches-{number}"));
         let store = || {
             Store::new(
                 StoreOptions::new()
-                    .storage_with(Box::new(storage.clone()), Namespace::from("used"))
+                    .shared_memory(namespace.clone())
                     .cache(CacheOption::Lazy),
             )
         };

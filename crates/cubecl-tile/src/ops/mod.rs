@@ -7,6 +7,4 @@ pub(crate) mod product;
 pub(crate) mod reduce;
 pub mod softmax;
 
-pub(crate) use line_position::LinePosition;
-pub(crate) use matmul::*;
 // product adds `Tile` impls only; nothing to re-export.

@@ -3,7 +3,14 @@
 use cubecl::prelude::*;
 
 use super::ring::walk_pair;
-use crate::*;
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::stage::pipeline::base::Stages;
+use crate::stage::pipeline::payload::pair::OperandPair;
+use crate::stage::pipeline::pipelining::PipelineBoundary;
+use crate::stage::pipeline::slot::Slot;
+use crate::stage::pipeline::step_contractor::{StepContractor, StepContractorExpand};
+use crate::tile::base::Tile;
 
 /// Walks stages whose every stage a [`StepContractor`] contracts: step by step, the operand read
 /// where it lies loaded a step ahead, where more than one stage is in flight and the stages hold

@@ -2,7 +2,7 @@ use cubecl::prelude::*;
 use cubecl_std::tensor::{View, layout::Coordinates};
 
 /// A [`View`] plus a comptime `check` flag: reads past the overhang return its fill, zero unless
-/// one is given ([`Boundary::Identity`](crate::Boundary::Identity)), writes skip.
+/// one is given ([`Boundary::Identity`](crate::kind::Boundary::Identity)), writes skip.
 #[derive(CubeType)]
 pub struct Masked<'a, T: CubePrimitive, C: Coordinates + 'a> {
     view: View<'a, T, C>,

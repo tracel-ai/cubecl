@@ -1,14 +1,19 @@
 //! An operand's dimensions mapped onto its buffer's physical axes.
 
-use crate::Addressed;
-use crate::MAX_RANK;
+use crate::layout::projection::axes_builder::AxesBuilder;
+use crate::layout::projection::axis_map::Addressed;
+use crate::space::base::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
-use crate::layout::storage::pieces_named;
-use crate::{
-    AnchorSlots, AxesBuilder, Composition, Decline, Digit, Dimension, Divisor, Geometry, LineRead,
-    Offset, PhysicalAxisMap, Quotient, Radix, TermStep, WalkUnits,
+use crate::layout::projection::axis_map::{
+    Composition, Digit, Divisor, Offset, PhysicalAxisMap, Quotient, Radix, TermStep,
 };
+use crate::layout::projection::in_kernel::{AnchorSlots, LineRead};
+use crate::layout::projection::walk_units::WalkUnits;
+use crate::layout::projection::without::axes_without;
+use crate::layout::storage::pieces_named;
+use crate::operand::decline::Decline;
+use crate::{Dimension, Geometry};
 
 /// An operand's dimensions mapped onto its buffer's physical axes.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -245,6 +250,42 @@ impl Projection {
             .iter()
             .map(|map| map.clone().flattened(into, merged))
             .collect()
+    }
+
+    /// This projection without `dimension`, its axis dropped: what a window reads once
+    /// `dimension` is held at one index, which its caller folds into the operand's base.
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` sits alone on an axis of its own ([`own_axis`](Self::own_axis)).
+    ///
+    /// # Guarantees
+    ///
+    /// Every other point maps, on every axis kept, to the coordinate it mapped to; the other axes
+    /// keep their order.
+    ///
+    /// # Panics
+    ///
+    /// Where `dimension` breaks its Assumption.
+    pub(crate) fn without(&self, dimension: Dimension) -> Projection {
+        let Some(axis) = self.own_axis(dimension) else {
+            panic!(
+                "Projection::without: {dimension:?} should sit alone on an axis of its own, at \
+                 coefficient 1, offset 0 and no division"
+            )
+        };
+        let (physical, dimensions) =
+            axes_without(&self.physical, &self.dimensions, axis, dimension);
+        Projection::of_maps(&dimensions, physical)
+    }
+
+    /// The axis that is `dimension` alone, at coefficient `1`, offset `0` and no division, where
+    /// no other axis carries it.
+    pub(crate) fn own_axis(&self, dimension: Dimension) -> Option<usize> {
+        match self.carriers(dimension).as_slice() {
+            &[axis] if self.physical[axis].as_stated().is_identity(dimension) => Some(axis),
+            _ => None,
+        }
     }
 
     /// [`direct`](Projection::direct) over a space's own dimensions.
@@ -945,7 +986,55 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Scale;
+    use crate::layout::projection::axis_map::Scale;
+
+    /// The coordinate each axis of `projection` maps `point` to, `point` one coordinate per
+    /// dimension in its order: `(Σ coordinate · coefficient + offset) / divisor`.
+    fn mapped(projection: &Projection, point: &[isize]) -> Vec<isize> {
+        projection
+            .physical
+            .iter()
+            .map(|map| {
+                let stated = map.as_stated();
+                let sum: isize = stated
+                    .terms
+                    .iter()
+                    .map(|term| point[projection.position(term.dimension)] * term.scale.get())
+                    .sum();
+                (sum + stated.offset.get()).div_euclid(stated.divisor.bound() as isize)
+            })
+            .collect()
+    }
+
+    const S: Dimension = Dimension(7);
+
+    /// Without a dimension of its own axis, every other point lands where it did, that axis gone.
+    #[test]
+    fn a_projection_without_a_dimension_drops_its_axis() {
+        let whole = Projection::direct(&[A, S, B]);
+        let without = whole.without(S);
+        assert_eq!(without.dimensions(), &[A, B]);
+        for a in 0..3 {
+            for n in 0..5 {
+                let mut kept = mapped(&whole, &[a, 1, n]);
+                kept.remove(1);
+                assert_eq!(mapped(&without, &[a, n]), kept, "at ({a}, {n})");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "should sit alone on an axis of its own")]
+    fn a_dimension_sharing_an_axis_is_not_dropped() {
+        Projection::new(
+            &[A, S, B],
+            &[
+                PhysicalAxisMap::affine(&[(A, 1), (S, 4)]),
+                PhysicalAxisMap::of(B),
+            ],
+        )
+        .without(S);
+    }
 
     /// Block scales omit the in-block dimension and count the split axis in blocks.
     #[test]
@@ -1367,7 +1456,7 @@ mod tests {
             Some(Digit {
                 place_value: Radix::Static(1),
                 extent: Radix::Dynamic,
-                quotient: Quotient::Whole,
+                quotient: Quotient::Whole
             })
         );
         assert_eq!(&digits.digit_dimensions()[..], &[A, B]);

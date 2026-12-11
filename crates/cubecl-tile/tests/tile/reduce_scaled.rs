@@ -16,11 +16,8 @@ const ROW: Dimension = Dimension(0);
 /// Which block of columns, and where inside it. Together they are the column dimension.
 const CB: Dimension = Dimension(1);
 const CI: Dimension = Dimension(2);
-/// The output's one column: a register block drains into a matrix.
+/// The output's one column.
 const C: Dimension = Dimension(3);
-
-/// The register block the reduction in registers accumulates in.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `out[row]` the reduction over `col` of `weights[row, col] · scales[row, col / inside]` under
 /// `monoid`, into memory.
@@ -42,30 +39,10 @@ fn reduce_scaled_into_memory(
     }
 }
 
-/// [`reduce_scaled_into_memory`] into a register block that lives across the walk.
-#[cube(launch)]
-fn reduce_scaled_in_registers(
-    weights: &TileTensor<'_>,
-    scales: &TileTensor<'_>,
-    out: &mut TileTensor<'_>,
-    space: Partitioning,
-    #[comptime] level: Level,
-) {
-    let weights = weights.tile(&space).mul(&scales.tile(&space));
-    let out = out.tile_mut(&space);
-    let mut sum = out.block_reducer::<f32>(&weights, SOFTWARE_MATMUL, Monoid::Sum);
-    sum.init::<f32>(0.0f32);
-    for region in space.over(&level) {
-        let mut sum_region = sum.at(&region);
-        sum_region.reduce_dimension_accumulate(&weights.at(&region), Monoid::Sum);
-    }
-    sum.drained_into(&out);
-}
-
 /// Packed signed 4-bit weights, `rows × blocks · inside`, each block of `inside` columns of a row
-/// under its own scale, summed along the columns into memory or into registers, a leaf
-/// `leaf_blocks` blocks long: a line a block.
-fn check_reduce_under_scales(registers: bool, blocks: usize, leaf_blocks: usize) {
+/// under its own scale, summed along the columns into memory, a leaf `leaf_blocks` blocks long:
+/// a line a block.
+fn check_reduce_under_scales(blocks: usize, leaf_blocks: usize) {
     let (rows, inside) = (4, 8);
     let cols = blocks * inside;
     let field = QuantValue::Q4S;
@@ -146,55 +123,37 @@ fn check_reduce_under_scales(registers: bool, blocks: usize, leaf_blocks: usize)
         .build()
         .unwrap();
     let level = launch.partitioning().level(0);
-    match registers {
-        false => reduce_scaled_into_memory::launch(
-            &client,
-            launch.cube_count(),
-            launch.cube_dim(),
-            w_op.arg(),
-            s_op.arg(),
-            out_op.arg(),
-            launch.partitioning_arg(),
-            level,
-            Monoid::Sum,
-        ),
-        true => reduce_scaled_in_registers::launch(
-            &client,
-            launch.cube_count(),
-            launch.cube_dim(),
-            w_op.arg(),
-            s_op.arg(),
-            out_op.arg(),
-            launch.partitioning_arg(),
-            level,
-        ),
-    }
+    reduce_scaled_into_memory::launch(
+        &client,
+        launch.cube_count(),
+        launch.cube_dim(),
+        w_op.arg(),
+        s_op.arg(),
+        out_op.arg(),
+        launch.partitioning_arg(),
+        level,
+        Monoid::Sum,
+    );
 
     let got = HostData::from_tensor_handle(&client, out, HostDataType::F32);
     for (row, want) in want.iter().enumerate() {
         let have = got.get_f32(&[row, 0]);
         assert!(
             (have - want).abs() < 1e-3,
-            "registers {registers}, row {row}: got {have}, want {want}"
+            "row {row}: got {have}, want {want}"
         );
     }
 }
 
 #[test]
 fn a_reduction_into_memory_reads_its_values_under_their_scales() {
-    check_reduce_under_scales(false, 4, 1);
-}
-
-#[test]
-fn a_reduction_in_registers_reads_its_values_under_their_scales() {
-    check_reduce_under_scales(true, 4, 1);
+    check_reduce_under_scales(4, 1);
 }
 
 /// A leaf of 32 lines, past the walk the leaf unrolls, sums the same rolled.
 #[test]
 fn a_long_leaf_reads_its_values_under_their_scales_rolled() {
-    check_reduce_under_scales(false, 64, 32);
-    check_reduce_under_scales(true, 64, 32);
+    check_reduce_under_scales(64, 32);
 }
 
 /// Past the edge a max combines its identity, whatever scale lies there: negative values, three

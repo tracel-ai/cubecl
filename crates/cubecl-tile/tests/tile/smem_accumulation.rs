@@ -4,7 +4,7 @@
 //! slice of `K` in registers and drains it into the cube's [`SmemAccumulation`], the cube
 //! synchronizes, and the sum leaves through a plain store. Nothing reaches global memory but the
 //! finished box, so the output is not zeroed first and binds as an ordinary tile. The planes meet
-//! atomically ([`SmemAccumulation`]) or in cyclic rounds ([`SmemCyclicAccumulation`]).
+//! atomically ([`SmemAccumulation`]) or in cyclic rounds ([`PlanesOutput`]).
 #![allow(non_snake_case)]
 
 use crate::support::{HostData, HostDataType, HostDataVec, TestInput, ValidationResult};
@@ -65,22 +65,22 @@ fn smem_split_matmul<E: Numeric>(
 }
 
 /// The same product, the planes meeting in cyclic rounds rather than atomically: each drains its
-/// slice every round, landing one chunk a round, the cube synchronized between rounds.
+/// slice every round through [`PlanesOutput`], landing one chunk a round, the cube synchronized
+/// between rounds.
 #[cube(launch)]
 fn smem_cyclic_split_matmul<E: Numeric>(
     a: &TileTensor<'_>,
     b: &TileTensor<'_>,
     c: &mut TileTensor<'_>,
     space: Partitioning,
-    #[comptime] planes: usize,
     #[define(E)] _dtype: ElemType,
 ) {
     let a = a.tile(&space);
     let b = b.tile(&space);
     let c = c.tile_mut(&space);
     for cube in &space {
-        let mut c_cube = c.at(&cube);
-        let sum = c_cube.smem_cyclic_accumulation::<E>(planes);
+        let c_cube = c.at(&cube);
+        let mut out = c_cube.planes_output::<E>(&cube);
         for plane in cube {
             let a_plane = a.at(&plane);
             let b_plane = b.at(&plane);
@@ -91,9 +91,9 @@ fn smem_cyclic_split_matmul<E: Numeric>(
                 Semiring::SumProd,
             );
             partial.mma(&a_plane, &b_plane);
-            sum.drain_at(&partial, &plane, plane.coord(K));
+            out.drain(&partial, &plane);
         }
-        c_cube.copy_from(sum.source());
+        out.write();
     }
 }
 
@@ -242,7 +242,6 @@ fn run(
                 b.arg(),
                 c.arg(),
                 launcher.partitioning_arg(),
-                planes,
                 dtype,
             )
         }
@@ -519,6 +518,13 @@ fn a_fragment_drains_into_a_window_the_edge_cuts_short() {
 #[test]
 fn a_fragment_drains_into_a_wide_window_the_edge_cuts_short() {
     short_window_matmul(false, 4);
+}
+
+/// The same product drained eight values a line, as wide as a unit's run of a row once units
+/// that split a row between them have regrouped it.
+#[test]
+fn a_fragment_drains_into_a_window_eight_wide_the_edge_cuts_short() {
+    short_window_matmul(false, 8);
 }
 
 /// The same product stored with `copy_from`, which bounces a fragment into a short window just as

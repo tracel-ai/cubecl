@@ -1,16 +1,18 @@
 //! One kernel launch: the [`Launcher`].
 
+use crate::space::base::SpaceLaunch;
+use crate::space::partition::base::PartitioningLaunch;
+use core::fmt;
 use std::sync::Arc;
 
 use cubecl::ir::{ElemType, HardwareProperties, OpaqueType};
 use cubecl::prelude::*;
 
+use crate::launch::binding::base::{Arg, Unlabelled};
 use crate::launch::device_limits::DeviceLimits;
 use crate::launch::lined_operands::LinedOperands;
-use crate::{
-    Arg, Decline, Dimension, Geometry, Partitioning, PartitioningLaunch, Space, SpaceLaunch,
-    Unlabelled,
-};
+use crate::operand::decline::Decline;
+use crate::{Dimension, Geometry, Partitioning, Space};
 
 /// How many cubes of how many units the launch runs: stated, or read off the levels.
 #[derive(Clone, Debug)]
@@ -37,7 +39,7 @@ fn grid_of_levels(
         });
     }
     Ok((
-        over_concrete.cube_count(),
+        over_concrete.cube_count_for(&client.properties().hardware),
         over_concrete.cube_dim(plane_size),
     ))
 }
@@ -113,12 +115,21 @@ impl Launcher {
     ) -> Result<Self, Decline> {
         // The kernel-form space may state no extents.
         let over_concrete = Partitioning::new(concrete.clone(), partitioning.levels().to_vec());
-        let (cube_count, cube_dim) = match grid {
+        let (cube_count, cube_dim, stated_grid) = match grid {
             Grid::Stated {
                 cube_count,
                 cube_dim,
-            } => (cube_count, cube_dim),
-            Grid::FromLevels => grid_of_levels(client, &over_concrete)?,
+            } => {
+                let stated = match cube_count {
+                    CubeCount::Static(x, y, _) => Some((x as usize, y as usize)),
+                    CubeCount::Dynamic(_) => None,
+                };
+                (cube_count, cube_dim, stated)
+            }
+            Grid::FromLevels => {
+                let (cube_count, cube_dim) = grid_of_levels(client, &over_concrete)?;
+                (cube_count, cube_dim, None)
+            }
         };
         DeviceLimits {
             hardware: &client.properties().hardware,
@@ -131,7 +142,10 @@ impl Launcher {
             concrete: Arc::new(concrete.clone()),
             cube_count,
             cube_dim,
-            overhanging: over_concrete.as_stated().overhanging().into(),
+            overhanging: over_concrete
+                .as_stated()
+                .overhanging_for_grid(client.properties().hardware.max_cube_count, stated_grid)
+                .into(),
             leaf: Arc::new(over_concrete.leaf()),
         })
     }
@@ -269,6 +283,20 @@ impl Launcher {
     }
 }
 
+impl fmt::Debug for Launcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Launcher")
+            .field("client", &self.client.name())
+            .field("partitioning", &self.partitioning)
+            .field("concrete", &self.concrete)
+            .field("cube_count", &self.cube_count)
+            .field("cube_dim", &self.cube_dim)
+            .field("overhanging", &self.overhanging)
+            .field("leaf", &self.leaf)
+            .finish()
+    }
+}
+
 /// Whether the device has the barriers `fillers` filler planes wait on: none is needed where
 /// there are none. Checked on the host: a panic at expansion is unseen and the launch returns
 /// zeros.
@@ -283,4 +311,31 @@ fn fillers_served(client: &Client, fillers: u32) -> Result<(), Decline> {
         return Err(Decline::FillersWithoutBarriers { fillers });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate cubecl as test_cubecl;
+
+    use crate::launch::test_launches::{Form, M, N, implied};
+    use crate::{Levels, Partitioning, Space};
+
+    #[test]
+    fn launcher_debug_names_its_fields() {
+        let client = test_cubecl::test_device().client();
+        let launcher = implied(
+            &client,
+            Partitioning::new(
+                Space::new(&[(M, 16), (N, 16)]),
+                Levels::leaf(&[(M, 8), (N, 8)]).cubes(&[M, N]).build(),
+            ),
+            Form::Static,
+        );
+        let formatted = format!("{launcher:?}");
+        assert!(formatted.starts_with("Launcher {"), "got: {formatted}");
+        assert!(formatted.contains("client:"), "got: {formatted}");
+        assert!(formatted.contains("partitioning:"), "got: {formatted}");
+        assert!(formatted.contains("cube_count:"), "got: {formatted}");
+        assert!(formatted.contains("cube_dim:"), "got: {formatted}");
+    }
 }

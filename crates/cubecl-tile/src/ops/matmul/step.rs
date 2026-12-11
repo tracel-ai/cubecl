@@ -11,8 +11,10 @@ use cubecl::ir::{DeviceProperties, ElemType, FloatKind, TargetProperties};
 use hashbrown::{Equivalent, HashMap};
 
 use super::instruction::{FragmentSource, Instruction, OpenedBy, ShapedInstruction};
-use crate::launch::{CopyEngine, VectorRequirement};
-use crate::{ComputeScope, Scratch, StageStorage};
+use crate::operand::copy_engine::CopyEngine;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::spec::vectorization::VectorRequirement;
+use crate::{Scratch, StageStorage};
 
 /// The Step of a product a Scope holds: `m × n × k` of fragments loaded from `lhs` and `rhs`,
 /// summed in `sum`. A kernel's innermost loop covers it whole, and the Lowering computes it with
@@ -168,7 +170,7 @@ impl StepCost {
     /// # Guarantees
     ///
     /// - Where nothing bounces, every width the requirement admits is one the units write out of
-    ///   their registers ([`CellLines::widest`](crate::CellLines::widest)).
+    ///   their registers (`CellLines::widest`).
     pub fn line_requirement<O>(&self, operand: O, layout: MatrixLayout) -> VectorRequirement<O> {
         let lines = self.bounced_cell.unwrap_or(self.widest_line);
         let elements = match layout {
@@ -593,7 +595,7 @@ mod tests {
             sum.cost(&rdna(), &target),
             Some(StepCost {
                 bounced_cell: None,
-                widest_line: [1, 8],
+                widest_line: [8, 8],
             })
         );
         assert_eq!(

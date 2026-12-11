@@ -10,6 +10,7 @@
 
 use cubecl_core::client::Client;
 use cubecl_core::device::Device as DeviceIdentity;
+use cubecl_core::device_handle::ServiceCloseError;
 use cubecl_core::zspace::{Shape, Strides};
 #[cfg(any_runtime)]
 use cubecl_runtime::runtime::Runtime;
@@ -342,6 +343,41 @@ impl Device {
             Self::Wgpu(ref device) => <cubecl_wgpu::WgpuRuntime>::client(device),
             #[cfg(feature = "cpu")]
             Self::Cpu(ref device) => cubecl_cpu::CpuRuntime::client(device),
+            #[allow(unreachable_patterns)]
+            ref other => panic!("{other:?} belongs to a runtime this build does not link"),
+        }
+    }
+
+    /// Release what the process holds on this device. See [`Runtime::release`].
+    ///
+    /// # Assumptions
+    ///
+    /// Nothing holds a client of the device, a tensor's included.
+    ///
+    /// # Guarantees
+    ///
+    /// On success, the device's server has dropped. The next client starts the device anew.
+    ///
+    /// # Errors
+    ///
+    /// When the device's runner does not reach the release in time. The server may still be
+    /// serving.
+    ///
+    /// # Panics
+    ///
+    /// Where this build does not link the device's runtime.
+    pub fn release(&self) -> Result<(), ServiceCloseError> {
+        match *self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(ref device) => cubecl_cuda::CudaRuntime::release(device),
+            #[cfg(feature = "hip")]
+            Self::Hip(ref device) => cubecl_hip::HipRuntime::release(device),
+            #[cfg(all(feature = "metal", target_vendor = "apple"))]
+            Self::Metal(ref device) => cubecl_metal::MetalRuntime::release(device),
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu(ref device) => <cubecl_wgpu::WgpuRuntime>::release(device),
+            #[cfg(feature = "cpu")]
+            Self::Cpu(ref device) => cubecl_cpu::CpuRuntime::release(device),
             #[allow(unreachable_patterns)]
             ref other => panic!("{other:?} belongs to a runtime this build does not link"),
         }

@@ -1,11 +1,29 @@
 //! The manual-mma leaf: `acc += lhs · rhs` via
 //! [`MmaDefinition::execute`](cubecl::cmma::MmaDefinition).
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::plane::base::PlaneTileExpand;
+use crate::tile::kind::plane::mma::base::{
+    MmaFragmentExpand, load_fragment, mma_execute, register_lhs_size, register_rhs_size,
+};
+use crate::tile::kind::plane::mma::block_scaled::mma_execute_block_scaled;
+use crate::tile::kind::plane::mma::lane_runs::instruction_depth;
+use crate::tile::kind::plane::mma::steps::steps_decline;
 use cubecl::cmma::{MatrixIdent, MatrixLayout, MmaDefinition};
 use cubecl::prelude::*;
 
+use crate::operand::packing::Packing;
+use crate::ops::matmul::instruction::MmaShape;
+use crate::ops::matmul::mma_io::MmaIo;
+use crate::space::base::Space;
+use crate::stage::pipeline::pipelining::{FragmentLoads, PipelineBoundary};
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
+use crate::tile::kind::plane::mma::base::{
+    DeepLoad, FragmentWindow, MmaData, MmaFragment, MmaFragmentSpec,
+};
 use crate::tile::kind::plane::mma::widths::{NA, NL, NR};
-use crate::*;
 
 /// [`MmaData::mma`]: `this += lhs · rhs`, `k` deep, through the manual-mma instruction, its
 /// fragments loaded out of shared memory as `fragments` says.
@@ -349,7 +367,7 @@ pub fn mma_operand<T: Numeric>(
         TileKind::PlaneTile(tile) => match tile {
             PlaneTile::Mma(data) => match data.fragment() {
                 // A left factor held as an accumulator, a run of one.
-                MmaFragment::Acc(_) => accumulator_as_a::<T>(tile, ident, spec),
+                MmaFragment::Acc(_) => accumulator_as_a::<T>(data, ident, spec),
                 MmaFragment::Lhs(_)
                 | MmaFragment::Rhs(_)
                 | MmaFragment::LhsBlockScaled(..)
@@ -369,10 +387,10 @@ pub fn mma_operand<T: Numeric>(
     }
 }
 
-/// The one accumulator `tile`, reread as a run of one as the `A` operand.
+/// The one accumulator `data`, reread as a run of one as the `A` operand.
 #[cube]
 fn accumulator_as_a<T: Numeric>(
-    tile: &PlaneTile,
+    data: &MmaData,
     #[comptime] ident: MatrixIdent,
     #[comptime] spec: MmaFragmentSpec,
 ) -> MmaData {
@@ -380,9 +398,9 @@ fn accumulator_as_a<T: Numeric>(
         ident == MatrixIdent::A,
         "Tile::mma_operand: an accumulator is reread as the A operand alone"
     ));
-    let mut run = Sequence::<PlaneTile>::new();
-    run.push(tile.clone());
-    accumulators_as_a::<T>(&run, spec)
+    let mut run = Sequence::<MmaData>::new();
+    run.push(data.clone());
+    MmaData::from_accumulators_as_a::<T>(&run, spec)
 }
 
 /// The grid of accumulators `partition`, one along `m`, reread as the `A` operand of one
@@ -400,7 +418,7 @@ fn grid_as_a<T: Numeric>(
         "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
          along the contraction, read as the A operand of one instruction"
     ));
-    accumulators_as_a::<T>(partition.fragments(), spec)
+    MmaData::from_accumulators_as_a::<T>(partition.mma_fragments(), spec)
 }
 
 /// A new `ident` fragment loaded from the memory window `this` is.
@@ -495,6 +513,7 @@ mod ring_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::dimension::Dimension;
 
     const B: Dimension = Dimension(0);
     const M: Dimension = Dimension(1);

@@ -8,7 +8,7 @@ use crate::launch::arg::destination::Destination;
 ///
 /// # Assumptions
 ///
-/// [`arg`](Self::arg) is given an operand built from the [`Unbound`](crate::Unbound) a
+/// [`arg`](Self::arg) is given an operand built from the [`Unbound`](crate::launch::Unbound) a
 /// [`SinkLaunch`](super::SinkLaunch) hands its sink, at that spec and width, and one the
 /// implementation can carry.
 ///

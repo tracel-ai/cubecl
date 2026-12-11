@@ -2,7 +2,7 @@
 
 use cubecl::prelude::*;
 
-use crate::Carrier;
+use super::carrier::Carrier;
 use crate::comptime_only;
 
 /// An identity and an associative operation, used by everything that merges values.

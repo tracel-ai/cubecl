@@ -4,7 +4,7 @@ use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::layout::projection::in_kernel::ProjectionInKernel;
 
 /// The split of a buffer's coordinate into the pieces the buffer stores it as: a layout that only
 /// addresses, and answers every position in its bounds, so a checked read through it checks only

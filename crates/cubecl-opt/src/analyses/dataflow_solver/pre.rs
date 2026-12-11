@@ -8,7 +8,7 @@
 //!
 
 use core::{
-    cell::{Cell, Ref},
+    cell::{Cell, Ref, RefCell},
     fmt,
 };
 
@@ -36,6 +36,7 @@ use itertools::Itertools;
 use pliron::{
     basic_block::BasicBlock,
     graph::{ControlFlowGraph, walkers::uninterruptible::immutable::walk_op},
+    linked_list::LinkedList,
     printable::{self, Printable},
     utils::table::{HMap, IMap},
 };
@@ -50,7 +51,7 @@ use crate::{
             dead_code::{Executable, PredecessorState, is_block_live},
             dense::{
                 DenseBackwardDataflowAnalysis, DenseForwardDataflowAnalysis, DenseLattice,
-                LatticeValue,
+                LatticeValue, is_segment_barrier, segment_ops, segment_ops_rev,
             },
             speculatability::{NotSpeculatable, SpeculatableAnalysis, SpeculatableBackward},
             value_dependents::{DependentsLattice, ValueDependentsAnalysis},
@@ -206,15 +207,48 @@ pub fn compute_pruned_insertion_points(
         let mut inserted = inserted.deref().value().0.to_set();
         // Clean up inserts that were later made redundant
         if let Some(op) = point.prev_op(ctx)
-            && let Some(avail) = solver.lookup_state::<Available>(ProgramPoint::before_op(ctx, op))
+            && let Some(avail) = available_at_point(solver, ctx, ProgramPoint::before_op(ctx, op))
         {
-            inserted = inserted.difference(avail.deref().value().0.unwrap()).into();
+            inserted = inserted.difference(&avail).into();
         }
         if !inserted.is_empty() {
             out.insert(point, inserted);
         }
     }
     Ok(out)
+}
+
+/// Returns the available value numbers at `point`, reconstructing them from the enclosing
+/// straight-line segment's start boundary when `point` lies inside a segment.
+fn available_at_point(
+    solver: &DataflowSolver,
+    ctx: &Context,
+    point: ProgramPoint,
+) -> Option<SparseBitSet> {
+    if let Some(avail) = solver.lookup_state::<Available>(point) {
+        return avail.deref().value().0.initialized().cloned();
+    }
+    let mut seg_first = point.prev_op(ctx)?;
+    while let Some(prev) = seg_first.deref(ctx).get_prev() {
+        if is_segment_barrier(ctx, prev) {
+            break;
+        }
+        seg_first = prev;
+    }
+    let seg_start = ProgramPoint::before_op(ctx, seg_first);
+    let mut avail = solver
+        .lookup_state::<Available>(seg_start)?
+        .deref()
+        .value()
+        .0
+        .initialized()?
+        .clone();
+    for op in segment_ops(ctx, seg_start, point) {
+        if let Some(computes) = values_computed_by(solver, ctx, op) {
+            avail.unite(&computes);
+        }
+    }
+    Some(avail)
 }
 
 /// The value numbers of `op`'s results, or `None` when its block is dead or one of its results has
@@ -269,8 +303,47 @@ impl LatticeValue for AvailableSet {
 pub type Available = DenseLattice<AvailableSet>;
 pub type AvailableAnalysis = DenseForward<AvailableForward>;
 
+/// Forward and backward transfer summary of a straight-line segment.
+pub(crate) struct SegmentSummary {
+    pub generated: LazyBitSet,
+    pub killed: LazyBitSet,
+}
+
+impl SegmentSummary {
+    /// Applies `(after \ killed) ∪ generated` to `after`.
+    pub(crate) fn apply(&self, after: &SparseBitSet) -> SparseBitSet {
+        let mut out: SparseBitSet = match self.killed.as_set() {
+            Some(killed) => after.difference(killed).into(),
+            None => after.clone(),
+        };
+        if let Some(generated) = self.generated.as_set() {
+            out.unite(generated);
+        }
+        out
+    }
+}
+
+/// Union of all value numbers computed by straight-line operations in `[start, end)`.
+fn segment_computed_values(
+    solver: &DataflowSolver,
+    ctx: &Context,
+    start: ProgramPoint,
+    end: ProgramPoint,
+) -> LazyBitSet {
+    let mut generated = SparseBitSet::new();
+    for op in segment_ops(ctx, start, end) {
+        if let Some(computes) = values_computed_by(solver, ctx, op) {
+            generated.unite(&computes);
+        }
+    }
+    LazyBitSet::new(generated)
+}
+
 #[derive(Default)]
-pub struct AvailableForward;
+pub struct AvailableForward {
+    /// Cached value numbers computed in each straight-line segment, keyed by segment end: Keyed Usage.
+    segment_gens: RefCell<HMap<ProgramPoint, LazyBitSet>>,
+}
 
 impl AvailableForward {
     fn extend_from_values(
@@ -291,6 +364,8 @@ impl AvailableForward {
 
 impl DenseForwardDataflowAnalysis for AvailableForward {
     type LatticeValue = AvailableSet;
+
+    const SEGMENT_LEVEL: bool = true;
 
     fn on_load(&self, solver: &mut DataflowSolver) {
         solver.ensure_loaded(ValueNumberingAnalysis::default);
@@ -324,6 +399,39 @@ impl DenseForwardDataflowAnalysis for AvailableForward {
             .0
             .added_to(before.union(&computes).into());
         solver.update_state(ctx, after, |it| {
+            it.join(&AvailableSet(MaybeUninitBitset::Initialized(union)))
+        });
+        Ok(())
+    }
+
+    fn visit_segment(
+        this: &DenseForward<Self>,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<()> {
+        let after = this.get_lattice_mut(solver, end);
+        let before = this.get_lattice_for(solver, end, start);
+        let inserted = solver.get_or_create_for::<AvailableAnalysis, Inserted>(end, end);
+
+        let before = before.deref();
+        let MaybeUninitBitset::Initialized(before) = &before.value().0 else {
+            return Ok(());
+        };
+
+        let mut gens = this.segment_gens.borrow_mut();
+        let generated = gens
+            .entry(end)
+            .or_insert_with(|| segment_computed_values(solver, ctx, start, end));
+        let union = inserted
+            .deref()
+            .value()
+            .0
+            .added_to(generated.added_to(before.clone()));
+        drop(gens);
+
+        solver.update_state(ctx, &after, |it| {
             it.join(&AvailableSet(MaybeUninitBitset::Initialized(union)))
         });
         Ok(())
@@ -646,16 +754,61 @@ pub type AnticipatedAnalysis = DenseBackward<AnticipatedBackwards>;
 
 pub struct AnticipatedBackwards {
     memory_kill_sets: Rc<HMap<MemoryValue, SparseBitSet>>,
+    /// Cached backward transfer summary of each straight-line segment by its start point: Keyed Usage.
+    segment_summaries: RefCell<HMap<ProgramPoint, SegmentSummary>>,
 }
 
 impl AnticipatedBackwards {
     pub fn new(memory_kill_sets: Rc<HMap<MemoryValue, SparseBitSet>>) -> AnticipatedAnalysis {
-        DenseBackward::new(Self { memory_kill_sets })
+        DenseBackward::new(Self {
+            memory_kill_sets,
+            segment_summaries: Default::default(),
+        })
+    }
+}
+
+impl AnticipatedBackwards {
+    fn compute_segment_summary(
+        &self,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<SegmentSummary> {
+        let mut analyses = solver.analyses();
+        let memory_ssa = analyses.get_analysis::<MemorySSA>(solver.root().unwrap(), ctx)?;
+
+        let mut generated = SparseBitSet::new();
+        let mut killed = SparseBitSet::new();
+        for op in segment_ops_rev(ctx, start, end) {
+            if op.impls::<dyn Deterministic>(ctx) {
+                if let Some(computes) = values_computed_by(solver, ctx, op) {
+                    generated.unite(&computes);
+                }
+            } else {
+                let deps = values_transitive_kill_set(solver, op.deref(ctx).results());
+                killed.unite(&deps);
+                generated = generated.difference(&deps).into();
+            }
+
+            if let Some(def) = memory_ssa.op_memory_def(op)
+                && let Some(kill_set) = self.memory_kill_sets.get(&def)
+            {
+                killed.unite(kill_set);
+                generated = generated.difference(kill_set).into();
+            }
+        }
+        Ok(SegmentSummary {
+            generated: LazyBitSet::new(generated),
+            killed: LazyBitSet::new(killed),
+        })
     }
 }
 
 impl DenseBackwardDataflowAnalysis for AnticipatedBackwards {
     type LatticeValue = AnticipatedSet;
+
+    const SEGMENT_LEVEL: bool = true;
 
     fn on_load(&self, solver: &mut DataflowSolver) {
         solver.ensure_loaded(ValueNumberingAnalysis::default);
@@ -684,9 +837,14 @@ impl DenseBackwardDataflowAnalysis for AnticipatedBackwards {
 
         let is_deterministic = op.impls::<dyn Deterministic>(ctx);
         let computes = values_computed_by(solver, ctx, op).unwrap_or_default();
-        let before_set = match is_deterministic {
+        // An expression over a result of `op` is anticipated before `op` only with `op` itself, so
+        // insertion can compute that result first. A non-deterministic `op` is never anticipated,
+        // so nothing that uses its results is either.
+        let before_set: SparseBitSet = match is_deterministic {
             true => after.union(&computes).into(),
-            false => after.clone(),
+            false => after
+                .difference(&values_transitive_kill_set(solver, op.deref(ctx).results()))
+                .into(),
         };
 
         let before_set = if let Some(def) = memory_ssa.op_memory_def(op)
@@ -699,6 +857,36 @@ impl DenseBackwardDataflowAnalysis for AnticipatedBackwards {
         let _ = after;
 
         solver.update_state(ctx, before, |it| it.meet(&AnticipatedSet(before_set)));
+        Ok(())
+    }
+
+    fn visit_segment(
+        this: &DenseBackward<Self>,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<()> {
+        let before = this.get_lattice_mut(solver, start);
+        let after = this.get_lattice_for(solver, start, end);
+
+        let after = after.deref();
+        let MaybeUninitBitset::Initialized(after) = &after.value().0 else {
+            return Ok(());
+        };
+
+        let mut summaries = this.segment_summaries.borrow_mut();
+        if !summaries.contains_key(&start) {
+            let computed = this.compute_segment_summary(solver, ctx, start, end)?;
+            summaries.insert(start, computed);
+        }
+        let before_set = summaries[&start].apply(after);
+        drop(summaries);
+        let _ = after;
+
+        solver.update_state(ctx, &before, |it| {
+            it.meet(&AnticipatedSet(MaybeUninitBitset::Initialized(before_set)))
+        });
         Ok(())
     }
 
@@ -1056,6 +1244,8 @@ impl InsertedLazy {
 impl DenseForwardDataflowAnalysis for InsertedLazy {
     type LatticeValue = InsertedSet;
 
+    const SEGMENT_LEVEL: bool = true;
+
     fn visit_operation(
         _: &DenseForward<Self>,
         _: &DataflowSolver,
@@ -1063,6 +1253,16 @@ impl DenseForwardDataflowAnalysis for InsertedLazy {
         _: Ptr<Operation>,
         _: &ReadRef<Inserted>,
         _: &WriteRef<Inserted>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn visit_segment(
+        _: &DenseForward<Self>,
+        _: &DataflowSolver,
+        _: &Context,
+        _: ProgramPoint,
+        _: ProgramPoint,
     ) -> Result<()> {
         Ok(())
     }
@@ -1138,11 +1338,16 @@ pub type SparseInsertedAnalysis = DenseBackward<InsertedSparse>;
 // Approximation of sparse code motion
 pub struct InsertedSparse {
     changed: Rc<Cell<ChangeResult>>,
+    /// Cached value numbers computed in each straight-line segment, keyed by segment start: Keyed Usage.
+    segment_gens: RefCell<HMap<ProgramPoint, LazyBitSet>>,
 }
 
 impl InsertedSparse {
     pub fn new(changed: Rc<Cell<ChangeResult>>) -> SparseInsertedAnalysis {
-        DenseBackward::new(Self { changed })
+        DenseBackward::new(Self {
+            changed,
+            segment_gens: Default::default(),
+        })
     }
 
     fn update_inserted(
@@ -1190,6 +1395,8 @@ impl InsertedSparse {
 impl DenseBackwardDataflowAnalysis for InsertedSparse {
     type LatticeValue = ComputedOnImmediateEdge;
 
+    const SEGMENT_LEVEL: bool = true;
+
     fn visit_operation(
         _: &DenseBackward<Self>,
         solver: &DataflowSolver,
@@ -1209,6 +1416,34 @@ impl DenseBackwardDataflowAnalysis for InsertedSparse {
             .0
             .added_to(after.deref().value().0.added_to(computes));
         solver.update_state(ctx, before, |it| {
+            it.meet(&ComputedOnImmediateEdge(LazyBitSet::new(before_val)))
+        });
+        Ok(())
+    }
+
+    fn visit_segment(
+        this: &DenseBackward<Self>,
+        solver: &DataflowSolver,
+        ctx: &Context,
+        start: ProgramPoint,
+        end: ProgramPoint,
+    ) -> Result<()> {
+        let before = this.get_lattice_mut(solver, start);
+        let after = this.get_lattice_for(solver, start, end);
+        let inserted = solver.get_or_create_for::<SparseInsertedAnalysis, Inserted>(start, end);
+
+        let mut gens = this.segment_gens.borrow_mut();
+        let generated = gens
+            .entry(start)
+            .or_insert_with(|| segment_computed_values(solver, ctx, start, end));
+        let before_val = inserted
+            .deref()
+            .value()
+            .0
+            .added_to(after.deref().value().0.added_to(generated.to_set()));
+        drop(gens);
+
+        solver.update_state(ctx, &before, |it| {
             it.meet(&ComputedOnImmediateEdge(LazyBitSet::new(before_val)))
         });
         Ok(())

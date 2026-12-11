@@ -1,9 +1,19 @@
 //! Cell-major gather for expensive procedural filters separable over the contracted dimensions.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::procedural::normalization::guarded_recip;
 use cubecl::prelude::*;
 
 use super::super::super::registers::{self, block_cell};
-use crate::*;
+use crate::algebra::semiring::Semiring;
+use crate::layout::projection::in_kernel::{Anchor, ProjectionInKernel};
+use crate::ops::matmul::leaf::registers::RegisterBlock;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::coords::Coords;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::projected::Gathered;
+use crate::tile::kind::procedural::normalization::{Normalization, TapSupport};
 
 use super::base::{FactorReuse, GatherProblem};
 use super::coords::{cell_position, offset_last};

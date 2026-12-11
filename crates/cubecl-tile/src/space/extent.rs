@@ -2,8 +2,10 @@
 
 use cubecl::zspace::SmallVec;
 
+use crate::Dimension;
 use crate::algebra::gcd;
-use crate::{Dimension, DimensionMap, MAX_RANK};
+use crate::space::base::MAX_RANK;
+use crate::space::dimension::DimensionMap;
 
 /// One dimension's size: `Static` is comptime, `Dynamic` is resolved in-kernel from the tensor
 /// shape.
@@ -268,6 +270,15 @@ impl Shape {
 
     /// How many of this box, along each dimension it or a divisor names, the smallest box made of
     /// it that every one of `divisors` divides holds.
+    ///
+    /// # Assumptions
+    ///
+    /// This box and every divisor have a positive extent along each dimension they name.
+    ///
+    /// # Panics
+    ///
+    /// Where an extent breaks that Assumption, or the count along a dimension overflows a
+    /// `usize`.
     pub fn counts_whole_for<'a>(
         &self,
         divisors: impl IntoIterator<Item = &'a Shape> + Clone,
@@ -340,25 +351,43 @@ impl Shape {
 }
 
 impl Shape {
-    /// The fewest of this box along `dimension` that every one of `divisors` divides.
+    /// The fewest of this box along `dimension` that every one of `divisors` divides: the least
+    /// common multiple of what each divisor needs.
+    ///
+    /// # Assumptions
+    ///
+    /// This box and every divisor have a positive extent along `dimension`, and that least common
+    /// multiple fits a `usize`.
     fn count_whole_for<'a>(
         &self,
         divisors: impl IntoIterator<Item = &'a Shape> + Clone,
         dimension: Dimension,
     ) -> usize {
-        (1..)
-            .find(|count| {
-                divisors.clone().into_iter().all(|divisor| {
-                    (self.along(dimension) * count).is_multiple_of(divisor.along(dimension))
-                })
-            })
-            .expect("some count of a box should be a multiple of every divisor")
+        let own = self.along(dimension);
+        assert!(
+            own > 0,
+            "Shape::count_whole_for: a box should reach a positive extent along {dimension:?}"
+        );
+        divisors.into_iter().fold(1usize, |count, divisor| {
+            let d = divisor.along(dimension);
+            assert!(
+                d > 0,
+                "Shape::count_whole_for: a divisor should reach a positive extent along \
+                 {dimension:?}, as no positive multiple of {own} is divisible by 0"
+            );
+            let need = d / gcd(own, d);
+            (count / gcd(count, need))
+                .checked_mul(need)
+                .expect("the count of a box every divisor divides should fit a usize")
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::*;
+    use super::*;
+    use crate::space::base::Space;
+    use crate::space::dimension::Dimension;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -622,5 +651,18 @@ mod tests {
         let input = shape(&[(M, 4), (K, 1), (K2, 1), (N, 4)]);
         let out = shape(&[(M, 4), (N, 4)]);
         assert_eq!(&Shape::contracted([&weights, &input], &out)[..], &[K, K2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a box should reach a positive extent")]
+    fn count_whole_for_refuses_an_empty_box() {
+        shape(&[(M, 0)]).count_whole_for([&shape(&[(M, 4)])], M);
+    }
+
+    /// Coprime divisors need their product, found without counting up to it.
+    #[test]
+    fn count_whole_for_coprime_divisors_is_their_product() {
+        let (d1, d2) = (shape(&[(M, 997)]), shape(&[(M, 991)]));
+        assert_eq!(shape(&[(M, 1)]).count_whole_for([&d1, &d2], M), 997 * 991);
     }
 }

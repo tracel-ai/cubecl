@@ -9,10 +9,13 @@ use cubecl::ir::{
 
 use cubecl::quant::scheme::QuantValue;
 
+use crate::SoftwareMatmul;
+use crate::operand::packing::Field;
 use crate::ops::matmul::mma_io::LaneVectors;
+use crate::ops::matmul::mma_io::{KeyOrder, MmaIo};
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::tile::kind::plane::cells::CellLines;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
-use crate::tile::packing::base::Field;
-use crate::{CellLines, ComputeScope, KeyOrder, MmaIo, SoftwareMatmul};
 
 /// What one plane contracts through: a software matmul or a hardware fragment form.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -213,6 +216,16 @@ pub enum FragmentSource {
 }
 
 impl FragmentSource {
+    /// Whether these are packed codes a contraction's fragment loads decode as they load them,
+    /// in lane runs or steps, or one fragment at a time where neither applies: the reads whose
+    /// decode follows the [`ScaleSplit`](crate::ScaleSplit) the sum opened over them decided.
+    pub(crate) fn decodes_as_loaded(self) -> bool {
+        matches!(
+            self,
+            FragmentSource::Codes { .. } | FragmentSource::StoredCodes(_)
+        )
+    }
+
     /// The element fragments of this operand contract at, against `other`: its own, or the other
     /// operand's for packed values decoded on the way or codes decoded as they load. `None` where
     /// neither operand names one.
@@ -281,10 +294,12 @@ impl Instruction {
 
     /// What the sum [`Tile::stage_accumulator`](crate::Tile::stage_accumulator) opens contracts
     /// through, a sum contracted again as the next product's `A`, as an attention's score is:
-    /// [`for_accumulator`](Self::for_accumulator)'s rule, except that this crate's transport comes
-    /// first where `target` lays a fragment's `A` like its accumulator, so the sum lies where that
-    /// `A` does. The tile cuts and walks its leaf as it does any sum's: the next product reads runs
-    /// of its cells along the contraction as its `A` ([`FragmentSource::Fragments`]).
+    /// where `target` lays a fragment's `A` like its accumulator and this crate's transport offers
+    /// any call for the leaf, it stays in this crate's transport even when the fragment API would
+    /// fill the leaf in one call or at its full depth, falling back to the fragment API only where
+    /// this crate's transport offers none; otherwise [`for_accumulator`](Self::for_accumulator)'s
+    /// rule. The tile cuts and walks its leaf as it does any sum's: the next product reads runs of
+    /// its cells along the contraction as its `A` ([`FragmentSource::Fragments`]).
     pub fn for_stage_accumulator(
         device: &DeviceProperties,
         target: &TargetProperties,
@@ -390,9 +405,12 @@ impl Instruction {
     /// - an operand already held in fragments: their instruction, which reads them as they lie;
     /// - both operands codes the device's block-scaled instruction of that shape reads as stored:
     ///   that instruction;
-    /// - an operand the TMA engine lands, codes kept beside their scales, which this crate's
-    ///   transport decodes in lane runs as it loads, or a sum contracted again where the target
-    ///   lays a fragment's `A` like its accumulator: this crate's transport first;
+    /// - an operand the TMA engine lands, or codes kept beside their scales, which this crate's
+    ///   transport decodes in lane runs as it loads: this crate's transport first;
+    /// - a sum contracted again where the target lays a fragment's `A` like its accumulator: this
+    ///   crate's transport wherever it offers a call for the leaf (even where the fragment API
+    ///   fills the leaf in one call or at its full depth), falling back to the fragment API only
+    ///   where this crate's transport offers none;
     /// - a sum of products of a factor held in registers: this crate's transport alone;
     /// - a sum whose rows are scaled between its products, where this crate's transport offers the
     ///   call the fragment API would take: this crate's transport, the same call;
@@ -464,23 +482,12 @@ impl Instruction {
             )
         };
         let mma_reads = read_by_mma(lhs) || read_by_mma(rhs);
-        // A sum contracted again is kept in the crate's transport only where that transport offers
-        // a call the fragment API does not. Where both offer the same calls, as Metal's one
-        // `8 × 8 × 8`, the sum is drained like any other: kept in the crate's transport, the next
-        // product reads the held cells in an unrolled walk, which triples the compile time of
-        // attention's autotune on an M2 (417 s against 1360 s, 1.4 against 2.6 GB) for a speed no
-        // one has measured.
-        let mma_adds_calls = {
-            let matmul = &device.features.matmul;
-            let product = |s: &&MmaConfig| {
-                s.a_type == lhs_element && s.b_type == rhs_element && s.cd_type == sum
-            };
-            matmul
-                .mma
-                .iter()
-                .filter(product)
-                .any(|shape| !matmul.cmma.iter().filter(product).any(|c| c == shape))
-        };
+        // A sum contracted again is kept in the crate's transport wherever the target reads it as
+        // the next product's `A` in registers, even where the fragment API offers the same calls:
+        // the softmax then reads the score where its units hold it, and the value product takes it
+        // without a round trip through shared memory. This holds on every such target, RDNA4,
+        // Metal and the HIP C++ backend's fragment API included, where the next product then reads
+        // the held cells in an unrolled walk that costs autotune compile time.
         // An 8-bit float product carries its range in scales outside its values, a row's and a
         // column's, which its sum applies cell by cell as it drains: only this crate's transport
         // holds each unit's cells where it can read them, the fragment API where only it knows.
@@ -488,14 +495,15 @@ impl Instruction {
             matches!(element, ElemType::Float(_)) && element.size_bits() == u8::BITS as usize
         };
         let cells_scaled = is_8_bit_float(lhs_element) && is_8_bit_float(rhs_element);
-        let mma_first = mma_reads
-            || (opened_by == OpenedBy::StageAccumulator
-                && accumulator_is_a(target)
-                && mma_adds_calls);
+        let mma_first = mma_reads;
         let mma = Instruction::Mma {
             io: MmaIo::default(),
             operands: MmaOperands::Plain,
         };
+        let has_mma = calls.whole[1].is_some() || calls.walked[1].is_some();
+        let cmma_allowed = !cells_scaled
+            && opened_by != OpenedBy::HeldFactorAccumulator
+            && !(opened_by == OpenedBy::StageAccumulator && accumulator_is_a(target) && has_mma);
         // A rescaled sum takes this crate's transport only at the fragment API's own call, so the
         // tile cuts its leaf as it would have: on CUDA, whose manual `16 × 8` cuts a `16 × 16`
         // cell in two, the sum stays in the fragment API.
@@ -503,12 +511,15 @@ impl Instruction {
             opened_by == OpenedBy::RescaledAccumulator && calls[1].is_some() && calls[0] == calls[1]
         };
         // Each transport's calls in the order it is preferred; within them, one call that fills
-        // the leaf first.
+        // the leaf first. A sum contracted again stays in this crate's transport wherever the
+        // target rereads its accumulators as `A` and offers a manual-mma call, even where the
+        // fragment API fills the leaf in one call or whole depth: a fragment-API sum cannot be
+        // reread as `A`.
         let pick = |calls: [Option<Call>; 2]| {
             let [cmma_call, mma_call] = calls;
             let picks = [
                 cmma_call
-                    .filter(|_| !cells_scaled && opened_by != OpenedBy::HeldFactorAccumulator)
+                    .filter(|_| cmma_allowed)
                     .map(|call| call.picked(Instruction::Cmma)),
                 mma_call.map(|call| call.picked(mma)),
             ];
@@ -646,11 +657,10 @@ struct Offered {
 /// tile walks. `None` where the device offers none; where the held cells are the fragment API's,
 /// whose cells no call rereads; where a held cell does not lie where an `A` does: on a target
 /// laying a fragment's `A` otherwise than its accumulator, or for values wider than 16 bits,
-/// whose `A` lays its cells otherwise (`accumulators_as_a`); and for 8-bit values other than
+/// whose `A` lays its cells otherwise (`MmaData::from_accumulators_as_a`); and for 8-bit values other than
 /// `e4m3`. The held cells are cast to the values' element, and `e5m2`'s two bits of mantissa are
 /// too coarse for an attention's probabilities. An `A` is a run of them where the target's
-/// registers lay the two alike ([`rereads`]). A run of RDNA4's held cells is one cell deep
-/// ([`deepest_run_of_width`]).
+/// registers lay the two alike ([`rereads`]).
 fn held_run(
     device: &DeviceProperties,
     target: &TargetProperties,
@@ -678,7 +688,6 @@ fn held_run(
         .filter(|s| s.m as usize == held_rows && m.is_multiple_of(held_rows))
         .filter(|s| n.is_multiple_of(s.n as usize))
         .filter(|s| (s.k as usize).is_multiple_of(held_width) && k.is_multiple_of(s.k as usize))
-        .filter(|s| s.k as usize <= deepest_run_of_width(held_width))
         .filter(|s| rereads(target, [held_rows, held_width], s))
         .collect();
     let depth = runs
@@ -701,52 +710,149 @@ fn held_run(
 }
 
 /// Whether `call`'s `A` is a run of accumulators of `m × n` cells as `target` lays the two in a
-/// lane's vectors ([`KeyOrder::rereading`]).
+/// lane's vectors ([`KeyOrder::rereading`]) and places every cell in its plane's lanes
+/// (`MmaProperties::element_positions_of`).
 fn rereads(target: &TargetProperties, [m, n]: [usize; 2], call: &MmaConfig) -> bool {
+    let mma = &target.mma;
+    let Some(mode) = mma.accumulator_as_a() else {
+        return false;
+    };
+    let lanes = mma.const_plane_lane_count as usize;
+    if lanes == 0 {
+        return false;
+    }
     let element = call.a_type;
-    let vectors = |ident, shape: MatrixShape, copies: usize| {
-        let width = target.mma.vector_size(ident, shape, element);
-        let cells = shape.num_elems(ident) * copies / target.mma.const_plane_lane_count as usize;
-        LaneVectors {
+    let acc_shape = MatrixShape::from((m, n, n));
+    let call_shape = MatrixShape::from((call.m as usize, call.n as usize, call.k as usize));
+    let vectors = |ident, shape: MatrixShape, copies: usize| -> Option<LaneVectors> {
+        let width = mma.vector_size(ident, shape, element);
+        let total = shape.num_elems(ident) * copies;
+        if width == 0 || !total.is_multiple_of(lanes) {
+            return None;
+        }
+        let cells = total / lanes;
+        cells.is_multiple_of(width).then_some(LaneVectors {
             width,
             count: cells / width,
-        }
+        })
     };
-    let acc = vectors(
-        MatrixIdent::Accumulator,
-        (m, n, n).into(),
-        target.mma.register_copy_count_acc,
-    );
-    let a = vectors(
-        MatrixIdent::A,
-        (call.m as usize, call.n as usize, call.k as usize).into(),
-        target.mma.register_copy_count_a,
-    );
-    KeyOrder::rereading(element.size(), acc, a).is_some()
-}
-
-/// The width of RDNA's WMMA accumulator, `16 × 16`: each half of its lanes holds half of a cell's
-/// columns.
-const RDNA_WMMA_WIDTH: usize = 16;
-
-/// The deepest run of held cells `held_width` wide one call reads as its `A`. A call deeper than
-/// its instruction is cut from each lane's run of `k`, each half of RDNA's lanes holding a half of
-/// the whole run; its held cells hold a half of each cell's columns instead, so two of them side
-/// by side are not that `A`. There a run is one cell deep, an instruction a cell; elsewhere
-/// (`mma.sync`'s `16 × 8`, whose `A` holds its cells' columns in order) any depth.
-fn deepest_run_of_width(held_width: usize) -> usize {
-    match held_width {
-        RDNA_WMMA_WIDTH => held_width,
-        _ => usize::MAX,
+    let (Some(acc), Some(a)) = (
+        vectors(
+            MatrixIdent::Accumulator,
+            acc_shape,
+            mma.register_copy_count_acc,
+        ),
+        vectors(MatrixIdent::A, call_shape, mma.register_copy_count_a),
+    ) else {
+        return false;
+    };
+    let Some(order) = KeyOrder::rereading(element.size(), acc, a) else {
+        return false;
+    };
+    let (Some(acc_pos), Some(a_pos)) = (
+        mma.element_positions_of(MatrixIdent::Accumulator, acc_shape, element),
+        mma.element_positions_of(MatrixIdent::A, call_shape, element),
+    ) else {
+        return false;
+    };
+    let count = call.k as usize / n;
+    match (mode, order) {
+        (cubecl::ir::AccumulatorAsA::AsHeld, KeyOrder::AsLaid) => {
+            rereads_as_laid(lanes, n, count, acc, a, &acc_pos, &a_pos)
+        }
+        (cubecl::ir::AccumulatorAsA::AsHeld, KeyOrder::AccumulatorRun) => {
+            rereads_accumulator_run(lanes, n, count, acc, a, &acc_pos, &a_pos)
+        }
+        (cubecl::ir::AccumulatorAsA::HalvesByParity, KeyOrder::AsLaid) => {
+            rereads_halves_by_parity(lanes, n, count, acc, a, &acc_pos, &a_pos)
+        }
+        (cubecl::ir::AccumulatorAsA::HalvesByParity, KeyOrder::AccumulatorRun) => false,
     }
 }
 
-/// Whether `target` lays a manual-mma fragment's `A` as it lays its accumulator, so a sum held in
-/// registers is the `A` of the next product as it lies.
+fn rereads_as_laid(
+    lanes: usize,
+    n: usize,
+    count: usize,
+    acc: LaneVectors,
+    a: LaneVectors,
+    acc_pos: &cubecl::ir::ElementPositions,
+    a_pos: &cubecl::ir::ElementPositions,
+) -> bool {
+    let acc_cells = acc.width * acc.count;
+    let a_cells = a.width * a.count;
+    count * acc_cells == a_cells
+        && (0..lanes).all(|lane| {
+            (0..count).all(|j| {
+                (0..acc_cells).all(|nth| {
+                    let (acc_row, acc_col) = acc_pos.of_nth(lane, nth);
+                    a_pos.of_nth(lane, j * acc_cells + nth) == (acc_row, j * n + acc_col)
+                })
+            })
+        })
+}
+
+fn rereads_accumulator_run(
+    lanes: usize,
+    n: usize,
+    count: usize,
+    acc: LaneVectors,
+    a: LaneVectors,
+    acc_pos: &cubecl::ir::ElementPositions,
+    a_pos: &cubecl::ir::ElementPositions,
+) -> bool {
+    let acc_cells = acc.width * acc.count;
+    let a_cells = a.width * a.count;
+    let side_by_side = a.width / acc.width;
+    count * acc_cells == a_cells
+        && (0..lanes).all(|lane| {
+            (0..count).all(|j| {
+                (0..acc.count).all(|i| {
+                    (0..acc.width).all(|e| {
+                        let (acc_row, acc_col) = acc_pos.of_nth(lane, i * acc.width + e);
+                        let register = i + acc.count * (j / side_by_side);
+                        let slot = acc.width * (j % side_by_side) + e;
+                        let (a_row, a_col) = a_pos.of_nth(lane, register * a.width + slot);
+                        a_row == acc_row
+                            && crate::ops::matmul::mma_io::accumulator_run_row(a_col as u32)
+                                as usize
+                                == j * n + acc_col
+                    })
+                })
+            })
+        })
+}
+
+fn rereads_halves_by_parity(
+    lanes: usize,
+    n: usize,
+    count: usize,
+    acc: LaneVectors,
+    a: LaneVectors,
+    acc_pos: &cubecl::ir::ElementPositions,
+    a_pos: &cubecl::ir::ElementPositions,
+) -> bool {
+    let acc_cells = acc.width * acc.count;
+    let a_cells = a.width * a.count;
+    let half = lanes / 2;
+    2 * acc_cells == n
+        && count * n == a_cells
+        && (0..lanes).all(|lane| {
+            (0..count).all(|j| {
+                (0..n).all(|c| {
+                    let holder = lane % half + half * (c % 2);
+                    let (acc_row, acc_col) = acc_pos.of_nth(holder, c / 2);
+                    a_pos.of_nth(lane, j * n + c) == (acc_row, j * n + acc_col)
+                })
+            })
+        })
+}
+
+/// Whether a sum `target` holds in manual-mma registers is the `A` of the next product without
+/// leaving them: as it lies, or across the halves of the plane
+/// ([`MmaProperties::accumulator_as_a`](cubecl::ir::MmaProperties::accumulator_as_a)).
 fn accumulator_is_a(target: &TargetProperties) -> bool {
-    let layout = &target.mma;
-    layout.register_layout_a == layout.register_layout_acc
-        && layout.register_copy_count_a == layout.register_copy_count_acc
+    target.mma.accumulator_as_a().is_some()
 }
 
 /// The form of the device's block-scaled instruction of `m × n × k` that reads both operands as
@@ -888,47 +994,16 @@ fn best_call<'a>(
 pub(crate) mod tests {
     use super::*;
     use cubecl::ir::{
-        DeviceIdentity, HardwareProperties, MemoryDeviceProperties, MmaLanes, VectorSize,
+        MmaLanes,
         amd::{AmdMatrixCore, AmdMfma, AmdWmma},
-        features::Features,
     };
-    use cubecl::profile::TimingMethod;
 
     pub const F16: ElemType = ElemType::Float(FloatKind::F16);
     pub const F32: ElemType = ElemType::Float(FloatKind::F32);
 
     /// A device of 32-unit planes offering no instruction.
     pub fn plain() -> DeviceProperties {
-        let hardware = HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            plane_size_min: 32,
-            plane_size_max: 32,
-            max_bindings: 32,
-            max_shared_memory_size: 65536,
-            max_cube_count: (u32::MAX, u32::from(u16::MAX), u32::from(u16::MAX)),
-            max_units_per_cube: 1024,
-            max_cube_dim: (1024, 1024, 1024),
-            num_streaming_multiprocessors: None,
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size: None,
-            max_vector_size: VectorSize::MAX,
-            cube_mma_reserved_shared_memory: 0,
-        };
-        let mut device = DeviceProperties::new(
-            Features::default(),
-            MemoryDeviceProperties::new(u64::MAX, 256),
-            hardware,
-            TimingMethod::Device,
-            DeviceIdentity {
-                name: "test".to_string(),
-                fingerprint: "test".to_string(),
-                physical: None,
-            },
-        );
+        let mut device = crate::test_scope::bare_device();
         device.features.plane.insert(Plane::Ops);
         device
     }
@@ -1080,9 +1155,11 @@ pub(crate) mod tests {
             widest(Instruction::Cmma, amd(rdna4, AsElementPositions)),
             [8, 8]
         );
+        // RDNA3 runs its instruction transposed: a lane holds every other column of a row, which
+        // it regroups with the lane half a plane away.
         assert_eq!(
             widest(Instruction::Cmma, amd(rdna3, AsElementPositions)),
-            [1, 8]
+            [8, 8]
         );
         assert_eq!(
             widest(Instruction::Cmma, amd(cdna3, AsElementPositions)),
@@ -1240,7 +1317,7 @@ pub(crate) mod tests {
     fn a_call_taking_the_whole_depth_comes_before_a_walked_one() {
         let pick = Instruction::for_accumulator(
             &cuda(),
-            &sum_is_next_a(),
+            &sum_is_next_a_on(MmaLanes::MmaSync),
             ComputeScope::Plane,
             HALF,
             HALF,
@@ -1268,18 +1345,74 @@ pub(crate) mod tests {
         assert_eq!(pick([32, 16, 16]), Some((mma(), [16, 8])));
     }
 
-    /// A sum contracted again goes through the crate's transport where it is the next `A` and the
-    /// transport offers a call the fragment API does not, as `sm_80`'s `16 × 8 × 16`; where both
-    /// offer the same calls, as Metal's `8 × 8 × 8`, it is drained like any sum, through the
-    /// fragment API.
+    /// A sum contracted again goes through the crate's transport where it is the next `A`, whether
+    /// or not the fragment API offers a single-call or equal-shape match: `sm_80`'s `16 × 16 × 16`
+    /// where the fragment API fills the leaf in one call that cannot be reread as `A`, and Metal's
+    /// `8 × 8 × 8` where both transports match the leaf.
     #[test]
-    fn a_stage_accumulators_sum_goes_through_mma_where_mma_adds_a_call() {
+    fn a_stage_accumulators_sum_goes_through_mma_where_it_is_the_next_a() {
         let pick = |device, shape| {
             Instruction::for_stage_accumulator(&device, &sum_is_next_a(), HALF, HALF, F32, shape)
-                .map(|pick| pick.instruction)
         };
-        assert_eq!(pick(cuda(), [16, 8, 16]), Some(mma()));
-        assert_eq!(pick(metal(), [8, 8, 8]), Some(Instruction::Cmma));
+        assert_eq!(
+            pick(cuda(), [16, 16, 16]),
+            Some(ShapedInstruction {
+                instruction: mma(),
+                shape: [16, 8, 16],
+            })
+        );
+        assert_eq!(pick(metal(), [8, 8, 8]).map(|p| p.instruction), Some(mma()));
+    }
+
+    /// A sum contracted again still walks the crate's transport along `K` rather than taking a
+    /// whole-depth fragment-API call when manual MMA only fits in walked steps.
+    #[test]
+    fn a_stage_accumulators_sum_walks_mma_before_taking_a_whole_cmma() {
+        let mut device = plain();
+        device.features.matmul.cmma.insert(shape(16, 16, 16));
+        device.features.matmul.mma.insert(shape(16, 8, 8));
+        let picked = Instruction::for_stage_accumulator(
+            &device,
+            &sum_is_next_a(),
+            HALF,
+            HALF,
+            F32,
+            [16, 16, 16],
+        );
+        assert_eq!(
+            picked,
+            Some(ShapedInstruction {
+                instruction: mma(),
+                shape: [16, 8, 8],
+            })
+        );
+    }
+
+    /// A sum contracted again falls back to the fragment API when the device offers no manual MMA
+    /// for the leaf.
+    #[test]
+    fn a_stage_accumulators_sum_falls_back_to_cmma_without_mma() {
+        let mut fragment_api_alone = plain();
+        fragment_api_alone
+            .features
+            .matmul
+            .cmma
+            .insert(shape(16, 16, 16));
+        let picked = Instruction::for_stage_accumulator(
+            &fragment_api_alone,
+            &sum_is_next_a(),
+            HALF,
+            HALF,
+            F32,
+            [16, 16, 16],
+        );
+        assert_eq!(
+            picked,
+            Some(ShapedInstruction {
+                instruction: Instruction::Cmma,
+                shape: [16, 16, 16],
+            })
+        );
     }
 
     /// A sum of a factor held in registers goes through the crate's transport where the fragment
@@ -1366,7 +1499,17 @@ pub(crate) mod tests {
             instruction: mma(),
             cell: [8, 8],
         };
-        assert_eq!(picked(&metal(), held, [8, 8, 8]), Some(mma()));
+        let pick = Instruction::for_accumulator(
+            &metal(),
+            &sum_is_next_a_on(MmaLanes::Simdgroup),
+            ComputeScope::Plane,
+            held,
+            HALF,
+            F32,
+            [8, 8, 8],
+        )
+        .map(|call| call.instruction);
+        assert_eq!(pick, Some(mma()));
     }
 
     /// A product on held cells reads a run of them as each call's `A`: at the held cells' rows,
@@ -1379,17 +1522,29 @@ pub(crate) mod tests {
             instruction: mma(),
             cell,
         };
-        let pick = |device, cell, shape| {
-            cut(device, held(cell), shape).map(|p| (p.instruction, p.cell(), p.depth()))
+        let pick = |device, lanes, cell, shape| {
+            Instruction::for_accumulator(
+                device,
+                &sum_is_next_a_on(lanes),
+                ComputeScope::Plane,
+                held(cell),
+                HALF,
+                F32,
+                shape,
+            )
+            .map(|p| (p.instruction, p.cell(), p.depth()))
         };
         let (metal, cuda) = (metal(), cuda());
-        assert_eq!(pick(&metal, [8, 8], [8, 16, 32]), Some((mma(), [8, 8], 8)));
         assert_eq!(
-            pick(&cuda, [16, 8], [16, 32, 16]),
+            pick(&metal, MmaLanes::Simdgroup, [8, 8], [8, 16, 32]),
+            Some((mma(), [8, 8], 8))
+        );
+        assert_eq!(
+            pick(&cuda, MmaLanes::MmaSync, [16, 8], [16, 32, 16]),
             Some((mma(), [16, 8], 16))
         );
         assert_eq!(
-            pick(&cuda, [16, 8], [32, 8, 64]),
+            pick(&cuda, MmaLanes::MmaSync, [16, 8], [32, 8, 64]),
             Some((mma(), [16, 8], 16))
         );
         // No call rereads held cells where a fragment's `A` lies otherwise than its accumulator,
@@ -1408,7 +1563,7 @@ pub(crate) mod tests {
         assert_eq!(
             Instruction::for_accumulator(
                 &metal,
-                &sum_is_next_a(),
+                &sum_is_next_a_on(MmaLanes::Simdgroup),
                 ComputeScope::Plane,
                 held([8, 8]),
                 single,
@@ -1417,7 +1572,34 @@ pub(crate) mod tests {
             ),
             None
         );
-        assert_eq!(pick(&cuda, [16, 8], [16, 8, 24]), None);
+        assert_eq!(pick(&cuda, MmaLanes::MmaSync, [16, 8], [16, 8, 24]), None);
+        // Without stated lane positions, rereading held cells is refused rather than assumed.
+        assert_eq!(pick(&cuda, MmaLanes::Unstated, [16, 8], [16, 32, 16]), None);
+        assert_eq!(pick(&metal, MmaLanes::Unstated, [8, 8], [8, 8, 8]), None);
+    }
+
+    /// On RDNA3 (`HalvesByParity`), held `16 × 16` accumulators are reread across the plane's
+    /// halves as the next `16 × 16 × 16` `A`.
+    #[test]
+    fn held_cells_on_rdna3_are_reread_across_halves() {
+        let held = FragmentSource::Fragments {
+            instruction: mma(),
+            cell: [16, 16],
+        };
+        let rdna3 = TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna3).mma_properties(),
+        };
+        let pick = Instruction::for_accumulator(
+            &rdna(),
+            &rdna3,
+            ComputeScope::Plane,
+            held,
+            HALF,
+            F32,
+            [16, 32, 16],
+        )
+        .map(|p| (p.instruction, p.cell(), p.depth()));
+        assert_eq!(pick, Some((mma(), [16, 16], 16)));
     }
 
     /// Held `f16` cells contract with `e4m3` values on the device's FP8 instruction, four
@@ -1454,8 +1636,9 @@ pub(crate) mod tests {
         assert_eq!(pick(FloatKind::E5M2), None);
     }
 
-    /// Held `16 × 16` cells, as RDNA's, are reread one cell a call even where the device offers a
-    /// deeper call: a run of two would pair the halves of two cells.
+    /// Held `16 × 16` cells on RDNA4 are reread one cell a call even where the device offers a
+    /// deeper call: its lane positions put half of `k` in each half of the plane, so two held
+    /// cells side by side do not lay out a `16 × 16 × 32` `A`.
     #[test]
     fn held_cells_16_wide_are_reread_a_cell_a_call() {
         let mut device = rdna();
@@ -1464,10 +1647,13 @@ pub(crate) mod tests {
             instruction: mma(),
             cell: [16, 16],
         };
+        let rdna4 = TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties(),
+        };
 
         let pick = Instruction::for_accumulator(
             &device,
-            &sum_is_next_a(),
+            &rdna4,
             ComputeScope::Plane,
             held,
             HALF,

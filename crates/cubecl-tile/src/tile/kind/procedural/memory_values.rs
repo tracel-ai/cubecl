@@ -1,11 +1,17 @@
 //! A memory tile's values read one at a time, at coordinates: what a recipe built over another
 //! operand reads of it.
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::procedural::base::RecipeExpand;
 use cubecl::ir::{ElemType, Scope};
 use cubecl::prelude::*;
 
 use super::{Reads, Recipe, RecipeCoords};
-use crate::*;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
 
 /// A memory tile's values, read one at a time at the coordinates they are asked at. A dimension a
 /// read does not name is read where the tile's window sits on it, so a tile cut to one owner's

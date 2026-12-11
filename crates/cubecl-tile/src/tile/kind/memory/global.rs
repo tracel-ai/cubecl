@@ -1,10 +1,38 @@
 //! A launched memory operand ([`GlobalOperand`]) and the [`Memory`] tile it becomes.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::layout::projection::carriers::logical_extent;
+use crate::tile::kind::memory::base::{Access, Overhang, WindowStorage};
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::{ErasedTensor, WriteOnly};
 
-use crate::*;
+use crate::algebra::division::floor_div_rem;
+use crate::layout::paging::page_table::PageTable;
+use crate::layout::projection::axis_map::{Divisor, Offset};
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::RowArrangement;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::layout::storage::runtime_geometry::RuntimeGeometry;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::Boundary;
+use crate::operand::copy_engine::CopyEngine;
+use crate::operand::packing::Packing;
+use crate::operand::storage::Write;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::extent::Extent;
+use crate::space::partition::level::Level;
+use crate::space::share::SplitShare;
+use crate::spec::base::TileSpec;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Backing, Memory, Store};
+use crate::tile::kind::memory::window::Window;
+use crate::tile::kind::raw::{Raw, RawCall, Slice};
+use crate::tile::placement::Placement;
 
 /// A launched memory operand: a buffer, a fused sink or a fused producer, with its geometry.
 #[derive(CubeType)]
@@ -134,7 +162,7 @@ impl GlobalOperand {
     /// # Assumptions
     ///
     /// The spec's projection is valid at the operand's width, every axis it claims partitioned
-    /// ([`PhysicalAxisMap::disjoint`]) is, its paging is one a table resolves, its boundaries name
+    /// ([`PhysicalAxisMap::disjoint`](crate::layout::PhysicalAxisMap::disjoint)) is, its paging is one a table resolves, its boundaries name
     /// every coordinate dimension, and it clamps no line wider than one along the innermost
     /// dimension. Each of these, broken, would read or write the wrong cells with no error.
     ///
@@ -611,6 +639,9 @@ fn axis_in_loads(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::algebra::constant::{Integer, IntegerExpand};
+    use crate::space::dimension::Dimension;
+    use crate::tile::kind::memory::base::Overhang;
     extern crate cubecl as cubecl_runtime;
     use crate::test_scope::test_scope;
     use cubecl_runtime::TestRuntime;

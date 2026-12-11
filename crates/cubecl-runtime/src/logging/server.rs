@@ -3,6 +3,8 @@ use core::fmt::Display;
 use crate::config::memory::MemoryLogLevel;
 use crate::config::streaming::StreamingLogLevel;
 use crate::config::{CubeClRuntimeConfig, Logger, compilation::CompilationLogLevel};
+use crate::execution::LaunchPurpose;
+use crate::server::ServerError;
 use alloc::string::String;
 use alloc::string::ToString;
 use cubecl_environment::future::channel::{Receiver, Sender};
@@ -85,8 +87,18 @@ impl ServerLogger {
     /// `Result` handed over some arbitrary distance later. Reads, syncs and
     /// profiles still fail loudly on the buffers a failure claimed; this line
     /// is for the launch whose output nobody ever asks about.
-    pub fn log_failure(&self, error: &impl Display) {
-        log::warn!("{error}");
+    ///
+    /// A launch an autotune race issued that failed and left the device usable
+    /// is logged as a skipped candidate.
+    pub fn log_failure(&self, error: &ServerError) {
+        if LaunchPurpose::running().is_race() && !error.is_device_poisoned() {
+            log::warn!(
+                "Autotune skipped a candidate kernel that could not launch on this device. \
+                 Your program is not affected.\nReason: {error}"
+            );
+        } else {
+            log::warn!("{error}");
+        }
     }
 }
 

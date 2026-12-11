@@ -4,11 +4,16 @@ use cubecl::prelude::*;
 
 use crate::launch::arg::adding::adding_tile;
 use crate::launch::arg::destination::{ServedDestination, ServedDestinationExpand};
-use crate::space::Extent;
-use crate::*;
+use crate::launch::arg::tensor::TileTensor;
+use crate::space::base::Space;
+use crate::space::partition::base::Partitioning;
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::space::walk::portion::Portion;
+use crate::tile::base::Tile;
 
-/// One output box of a [`Levels::shared_by`] share, held whole by one run or in parts by several
-/// ([`Portion::holders`]). A run holding it whole hands its sum straight on to the output. Each run
+/// One output box of a [`Levels::shared_by`](crate::Levels::shared_by) share, held whole by one run or in parts by several
+/// (`Portion::holders`). A run holding it whole hands its sum straight on to the output. Each run
 /// holding a part parks it in a slot of its own and counts itself in at the box; the last to count
 /// adds the box's slots in the order of their runs and hands the total on to the output.
 ///
@@ -52,10 +57,11 @@ pub fn last_arrival<'a, 't, V: Size>(
     i: usize,
     arrivals: &'t [Atomic<u32>],
 ) -> LastArrival<'t> {
-    let boxes_space = comptime!(arrival_slots_space(
-        &partitioning.clone(),
-        this.spec().dimensions()
-    ));
+    let boxes_space = comptime!(
+        partitioning
+            .clone()
+            .arrival_slots_space(this.spec().dimensions())
+    );
     let launched = partitioning.space();
     let boxes = Partitioning::from_parts(
         Space::with_sizes(boxes_space.space(), launched.sizes().clone()),
@@ -156,56 +162,4 @@ impl<'a> LastArrival<'a> {
             self.arrivals[self.counter].store(0u32);
         }
     }
-}
-
-pub fn arrival_counters(this: &Partitioning) -> usize {
-    let level = &this.levels()[0];
-    this.space()
-        .dimensions()
-        .map(|dimension| level.tiles(this.space(), dimension))
-        .product()
-}
-
-pub fn arrival_slots(this: &Partitioning, dimensions: &[Dimension]) -> cubecl::zspace::Shape {
-    let boxes = arrival_slots_space(this, dimensions);
-    cubecl::zspace::Shape::from(
-        dimensions
-            .iter()
-            .map(|&dimension| boxes.space().extent(dimension)),
-    )
-}
-
-/// The space the slots of a [`LastArrival`] for an output over `dimensions` are boxes of, cut
-/// by these levels: one cube box, with the first of `dimensions` two boxes a run long. Every
-/// dimension the cube level cuts, a batch one included, is one box long, so the slot boxes are
-/// counted along that first dimension alone.
-fn arrival_slots_space(this: &Partitioning, dimensions: &[Dimension]) -> Partitioning {
-    let level = &this.levels()[0];
-    let runs = level
-        .shared_by()
-        .expect("LastArrival: the cube level distributes no grid as one index; say `shared_by`");
-    let stacked = dimensions[0];
-    assert!(
-        level.tile(stacked).is_some(),
-        "LastArrival: the cube level does not cut {stacked:?}, the output's first dimension, \
-         which the slots are counted along; put a dimension it cuts first"
-    );
-    let cube_box = level.child(this.space());
-    let Extent::Static(edge) = cube_box.shape().extent_raw(stacked) else {
-        panic!(
-            "LastArrival: the cube box's {stacked:?} extent is known only at launch; the slots \
-             stack cube boxes along it, so the cube level cuts it by a stated tile"
-        )
-    };
-    let extents: Vec<(Dimension, Extent)> = cube_box
-        .dimensions()
-        .map(|dimension| {
-            if dimension == stacked {
-                (dimension, Extent::Static(2 * runs * edge))
-            } else {
-                (dimension, cube_box.shape().extent_raw(dimension))
-            }
-        })
-        .collect();
-    Partitioning::new(Space::from_extents(&extents), this.levels().to_vec())
 }

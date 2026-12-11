@@ -25,7 +25,7 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::collections::HashMap;
 
 /// Why the bytes of one buffer cannot be trusted, as a read finds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Claim {
     /// A failure claims bytes of the allocation: the work that was going to
     /// write them did not run.
@@ -34,6 +34,9 @@ pub enum Claim {
     /// slice to be recorded on, so without this the buffer carries nothing,
     /// passes every check, and a launch over it does nothing.
     Unallocated(ManagedMemoryId),
+    /// A failure recorded on shared memory, whose record the device and its
+    /// peers hold rather than the graph, so the report is the error itself.
+    Shared(ServerError, ManagedMemoryId),
 }
 
 /// Every failure the device is still holding, and how many allocations carry
@@ -114,12 +117,13 @@ impl ErrorGraph {
     }
 
     /// The report a read owes for the claims it found: one error per distinct
-    /// failure, however many of the buffers carry it, and one per buffer that
-    /// was never allocated. The second kind is not in the graph, since nothing
-    /// could carry it, but it is the same answer to the same question.
+    /// failure, however many of the buffers carry it, one per buffer that
+    /// was never allocated, and one per failure recorded on shared memory.
+    /// The last two are not in the graph, since nothing here carries them,
+    /// but they are the same answer to the same question.
     ///
     /// This is the shape of every "were these bytes written" answer in the
-    /// system — [`FailureStore::ensure_written`](crate::stream::FailureStore::ensure_written)
+    /// system — [`SchedulerMultiStream::ensure_written`](crate::stream::SchedulerMultiStream::ensure_written), `MultiStream::ensure_written`
     /// and any harness standing in for it — so the dedup and the wrapping live
     /// here rather than once per caller.
     ///
@@ -330,7 +334,7 @@ impl FailureRecorder {
     ) -> Option<(Option<FailureId>, ServerError)> {
         let (failure, memory) = match self.claimed(claim) {
             Ok(claimed) => claimed,
-            Err(unallocated) => return Some((None, unallocated)),
+            Err(unheld) => return Some((None, unheld)),
         };
         if found.iter().any(|(named, _)| *named == Some(failure)) {
             return None;
@@ -339,7 +343,8 @@ impl FailureRecorder {
     }
 
     /// The failure `claim` names and the memory it claims, or the error of a
-    /// buffer never allocated with no failure recorded for it.
+    /// failure the graph does not hold: a buffer never allocated with no
+    /// failure recorded for it, or a failure recorded on shared memory.
     fn claimed(&self, claim: Claim) -> Result<(FailureId, ManagedMemoryId), ServerError> {
         match claim {
             Claim::Failed(failure, memory) => Ok((failure, memory)),
@@ -348,6 +353,7 @@ impl FailureRecorder {
                 .get(&memory)
                 .map(|(failure, _)| (*failure, memory))
                 .ok_or_else(|| unallocated(memory)),
+            Claim::Shared(error, _) => Err(error),
         }
     }
 
@@ -747,6 +753,20 @@ mod tests {
             ServerError::Several { errors, .. } => assert_eq!(errors.len(), 1),
             other => panic!("expected one report per failure, got {other:?}"),
         }
+    }
+
+    /// A failure recorded on shared memory is reported as its own error,
+    /// held by nothing on the graph.
+    #[test]
+    fn a_shared_claim_reports_its_error() {
+        let graph = ErrorGraph::default();
+
+        let reported = graph
+            .reports([Claim::Shared(error("peer writer"), memory_id(1))].into_iter())
+            .expect_err("a shared claim should fail the read");
+
+        assert!(reported.to_string().contains("peer writer"), "{reported}");
+        assert!(graph.is_empty());
     }
 
     /// A read with no claim is clean.

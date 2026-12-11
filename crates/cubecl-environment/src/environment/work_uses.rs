@@ -237,7 +237,7 @@ impl RecordedUses {
             return;
         };
         for namespace in namespaces {
-            database.purge(namespace);
+            database.purge_namespace(namespace);
         }
     }
 }
@@ -292,7 +292,7 @@ impl UseRecord {
 mod tests {
     use super::*;
     use crate::persistence::{
-        CacheOption, Insertion, MemoryStorage, Origin, Storage, StoreOptions,
+        CacheOption, EntryKeeper, Insertion, MemoryEntryKeeper, Namespace, Origin,
     };
     use crate::sync::Arc;
     use alloc::boxed::Box;
@@ -420,10 +420,13 @@ mod tests {
     #[test]
     fn a_wide_key_is_used_as_its_store_wrote_it() {
         let wide: u128 = (1 << 70) | 3;
-        let memory = MemoryStorage::new("work-uses-wide-key");
+        let memory = MemoryEntryKeeper::new(&Namespace::from("work-uses-wide-key"));
         memory.purge();
-        let mut store: Store<u128, ()> =
-            Store::new(StoreOptions::new().storage_with(Box::new(memory.clone()), "wide"));
+        let mut store: Store<u128, ()> = Store::with_keeper(
+            Box::new(memory.clone()),
+            Namespace::from("wide"),
+            CacheOption::Eager,
+        );
         store.insert(wide, ()).unwrap();
         let mut keys = HashSet::default();
         memory.scan(&mut |key, _| {
@@ -493,14 +496,14 @@ mod tests {
     /// and refusing each one when it is told to.
     #[derive(Debug, Clone)]
     struct Counting {
-        memory: MemoryStorage,
+        memory: MemoryEntryKeeper,
         writes: Arc<AtomicUsize>,
         refusing: bool,
     }
 
     impl Counting {
         fn new(namespace: &str, refusing: bool) -> Self {
-            let memory = MemoryStorage::new(namespace);
+            let memory = MemoryEntryKeeper::new(&Namespace::from(namespace));
             memory.purge();
             Self {
                 memory,
@@ -511,13 +514,10 @@ mod tests {
 
         /// A record over this storage, as a process opening it would.
         fn uses(&self) -> WorkUses<u128> {
-            WorkUses::from_store(Store::new(
-                StoreOptions::new()
-                    .storage_with(
-                        Box::new(self.clone()),
-                        UsedContent::Kernels.namespace(BUILD),
-                    )
-                    .cache(CacheOption::Lazy),
+            WorkUses::from_store(Store::with_keeper(
+                Box::new(self.clone()),
+                UsedContent::Kernels.namespace(BUILD),
+                CacheOption::Lazy,
             ))
         }
 
@@ -526,21 +526,21 @@ mod tests {
         }
     }
 
-    impl Storage for Counting {
+    impl EntryKeeper for Counting {
         fn get(&self, key: &[u8]) -> Option<crate::bytes::Bytes> {
             self.memory.get(key)
         }
 
-        fn insert(&self, key: &[u8], value: crate::bytes::Bytes, origin: Origin) -> Insertion {
+        fn keep(&self, key: &[u8], value: crate::bytes::Bytes, origin: Origin) -> Insertion {
             self.writes.fetch_add(1, Ordering::Relaxed);
             match self.refusing {
                 true => Insertion::Failed("refused".to_string()),
-                false => self.memory.insert(key, value, origin),
+                false => self.memory.keep(key, value, origin),
             }
         }
 
         fn replace(&self, key: &[u8], value: crate::bytes::Bytes, origin: Origin) -> Insertion {
-            self.insert(key, value, origin)
+            self.keep(key, value, origin)
         }
 
         fn scan(&self, visit: &mut dyn FnMut(&[u8], &[u8])) {

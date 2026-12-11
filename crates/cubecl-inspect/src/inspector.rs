@@ -111,7 +111,7 @@ impl Inspector {
     fn stored_artifacts(&self) -> StoredArtifacts {
         let mut stored = StoredArtifacts::new();
         for namespace in self.file.database().namespaces() {
-            if !NamespaceRoot::new(&namespace).holds_artifacts() {
+            if !NamespaceRoot::of_namespace(&namespace).holds_artifacts() {
                 continue;
             }
             self.file.database().scan(&namespace, &mut |key, value| {

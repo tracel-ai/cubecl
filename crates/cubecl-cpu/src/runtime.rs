@@ -204,6 +204,7 @@ impl DeviceService for CpuServer {
         let topology = HardwareProperties {
             load_width,
             vector_register_count: vector_registers.count,
+            max_unit_register_count: None,
             plane_size_min: 1,
             plane_size_max: 1,
             max_bindings: u32::MAX,
@@ -257,8 +258,7 @@ impl DeviceService for CpuServer {
             device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::F16));
         }
 
-        // No graph capture on this backend: nothing updates the captures.
-        let (utilities, _captures) = ServerUtilities::init(
+        let (utilities, captures) = ServerUtilities::init(
             cubecl_common::device::ServiceId::of::<Self>(device_id),
             "cpu",
             device_props,
@@ -278,6 +278,7 @@ impl DeviceService for CpuServer {
             options.memory_config,
             f16_evaluation,
             Arc::new(utilities),
+            captures,
             #[cfg(compilation_cache)]
             store,
         )

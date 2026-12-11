@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use cubecl_environment::collections::HashMap;
+use cubecl_environment::collections::{HashMap, HashSet};
 
 use crate::tune::plan::group::{GroupId, Patience};
 use crate::tune::plan::planner::PlannedTunable;
@@ -13,6 +13,9 @@ pub struct Batch {
     /// The patience of each group an entry names that has one, once a group (Membership Usage),
     /// read whole.
     pub patience: HashMap<GroupId, Patience>,
+    /// The groups an entry names whose bound ends them alone
+    /// ([`BoundReach::Group`](crate::tune::BoundReach::Group)) (Membership Usage).
+    pub ending_alone: HashSet<GroupId>,
 }
 
 /// One tunable of a [`Batch`]. An ungrouped tunable has no group.
@@ -62,7 +65,26 @@ impl Batch {
             .flat_map(|entry| &entry.groups)
             .filter_map(|group| Some((*group, *patience.get(group)?)))
             .collect();
-        Self { entries, patience }
+        Self {
+            entries,
+            patience,
+            ending_alone: HashSet::new(),
+        }
+    }
+
+    /// This batch, each of its groups that `ending_alone` holds ended alone by its bound.
+    pub fn ending_alone(self, ending_alone: &HashSet<GroupId>) -> Self {
+        let ending_alone = self
+            .entries
+            .iter()
+            .flat_map(|entry| &entry.groups)
+            .filter(|group| ending_alone.contains(*group))
+            .copied()
+            .collect();
+        Self {
+            ending_alone,
+            ..self
+        }
     }
 
     /// A batch that measures every one of `indices`, no group's patience applying.
@@ -71,6 +93,7 @@ impl Batch {
         Self {
             entries: indices.into_iter().map(BatchEntry::ungrouped_at).collect(),
             patience: HashMap::new(),
+            ending_alone: HashSet::new(),
         }
     }
 
@@ -158,6 +181,7 @@ mod tests {
         let patience = |count| Patience {
             min_measured_count: count,
             max_miss_count: count,
+            wait_for_priority_drop: false,
         };
         let held = HashMap::from_iter([(GroupId(0), patience(1)), (GroupId(9), patience(2))]);
 
@@ -167,6 +191,16 @@ mod tests {
             batch.patience,
             HashMap::from_iter([(GroupId(0), patience(1))])
         );
+    }
+
+    #[test]
+    fn a_batch_ends_alone_only_the_groups_it_names() {
+        let held = HashSet::from_iter([GroupId(0), GroupId(9)]);
+
+        let batch =
+            Batch::new([planned(0, 0), planned(1, 1)], [], &HashMap::new()).ending_alone(&held);
+
+        assert_eq!(batch.ending_alone, HashSet::from_iter([GroupId(0)]));
     }
 
     #[test]
@@ -182,6 +216,7 @@ mod tests {
         let patience = |count| Patience {
             min_measured_count: count,
             max_miss_count: 1,
+            wait_for_priority_drop: false,
         };
         let held = HashMap::from_iter([(GroupId(0), patience(2)), (GroupId(1), patience(5))]);
 

@@ -1,6 +1,10 @@
 use crate::{
     compiler::{CudaBackend, CudaCompilationOptions},
-    compute::{CudaServer, communication::Nccl, context::CudaContext},
+    compute::{
+        CudaServer,
+        communication::Nccl,
+        context::{CudaContext, RetainedContext},
+    },
     device::CudaDevice,
 };
 use cubecl_common::{
@@ -17,7 +21,7 @@ use cubecl_core::{
         ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
         MemoryDeviceProperties, MmaLanes, MmaProperties, OpaqueType, PciVendor, PhysicalDevice,
         TargetProperties, Type, VectorSize,
-        features::{AtomicUsage, ComplexUsage, Plane, Tma, TypeUsage},
+        features::{AtomicUsage, CmmaAccumulatorCast, ComplexUsage, Plane, Tma, TypeUsage},
         nvidia::SmArch,
     },
     server::ServerUtilities,
@@ -118,13 +122,13 @@ impl DeviceService for CudaServer {
         let supported_scaled_mma_combinations =
             cuda::supported_scaled_mma_combinations(&arch, CudaToolkitVersion(CUDA_VERSION));
 
-        // SAFETY: `device_ptr` is a valid CUDA device. `primary_ctx::retain` returns the
-        // primary context which is then set as current for the calling thread.
-        let ctx = unsafe {
-            let ctx = cudarc::driver::result::primary_ctx::retain(device_ptr).unwrap();
-            cudarc::driver::result::ctx::set_current(ctx).unwrap();
-            ctx
-        };
+        let retained = Arc::new(
+            RetainedContext::retain(device_ptr)
+                .expect("the device's primary context should retain"),
+        );
+        // SAFETY: `retained` keeps the context alive for as long as it is current here.
+        unsafe { cudarc::driver::result::ctx::set_current(retained.context()) }
+            .expect("the primary context should become current");
 
         // SAFETY: `device_ptr` is valid. `cuDeviceTotalMem_v2` writes the total device memory
         // into the `MaybeUninit`, making `assume_init()` valid on the success asserted below.
@@ -193,6 +197,7 @@ impl DeviceService for CudaServer {
             HardwareProperties {
                 load_width: 128,
                 vector_register_count: None,
+                max_unit_register_count: Some(max_unit_register_count(arch_version)),
                 plane_size_min: warp_size,
                 plane_size_max: warp_size,
                 max_bindings: crate::device::CUDA_MAX_BINDINGS,
@@ -284,6 +289,7 @@ impl DeviceService for CudaServer {
             comp_opts.supports_features.grid_constants = true;
         }
 
+        device_props.features.matmul.cmma_accumulator_cast = cmma_accumulator_cast(arch_version);
         if arch_version >= 75 {
             device_props
                 .features
@@ -469,7 +475,7 @@ impl DeviceService for CudaServer {
         let cuda_ctx = CudaContext::new(
             comp_opts,
             device_props.clone(),
-            ctx,
+            retained,
             arch,
             backend,
             comm_stream,
@@ -503,6 +509,18 @@ impl DeviceService for CudaServer {
 
     fn utilities(&self) -> ServerUtilitiesHandle {
         self.utilities() as ServerUtilitiesHandle
+    }
+}
+
+fn max_unit_register_count(arch_version: u32) -> u32 {
+    if arch_version >= 35 { 255 } else { 63 }
+}
+
+fn cmma_accumulator_cast(arch_version: u32) -> CmmaAccumulatorCast {
+    if arch_version < 75 {
+        CmmaAccumulatorCast::DistinctLayouts
+    } else {
+        CmmaAccumulatorCast::InPlace
     }
 }
 

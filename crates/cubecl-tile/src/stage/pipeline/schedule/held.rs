@@ -1,11 +1,17 @@
 //! [`HeldWalker`]: the waiting stages held in the units' registers.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::prelude::*;
 
 use super::laps::{lap_count, run_laps, steady_laps};
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::stage::pipeline::base::Stages;
 use crate::stage::pipeline::base::{FetchBuffers, RingShape};
 use crate::stage::pipeline::payload::base::{Payload, PayloadExpand};
-use crate::*;
+use crate::stage::pipeline::payload::pair::OperandPair;
+use crate::stage::pipeline::pipelining::PipelineBoundary;
+use crate::stage::pipeline::slot::{FIRST_SLOT, Slot};
 
 /// Walks stages whose waiting stages are held in registers: region `i`'s contraction issued once
 /// region `i + in_flight - 1`'s loads are, into register buffer `(i + in_flight - 1) mod B` of `B`

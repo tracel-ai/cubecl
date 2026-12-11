@@ -1,8 +1,23 @@
 //! The tiles a [`Tile`] holds: the window at a coordinate, a walk over its regions, a page entry.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::layout::paging::page_entry::PageEntry;
+use crate::layout::projection::witness::Witness;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::extent::Extent;
+use crate::space::partition::level::Level;
+use crate::space::region::Region;
+use crate::space::step::Step;
+use crate::space::walk::base::Walk;
+use crate::tile::base::Tile;
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::plane::base::PlaneTile;
+use crate::tile::kind::plane::matrix_grid::MatrixGrid;
 
 #[cube]
 pub fn within(this: &Tile, #[comptime] dimension: Dimension, from: usize, until: usize) -> Tile {
@@ -21,6 +36,84 @@ pub fn within(this: &Tile, #[comptime] dimension: Dimension, from: usize, until:
     Tile::from_parts(
         tile_kind,
         factor,
+        comptime!(this.placement().clone()),
+        comptime!(this.element()),
+    )
+}
+
+/// [`Tile::restricted`]: the memory window at `index` along `dimension`, placed on the Subspace of
+/// the other dimensions.
+#[cube]
+pub fn restricted_parts(
+    this: &Tile,
+    #[comptime] dimension: Dimension,
+    #[comptime] index: usize,
+) -> Tile {
+    let define!(H) = this.element();
+    let scaled = this.carried_scales().scaled();
+    if comptime!(scaled) {
+        panic!(
+            "Tile::restricted: these values carry scales, which a restriction of the values \
+             alone would leave over the dimension it holds; take them out first (`Tile::factor`)"
+        )
+    }
+    comptime!(assert!(
+        this.placement().space.is_dynamic(dimension)
+            || index < this.placement().space.extent(dimension),
+        "Tile::restricted: index {index} should be below {dimension:?}'s extent"
+    ));
+    let kind = match &this.kind() {
+        TileKind::Memory(g) => TileKind::new_Memory(g.restricted::<H>(dimension, index)),
+        TileKind::TmaGmem(_) => panic!(
+            "Tile::restricted: a tensor map's box is no memory the kernel addresses; restrict \
+             the shared memory it lands in"
+        ),
+        TileKind::Procedural(_) => panic!(
+            "Tile::restricted: a recipe computes its values from their coordinates and holds \
+             none; restrict the memory it is written into"
+        ),
+        TileKind::Lines(_) => panic!(
+            "Tile::restricted: a plane's lines hold the values its units read, not every index; \
+             restrict the memory they are read from"
+        ),
+        TileKind::PlaneTile(_) | TileKind::PlanePartition(_) => panic!(
+            "Tile::restricted: a register sum, a plane's fragments or registers, need not hold \
+             every index of a dimension; drain it into memory and restrict that"
+        ),
+    };
+    Tile::from_parts(
+        kind,
+        this.carried_scales().clone(),
+        comptime!(this.placement().restricted(dimension)),
+        comptime!(this.element()),
+    )
+}
+
+/// [`Tile::revectored`]: a dense, unswizzled shared-memory window re-viewed at `width` values per
+/// line.
+#[cube]
+pub fn revectored_parts(this: &Tile, #[comptime] width: usize) -> Tile {
+    let define!(H) = this.element();
+    let scaled = this.carried_scales().scaled();
+    if comptime!(scaled) {
+        panic!(
+            "Tile::revectored: these values carry scales, which cannot be revectored directly; \
+             take them out first (`Tile::factor`)"
+        )
+    }
+    let kind = match &this.kind() {
+        TileKind::Memory(g) => TileKind::new_Memory(g.revectored::<H>(width)),
+        TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_) => panic!(
+            "Tile::revectored: only a shared-memory tile can be revectored"
+        ),
+    };
+    Tile::from_parts(
+        kind,
+        this.carried_scales().clone(),
         comptime!(this.placement().clone()),
         comptime!(this.element()),
     )

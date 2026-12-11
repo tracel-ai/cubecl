@@ -1,9 +1,16 @@
 //! Where a loop is: the box a kernel's loops reached ([`Region`]).
 
+use super::coords::Coords;
+use super::dimension::Dimension;
+use super::leaves::Leaves;
+use super::matrix::MatrixDimensions;
+use super::path::Path;
+use super::planes::Planes;
+use super::step::Step;
+use super::walk::base::{Walk, WalkExpand};
+use super::walk_bounds::{WalkBounded, WalkBoundedExpand, walk_within_bounds};
 use super::{COPIED_LINE_DIMENSION, Level, Partitioning, Space};
-use crate::tile::index;
-use crate::{Coords, Dimension, Integer, IntegerExpand, MatrixDimensions, Path, Step, Walk};
-use crate::{Leaves, Planes, Tile};
+use crate::algebra::{Integer, IntegerExpand};
 use cubecl::{prelude::*, unexpanded};
 
 /// The path a kernel's loops took to a box, with the coordinates each loop handed out.
@@ -82,7 +89,6 @@ impl Region {
     }
 }
 
-#[cube]
 impl Region {
     /// The regions of the level below this one, over what `tile` holds: along a dynamic dimension
     /// an index placed a run of `tile` along ([`Indexing::Run`](crate::Indexing::Run)), the run's tiles alone; along
@@ -90,8 +96,20 @@ impl Region {
     /// dimension or an empty run, holds nothing, and the walk takes no step. What a cube walks its
     /// group's rows by, every operand it holds windowed by the same regions, and what a routine
     /// walks an indexed operand by, so a tile a padding row or a padding tile names does no work.
-    pub fn walk_within(&self, tile: &Tile) -> Walk {
-        index::walk_within(self, tile)
+    pub fn walk_within<B: WalkBounded>(&self, tile: &B) -> Walk {
+        let _ = tile;
+        unexpanded!()
+    }
+}
+
+impl RegionExpand {
+    /// Expands [`Region::walk_within`] over any [`WalkBoundedExpand`] value.
+    pub fn __expand_walk_within_method<B: WalkBoundedExpand>(
+        &self,
+        scope: &Scope,
+        tile: &B,
+    ) -> WalkExpand {
+        walk_within_bounds(self, scope, tile)
     }
 }
 

@@ -1,13 +1,28 @@
 //! The tensor-core leaf: `acc += lhs · rhs` via `cmma::execute`, with non-fragment operands
 //! loaded into transient `A`/`B` fragments.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::accumulator::base::plane_windows;
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::plane::base::PlaneTileExpand;
 use cubecl::{
     cmma::{self, Matrix, MatrixIdent, MatrixLayout},
     prelude::*,
 };
 
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::ops::matmul::instruction::Instruction;
 use crate::ops::matmul::leaf::Side;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::plane::base::PlaneTile;
+use crate::tile::kind::plane::cmma::CmmaData;
 
 /// [`CmmaData::mma`]: `this += lhs · rhs` through the tensor cores.
 #[cube]
@@ -231,6 +246,17 @@ fn load_in_place<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] read
     }
 }
 
+/// Whether `this` lands through the plane's shared-memory landing buffer for `instruction`.
+#[cube]
+pub(crate) fn needs_landing(
+    this: &Tile,
+    #[comptime] instruction: Instruction,
+) -> comptime_type!(bool) {
+    let scaled = this.quantized();
+    let packing = this.packing();
+    comptime!(instruction == Instruction::Cmma && (scaled || !packing.as_stored()))
+}
+
 #[cube]
 pub fn landed_for<S: Numeric>(
     this: &Tile,
@@ -238,9 +264,8 @@ pub fn landed_for<S: Numeric>(
     #[comptime] out: &Space,
     #[comptime] instruction: Instruction,
 ) -> Tile {
-    let scaled = this.quantized();
-    let packing = this.packing();
-    if comptime!(instruction == Instruction::Cmma && (scaled || !packing.as_stored())) {
+    let lands = needs_landing(this, instruction);
+    if comptime!(lands) {
         this.landed::<S>(side, out)
     } else {
         this.clone()

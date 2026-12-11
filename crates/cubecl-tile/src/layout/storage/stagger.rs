@@ -1,8 +1,9 @@
-//! [`Stagger`]: how far apart a buffer's coarsest pieces start.
+//! [`Stagger`]: how far apart a buffer's padded pieces start.
 
-/// The rule a [`StoragePartitioning`](super::StoragePartitioning) lays its coarsest pieces down
-/// by: each starts a whole and odd number of memory transactions after the one before it, the run
-/// of what is finer padded up to that.
+/// The rule a [`StoragePartitioning`](super::StoragePartitioning) lays its padded pieces down by,
+/// the coarsest of more than one, of the dimension it is laid along where it names one: each
+/// starts a whole and odd number of memory transactions after the one before it, the run of what
+/// is finer padded up to that.
 ///
 /// A memory system that picks its channel from low address bits sends pieces a power of two bytes
 /// apart to one channel, and a read walking every piece at the same offset then waits on that one
@@ -23,7 +24,19 @@ pub struct Stagger {
 impl Stagger {
     /// The stagger by transactions of `transaction_bits` over elements of `element_bits`; `None`
     /// where an element does not divide a transaction, which no whole number of elements pads.
+    ///
+    /// # Assumptions
+    ///
+    /// A transaction moves at least one bit.
+    ///
+    /// # Panics
+    ///
+    /// Where `transaction_bits` breaks that Assumption: every pitch would divide by zero.
     pub fn new(transaction_bits: usize, element_bits: usize) -> Option<Self> {
+        assert!(
+            transaction_bits > 0,
+            "Stagger::new: a memory transaction should move at least one bit"
+        );
         if element_bits > 0 && transaction_bits.is_multiple_of(element_bits) {
             Some(Self {
                 transaction_bits,
@@ -71,6 +84,12 @@ mod tests {
         assert_eq!(Stagger::new(1024, 3), None);
         assert_eq!(Stagger::new(1024, 0), None);
         assert_eq!(values().over(3), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "a memory transaction should move at least one bit")]
+    fn a_transaction_of_no_bits_is_refused() {
+        Stagger::new(0, 4);
     }
 
     #[test]

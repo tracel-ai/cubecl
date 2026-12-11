@@ -3,8 +3,9 @@
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 
+use crate::space::extent::{Extent, Shape};
 use crate::space::partition::LevelCutter;
-use crate::{Dimension, Extent, Level, Shape};
+use crate::{Dimension, Level};
 
 /// The most dimensions a space holds inline.
 pub const MAX_RANK: usize = 6;
@@ -381,7 +382,8 @@ impl Space {
 
 #[cfg(test)]
 mod tests {
-    use crate::*;
+    use super::*;
+    use crate::space::dimension::Dimension;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);

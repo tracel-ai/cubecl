@@ -8,8 +8,6 @@ mod logsumexp;
 mod mma;
 mod reduce;
 mod region;
-#[cfg(feature = "sequential-levels")]
-mod sequential;
 
 pub use copy::CopyOp;
 pub use dequantize::DequantizeOp;

@@ -1,10 +1,21 @@
 //! The 2-D matrix views over a [`Tile`]: [`TileMatrix`] and its masked [`MatrixView`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::memory::view::projected::line_extents;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::kind::memory::view::projected::Projected;
 
 /// A masked 2-D view: one matrix of a [`Tile`].
 pub type MatrixView<'a, T> = Masked<'a, T, Coords2d>;

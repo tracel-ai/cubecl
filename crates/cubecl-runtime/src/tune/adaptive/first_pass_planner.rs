@@ -84,8 +84,10 @@ impl FirstPassPlanner {
     /// yet: the next slots in order from it that are neither compiled nor skipped, as many as the
     /// window holds. `None` once every remaining slot is skipped.
     pub fn plan_next(&mut self) -> Option<FirstPassStep> {
-        let position = (self.next..self.order.len())
-            .find(|position| !self.patience.skips_slot(self.order[*position]))?;
+        let position = (self.next..self.order.len()).find(|position| {
+            let slot = self.order[*position];
+            !self.patience.skips_slot(slot, self.priorities[slot])
+        })?;
         self.next = position + 1;
         let slot = self.order[position];
         let compiled = self.compiled.get(slot).copied();
@@ -144,7 +146,25 @@ impl FirstPassPlanner {
     /// Count the candidate at `slot` as measured, by its best first-pass time.
     pub fn record(&mut self, slot: usize, time: Duration) {
         self.measured_count += 1;
-        self.patience.track(slot, time);
+        self.patience.track(slot, time, self.priorities[slot]);
+    }
+
+    /// Whether a member under the time limit at `slot` ends only its groups
+    /// ([`BoundReach::Group`](crate::tune::BoundReach::Group)), rather than the batch.
+    pub fn ends_alone(&self, slot: usize) -> bool {
+        self.patience.ends_alone(slot)
+    }
+
+    /// End every group that brought in `slot`, its member confirmed under the time limit: the
+    /// pass goes on past the members they alone brought in.
+    pub fn end_groups_of(&mut self, slot: usize) {
+        self.patience.end_groups_of(slot);
+    }
+
+    /// Whether the pass skips the candidate at `slot`, every group that brought it in having
+    /// ended.
+    pub fn skips_slot(&self, slot: usize) -> bool {
+        self.patience.skips_slot(slot, self.priorities[slot])
     }
 
     /// Whether the batch measured enough candidates for the bounds' time limit to end it.
@@ -159,10 +179,11 @@ impl FirstPassPlanner {
     fn claim_window_from(&mut self, position: usize) -> Vec<usize> {
         let patience = &self.patience;
         let compiled = &self.compiled;
+        let priorities = &self.priorities;
         let mut window: Vec<usize> = self.order[position..]
             .iter()
             .copied()
-            .filter(|slot| !compiled[*slot] && !patience.skips_slot(*slot))
+            .filter(|slot| !compiled[*slot] && !patience.skips_slot(*slot, priorities[*slot]))
             .take(self.window)
             .collect();
         window.sort_unstable();
@@ -199,6 +220,7 @@ mod tests {
                 .map(|patience| (group, patience))
                 .into_iter()
                 .collect(),
+            ending_alone: Default::default(),
         }
     }
 
@@ -206,6 +228,7 @@ mod tests {
         Patience {
             min_measured_count,
             max_miss_count,
+            wait_for_priority_drop: false,
         }
     }
 
@@ -343,6 +366,7 @@ mod tests {
                 })
                 .collect(),
             patience: Default::default(),
+            ending_alone: Default::default(),
         }
     }
 
@@ -427,6 +451,7 @@ mod tests {
                 })
                 .collect(),
             patience: Default::default(),
+            ending_alone: Default::default(),
         }
     }
 
@@ -520,5 +545,36 @@ mod tests {
         planner.record(step.slot, Duration::from_micros(1));
 
         assert!(planner.may_short_circuit());
+    }
+
+    #[test]
+    fn wait_for_priority_drop_finishes_the_tied_band_before_stopping() {
+        let group = GroupId(0);
+        let priorities = [64i8, 64, 64, 64, 64, 63, 62];
+        let batch = Batch {
+            entries: priorities
+                .iter()
+                .enumerate()
+                .map(|(index, &priority)| BatchEntry {
+                    index,
+                    groups: vec![group],
+                    priority: Some(priority),
+                })
+                .collect(),
+            patience: [(
+                group,
+                Patience {
+                    min_measured_count: 1,
+                    max_miss_count: 2,
+                    wait_for_priority_drop: true,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ending_alone: Default::default(),
+        };
+        let (measured, _) = walk(&batch, 1, &[100, 120, 130, 140, 150, 50, 40]);
+
+        assert_eq!(measured, vec![0, 1, 2, 3, 4]);
     }
 }

@@ -132,6 +132,7 @@ impl DeviceService for HipServer {
         let topology = HardwareProperties {
             load_width: 128,
             vector_register_count: None,
+            max_unit_register_count: Some(256),
             plane_size_min: probe.warp_size,
             plane_size_max: probe.warp_size,
             max_bindings: crate::device::AMD_MAX_BINDINGS,
@@ -176,6 +177,12 @@ impl DeviceService for HipServer {
             },
         );
         register_supported_types(&mut device_props);
+        // No currently supported AMD architecture (up to RDNA4 gfx120x and CDNA3 gfx94x) has
+        // hardware `f32 -> bf16` (`v_cvt_pk_bf16_f32`); both LLVM and HIP C++ lower it in software.
+        // Revisit once `gfx950` / `gfx1250` are added to `AMDArchitecture`.
+        device_props.register_emulated_conversion(cubecl_core::ir::ElemType::Float(
+            cubecl_core::ir::FloatKind::BF16,
+        ));
         // No AMD part converts fp4 itself; cubecl-llvm decodes it in software. Emulated, a packed
         // reader decodes the word's bits as `f16` pairs rather than code by code.
         #[cfg(not(feature = "cpp"))]

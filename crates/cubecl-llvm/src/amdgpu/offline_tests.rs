@@ -281,10 +281,10 @@ fn e4m3_converts_on_the_part_where_it_is_ocp() {
 }
 
 /// An 8-bit integer product tells the instruction which operand is signed through `neg_lo`, and
-/// an unsigned pair sets none. RDNA4 is given B as its A.
+/// an unsigned pair sets none. RDNA is given B as its A, so a signed A is the instruction's B.
 #[test]
 fn int8_tiles_carry_each_operands_sign() {
-    for (arch, a_signed) in [("gfx1151", "neg_lo:[1,0,0]"), ("gfx1201", "neg_lo:[0,1,0]")] {
+    for (arch, a_signed) in [("gfx1151", "neg_lo:[0,1,0]"), ("gfx1201", "neg_lo:[0,1,0]")] {
         let asm = asm_of(tile_product_kernel::<i8, u8, i32>((16, 16, 16)), arch);
         assert!(asm.contains("v_wmma_i32_16x16x16_iu8"), "{arch}:\n{asm}");
         assert!(asm.contains(a_signed), "{arch}: a signed:\n{asm}");
@@ -401,24 +401,29 @@ fn a_fragment_copies_into_registers_on_every_matrix_core() {
 }
 
 /// A destination bound four `f32` values a line takes a sum out of its registers in 16-byte
-/// stores, through no shared memory, barrier or scratch: as an RDNA4 lane holds its lines, and on
-/// RDNA3 and CDNA, whose lanes hold columns, after a regroup by DPP moves within each quad.
+/// stores, through no shared memory, barrier or scratch: as an RDNA4 lane holds its lines; on
+/// RDNA3, whose lanes split a row by column parity with the lane half a wave away, after one
+/// `permlanex16` exchange a pair of cells; and on CDNA, whose lanes hold columns, after a regroup
+/// by DPP moves within each quad.
 #[test]
 fn a_sum_drains_in_b128_lines_from_registers() {
     let rdna3 = AmdMatrixCore::Wmma(AmdWmma::Rdna3);
     let rdna4 = AmdMatrixCore::Wmma(AmdWmma::Rdna4);
     for (arch, core, lines, store, moves) in [
-        ("gfx1201", rdna4, 2, "global_store_b128", 0),
-        ("gfx1151", rdna3, 2, "global_store_b128", 8),
-        (MI300, CDNA3, 1, "global_store_dwordx4", 4),
+        ("gfx1201", rdna4, 2, "global_store_b128", [0, 0]),
+        ("gfx1151", rdna3, 2, "global_store_b128", [0, 4]),
+        (MI300, CDNA3, 1, "global_store_dwordx4", [4, 0]),
     ] {
         let kernel = register_lines_kernel(&GfxArch::parse(arch), stating_positions(core));
         let asm = asm_of(kernel, arch);
         keep_asm(&asm, &format!("register_lines_{arch}"));
         assert_eq!(
-            asm.matches("quad_perm").count(),
+            [
+                asm.matches("quad_perm").count(),
+                asm.matches("v_permlanex16").count()
+            ],
             moves,
-            "{arch}: one move within a quad of lanes a cell:\n{asm}"
+            "{arch}: one move within a quad of lanes, or across the halves, a cell:\n{asm}"
         );
         assert_eq!(
             asm.matches(store).count(),

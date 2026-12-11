@@ -131,6 +131,7 @@ fn check_quantize(value: QuantValue, block: usize, scales: Scales, global: Optio
     check_quantize_as(
         value,
         block,
+        BLOCKS,
         scales,
         global,
         Source::AsTheWords,
@@ -138,17 +139,22 @@ fn check_quantize(value: QuantValue, block: usize, scales: Scales, global: Optio
     );
 }
 
-/// [`check_quantize`], the source bound as `source` says and copied by `workers`.
+/// Blocks a row of the quantized values holds, unless a check names its own.
+const BLOCKS: usize = 160;
+
+/// [`check_quantize`], `blocks` blocks a row, the source bound as `source` says and copied by
+/// `workers`.
 fn check_quantize_as(
     value: QuantValue,
     block: usize,
+    blocks: usize,
     scales: Scales,
     global: Option<f32>,
     source: Source,
     workers: Workers,
 ) {
     let client = cubecl::test_device().client();
-    let (rows, blocks) = (4, 160);
+    let rows = 4;
     let cols = block * blocks;
     let bits = value.size_bits();
     let per_word = 32 / bits;
@@ -370,6 +376,7 @@ fn mxfp8_quantizes_from_a_source_per_dimension() {
     check_quantize_as(
         QuantValue::E4M3,
         32,
+        BLOCKS,
         Scales::Packed(ScaleDtype::UE8M0),
         None,
         Source::PerDimension,
@@ -385,6 +392,7 @@ fn nvfp4_quantizes_a_plane_a_row() {
         check_quantize_as(
             QuantValue::E2M1,
             16,
+            BLOCKS,
             Scales::Packed(ScaleDtype::UE4M3),
             Some(0.01),
             Source::PerDimension,
@@ -399,6 +407,7 @@ fn mxfp8_quantizes_four_words_a_load() {
     check_quantize_as(
         QuantValue::E4M3,
         32,
+        BLOCKS,
         Scales::Packed(ScaleDtype::UE8M0),
         None,
         Source::PerDimension,
@@ -459,6 +468,7 @@ fn e4m3_quantizes_a_plane_a_row_under_scales_read_back() {
         check_quantize_as(
             QuantValue::E4M3,
             block,
+            BLOCKS,
             Scales::Plain,
             None,
             Source::AsTheWords,
@@ -468,4 +478,23 @@ fn e4m3_quantizes_a_plane_a_row_under_scales_read_back() {
             },
         );
     }
+}
+
+/// `e4m3` under one `f32` scale a row of 2048 values, copied a plane a row: the row is the
+/// plane's one block, so its lanes scan it together, each its share of the lines, and meet on its
+/// largest magnitude.
+#[test]
+fn e4m3_quantizes_one_scale_a_row_scanned_by_the_planes_lanes() {
+    check_quantize_as(
+        QuantValue::E4M3,
+        2048,
+        1,
+        Scales::Plain,
+        None,
+        Source::AsTheWords,
+        Workers::PlaneARow {
+            planes: 2,
+            words: 1,
+        },
+    );
 }

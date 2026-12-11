@@ -574,6 +574,7 @@ impl<M: Marker> DummyServer<M> {
         let hardware = HardwareProperties {
             load_width: 128,
             vector_register_count: None,
+            max_unit_register_count: None,
             plane_size_min: 32,
             plane_size_max: 32,
             max_bindings: 32,
@@ -629,9 +630,9 @@ impl<M: Marker> DummyServer<M> {
 
     /// Fails when the buffers `handles` name carry a failure — the claim check
     /// a read makes, through the same [`ErrorGraph::reports`] a real server's
-    /// [`StreamPool::ensure_written`] goes through.
+    /// [`MultiStream::ensure_written`] goes through.
     ///
-    /// [`StreamPool::ensure_written`]: cubecl_server::stream::StreamPool::ensure_written
+    /// [`MultiStream::ensure_written`]: cubecl_server::stream::MultiStream::ensure_written
     fn ensure_written<'a>(
         &self,
         handles: impl Iterator<Item = &'a BufferBinding>,

@@ -1,12 +1,17 @@
 //! The promoted accumulator form of the register nest: the `mr × nr` block is the accumulator,
 //! kept in `T` across calls and drained once.
 
+use crate::tile::kind::plane::registers::{RA, assert_whole_cells, register_line_width};
 use cubecl::prelude::*;
 
 use super::registers::{self, block_cell};
 use super::scale::Side;
 use crate::ops::matmul::base::contracted_matrix;
-use crate::*;
+use crate::ops::matmul::leaf::registers::RegisterBlock;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::plane::registers::RegisterData;
 
 /// [`RegisterData::mma`]: `this += lhs · rhs` over the block.
 #[cube]
@@ -162,6 +167,7 @@ pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
         this.vector_size()
     ));
     let (mr, nr, lw) = (this.mr(), this.nr(), lhs.vector_size());
+    let this_width = this.vector_size();
     let kc = comptime!(lhs.nr() * lw);
     // A block over budget walks its columns at runtime: unrolled, every cell's read and step
     // is spelled out once per step of the contraction.
@@ -182,7 +188,9 @@ pub fn mma_block<T: Numeric, EL: Numeric, ER: Numeric>(
         #[unroll]
         for i in 0..mr {
             let line = lhs.lines::<EL>()[i * lhs.nr() + k / lw];
-            let a = Vector::<T, RA>::cast_from(line.extract(comptime!(k % lw)));
+            let scalar = line.extract(comptime!(k % lw));
+            register_line_width(this_width);
+            let a = Vector::<T, RA>::cast_from(scalar);
             #[unroll(unroll)]
             for n in 0..nr {
                 let at = block_cell(i, n, nr);

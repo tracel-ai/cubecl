@@ -1,7 +1,8 @@
 //! A buffer layout's alignment in elements, along its innermost axis.
 
 use super::geometry::stride_order;
-use crate::{Dimension, Geometry, gcd, layout::StoragePartitioning};
+use crate::algebra::division::gcd;
+use crate::{Dimension, Geometry, layout::StoragePartitioning};
 use cubecl::prelude::TensorBinding;
 
 /// The alignment of a buffer's layout, counted in elements along its innermost axis: the number

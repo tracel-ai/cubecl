@@ -1136,7 +1136,7 @@ fn rebuilt(dir: &Path) -> PathBuf {
         }),
         Origin::Local,
     );
-    database.purge(NORM);
+    database.purge_namespace(NORM);
     database.insert(
         GEMM,
         &key(256),

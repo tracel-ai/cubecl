@@ -1,13 +1,14 @@
 //! A table the stored values index ([`Tile::lookup`](crate::Tile::lookup)), read back as
 //! `table[index]` widened to `f32`.
 
+use crate::tile::kind::memory::base::Guard;
 use std::sync::Arc;
 
 use cubecl::{ir::Scope, prelude::*};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::tile::base::{Tile, TileExpand};
 
 /// A table as the values read it.
 trait CodebookRead {

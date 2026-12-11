@@ -1,9 +1,20 @@
+use crate::algebra::constant::{Integer, IntegerExpand};
 use cubecl::ir::Scope;
 use cubecl::prelude::{barrier::Barrier, *};
 use cubecl_std::tensor::{ViewOperations, ViewOperationsExpand, layout::CoordsDyn};
 
-use crate::*;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::partition::base::Partitioning;
+use crate::space::step::Step;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::procedural::base::Recipe;
+use crate::tile::kind::procedural::normalization::{DivGuard, Normalization, TapSupport};
+use crate::tile::placement::Placement;
 
+use super::constant::Constant;
 use super::{ErasedRecipe, FactorReads, Identity, RecipeCoords, Separable, SeparableExpand};
 
 /// Runtime state of a procedural source. `origin` tracks regions selected by `Tile::at`. Its
@@ -218,11 +229,14 @@ impl Procedural {
                 None => origin.push(self.origin.at(p)),
             }
         }
+        let max_cube_count = crate::space::partition::plane_order::device_max_cube_count();
         let bounded_dimensions = comptime!({
             let mut dimensions = self.bounded_dimensions.clone();
             for dimension in space.dimensions() {
                 if !space.is_dynamic(dimension)
-                    && step.level.overhangs(&step.space, space, dimension)
+                    && step
+                        .level
+                        .overhangs_within(&step.space, space, dimension, max_cube_count)
                     && !dimensions.contains(&dimension)
                 {
                     dimensions.push(dimension);
@@ -389,6 +403,20 @@ impl Procedural {
     pub(crate) fn one_tile() -> Tile {
         Procedural::one::<f32>(comptime!(Space::new(&[]))).tile::<f32>()
     }
+
+    /// A tile that is `value` everywhere, along no dimension, computing at `T`: a power of two
+    /// of a decoded operand's lift, which a sum takes or a decode divides back out
+    /// ([`ScaleSplit`]).
+    #[allow(dead_code)] // Reached through its expand, from the scales a sum or a decode takes.
+    pub(crate) fn constant_tile<T: Float>(#[comptime] value: f64) -> Tile {
+        Procedural::new::<T, Constant<T>>(
+            comptime!(Space::new(&[])),
+            Constant::<T> {
+                value: T::new(value),
+            },
+        )
+        .tile::<T>()
+    }
 }
 
 impl ProceduralExpand {
@@ -430,10 +458,13 @@ fn position_in(space: &Space, dimension: Dimension) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::space::base::Space;
+    use crate::space::dimension::Dimension;
+    use crate::tile::kind::procedural::normalization::{DivGuard, TapSupport};
     use cubecl::ir::ExpandValue;
 
     use crate::tile::kind::procedural::constant::{Constant, ConstantExpand};
-    use crate::*;
 
     use crate::test_scope::test_scope;
 

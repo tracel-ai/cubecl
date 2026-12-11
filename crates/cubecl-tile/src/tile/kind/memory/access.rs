@@ -4,6 +4,11 @@
 //! runs them: the
 //! cube's, or, for a stage one plane owns, that plane's.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::layout::projection::carriers::dimension_offset;
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::base::{Access, Guard, Overhang, WindowStorage};
+use crate::tile::kind::memory::view::projected::dimension_projection;
 use cubecl::prelude::*;
 use cubecl::zspace::SmallVec;
 
@@ -12,7 +17,46 @@ use cubecl_std::tensor::{
     layout::{Coordinates, Coords1d, Coords2d, CoordsDyn},
 };
 
-use crate::*;
+use crate::algebra::monoid::Monoid;
+use crate::algebra::unit_share::UnitShare;
+use crate::layout::compaction::step::CompactionStep;
+use crate::layout::paging::page_entry::PageEntry;
+use crate::layout::paging::window::WindowCut;
+use crate::layout::projection::axis_map::{Composition, DimensionTerm, Divisor, Scale};
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::projection::in_kernel::ProjectionInKernel;
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::row_arrangement::base::RowArrangement;
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::{Boundary, BoundaryModes};
+use crate::operand::decline::Decline;
+use crate::operand::packing::{Field, Packing};
+use crate::operand::storage::Storage;
+use crate::space::base::{MAX_RANK, Space};
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::extent::Extent;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::level::Level;
+use crate::space::share::SplitShare;
+use crate::space::step::Step;
+use crate::spec::indexing::placed_axis;
+use crate::stage::staged::StageElement;
+use crate::tile::accumulator::accumulate_view::AccumulateView;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::memory::view::flat::{FlatLayout, FlatView, FlatViewMut};
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::kind::memory::view::matrix::{MatrixViewMut, ProjectedMatrix, TileMatrix};
+use crate::tile::kind::memory::view::projected::TileLayout;
+use crate::tile::kind::memory::view::windowed::{PastEdge, WindowedView, WindowedViewMut};
+use crate::tile::kind::memory::window::Window;
+use crate::tile::packing::view::PackedView;
 
 #[cube]
 pub fn view<T: Numeric, W: Size>(this: &Tile) -> View<'_, Vector<T, W>, CoordsDyn> {
@@ -553,7 +597,11 @@ fn unpacked_fields<T: Numeric, WP: Size, W: Size, C: Coordinates + 'static, L: T
     let words = this
         .window_view_storage::<u32, WP>(comptime!(Guard::Checked))
         .view(layout);
-    let values = PackedView::<WP, T, W, C>::new(words, comptime!(field));
+    let values = PackedView::<WP, T, W, C>::new(
+        words,
+        comptime!(field),
+        comptime!(this.store().is_placed()),
+    );
     this.edged::<T, W, C>(
         values.view(),
         comptime!(guard.checks() && this.access().overhang.masks()),
@@ -779,13 +827,15 @@ fn direct_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
         rank,
     ));
     let paged = comptime!(this.layout().paging.is_some());
+    let max_cube_count = crate::space::partition::plane_order::device_max_cube_count();
     let cut = comptime!(level_cut(
         edges,
         paged,
         &step.level,
         &step.space,
         space,
-        rank
+        rank,
+        max_cube_count,
     ));
     descended_to(this, step, space, descent, cut)
 }
@@ -835,7 +885,7 @@ fn descended_to(
             storage: this.access().storage.below(step.depth, &step.level, space),
             delivery: this.access().delivery,
         }),
-        comptime!(UnitShare::new(&step.level, space).under(this.unit_share())),
+        comptime!(crate::space::share::unit_share(&step.level, space).under(this.unit_share())),
         // Per level: the level's space still has the dimension the projection dropped.
         comptime!(SplitShare::new(&step.level, &step.space, space).under(this.split_share())),
     )
@@ -1135,6 +1185,323 @@ pub fn placed_at(this: &Memory, #[comptime] dimension: Dimension, coord: u32) ->
 }
 
 #[cube]
+pub fn restricted<H: Numeric>(
+    this: &Memory,
+    #[comptime] dimension: Dimension,
+    #[comptime] index: usize,
+) -> Memory {
+    let axes = comptime!(RestrictedAxes::of(
+        &RestrictedWindow {
+            coordinates: &this.projection(),
+            positional: &this.layout().projection,
+            rows: &this.layout().rows,
+            order: this.layout().order,
+            paged: this.layout().paging.is_some(),
+            gathered: this.source_window().is_some() || this.index().is_some(),
+            width: this.store().vector_size(),
+            unpacked: this.store().packing().as_stored(),
+            boundaries: &this.window().boundaries,
+            masks: this.access().overhang.masks(),
+        },
+        dimension,
+    ));
+    let (position, physical) = comptime!((axes.position, axes.physical));
+    let step = dimension_offset(
+        &this.layout().projection,
+        comptime!(Dimension(position as u8)),
+        1u32.runtime(),
+        &this.layout().physical_shape,
+        &this.layout().physical_strides,
+    );
+    let starts = restricted_starts(
+        this.window().origin.at(position).cast::<u32>(),
+        comptime!(index as u32).runtime(),
+        step,
+        this.window_start(),
+    );
+    let layout = BufferLayout {
+        physical_shape: this.layout().physical_shape.without_at(physical),
+        physical_strides: this.layout().physical_strides.without_at(physical),
+        projection: axes.positional.clone(),
+        rows: comptime!(this.layout().rows),
+        order: comptime!(this.layout().order),
+        paging: ComptimeOption::new_None(),
+    };
+    this.rebased(
+        this.store()
+            .starting_at_line::<H>(starts.first_line.cast::<usize>()),
+        layout,
+        this.window().without_axis(position),
+        axes.coordinates.clone(),
+        starts.window_start,
+        RuntimeMap::integral(axes.coordinates.physical_rank()),
+        comptime!(Access {
+            whole: false,
+            ..this.access().clone()
+        }),
+        comptime!(this.unit_share()),
+        comptime!(this.split_share()),
+    )
+}
+
+/// Where a window [`restricted`] at one index along an axis reads.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RestrictedStarts {
+    /// The line its buffer is sliced from: the one the index lands on along the axis.
+    pub first_line: u32,
+    /// Its window's first line in that slice.
+    pub window_start: u32,
+}
+
+/// The starts of a window whose `window_start` is its first line and whose `origin` along an
+/// axis whose coordinate steps `step` lines is held at `index` past it: the slice starts
+/// `origin + index` steps in, and the window as many lines earlier in it as the `origin` steps
+/// it no longer takes.
+///
+/// # Assumptions
+///
+/// The window's first line is at least `origin` steps in, as a window placed along the axis is.
+#[cube(harness)]
+fn restricted_starts(origin: u32, index: u32, step: u32, window_start: u32) -> RestrictedStarts {
+    RestrictedStarts {
+        first_line: origin.plus(index).times(step),
+        window_start: window_start.minus(origin.times(step)),
+    }
+}
+
+/// What [`restricted`] reads of a window as it expands: its maps, its buffer's arrangement, its
+/// loads and its edges.
+struct RestrictedWindow<'a> {
+    /// The window's map from its Space's coordinates to its axes.
+    coordinates: &'a Projection,
+    /// The buffer's map, its dimensions the window's axes by position.
+    positional: &'a Projection,
+    rows: &'a RowArrangement,
+    order: StageOrder,
+    paged: bool,
+    /// Whether the window is a stage gathered by a stride or an offset, or reads an index table.
+    gathered: bool,
+    /// Values a load.
+    width: usize,
+    /// Whether the buffer holds its values as they are served.
+    unpacked: bool,
+    /// The window's boundary along each axis, none where the list is empty.
+    boundaries: &'a [Option<Boundary>],
+    /// Whether the window masks a read past its bound ([`Overhang::masks`]).
+    masks: bool,
+}
+
+/// The axes [`restricted`] drops, and the maps it reads through after.
+struct RestrictedAxes {
+    /// The window's axis along the dimension held, which is its position in the tile's Space.
+    pub position: usize,
+    /// The buffer's axis that carries it.
+    pub physical: usize,
+    /// The window's map without the dimension held ([`Projection::without`]).
+    pub coordinates: Projection,
+    /// The buffer's map by position without that axis, relabeled by position.
+    pub positional: Projection,
+}
+
+impl RestrictedAxes {
+    /// The axes `window` drops once `dimension` is held at one index.
+    ///
+    /// # Panics
+    ///
+    /// Where the window is not one [`Memory::restricted`] serves, naming why.
+    fn of(window: &RestrictedWindow<'_>, dimension: Dimension) -> RestrictedAxes {
+        assert!(
+            window.coordinates.is_direct() && !window.paged && !window.gathered && window.unpacked,
+            "Tile::restricted: a window gathered, indexed, paged or packed is not restricted; \
+             restrict a window whose buffer each dimension addresses directly"
+        );
+        assert!(
+            window.rows.swizzle().is_none() && window.order == StageOrder::AsSource,
+            "Tile::restricted: a stage whose rows are swizzled, or laid in another order than its \
+             Space's, moves with its coordinates; restrict a stage laid in order"
+        );
+        let position = window.coordinates.position(dimension);
+        let axis = Dimension(position as u8);
+        let physical = window
+            .positional
+            .own_axis(axis)
+            .filter(|_| outside_a_load(position, window.coordinates.logical_rank(), window.width));
+        let Some(physical) = physical else {
+            panic!(
+                "Tile::restricted: {dimension:?} should lie alone on one axis of the buffer, \
+                 outside a load of {} values",
+                window.width
+            )
+        };
+        assert!(
+            !window.masks || window.boundaries.get(position).copied().flatten().is_none(),
+            "Tile::restricted: this window masks or clamps {dimension:?} past its edge, which a \
+             restriction would drop; restrict a window that lies inside its buffer along it"
+        );
+        RestrictedAxes {
+            position,
+            physical,
+            coordinates: window.coordinates.without(dimension),
+            positional: window.positional.without(axis).positional(),
+        }
+    }
+}
+
+/// Whether axis `at` of `rank` lies outside a load of `width` values, which holds values of the
+/// innermost axis alone: what bounding a window by elements along it, or holding it at one, needs.
+fn outside_a_load(at: usize, rank: usize, width: usize) -> bool {
+    width == 1 || at + 1 < rank
+}
+
+#[cube]
+pub fn revectored<H: Numeric>(this: &Memory, #[comptime] width: usize) -> Memory {
+    let old_width = comptime!(this.store().vector_size());
+    comptime!(assert!(
+        width > 0 && width.is_multiple_of(old_width),
+        "Tile::revectored: width {width} must be a positive multiple of current vector_size {old_width}"
+    ));
+    let ratio = comptime!(width / old_width);
+    comptime!(assert!(
+        this.address() == AddressSpace::Shared,
+        "Tile::revectored: only shared-memory tiles can be revectored"
+    ));
+    comptime!(assert!(
+        this.store().packing() == Packing::Plain,
+        "Tile::revectored: only plain (unpacked) tiles can be revectored"
+    ));
+    comptime!(assert!(
+        this.store().stored_tiles().is_empty(),
+        "Tile::revectored: storage-tiled buffers cannot be revectored"
+    ));
+    comptime!(assert!(
+        this.access().storage == WindowStorage::Stored(Storage::Strided),
+        "Tile::revectored: only strided storage can be revectored"
+    ));
+    comptime!(assert!(
+        this.access().overhang == Overhang::Never,
+        "Tile::revectored: only Overhang::Never tiles can be revectored"
+    ));
+    comptime!(assert!(
+        this.projection().is_direct() && !this.layout().projection.is_tiled(),
+        "Tile::revectored: only direct, untiled projections can be revectored"
+    ));
+    comptime!(assert!(
+        this.layout().rows == RowArrangement::InOrder
+            && this.layout().order == StageOrder::AsSource,
+        "Tile::revectored: only dense, unswizzled stages in source order can be revectored"
+    ));
+    comptime!(assert!(
+        this.layout().paging.is_none()
+            && this.source_window().is_none()
+            && this.index().is_none(),
+        "Tile::revectored: paged, gathered or indexed tiles cannot be revectored"
+    ));
+    let first_line = this.store().first_line();
+    comptime!(assert!(
+        first_line.is_some_and(|line| line.is_multiple_of(ratio)),
+        "Tile::revectored: first_line {first_line:?} must be known and divisible by {ratio}"
+    ));
+    let ws = this.window_start().constant();
+    comptime!(assert!(
+        ws.is_some_and(|start| (start as usize).is_multiple_of(ratio)),
+        "Tile::revectored: window_start {ws:?} must be known and divisible by {ratio}"
+    ));
+    let rank = comptime!(this.projection().physical_rank());
+    comptime!(assert!(
+        rank >= 1,
+        "Tile::revectored: tile must have at least one axis"
+    ));
+    let last = comptime!(rank - 1);
+
+    let mut physical_shape = Coords::<u32>::new();
+    let mut physical_strides = Coords::<u32>::new();
+    let mut origin = Coords::<i32>::new();
+    let mut extent = Coords::<u32>::new();
+    let mut bound = Coords::<u32>::new();
+
+    #[unroll]
+    for p in 0..rank {
+        if comptime!(p == last) {
+            let s_val = this.layout().physical_shape.at(p).constant();
+            let st_val = this.layout().physical_strides.at(p).constant();
+            let o_val = this.window().origin.at(p).constant();
+            let e_val = this.window().extent.at(p).constant();
+            let b_val = this.window().bound.at(p).constant();
+            comptime!(assert!(
+                s_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
+                "Tile::revectored: innermost physical shape {s_val:?} must be known and divisible by {ratio}"
+            ));
+            comptime!(assert!(
+                st_val == Some(1),
+                "Tile::revectored: innermost physical stride {st_val:?} must be 1"
+            ));
+            comptime!(assert!(
+                o_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
+                "Tile::revectored: innermost window origin {o_val:?} must be known and divisible by {ratio}"
+            ));
+            comptime!(assert!(
+                e_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
+                "Tile::revectored: innermost window extent {e_val:?} must be known and divisible by {ratio}"
+            ));
+            comptime!(assert!(
+                b_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
+                "Tile::revectored: innermost window bound {b_val:?} must be known and divisible by {ratio}"
+            ));
+            physical_shape.push(comptime!((s_val.unwrap() as usize / ratio) as u32).runtime());
+            physical_strides.push(1u32);
+            origin.push(comptime!((o_val.unwrap() as usize / ratio) as i32).runtime());
+            extent.push(comptime!((e_val.unwrap() as usize / ratio) as u32).runtime());
+            bound.push(comptime!((b_val.unwrap() as usize / ratio) as u32).runtime());
+        } else {
+            let st_val = this.layout().physical_strides.at(p).constant();
+            comptime!(assert!(
+                st_val.is_some_and(|v| (v as usize).is_multiple_of(ratio)),
+                "Tile::revectored: outer stride on axis {p} ({st_val:?}) must be known and divisible by {ratio}"
+            ));
+            physical_shape.push(this.layout().physical_shape.at(p));
+            physical_strides.push(comptime!((st_val.unwrap() as usize / ratio) as u32).runtime());
+            origin.push(this.window().origin.at(p));
+            extent.push(this.window().extent.at(p));
+            bound.push(this.window().bound.at(p));
+        }
+    }
+
+    if comptime!(ratio == 1) {
+        this.clone()
+    } else {
+        let size!(W) = width;
+        let store = this.store().revectored::<H, W>(ratio);
+        let layout = BufferLayout {
+            physical_shape,
+            physical_strides,
+            projection: comptime!(this.layout().projection.clone()),
+            rows: comptime!(this.layout().rows),
+            order: comptime!(this.layout().order),
+            paging: ComptimeOption::new_None(),
+        };
+        let window = Window::new(
+            origin,
+            extent,
+            bound,
+            comptime!(this.window().signed),
+            comptime!(this.window().boundaries.clone()),
+        );
+        let window_start = comptime!((ws.unwrap() as usize / ratio) as u32).runtime();
+        this.rebased(
+            store,
+            layout,
+            window,
+            comptime!(this.projection().clone()),
+            window_start,
+            RuntimeMap::integral(rank),
+            comptime!(this.access().clone()),
+            comptime!(this.unit_share()),
+            comptime!(this.split_share()),
+        )
+    }
+}
+
+#[cube]
 pub fn within(
     this: &Memory,
     #[comptime] dimension: Dimension,
@@ -1151,8 +1518,8 @@ pub fn within(
     let rank = proj.physical_rank();
     let at = proj.position(dimension);
     comptime!(assert!(
-        !moved || at + 1 < rank || this.store().vector_size() == 1,
-        "Memory::within: a window moves along {dimension:?} by elements, and this operand is read \
+        outside_a_load(at, rank, this.store().vector_size()),
+        "Memory::within: a window bounds {dimension:?} by elements, and this operand is read \
          {} a line along it",
         this.store().vector_size()
     ));
@@ -1590,13 +1957,14 @@ fn level_cut(
     parent: &Space,
     operand: &Space,
     rank: usize,
+    max_cube_count: (u32, u32, u32),
 ) -> WindowCut {
     let nested = paged
         && (0..rank).all(|p| {
             let dimension = operand.dimension_at(p);
             edges[p].is_none()
                 || (matches!(operand.shape().extent_raw(dimension), Extent::Static(_))
-                    && !level.overhangs(parent, operand, dimension))
+                    && !level.overhangs_within(parent, operand, dimension, max_cube_count))
         });
     WindowCut::Level { edges, nested }
 }
@@ -1619,8 +1987,128 @@ fn zeroed_along(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
+    use crate::stage::base::StageStorage;
+    use crate::tile::kind::base::TileKindExpand;
+    use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
+
+    const A: Dimension = Dimension(0);
+    const S: Dimension = Dimension(1);
+    const B: Dimension = Dimension(2);
+
+    /// A window over `[A, S, B]` that reads its buffer directly, one value a load, masking past
+    /// its edge as `boundaries` say where `masks`.
+    fn direct_window<'a>(
+        projection: &'a Projection,
+        rows: &'a RowArrangement,
+        boundaries: &'a [Option<Boundary>],
+    ) -> RestrictedWindow<'a> {
+        RestrictedWindow {
+            coordinates: projection,
+            positional: projection,
+            rows,
+            order: StageOrder::AsSource,
+            paged: false,
+            gathered: false,
+            width: 1,
+            unpacked: true,
+            boundaries,
+            masks: true,
+        }
+    }
+
+    /// The slice starts where the index lands past the window's origin, and the window as far
+    /// before its old start as the origin's steps it no longer takes.
+    #[test]
+    fn a_restriction_slices_at_its_index_past_the_origin() {
+        let starts = restricted_starts::harness::<TestRuntime>(2, 1, 6, 20);
+        let want = RestrictedStarts {
+            first_line: 18,
+            window_start: 8,
+        };
+        assert_eq!(starts, want);
+    }
+
+    /// A window masking past its edge along another dimension than the one held is restricted,
+    /// its axis and map there dropped.
+    #[test]
+    fn a_window_masked_along_another_dimension_is_restricted() {
+        let projection = Projection::direct(&[A, S, B]);
+        let boundaries = [Some(Boundary::Zero), None, Some(Boundary::Zero)];
+        let axes = RestrictedAxes::of(
+            &direct_window(&projection, &RowArrangement::InOrder, &boundaries),
+            S,
+        );
+        assert_eq!((axes.position, axes.physical), (1, 1));
+        assert_eq!(axes.coordinates.dimensions(), &[A, B]);
+    }
+
+    #[test]
+    #[should_panic(expected = "masks or clamps")]
+    fn a_window_masked_along_the_held_dimension_is_not_restricted() {
+        let projection = Projection::direct(&[A, S, B]);
+        let boundaries = [None, Some(Boundary::Zero), None];
+        RestrictedAxes::of(
+            &direct_window(&projection, &RowArrangement::InOrder, &boundaries),
+            S,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a window gathered, indexed, paged or packed")]
+    fn a_gathered_window_is_not_restricted() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RestrictedWindow {
+            gathered: true,
+            ..direct_window(&projection, &RowArrangement::InOrder, &[])
+        };
+        RestrictedAxes::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "laid in another order")]
+    fn a_stage_laid_along_a_run_is_not_restricted() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RestrictedWindow {
+            order: StageOrder::AlongRun {
+                dimension: B,
+                run: 4,
+            },
+            ..direct_window(&projection, &RowArrangement::InOrder, &[])
+        };
+        RestrictedAxes::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside a load of 2 values")]
+    fn a_dimension_inside_a_load_is_not_restricted() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RestrictedWindow {
+            width: 2,
+            ..direct_window(&projection, &RowArrangement::InOrder, &[])
+        };
+        RestrictedAxes::of(&window, B);
+    }
+
+    #[test]
+    #[should_panic(expected = "should lie alone on one axis of the buffer")]
+    fn a_dimension_sharing_an_axis_is_not_restricted() {
+        let coordinates = Projection::direct(&[A, S, B]);
+        let shared = Projection::new(
+            &[A, S, B],
+            &[
+                PhysicalAxisMap::affine(&[(A, 1), (S, 4)]),
+                PhysicalAxisMap::of(B),
+            ],
+        );
+        let window = RestrictedWindow {
+            positional: &shared,
+            ..direct_window(&coordinates, &RowArrangement::InOrder, &[])
+        };
+        RestrictedAxes::of(&window, S);
+    }
 
     /// A numerator past a multiple of the divisor moves by the quotient and leaves the remainder as
     /// the phase, which the receptive field then reaches from.
@@ -1657,5 +2145,113 @@ mod tests {
             span: 5,
         };
         assert_eq!(descent, want);
+    }
+
+    #[test]
+    #[should_panic(expected = "Memory::within: a window bounds")]
+    fn within_at_zero_refuses_vectorized_innermost_axis() {
+        use crate::test_scope::test_scope;
+        const M: Dimension = Dimension(0);
+        const N: Dimension = Dimension(1);
+        let scope = test_scope();
+        let space = Space::new(&[(M, 4), (N, 16)]);
+        let stage = SmemStage {
+            space,
+            vector_size: 4,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<f32>(&scope, &stage);
+        let TileKindExpand::Memory(memory) = tile.kind() else {
+            panic!("smem_owned should produce a memory tile");
+        };
+        let from: NativeExpand<usize> = 0usize.into_expand(&scope);
+        let until: NativeExpand<usize> = 8usize.into_expand(&scope);
+        within::expand(&scope, memory, N, from, until);
+    }
+
+    #[test]
+    fn revectored_widens_dense_strided_smem_before_and_after_restricted() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let space = Space::new(&[(A, 4), (S, 2), (B, 16)]);
+        let stage = SmemStage {
+            space,
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        let wide = tile.__expand_revectored_method(&scope, 8);
+        assert_eq!(wide.__expand_vector_size_method(&scope), 8);
+        let role0 = wide.__expand_restricted_method(&scope, S, 0);
+        let role1 = wide.__expand_restricted_method(&scope, S, 1);
+        assert_eq!(role0.__expand_vector_size_method(&scope), 8);
+        assert_eq!(role1.__expand_vector_size_method(&scope), 8);
+
+        // Also valid when revectored after restriction (first_line = 16, divisible by 8).
+        let after = tile
+            .__expand_restricted_method(&scope, S, 1)
+            .__expand_revectored_method(&scope, 8);
+        assert_eq!(after.__expand_vector_size_method(&scope), 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "innermost physical shape")]
+    fn revectored_refuses_unaligned_innermost_shape() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let space = Space::new(&[(B, 12)]);
+        let stage = SmemStage {
+            space,
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        let _ = tile.__expand_revectored_method(&scope, 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "outer stride")]
+    fn revectored_refuses_unaligned_outer_stride() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let space = Space::new(&[(A, 4), (B, 12)]);
+        let stage = SmemStage {
+            space,
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        let _ = tile.__expand_revectored_method(&scope, 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "first_line")]
+    fn revectored_refuses_unaligned_first_line() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let space = Space::new(&[(A, 4), (S, 2), (B, 12)]);
+        let stage = SmemStage {
+            space,
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        let role1 = tile.__expand_restricted_method(&scope, S, 1);
+        let _ = role1.__expand_revectored_method(&scope, 8);
     }
 }

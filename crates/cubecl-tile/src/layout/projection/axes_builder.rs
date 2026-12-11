@@ -9,12 +9,13 @@
 //!     .build()
 //! ```
 
-use crate::MAX_RANK;
+use crate::space::base::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
 #[cfg(test)]
-use crate::Composition;
-use crate::{Dimension, PhysicalAxisMap, Projection};
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::axis_map::PhysicalAxisMap;
+use crate::{Dimension, Projection};
 
 /// A [`Projection`] under construction.
 #[derive(Clone, Debug)]
@@ -158,7 +159,7 @@ impl From<StencilAxis> for PhysicalAxisMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Offset;
+    use crate::layout::projection::axis_map::Offset;
 
     const B: Dimension = Dimension(0);
     const H: Dimension = Dimension(1);

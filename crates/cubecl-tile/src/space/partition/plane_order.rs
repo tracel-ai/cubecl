@@ -2,11 +2,36 @@
 //! ([`PlaneOrder`]), and the cubes a unit level spanning the launch groups its units in
 //! ([`UnitCube`]).
 
-use super::{CubeOrder, Level};
-use crate::{Dimension, Shape, Space};
+use cubecl::prelude::*;
 
-/// The most cubes one grid axis takes on every device a launch may run on.
-const GRID_DIMENSION_CUBE_COUNT: usize = 65_535;
+use super::{CubeOrder, Level};
+use crate::space::extent::Shape;
+use crate::{Dimension, Space};
+
+/// Fallback grid-dimension limits used only when a caller asks for a grid or overhang without
+/// supplying a device's `HardwareProperties::max_cube_count` (the lowest common denominator across
+/// GPU APIs such as WebGPU and Vulkan).
+pub const FALLBACK_MAX_CUBE_COUNT: (u32, u32, u32) =
+    (u16::MAX as u32, u16::MAX as u32, u16::MAX as u32);
+
+/// Largest divisor-search bound before falling back to a rectangular spill, keeping `grid`
+/// strictly bounded even on runtimes with `u32::MAX` grid dimensions.
+const MAX_DIVISOR_SEARCH: usize = u16::MAX as usize;
+
+/// The device's `max_cube_count` read from the expansion `Scope`, or [`FALLBACK_MAX_CUBE_COUNT`]
+/// when the scope names no device.
+#[cube]
+pub fn device_max_cube_count() -> comptime_type!((u32, u32, u32)) {
+    intrinsic!(|scope| {
+        scope
+            .state()
+            .device_properties
+            .as_ref()
+            .map_or(FALLBACK_MAX_CUBE_COUNT, |device| {
+                device.hardware.max_cube_count
+            })
+    })
+}
 
 /// The order the planes of a launch take a level's tiles in, where a plane level spans the launch
 /// rather than one cube ([`Levels::launch_planes`](crate::Levels::launch_planes)): in blocks, each
@@ -133,36 +158,87 @@ impl PlaneOrder {
         self.block_planes() == self.planes_per_cube
     }
 
-    /// The grid's `x` and `y` for `level`'s blocks over `space`: every block's planes in cubes of
-    /// [`planes_per_cube`](Self::planes_per_cube), laid along `x` and spilling into `y` past what
-    /// one dimension takes. At least one cube, so an empty problem divides by no empty dimension.
-    /// Static extents only.
+    /// The grid's `x` and `y` for `level`'s blocks over `space` within `max_cube_count`: every
+    /// block's planes in cubes of [`planes_per_cube`](Self::planes_per_cube), laid along `x` and
+    /// spilling into `y` past `max_cube_count.0`. At least one cube, so an empty problem divides
+    /// by no empty dimension. Static extents only.
     ///
-    /// A spill lays the cubes out exactly where it can: `x` is the widest count one dimension
-    /// takes that divides the cubes, so no cube runs past the last block. Only a count with no
-    /// such divisor rounds `y` up, and leaves the spare cubes [`overruns`](Self::overruns) masks.
-    pub(crate) fn grid(&self, level: &Level, space: &Space) -> (usize, usize) {
+    /// A spill lays the cubes out exactly where it can: `x` is the widest count up to
+    /// `max_cube_count.0` that divides the cubes with `y <= max_cube_count.1`, so no cube runs
+    /// past the last block. Only a count with no such divisor rounds `y` up, and leaves the spare
+    /// cubes [`overruns`](Self::overruns) masks.
+    pub(crate) fn grid(
+        &self,
+        level: &Level,
+        space: &Space,
+        max_cube_count: (u32, u32, u32),
+    ) -> (usize, usize) {
         let planes = self.blocks(level, space) * self.block_planes();
         let cubes = planes.div_ceil(self.planes_per_cube).max(1);
         let cubes = self.cubes.map_or(cubes, |cap| cubes.min(cap));
-        if cubes <= GRID_DIMENSION_CUBE_COUNT {
+        let max_x = (max_cube_count.0 as usize).max(1);
+        if cubes <= max_x {
             return (cubes, 1);
         }
-        let rows = cubes.div_ceil(GRID_DIMENSION_CUBE_COUNT);
-        let x = (rows..=GRID_DIMENSION_CUBE_COUNT)
-            .find(|&rows| cubes.is_multiple_of(rows) && cubes / rows <= GRID_DIMENSION_CUBE_COUNT)
-            .map_or(GRID_DIMENSION_CUBE_COUNT, |rows| cubes / rows);
+        let max_y = (max_cube_count.1 as usize).max(1);
+        let min_rows = cubes.div_ceil(max_x);
+        if min_rows > max_y {
+            return (max_x, min_rows);
+        }
+        let root = cubes.isqrt();
+        if max_y.min(root) > MAX_DIVISOR_SEARCH {
+            return (max_x, min_rows);
+        }
+        let x = (min_rows..=max_y.min(root))
+            .find(|&rows| cubes.is_multiple_of(rows))
+            .map(|rows| cubes / rows)
+            .or_else(|| {
+                let min_x = cubes.div_ceil(max_y).max(1);
+                (min_x..=root.min(max_x))
+                    .rev()
+                    .find(|&x| cubes.is_multiple_of(x))
+            })
+            .unwrap_or(max_x);
         (x, cubes.div_ceil(x))
     }
 
-    /// Whether some plane the launch spawns for `level` over `space` walks a tile past the last
-    /// along `dimension`, so the binding masks it there: where the edge cuts a block short along
-    /// `dimension`, or where the grid holds more planes than the blocks do and the blocks past the
-    /// last land past `dimension`
+    /// Whether some plane the launch spawns for `level` over `space` within `max_cube_count` walks
+    /// a tile past the last along `dimension`, so the binding masks it there: where the edge cuts a
+    /// block short along `dimension`, or where the grid holds more planes than the blocks do and
+    /// the blocks past the last land past `dimension`
     /// ([`block_coords`](crate::space::walk::launch_span::block_coords)). `dimension` is static;
     /// where an extent the grid counts is only the launch's, the planes may run past it, and it is
     /// masked.
-    pub(crate) fn overruns(&self, level: &Level, space: &Space, dimension: Dimension) -> bool {
+    pub(crate) fn overruns(
+        &self,
+        level: &Level,
+        space: &Space,
+        dimension: Dimension,
+        max_cube_count: (u32, u32, u32),
+    ) -> bool {
+        self.overruns_with(level, space, dimension, || {
+            self.grid(level, space, max_cube_count)
+        })
+    }
+
+    /// [`overruns`](Self::overruns) for a launch running on an explicitly stated 2D cube `grid`.
+    pub(crate) fn overruns_grid(
+        &self,
+        level: &Level,
+        space: &Space,
+        dimension: Dimension,
+        grid: (usize, usize),
+    ) -> bool {
+        self.overruns_with(level, space, dimension, || grid)
+    }
+
+    fn overruns_with(
+        &self,
+        level: &Level,
+        space: &Space,
+        dimension: Dimension,
+        grid: impl FnOnce() -> (usize, usize),
+    ) -> bool {
         let ragged = !level
             .tiles(space, dimension)
             .is_multiple_of(self.block_along(dimension));
@@ -183,8 +259,9 @@ impl PlaneOrder {
         {
             return true;
         }
-        let (x, y) = self.grid(level, space);
-        x * y * self.planes_per_cube > self.blocks(level, space) * self.block_planes()
+        let (x, y) = grid();
+        x.saturating_mul(y).saturating_mul(self.planes_per_cube)
+            > self.blocks(level, space) * self.block_planes()
     }
 
     /// Blocks `level` holds over `space`, the edge's counted.
@@ -331,8 +408,46 @@ mod tests {
         assert!(!vocabulary.overhangs(N));
 
         let prime = one_plane_a_cube_over_columns(2 * 65_537);
-        assert_eq!(counts(&prime), (GRID_DIMENSION_CUBE_COUNT as u32, 2, 1));
+        assert_eq!(counts(&prime), (FALLBACK_MAX_CUBE_COUNT.0, 2, 1));
         assert!(prime.overhangs(N));
+    }
+
+    /// A device whose `x` grid dimension holds more cubes than the 16-bit fallback keeps the grid
+    /// one-dimensional with no spill and no overrun.
+    #[test]
+    fn a_wider_device_grid_avoids_spilling_into_y() {
+        let prime = one_plane_a_cube_over_columns(2 * 65_537);
+        let wide = (u32::MAX, u32::from(u16::MAX), u32::from(u16::MAX));
+        let CubeCount::Static(x, y, z) = prime.as_stated().cube_count_for(wide) else {
+            unreachable!("a static space lays a static grid");
+        };
+        assert_eq!((x, y, z), (65_537, 1, 1));
+        assert!(prime.as_stated().overhanging_for(wide).is_empty());
+    }
+
+    /// When the minimum row count already exceeds `max_y`, `grid` returns the unclipped spill so
+    /// launch validation declines it as past the device grid limit.
+    #[test]
+    fn a_grid_exceeding_max_y_returns_the_spilled_row_count() {
+        let launch = one_plane_a_cube_over_columns(2 * 250);
+        let tiny = (10, 10, 1);
+        let CubeCount::Static(x, y, z) = launch.as_stated().cube_count_for(tiny) else {
+            unreachable!("a static space lays a static grid");
+        };
+        assert_eq!((x, y, z), (10, 25, 1));
+    }
+
+    /// When `min_rows > isqrt(cubes)`, the fallback divisor scan finds the largest exact `x <= max_x`
+    /// with `y <= max_y`.
+    #[test]
+    fn a_spill_finds_exact_divisors_below_the_square_root() {
+        let launch = one_plane_a_cube_over_columns(2 * 210);
+        let narrow_x = (14, 20, 1);
+        let CubeCount::Static(x, y, z) = launch.as_stated().cube_count_for(narrow_x) else {
+            unreachable!("a static space lays a static grid");
+        };
+        assert_eq!((x, y, z), (14, 15, 1));
+        assert!(launch.as_stated().overhanging_for(narrow_x).is_empty());
     }
 
     /// A grid one dimension holds stays one row.

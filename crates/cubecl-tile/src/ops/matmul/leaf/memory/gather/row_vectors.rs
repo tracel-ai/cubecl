@@ -3,7 +3,10 @@
 use cubecl::prelude::*;
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::layout::projection::in_kernel::Anchor;
+use crate::space::coords::Coords;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::view::masked::Masked;
 
 use super::base::{GatherProblem, LhsRole};
 use super::coords::{cell_position, step_coords};

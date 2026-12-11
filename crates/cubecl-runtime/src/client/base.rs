@@ -1052,6 +1052,29 @@ impl Client {
         MemoryReporter::new(self).report(scope)
     }
 
+    /// Bytes the device could still allocate, as its driver reports them at
+    /// the moment of the call, so a caller can size its work to what is
+    /// there. What the [memory report](Self::memory_report) counts is
+    /// reserved already: the pools serve an allocation from what they hold
+    /// before the device is asked for more, so a caller sizing its work reads
+    /// both.
+    ///
+    /// # Guarantees
+    ///
+    /// - The figure counts what other processes, the driver and the display
+    ///   hold as used.
+    /// - `Some(0)` means the device is full; `None` means the runtime has no
+    ///   figure. CUDA answers one; wgpu answers one on Vulkan when the driver
+    ///   reports a memory budget, which wgpu turns off on Mesa's RADV.
+    ///
+    /// # Panics
+    ///
+    /// When the device's service closed, as the process exits, which breaks the type's
+    /// Assumption.
+    pub fn memory_available(&self) -> Option<u64> {
+        MemoryReporter::new(self).available()
+    }
+
     /// Write a snapshot of the device's [memory report](Self::memory_report),
     /// every stream of it, to the environment's records under `label`.
     /// Nothing is read when the environment records nothing.

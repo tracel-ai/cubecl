@@ -9,7 +9,7 @@ use crate::compute::modules::HipCompiledKernel;
 use crate::compute::status::checked;
 use crate::compute::storage::cpu::PinnedMemoryStorage;
 use crate::compute::storage::gpu::GpuStorage;
-use crate::compute::stream::{HipStreamBackend, Stream};
+use crate::compute::stream::{HipEventStreamSyncer, Stream};
 use cubecl_common::bytes::Bytes;
 use cubecl_hip_sys::{
     hipMemcpyKind_hipMemcpyDeviceToHost, hipMemcpyKind_hipMemcpyHostToDevice, ihipStream_t,
@@ -20,7 +20,7 @@ use cubecl_server::info_memory::InfoMemory;
 use cubecl_server::memory_management::drop_queue::PendingDropQueue;
 use cubecl_server::memory_management::{ManagedMemoryBinding, MemoryManagement};
 use cubecl_server::server::{IoError, LaunchError, ServerError};
-use cubecl_server::storage::PinnedMemoryAllocController;
+use cubecl_server::storage::PinnedMemoryProvider;
 use cubecl_server::stream::StreamCapture;
 
 impl DeviceStream for Stream {
@@ -29,7 +29,11 @@ impl DeviceStream for Stream {
     type HostStorage = PinnedMemoryStorage;
     type Signal = *mut ihipStream_t;
 
-    fn device_memory(&mut self) -> &mut MemoryManagement<GpuStorage> {
+    fn device_memory(&self) -> &MemoryManagement<GpuStorage> {
+        &self.memory_management_gpu
+    }
+
+    fn device_memory_mut(&mut self) -> &mut MemoryManagement<GpuStorage> {
         &mut self.memory_management_gpu
     }
 
@@ -41,11 +45,19 @@ impl DeviceStream for Stream {
         &mut self.drop_queue
     }
 
-    fn capturing(&mut self) -> &mut StreamCapture {
+    fn capturing(&self) -> &StreamCapture {
+        &self.capturing
+    }
+
+    fn capturing_mut(&mut self) -> &mut StreamCapture {
         &mut self.capturing
     }
 
-    fn info_memory(&mut self) -> &mut InfoMemory<GpuStorage> {
+    fn info_memory(&self) -> &InfoMemory<GpuStorage> {
+        &self.info_memory
+    }
+
+    fn info_memory_mut(&mut self) -> &mut InfoMemory<GpuStorage> {
         &mut self.info_memory
     }
 
@@ -62,7 +74,7 @@ impl DeviceStream for Stream {
 pub struct Hip;
 
 impl Driver for Hip {
-    type Backend = HipStreamBackend;
+    type Backend = HipEventStreamSyncer;
     type Stream = Stream;
     type Context = HipContext;
     type LaunchArgs = [GpuResource];
@@ -73,11 +85,11 @@ impl Driver for Hip {
         resource: <PinnedMemoryStorage as cubecl_server::storage::StorageAllocator>::Resource,
         size: usize,
     ) -> Bytes {
-        let controller =
-            alloc::boxed::Box::new(PinnedMemoryAllocController::init(binding, resource));
+        let provider = alloc::boxed::Box::new(PinnedMemoryProvider::init(binding, resource));
         // SAFETY: the caller guarantees `binding` names initialized memory of
-        // at least `size` bytes.
-        unsafe { Bytes::from_controller(controller, size) }
+        // at least `size` bytes, within the resource, and the provider never
+        // hands it over.
+        unsafe { Bytes::from_provider(provider, size) }
     }
 
     unsafe fn copy_to_host(

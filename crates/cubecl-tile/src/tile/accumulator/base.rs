@@ -1,12 +1,44 @@
 //! The plane-resident accumulator an output opens ([`Tile::accumulator`]).
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::span::plane_span;
+use crate::tile::kind::plane::base::PlaneTileExpand;
+use crate::tile::kind::plane::cmma::casts_in_place;
 use cubecl::cmma::{MatrixIdent, MatrixLayout};
 use cubecl::prelude::*;
 
+#[cfg(test)]
+use crate::algebra::monoid::Monoid;
+use crate::algebra::semiring::Semiring;
 use crate::dialect::DrainOp;
+use crate::ops::matmul::instruction::{FragmentSource, Instruction, MmaShape};
 use crate::ops::matmul::instruction::{OpenedBy, ShapedInstruction};
 use crate::ops::matmul::leaf::{Side, memory};
-use crate::*;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::coverage::Coverage;
+use crate::space::partition::level::Level;
+use crate::space::partition::levels::Levels;
+use crate::space::region::Region;
+use crate::space::walk::base::Walk;
+use crate::tile::accumulator::drain::{DrainPass, DrainPlan};
+use crate::tile::base::Tile;
+use crate::tile::destination::{
+    OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
+};
+use crate::tile::factor::Factor;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::plane::base::{
+    AccumulatorSpec, PlanePartition, PlaneTile, RegisterCellShape,
+};
+use crate::tile::kind::plane::matrix_grid::partition_shape;
+use crate::tile::kind::plane::mma::base::MmaFragmentSpec;
+use crate::tile::kind::plane::registers::Accumulation;
+use crate::tile::placement::Placement;
 
 /// The shape a plane-resident accumulator is opened at: `tiles` per plane, each the `m × n` of
 /// `shape`, contracting its `k`.
@@ -84,7 +116,7 @@ impl Scratch {
 
 impl Scratch {
     /// The slot tile `i` of a grid of `tiles` spills into.
-    fn slot_of(self, i: usize, _tiles: usize) -> usize {
+    pub(crate) fn slot_of(self, i: usize, _tiles: usize) -> usize {
         match self {
             Scratch::WholeGrid => i,
             Scratch::None | Scratch::OneTile => 0,
@@ -187,6 +219,7 @@ pub fn rescaled_accumulator<EA: Numeric>(
     sum.with_scratch(comptime!(if bounced { scratch } else { Scratch::None }))
 }
 
+#[cfg(test)]
 #[cube]
 pub fn block_reducer<EA: Numeric>(
     this: &Tile,
@@ -233,7 +266,7 @@ fn partition_with_scratch<Served: Numeric>(
     p: &PlanePartition,
     #[comptime] scratch: Scratch,
 ) -> Tile {
-    let (m, n) = p.at(0usize, 0usize).shape();
+    let (m, n) = p.cmma_shape();
     let cells = comptime!(m * n);
     let tiles = comptime!(p.tiles().0 * p.tiles().1);
     let slots = scratch.slots(tiles);
@@ -245,20 +278,8 @@ fn partition_with_scratch<Served: Numeric>(
     ));
     let plane = plane_span(PLANE_POS, cells * slots, cells);
     let shared = Shared::<[Served]>::new_slice(cells * slots * planes);
-    // Each fragment carries its own slot, so drain order doesn't matter.
-    let mut frags = Sequence::<PlaneTile>::new();
-    #[unroll]
-    for i in 0..tiles {
-        let start = plane.start + (cells * scratch.slot_of(i, tiles));
-        let slot = shared.clone().map(|s| &s[start..start + cells]);
-        frags.push(p.fragments().index(i).clone().with_scratch(slot));
-    }
     Tile::from_parts(
-        TileKind::new_PlanePartition(p.with_scratch(
-            frags,
-            Raw::<SharedSlice>::of::<Served>(shared.clone().map(|s| &s[plane.start..plane.end])),
-            scratch,
-        )),
+        TileKind::new_PlanePartition(p.with_scratch::<Served>(shared, plane.start, cells, scratch)),
         this.carried_scales().clone(),
         comptime!(this.placement().clone()),
         comptime!(this.element()),
@@ -663,29 +684,34 @@ pub fn held_for<E: Numeric>(this: &Tile, sum: &Tile) -> Tile {
     ));
     let edges = comptime!(MatrixDimensions::edges(&leaf));
     let (rows, k) = comptime!((edges.rows(&leaf), edges.cols(&leaf)));
-    comptime!(assert!(
-        matches!(instruction, Instruction::Mma { .. })
-            && rows == m
-            && leaf
-                .shape()
-                .contracted_extent(sum.placement().space.shape())
-                == k,
-        "Tile::held_for: a factor held in registers is the rows of a manual-mma sum by its \
-         contraction, fragments of {m} by the instruction's depth; this one's leaf is {leaf:?}"
-    ));
-    let (m_tiles, n_tiles) = tiles;
-    let mut frags = Sequence::<PlaneTile>::new();
-    #[unroll]
-    for _i in 0..(m_tiles * n_tiles) {
-        frags.push(PlaneTile::operand::<E>(
-            instruction,
-            comptime!(MatrixIdent::A),
-            comptime!(MmaShape::new(m, n, k)),
-            comptime!(MatrixLayout::RowMajor),
-        ));
-    }
+    let (io, operands) = comptime!(match instruction {
+        Instruction::Mma { io, operands }
+            if rows == m
+                && leaf
+                    .shape()
+                    .contracted_extent(sum.placement().space.shape())
+                    == k =>
+        {
+            (io, operands)
+        }
+        _ => panic!(
+            "Tile::held_for: a factor held in registers is the rows of a manual-mma sum by its \
+             contraction, fragments of {m} by the instruction's depth; this one's leaf is {leaf:?}"
+        ),
+    });
+    let spec = comptime!(MmaFragmentSpec {
+        shape: MmaShape::new(m, n, k),
+        layout: MatrixLayout::RowMajor,
+        io,
+        operands,
+    });
     Tile::from_parts(
-        TileKind::new_PlanePartition(PlanePartition::new(frags, tiles, comptime!((m, k)))),
+        TileKind::new_PlanePartition(PlanePartition::mma_operands::<E>(
+            comptime!(MatrixIdent::A),
+            spec,
+            tiles,
+            comptime!((m, k)),
+        )),
         Factor::none(),
         place,
         elem_type_of::<E>(),
@@ -966,7 +992,8 @@ fn opened_accumulator<EA: Numeric>(
         register_cells: None,
         accumulation: Accumulation::Contraction(semiring),
     });
-    accumulator_in::<EA>(&place, lhs, spec)
+    // The sum decides what it takes of its operands' scales.
+    accumulator_in::<EA>(&place, lhs, spec).with_operand_scales(lhs, rhs)
 }
 
 /// The instruction a plane-held sum at `out` of `lhs · rhs`, summed in `EA`, contracts
@@ -1288,6 +1315,7 @@ fn bounce_where_lands<A: Numeric, O: Numeric>(acc: &Tile, dest: &Tile, lands: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::partition::base::Partitioning;
     extern crate cubecl as cubecl_runtime;
     use crate::space::{CubeOrder, PlaneOrder};
     use cubecl_runtime::TestRuntime;

@@ -2,7 +2,11 @@
 
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::tma::TmaData;
+use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
+use crate::tile::kind::plane::lines::Lines;
+use crate::tile::kind::procedural::kind::Procedural;
 
 /// A tile's backing store.
 /// `Clone` copies the handle, not the cells: sound only where nothing rewrites the buffer.

@@ -5,7 +5,15 @@ use cubecl::prelude::*;
 use super::super::registers;
 use super::super::scale::Side;
 use super::shape::ContractShape;
-use crate::*;
+use crate::algebra::semiring::Semiring;
+use crate::ops::matmul::leaf::registers::RegisterBlock;
+use crate::ops::matmul::software_matmul::SoftwareMatmul;
+use crate::space::base::Space;
+use crate::tile::accumulator::accumulate_view::AccumulateView;
+use crate::tile::base::Tile;
+use crate::tile::factor::FactorReader;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::matrix::MatrixView;
 
 /// The 2-D contraction nest: over each batch matrix, the `mr × nr` accumulator block lives in
 /// registers.
@@ -146,98 +154,126 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
         let split_edge =
             comptime!(eligible && config.split_edge && (lhs_check || rhs_check || acc_check));
         let unroll = comptime!(eligible && !lhs_check && !rhs_check && !acc_check);
-        if split_edge {
-            body_split_at_edge::<E, EL, L, ER, V, A, RL>(
-                &mut acc_view,
-                &lhs_mat,
-                &lhs_scales,
-                &rhs_mat,
-                &rhs_scales,
-                &shape,
-                columns,
-                component_fanout,
-                semiring,
-            );
-        } else {
-            body::<E, EL, L, ER, V, A, RL>(
-                &mut acc_view,
-                &lhs_mat,
-                &lhs_scales,
-                &rhs_mat,
-                &rhs_scales,
-                &shape,
-                columns,
+        let inside = block_in_bounds(&acc_view, &lhs_mat, &rhs_mat, &shape, columns, split_edge);
+        let at = comptime!(registers::AccumulatedBlock {
+            block: RegisterBlock {
+                mr: shape.mr,
+                nr: shape.nr,
+                contracted_per_step: shape.contracted_per_step,
                 unroll,
-                component_fanout,
-                semiring,
-            );
-        }
+            },
+            spread: 1,
+            accumulator_width: shape.aw,
+            cols: shape.cols,
+        });
+        let unit_share = acc_view.unit_share();
+        let in_bounds_block = at.in_bounds_block();
+        let edge_block = comptime!(at.edge_block(split_edge, unit_share.reduces()));
+        registers::accumulate_split::<E, V, A>(
+            &mut acc_view,
+            at,
+            split_edge,
+            inside,
+            |c| {
+                contract_block::<E, EL, L, ER, V, RL>(
+                    &lhs_mat,
+                    &lhs_scales,
+                    &rhs_mat,
+                    &rhs_scales,
+                    c,
+                    &shape,
+                    columns,
+                    component_fanout,
+                    in_bounds_block,
+                    semiring,
+                )
+            },
+            |c| {
+                contract_block::<E, EL, L, ER, V, RL>(
+                    &lhs_mat,
+                    &lhs_scales,
+                    &rhs_mat,
+                    &rhs_scales,
+                    c,
+                    &shape,
+                    columns,
+                    component_fanout,
+                    edge_block,
+                    semiring,
+                )
+            },
+        );
     }
 }
 
-/// [`body`] split into an in-bounds body kept in registers and a checked edge body, chosen per
-/// matrix by whether its whole block lies in bounds.
+/// [`registers::contract`] of this matrix's `lhs` and `rhs` into `c`, a block of `block`'s shape.
 #[cube]
-fn body_split_at_edge<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Size>(
-    acc: &mut AccumulateView<'_, E, A>,
+fn contract_block<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
     rhs: &MatrixView<'_, Vector<ER, RL>>,
     rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
     #[comptime] shape: &ContractShape,
     #[comptime] columns: usize,
     #[comptime] component_fanout: bool,
+    #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
 ) {
-    let mr = shape.mr;
-    let nr = shape.nr;
-    let kc = shape.kc;
-    let contracted_per_step = shape.contracted_per_step;
-    let lw = shape.lw;
-    let lhs_k_lines = kc.div_ceil(lw);
-    let (rhs_rows, rhs_cols) = comptime!(rhs_block_extent(contracted_per_step, nr, columns, kc));
-    let origin = (0u32.runtime(), 0u32.runtime());
-    let lhs_extent = (
-        comptime!(mr as u32).runtime(),
-        comptime!(lhs_k_lines as u32).runtime(),
+    registers::contract::<E, EL, L, ER, V, RL>(
+        lhs,
+        lhs_scales,
+        rhs,
+        rhs_scales,
+        c,
+        shape.lw,
+        shape.contracted_per_step > 1,
+        columns,
+        shape.kc,
+        component_fanout,
+        block,
+        semiring,
     );
-    let rhs_extent = (
-        comptime!(rhs_rows as u32).runtime(),
-        comptime!(rhs_cols as u32).runtime(),
-    );
-    let acc_extent = (
-        comptime!(mr as u32).runtime(),
-        comptime!(nr as u32).runtime(),
-    );
-    let in_bounds = lhs.block_in_bounds(origin, lhs_extent)
-        && rhs.block_in_bounds(origin, rhs_extent)
-        && acc.block_in_bounds(origin, acc_extent);
-    if in_bounds {
-        body::<E, EL, L, ER, V, A, RL>(
-            acc,
-            lhs,
-            lhs_scales,
-            rhs,
-            rhs_scales,
-            shape,
-            columns,
-            true,
-            component_fanout,
-            semiring,
+}
+
+/// Whether this matrix's `lhs`, `rhs` and `acc` blocks all lie in bounds, where the nest is
+/// `split` at the edge; `false` otherwise.
+#[cube]
+fn block_in_bounds<E: Numeric, EL: Numeric, L: Size, ER: Numeric, A: Size, RL: Size>(
+    acc: &AccumulateView<'_, E, A>,
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    #[comptime] shape: &ContractShape,
+    #[comptime] columns: usize,
+    #[comptime] split: bool,
+) -> bool {
+    if split {
+        let mr = shape.mr;
+        let nr = shape.nr;
+        let kc = shape.kc;
+        let contracted_per_step = shape.contracted_per_step;
+        let lw = shape.lw;
+        let lhs_k_lines = kc.div_ceil(lw);
+        let (rhs_rows, rhs_cols) =
+            comptime!(rhs_block_extent(contracted_per_step, nr, columns, kc));
+        let origin = (0u32.runtime(), 0u32.runtime());
+        let lhs_extent = (
+            comptime!(mr as u32).runtime(),
+            comptime!(lhs_k_lines as u32).runtime(),
         );
+        let rhs_extent = (
+            comptime!(rhs_rows as u32).runtime(),
+            comptime!(rhs_cols as u32).runtime(),
+        );
+        let acc_extent = (
+            comptime!(mr as u32).runtime(),
+            comptime!(nr as u32).runtime(),
+        );
+        lhs.block_in_bounds(origin, lhs_extent)
+            && rhs.block_in_bounds(origin, rhs_extent)
+            && acc.block_in_bounds(origin, acc_extent)
     } else {
-        body::<E, EL, L, ER, V, A, RL>(
-            acc,
-            lhs,
-            lhs_scales,
-            rhs,
-            rhs_scales,
-            shape,
-            columns,
-            false,
-            component_fanout,
-            semiring,
-        );
+        comptime!(false).runtime()
     }
 }
 
@@ -254,43 +290,4 @@ fn rhs_block_extent(
     } else {
         (kc, nr)
     }
-}
-
-/// The nest body, either unrolled in registers or the checked edge fallback.
-#[cube]
-fn body<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Size>(
-    acc: &mut AccumulateView<'_, E, A>,
-    lhs: &MatrixView<'_, Vector<EL, L>>,
-    lhs_scales: &FactorReader,
-    rhs: &MatrixView<'_, Vector<ER, RL>>,
-    rhs_scales: &FactorReader,
-    #[comptime] shape: &ContractShape,
-    #[comptime] columns: usize,
-    #[comptime] unroll: bool,
-    #[comptime] component_fanout: bool,
-    #[comptime] semiring: Semiring,
-) {
-    let contracted_per_step = shape.contracted_per_step;
-    let block = comptime!(RegisterBlock {
-        mr: shape.mr,
-        nr: shape.nr,
-        contracted_per_step,
-        unroll,
-    });
-    let mut c = registers::seed::<E, V, A>(acc, block, 1usize, shape.aw, shape.cols);
-    registers::contract::<E, EL, L, ER, V, RL>(
-        lhs,
-        lhs_scales,
-        rhs,
-        rhs_scales,
-        &mut c,
-        shape.lw,
-        contracted_per_step > 1,
-        columns,
-        shape.kc,
-        component_fanout,
-        block,
-        semiring,
-    );
-    registers::commit::<E, V, A>(acc, c, block, 1usize, shape.aw, shape.cols);
 }

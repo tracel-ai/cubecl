@@ -2,9 +2,16 @@
 //! [`DimensionSlices`] runs on it, the plane's units taking each slice's cells in turns and meeting
 //! on the slice's partials.
 
+use crate::tile::accumulator::base::line_cell;
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::space::base::Space;
+use crate::space::dimension::Dimension;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::flat::FlatViewMut;
+use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::slices::{Broadcast, DimensionSlices};
 
 /// Load `load` of slice `slice` of a window of `loads` loads a slice, slices laid one after another.
 #[cube(harness)]
@@ -203,6 +210,8 @@ pub fn mul_along<E: Float>(
     let loads = comptime!(length / width);
     let size!(W) = width;
     let mut view = this.flat_mut::<E, W>();
+    // One flat walk over every slice's loads, so every lane of the plane works even where a
+    // slice holds fewer loads than the plane has lanes: load `at` lies in slice `at / loads`.
     let mut at = UNIT_POS_PLANE as usize;
     while at < cells / width {
         view.write(at, view.read(at) * Vector::cast_from(factors[at / loads]));

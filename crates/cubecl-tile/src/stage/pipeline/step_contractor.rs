@@ -2,11 +2,12 @@
 
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::space::region::Region;
+use crate::tile::base::Tile;
 
-/// How a kernel contracts each stage step by step ([`Stages::walk_steps`]), so the walk can load
+/// How a kernel contracts each stage step by step ([`Stages::walk_steps`](crate::Stages::walk_steps)), so the walk can load
 /// the operand its stages do not hold a step ahead of the contraction that reads it, wherever
-/// more than one stage is in flight ([`Pipelining`]). With one stage in flight, the walk
+/// more than one stage is in flight ([`Pipelining`](crate::stage::Pipelining)). With one stage in flight, the walk
 /// contracts each stage whole ([`contract_stage`](StepContractor::contract_stage)).
 ///
 /// # Assumptions

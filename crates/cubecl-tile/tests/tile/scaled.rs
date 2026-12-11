@@ -24,8 +24,7 @@ use cubecl::{
 use cubecl_common::{e2m1, e4m3};
 use cubecl_tile::kind::Field;
 use cubecl_tile::layout::PhysicalAxisMap;
-use cubecl_tile::stage::Pipelining;
-use cubecl_tile::stage::{RowChunks, UnitRead};
+use cubecl_tile::stage::{Pipelining, RingRoom, RowChunks, UnitRead};
 use cubecl_tile::*;
 use half::f16;
 
@@ -1641,6 +1640,148 @@ fn a_promoted_accumulator_takes_the_scaled_contraction() {
     }
 }
 
+/// [`scaled_matmul_promoted`] with the rhs under block scales that are themselves under one scale
+/// per column: `b.mul(&blocks.mul(&columns))`.
+#[cube(launch)]
+fn column_scaled_blocks_matmul_promoted<E: Numeric>(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    blocks: &TileTensor<'_>,
+    columns: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[comptime] level: Level,
+    #[define(E)] _dtype: ElemType,
+) {
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let blocks = blocks.tile(&space);
+    let columns = columns.tile(&space);
+    let c = c.tile_mut(&space);
+    let acc = c.register_accumulator::<E>(&a, &b, comptime!(SOFTWARE_MATMUL), Semiring::SumProd);
+    for region in space.over(&level) {
+        let mut acc_r = acc.at(&region);
+        let scales = blocks.at(&region).mul(&columns.at(&region));
+        acc_r.mma(&a.at(&region), &b.at(&region).mul(&scales));
+    }
+    acc.drained_into(&c);
+}
+
+/// A region spanning several columns of an rhs whose block scales carry one scale per column:
+/// each column is read under its own column scale, not the one at the region's origin.
+#[test]
+fn a_column_scale_nested_in_block_scales_scales_each_column_of_a_region() {
+    let (rows, cols, block, blocks) = (2, 6, 8, 2);
+    let depth = block * blocks;
+
+    let client = cubecl::test_device().client();
+    let dtype = f32::elem_type_native();
+    let a: Vec<f32> = (0..rows * depth).map(|i| (i % 5) as f32 - 2.0).collect();
+    let b: Vec<f32> = (0..depth * cols).map(|i| (i % 7) as f32 - 3.0).collect();
+    let s: Vec<f32> = (0..blocks * cols).map(|i| (i as f32 + 1.0) / 2.0).collect();
+    let g: Vec<f32> = (0..cols).map(|n| (1 << n) as f32).collect();
+
+    let (a_t, _) = TestInput::builder(client.clone(), shape![rows, depth])
+        .dtype(dtype)
+        .custom(a.clone())
+        .generate_with_f32_host_data();
+    let (b_t, _) = TestInput::builder(client.clone(), shape![depth, cols])
+        .dtype(dtype)
+        .custom(b.clone())
+        .generate_with_f32_host_data();
+    let (s_t, _) = TestInput::builder(client.clone(), shape![blocks, cols])
+        .dtype(dtype)
+        .custom(s.clone())
+        .generate_with_f32_host_data();
+    let (g_t, _) = TestInput::builder(client.clone(), shape![cols])
+        .dtype(dtype)
+        .custom(g.clone())
+        .generate_with_f32_host_data();
+    let c = TestInput::builder(client.clone(), shape![rows, cols])
+        .dtype(dtype)
+        .zeros()
+        .generate_without_host_data();
+
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, rows), (N, cols), (KB, blocks), (KI, block)]),
+            Levels::leaf(&[(M, rows), (N, cols), (KB, 1), (KI, block)])
+                .walk_every(&[M, N, KB, KI])
+                .build(),
+        ),
+        Form::Static,
+    );
+
+    column_scaled_blocks_matmul_promoted::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        TileTensorLaunch::new(
+            a_t.binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::new(Projection::new(
+                &[M, KB, KI],
+                &[
+                    PhysicalAxisMap::of(M),
+                    PhysicalAxisMap::disjoint(&[(KB, block), (KI, 1)]),
+                ],
+            )),
+        ),
+        TileTensorLaunch::new(
+            b_t.binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::new(Projection::new(
+                &[KB, KI, N],
+                &[
+                    PhysicalAxisMap::disjoint(&[(KB, block), (KI, 1)]),
+                    PhysicalAxisMap::of(N),
+                ],
+            )),
+        ),
+        TileTensorLaunch::new(
+            s_t.binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::new(Projection::new(
+                &[KB, KI, N],
+                &[PhysicalAxisMap::of(KB), PhysicalAxisMap::of(N)],
+            )),
+        ),
+        TileTensorLaunch::new(
+            g_t.binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::new(Projection::new(&[KB, KI, N], &[PhysicalAxisMap::of(N)])),
+        ),
+        TileTensorLaunch::new(
+            c.clone().binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::direct(&[M, N]),
+        ),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        dtype,
+    );
+
+    let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
+    for m in 0..rows {
+        for n in 0..cols {
+            let want: f32 = (0..depth)
+                .map(|k| a[m * depth + k] * b[k * cols + n] * s[(k / block) * cols + n] * g[n])
+                .sum();
+            let have = got.get_f32(&[m, n]);
+            assert!(
+                (have - want).abs() < 1e-3,
+                "at ({m}, {n}): got {have}, want {want}"
+            );
+        }
+    }
+}
+
 /// [`scaled_matmul_promoted`] with the rhs's scales served as lines: several of them per read,
 /// along `N`.
 #[cube(launch)]
@@ -3087,6 +3228,7 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
     #[comptime] storage: StageStorage,
     #[comptime] decoded: ElemType,
     #[comptime] depth: usize,
+    #[comptime] room: Option<RingRoom>,
     #[comptime] in_registers: Option<bool>,
     #[define(A)] _dtype: ElemType,
 ) {
@@ -3103,14 +3245,26 @@ fn staged_stepped_scaled_matmul<A: Numeric>(
             Unpacked::ByEachPlane => b_cube.clone(),
             Unpacked::ByTheFill => b_cube.mul(&scale_cube),
         };
-        let mut stages = Stages::smem(
-            &run,
-            &a_cube,
-            &staged,
-            storage.clone(),
-            comptime!(crate::support::in_flight(depth)),
-            comptime!(Some(decoded)),
-        );
+        let pipelining = comptime!(crate::support::in_flight(depth));
+        let mut stages = match room {
+            Some(room) => Stages::smem_in(
+                &run,
+                &a_cube,
+                &staged,
+                storage.clone(),
+                pipelining,
+                room,
+                comptime!(Some(decoded)),
+            ),
+            None => Stages::smem(
+                &run,
+                &a_cube,
+                &staged,
+                storage.clone(),
+                pipelining,
+                comptime!(Some(decoded)),
+            ),
+        };
         if in_registers.is_some() {
             // The slots give the same product, so a fallback would pass on the numbers alone.
             let ring = stages.ring();
@@ -3189,6 +3343,13 @@ impl StagesHeld {
 /// says: planes on the same columns land the same window of the weight, each in a landing of its
 /// own, and planes on the same rows read the same window of the activation, `in_flight` stages in
 /// flight.
+/// A room that fits one test stage but not two, forcing a multi-stage decoding fill into
+/// registers when its scales can be held as words.
+const ONE_SLOT_ROOM: RingRoom = RingRoom {
+    stage_bytes: 16 * 1024,
+    budget_bytes: 16 * 1024,
+};
+
 fn check_staged_stepped(
     scales: TileScales,
     elem: ElemType,
@@ -3197,6 +3358,10 @@ fn check_staged_stepped(
     stages: StagesHeld,
     in_flight: usize,
 ) {
+    let room = match (unpacked, in_flight) {
+        (Unpacked::ByTheFill, 2..) => Some(ONE_SLOT_ROOM),
+        _ => None,
+    };
     check_staged_stepped_over(
         TileCounts::POWERS_OF_TWO,
         scales,
@@ -3205,6 +3370,7 @@ fn check_staged_stepped(
         unpacked,
         stages,
         in_flight,
+        room,
     );
 }
 
@@ -3221,9 +3387,11 @@ impl TileCounts {
     const THREES: Self = Self { n: 3, k: 3 };
 }
 
-/// [`check_staged_stepped`] over a weight of `tiles`. A fill the scales decode, more than one stage
-/// in flight, holds the waiting stage in registers wherever the scales are words, which the kernel
-/// asserts.
+/// [`check_staged_stepped`] over a weight of `tiles`, its ring laid out in `room` where stated.
+/// A fill the scales decode with more than one stage in flight holds the waiting stage in
+/// registers when `room` fits only one slot and the scales are words, and waits in slots when
+/// `room` is `None` (all slots fit); the kernel asserts which path it takes.
+#[allow(clippy::too_many_arguments)]
 fn check_staged_stepped_over(
     tiles: TileCounts,
     scales: TileScales,
@@ -3232,6 +3400,7 @@ fn check_staged_stepped_over(
     unpacked: Unpacked,
     stages: StagesHeld,
     in_flight: usize,
+    room: Option<RingRoom>,
 ) {
     let (plane_rows, n_tiles, k_tiles, fragment) = (16, tiles.n, tiles.k, 8);
     let rows = plane_rows * planes.rows;
@@ -3240,8 +3409,9 @@ fn check_staged_stepped_over(
         TileScales::Ue8m0 | TileScales::Ue8m0Plain => w.under_powers_of_two(),
         TileScales::F32 | TileScales::Ue4m3 => w,
     };
-    let in_registers = match (unpacked, in_flight) {
-        (Unpacked::ByTheFill, 2..) => Some(scales.held_as_stored()),
+    let in_registers = match (unpacked, in_flight, room) {
+        (Unpacked::ByTheFill, 2.., Some(_)) => Some(scales.held_as_stored()),
+        (Unpacked::ByTheFill, 2.., None) => Some(false),
         _ => None,
     };
     let client = cubecl::test_device().client();
@@ -3283,6 +3453,7 @@ fn check_staged_stepped_over(
         stages.storage(fragment),
         elem,
         in_flight,
+        room,
         in_registers,
         dtype,
     );
@@ -3335,6 +3506,7 @@ pub(crate) fn staged_stepped_ir_hash(stub: super::schedule_ir::Stub, in_flight: 
         elem,
         in_flight,
         None,
+        None,
         dtype,
     );
     super::schedule_ir::ir_hash(&kernel, "staged_stepped_scaled_matmul")
@@ -3382,6 +3554,22 @@ fn a_stage_decoded_out_of_registers_over_three_tiles_each_way_contracts_as_its_v
         Unpacked::ByTheFill,
         StagesHeld::Strided,
         2,
+        Some(ONE_SLOT_ROOM),
+    );
+}
+
+/// With room for every stage in flight, a decoding fill waits in slots rather than registers.
+#[test]
+fn a_stage_the_fill_decodes_waits_in_slots_when_every_stage_in_flight_fits() {
+    check_staged_stepped_over(
+        TileCounts::POWERS_OF_TWO,
+        TileScales::Ue4m3,
+        f16::elem_type_native(),
+        PlaneGrid::ONE,
+        Unpacked::ByTheFill,
+        StagesHeld::Strided,
+        2,
+        None,
     );
 }
 

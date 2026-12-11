@@ -1,6 +1,8 @@
 //! The gathered N-D read view over a [`Tile`](crate::Tile): [`ProjectionInKernel`] maps a logical
 //! coordinate to the physical one its window is boxed in, [`CompactionStep`] physical to physical.
 
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::base::Guard;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::{
@@ -8,7 +10,22 @@ use cubecl_std::tensor::{
     layout::{Coordinates, CoordsDyn, Layout, LayoutExpand},
 };
 
-use crate::*;
+use crate::layout::compaction::step::CompactionStep;
+use crate::layout::projection::axis_map::Composition;
+use crate::layout::projection::base::Projection;
+use crate::layout::projection::in_kernel::{LineRead, ProjectionInKernel};
+use crate::layout::projection::runtime_map::RuntimeMap;
+use crate::layout::projection::walk_units::WalkUnits;
+use crate::operand::boundary::Boundary;
+use crate::operand::packing::Packing;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::kind::procedural::kind::Procedural;
 
 /// Any [`Layout`] from a coordinate onto the window's `CoordsDyn`, cloneable in both worlds.
 pub trait LogicalLayout:

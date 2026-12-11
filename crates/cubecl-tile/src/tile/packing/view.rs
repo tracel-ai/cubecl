@@ -16,19 +16,24 @@ use cubecl::quant::scheme::QuantValue;
 use cubecl::{e2m1x2, e4m3, e5m2};
 use cubecl_std::quant::fp4::{e2m1_packed_bits_to_float, float_to_e2m1_bits};
 
-use crate::{Field, FieldDecode, Packing};
+use crate::operand::packing::{Field, Packing};
+use crate::tile::packing::decoder::{
+    DecodeFacts, FieldDecode, PackingDecode, field_decode, packing_decode,
+};
 use cubecl::prelude::*;
 use cubecl_std::tensor::{
     View, ViewExpand, ViewOperations, ViewOperationsExpand, layout::Coordinates,
 };
 
-/// Unpack one line of `NQ` stored words into its `NF` values, fields from each word's low bits.
-#[cube(harness)]
-pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
+/// Unpack one line of `NQ` stored words into its `NF` values, fields from each word's low bits,
+/// using the lowering decode `decode`.
+#[cube]
+pub fn unpack_line_as<F: Numeric, NQ: Size, NF: Size>(
     words: Vector<u32, NQ>,
     #[comptime] field: Field,
+    #[comptime] decode: FieldDecode,
 ) -> Vector<F, NF> {
-    match field.decode() {
+    match decode {
         FieldDecode::SignExtended => unpack_int_line::<F, NQ, NF>(words, field),
         FieldDecode::Unsigned => unpack_index_line::<F, NQ, NF>(words, field),
         FieldDecode::Reinterpreted => unpack_fp4_line::<F, NQ, NF>(words),
@@ -49,22 +54,47 @@ pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
     }
 }
 
-/// The `NF` values starting at `offset` of one stored line, read as `packing` lays them.
+/// Unpack one line of `NQ` stored words into its `NF` values, fields from each word's low bits,
+/// decoded as the device the kernel expands for reads `field`.
+#[cube(harness)]
+pub fn unpack_line<F: Numeric, NQ: Size, NF: Size>(
+    words: Vector<u32, NQ>,
+    #[comptime] field: Field,
+) -> Vector<F, NF> {
+    let decode = field_decode(field, false);
+    unpack_line_as::<F, NQ, NF>(words, field, decode)
+}
+
+/// The `NF` values starting at `offset` of one stored line, read under lowering decode `decode`.
+#[cube]
+pub fn values_at_decoded<F: Numeric, I: Numeric, WP: Size, NF: Size>(
+    line: Vector<I, WP>,
+    #[comptime] offset: usize,
+    #[comptime] decode: PackingDecode,
+) -> Vector<F, NF> {
+    let nf = NF::value();
+    let wp = WP::value();
+    match decode {
+        PackingDecode::AsStored if comptime!(offset == 0 && wp == nf) => {
+            Vector::<F, NF>::cast_from(line)
+        }
+        PackingDecode::AsStored => stored_values_at::<F, I, WP, NF>(line, offset),
+        PackingDecode::Packed { field, decode } => {
+            packed_values_at::<F, I, WP, NF>(line, offset, field, decode)
+        }
+    }
+}
+
+/// The `NF` values starting at `offset` of one stored line, read as `packing` lays them on the
+/// device the kernel expands for.
 #[cube(harness)]
 pub fn values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     #[comptime] offset: usize,
     #[comptime] packing: Packing,
 ) -> Vector<F, NF> {
-    let nf = NF::value();
-    let wp = WP::value();
-    match packing {
-        Packing::Plain | Packing::Words { .. } if comptime!(offset == 0 && wp == nf) => {
-            Vector::<F, NF>::cast_from(line)
-        }
-        Packing::Plain | Packing::Words { .. } => stored_values_at::<F, I, WP, NF>(line, offset),
-        Packing::Packed { field } => packed_values_at::<F, I, WP, NF>(line, offset, field),
-    }
+    let decode = packing_decode(packing, false);
+    values_at_decoded::<F, I, WP, NF>(line, offset, decode)
 }
 
 /// [`values_at`] of a line storing its values as they are, cast one by one.
@@ -82,16 +112,19 @@ fn stored_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     out
 }
 
-/// [`values_at`] of a line packing its values into words as `field`.
+/// [`values_at_decoded`] of a line packing its values into words as `field`.
 #[cube]
 fn packed_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     line: Vector<I, WP>,
     #[comptime] offset: usize,
     #[comptime] field: Field,
+    #[comptime] decode: FieldDecode,
 ) -> Vector<F, NF> {
     let nf = NF::value();
+    let wp = WP::value();
     let (bits, per_word) = comptime!((field.size_bits(), field.per_word()));
     let nq = comptime!((nf / per_word).max(1));
+    comptime!(assert_packed_aligned(offset, nf, per_word, wp, "values_at"));
     let size!(NQ) = nq;
     let (first, shift) = comptime!((offset / per_word, ((offset % per_word) * bits) as u32));
     let mut words = Vector::<u32, NQ>::empty();
@@ -99,7 +132,28 @@ fn packed_values_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
     for w in 0..nq {
         words.insert(w, u32::cast_from(line.extract(first + w)) >> shift);
     }
-    unpack_line::<F, NQ, NF>(words, field)
+    unpack_line_as::<F, NQ, NF>(words, field, decode)
+}
+
+/// Asserts that `nf` packed fields starting at `offset` in a `words`-word line of `per_word`
+/// fields per word neither straddle a word boundary nor reach past the line.
+fn assert_packed_aligned(offset: usize, nf: usize, per_word: usize, words: usize, site: &str) {
+    let in_word = offset % per_word;
+    let aligned = if nf >= per_word {
+        in_word == 0 && nf.is_multiple_of(per_word)
+    } else {
+        in_word + nf <= per_word
+    };
+    assert!(
+        aligned,
+        "{site}: {nf} packed fields at offset {offset} straddle a {per_word}-field word boundary"
+    );
+    let first = offset / per_word;
+    let nq = (nf / per_word).max(1);
+    assert!(
+        first + nq <= words,
+        "{site}: {nf} packed fields at offset {offset} reach past a {words}-word line"
+    );
 }
 
 /// Pack `NF` values into one line of `NQ` words, the mirror of `unpack_line`: each value as
@@ -174,9 +228,11 @@ fn packed_placed_at<I: Numeric, WP: Size, NF: Size>(
     #[comptime] field: Field,
 ) -> Vector<I, WP> {
     let nf = NF::value();
+    let wp = WP::value();
     let mut line = line;
     let (bits, per_word) = comptime!((field.size_bits(), field.per_word()));
     let nq = comptime!((nf / per_word).max(1));
+    comptime!(assert_packed_aligned(offset, nf, per_word, wp, "place_at"));
     let size!(NQ) = nq;
     let (first, shift) = comptime!((offset / per_word, ((offset % per_word) * bits) as u32));
     let words = pack_line::<NQ, NF>(values, field);
@@ -191,20 +247,32 @@ fn packed_placed_at<I: Numeric, WP: Size, NF: Size>(
 /// Each of `values` as the code `field` stores it, in the low bits: what [`pack_line`] packs.
 #[cube(harness)]
 fn codes_of<NF: Size>(values: Vector<f32, NF>, #[comptime] field: Field) -> Vector<u32, NF> {
-    match field.decode() {
+    match field {
         // Two's complement; the field keeps the low bits.
-        FieldDecode::SignExtended => {
-            Vector::<u32, NF>::reinterpret(Vector::<i32, NF>::cast_from(values))
+        Field::Quant(
+            QuantValue::Q8F
+            | QuantValue::Q8S
+            | QuantValue::Q4F
+            | QuantValue::Q4S
+            | QuantValue::Q2F
+            | QuantValue::Q2S,
+        ) => Vector::<u32, NF>::reinterpret(Vector::<i32, NF>::cast_from(values)),
+        Field::Index { .. }
+        | Field::Quant(QuantValue::Index8 | QuantValue::Index4 | QuantValue::Index2) => {
+            Vector::<u32, NF>::cast_from(values)
         }
-        FieldDecode::Unsigned => Vector::<u32, NF>::cast_from(values),
-        FieldDecode::Reinterpreted | FieldDecode::Converted | FieldDecode::Placed { .. } => {
-            float_to_e2m1_bits::<f32, NF>(values)
+        Field::Quant(QuantValue::E2M1) => float_to_e2m1_bits::<f32, NF>(values),
+        Field::Fp8(Fp8Format::UE8M0) => f32_to_ue8m0_bits::<NF>(values),
+        Field::Quant(QuantValue::E4M3) | Field::Fp8(Fp8Format::E4M3) => {
+            f32_to_fp8_bits::<NF>(values, comptime!(Fp8Format::E4M3))
         }
-        FieldDecode::Byte(Fp8Format::UE8M0) => f32_to_ue8m0_bits::<NF>(values),
-        FieldDecode::Byte(format)
-        | FieldDecode::PlacedByte { format, .. }
-        | FieldDecode::ConvertedByte(format) => f32_to_fp8_bits::<NF>(values, format),
-        FieldDecode::Bits(kind) => float_codes_of::<NF>(values, kind),
+        Field::Quant(QuantValue::E5M2) | Field::Fp8(Fp8Format::E5M2) => {
+            f32_to_fp8_bits::<NF>(values, comptime!(Fp8Format::E5M2))
+        }
+        Field::Float(kind) => float_codes_of::<NF>(values, kind),
+        Field::Quant(QuantValue::F32) => float_codes_of::<NF>(values, comptime!(FloatKind::F32)),
+        Field::Quant(QuantValue::F16) => float_codes_of::<NF>(values, comptime!(FloatKind::F16)),
+        Field::Quant(QuantValue::BF16) => float_codes_of::<NF>(values, comptime!(FloatKind::BF16)),
     }
 }
 
@@ -482,8 +550,8 @@ fn f16_bits_to_f32(bits: u32) -> f32 {
     f32::reinterpret(select(exponent == 31u32, special, finite))
 }
 
-/// One finite `f32` on `f16`'s grid, given as its bits, as the `f16` bit pattern in integer
-/// arithmetic, the mirror of [`f16_bits_to_f32`]: a device without `f16` arithmetic has no
+/// One `f32` on `f16`'s grid (or `±Inf` / `NaN`), given as its bits, as the `f16` bit pattern in
+/// integer arithmetic, the mirror of [`f16_bits_to_f32`]: a device without `f16` arithmetic has no
 /// `f16` to reinterpret, and casting to one there keeps the `f32`.
 #[cube(harness)]
 fn f32_bits_to_f16(bits: u32) -> u32 {
@@ -495,7 +563,13 @@ fn f32_bits_to_f16(bits: u32) -> u32 {
     let normal = sign | ((exponent - 112u32) << 10u32) | (mantissa >> 13u32);
     let magnitude = f32::reinterpret(bits & 0x7fff_ffffu32);
     let subnormal = sign | u32::cast_from(magnitude * 16_777_216.0f32);
-    select(exponent < 113u32, subnormal, normal)
+    let finite = select(exponent < 113u32, subnormal, normal);
+    let special = select(
+        exponent == 0xffu32 && mantissa != 0u32,
+        sign | 0x7e00u32 | (mantissa >> 13u32),
+        sign | 0x7c00u32,
+    );
+    select(exponent > 142u32, special, finite)
 }
 
 /// The whole floats, each read out of its own slot.
@@ -537,15 +611,22 @@ pub struct PackedView<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'stat
     #[cube(comptime)]
     field: Field,
     #[cube(comptime)]
+    placed: bool,
+    #[cube(comptime)]
     _ty: PhantomData<(F, NF)>,
 }
 
 #[cube]
 impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> PackedView<'a, NQ, F, NF, C> {
-    pub fn new(words: View<'a, Vector<u32, NQ>, C>, #[comptime] field: Field) -> Self {
+    pub fn new(
+        words: View<'a, Vector<u32, NQ>, C>,
+        #[comptime] field: Field,
+        #[comptime] placed: bool,
+    ) -> Self {
         PackedView::<'a, NQ, F, NF, C> {
             words,
             field,
+            placed,
             _ty: PhantomData,
         }
     }
@@ -577,7 +658,8 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
         scope: &Scope,
         words: NativeExpand<Vector<u32, NQ>>,
     ) -> NativeExpand<Vector<F, NF>> {
-        unpack_line::expand::<F, NQ, NF>(scope, words, self.field)
+        let decode = DecodeFacts::of_scope(scope).decode(self.field, self.placed);
+        unpack_line_as::expand::<F, NQ, NF>(scope, words, self.field, decode)
     }
 }
 
@@ -869,5 +951,50 @@ mod tests {
             Packing::Packed { field: Q8S },
         );
         assert_eq!(line, [0x0403_0201]);
+    }
+
+    #[test]
+    fn f32_bits_to_f16_preserves_nan_and_inf() {
+        let qnan = f32_bits_to_f16::harness::<TestRuntime>(f32::NAN.to_bits());
+        assert_eq!(qnan & 0x7c00, 0x7c00);
+        assert_ne!(qnan & 0x03ff, 0);
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>(f32::INFINITY.to_bits()),
+            0x7c00
+        );
+        assert_eq!(
+            f32_bits_to_f16::harness::<TestRuntime>(f32::NEG_INFINITY.to_bits()),
+            0xfc00
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "straddle")]
+    fn packed_values_at_refuses_word_straddling_offset() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let line = Vector::<u32, Const<2>>::__expand_empty(&scope);
+        values_at::expand::<f32, u32, Const<2>, Const<2>>(
+            &scope,
+            line,
+            3,
+            Packing::Packed { field: Q8S },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "straddle")]
+    fn packed_placed_at_refuses_word_straddling_offset() {
+        use crate::test_scope::test_scope;
+        let scope = test_scope();
+        let line = Vector::<u32, Const<2>>::__expand_empty(&scope);
+        let values = Vector::<f32, Const<2>>::__expand_empty(&scope);
+        place_at::expand::<u32, Const<2>, Const<2>>(
+            &scope,
+            line,
+            values,
+            3,
+            Packing::Packed { field: Q8S },
+        );
     }
 }

@@ -19,7 +19,7 @@ use cubecl_server::{
         ErrorGraph, FailureId, MemoryAllocationMode, MemoryManagement, MemoryManagementOptions,
         drop_queue::{self, FlushingPolicy, PendingDropQueue},
     },
-    stream::{EventStreamBackend, StreamCapture, StreamMemory},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 use std::sync::Arc;
 
@@ -45,7 +45,7 @@ pub struct Stream {
     pub info_memory: InfoMemory<GpuStorage>,
 }
 
-impl StreamMemory for Stream {
+impl Tainter for Stream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management_gpu
             .failure(&binding.memory, binding.range())
@@ -63,7 +63,7 @@ impl StreamMemory for Stream {
 }
 
 #[derive(new, Debug)]
-pub struct HipStreamBackend {
+pub struct HipEventStreamSyncer {
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
     is_integrated: bool,
@@ -72,7 +72,7 @@ pub struct HipStreamBackend {
     captures: DeviceCaptures,
 }
 
-impl EventStreamBackend for HipStreamBackend {
+impl EventStreamSyncer for HipEventStreamSyncer {
     type Stream = Stream;
     type Event = Fence;
 
@@ -103,7 +103,7 @@ impl EventStreamBackend for HipStreamBackend {
         // expect the CPU to have at least the same amount of RAM as GPU memory.
         // The host was never measured, so this pool states no capacity.
         let memory_management_cpu = MemoryManagement::from_configuration(
-            PinnedMemoryStorage::new(stream),
+            PinnedMemoryStorage::new(),
             &MemoryDeviceProperties::new(
                 self.mem_props.max_page_size,
                 PINNED_MEMORY_ALIGNMENT as u64,
@@ -140,24 +140,30 @@ impl EventStreamBackend for HipStreamBackend {
                     true => 16,
                     false => 64,
                 },
+                // The count above was found stable with flushes that wait on
+                // the device, so an integrated GPU keeps waiting on every one.
+                max_held_bytes: match self.is_integrated {
+                    true => 0,
+                    false => FlushingPolicy::default().max_held_bytes,
+                },
                 ..Default::default()
             }),
         })
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
         Fence::new(stream.sys)
     }
 
-    fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
+    fn sync_device(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
         event.sync_device(stream.sys)
     }
 
-    fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
         event.sync_host()
     }
 
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
     }
 

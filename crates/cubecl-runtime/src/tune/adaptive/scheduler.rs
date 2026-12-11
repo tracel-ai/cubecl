@@ -123,6 +123,12 @@ pub struct Scheduler<'i> {
     ranked: Vec<bool>,
     /// The indices of the batch being held, for its outcome should the hold fail (Scratch Usage).
     held: Vec<usize>,
+    /// The slots of a batch confirmed under the time limit, in the order they were (Arrival and
+    /// Scratch Usages).
+    confirmed: Vec<usize>,
+    /// The slots eligible for short-circuit confirmation, fastest first (Ordered and Scratch
+    /// Usages).
+    confirmable: BinaryHeap<(Reverse<Duration>, Reverse<usize>)>,
 }
 
 impl<'i> Scheduler<'i> {
@@ -139,6 +145,8 @@ impl<'i> Scheduler<'i> {
             eliminable: BinaryHeap::new(),
             ranked: Vec::new(),
             held: Vec::new(),
+            confirmed: Vec::new(),
+            confirmable: BinaryHeap::new(),
         }
     }
 
@@ -264,36 +272,39 @@ impl<'i> Scheduler<'i> {
             })
             .collect();
 
-        let first_pass = self
-            .first_pass_all(
-                &mut planner,
-                &mut candidates,
-                autotunables,
-                &inputs,
-                sampler,
-            )
-            .await;
+        self.first_pass_all(
+            &mut planner,
+            &mut candidates,
+            autotunables,
+            &inputs,
+            sampler,
+        )
+        .await;
 
-        // A candidate the first pass never measured was skipped by its groups' patience.
+        // A candidate the first pass never measured was skipped by its groups' patience, or by a
+        // member under the time limit that ended them.
         candidates
             .iter_mut()
             .filter(|candidate| candidate.state().summary.count == 0)
             .for_each(CandidateTracker::skip);
 
-        let confirmed = match first_pass {
-            Some(slot) => Some(slot),
-            None => {
-                self.sample_rounds(&mut candidates, autotunables, &inputs, sampler)
-                    .await
-            }
-        };
+        if self.confirmed.is_empty()
+            && let Some(slot) = self
+                .sample_rounds(&mut candidates, autotunables, &inputs, sampler)
+                .await
+        {
+            self.confirmed.push(slot);
+        }
 
-        self.conclude_batch(candidates, confirmed)
+        self.conclude_batch(candidates)
     }
 
     /// The [first pass](FirstPassPlanner), its samples resolved inline so the batch can stop
     /// before the remaining kernels compile: the one place where paying a device round trip per
-    /// sample is worth it. Answers the slot of the candidate a short circuit confirmed, if one did.
+    /// sample is worth it. Leaves in `confirmed` the slot of each candidate a short circuit
+    /// confirmed: a confirmed candidate whose groups its bound ends alone
+    /// ([`BoundReach::Group`](crate::tune::BoundReach::Group)) ends them and the pass goes on;
+    /// any other ends the pass.
     async fn first_pass_all<'a, F: TuneInputs, Out: AutotuneOutput>(
         &mut self,
         planner: &mut FirstPassPlanner,
@@ -301,10 +312,10 @@ impl<'i> Scheduler<'i> {
         autotunables: &[&TuneFn<F, Out>],
         inputs: &<F as TuneInputs>::At<'a>,
         sampler: CandidateSampler<'_>,
-    ) -> Option<usize>
-    where
+    ) where
         <F as TuneInputs>::At<'a>: Clone,
     {
+        self.confirmed.clear();
         while let Some(step) = planner.plan_next() {
             let slot = step.slot;
             let launched = self.options.track_steps.then(Instant::now);
@@ -320,21 +331,21 @@ impl<'i> Scheduler<'i> {
                 planner.record(slot, best);
             }
 
-            if planner.may_short_circuit()
-                && let Some(confirmed) = self
-                    .confirm_under_limit(
-                        autotunables,
-                        inputs,
-                        candidates,
-                        planner.planned(),
-                        sampler,
-                    )
-                    .await
-            {
-                return Some(confirmed);
+            if !planner.may_short_circuit() {
+                continue;
             }
+            let Some(confirmed) = self
+                .confirm_under_limit(autotunables, inputs, candidates, planner, sampler)
+                .await
+            else {
+                continue;
+            };
+            self.confirmed.push(confirmed);
+            if !planner.ends_alone(confirmed) {
+                return;
+            }
+            planner.end_groups_of(confirmed);
         }
-        None
     }
 
     /// Compile the candidates at `slots` together, in a gathering stage.
@@ -369,19 +380,10 @@ impl<'i> Scheduler<'i> {
     /// `BenchmarkComputations::score` inflates with observed spread, which grows with the sample
     /// count. Scoring them against each other would hand a candidate an advantage for having been
     /// dropped early. Elimination decides who is eligible; the score only ranks the survivors. A
-    /// batch that a short circuit ended is decided by the candidate at slot `confirmed`, the one
-    /// confirmed under the limit: the others may hold fewer samples than its confirmations.
-    fn conclude_batch(
-        &mut self,
-        candidates: Vec<CandidateTracker>,
-        confirmed: Option<usize>,
-    ) -> BatchOutcome {
-        let short_circuit = confirmed.map(|slot| {
-            let candidate = candidates
-                .get(slot)
-                .expect("a slot should be one of the batch's candidates");
-            candidate.state().name.to_string()
-        });
+    /// batch a short circuit ended is decided among the candidates at the slots `confirmed`
+    /// holds, each confirmed under the limit with as many samples: the others may hold fewer, and
+    /// none has a sample under the limit, so none is faster.
+    fn conclude_batch(&mut self, candidates: Vec<CandidateTracker>) -> BatchOutcome {
         let steps = candidates
             .iter()
             .filter(|_| self.options.track_steps)
@@ -399,9 +401,22 @@ impl<'i> Scheduler<'i> {
             .map(|state| state.index)
             .collect();
         self.ranked.clear();
+        let confirmed = &self.confirmed;
+        // The tunable index and name of each confirmed candidate, the short circuit naming the one
+        // that wins.
+        let confirmed_names: Vec<(usize, String)> = confirmed
+            .iter()
+            .map(|slot| {
+                let state = candidates
+                    .get(*slot)
+                    .expect("a confirmed slot should be one of the batch's candidates")
+                    .state();
+                (state.index, state.name.to_string())
+            })
+            .collect();
         self.ranked
             .extend(candidates.iter().enumerate().map(|(slot, candidate)| {
-                candidate.state().live && confirmed.is_none_or(|hit| hit == slot)
+                candidate.state().live && (confirmed.is_empty() || confirmed.contains(&slot))
             }));
         let results: Vec<(usize, AutotuneResult)> = candidates
             .into_iter()
@@ -414,6 +429,10 @@ impl<'i> Scheduler<'i> {
                 .filter(|(_, ranked)| **ranked)
                 .map(|((_, result), _)| result),
         );
+        let short_circuit = confirmed_names
+            .into_iter()
+            .find(|(index, _)| Some(*index) == winner)
+            .map(|(_, name)| name);
 
         BatchOutcome {
             any_success: results.iter().any(|(_, result)| result.outcome.is_ok()),
@@ -481,28 +500,27 @@ impl<'i> Scheduler<'i> {
         }
     }
 
-    /// The slot of the first of `candidates` at the slots `planned`, in the order they were
-    /// planned, confirmed under the time limit, each one that has a sample under it first taking
-    /// the confirmation samples it lacks. `None` without a limit or with the short circuit off.
+    /// The slot of the fastest of `candidates` that `planner` planned that confirms under the time
+    /// limit, each one that has a sample under it first taking the confirmation samples it lacks,
+    /// fastest first. A slot whose groups ended is passed over: each was confirmed already or lost
+    /// to the one that ended them. `None` without a limit or with the short circuit off.
     async fn confirm_under_limit<'a, F: TuneInputs, Out: AutotuneOutput>(
         &mut self,
         autotunables: &[&TuneFn<F, Out>],
         inputs: &<F as TuneInputs>::At<'a>,
         candidates: &mut [CandidateTracker],
-        planned: &[usize],
+        planner: &FirstPassPlanner,
         sampler: CandidateSampler<'_>,
     ) -> Option<usize>
     where
         <F as TuneInputs>::At<'a>: Clone,
     {
         let (limit, required) = self.confirmation_bar()?;
-        for &slot in planned {
+        self.fill_confirmable(candidates, planner, limit);
+        while let Some((_, Reverse(slot))) = self.confirmable.pop() {
             let candidate = candidates
                 .get_mut(slot)
                 .expect("a planned slot should be one of the batch's candidates");
-            if !candidate.state().live || !candidate.any_under(limit) {
-                continue;
-            }
             let operation = operation_at(autotunables, candidate.state().index);
             let launched = self.options.track_steps.then(Instant::now);
             while candidate.state().summary.count < required
@@ -517,6 +535,30 @@ impl<'i> Scheduler<'i> {
         }
 
         None
+    }
+
+    /// Fill `self.confirmable` with eligible planned slots ordered fastest-first, breaking ties by
+    /// lowest slot index.
+    fn fill_confirmable(
+        &mut self,
+        candidates: &[CandidateTracker],
+        planner: &FirstPassPlanner,
+        limit: Duration,
+    ) {
+        self.confirmable.clear();
+        self.confirmable
+            .extend(planner.planned().iter().copied().filter_map(|slot| {
+                let candidate = candidates
+                    .get(slot)
+                    .expect("a planned slot should be one of the batch's candidates");
+                let eligible = !planner.skips_slot(slot)
+                    && candidate.state().live
+                    && candidate.any_under(limit);
+                eligible
+                    .then(|| candidate.state().live_best())
+                    .flatten()
+                    .map(|best| (Reverse(best), Reverse(slot)))
+            }));
     }
 
     /// Queue one sample and resolve it immediately. Returns whether the candidate survived.
@@ -662,7 +704,7 @@ impl<'i> Scheduler<'i> {
         ))
     }
 
-    /// The slot of the first candidate confirmed under the limit, which stops everything.
+    /// The slot of the fastest candidate confirmed under the limit, which stops everything.
     ///
     /// The decision is persisted and reused on later runs, so it needs more than one sample:
     /// a single lucky measurement would pin a suboptimal kernel permanently.
@@ -670,7 +712,10 @@ impl<'i> Scheduler<'i> {
         let (limit, required) = self.confirmation_bar()?;
         candidates
             .iter()
-            .position(|candidate| candidate.confirmed_under(limit, required))
+            .enumerate()
+            .filter(|(_, candidate)| candidate.confirmed_under(limit, required))
+            .min_by_key(|(_, candidate)| candidate.state().live_best())
+            .map(|(slot, _)| slot)
     }
 
     /// Drop candidates whose best time is past the speed factor, the slowest first, keeping
@@ -828,6 +873,16 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    /// What `scheduler` concludes of `candidates`, the slots `confirmed` confirmed under the limit.
+    fn concluded(
+        mut scheduler: Scheduler<'static>,
+        candidates: Vec<CandidateTracker>,
+        confirmed: &[usize],
+    ) -> BatchOutcome {
+        scheduler.confirmed.extend_from_slice(confirmed);
+        scheduler.conclude_batch(candidates)
+    }
+
     fn schedule(speed_factor: f64) -> Scheduler<'static> {
         Scheduler::new(options(speed_factor), None, None)
     }
@@ -904,7 +959,7 @@ mod tests {
     fn a_short_circuit_decides_the_confirmed_candidate() {
         let candidates = vec![candidate(0, [40]), candidate(1, [50, 50, 50])];
 
-        let outcome = schedule(1.5).conclude_batch(candidates, Some(1));
+        let outcome = concluded(schedule(1.5), candidates, &[1]);
 
         assert_eq!(outcome.winner, Some(1));
     }
@@ -913,7 +968,29 @@ mod tests {
     fn a_short_circuit_names_the_confirmed_candidate() {
         let candidates = vec![candidate(0, [40]), candidate(1, [50, 50, 50])];
 
-        let outcome = schedule(1.5).conclude_batch(candidates, Some(1));
+        let outcome = concluded(schedule(1.5), candidates, &[1]);
+
+        assert_eq!(outcome.short_circuit.as_deref(), Some("k1"));
+    }
+
+    #[test]
+    fn groups_ended_alone_are_decided_by_their_fastest_confirmed_candidate() {
+        let candidates = vec![
+            candidate(0, [50, 50, 50]),
+            candidate(1, [30]),
+            candidate(2, [40, 40, 40]),
+        ];
+
+        let outcome = concluded(schedule(1.5), candidates, &[0, 2]);
+
+        assert_eq!(outcome.winner, Some(2));
+    }
+
+    #[test]
+    fn groups_ended_alone_name_their_winning_candidate() {
+        let candidates = vec![candidate(0, [50, 50, 50]), candidate(1, [40, 40, 40])];
+
+        let outcome = concluded(schedule(1.5), candidates, &[0, 1]);
 
         assert_eq!(outcome.short_circuit.as_deref(), Some("k1"));
     }
@@ -923,15 +1000,18 @@ mod tests {
         let mut prefetched = candidate(1, []);
         prefetched.skip();
 
-        let outcome =
-            schedule(1.5).conclude_batch(vec![candidate(0, [10, 10, 10]), prefetched], None);
+        let outcome = concluded(
+            schedule(1.5),
+            vec![candidate(0, [10, 10, 10]), prefetched],
+            &[],
+        );
 
         assert_eq!(outcome.unmeasured, vec![1]);
     }
 
     #[test]
     fn a_tracked_batch_reports_every_candidate_s_cost_in_order() {
-        let mut tracked = Scheduler::new(
+        let tracked = Scheduler::new(
             ScheduleOptions {
                 track_steps: true,
                 ..options(1.5)
@@ -942,7 +1022,7 @@ mod tests {
         let mut first = candidate(0, [10]);
         first.track_cost(Some(Duration::from_micros(3)));
 
-        let outcome = tracked.conclude_batch(vec![first, candidate(1, [20])], None);
+        let outcome = concluded(tracked, vec![first, candidate(1, [20])], &[]);
 
         assert_eq!(
             outcome.steps,
@@ -1053,6 +1133,44 @@ mod tests {
     }
 
     #[test]
+    fn short_circuit_picks_the_fastest_confirmed_candidate() {
+        let candidates = vec![
+            candidate(0, [180, 180]),
+            candidate(1, [120, 120]),
+            candidate(2, [150, 150]),
+        ];
+
+        assert_eq!(short_circuiting().short_circuit_hit(&candidates), Some(1));
+    }
+
+    #[test]
+    fn confirmable_orders_eligible_slots_fastest_first() {
+        let mut scheduler = short_circuiting();
+        let candidates = vec![
+            candidate(0, [180]),
+            candidate(1, [120]),
+            candidate(2, [120]),
+            candidate(3, [250]),
+        ];
+        let batch = Batch::unconditional(0..4);
+        let mut planner = FirstPassPlanner::new(
+            &batch,
+            CompileWindows {
+                first_count: 1,
+                later_count: 1,
+            },
+        );
+        while planner.plan_next().is_some() {}
+
+        scheduler.fill_confirmable(&candidates, &planner, Duration::from_micros(200));
+
+        let order: Vec<usize> = core::iter::from_fn(|| scheduler.confirmable.pop())
+            .map(|(_, Reverse(slot))| slot)
+            .collect();
+        assert_eq!(order, vec![1, 2, 0]);
+    }
+
+    #[test]
     fn an_eliminated_candidate_never_wins_on_its_shorter_sample_set() {
         // Elimination froze candidate 1 at three tight samples while candidate 0 kept sampling
         // and picked up spread, so candidate 1 scores better on the arithmetic alone. It was
@@ -1061,7 +1179,7 @@ mod tests {
         eliminated.eliminate();
         let survivor = candidate(0, [50, 900, 60, 800, 55]);
 
-        let outcome = schedule(1.5).conclude_batch(vec![survivor, eliminated], None);
+        let outcome = concluded(schedule(1.5), vec![survivor, eliminated], &[]);
 
         assert_eq!(outcome.winner, Some(0));
     }
@@ -1083,10 +1201,7 @@ mod tests {
             candidate(2, [70, 70, 70]),
         ];
 
-        assert_eq!(
-            schedule(1.5).conclude_batch(candidates, None).winner,
-            Some(1)
-        );
+        assert_eq!(concluded(schedule(1.5), candidates, &[]).winner, Some(1));
     }
 
     #[test]
@@ -1098,7 +1213,7 @@ mod tests {
             name: "k0".to_string(),
         });
 
-        let outcome = schedule(1.5).conclude_batch(vec![failed, candidate(1, [])], None);
+        let outcome = concluded(schedule(1.5), vec![failed, candidate(1, [])], &[]);
 
         assert_eq!(outcome.winner, None);
     }
