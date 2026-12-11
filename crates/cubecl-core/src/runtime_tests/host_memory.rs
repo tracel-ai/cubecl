@@ -8,15 +8,35 @@ use alloc::vec::Vec;
 use cubecl::prelude::*;
 use cubecl_common::bytes::Bytes;
 use cubecl_runtime::server::{Handle, IoError, ServerError};
-use cubecl_runtime::storage::HOST_MEMORY_ALIGNMENT_BYTES;
+use cubecl_runtime::storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostAtomicRange};
 use std::println;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
 
 const WORD_COUNT: usize = HOST_MEMORY_ALIGNMENT_BYTES / 4;
+
+/// Far more spins than the host's delay takes, so a kernel that never sees the store hits it.
+const SPIN_CAP: u32 = 1 << 21;
+const STORE_DELAY: Duration = Duration::from_millis(100);
 
 #[cube(launch_unchecked)]
 pub fn kernel_copy_words(input: &[u32], output: &mut [u32]) {
     if ABSOLUTE_POS < output.len() {
         output[ABSOLUTE_POS] = input[ABSOLUTE_POS];
+    }
+}
+
+#[cube(launch_unchecked)]
+pub fn kernel_spin_on_word(flag: &[Atomic<u32>], spins: &mut [u32], cap: u32) {
+    if ABSOLUTE_POS == 0 {
+        let mut count = 0u32;
+        let mut seen = flag[0].load_at(SyncScope::System);
+        while seen == 0u32 && count < cap {
+            count += 1u32;
+            seen = flag[0].load_at(SyncScope::System);
+        }
+        spins[0] = count;
     }
 }
 
@@ -316,6 +336,139 @@ pub fn test_import_without_feature_is_refused(client: Client) {
     )));
 }
 
+fn atomic_words() -> HostAtomicRange {
+    HostAtomicRange::zeroed(WORD_COUNT)
+}
+
+fn spin(client: &Client, flag: &Handle, spins: &Handle) {
+    unsafe {
+        kernel_spin_on_word::launch_unchecked(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            BufferArg::from_raw_parts(flag.clone(), WORD_COUNT),
+            BufferArg::from_raw_parts(spins.clone(), 1),
+            SPIN_CAP,
+        )
+    };
+}
+
+fn spins_of(client: &Client, spins: Handle) -> u32 {
+    words(&client.read_one_unchecked(spins))[0]
+}
+
+/// A host thread that stores 1 to the first word once the kernel has had time to start spinning.
+fn store_after_delay(range: &HostAtomicRange) -> thread::JoinHandle<()> {
+    let range = range.clone();
+    thread::spawn(move || {
+        thread::sleep(STORE_DELAY);
+        range.words()[0].store(1, Ordering::Relaxed);
+    })
+}
+
+/// A kernel spinning on a word of an imported atomic range sees the host's store while it runs.
+pub fn test_kernel_sees_host_store_to_atomic_range(client: Client) {
+    if skips(&client) {
+        return;
+    }
+    let range = atomic_words();
+    let flag = client.import_host_atomic_range(&range).unwrap();
+    let spins = client.empty(4);
+
+    // Compiles the kernel first, so that it spins before the store and not behind its compilation.
+    range.words()[0].store(1, Ordering::Relaxed);
+    spin(&client, &flag, &spins);
+    assert_eq!(spins_of(&client, spins.clone()), 0);
+
+    range.words()[0].store(0, Ordering::Relaxed);
+    let storer = store_after_delay(&range);
+    spin(&client, &flag, &spins);
+    let count = spins_of(&client, spins);
+    storer.join().unwrap();
+    assert!(
+        count < SPIN_CAP,
+        "the kernel should see the host's store, spun {count}"
+    );
+}
+
+/// A recorded graph spinning on a word of an imported atomic range sees a store the host makes
+/// after each replay starts.
+pub fn test_graph_sees_host_store_to_atomic_range(client: Client) {
+    if skips(&client) {
+        return;
+    }
+    let range = atomic_words();
+    let flag = client.import_host_atomic_range(&range).unwrap();
+    let spins = client.empty(4);
+
+    // A planning run of the capture that executes would end at once.
+    range.words()[0].store(1, Ordering::Relaxed);
+    let (graph, ()) = client
+        .capture(|| spin(&client, &flag, &spins))
+        .expect("the spin should record");
+
+    for _ in 0..2 {
+        range.words()[0].store(0, Ordering::Relaxed);
+        let storer = store_after_delay(&range);
+        unsafe { graph.replay() }.expect("a replay should enqueue");
+        let count = spins_of(&client, spins.clone());
+        storer.join().unwrap();
+        assert!(
+            count < SPIN_CAP,
+            "the replay should see the host's store, spun {count}"
+        );
+    }
+}
+
+/// An atomic range is imported whole, from an address aligned to the page the runtime pins at.
+pub fn test_atomic_range_is_page_aligned(client: Client) {
+    if skips(&client) {
+        return;
+    }
+    let range = HostAtomicRange::zeroed(WORD_COUNT + 1);
+    assert!((range.as_ptr() as usize).is_multiple_of(HOST_MEMORY_ALIGNMENT_BYTES));
+    assert_eq!(range.size_bytes(), 2 * HOST_MEMORY_ALIGNMENT_BYTES);
+    let handle = client.import_host_atomic_range(&range).unwrap();
+    assert!(!handle.can_mut());
+}
+
+/// A write to an imported atomic range fails its handle without reaching the host.
+pub fn test_write_to_atomic_range_fails(client: Client) {
+    if skips(&client) {
+        return;
+    }
+    let range = atomic_words();
+    let handle = client.import_host_atomic_range(&range).unwrap();
+    client.write(
+        &handle,
+        Bytes::from_bytes_vec(vec![0xff; HOST_MEMORY_ALIGNMENT_BYTES]),
+    );
+    assert!(client.read_one(handle).is_err());
+    assert_eq!(range.words()[0].load(Ordering::Relaxed), 0);
+}
+
+/// A kernel given an imported atomic range as its output fails the handle without reaching the
+/// host.
+pub fn test_kernel_output_to_atomic_range_fails(client: Client) {
+    if skips(&client) {
+        return;
+    }
+    let range = atomic_words();
+    let output = client.import_host_atomic_range(&range).unwrap();
+    copy(&client, client.empty(WORD_COUNT * 4), output.clone());
+    assert!(client.read_one(output).is_err());
+    assert_eq!(range.words()[0].load(Ordering::Relaxed), 0);
+}
+
+/// A device lacking the Feature refuses an import of an atomic range.
+pub fn test_atomic_import_without_feature_is_refused(client: Client) {
+    if client.features().host_memory_import {
+        println!("Host memory import supported, skipping");
+        return;
+    }
+    assert!(refused(&client.import_host_atomic_range(&atomic_words())));
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_host_memory {
@@ -381,6 +534,36 @@ macro_rules! testgen_host_memory {
             fn test_import_without_feature_is_refused() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::host_memory::test_import_without_feature_is_refused(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_kernel_sees_host_store_to_atomic_range() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::host_memory::test_kernel_sees_host_store_to_atomic_range(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_atomic_range_is_page_aligned() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::host_memory::test_atomic_range_is_page_aligned(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_write_to_atomic_range_fails() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::host_memory::test_write_to_atomic_range_fails(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_kernel_output_to_atomic_range_fails() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::host_memory::test_kernel_output_to_atomic_range_fails(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_atomic_import_without_feature_is_refused() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::host_memory::test_atomic_import_without_feature_is_refused(client);
             }
         }
     };

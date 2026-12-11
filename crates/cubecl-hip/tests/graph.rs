@@ -665,3 +665,11 @@ fn hip_graph_records_over_a_pending_import_release() {
     let out = client.read_one(output).unwrap();
     assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
 }
+
+/// See [`cubecl_core::runtime_tests::host_memory::test_graph_sees_host_store_to_atomic_range`].
+#[test]
+fn hip_graph_sees_host_store_to_imported_atomic_range() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = HipRuntime::client(&Default::default());
+    cubecl_core::runtime_tests::host_memory::test_graph_sees_host_store_to_atomic_range(client);
+}
