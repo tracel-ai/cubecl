@@ -283,6 +283,14 @@ mod tests {
         assert_eq!(driver.unpins.get(), 1);
     }
 
+    /// The bytes a range import holds, whose count shows who still holds them.
+    fn bytes_of(host: &HostImport) -> &Arc<Bytes> {
+        let HostImport::Range(range) = host else {
+            panic!("the fake imports a host range");
+        };
+        range.memory()
+    }
+
     #[test]
     fn a_release_waits_for_the_stream() {
         let (driver, mut first, _) = devices();
@@ -290,10 +298,10 @@ mod tests {
         let handle = first.import(&host).unwrap();
         driver.done.set(Some(Ok(false)));
         first.release_after_stream(&[handle.id]);
-        assert_eq!(Arc::strong_count(host.memory()), 2);
+        assert_eq!(Arc::strong_count(bytes_of(&host)), 2);
         driver.done.set(Some(Ok(true)));
         first.release_after_stream(&[]);
-        assert_eq!(Arc::strong_count(host.memory()), 1);
+        assert_eq!(Arc::strong_count(bytes_of(&host)), 1);
         assert_eq!(driver.unpins.get(), 1);
     }
 
@@ -338,7 +346,7 @@ mod tests {
         driver.done.set(Some(Err(DriverError::new("query", 1))));
         first.release_after_stream(&[handle.id]);
         assert_eq!(driver.unpins.get(), 0);
-        assert_eq!(Arc::strong_count(host.memory()), 2);
+        assert_eq!(Arc::strong_count(bytes_of(&host)), 2);
     }
 
     #[test]
@@ -351,7 +359,7 @@ mod tests {
             .set(Some(Err(DriverError::poisoned("query", 1))));
         first.release_after_stream(&[handle.id]);
         assert_eq!(driver.unpins.get(), 1);
-        assert_eq!(Arc::strong_count(host.memory()), 1);
+        assert_eq!(Arc::strong_count(bytes_of(&host)), 1);
     }
 
     #[test]
@@ -361,7 +369,7 @@ mod tests {
         let handle = first.import(&host).unwrap();
         driver.refuse_unpin.set(true);
         first.release_after_stream(&[handle.id]);
-        assert_eq!(Arc::strong_count(host.memory()), 2);
+        assert_eq!(Arc::strong_count(bytes_of(&host)), 2);
     }
 
     #[test]
@@ -382,6 +390,6 @@ mod tests {
         first.import(&host).unwrap();
         drop(first);
         assert_eq!(driver.unpins.get(), 1);
-        assert_eq!(Arc::strong_count(host.memory()), 1);
+        assert_eq!(Arc::strong_count(bytes_of(&host)), 1);
     }
 }
