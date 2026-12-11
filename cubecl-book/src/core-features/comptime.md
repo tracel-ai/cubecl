@@ -30,18 +30,20 @@ fn sum<F: Float>(input: &[F], output: &mut [F], #[comptime] end: Option<u32>) {
 Note that if you provide a variable `end` that can't be determined at compile time, a panic will
 arise when trying to execute that kernel.
 
-## Keeping Work Inside a Branch
+## Hinting at Uniform Control Flow
 
 At a divergent branch, the optimizer may hoist work out of the branches so it runs once for every
 unit instead of once on each path. When each branch reads different memory, such as one input out of
-many, that turns one read into a read per branch. Mark the `if` with `no_speculate` to stop this
-speculation at that branch. `for`, `while` and `loop` take the same attribute for their loop
-condition. It only affects this speculative hoisting, and does nothing on a loop that is unrolled.
+many, that turns one read into a read per branch. Use `#[likely_uniform]` when units in a plane
+are likely to take the same path. The optimizer treats that branch as uniform for speculative
+code motion, so it does not speculate across the branch. The hint does not require the condition
+to be uniform for correctness. It also applies to `for`, `while`, and `loop` conditions and has no
+effect on an unrolled loop.
 
 ```rust
 #[cube]
 fn select<F: Float>(lhs: &Tensor<F>, rhs: &Tensor<F>, pos: usize, take_lhs: bool) -> F {
-    #[no_speculate]
+    #[likely_uniform]
     if take_lhs { lhs[pos % lhs.len()] } else { rhs[pos % rhs.len()] }
 }
 ```

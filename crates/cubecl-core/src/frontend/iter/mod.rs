@@ -54,13 +54,13 @@ macro_rules! impl_iterable_indexed {
                 $crate::frontend::iter::expand_indexed(self, scope, false, body);
             }
 
-            fn expand_with_no_speculate(
+            fn expand_with_likely_uniform(
                 self,
                 scope: &$crate::ir::Scope,
-                no_speculate: bool,
+                likely_uniform: bool,
                 body: &mut dyn FnMut(&$crate::ir::Scope, Self::Item),
             ) {
-                $crate::frontend::iter::expand_indexed(self, scope, no_speculate, body);
+                $crate::frontend::iter::expand_indexed(self, scope, likely_uniform, body);
             }
 
             fn expand_unroll(

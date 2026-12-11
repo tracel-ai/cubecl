@@ -4,7 +4,7 @@ use cubecl_ir::{
     dialect::{
         OperationPtrExt,
         branch::{
-            ConditionOp, IfOp, NO_SPECULATE_ATTR, RangeLoopOp, SwitchOp, UnreachableOp, WhileOp,
+            ConditionOp, IfOp, LIKELY_UNIFORM_ATTR, RangeLoopOp, SwitchOp, UnreachableOp, WhileOp,
         },
         general::BoolAndOp,
     },
@@ -59,13 +59,13 @@ pub trait Iterable: Sized {
     /// expands once per iterable instead of once per loop body. See
     /// [`for_expand`].
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, Self::Item));
-    /// [`Iterable::expand`] for a loop marked `#[no_speculate]`. An iterable that expands to a
+    /// [`Iterable::expand`] for a loop marked `#[likely_uniform]`. An iterable that expands to a
     /// runtime loop marks the loops it creates, but not the loops in `body`. By default the marker
     /// is ignored.
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        _no_speculate: bool,
+        _likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, Self::Item),
     ) {
         self.expand(scope, body);
@@ -99,37 +99,37 @@ pub fn for_expand<I: Iterable>(
     unroll: bool,
     body: impl FnMut(&Scope, I::Item),
 ) {
-    for_expand_with_no_speculate(scope, range, unroll, false, body);
+    for_expand_with_likely_uniform(scope, range, unroll, false, body);
 }
 
-/// [`for_expand`] for a loop marked `#[no_speculate]`, which keeps speculative code motion from
+/// [`for_expand`] for a loop marked `#[likely_uniform]`, which keeps speculative code motion from
 /// hoisting work out of the loop. Has no effect when the loop is unrolled.
-pub fn for_expand_with_no_speculate<I: Iterable>(
+pub fn for_expand_with_likely_uniform<I: Iterable>(
     scope: &Scope,
     range: I,
     unroll: bool,
-    no_speculate: bool,
+    likely_uniform: bool,
     mut body: impl FnMut(&Scope, I::Item),
 ) {
-    for_expand_dyn(scope, range, unroll, no_speculate, &mut body);
+    for_expand_dyn(scope, range, unroll, likely_uniform, &mut body);
 }
 
 fn for_expand_dyn<I: Iterable>(
     scope: &Scope,
     range: I,
     unroll: bool,
-    no_speculate: bool,
+    likely_uniform: bool,
     body: &mut dyn FnMut(&Scope, I::Item),
 ) {
     if unroll || range.const_len() == Some(1) {
         range.expand_unroll(scope, body);
     } else {
-        range.expand_with_no_speculate(scope, no_speculate, body);
+        range.expand_with_likely_uniform(scope, likely_uniform, body);
     }
 }
 
-fn set_no_speculate(scope: &Scope, op: Ptr<Operation>) {
-    op.set_attr(scope.ctx(), &NO_SPECULATE_ATTR, UnitAttr::new());
+fn set_likely_uniform(scope: &Scope, op: Ptr<Operation>) {
+    op.set_attr(scope.ctx(), &LIKELY_UNIFORM_ATTR, UnitAttr::new());
 }
 
 /// Expand an `if` without an `else`.
@@ -141,11 +141,11 @@ fn set_no_speculate(scope: &Scope, op: Ptr<Operation>) {
 pub fn if_expand(
     scope: &Scope,
     condition: NativeExpand<bool>,
-    no_speculate: bool,
+    likely_uniform: bool,
     block: impl FnOnce(&Scope),
 ) {
     let mut block = Some(block);
-    if_expand_dyn(scope, condition, no_speculate, &mut |scope| {
+    if_expand_dyn(scope, condition, likely_uniform, &mut |scope| {
         call_once(&mut block, scope)
     });
 }
@@ -154,7 +154,7 @@ pub fn if_expand(
 fn if_expand_dyn(
     scope: &Scope,
     condition: NativeExpand<bool>,
-    no_speculate: bool,
+    likely_uniform: bool,
     block: &mut dyn FnMut(&Scope),
 ) {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
@@ -166,7 +166,7 @@ fn if_expand_dyn(
         }
         None => {
             let cond = condition.read_value(scope);
-            let if_op = new_if_op(scope, cond, no_speculate);
+            let if_op = new_if_op(scope, cond, likely_uniform);
 
             let then_block = if_op.then_block(scope.ctx());
             let then_child = scope.branch_child(OpInserter::new_at_block_start(then_block));
@@ -183,10 +183,10 @@ fn if_expand_dyn(
     }
 }
 
-fn new_if_op(scope: &Scope, condition: Value, no_speculate: bool) -> IfOp {
+fn new_if_op(scope: &Scope, condition: Value, likely_uniform: bool) -> IfOp {
     let op = IfOp::new(scope.ctx_mut(), condition);
-    if no_speculate {
-        set_no_speculate(scope, op.get_operation());
+    if likely_uniform {
+        set_likely_uniform(scope, op.get_operation());
     }
     op
 }
@@ -196,11 +196,11 @@ pub(crate) fn new_range_loop(
     start: Value,
     end: Value,
     step: Value,
-    no_speculate: bool,
+    likely_uniform: bool,
 ) -> RangeLoopOp {
     let op = RangeLoopOp::new(scope.ctx_mut(), start, end, step);
-    if no_speculate {
-        set_no_speculate(scope, op.get_operation());
+    if likely_uniform {
+        set_likely_uniform(scope, op.get_operation());
     }
     op
 }
@@ -250,11 +250,11 @@ impl IfElseExpand {
 pub fn if_else_expand(
     scope: &Scope,
     condition: NativeExpand<bool>,
-    no_speculate: bool,
+    likely_uniform: bool,
     then_block: impl FnOnce(&Scope),
 ) -> IfElseExpand {
     let mut then_block = Some(then_block);
-    if_else_expand_dyn(scope, condition, no_speculate, &mut |scope| {
+    if_else_expand_dyn(scope, condition, likely_uniform, &mut |scope| {
         call_once(&mut then_block, scope)
     })
 }
@@ -263,7 +263,7 @@ pub fn if_else_expand(
 fn if_else_expand_dyn(
     scope: &Scope,
     condition: NativeExpand<bool>,
-    no_speculate: bool,
+    likely_uniform: bool,
     then_block: &mut dyn FnMut(&Scope),
 ) -> IfElseExpand {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
@@ -275,7 +275,7 @@ fn if_else_expand_dyn(
         Some(false) => IfElseExpand::ComptimeElse,
         None => {
             let cond = condition.read_value(scope);
-            let if_op = new_if_op(scope, cond, no_speculate);
+            let if_op = new_if_op(scope, cond, likely_uniform);
             let if_block = if_op.then_block(scope.ctx());
             let then_child = scope.branch_child(OpInserter::new_at_block_start(if_block));
             then_block(&then_child);
@@ -344,13 +344,13 @@ pub fn if_else_expr_expand<C: RuntimeAssign>(
     condition: NativeExpand<bool>,
     then_block: impl FnOnce(&Scope) -> C,
 ) -> IfElseExprExpand<C::Expand> {
-    if_else_expr_expand_with_no_speculate(scope, condition, false, then_block)
+    if_else_expr_expand_with_likely_uniform(scope, condition, false, then_block)
 }
 
-pub fn if_else_expr_expand_with_no_speculate<C: RuntimeAssign>(
+pub fn if_else_expr_expand_with_likely_uniform<C: RuntimeAssign>(
     scope: &Scope,
     condition: NativeExpand<bool>,
-    no_speculate: bool,
+    likely_uniform: bool,
     then_block: impl FnOnce(&Scope) -> C,
 ) -> IfElseExprExpand<C::Expand> {
     let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
@@ -362,7 +362,7 @@ pub fn if_else_expr_expand_with_no_speculate<C: RuntimeAssign>(
         Some(false) => IfElseExprExpand::ComptimeElse,
         None => {
             let cond = condition.read_value(scope);
-            let if_op = new_if_op(scope, cond, no_speculate);
+            let if_op = new_if_op(scope, cond, likely_uniform);
             let then_body = if_op.then_block(scope.ctx());
             let then_child = scope.branch_child(OpInserter::new_at_block_start(then_body));
             let ret = then_block(&then_child);
@@ -942,19 +942,19 @@ pub struct WhileBuilder {
 
 impl WhileBuilder {
     pub fn new(scope: &Scope, cond: impl FnMut(&Scope) -> NativeExpand<bool>) -> Self {
-        Self::new_with_no_speculate(scope, false, cond)
+        Self::new_with_likely_uniform(scope, false, cond)
     }
 
-    /// [`WhileBuilder::new`] for a loop marked `#[no_speculate]`, which keeps speculative code
+    /// [`WhileBuilder::new`] for a loop marked `#[likely_uniform]`, which keeps speculative code
     /// motion from hoisting work out of the loop.
-    pub fn new_with_no_speculate(
+    pub fn new_with_likely_uniform(
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         mut cond: impl FnMut(&Scope) -> NativeExpand<bool>,
     ) -> Self {
         let while_op = WhileOp::new(scope.ctx_mut());
-        if no_speculate {
-            set_no_speculate(scope, while_op.get_operation());
+        if likely_uniform {
+            set_likely_uniform(scope, while_op.get_operation());
         }
         let cond_scope = scope.branch_child(OpInserter::new_at_block_start(
             while_op.before_block(scope.ctx()),
@@ -1021,9 +1021,9 @@ pub(crate) fn register_range_loop<I: Int>(scope: &Scope, for_op: &RangeLoopOp, b
         may_continue,
         ..
     } = body.expand_state().clone();
-    let no_speculate = for_op
+    let likely_uniform = for_op
         .get_operation()
-        .get_attr::<UnitAttr>(ctx, &NO_SPECULATE_ATTR)
+        .get_attr::<UnitAttr>(ctx, &LIKELY_UNIFORM_ATTR)
         .is_some();
     if !may_break && !may_return && !may_terminate {
         body.terminate_yield();
@@ -1097,22 +1097,26 @@ pub(crate) fn register_range_loop<I: Int>(scope: &Scope, for_op: &RangeLoopOp, b
     Region::move_to_op(for_op.get_region(ctx), while_op.get_operation(), ctx);
     rewriter.erase_operation(ctx, for_op.get_operation());
 
-    if no_speculate {
-        set_no_speculate(scope, while_op.get_operation());
+    if likely_uniform {
+        set_likely_uniform(scope, while_op.get_operation());
     }
     scope.register(&while_op);
 }
 
 // Don't make this `FnOnce`, it must be executable multiple times
 pub fn loop_expand(scope: &Scope, block: impl FnMut(&Scope)) {
-    loop_expand_with_no_speculate(scope, false, block);
+    loop_expand_with_likely_uniform(scope, false, block);
 }
 
-/// [`loop_expand`] for a loop marked `#[no_speculate]`, which keeps speculative code motion from
+/// [`loop_expand`] for a loop marked `#[likely_uniform]`, which keeps speculative code motion from
 /// hoisting work out of the loop.
 // Don't make this `FnOnce`, it must be executable multiple times
-pub fn loop_expand_with_no_speculate(scope: &Scope, no_speculate: bool, block: impl FnMut(&Scope)) {
-    WhileBuilder::new_with_no_speculate(scope, no_speculate, |scope| {
+pub fn loop_expand_with_likely_uniform(
+    scope: &Scope,
+    likely_uniform: bool,
+    block: impl FnMut(&Scope),
+) {
+    WhileBuilder::new_with_likely_uniform(scope, likely_uniform, |scope| {
         true.__expand_runtime_method(scope)
     })
     .with_body(scope, block);

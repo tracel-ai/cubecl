@@ -677,20 +677,20 @@ impl<E: CubePrimitive> Iterable for SliceExpand<E> {
     type Item = E::ExpandType;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, Self::Item)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, Self::Item),
     ) {
         let start = scope.const_usize(0);
         let end = self.__extract_length(scope).value(scope);
         let step = scope.const_usize(1);
 
-        let range_loop = new_range_loop(scope, start, end, step, no_speculate);
+        let range_loop = new_range_loop(scope, start, end, step, likely_uniform);
         let i = range_loop.iter_var(scope.ctx());
         let loop_body = range_loop.loop_body(scope.ctx());
 
@@ -716,20 +716,20 @@ impl<'a, E: CubePrimitive> Iterable for &'a SliceExpand<E> {
     type Item = &'a E::ExpandType;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, Self::Item)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, Self::Item),
     ) {
         let start = scope.const_usize(0);
         let end = self.__extract_length(scope).value(scope);
         let step = scope.const_usize(1);
 
-        let range_loop = new_range_loop(scope, start, end, step, no_speculate);
+        let range_loop = new_range_loop(scope, start, end, step, likely_uniform);
         let i = range_loop.iter_var(scope.ctx());
         let loop_body = range_loop.loop_body(scope.ctx());
 
@@ -753,20 +753,20 @@ impl<'a, E: CubePrimitive> Iterable for &'a mut SliceExpand<E> {
     type Item = &'a mut E::ExpandType;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, Self::Item)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, Self::Item),
     ) {
         let start = scope.const_usize(0);
         let end = self.__extract_length(scope).value(scope);
         let step = scope.const_usize(1);
 
-        let range_loop = new_range_loop(scope, start, end, step, no_speculate);
+        let range_loop = new_range_loop(scope, start, end, step, likely_uniform);
         let i = range_loop.iter_var(scope.ctx());
         let loop_body = range_loop.loop_body(scope.ctx());
 

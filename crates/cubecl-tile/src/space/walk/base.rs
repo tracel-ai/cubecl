@@ -629,19 +629,19 @@ impl Iterable for WalkExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, RegionExpand),
     ) {
         match self.expansion() {
             WalkExpansion::Bounded { sure, most } => self.expand_bounded(scope, body, sure, most),
-            WalkExpansion::Strided => self.expand_strided(scope, body, no_speculate),
-            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll, no_speculate),
+            WalkExpansion::Strided => self.expand_strided(scope, body, likely_uniform),
+            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll, likely_uniform),
         }
     }
 
@@ -833,11 +833,11 @@ impl WalkExpand {
         &self,
         scope: &Scope,
         body: &mut dyn FnMut(&Scope, RegionExpand),
-        no_speculate: bool,
+        likely_uniform: bool,
     ) {
         let (first, lines, units) = self.__expand_stride_method(scope);
         let tiles = range_stepped::expand(scope, first, lines, units);
-        tiles.expand_with_no_speculate(scope, no_speculate, &mut |scope, tile| {
+        tiles.expand_with_likely_uniform(scope, likely_uniform, &mut |scope, tile| {
             body(scope, self.__expand_region_at_tile_method(scope, tile))
         });
     }
@@ -848,7 +848,7 @@ impl WalkExpand {
         scope: &Scope,
         body: &mut dyn FnMut(&Scope, RegionExpand),
         unroll: bool,
-        no_speculate: bool,
+        likely_uniform: bool,
     ) {
         let start = 0usize.into_expand(scope);
         let total = self.__expand_total_method(scope);
@@ -857,7 +857,7 @@ impl WalkExpand {
         if unroll {
             range.expand_unroll(scope, &mut each)
         } else {
-            range.expand_with_no_speculate(scope, no_speculate, &mut each)
+            range.expand_with_likely_uniform(scope, likely_uniform, &mut each)
         }
     }
 }

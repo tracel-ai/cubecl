@@ -14,17 +14,17 @@ where
     type Item = T;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, T)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, T),
     ) {
         self.iter
-            .expand_with_no_speculate(scope, no_speculate, &mut |scope, item| {
+            .expand_with_likely_uniform(scope, likely_uniform, &mut |scope, item| {
                 let value = item.__expand_deref_method(scope);
                 body(scope, value);
             });

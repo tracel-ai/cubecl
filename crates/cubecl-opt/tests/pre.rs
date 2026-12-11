@@ -855,7 +855,7 @@ fn pre_divergent_branch_requires_speculative_mode() -> Result<()> {
 }
 
 #[test]
-fn pre_no_speculate_branch_keeps_shape_conditional() -> Result<()> {
+fn pre_likely_uniform_branch_keeps_shape_conditional() -> Result<()> {
     let input = r#"
     builtin.module @module {
       ^module_block():
@@ -881,7 +881,7 @@ fn pre_no_speculate_branch_keeps_shape_conditional() -> Result<()> {
         let root = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect_ok(ctx);
         let branch = find_single_op(ctx, root, "scf.if");
         if marked {
-            branch.set_attr(ctx, &ident!("no_speculate"), UnitAttr::new());
+            branch.set_attr(ctx, &ident!("likely_uniform"), UnitAttr::new());
         }
 
         verify_operation(root, ctx)?;
@@ -904,7 +904,7 @@ fn pre_no_speculate_branch_keeps_shape_conditional() -> Result<()> {
 }
 
 #[test]
-fn pre_no_speculate_for_keeps_work_in_loop() -> Result<()> {
+fn pre_likely_uniform_for_keeps_work_in_loop() -> Result<()> {
     let input = pre_loop_motion_input(true);
 
     for marked in [false, true] {
@@ -914,7 +914,7 @@ fn pre_no_speculate_for_keeps_work_in_loop() -> Result<()> {
         if marked {
             find_single_op(ctx, root, "scf.for").set_attr(
                 ctx,
-                &ident!("no_speculate"),
+                &ident!("likely_uniform"),
                 UnitAttr::new(),
             );
         }
@@ -939,7 +939,7 @@ fn pre_no_speculate_for_keeps_work_in_loop() -> Result<()> {
 }
 
 #[test]
-fn branch_to_scf_preserves_no_speculate() -> Result<()> {
+fn branch_to_scf_preserves_likely_uniform() -> Result<()> {
     let input = r#"
     builtin.module @module {
       ^module_block():
@@ -972,7 +972,7 @@ fn branch_to_scf_preserves_no_speculate() -> Result<()> {
     "#;
     let ctx = &mut Context::new();
     let root = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect_ok(ctx);
-    let marker = ident!("no_speculate");
+    let marker = ident!("likely_uniform");
     for name in ["branch.if", "branch.range_loop", "branch.while"] {
         find_single_op(ctx, root, name).set_attr(ctx, &marker, UnitAttr::new());
     }

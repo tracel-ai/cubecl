@@ -35,15 +35,15 @@ fn pick_below(tile: u32, tiles: u32, #[comptime] reversed: bool) -> u32 {
 }
 
 #[cube]
-fn pick_below_no_speculate(tile: u32, tiles: u32) -> u32 {
-    #[no_speculate]
+fn pick_below_likely_uniform(tile: u32, tiles: u32) -> u32 {
+    #[likely_uniform]
     if tile < tiles { tile } else { tiles }
 }
 
 #[test]
-fn no_speculate_if_marks_branch_op() {
+fn likely_uniform_if_marks_branch_op() {
     expand_counting(|scope, tile, tiles| {
-        pick_below_no_speculate::expand(scope, tile, tiles);
+        pick_below_likely_uniform::expand(scope, tile, tiles);
         let ctx = scope.ctx();
         let block = scope.state().entry_func.get_entry_block(ctx);
         let branch = block
@@ -53,16 +53,16 @@ fn no_speculate_if_marks_branch_op() {
             .unwrap();
         assert!(
             branch
-                .get_attr::<UnitAttr>(ctx, &ident!("no_speculate"))
+                .get_attr::<UnitAttr>(ctx, &ident!("likely_uniform"))
                 .is_some()
         );
     });
 }
 
 #[cube]
-fn sum_range_no_speculate(tile: u32, tiles: u32) -> u32 {
+fn sum_range_likely_uniform(tile: u32, tiles: u32) -> u32 {
     let mut sum = 0u32;
-    #[no_speculate]
+    #[likely_uniform]
     for i in tile..tiles {
         for j in 0..i {
             sum += j;
@@ -72,9 +72,9 @@ fn sum_range_no_speculate(tile: u32, tiles: u32) -> u32 {
 }
 
 #[cube]
-fn sum_range_until_no_speculate(tile: u32, tiles: u32) -> u32 {
+fn sum_range_until_likely_uniform(tile: u32, tiles: u32) -> u32 {
     let mut sum = 0u32;
-    #[no_speculate]
+    #[likely_uniform]
     for i in tile..tiles {
         if sum > tiles {
             break;
@@ -85,9 +85,9 @@ fn sum_range_until_no_speculate(tile: u32, tiles: u32) -> u32 {
 }
 
 #[cube]
-fn count_while_no_speculate(tile: u32, tiles: u32) -> u32 {
+fn count_while_likely_uniform(tile: u32, tiles: u32) -> u32 {
     let mut i = tile;
-    #[no_speculate]
+    #[likely_uniform]
     while i < tiles {
         i += 1;
     }
@@ -95,9 +95,9 @@ fn count_while_no_speculate(tile: u32, tiles: u32) -> u32 {
 }
 
 #[cube]
-fn count_loop_no_speculate(tile: u32, tiles: u32) -> u32 {
+fn count_loop_likely_uniform(tile: u32, tiles: u32) -> u32 {
     let mut i = tile;
-    #[no_speculate]
+    #[likely_uniform]
     loop {
         if i >= tiles {
             break;
@@ -108,9 +108,9 @@ fn count_loop_no_speculate(tile: u32, tiles: u32) -> u32 {
 }
 
 #[cube]
-fn sum_range_return_no_speculate(tile: u32, tiles: u32) -> u32 {
+fn sum_range_return_likely_uniform(tile: u32, tiles: u32) -> u32 {
     let mut sum = 0u32;
-    #[no_speculate]
+    #[likely_uniform]
     for i in tile..tiles {
         if sum > tiles {
             return i;
@@ -121,9 +121,9 @@ fn sum_range_return_no_speculate(tile: u32, tiles: u32) -> u32 {
 }
 
 #[cube]
-fn sum_range_terminate_no_speculate(tile: u32, tiles: u32) {
+fn sum_range_terminate_likely_uniform(tile: u32, tiles: u32) {
     let mut sum = 0u32;
-    #[no_speculate]
+    #[likely_uniform]
     for i in tile..tiles {
         if sum > tiles {
             terminate!();
@@ -133,9 +133,9 @@ fn sum_range_terminate_no_speculate(tile: u32, tiles: u32) {
 }
 
 #[cube]
-fn sum_stepped_no_speculate(tile: u32, tiles: u32) -> u32 {
+fn sum_stepped_likely_uniform(tile: u32, tiles: u32) -> u32 {
     let mut sum = 0u32;
-    #[no_speculate]
+    #[likely_uniform]
     for i in range_stepped(tile, tiles, 2u32) {
         sum += i;
     }
@@ -143,12 +143,12 @@ fn sum_stepped_no_speculate(tile: u32, tiles: u32) -> u32 {
 }
 
 #[cube]
-fn sum_sequence_no_speculate(tile: u32, tiles: u32) -> u32 {
+fn sum_sequence_likely_uniform(tile: u32, tiles: u32) -> u32 {
     let mut items = Sequence::<u32>::new();
     items.push(tile);
     items.push(tiles);
     let mut sum = 0u32;
-    #[no_speculate]
+    #[likely_uniform]
     for item in items {
         for i in 0..item {
             sum += i;
@@ -187,17 +187,17 @@ fn entry_op<T: Op>(scope: &Scope) -> Ptr<Operation> {
     op
 }
 
-fn is_no_speculate(scope: &Scope, op: Ptr<Operation>) -> bool {
-    op.get_attr::<UnitAttr>(scope.ctx(), &ident!("no_speculate"))
+fn is_likely_uniform(scope: &Scope, op: Ptr<Operation>) -> bool {
+    op.get_attr::<UnitAttr>(scope.ctx(), &ident!("likely_uniform"))
         .is_some()
 }
 
 #[test]
-fn no_speculate_for_marks_only_its_loop() {
+fn likely_uniform_for_marks_only_its_loop() {
     expand_counting(|scope, tile, tiles| {
-        sum_range_no_speculate::expand(scope, tile, tiles);
+        sum_range_likely_uniform::expand(scope, tile, tiles);
         let outer = entry_op::<RangeLoopOp>(scope);
-        assert!(is_no_speculate(scope, outer));
+        assert!(is_likely_uniform(scope, outer));
 
         let ctx = scope.ctx();
         let body = outer
@@ -211,63 +211,63 @@ fn no_speculate_for_marks_only_its_loop() {
             .iter(ctx)
             .find(|op| op.is_op::<RangeLoopOp>(ctx))
             .unwrap();
-        assert!(!is_no_speculate(scope, inner));
+        assert!(!is_likely_uniform(scope, inner));
     });
 }
 
 #[test]
-fn no_speculate_for_with_break_marks_its_while_loop() {
+fn likely_uniform_for_with_break_marks_its_while_loop() {
     expand_counting(|scope, tile, tiles| {
-        sum_range_until_no_speculate::expand(scope, tile, tiles);
-        assert!(is_no_speculate(scope, entry_op::<WhileOp>(scope)));
+        sum_range_until_likely_uniform::expand(scope, tile, tiles);
+        assert!(is_likely_uniform(scope, entry_op::<WhileOp>(scope)));
     });
 }
 
 #[test]
-fn no_speculate_while_marks_loop() {
+fn likely_uniform_while_marks_loop() {
     expand_counting(|scope, tile, tiles| {
-        count_while_no_speculate::expand(scope, tile, tiles);
-        assert!(is_no_speculate(scope, entry_op::<WhileOp>(scope)));
+        count_while_likely_uniform::expand(scope, tile, tiles);
+        assert!(is_likely_uniform(scope, entry_op::<WhileOp>(scope)));
     });
 }
 
 #[test]
-fn no_speculate_loop_marks_loop() {
+fn likely_uniform_loop_marks_loop() {
     expand_counting(|scope, tile, tiles| {
-        count_loop_no_speculate::expand(scope, tile, tiles);
+        count_loop_likely_uniform::expand(scope, tile, tiles);
         let op = entry_op::<WhileOp>(scope);
-        assert!(is_no_speculate(scope, op));
+        assert!(is_likely_uniform(scope, op));
     });
 }
 
 #[test]
-fn no_speculate_for_with_return_marks_its_while_loop() {
+fn likely_uniform_for_with_return_marks_its_while_loop() {
     expand_counting(|scope, tile, tiles| {
-        sum_range_return_no_speculate::expand(scope, tile, tiles);
-        assert!(is_no_speculate(scope, entry_op::<WhileOp>(scope)));
+        sum_range_return_likely_uniform::expand(scope, tile, tiles);
+        assert!(is_likely_uniform(scope, entry_op::<WhileOp>(scope)));
     });
 }
 
 #[test]
-fn no_speculate_for_with_terminate_marks_its_while_loop() {
+fn likely_uniform_for_with_terminate_marks_its_while_loop() {
     expand_counting(|scope, tile, tiles| {
-        sum_range_terminate_no_speculate::expand(scope, tile, tiles);
-        assert!(is_no_speculate(scope, entry_op::<WhileOp>(scope)));
+        sum_range_terminate_likely_uniform::expand(scope, tile, tiles);
+        assert!(is_likely_uniform(scope, entry_op::<WhileOp>(scope)));
     });
 }
 
 #[test]
-fn no_speculate_for_stepped_marks_its_loop() {
+fn likely_uniform_for_stepped_marks_its_loop() {
     expand_counting(|scope, tile, tiles| {
-        sum_stepped_no_speculate::expand(scope, tile, tiles);
-        assert!(is_no_speculate(scope, entry_op::<RangeLoopOp>(scope)));
+        sum_stepped_likely_uniform::expand(scope, tile, tiles);
+        assert!(is_likely_uniform(scope, entry_op::<RangeLoopOp>(scope)));
     });
 }
 
 #[test]
-fn no_speculate_for_over_sequence_leaves_body_loops_unmarked() {
+fn likely_uniform_for_over_sequence_leaves_body_loops_unmarked() {
     expand_counting(|scope, tile, tiles| {
-        sum_sequence_no_speculate::expand(scope, tile, tiles);
+        sum_sequence_likely_uniform::expand(scope, tile, tiles);
         let ctx = scope.ctx();
         let block = scope.state().entry_func.get_entry_block(ctx);
         let loops: Vec<_> = block
@@ -276,12 +276,12 @@ fn no_speculate_for_over_sequence_leaves_body_loops_unmarked() {
             .filter(|op| op.is_op::<RangeLoopOp>(ctx))
             .collect();
         assert_eq!(loops.len(), 2);
-        assert!(loops.iter().all(|op| !is_no_speculate(scope, *op)));
+        assert!(loops.iter().all(|op| !is_likely_uniform(scope, *op)));
     });
 }
 
 #[test]
-fn no_speculate_for_over_nothing_leaves_existing_loops_unmarked() {
+fn likely_uniform_for_over_nothing_leaves_existing_loops_unmarked() {
     expand_counting(|scope, tile, tiles| {
         sum_range::expand(scope, tile, tiles);
         let existing = entry_op::<RangeLoopOp>(scope);
@@ -289,8 +289,8 @@ fn no_speculate_for_over_nothing_leaves_existing_loops_unmarked() {
             .inserter()
             .set_insertion_point(OpInsertionPoint::BeforeOperation(existing));
 
-        for_expand_with_no_speculate(scope, Nothing, false, true, |_, _| {});
-        assert!(!is_no_speculate(scope, existing));
+        for_expand_with_likely_uniform(scope, Nothing, false, true, |_, _| {});
+        assert!(!is_likely_uniform(scope, existing));
     });
 }
 

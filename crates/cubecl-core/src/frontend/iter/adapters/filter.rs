@@ -15,17 +15,17 @@ where
     type Item = I::Item;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, I::Item)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         mut self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, I::Item),
     ) {
         self.iter
-            .expand_with_no_speculate(scope, no_speculate, &mut |scope, item| {
+            .expand_with_likely_uniform(scope, likely_uniform, &mut |scope, item| {
                 let keep = (self.predicate)(scope, &item);
                 if_expand(scope, keep, false, |scope| body(scope, item));
             });

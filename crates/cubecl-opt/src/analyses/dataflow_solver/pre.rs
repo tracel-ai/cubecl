@@ -14,7 +14,7 @@ use core::{
 
 use alloc::{format, rc::Rc};
 use cubecl_ir::{
-    dialect::{BlockPtrExt, RegionPtrExt, branch::NO_SPECULATE_ATTR},
+    dialect::{BlockPtrExt, RegionPtrExt, branch::LIKELY_UNIFORM_ATTR},
     interfaces::{
         Deterministic,
         control_flow::{
@@ -1061,7 +1061,7 @@ fn seed_speculative(
                 (op, before, successors)
             } else if let Some(term) = op.cast::<dyn UniformRegionTerminatorOpInterface>(ctx)
                 && let Some(region_op) = term.get_operation().deref(ctx).get_parent_op(ctx)
-                && !is_no_speculate(ctx, region_op)
+                && !is_likely_uniform(ctx, region_op)
                 && is_region_terminator_divergent(ctx, solver, &*term)
             {
                 let before = ProgramPoint::after_op(ctx, op);
@@ -1110,9 +1110,9 @@ fn is_branch_divergent(
     branch.successor_uniformity(ctx, &operands) <= Uniformity::None
 }
 
-/// Marked `#[no_speculate]` in the kernel, so treated as uniform.
-fn is_no_speculate(ctx: &Context, op: Ptr<Operation>) -> bool {
-    op.get_attr::<UnitAttr>(ctx, &NO_SPECULATE_ATTR).is_some()
+/// Whether the kernel hints that this control-flow operation is likely uniform across a plane.
+fn is_likely_uniform(ctx: &Context, op: Ptr<Operation>) -> bool {
+    op.get_attr::<UnitAttr>(ctx, &LIKELY_UNIFORM_ATTR).is_some()
 }
 
 fn is_region_op_divergent(
@@ -1121,7 +1121,7 @@ fn is_region_op_divergent(
     region_op: &dyn UniformRegionOpInterface,
 ) -> bool {
     let op = region_op.get_operation();
-    if is_no_speculate(ctx, op) {
+    if is_likely_uniform(ctx, op) {
         return false;
     }
     let mut operands = SmallPtrVec::new();

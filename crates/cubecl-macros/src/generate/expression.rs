@@ -405,7 +405,7 @@ impl Expression {
                 var_ty,
                 block,
                 scope,
-                no_speculate,
+                likely_uniform,
             } => {
                 let for_ty = frontend_type("branch");
 
@@ -417,29 +417,29 @@ impl Expression {
                 let block = context.in_fn_mut(scope, |ctx| block.to_tokens(ctx));
                 let var_ty = var_ty.as_ref().map(|it| quote![: #it]);
 
-                quote![#for_ty::for_expand_with_no_speculate(scope, #range, #unroll, #no_speculate, |scope, #var_name #var_ty| {#block})]
+                quote![#for_ty::for_expand_with_likely_uniform(scope, #range, #unroll, #likely_uniform, |scope, #var_name #var_ty| {#block})]
             }
             Expression::WhileLoop {
                 cond,
                 cond_scope,
                 body,
                 scope,
-                no_speculate,
+                likely_uniform,
             } => {
                 let loop_ty = frontend_type("WhileBuilder");
                 let cond = context.in_fn_mut(cond_scope, |ctx| cond.to_tokens(ctx));
                 let block = context.in_fn_mut(scope, |ctx| body.to_tokens(ctx));
-                quote![#loop_ty::new_with_no_speculate(scope, #no_speculate, |scope| #cond).with_body(scope, |scope| {#block})]
+                quote![#loop_ty::new_with_likely_uniform(scope, #likely_uniform, |scope| #cond).with_body(scope, |scope| {#block})]
             }
             Expression::Loop {
                 block,
                 scope,
-                no_speculate,
+                likely_uniform,
             } => {
                 let loop_ty = frontend_type("branch");
                 let block = context.in_fn_mut(scope, |ctx| block.to_tokens(ctx));
 
-                quote![#loop_ty::loop_expand_with_no_speculate(scope, #no_speculate, |scope| {#block})]
+                quote![#loop_ty::loop_expand_with_likely_uniform(scope, #likely_uniform, |scope| {#block})]
             }
             Expression::If {
                 condition,
@@ -459,14 +459,14 @@ impl Expression {
                 condition,
                 then_block,
                 else_branch: Some(else_branch),
-                no_speculate,
+                likely_uniform,
             } if then_block.ret.is_some() && else_branch.needs_terminator() => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
                 quote! {
-                    #path::branch::if_else_expr_expand_with_no_speculate(scope, #condition, #no_speculate, |scope| {#then_block})
+                    #path::branch::if_else_expr_expand_with_likely_uniform(scope, #condition, #likely_uniform, |scope| {#then_block})
                         .or_else(scope, |scope| {#else_branch})
                 }
             }
@@ -474,28 +474,28 @@ impl Expression {
                 condition,
                 then_block,
                 else_branch: Some(else_branch),
-                no_speculate,
+                likely_uniform,
             } => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 let else_branch = else_branch.to_tokens(context);
                 quote! {
-                    #path::branch::if_else_expand(scope, #condition, #no_speculate, |scope| {#then_block})
+                    #path::branch::if_else_expand(scope, #condition, #likely_uniform, |scope| {#then_block})
                         .or_else(scope, |scope| {#else_branch})
                 }
             }
             Expression::If {
                 condition,
                 then_block,
-                no_speculate,
+                likely_uniform,
                 ..
             } => {
                 let path = frontend_path();
                 let condition = into_expand(condition.to_tokens(context));
                 let then_block = then_block.to_tokens(context);
                 quote! {
-                    #path::branch::if_expand(scope, #condition, #no_speculate, |scope| {#then_block})
+                    #path::branch::if_expand(scope, #condition, #likely_uniform, |scope| {#then_block})
                 }
             }
             Expression::Switch {

@@ -45,16 +45,16 @@ impl<I: Int> Iterable for RangeExpand<I> {
     }
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType),
     ) {
-        iter_expand(scope, self.start, self.end, false, no_speculate, body);
+        iter_expand(scope, self.start, self.end, false, likely_uniform, body);
     }
 
     fn const_len(&self) -> Option<usize> {
@@ -150,16 +150,16 @@ impl<I: Int> Iterable for RangeInclusiveExpand<I> {
     }
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType),
     ) {
-        iter_expand(scope, self.start, self.last, true, no_speculate, body);
+        iter_expand(scope, self.start, self.last, true, likely_uniform, body);
     }
 
     fn const_len(&self) -> Option<usize> {
@@ -221,17 +221,17 @@ impl<I: Int> Iterable for RangeToExpand<I> {
     }
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType),
     ) {
         let start = NativeExpand::from_lit(scope, I::new(0));
-        iter_expand(scope, start, self.end, false, no_speculate, body);
+        iter_expand(scope, start, self.end, false, likely_uniform, body);
     }
 
     fn const_len(&self) -> Option<usize> {
@@ -289,17 +289,17 @@ impl<I: Int> Iterable for RangeToInclusiveExpand<I> {
     }
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType),
     ) {
         let start = NativeExpand::from_lit(scope, I::new(0));
-        iter_expand(scope, start, self.last, true, no_speculate, body);
+        iter_expand(scope, start, self.last, true, likely_uniform, body);
     }
 
     fn const_len(&self) -> Option<usize> {
@@ -408,7 +408,7 @@ fn iter_expand<I: Int>(
     start: NativeExpand<I>,
     end: NativeExpand<I>,
     inclusive: bool,
-    no_speculate: bool,
+    likely_uniform: bool,
     body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType),
 ) {
     let start = I::__expand_cast_from(scope, start).expand;
@@ -423,7 +423,7 @@ fn iter_expand<I: Int>(
     let end = end.read_value(scope);
     let step = step.read_value(scope);
 
-    let range_loop = new_range_loop(scope, start, end, step, no_speculate);
+    let range_loop = new_range_loop(scope, start, end, step, likely_uniform);
     let i = range_loop.iter_var(scope.ctx());
     let body_block = range_loop.loop_body(scope.ctx());
     let child = scope.loop_child(OpInserter::new_at_block_end(body_block));
@@ -446,13 +446,13 @@ impl<I: Int + Into<ExpandValue>> Iterable for SteppedRangeExpand<I> {
     type Item = NativeExpand<I>;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, <I as CubeType>::ExpandType),
     ) {
         let mut end = self.end;
@@ -464,7 +464,7 @@ impl<I: Int + Into<ExpandValue>> Iterable for SteppedRangeExpand<I> {
         let end = end.read_value(scope);
         let step = self.step.read_value(scope);
 
-        let range_loop = new_range_loop(scope, start, end, step, no_speculate);
+        let range_loop = new_range_loop(scope, start, end, step, likely_uniform);
         let i = range_loop.iter_var(scope.ctx());
         let body_block = range_loop.loop_body(scope.ctx());
         let child = scope.loop_child(OpInserter::new_at_block_end(body_block));

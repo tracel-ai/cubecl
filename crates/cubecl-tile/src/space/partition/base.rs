@@ -279,18 +279,18 @@ impl Iterable for PartitioningExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, RegionExpand),
     ) {
-        RegionExpand::__expand_root(scope, &self).expand_with_no_speculate(
+        RegionExpand::__expand_root(scope, &self).expand_with_likely_uniform(
             scope,
-            no_speculate,
+            likely_uniform,
             body,
         )
     }
@@ -305,16 +305,20 @@ impl Iterable for &PartitioningExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, RegionExpand),
     ) {
-        RegionExpand::__expand_root(scope, self).expand_with_no_speculate(scope, no_speculate, body)
+        RegionExpand::__expand_root(scope, self).expand_with_likely_uniform(
+            scope,
+            likely_uniform,
+            body,
+        )
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {

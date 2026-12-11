@@ -1323,7 +1323,7 @@ fn while_divergent_condition_input() -> &'static str {
 }
 
 #[test]
-fn scm_while_divergent_condition_no_speculate() -> Result<()> {
+fn scm_while_divergent_condition_likely_uniform() -> Result<()> {
     let ctx = &mut Context::new();
     let op = parse_from_str(
         spaced(Operation::top_level_parser()),
@@ -1338,7 +1338,7 @@ fn scm_while_divergent_condition_no_speculate() -> Result<()> {
         .unwrap();
     while_op.set_attr(
         ctx,
-        &pliron::ident!("no_speculate"),
+        &pliron::ident!("likely_uniform"),
         pliron::builtin::attributes::UnitAttr::new(),
     );
     verify_operation(op, ctx)?;

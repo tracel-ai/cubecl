@@ -40,16 +40,16 @@ impl Iterable for PlanesExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.expand_with_no_speculate(scope, false, body)
+        self.expand_with_likely_uniform(scope, false, body)
     }
 
-    fn expand_with_no_speculate(
+    fn expand_with_likely_uniform(
         self,
         scope: &Scope,
-        no_speculate: bool,
+        likely_uniform: bool,
         body: &mut dyn FnMut(&Scope, RegionExpand),
     ) {
-        each_plane(self.region, scope, body, false, no_speculate);
+        each_plane(self.region, scope, body, false, likely_uniform);
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
@@ -64,18 +64,18 @@ fn each_plane(
     scope: &Scope,
     body: &mut dyn FnMut(&Scope, RegionExpand),
     unroll: bool,
-    no_speculate: bool,
+    likely_uniform: bool,
 ) {
     match region.path().next().coverage() {
         Coverage::Distribute(ComputeScope::Plane) => {
-            each_below(region, scope, body, unroll, no_speculate)
+            each_below(region, scope, body, unroll, likely_uniform)
         }
         Coverage::Walk => each_plane(
             first_below(region, scope),
             scope,
             body,
             unroll,
-            no_speculate,
+            likely_uniform,
         ),
         Coverage::Distribute(other) => panic!(
             "Region::planes: a level dealt to each {other:?} lies below this region before any \

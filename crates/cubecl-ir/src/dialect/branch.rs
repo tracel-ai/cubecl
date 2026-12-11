@@ -327,7 +327,7 @@ impl SymbolUserOpInterface for CallOp {
     }
 }
 
-dict_key!(NO_SPECULATE_ATTR, "no_speculate");
+dict_key!(LIKELY_UNIFORM_ATTR, "likely_uniform");
 
 #[pliron_op(
     name = "branch.if",

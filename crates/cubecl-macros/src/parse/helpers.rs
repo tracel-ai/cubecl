@@ -89,7 +89,7 @@ impl VisitMut for RemoveHelpers {
     fn visit_expr_for_loop_mut(&mut self, i: &mut syn::ExprForLoop) {
         let unroll = Unroll::unroll_expr(&i.attrs);
         i.attrs
-            .retain(|attr| !is_unroll_attr(attr) && !is_no_speculate_attr(attr));
+            .retain(|attr| !is_unroll_attr(attr) && !is_likely_uniform_attr(attr));
         if let Some(unroll) = unroll {
             i.body
                 .stmts
@@ -99,12 +99,12 @@ impl VisitMut for RemoveHelpers {
     }
 
     fn visit_expr_while_mut(&mut self, i: &mut syn::ExprWhile) {
-        i.attrs.retain(|attr| !is_no_speculate_attr(attr));
+        i.attrs.retain(|attr| !is_likely_uniform_attr(attr));
         visit_mut::visit_expr_while_mut(self, i);
     }
 
     fn visit_expr_loop_mut(&mut self, i: &mut syn::ExprLoop) {
-        i.attrs.retain(|attr| !is_no_speculate_attr(attr));
+        i.attrs.retain(|attr| !is_likely_uniform_attr(attr));
         visit_mut::visit_expr_loop_mut(self, i);
     }
 
@@ -120,7 +120,7 @@ impl VisitMut for RemoveHelpers {
 
     fn visit_expr_if_mut(&mut self, i: &mut syn::ExprIf) {
         i.attrs
-            .retain(|attr| !is_comptime_attr(attr) && !is_no_speculate_attr(attr));
+            .retain(|attr| !is_comptime_attr(attr) && !is_likely_uniform_attr(attr));
         visit_mut::visit_expr_if_mut(self, i);
     }
 
@@ -171,8 +171,8 @@ pub fn is_unroll_attr(attr: &Attribute) -> bool {
     attr.path().is_ident("unroll")
 }
 
-pub fn is_no_speculate_attr(attr: &Attribute) -> bool {
-    attr.path().is_ident("no_speculate")
+pub fn is_likely_uniform_attr(attr: &Attribute) -> bool {
+    attr.path().is_ident("likely_uniform")
 }
 
 pub fn is_expr_attribute(attr: &Attribute) -> bool {
