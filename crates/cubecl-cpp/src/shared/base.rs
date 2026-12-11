@@ -99,6 +99,9 @@ pub struct CompilationState {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CppSupportedFeatures {
+    /// The kernel takes its info struct as a parameter rather than through a pointer to a buffer.
+    pub info_by_value: bool,
+    /// `__grid_constant__` is available, from `sm_70`.
     pub grid_constants: bool,
     pub clusters: bool,
     pub fast_math: bool,

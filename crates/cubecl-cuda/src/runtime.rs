@@ -148,6 +148,7 @@ impl DeviceService for CudaServer {
 
         let mut comp_opts = CompilationOptions {
             supports_features: CppSupportedFeatures {
+                info_by_value: true,
                 fast_math: true,
                 dp4a: arch_version >= 61,
                 ..Default::default()
