@@ -39,6 +39,7 @@ pub struct ExtendedFeatures<'a> {
     pub maintenance_8: Option<PhysicalDeviceMaintenance8FeaturesKHR<'a>>,
     pub maintenance_9: Option<PhysicalDeviceMaintenance9FeaturesKHR<'a>>,
     pub long_vector: Option<PhysicalDeviceShaderLongVectorFeaturesEXT<'a>>,
+    pub mixed_float_dot_product: Option<PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE<'a>>,
 
     // Nvidia
     pub nv_atomic_float_vector: Option<PhysicalDeviceShaderAtomicFloat16VectorFeaturesNV<'a>>,
@@ -145,6 +146,7 @@ impl<'a> ExtendedFeatures<'a> {
             KHR_MAINTENANCE8_NAME => maintenance_8,
             KHR_MAINTENANCE9_NAME => maintenance_9,
             EXT_SHADER_LONG_VECTOR_NAME => long_vector,
+            VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_NAME => mixed_float_dot_product,
             NV_SHADER_ATOMIC_FLOAT16_VECTOR_NAME => nv_atomic_float_vector,
             NV_COOPERATIVE_MATRIX2_NAME => nv_cooperative_matrix2,
 
@@ -194,6 +196,7 @@ impl<'a> ExtendedFeatures<'a> {
         info = push_opt(info, &mut self.maintenance_8);
         info = push_opt(info, &mut self.maintenance_9);
         info = push_opt(info, &mut self.long_vector);
+        info = push_opt(info, &mut self.mixed_float_dot_product);
         info = push_opt(info, &mut self.nv_cooperative_matrix2);
 
         // Nvidia
@@ -242,6 +245,7 @@ impl<'a> ExtendedFeatures<'a> {
         features = push_opt(features, &mut self.maintenance_8);
         features = push_opt(features, &mut self.maintenance_9);
         features = push_opt(features, &mut self.long_vector);
+        features = push_opt(features, &mut self.mixed_float_dot_product);
         features = push_opt(features, &mut self.nv_cooperative_matrix2);
 
         // Nvidia
@@ -315,6 +319,7 @@ impl<'a> ExtendedFeatures<'a> {
             maintenance_8,
             maintenance_9,
             long_vector,
+            mixed_float_dot_product,
             nv_atomic_float_vector,
             nv_cooperative_matrix2,
             // Properties
