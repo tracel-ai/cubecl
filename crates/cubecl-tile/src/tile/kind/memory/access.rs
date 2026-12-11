@@ -1360,7 +1360,7 @@ pub fn revectored<H: Numeric>(this: &Memory, #[comptime] width: usize) -> Memory
         width > 0 && width.is_multiple_of(old_width),
         "Tile::revectored: width {width} must be a positive multiple of current vector_size {old_width}"
     ));
-    let ratio = comptime!(width / old_width);
+    let ratio = width / old_width;
     comptime!(assert!(
         this.address() == AddressSpace::Shared,
         "Tile::revectored: only shared-memory tiles can be revectored"
@@ -1409,7 +1409,7 @@ pub fn revectored<H: Numeric>(this: &Memory, #[comptime] width: usize) -> Memory
         rank >= 1,
         "Tile::revectored: tile must have at least one axis"
     ));
-    let last = comptime!(rank - 1);
+    let last = rank - 1;
 
     let mut physical_shape = Coords::<u32>::new();
     let mut physical_strides = Coords::<u32>::new();
@@ -1419,7 +1419,7 @@ pub fn revectored<H: Numeric>(this: &Memory, #[comptime] width: usize) -> Memory
 
     #[unroll]
     for p in 0..rank {
-        if comptime!(p == last) {
+        if p == last {
             let s_val = this.layout().physical_shape.at(p).constant();
             let st_val = this.layout().physical_strides.at(p).constant();
             let o_val = this.window().origin.at(p).constant();
@@ -1464,7 +1464,7 @@ pub fn revectored<H: Numeric>(this: &Memory, #[comptime] width: usize) -> Memory
         }
     }
 
-    if comptime!(ratio == 1) {
+    if ratio == 1 {
         this.clone()
     } else {
         let size!(W) = width;
