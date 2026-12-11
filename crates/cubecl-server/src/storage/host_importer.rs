@@ -1,4 +1,7 @@
-use super::{HostMemoryApi, HostRange, StorageHandle, StorageId, StorageUtilization};
+use super::{
+    HostAtomicRange, HostMemoryApi, HostMemoryKind, HostRange, StorageHandle, StorageId,
+    StorageUtilization,
+};
 use crate::device_events::{Event, EventApi};
 use crate::driver::DriverError;
 use crate::server::IoError;
@@ -16,10 +19,42 @@ use cubecl_environment::collections::HashMap;
 pub struct HostImporter<A: HostMemoryApi> {
     stream: A::Stream,
     /// Keyed by storage id: the device's address of the import, and the memory it holds.
-    imported: HashMap<StorageId, (u64, Arc<Bytes>)>,
+    imported: HashMap<StorageId, (u64, HeldMemory)>,
     /// Released imports the stream may still read. Arrival: in stream order, so they complete in
     /// order and are let go of from the front.
     pending: VecDeque<PendingRelease<A>>,
+}
+
+/// What an import keeps alive, and pins, for as long as a device reads it.
+#[derive(Clone)]
+pub enum HeldMemory {
+    /// The whole memory of a [`HostRange`].
+    Range(Arc<Bytes>),
+    /// The words of a [`HostAtomicRange`].
+    AtomicRange(HostAtomicRange),
+}
+
+impl HeldMemory {
+    fn ptr(&self) -> *const u8 {
+        match self {
+            Self::Range(memory) => memory.as_ptr(),
+            Self::AtomicRange(words) => words.as_ptr(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Range(memory) => memory.len(),
+            Self::AtomicRange(words) => words.size_bytes(),
+        }
+    }
+
+    fn kind(&self) -> HostMemoryKind {
+        match self {
+            Self::Range(_) => HostMemoryKind::Range,
+            Self::AtomicRange(_) => HostMemoryKind::AtomicRange,
+        }
+    }
 }
 
 /// Imports released on a stream, let go of once the work queued there before is done. Another
@@ -28,7 +63,7 @@ pub struct PendingRelease<A: EventApi> {
     /// Recorded on the stream behind the work that reads `released`.
     pub event: Event<A>,
     /// Arrival: let go of together once the event completes.
-    pub released: Vec<Arc<Bytes>>,
+    pub released: Vec<HeldMemory>,
 }
 
 impl<A: HostMemoryApi> HostImporter<A> {
@@ -47,26 +82,15 @@ impl<A: HostMemoryApi> HostImporter<A> {
 
     /// Imports `host`, which the device reads until its id is released.
     pub fn import(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
-        // Imports released since the last flush unpin before this one pins more.
-        self.drop_completed();
-        let memory = host.memory();
-        let refused = |err: DriverError| refused_unless_poisoned(err, memory.len());
-        A::host_pins()
-            .pin::<A>(memory.as_ptr(), memory.len())
-            .map_err(refused)?;
-        let first = memory.as_ptr().wrapping_add(host.offset() as usize);
-        let ptr = A::host_device_ptr(first)
-            .inspect_err(|_| Self::let_go(memory.clone()))
-            .map_err(refused)?;
-        let id = StorageId::new();
-        self.imported.insert(id, (ptr, memory.clone()));
-        Ok(StorageHandle::new(
-            id,
-            StorageUtilization {
-                offset_bytes: 0,
-                size_bytes: host.len(),
-            },
-        ))
+        let held = HeldMemory::Range(host.memory().clone());
+        let first = host.memory().as_ptr().wrapping_add(host.offset() as usize);
+        self.import_held(held, first, host.len())
+    }
+
+    /// Imports `host`, which the device reads until its id is released.
+    pub fn import_atomic(&mut self, host: &HostAtomicRange) -> Result<StorageHandle, IoError> {
+        let held = HeldMemory::AtomicRange(host.clone());
+        self.import_held(held, host.as_ptr(), host.size_bytes() as u64)
     }
 
     /// The device's address of import `id`, or `None` when it is no import.
@@ -87,8 +111,36 @@ impl<A: HostMemoryApi> HostImporter<A> {
 }
 
 impl<A: HostMemoryApi> HostImporter<A> {
+    /// Pins `held` and maps its `size_bytes` from `first`, which the device reads until the
+    /// returned id is released.
+    fn import_held(
+        &mut self,
+        held: HeldMemory,
+        first: *const u8,
+        size_bytes: u64,
+    ) -> Result<StorageHandle, IoError> {
+        // Imports released since the last flush unpin before this one pins more.
+        self.drop_completed();
+        let refused = |err: DriverError| refused_unless_poisoned(err, held.len());
+        A::host_pins()
+            .pin::<A>(held.ptr(), held.len(), held.kind())
+            .map_err(refused)?;
+        let ptr = A::host_device_ptr(first)
+            .inspect_err(|_| Self::let_go(held.clone()))
+            .map_err(refused)?;
+        let id = StorageId::new();
+        self.imported.insert(id, (ptr, held));
+        Ok(StorageHandle::new(
+            id,
+            StorageUtilization {
+                offset_bytes: 0,
+                size_bytes,
+            },
+        ))
+    }
+
     /// Lets go of `released` once the work queued on the stream so far is done.
-    fn queue_release(&mut self, released: Vec<Arc<Bytes>>) {
+    fn queue_release(&mut self, released: Vec<HeldMemory>) {
         if released.is_empty() {
             return;
         }
@@ -123,15 +175,15 @@ impl<A: HostMemoryApi> HostImporter<A> {
 
     /// Drops this import of `memory`, unpinning it when it was the last; leaked when unpinning
     /// fails, since a device may still read it.
-    fn let_go(memory: Arc<Bytes>) {
-        if let Err(err) = A::host_pins().unpin::<A>(memory.as_ptr(), memory.len()) {
+    fn let_go(memory: HeldMemory) {
+        if let Err(err) = A::host_pins().unpin::<A>(memory.ptr(), memory.len()) {
             leak(memory, &err);
         }
     }
 
     /// `released`, whose reads `failed` left unknown, let go of where the failure poisoned the
     /// device, whose work stopped with it, and leaked pinned otherwise: a kernel may still read it.
-    fn let_go_unread(released: Vec<Arc<Bytes>>, failed: &DriverError) {
+    fn let_go_unread(released: Vec<HeldMemory>, failed: &DriverError) {
         if failed.is_device_poisoned() {
             released.into_iter().for_each(Self::let_go);
             return;
@@ -161,7 +213,7 @@ impl<A: HostMemoryApi> Drop for HostImporter<A> {
 }
 
 /// Keeps `memory` alive and pinned for good, since the driver may still read it after `err`.
-fn leak(memory: Arc<Bytes>, err: &DriverError) {
+fn leak(memory: HeldMemory, err: &DriverError) {
     log::warn!("leaking imported host memory the driver may still read: {err}");
     core::mem::forget(memory);
 }
@@ -181,6 +233,7 @@ fn refused_unless_poisoned(err: DriverError, size_bytes: usize) -> IoError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::HostAtomicRange;
     use crate::storage::host_memory_fake::{devices, host};
 
     #[test]
@@ -190,6 +243,30 @@ mod tests {
         first.import(&host).unwrap();
         second.import(&host).unwrap();
         assert_eq!(driver.pins.get(), 1);
+    }
+
+    #[test]
+    fn an_atomic_range_registers_as_one_and_spans_its_pages() {
+        let (driver, mut first, _) = devices();
+        let host = HostAtomicRange::zeroed(1);
+        let handle = first.import_atomic(&host).unwrap();
+        assert_eq!(handle.size(), host.size_bytes() as u64);
+        assert_eq!(*driver.kinds.borrow(), [HostMemoryKind::AtomicRange]);
+    }
+
+    #[test]
+    fn a_host_range_registers_as_a_range() {
+        let (driver, mut first, _) = devices();
+        first.import(&host()).unwrap();
+        assert_eq!(*driver.kinds.borrow(), [HostMemoryKind::Range]);
+    }
+
+    #[test]
+    fn the_last_release_of_an_atomic_range_unpins_it() {
+        let (driver, mut first, _) = devices();
+        let handle = first.import_atomic(&HostAtomicRange::zeroed(1)).unwrap();
+        first.release_after_stream(&[handle.id]);
+        assert_eq!(driver.unpins.get(), 1);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::{
         CopyDescriptor, Handle, IoError, MemoryLayout, MemoryLayoutDescriptor,
         MemoryLayoutStrategy, Server, ServerError,
     },
-    storage::HostRange,
+    storage::{HostAtomicRange, HostRange},
 };
 use alloc::{format, sync::Arc, vec, vec::Vec};
 use core::ops::Range;
@@ -196,6 +196,21 @@ impl<'a> BufferCreator<'a> {
         let host = HostRange::new(host.clone(), range)?;
         on_stream(self.client, move |server, stream_id| {
             server.import_host_memory(host, stream_id)
+        })
+    }
+
+    /// A handle to `host`, which the device reads in place.
+    pub fn import_host_atomic_range(&self, host: &HostAtomicRange) -> Result<Handle, ServerError> {
+        if !self.client.features().host_memory_import {
+            return Err(IoError::HostMemoryRefused {
+                reason: format!("{} imports no host memory", self.client.service_id()).into(),
+                backtrace: BackTrace::capture(),
+            }
+            .into());
+        }
+        let host = host.clone();
+        on_stream(self.client, move |server, stream_id| {
+            server.import_host_atomic_range(host, stream_id)
         })
     }
 

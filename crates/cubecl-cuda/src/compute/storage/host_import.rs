@@ -1,10 +1,22 @@
 use crate::compute::events::{Cuda, driver_error};
 use cubecl_server::driver::DriverError;
-use cubecl_server::storage::{HostMemoryApi, HostPins};
+use cubecl_server::storage::{HostMemoryApi, HostMemoryKind, HostPins};
 use cudarc::driver::sys::{self, CUresult};
 
 /// What `cuMemHostRegister` pins a [`HostRange`](cubecl_server::storage::HostRange) with.
 const HOST_RANGE_FLAGS: u32 = sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP;
+
+/// What `cuMemHostRegister` pins a [`HostAtomicRange`](cubecl_server::storage::HostAtomicRange)
+/// with.
+const HOST_ATOMIC_RANGE_FLAGS: u32 =
+    sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP;
+
+fn registration_flags(kind: HostMemoryKind) -> u32 {
+    match kind {
+        HostMemoryKind::Range => HOST_RANGE_FLAGS,
+        HostMemoryKind::AtomicRange => HOST_ATOMIC_RANGE_FLAGS,
+    }
+}
 
 /// The memory CUDA pinned for this process's devices: `cuMemHostRegister` pins a range once.
 static PINS: HostPins = HostPins::new();
@@ -18,9 +30,14 @@ impl HostMemoryApi for Cuda {
         &PINS
     }
 
-    unsafe fn host_register(ptr: *const u8, len: usize) -> Result<(), DriverError> {
+    unsafe fn host_register(
+        ptr: *const u8,
+        len: usize,
+        kind: HostMemoryKind,
+    ) -> Result<(), DriverError> {
         // SAFETY: the caller keeps `len` bytes at `ptr` until `host_unregister`.
-        let status = unsafe { sys::cuMemHostRegister_v2(ptr as *mut _, len, HOST_RANGE_FLAGS) };
+        let status =
+            unsafe { sys::cuMemHostRegister_v2(ptr as *mut _, len, registration_flags(kind)) };
         checked("cuMemHostRegister", status)
     }
 
@@ -52,6 +69,14 @@ mod tests {
 
     #[test]
     fn a_host_range_registers_portable_and_devicemap() {
-        assert_eq!(HOST_RANGE_FLAGS, 0x1 | 0x2);
+        assert_eq!(registration_flags(HostMemoryKind::Range), 0x1 | 0x2);
+    }
+
+    #[test]
+    fn a_host_atomic_range_registers_its_own_flags() {
+        assert_eq!(
+            registration_flags(HostMemoryKind::AtomicRange),
+            HOST_ATOMIC_RANGE_FLAGS
+        );
     }
 }

@@ -1,5 +1,5 @@
-use super::HostMemoryApi;
 use super::host_pinner::HostPinner;
+use super::{HostMemoryApi, HostMemoryKind};
 use crate::driver::DriverError;
 
 /// The host memory a runtime pinned for its devices, each memory with how many imports of it the
@@ -27,13 +27,14 @@ impl HostPins {
 }
 
 impl HostPins {
-    /// Counts an import of the `len` bytes at `ptr`, pinning them on the first.
+    /// Counts an import of the `len` bytes at `ptr`, pinning them as `kind` says on the first.
     pub(crate) fn pin<A: HostMemoryApi>(
         &self,
         ptr: *const u8,
         len: usize,
+        kind: HostMemoryKind,
     ) -> Result<(), DriverError> {
-        self.pinner.pin::<A>(ptr, len)
+        self.pinner.pin::<A>(ptr, len, kind)
     }
 
     /// Counts a release of the `len` bytes at `ptr`, unpinning them on the last.

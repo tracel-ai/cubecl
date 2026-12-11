@@ -26,7 +26,7 @@ use crate::memory_management::{Cleanup, release_or_leak};
 use crate::server::{
     BufferBinding, CopyDescriptor, Handle, IoError, LaunchError, PeerBinding, ServerError,
 };
-use crate::storage::{HostRange, ManagedResource, StorageAllocator};
+use crate::storage::{HostAtomicRange, HostRange, ManagedResource, StorageAllocator};
 use crate::stream::ResolvedStreams;
 use crate::stream::{Placement, TouchedPage};
 use alloc::boxed::Box;
@@ -375,6 +375,39 @@ impl<'a, D: Driver> Command<'a, D> {
         // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
         device_memory.cleanup(Cleanup::Periodic, failures);
         let storage = device_memory.storage().import_host_memory(host)?;
+        let reserved = device_memory.adopt_import(storage);
+        self.bind(reserved, handle.memory.clone());
+        Ok(handle)
+    }
+
+    /// A handle to `host`, which the device's kernels read in place, imported into the current
+    /// stream's memory.
+    ///
+    /// # Guarantees
+    ///
+    /// As [`import_host_memory`](Self::import_host_memory).
+    ///
+    /// # Errors
+    ///
+    /// As [`import_host_memory`](Self::import_host_memory).
+    pub fn import_host_atomic_range(&mut self, host: &HostAtomicRange) -> Result<Handle, IoError> {
+        // Pinning fails a recording on drivers such as HIP, and so would the releases it retires.
+        if self.device_records() {
+            return Err(IoError::HostMemoryRefused {
+                reason: "a stream is recording a graph: import before recording".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
+        let handle = Handle::new(
+            self.service,
+            self.streams.current_id(),
+            host.size_bytes() as u64,
+        );
+        let (stream, failures) = self.streams.current_and_failures();
+        let device_memory = stream.device_memory_mut();
+        // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
+        device_memory.cleanup(Cleanup::Periodic, failures);
+        let storage = device_memory.storage().import_host_atomic_range(host)?;
         let reserved = device_memory.adopt_import(storage);
         self.bind(reserved, handle.memory.clone());
         Ok(handle)

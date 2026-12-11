@@ -533,6 +533,30 @@ impl Client {
         BufferCreator::new(self).import_host_memory(host, range)
     }
 
+    /// A handle to `host`, the [`HostAtomicRange`](crate::storage::HostAtomicRange) this device's
+    /// kernels read in place while the host stores to it.
+    ///
+    /// Kernels read its words with a system-scope atomic load, `Atomic::load_at` at
+    /// `SyncScope::System`.
+    ///
+    /// # Guarantees
+    ///
+    /// As [`import_host_memory`](Self::import_host_memory), for the memory of `host`: it stays
+    /// pinned and alive until the last work reading the handle completes, and the handle is
+    /// read-only on the device.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused) when the device
+    /// lacks [`Features::host_memory_import`], when a stream of the device records a graph, or
+    /// when the driver refuses it, such as past a limit on the memory it pins.
+    pub fn import_host_atomic_range(
+        &self,
+        host: &crate::storage::HostAtomicRange,
+    ) -> Result<Handle, ServerError> {
+        BufferCreator::new(self).import_host_atomic_range(host)
+    }
+
     /// Reserves `shape` in the storage, and returns a tensor handle for it.
     /// See [`Client::create_tensor`].
     pub fn empty_tensor(&self, shape: Shape, elem_size: usize) -> MemoryLayout {
