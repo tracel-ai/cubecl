@@ -51,7 +51,9 @@ impl<A: HostMemoryApi> HostImporter<A> {
         self.drop_completed();
         let memory = host.memory();
         let refused = |err: DriverError| refused_unless_poisoned(err, memory.len());
-        A::host_pins().pin::<A>(memory).map_err(refused)?;
+        A::host_pins()
+            .pin::<A>(memory.as_ptr(), memory.len())
+            .map_err(refused)?;
         let first = memory.as_ptr().wrapping_add(host.offset() as usize);
         let ptr = A::host_device_ptr(first)
             .inspect_err(|_| Self::let_go(memory.clone()))
@@ -122,7 +124,7 @@ impl<A: HostMemoryApi> HostImporter<A> {
     /// Drops this import of `memory`, unpinning it when it was the last; leaked when unpinning
     /// fails, since a device may still read it.
     fn let_go(memory: Arc<Bytes>) {
-        if let Err(err) = A::host_pins().unpin::<A>(&memory) {
+        if let Err(err) = A::host_pins().unpin::<A>(memory.as_ptr(), memory.len()) {
             leak(memory, &err);
         }
     }

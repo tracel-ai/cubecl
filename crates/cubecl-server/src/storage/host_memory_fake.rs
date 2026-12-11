@@ -91,31 +91,30 @@ impl EventApi for Fake {
     }
 }
 
-fn key(memory: &Bytes) -> (usize, usize) {
-    (memory.as_ptr() as usize, memory.len())
-}
-
 impl HostMemoryApi for Fake {
     fn host_pins() -> &'static HostPins {
         PINS.with(Cell::get)
     }
 
-    unsafe fn host_register(memory: &Bytes) -> Result<(), DriverError> {
+    unsafe fn host_register(ptr: *const u8, len: usize) -> Result<(), DriverError> {
         let driver = driver();
-        if driver.refuse_pin.get() || driver.held.borrow().contains(&key(memory)) {
+        if driver.refuse_pin.get() || driver.held.borrow().contains(&(ptr as usize, len)) {
             return Err(DriverError::new("register", 1));
         }
-        driver.held.borrow_mut().push(key(memory));
+        driver.held.borrow_mut().push((ptr as usize, len));
         driver.pins.set(driver.pins.get() + 1);
         Ok(())
     }
 
-    unsafe fn host_unregister(memory: &Bytes) -> Result<(), DriverError> {
+    unsafe fn host_unregister(ptr: *const u8) -> Result<(), DriverError> {
         let driver = driver();
         if driver.refuse_unpin.get() {
             return Err(DriverError::new("unpin", 1));
         }
-        driver.held.borrow_mut().retain(|held| *held != key(memory));
+        driver
+            .held
+            .borrow_mut()
+            .retain(|(held, _)| *held != ptr as usize);
         driver.unpins.set(driver.unpins.get() + 1);
         Ok(())
     }
