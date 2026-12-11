@@ -1,6 +1,5 @@
 use super::{
-    HostAtomicRange, HostMemoryApi, HostMemoryKind, HostRange, StorageHandle, StorageId,
-    StorageUtilization,
+    HostAtomicRange, HostMemoryApi, HostRange, StorageHandle, StorageId, StorageUtilization,
 };
 use crate::device_events::{Event, EventApi};
 use crate::driver::DriverError;
@@ -46,13 +45,6 @@ impl HeldMemory {
         match self {
             Self::Range(memory) => memory.len(),
             Self::AtomicRange(words) => words.size_bytes(),
-        }
-    }
-
-    fn kind(&self) -> HostMemoryKind {
-        match self {
-            Self::Range(_) => HostMemoryKind::Range,
-            Self::AtomicRange(_) => HostMemoryKind::AtomicRange,
         }
     }
 }
@@ -123,7 +115,7 @@ impl<A: HostMemoryApi> HostImporter<A> {
         self.drop_completed();
         let refused = |err: DriverError| refused_unless_poisoned(err, held.len());
         A::host_pins()
-            .pin::<A>(held.ptr(), held.len(), held.kind())
+            .pin::<A>(held.ptr(), held.len())
             .map_err(refused)?;
         let ptr = A::host_device_ptr(first)
             .inspect_err(|_| Self::let_go(held.clone()))
@@ -246,19 +238,18 @@ mod tests {
     }
 
     #[test]
-    fn an_atomic_range_registers_as_one_and_spans_its_pages() {
-        let (driver, mut first, _) = devices();
+    fn an_atomic_range_import_spans_its_pages() {
+        let (_, mut first, _) = devices();
         let host = HostAtomicRange::zeroed(1);
         let handle = first.import_atomic(&host).unwrap();
         assert_eq!(handle.size(), host.size_bytes() as u64);
-        assert_eq!(*driver.kinds.borrow(), [HostMemoryKind::AtomicRange]);
     }
 
     #[test]
-    fn a_host_range_registers_as_a_range() {
+    fn an_atomic_range_registers_once() {
         let (driver, mut first, _) = devices();
-        first.import(&host()).unwrap();
-        assert_eq!(*driver.kinds.borrow(), [HostMemoryKind::Range]);
+        first.import_atomic(&HostAtomicRange::zeroed(1)).unwrap();
+        assert_eq!(driver.pins.get(), 1);
     }
 
     #[test]

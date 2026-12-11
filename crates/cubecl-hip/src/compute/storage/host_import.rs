@@ -1,23 +1,12 @@
 use crate::compute::events::Hip;
 use crate::compute::status::checked;
 use cubecl_server::driver::DriverError;
-use cubecl_server::storage::{HostMemoryApi, HostMemoryKind, HostPins};
+use cubecl_server::storage::{HostMemoryApi, HostPins};
 
-/// What `hipHostRegister` pins a [`HostRange`](cubecl_server::storage::HostRange) with.
-const HOST_RANGE_FLAGS: u32 =
+/// What `hipHostRegister` pins host memory with, whether the device reads it unwritten or the
+/// host stores to it meanwhile.
+const HOST_REGISTRATION_FLAGS: u32 =
     cubecl_hip_sys::hipHostRegisterPortable | cubecl_hip_sys::hipHostRegisterMapped;
-
-/// What `hipHostRegister` pins a [`HostAtomicRange`](cubecl_server::storage::HostAtomicRange)
-/// with.
-const HOST_ATOMIC_RANGE_FLAGS: u32 =
-    cubecl_hip_sys::hipHostRegisterPortable | cubecl_hip_sys::hipHostRegisterMapped;
-
-fn registration_flags(kind: HostMemoryKind) -> u32 {
-    match kind {
-        HostMemoryKind::Range => HOST_RANGE_FLAGS,
-        HostMemoryKind::AtomicRange => HOST_ATOMIC_RANGE_FLAGS,
-    }
-}
 
 /// The memory HIP pinned for this process's devices: `hipHostRegister` pins a range once.
 static PINS: HostPins = HostPins::new();
@@ -27,15 +16,10 @@ impl HostMemoryApi for Hip {
         &PINS
     }
 
-    unsafe fn host_register(
-        ptr: *const u8,
-        len: usize,
-        kind: HostMemoryKind,
-    ) -> Result<(), DriverError> {
+    unsafe fn host_register(ptr: *const u8, len: usize) -> Result<(), DriverError> {
         // SAFETY: the caller keeps `len` bytes at `ptr` until `host_unregister`.
-        let status = unsafe {
-            cubecl_hip_sys::hipHostRegister(ptr as *mut _, len, registration_flags(kind))
-        };
+        let status =
+            unsafe { cubecl_hip_sys::hipHostRegister(ptr as *mut _, len, HOST_REGISTRATION_FLAGS) };
         checked("hipHostRegister", status)
     }
 
@@ -67,15 +51,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_host_range_registers_portable_and_mapped() {
-        assert_eq!(registration_flags(HostMemoryKind::Range), 0x1 | 0x2);
-    }
-
-    #[test]
-    fn a_host_atomic_range_registers_its_own_flags() {
-        assert_eq!(
-            registration_flags(HostMemoryKind::AtomicRange),
-            HOST_ATOMIC_RANGE_FLAGS
-        );
+    fn host_memory_registers_portable_and_mapped() {
+        assert_eq!(HOST_REGISTRATION_FLAGS, 0x1 | 0x2);
     }
 }

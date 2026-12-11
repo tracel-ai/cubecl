@@ -1,4 +1,4 @@
-use super::{HostMemoryApi, HostMemoryKind};
+use super::HostMemoryApi;
 use crate::driver::DriverError;
 use alloc::vec::Vec;
 use cubecl_environment::sync::Mutex;
@@ -19,14 +19,9 @@ impl HostPinner {
         }
     }
 
-    /// Counts an import of the `len` bytes at `ptr`, pinning them as `kind` says when the driver
-    /// holds no pin of them.
-    pub fn pin<A: HostMemoryApi>(
-        &self,
-        ptr: *const u8,
-        len: usize,
-        kind: HostMemoryKind,
-    ) -> Result<(), DriverError> {
+    /// Counts an import of the `len` bytes at `ptr`, pinning them when the driver holds no pin
+    /// of them.
+    pub fn pin<A: HostMemoryApi>(&self, ptr: *const u8, len: usize) -> Result<(), DriverError> {
         let key = (ptr as usize, len);
         let mut pins = self.pins.lock();
         if let Some((_, imports)) = pins.iter_mut().find(|(pinned, _)| *pinned == key) {
@@ -34,7 +29,7 @@ impl HostPinner {
             return Ok(());
         }
         // SAFETY: the import holds the memory until its last release unregisters it.
-        unsafe { A::host_register(ptr, len, kind)? };
+        unsafe { A::host_register(ptr, len)? };
         pins.push((key, 1));
         Ok(())
     }
@@ -67,7 +62,7 @@ mod tests {
     use cubecl_environment::bytes::Bytes;
 
     fn pin(pinner: &HostPinner, memory: &Bytes) -> Result<(), DriverError> {
-        pinner.pin::<Fake>(memory.as_ptr(), memory.len(), HostMemoryKind::Range)
+        pinner.pin::<Fake>(memory.as_ptr(), memory.len())
     }
 
     fn unpin(pinner: &HostPinner, memory: &Bytes) -> Result<(), DriverError> {

@@ -2,16 +2,6 @@ use super::HostPins;
 use crate::device_events::EventApi;
 use crate::driver::DriverError;
 
-/// How a runtime registers memory, by what the device does with it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostMemoryKind {
-    /// A [`HostRange`](super::HostRange): the device reads memory the host leaves unwritten.
-    Range,
-    /// A [`HostAtomicRange`](super::HostAtomicRange): the device reads memory the host may store
-    /// to meanwhile.
-    AtomicRange,
-}
-
 /// The driver calls a runtime pins host memory for its devices with. A release is ordered behind
 /// its stream's work by the runtime's [`EventApi`].
 ///
@@ -24,7 +14,7 @@ pub trait HostMemoryApi: EventApi {
     /// The memory this runtime pinned, which every device of the runtime shares.
     fn host_pins() -> &'static HostPins;
 
-    /// Pins `len` bytes at `ptr` and maps them for every device of the process, as `kind` says.
+    /// Pins `len` bytes at `ptr` and maps them for every device of the process.
     ///
     /// # Errors
     ///
@@ -35,11 +25,7 @@ pub trait HostMemoryApi: EventApi {
     ///
     /// The `len` bytes at `ptr` stay allocated and in place until
     /// [`host_unregister`](Self::host_unregister).
-    unsafe fn host_register(
-        ptr: *const u8,
-        len: usize,
-        kind: HostMemoryKind,
-    ) -> Result<(), DriverError>;
+    unsafe fn host_register(ptr: *const u8, len: usize) -> Result<(), DriverError>;
 
     /// Undoes [`host_register`](Self::host_register).
     ///

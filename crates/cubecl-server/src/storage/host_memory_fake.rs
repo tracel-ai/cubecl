@@ -2,7 +2,7 @@
 
 extern crate std;
 
-use super::{HostImports, HostMemoryApi, HostMemoryKind, HostPins, HostRange};
+use super::{HostImports, HostMemoryApi, HostPins, HostRange};
 use crate::device_events::EventApi;
 use crate::driver::DriverError;
 use alloc::boxed::Box;
@@ -22,8 +22,6 @@ pub struct Driver {
     /// Arrival: the memory registered, by address and length, which a second registration of
     /// refuses as a driver does.
     pub held: RefCell<Vec<(usize, usize)>>,
-    /// Arrival: the kind of each registration the driver accepted.
-    pub kinds: RefCell<Vec<HostMemoryKind>>,
     pub refuse_pin: Cell<bool>,
     pub refuse_mapping: Cell<bool>,
     pub refuse_unpin: Cell<bool>,
@@ -98,17 +96,12 @@ impl HostMemoryApi for Fake {
         PINS.with(Cell::get)
     }
 
-    unsafe fn host_register(
-        ptr: *const u8,
-        len: usize,
-        kind: HostMemoryKind,
-    ) -> Result<(), DriverError> {
+    unsafe fn host_register(ptr: *const u8, len: usize) -> Result<(), DriverError> {
         let driver = driver();
         if driver.refuse_pin.get() || driver.held.borrow().contains(&(ptr as usize, len)) {
             return Err(DriverError::new("register", 1));
         }
         driver.held.borrow_mut().push((ptr as usize, len));
-        driver.kinds.borrow_mut().push(kind);
         driver.pins.set(driver.pins.get() + 1);
         Ok(())
     }
