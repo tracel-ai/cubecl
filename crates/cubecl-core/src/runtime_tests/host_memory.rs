@@ -30,15 +30,13 @@ pub fn kernel_copy_words(input: &[u32], output: &mut [u32]) {
 
 #[cube(launch_unchecked)]
 pub fn kernel_spin_on_word(flag: &[Atomic<u32>], spins: &mut [u32], cap: u32) {
-    if ABSOLUTE_POS == 0 {
-        let mut count = 0u32;
-        let mut seen = flag[0].load_at(SyncScope::System);
-        while seen == 0u32 && count < cap {
-            count += 1u32;
-            seen = flag[0].load_at(SyncScope::System);
-        }
-        spins[0] = count;
+    let mut count = 0u32;
+    let mut seen = flag[0].load_at(SyncScope::System);
+    while seen == 0u32 && count < cap {
+        count += 1u32;
+        seen = flag[0].load_at(SyncScope::System);
     }
+    spins[0] = count;
 }
 
 fn host_words(chunks: usize) -> Arc<Bytes> {
@@ -345,8 +343,8 @@ fn spin(client: &Client, flag: &Handle, spins: &Handle) {
     unsafe {
         kernel_spin_on_word::launch_unchecked(
             client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(1),
+            CubeCount::new_single(),
+            CubeDim::new_single(),
             BufferArg::from_raw_parts(flag.clone(), WORD_COUNT),
             BufferArg::from_raw_parts(spins.clone(), 1),
             SPIN_CAP,
