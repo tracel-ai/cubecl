@@ -166,7 +166,7 @@ fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
     }
     #[unroll]
     for step in 0..ring.ahead_step_count {
-        let slot = comptime!(ring.slot_of_step(step));
+        let slot = ring.slot_of_step(step);
         load_step::<A, L, R>(
             lhs,
             rhs,
@@ -175,13 +175,13 @@ fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
             &def,
             lhs_spec,
             rhs_spec,
-            comptime!(step * ring.step_depth),
+            step * ring.step_depth,
         );
     }
     #[unroll]
     for step in 0..ring.step_count {
         let loaded = step + ring.ahead_step_count;
-        let load_slot = comptime!(ring.slot_of_step(loaded));
+        let load_slot = ring.slot_of_step(loaded);
         if loaded < ring.step_count {
             load_step::<A, L, R>(
                 lhs,
@@ -191,11 +191,11 @@ fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
                 &def,
                 lhs_spec,
                 rhs_spec,
-                comptime!(loaded * ring.step_depth),
+                loaded * ring.step_depth,
             );
         }
         boundary.mark();
-        let slot = comptime!(ring.slot_of_step(step));
+        let slot = ring.slot_of_step(step);
         def.execute_inplace(a_ring.index(slot), b_ring.index(slot), acc);
         boundary.mark();
     }
