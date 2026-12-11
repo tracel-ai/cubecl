@@ -834,10 +834,10 @@ pub fn mma_execute_lane_runs<L: Numeric, R: Numeric, A: Numeric>(
 ) {
     let a_registers = def.vectors_per_lane(MatrixIdent::A);
     let b_registers = def.vectors_per_lane(MatrixIdent::B);
+    let mut a = Array::<Vector<L, NL>>::new(a_registers);
+    let mut b = Array::<Vector<R, NR>>::new(b_registers);
     #[unroll]
     for s in 0..steps {
-        let mut a = Array::<Vector<L, NL>>::new(a_registers);
-        let mut b = Array::<Vector<R, NR>>::new(b_registers);
         #[unroll]
         for i in 0..a_registers {
             a[i] = lhs[comptime!(s * a_registers + i)];

@@ -1534,12 +1534,7 @@ fn mma_execute_once<L: Numeric, R: Numeric, A: Numeric>(
 ) {
     let MmaShape { m, n, k } = shape;
     let def = MmaDefinition::<L, R, A>::new(m, n, k);
-    let out = def.execute(lhs, rhs, &*acc);
-    let num = def.vectors_per_lane(MatrixIdent::Accumulator);
-    #[unroll]
-    for i in 0..num {
-        acc[i] = out[i];
-    }
+    def.execute_inplace(lhs, rhs, acc);
 }
 
 /// [`MmaData::load_cast_window`]'s run of `vector_size` cells of `R` from `cell` of row `row` of
