@@ -90,6 +90,43 @@ impl ToSpirvDialectOp for math::Dp4aOp {
     }
 }
 
+#[op_interface_impl]
+impl LowerOp for math::FDot2MixOp {
+    fn should_lower(&self, ctx: &Context) -> bool {
+        !ctx.aux_ty::<cubecl_core::WgpuCompilationOptions>()
+            .vulkan
+            .supports_fdot2_mix
+    }
+
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        let ctx = scope.ctx();
+        vec![expand_fdot2_mix_polyfill(
+            scope,
+            self.a(ctx),
+            self.b(ctx),
+            self.c(ctx),
+        )]
+    }
+}
+
+#[op_interface_impl]
+impl ToSpirvDialectOp for math::FDot2MixOp {
+    fn to_spirv_dialect(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        let op = self.get_operation();
+        let out_ty = ty_to_spirv_dialect(ctx, self.get_result(ctx).get_type(ctx));
+        let dot =
+            ops::valve::FDot2MixAcc32Op::new(ctx, out_ty, self.a(ctx), self.b(ctx), self.c(ctx));
+        rewriter.append_op(ctx, &dot);
+        rewriter.replace_operation(ctx, op, dot.get_operation());
+        Ok(())
+    }
+}
+
 binop_to_spirv_dialect!(SimplePowOp => gl::PowOp);
 
 unop_to_spirv_dialect!(math::SAbsOp => gl::SAbsOp);

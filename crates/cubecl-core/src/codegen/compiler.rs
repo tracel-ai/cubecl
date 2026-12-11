@@ -19,6 +19,7 @@ pub struct VulkanCompilationOptions {
     pub supports_uniform_unsized_array: bool,
     pub supports_float8: bool,
     pub supports_dp4a: bool,
+    pub supports_fdot2_mix: bool,
     /// Whether the device accepts `NonSemantic.Shader.DebugInfo.100` (Vulkan 1.3 or
     /// `VK_KHR_shader_non_semantic_info`).
     pub supports_non_semantic_info: bool,

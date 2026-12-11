@@ -353,6 +353,9 @@ fn register_features(
     comp_options.vulkan.supports_dp4a = extended_feat
         .shader_integer_dot_product
         .is_some_and(|it| it.shader_integer_dot_product == TRUE);
+    comp_options.vulkan.supports_fdot2_mix = extended_feat
+        .mixed_float_dot_product
+        .is_some_and(|it| it.shader_mixed_float_dot_product_float16_acc_float32 == TRUE);
     comp_options.vulkan.supports_non_semantic_info = extended_feat.non_semantic_info.is_some();
 
     props.features.plane.insert(Plane::Sync);
