@@ -70,8 +70,10 @@ where
     ///
     /// # Guarantees
     ///
-    /// - `init_set` runs once per initializer type and `id`, until a [`clear`](Self::clear), and
-    ///   every later call answers the set it built.
+    /// - Calls reuse the set until [`clear`](Self::clear) or device shutdown. Its first
+    ///   [`execute`](Self::execute) identifies the owning device. Any device shutdown can evict
+    ///   a set awaiting its first execute. Sets built during shutdown are used by their caller
+    ///   without being retained.
     pub fn init<I, Out, Id, F>(&self, id: &ID, init_set: F) -> Arc<TunableSet<AK, I, Out, Id>>
     where
         F: Fn() -> TunableSet<AK, I, Out, Id> + 'static + Send + Sync,
