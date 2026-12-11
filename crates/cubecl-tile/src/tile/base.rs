@@ -523,6 +523,31 @@ impl Tile {
         navigation::within(self, dimension, from, until)
     }
 
+    /// This operand as if its buffer started `from` elements on along its physical `axis`: its
+    /// window's origin there moved by `shift` (signed) and its bound there set to `extent`, every
+    /// read past `[0, extent)` along it zero and every write there skipped, a gathered operand's
+    /// included. What places one window of a buffer of runs packed end to end, whose start and
+    /// length only the kernel reads.
+    ///
+    /// # Assumptions
+    ///
+    /// - This tile is a window of a strided buffer, not paged, not storage-tiled, not reached
+    ///   through a call, and `axis` is not the axis it is read a line at a time along.
+    /// - The moved start lies in the buffer.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where the first Assumption is broken.
+    pub fn rebased_along(
+        &self,
+        #[comptime] axis: usize,
+        from: usize,
+        shift: i32,
+        extent: usize,
+    ) -> Tile {
+        navigation::rebased_along_parts(self, axis, from, shift, extent)
+    }
+
     /// The Restriction of this tile: its values at `index` along `dimension`, as a tile on the
     /// Subspace of its other dimensions.
     ///

@@ -734,6 +734,19 @@ impl Memory {
         access::within(self, dimension, from, until)
     }
 
+    /// This window over its buffer started `from` elements on along physical `axis`, its origin
+    /// there moved by `shift` and its bound there `extent`, every read and write past `[0, extent)`
+    /// masked. `H` is the element the buffer holds.
+    pub fn rebased_along<H: Numeric>(
+        &self,
+        #[comptime] axis: usize,
+        from: usize,
+        shift: i32,
+        extent: usize,
+    ) -> Memory {
+        access::rebased_along::<H>(self, axis, from, shift, extent)
+    }
+
     /// This window at `index` along `dimension`, as a window of the same buffer over its other
     /// dimensions: the buffer from the line that index lands on, read through the map and the
     /// window without `dimension`'s axis. `H` is the element the buffer holds.

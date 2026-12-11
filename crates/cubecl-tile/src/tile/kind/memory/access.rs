@@ -1619,6 +1619,92 @@ fn cut_where_moved(moved: bool) -> WindowCut {
     }
 }
 
+#[cube]
+pub fn rebased_along<H: Numeric>(
+    this: &Memory,
+    #[comptime] axis: usize,
+    from: usize,
+    shift: i32,
+    extent: usize,
+) -> Memory {
+    let rank = comptime!(this.projection().physical_rank());
+    comptime!(assert!(
+        axis < rank,
+        "Memory::rebased_along: axis {axis} should be one of the buffer's {rank} axes"
+    ));
+    comptime!(assert!(
+        axis + 1 < rank || this.store().vector_size() == 1,
+        "Memory::rebased_along: a buffer read a line at a time along its innermost axis cannot \
+         start between two lines"
+    ));
+    comptime!(assert!(
+        !this.layout().paging.is_some(),
+        "Memory::rebased_along: a pool of pages has no one start to move"
+    ));
+    comptime!(assert!(
+        matches!(
+            this.access().storage,
+            WindowStorage::Stored(Storage::Strided)
+        ),
+        "Memory::rebased_along: only a strided buffer, addressed from its start, can be rebased"
+    ));
+    let first_line = from
+        .cast::<u32>()
+        .times(this.layout().physical_strides.at(axis));
+    let mut origin = Coords::<i32>::new();
+    let mut bound = Coords::<u32>::new();
+    #[unroll]
+    for p in 0..rank {
+        let (start, edge) = rebased_axis(this, p, axis, shift, extent);
+        origin.push(start);
+        bound.push(edge);
+    }
+    this.rebased(
+        this.store()
+            .starting_at_line::<H>(first_line.cast::<usize>()),
+        this.layout().clone(),
+        Window::new(
+            origin,
+            this.window().extent.clone(),
+            bound,
+            comptime!(true),
+            comptime!(this.window().boundaries.clone()),
+        ),
+        comptime!(this.projection().clone()),
+        this.window_start(),
+        this.map().clone(),
+        comptime!(Access {
+            whole: false,
+            overhang: Overhang::Masked,
+            write: this.access().write,
+            copy: this.access().copy.clone(),
+            storage: this.access().storage,
+            delivery: this.access().delivery,
+        }),
+        comptime!(this.unit_share()),
+        comptime!(this.split_share()),
+    )
+}
+
+/// Axis `p` of a window [`rebased_along`] axis `at`: its origin and its bound.
+#[cube]
+fn rebased_axis(
+    this: &Memory,
+    #[comptime] p: usize,
+    #[comptime] at: usize,
+    shift: i32,
+    extent: usize,
+) -> (i32, u32) {
+    if p == at {
+        (
+            this.window().origin.at(p).plus(shift),
+            extent.cast::<u32>(),
+        )
+    } else {
+        (this.window().origin.at(p), this.window().bound.at(p))
+    }
+}
+
 /// `overhang` under a runtime bound: a window that masked nothing masks the run's end.
 fn overhang_within_run(overhang: Overhang) -> Overhang {
     match overhang {
