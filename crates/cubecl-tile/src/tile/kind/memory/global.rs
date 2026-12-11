@@ -184,6 +184,11 @@ impl GlobalOperand {
     /// as pages: the spec states which dimensions the table resolves, the tensor is the pool as
     /// it lies, and the operand's extent along the two dimensions is the table's. Read-only: a
     /// pool is written where it lies.
+    ///
+    /// # Assumptions
+    ///
+    /// - `table` has rank 2 (`[sequences, pages_per_sequence]`) and holds at least one entry.
+    /// - The pool holds at least one page along its sequence axis.
     pub(crate) fn paged<T: Numeric, E: CubePrimitive<Scalar = T>>(
         tensor: &Tensor<E>,
         table: &Tensor<u32>,

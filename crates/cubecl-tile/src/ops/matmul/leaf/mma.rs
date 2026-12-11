@@ -115,12 +115,14 @@ fn contracts_as_it_loads<L: Numeric, R: Numeric>(
     #[comptime] rhs_spec: MmaFragmentSpec,
     #[comptime] load: DeepLoad,
 ) -> comptime_type!(bool) {
+    let depth = instruction_depth::<L>(lhs_spec.shape);
     let (lhs_memory, rhs_memory) = (lhs.is_memory(), rhs.is_memory());
     let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
     let lhs_decline = steps_decline::<L>(lhs, MatrixIdent::A, lhs_spec.layout, lhs_spec.shape);
     let rhs_decline = steps_decline::<R>(rhs, MatrixIdent::B, rhs_spec.layout, rhs_spec.shape);
     comptime!(
-        lhs_spec.operands.block_scaled().is_none()
+        lhs_spec.shape.k > depth
+            && lhs_spec.operands.block_scaled().is_none()
             && load == DeepLoad::Steps
             && lhs_memory
             && rhs_memory
@@ -164,7 +166,7 @@ fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
     }
     #[unroll]
     for step in 0..ring.ahead_step_count {
-        let slot = comptime!(ring.slot_of_step(step));
+        let slot = ring.slot_of_step(step);
         load_step::<A, L, R>(
             lhs,
             rhs,
@@ -173,13 +175,13 @@ fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
             &def,
             lhs_spec,
             rhs_spec,
-            comptime!(step * ring.step_depth),
+            step * ring.step_depth,
         );
     }
     #[unroll]
     for step in 0..ring.step_count {
         let loaded = step + ring.ahead_step_count;
-        let load_slot = comptime!(ring.slot_of_step(loaded));
+        let load_slot = ring.slot_of_step(loaded);
         if loaded < ring.step_count {
             load_step::<A, L, R>(
                 lhs,
@@ -189,11 +191,11 @@ fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
                 &def,
                 lhs_spec,
                 rhs_spec,
-                comptime!(loaded * ring.step_depth),
+                loaded * ring.step_depth,
             );
         }
         boundary.mark();
-        let slot = comptime!(ring.slot_of_step(step));
+        let slot = ring.slot_of_step(step);
         def.execute_inplace(a_ring.index(slot), b_ring.index(slot), acc);
         boundary.mark();
     }
