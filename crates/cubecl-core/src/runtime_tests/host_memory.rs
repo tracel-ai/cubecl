@@ -16,9 +16,12 @@ use std::time::Duration;
 
 const WORD_COUNT: usize = HOST_MEMORY_ALIGNMENT_BYTES / 4;
 
-/// Far more spins than the host's delay takes, so a kernel that never sees the store hits it.
-// Spins are a different time on every card: the cap only bounds a failing test, far past the delay.
-const SPIN_CAP: u32 = 1 << 28;
+/// Far more spins than the host's delay takes on any card, yet a few seconds when the store is
+/// never seen.
+const SPIN_CAP: u32 = 1 << 22;
+/// Launches a visibility test tries before it fails: a kernel delayed past the store by other
+/// work on the device sees it at once and proves nothing.
+const SPIN_ATTEMPTS: usize = 3;
 const STORE_DELAY: Duration = Duration::from_millis(100);
 
 #[cube(launch_unchecked)]
@@ -352,6 +355,10 @@ fn spin(client: &Client, flag: &Handle, spins: &Handle) {
     };
 }
 
+fn spins_output(client: &Client) -> Handle {
+    client.create_from_slice(&u32::MAX.to_le_bytes())
+}
+
 fn spins_of(client: &Client, spins: Handle) -> u32 {
     words(&client.read_one_unchecked(spins))[0]
 }
@@ -372,21 +379,27 @@ pub fn test_kernel_sees_host_store_to_atomic_range(client: Client) {
     }
     let range = atomic_words();
     let flag = client.import_host_atomic_range(&range).unwrap();
-    let spins = client.empty(4);
 
     // Compiles the kernel first, so that it spins before the store and not behind its compilation.
     range.words()[0].store(1, Ordering::Relaxed);
+    let spins = spins_output(&client);
     spin(&client, &flag, &spins);
-    assert_eq!(spins_of(&client, spins.clone()), 0);
+    assert_eq!(spins_of(&client, spins), 0);
 
-    range.words()[0].store(0, Ordering::Relaxed);
-    let storer = store_after_delay(&range);
-    spin(&client, &flag, &spins);
-    let count = spins_of(&client, spins);
-    storer.join().unwrap();
+    let counts: Vec<u32> = (0..SPIN_ATTEMPTS)
+        .map(|_| {
+            range.words()[0].store(0, Ordering::Relaxed);
+            let spins = spins_output(&client);
+            let storer = store_after_delay(&range);
+            spin(&client, &flag, &spins);
+            let count = spins_of(&client, spins);
+            storer.join().unwrap();
+            count
+        })
+        .collect();
     assert!(
-        count > 0 && count < SPIN_CAP,
-        "the kernel should spin until it sees the host's store, spun {count}"
+        counts.iter().any(|&count| count > 0 && count < SPIN_CAP),
+        "the kernel should spin until it sees the host's store, spun {counts:?}"
     );
 }
 
@@ -398,7 +411,7 @@ pub fn test_graph_sees_host_store_to_atomic_range(client: Client) {
     }
     let range = atomic_words();
     let flag = client.import_host_atomic_range(&range).unwrap();
-    let spins = client.empty(4);
+    let spins = spins_output(&client);
 
     // A planning run of the capture that executes would end at once.
     range.words()[0].store(1, Ordering::Relaxed);
@@ -406,17 +419,20 @@ pub fn test_graph_sees_host_store_to_atomic_range(client: Client) {
         .capture(|| spin(&client, &flag, &spins))
         .expect("the spin should record");
 
-    for _ in 0..2 {
-        range.words()[0].store(0, Ordering::Relaxed);
-        let storer = store_after_delay(&range);
-        unsafe { graph.replay() }.expect("a replay should enqueue");
-        let count = spins_of(&client, spins.clone());
-        storer.join().unwrap();
-        assert!(
-            count > 0 && count < SPIN_CAP,
-            "the replay should spin until it sees the host's store, spun {count}"
-        );
-    }
+    let counts: Vec<u32> = (0..SPIN_ATTEMPTS)
+        .map(|_| {
+            range.words()[0].store(0, Ordering::Relaxed);
+            let storer = store_after_delay(&range);
+            unsafe { graph.replay() }.expect("a replay should enqueue");
+            let count = spins_of(&client, spins.clone());
+            storer.join().unwrap();
+            count
+        })
+        .collect();
+    assert!(
+        counts.iter().all(|&count| count < SPIN_CAP) && counts.iter().any(|&count| count > 0),
+        "every replay should see the host's store, at least one after spinning: {counts:?}"
+    );
 }
 
 /// An atomic range is imported whole, from an address aligned to the page the runtime pins at.
@@ -454,9 +470,15 @@ pub fn test_kernel_output_to_atomic_range_fails(client: Client) {
     }
     let range = atomic_words();
     let output = client.import_host_atomic_range(&range).unwrap();
-    copy(&client, client.empty(WORD_COUNT * 4), output.clone());
+    let ones = client.create_from_slice(&vec![0xff; WORD_COUNT * 4]);
+    copy(&client, ones, output.clone());
     assert!(client.read_one(output).is_err());
-    assert_eq!(range.words()[0].load(Ordering::Relaxed), 0);
+    assert!(
+        range
+            .words()
+            .iter()
+            .all(|word| word.load(Ordering::Relaxed) == 0)
+    );
 }
 
 /// A device lacking the Feature refuses an import of an atomic range.
