@@ -2,6 +2,7 @@ use alloc::vec;
 use core::f64::consts::PI;
 
 use cubecl_ir::{Type, cube_op, interfaces::TypedExt, prelude::*};
+use half::f16;
 use num_traits::One;
 
 use crate::prelude::*;
@@ -201,6 +202,20 @@ pub fn dp4a_polyfill<N: Size>(
 pub fn expand_dp4a_polyfill(scope: &Scope, a: Value, b: Value, c: Value) -> Value {
     scope.register_size::<SizeA>(a.vector_size(scope.ctx()));
     dp4a_polyfill::expand::<SizeA>(scope, a.into(), b.into(), c.into()).value(scope)
+}
+
+/// Portable implementation of a mixed-precision `f16` pair dot product with `f32` accumulation.
+#[cube]
+pub fn fdot2_mix_polyfill(a: Vector<f16, Const<2>>, b: Vector<f16, Const<2>>, c: f32) -> f32 {
+    let a = Vector::<f32, Const<2>>::cast_from(a);
+    let b = Vector::<f32, Const<2>>::cast_from(b);
+    let low = fma(a.extract(0usize), b.extract(0usize), c);
+    fma(a.extract(1usize), b.extract(1usize), low)
+}
+
+#[allow(missing_docs)]
+pub fn expand_fdot2_mix_polyfill(scope: &Scope, a: Value, b: Value, c: Value) -> Value {
+    fdot2_mix_polyfill::expand(scope, a.into(), b.into(), c.into()).value(scope)
 }
 
 /// [`byte_permute()`] with shifts, of selectors below 8.

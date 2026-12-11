@@ -834,6 +834,36 @@ impl ExpressionCanonicalize for Dp4aOp {
     }
 }
 
+/// Dot product of two `f16` pairs, plus an `f32` accumulator.
+#[cube_op(name = "math.fdot2_mix")]
+#[result_ty(same_as = c)]
+#[op_interfaces(OperandNOfType<0, VectorType>, OperandNOfType<1, VectorType>)]
+#[op_traits(Pure, CanMaterialize, PropagatesUniformity)]
+pub struct FDot2MixOp {
+    pub a: Value,
+    pub b: Value,
+    pub c: Value,
+}
+
+#[op_interface_impl]
+impl ExpressionCanonicalize for FDot2MixOp {
+    fn canonical_expression(
+        &self,
+        ctx: &Context,
+        mut operands: Vec<ExpressionValue>,
+    ) -> Expression {
+        if operands[0] > operands[1] {
+            operands.swap(0, 1)
+        }
+        Expression::new(
+            self.result_type(ctx),
+            Self::get_opid_static(),
+            operands,
+            Default::default(),
+        )
+    }
+}
+
 fn dp4a_const(a: i32, b: i32, c: i32) -> i32 {
     let byte = |value: i32, shift: u32| ((value as u32 >> shift) as u8) as i8 as i32;
     [0, 8, 16, 24].into_iter().fold(c, |acc, shift| {
