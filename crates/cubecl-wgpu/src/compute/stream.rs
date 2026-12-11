@@ -438,7 +438,6 @@ impl WgpuStream {
             }
         }
 
-        let poll = self.poll.start_polling();
         let poison = self.poison.clone();
 
         Box::pin(async move {
@@ -462,9 +461,6 @@ impl WgpuStream {
                     }
                 }
             }
-
-            // Can stop polling now.
-            core::mem::drop(poll);
 
             let result = staged
                 .into_iter()
@@ -657,19 +653,19 @@ impl WgpuStream {
 
         let flush_error = self.flush(stream_id).err();
 
-        let queue = self.queue.clone();
         let error_future = error_scope.pop();
         let poll = self.poll.start_polling();
         let poison = self.poison.clone();
+        // Register before returning. Shutdown can drain the callback even if
+        // the caller keeps the future without ever polling it.
+        let (sender, receiver) = cubecl_environment::future::channel::bounded::<()>(1);
+        poison.wake_on_loss(&sender);
+        self.queue.on_submitted_work_done(move || {
+            let _ = sender.try_send(());
+            drop(poll);
+        });
 
         Box::pin(async move {
-            let (sender, receiver) = cubecl_environment::future::channel::bounded::<()>(1);
-            poison.wake_on_loss(&sender);
-            queue.on_submitted_work_done(move || {
-                // Signal that we're done.
-                let _ = sender.try_send(());
-                core::mem::drop(poll);
-            });
             let _ = receiver.recv().await;
 
             poison.check()?;
@@ -1249,3 +1245,51 @@ mod __submission_load_wasm {
 use __submission_load::*;
 #[cfg(target_family = "wasm")]
 use __submission_load_wasm::*;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod shutdown_tests {
+    use super::*;
+    use wgpu::util::DeviceExt;
+
+    #[test]
+    fn unpolled_read_and_sync_can_be_awaited_after_stream_shutdown() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &[1, 2, 3, 4],
+            usage: wgpu::BufferUsages::COPY_SRC,
+        });
+        let mut stream = WgpuStream::new(
+            device,
+            queue,
+            MemoryDeviceProperties::new(1 << 20, 256),
+            MemoryConfiguration::default(),
+            TimingMethod::System,
+            Arc::new(TimestampQuerySetBudget::unbounded()),
+            TimestampSampling::InCommandStream,
+            32,
+            Arc::default(),
+            false,
+            &DeviceCaptures::default(),
+            PoisonWatch::default(),
+            Arc::default(),
+        );
+        let id = StreamId::current();
+        let resource = WgpuResource::new(buffer, None, 0, 4);
+        let read = stream.read_resources(vec![(resource, [4].into(), 1)], id);
+        let sync = stream.sync(id);
+
+        let (done, stopped) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            drop(stream);
+            let _ = done.send(());
+        });
+        stopped
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("stream shutdown must not wait for the caller to poll its futures");
+        thread.join().unwrap();
+        future::block_on(sync).unwrap();
+        let data = future::block_on(read).unwrap();
+        assert_eq!(&data[0][..], &[1, 2, 3, 4]);
+    }
+}
