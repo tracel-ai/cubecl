@@ -1,5 +1,5 @@
 use super::host_importer::HostImporter;
-use super::{HostMemoryApi, HostRange, StorageHandle, StorageId};
+use super::{HostImport, HostMemoryApi, StorageHandle, StorageId};
 use crate::server::IoError;
 
 /// The host memory one device imported, which its kernels read in place, for a storage to hold
@@ -45,7 +45,7 @@ impl<A: HostMemoryApi> HostImports<A> {
     ///
     /// [`IoError::HostMemoryRefused`] when the driver refuses to pin the memory or to map it for
     /// this device, and the driver's error when it poisons the device.
-    pub fn import(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
+    pub fn import(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
         self.importer.import(host)
     }
 

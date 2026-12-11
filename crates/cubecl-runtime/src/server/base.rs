@@ -1,6 +1,6 @@
 use super::{CaptureStatus, DeviceCaptures, Handle};
 use crate::kernel::BufferIOAttr;
-use crate::storage::HostRange;
+use crate::storage::HostImport;
 use crate::{
     client::Client,
     compiler::CompilationError,
@@ -874,7 +874,7 @@ pub trait Server:
     /// default, a stream records a graph, or the driver refuses it.
     fn import_host_memory(
         &mut self,
-        host: HostRange,
+        host: HostImport,
         stream_id: StreamId,
     ) -> Result<Handle, ServerError> {
         let _ = stream_id;

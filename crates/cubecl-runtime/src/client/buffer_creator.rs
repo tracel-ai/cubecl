@@ -9,10 +9,9 @@ use crate::{
         CopyDescriptor, Handle, IoError, MemoryLayout, MemoryLayoutDescriptor,
         MemoryLayoutStrategy, Server, ServerError,
     },
-    storage::HostRange,
+    storage::HostImport,
 };
-use alloc::{format, sync::Arc, vec, vec::Vec};
-use core::ops::Range;
+use alloc::{format, vec, vec::Vec};
 use cubecl_common::{
     bytes::{AllocationProperty, Bytes},
     device_handle::DeviceHandle,
@@ -180,20 +179,9 @@ impl<'a> BufferCreator<'a> {
         });
     }
 
-    /// A handle to `range` of `host`, which the device reads in place.
-    pub fn import_host_memory(
-        &self,
-        host: &Arc<Bytes>,
-        range: Range<u64>,
-    ) -> Result<Handle, ServerError> {
-        if !self.client.features().host_memory_import {
-            return Err(IoError::HostMemoryRefused {
-                reason: format!("{} imports no host memory", self.client.service_id()).into(),
-                backtrace: BackTrace::capture(),
-            }
-            .into());
-        }
-        let host = HostRange::new(host.clone(), range)?;
+    /// A handle to `host`, which the device reads in place.
+    pub fn import_host_memory(&self, host: HostImport) -> Result<Handle, ServerError> {
+        self.require_host_memory_import()?;
         on_stream(self.client, move |server, stream_id| {
             server.import_host_memory(host, stream_id)
         })
@@ -238,6 +226,17 @@ impl<'a> BufferCreator<'a> {
         WindowCloser {
             device: self.client.device(),
             stream_id: self.stream_id,
+        }
+    }
+
+    fn require_host_memory_import(&self) -> Result<(), ServerError> {
+        match self.client.features().host_memory_import {
+            true => Ok(()),
+            false => Err(IoError::HostMemoryRefused {
+                reason: format!("{} imports no host memory", self.client.service_id()).into(),
+                backtrace: BackTrace::capture(),
+            }
+            .into()),
         }
     }
 }

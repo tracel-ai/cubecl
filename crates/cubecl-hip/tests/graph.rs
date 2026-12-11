@@ -11,7 +11,7 @@ use cubecl_environment::stream::StreamId;
 use cubecl_hip::HipRuntime;
 use cubecl_server::client::Graph;
 use cubecl_server::runtime::Runtime;
-use cubecl_server::storage::HOST_MEMORY_ALIGNMENT_BYTES;
+use cubecl_server::storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange};
 use std::sync::{Arc, Mutex};
 
 /// Graph capture holds the one cached client's stream for its whole window,
@@ -494,6 +494,10 @@ fn host_floats(values: &[f32]) -> Arc<Bytes> {
     Arc::new(memory)
 }
 
+fn whole(memory: &Arc<Bytes>) -> HostRange {
+    HostRange::new(memory.clone(), 0..HOST_MEMORY_ALIGNMENT_BYTES as u64).unwrap()
+}
+
 fn add_one_on(client: &Client, input: &Handle, output: &Handle, n: usize) {
     add_one::launch(
         client,
@@ -525,9 +529,7 @@ fn hip_graph_reads_imported_host_memory() {
     }
     let n = 4usize;
     let memory = host_floats(&[1.0, 2.0, 3.0, 4.0]);
-    let input = client
-        .import_host_memory(&memory, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
-        .unwrap();
+    let input = client.import_host_memory(whole(&memory)).unwrap();
     let output = client.empty(n * core::mem::size_of::<f32>());
 
     record_add_one(&client, &input, &output, n);
@@ -566,9 +568,7 @@ fn record_over_an_import_of_another_stream() -> Option<ImportOfAnotherStream> {
         importer.set_stream(StreamId { value: 4_000_001 });
         client.set_stream(StreamId { value: 4_000_002 });
     }
-    let input = importer
-        .import_host_memory(&memory, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
-        .unwrap();
+    let input = importer.import_host_memory(whole(&memory)).unwrap();
     let output = client.empty(n * core::mem::size_of::<f32>());
     // A planning run over the import would leave its bindings to the GC thread, which no sync joins.
     let planned = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
@@ -650,9 +650,7 @@ fn hip_graph_records_over_a_pending_import_release() {
     let n = 4usize;
     let output = client.empty(n * core::mem::size_of::<f32>());
     let released = host_floats(&[0.0; 4]);
-    let imported = client
-        .import_host_memory(&released, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
-        .unwrap();
+    let imported = client.import_host_memory(whole(&released)).unwrap();
     add_one_on(&client, &imported, &output, n);
     drop((imported, released));
     client.memory_cleanup().unwrap();
@@ -664,4 +662,12 @@ fn hip_graph_records_over_a_pending_import_release() {
     unsafe { graph.replay() }.expect("a replay should enqueue");
     let out = client.read_one(output).unwrap();
     assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
+}
+
+/// See [`cubecl_core::runtime_tests::host_memory::test_graph_sees_host_store_to_atomic_range`].
+#[test]
+fn hip_graph_sees_host_store_to_imported_atomic_range() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = HipRuntime::client(&Default::default());
+    cubecl_core::runtime_tests::host_memory::test_graph_sees_host_store_to_atomic_range(client);
 }

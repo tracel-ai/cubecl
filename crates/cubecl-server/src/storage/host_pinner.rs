@@ -1,7 +1,6 @@
 use super::HostMemoryApi;
 use crate::driver::DriverError;
 use alloc::vec::Vec;
-use cubecl_environment::bytes::Bytes;
 use cubecl_environment::sync::Mutex;
 
 /// Pins host memory on its first import and unpins it on its last release, counting the imports
@@ -20,24 +19,25 @@ impl HostPinner {
         }
     }
 
-    /// Counts an import of `memory`, pinning it when the driver holds no pin of it.
-    pub fn pin<A: HostMemoryApi>(&self, memory: &Bytes) -> Result<(), DriverError> {
-        let key = key(memory);
+    /// Counts an import of the `len` bytes at `ptr`, pinning them when the driver holds no pin
+    /// of them.
+    pub fn pin<A: HostMemoryApi>(&self, ptr: *const u8, len: usize) -> Result<(), DriverError> {
+        let key = (ptr as usize, len);
         let mut pins = self.pins.lock();
         if let Some((_, imports)) = pins.iter_mut().find(|(pinned, _)| *pinned == key) {
             *imports += 1;
             return Ok(());
         }
-        // SAFETY: the import holds `memory` until its last release unregisters it.
-        unsafe { A::host_register(memory)? };
+        // SAFETY: the import holds the memory until its last release unregisters it.
+        unsafe { A::host_register(ptr, len)? };
         pins.push((key, 1));
         Ok(())
     }
 
-    /// Counts a release of `memory`, unpinning it on the last. Memory the driver fails to unpin
-    /// stays counted as pinned, since the driver still holds it.
-    pub fn unpin<A: HostMemoryApi>(&self, memory: &Bytes) -> Result<(), DriverError> {
-        let key = key(memory);
+    /// Counts a release of the `len` bytes at `ptr`, unpinning them on the last. Memory the driver
+    /// fails to unpin stays counted as pinned, since the driver still holds it.
+    pub fn unpin<A: HostMemoryApi>(&self, ptr: *const u8, len: usize) -> Result<(), DriverError> {
+        let key = (ptr as usize, len);
         let mut pins = self.pins.lock();
         let at = pins
             .iter()
@@ -48,14 +48,10 @@ impl HostPinner {
             return Ok(());
         }
         // SAFETY: it pinned on its first import, and its last release runs once no device reads it.
-        unsafe { A::host_unregister(memory)? };
+        unsafe { A::host_unregister(ptr)? };
         pins.swap_remove(at);
         Ok(())
     }
-}
-
-fn key(memory: &Bytes) -> (usize, usize) {
-    (memory.as_ptr() as usize, memory.len())
 }
 
 #[cfg(test)]
@@ -63,6 +59,15 @@ mod tests {
     use super::*;
     use crate::storage::HOST_MEMORY_ALIGNMENT_BYTES;
     use crate::storage::host_memory_fake::{Fake, devices};
+    use cubecl_environment::bytes::Bytes;
+
+    fn pin(pinner: &HostPinner, memory: &Bytes) -> Result<(), DriverError> {
+        pinner.pin::<Fake>(memory.as_ptr(), memory.len())
+    }
+
+    fn unpin(pinner: &HostPinner, memory: &Bytes) -> Result<(), DriverError> {
+        pinner.unpin::<Fake>(memory.as_ptr(), memory.len())
+    }
 
     fn memory() -> Bytes {
         Bytes::zeroed_aligned(HOST_MEMORY_ALIGNMENT_BYTES, HOST_MEMORY_ALIGNMENT_BYTES).unwrap()
@@ -73,8 +78,8 @@ mod tests {
         let (driver, ..) = devices();
         let pinner = HostPinner::new();
         let memory = memory();
-        pinner.pin::<Fake>(&memory).unwrap();
-        pinner.pin::<Fake>(&memory).unwrap();
+        pin(&pinner, &memory).unwrap();
+        pin(&pinner, &memory).unwrap();
         assert_eq!(driver.pins.get(), 1);
     }
 
@@ -83,11 +88,11 @@ mod tests {
         let (driver, ..) = devices();
         let pinner = HostPinner::new();
         let memory = memory();
-        pinner.pin::<Fake>(&memory).unwrap();
-        pinner.pin::<Fake>(&memory).unwrap();
-        pinner.unpin::<Fake>(&memory).unwrap();
+        pin(&pinner, &memory).unwrap();
+        pin(&pinner, &memory).unwrap();
+        unpin(&pinner, &memory).unwrap();
         assert_eq!(driver.unpins.get(), 0);
-        pinner.unpin::<Fake>(&memory).unwrap();
+        unpin(&pinner, &memory).unwrap();
         assert_eq!(driver.unpins.get(), 1);
     }
 
@@ -100,8 +105,8 @@ mod tests {
                 .unwrap()
                 .into_shared();
         let prefix = whole.view(0, HOST_MEMORY_ALIGNMENT_BYTES).unwrap();
-        pinner.pin::<Fake>(&prefix).unwrap();
-        pinner.pin::<Fake>(&whole).unwrap();
+        pin(&pinner, &prefix).unwrap();
+        pin(&pinner, &whole).unwrap();
         assert_eq!(driver.pins.get(), 2);
     }
 
@@ -111,9 +116,9 @@ mod tests {
         let pinner = HostPinner::new();
         let memory = memory();
         driver.refuse_pin.set(true);
-        assert!(pinner.pin::<Fake>(&memory).is_err());
+        assert!(pin(&pinner, &memory).is_err());
         driver.refuse_pin.set(false);
-        pinner.pin::<Fake>(&memory).unwrap();
+        pin(&pinner, &memory).unwrap();
         assert_eq!(driver.pins.get(), 1);
     }
 
@@ -122,13 +127,13 @@ mod tests {
         let (driver, ..) = devices();
         let pinner = HostPinner::new();
         let memory = memory();
-        pinner.pin::<Fake>(&memory).unwrap();
+        pin(&pinner, &memory).unwrap();
         driver.refuse_unpin.set(true);
-        assert!(pinner.unpin::<Fake>(&memory).is_err());
+        assert!(unpin(&pinner, &memory).is_err());
         driver.refuse_unpin.set(false);
-        pinner.pin::<Fake>(&memory).unwrap();
+        pin(&pinner, &memory).unwrap();
         assert_eq!(driver.pins.get(), 1);
-        pinner.unpin::<Fake>(&memory).unwrap();
+        unpin(&pinner, &memory).unwrap();
         assert_eq!(driver.unpins.get(), 1);
     }
 }

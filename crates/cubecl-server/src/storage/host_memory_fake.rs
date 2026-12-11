@@ -2,7 +2,7 @@
 
 extern crate std;
 
-use super::{HostImports, HostMemoryApi, HostPins, HostRange};
+use super::{HostImport, HostImports, HostMemoryApi, HostPins, HostRange};
 use crate::device_events::EventApi;
 use crate::driver::DriverError;
 use alloc::boxed::Box;
@@ -91,31 +91,30 @@ impl EventApi for Fake {
     }
 }
 
-fn key(memory: &Bytes) -> (usize, usize) {
-    (memory.as_ptr() as usize, memory.len())
-}
-
 impl HostMemoryApi for Fake {
     fn host_pins() -> &'static HostPins {
         PINS.with(Cell::get)
     }
 
-    unsafe fn host_register(memory: &Bytes) -> Result<(), DriverError> {
+    unsafe fn host_register(ptr: *const u8, len: usize) -> Result<(), DriverError> {
         let driver = driver();
-        if driver.refuse_pin.get() || driver.held.borrow().contains(&key(memory)) {
+        if driver.refuse_pin.get() || driver.held.borrow().contains(&(ptr as usize, len)) {
             return Err(DriverError::new("register", 1));
         }
-        driver.held.borrow_mut().push(key(memory));
+        driver.held.borrow_mut().push((ptr as usize, len));
         driver.pins.set(driver.pins.get() + 1);
         Ok(())
     }
 
-    unsafe fn host_unregister(memory: &Bytes) -> Result<(), DriverError> {
+    unsafe fn host_unregister(ptr: *const u8) -> Result<(), DriverError> {
         let driver = driver();
         if driver.refuse_unpin.get() {
             return Err(DriverError::new("unpin", 1));
         }
-        driver.held.borrow_mut().retain(|held| *held != key(memory));
+        driver
+            .held
+            .borrow_mut()
+            .retain(|(held, _)| *held != ptr as usize);
         driver.unpins.set(driver.unpins.get() + 1);
         Ok(())
     }
@@ -142,8 +141,10 @@ pub fn devices() -> (&'static Driver, HostImports<Fake>, HostImports<Fake>) {
 }
 
 /// One chunk of aligned host memory, whole.
-pub fn host() -> HostRange {
+pub fn host() -> HostImport {
     let bytes =
         Bytes::zeroed_aligned(HOST_MEMORY_ALIGNMENT_BYTES, HOST_MEMORY_ALIGNMENT_BYTES).unwrap();
-    HostRange::new(Arc::new(bytes), 0..HOST_MEMORY_ALIGNMENT_BYTES as u64).unwrap()
+    HostRange::new(Arc::new(bytes), 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
+        .unwrap()
+        .into()
 }

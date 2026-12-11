@@ -1,4 +1,4 @@
-use super::{HostRange, StorageHandle, StorageId};
+use super::{HostImport, StorageHandle, StorageId};
 use crate::server::IoError;
 use alloc::format;
 use cubecl_environment::backtrace::BackTrace;
@@ -45,7 +45,7 @@ pub trait StorageAllocator: Send {
     ///
     /// [`IoError::HostMemoryRefused`] when this storage imports no host memory, which is the
     /// default, or the driver refuses to pin it.
-    fn import_host_memory(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
+    fn import_host_memory(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
         Err(IoError::HostMemoryRefused {
             reason: format!("this storage imports no host memory ({host:?})").into(),
             backtrace: BackTrace::capture(),

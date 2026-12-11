@@ -2,7 +2,7 @@ use crate::compute::events::Hip;
 use crate::compute::status::checked;
 use cubecl_core::server::IoError;
 use cubecl_server::storage::{
-    HostImports, HostRange, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
+    HostImport, HostImports, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
 };
 use std::collections::HashMap;
 
@@ -170,7 +170,7 @@ impl StorageAllocator for GpuStorage {
         ))
     }
 
-    fn import_host_memory(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
+    fn import_host_memory(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
         self.host_imports.import(host)
     }
 
