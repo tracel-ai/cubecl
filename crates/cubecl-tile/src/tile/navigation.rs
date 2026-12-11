@@ -107,9 +107,9 @@ pub fn revectored_parts(this: &Tile, #[comptime] width: usize) -> Tile {
         | TileKind::Procedural(_)
         | TileKind::Lines(_)
         | TileKind::PlaneTile(_)
-        | TileKind::PlanePartition(_) => panic!(
-            "Tile::revectored: only a shared-memory tile can be revectored"
-        ),
+        | TileKind::PlanePartition(_) => {
+            panic!("Tile::revectored: only a shared-memory tile can be revectored")
+        }
     };
     Tile::from_parts(
         kind,
