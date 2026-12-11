@@ -1391,9 +1391,7 @@ pub fn revectored<H: Numeric>(this: &Memory, #[comptime] width: usize) -> Memory
         "Tile::revectored: only dense, unswizzled stages in source order can be revectored"
     ));
     comptime!(assert!(
-        this.layout().paging.is_none()
-            && this.source_window().is_none()
-            && this.index().is_none(),
+        this.layout().paging.is_none() && this.source_window().is_none() && this.index().is_none(),
         "Tile::revectored: paged, gathered or indexed tiles cannot be revectored"
     ));
     let first_line = this.store().first_line();
