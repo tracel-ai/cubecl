@@ -9,8 +9,9 @@ use crate::{self as cubecl, as_type};
 use cubecl_environment::sync::LazyLock;
 
 use cubecl::prelude::*;
-use cubecl_ir::EnumSet;
+use cubecl_ir::{EnumSet, features::TypeUsage};
 use cubecl_runtime::server::Handle;
+use half::f16;
 
 /// Set by reductions: they round twice per term against a reference `f16` cannot hold.
 const ULPS_ALLOWED: f32 = 32.0;
@@ -1151,6 +1152,50 @@ pub fn test_dp4a<R: Runtime>(client: Client) {
 }
 
 #[cube(launch)]
+fn test_fdot2_mix_kernel(
+    a: &[Vector<f16, Const<2>>],
+    b: &[Vector<f16, Const<2>>],
+    c: &[f32],
+    output: &mut [f32],
+) {
+    if ABSOLUTE_POS < output.len() {
+        output[ABSOLUTE_POS] = fdot2_mix(a[ABSOLUTE_POS], b[ABSOLUTE_POS], c[ABSOLUTE_POS]);
+    }
+}
+
+pub fn test_fdot2_mix<R: Runtime>(client: Client) {
+    if !f16::supported_uses(&client).contains(TypeUsage::Arithmetic) {
+        return;
+    }
+
+    let a = [[1.5, -2.0], [65504.0, 65504.0], [0.25, 3.0]].map(|pair| pair.map(f16::from_f32));
+    let b = [[4.0, 0.5], [65504.0, -65504.0], [-8.0, 1024.0]].map(|pair| pair.map(f16::from_f32));
+    let c = [10.0f32, 0.0, -0.5];
+    let expected = core::array::from_fn::<_, 3, _>(|i| {
+        let [ax, ay] = a[i].map(f16::to_f32);
+        let [bx, by] = b[i].map(f16::to_f32);
+        c[i] + ax * bx + ay * by
+    });
+
+    let a = client.create_from_slice(f16::as_bytes(a.as_flattened()));
+    let b = client.create_from_slice(f16::as_bytes(b.as_flattened()));
+    let c = client.create_from_slice(f32::as_bytes(&c));
+    let output = client.empty(expected.len() * size_of::<f32>());
+    test_fdot2_mix_kernel::launch(
+        &client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(expected.len() as u32),
+        unsafe { BufferArg::from_raw_parts(a, 2 * expected.len()) },
+        unsafe { BufferArg::from_raw_parts(b, 2 * expected.len()) },
+        unsafe { BufferArg::from_raw_parts(c, expected.len()) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), expected.len()) },
+    );
+
+    let actual = client.read_one_unchecked(output);
+    assert_eq!(f32::from_bytes(&actual), expected);
+}
+
+#[cube(launch)]
 fn kernel_byte_permute<N: Size>(selectors: &[Vector<u32, N>], output: &mut [Vector<u32, N>]) {
     if ABSOLUTE_POS < output.len() {
         output[ABSOLUTE_POS] = byte_permute(
@@ -1395,6 +1440,7 @@ macro_rules! testgen_binary_untyped {
 
             add_test!(test_mulhi);
             add_test!(test_dp4a);
+            add_test!(test_fdot2_mix);
             add_test!(test_byte_permute);
             add_test!(test_byte_permute_vector);
             add_test!(test_powi_int);
