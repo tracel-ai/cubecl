@@ -17,7 +17,8 @@ use std::time::Duration;
 const WORD_COUNT: usize = HOST_MEMORY_ALIGNMENT_BYTES / 4;
 
 /// Far more spins than the host's delay takes, so a kernel that never sees the store hits it.
-const SPIN_CAP: u32 = 1 << 21;
+// Spins are a different time on every card: the cap only bounds a failing test, far past the delay.
+const SPIN_CAP: u32 = 1 << 28;
 const STORE_DELAY: Duration = Duration::from_millis(100);
 
 #[cube(launch_unchecked)]
@@ -386,8 +387,8 @@ pub fn test_kernel_sees_host_store_to_atomic_range(client: Client) {
     let count = spins_of(&client, spins);
     storer.join().unwrap();
     assert!(
-        count < SPIN_CAP,
-        "the kernel should see the host's store, spun {count}"
+        count > 0 && count < SPIN_CAP,
+        "the kernel should spin until it sees the host's store, spun {count}"
     );
 }
 
@@ -414,8 +415,8 @@ pub fn test_graph_sees_host_store_to_atomic_range(client: Client) {
         let count = spins_of(&client, spins.clone());
         storer.join().unwrap();
         assert!(
-            count < SPIN_CAP,
-            "the replay should see the host's store, spun {count}"
+            count > 0 && count < SPIN_CAP,
+            "the replay should spin until it sees the host's store, spun {count}"
         );
     }
 }
