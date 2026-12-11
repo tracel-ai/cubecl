@@ -2,7 +2,7 @@
 //! and the graphs it has captured.
 //!
 //! Every entry point here is a [`Server`] method, and the ones that write
-//! device memory run inside a [write scope](WriteScoped) — the taint
+//! device memory run inside a [write scope](ScopedWriter) — the taint
 //! bookkeeping is not spelled out on the failure paths, because a path that
 //! forgot it would be silent.
 
@@ -10,7 +10,7 @@ use crate::compute::driver::MetalBindings;
 use crate::compute::{Captures, Command, Window};
 use crate::{
     compute::context::MetalContext, compute::pipelines::MetalCompiledKernel,
-    compute::stream::MetalStreamBackend, memory::MetalStorage,
+    compute::stream::MetalEventStreamSyncer, memory::MetalStorage,
 };
 use cubecl_common::{
     bytes::Bytes,
@@ -36,8 +36,8 @@ use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
-    storage::{ComputeStorage, ManagedResource},
-    stream::{ExecuteScope, FailureStore, MultiStream, StreamCapture, WriteScoped, failed_writing},
+    storage::{ManagedResource, StorageAllocator},
+    stream::{ExecuteScope, MultiStream, ScopedWriter, StreamCapture},
     timestamp_profiler::TimestampProfiler,
 };
 use objc2::rc::Retained;
@@ -49,7 +49,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct MetalServer {
     context: MetalContext,
-    streams: MultiStream<MetalStreamBackend>,
+    streams: MultiStream<MetalEventStreamSyncer>,
     pub(crate) utilities: Arc<ServerUtilities>,
     timestamps: TimestampProfiler,
     /// The graphs this server has captured — see [`Captures`].
@@ -76,17 +76,17 @@ impl MetalServer {
         );
 
         let backend =
-            MetalStreamBackend::new(device, mem_props, mem_config, logger.clone(), captures);
+            MetalEventStreamSyncer::new(device, mem_props, mem_config, logger.clone(), captures);
 
         let config = {
             use cubecl_server::config::RuntimeConfig;
             cubecl_server::config::CubeClRuntimeConfig::get()
         };
-        let max_streams = config.streaming.max_streams;
+        let max_stream_count = config.streaming.max_stream_count;
 
         Self {
             context,
-            streams: MultiStream::new(logger, backend, max_streams),
+            streams: MultiStream::new(logger, backend, max_stream_count),
             utilities,
             timestamps: TimestampProfiler::default(),
             graphs: Captures::default(),
@@ -151,7 +151,7 @@ impl MetalServer {
         if !launch_mode.discards_launch() {
             let mut written = self.write_set();
             written.extend(bindings.buffers_written(None).cloned());
-            failed_writing(self, stream_id, written, ServerError::Launch(err));
+            self.fail_writing(stream_id, written, ServerError::Launch(err));
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }
@@ -242,8 +242,8 @@ impl MetalServer {
 
 impl ServerCommunication for MetalServer {}
 
-impl WriteScoped for MetalServer {
-    type Streams = MultiStream<MetalStreamBackend>;
+impl ScopedWriter for MetalServer {
+    type Streams = MultiStream<MetalEventStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.streams
@@ -255,9 +255,9 @@ impl WriteScoped for MetalServer {
         self.profile_failure(error);
     }
 
-    fn capturing(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
         self.streams
-            .try_stream_mut(&stream)
+            .get_mut(&stream)
             .map(|stream| &mut stream.capturing)
     }
 }
@@ -289,15 +289,18 @@ impl Server for MetalServer {
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
+        // Taken before the handle moves into the pool, for a failure to land on: a binding,
+        // which no `can_mut` counts, rather than a clone of the handle.
+        let binding = memory.to_binding();
         let result = self.command_no_inputs(stream_id).and_then(|mut command| {
             command
-                .initialize_memory(memory.clone(), size)
+                .initialize_memory(memory, size)
                 .map_err(ServerError::from)
         });
         // No stream to allocate on, or no memory to allocate: the buffer carries the
         // error instead.
         if let Err(error) = &result {
-            self.streams.fail_unallocated(&memory, error.clone());
+            self.streams.fail_unallocated(&binding, error.clone());
         }
         result
     }
@@ -308,7 +311,7 @@ impl Server for MetalServer {
         stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
         // Buffers another stream wrote are only as good as the work that wrote
-        // them; see `FailureStore::ensure_written`.
+        // them; see `MultiStream::ensure_written`.
         if let Err(err) = self
             .streams
             .ensure_written(descriptors.iter().map(|d| &d.handle))
@@ -380,7 +383,7 @@ impl Server for MetalServer {
                 // count buffer travels to everything downstream of it.
                 let mut written = self.write_set();
                 written.extend(bindings.buffers_written(io.as_deref()).cloned());
-                failed_writing(self, stream_id, written, err);
+                self.fail_writing(stream_id, written, err);
                 return;
             }
         };
@@ -448,6 +451,11 @@ impl Server for MetalServer {
         Window::on(&mut command).prepare(stream_id)
     }
 
+    fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        let mut command = self.command_no_inputs(stream_id)?;
+        Window::on(&mut command).prepare_retry(stream_id)
+    }
+
     fn graph_end_run(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
         let mut command = self.command_no_inputs(stream_id)?;
         Window::on(&mut command).end_run(stream_id)
@@ -495,7 +503,7 @@ impl Server for MetalServer {
         ExecuteScope::over(self, stream_id, written)
             .execute(|server| {
                 let mut streams = server.streams.resolve(stream_id, [].into_iter())?;
-                server.graphs.replay(graph, streams.current())
+                server.graphs.replay(graph, streams.current_mut())
             })
             .into_result()
     }
@@ -516,10 +524,10 @@ impl Server for MetalServer {
         // returns at enqueue time, so one may still be running against it. A
         // failed wait means no replay is still running, so destroying is safe.
         let synced = future::block_on(self.sync(Vec::new(), stream_id));
-        let stream = self.streams.try_stream_mut(&stream_id);
+        let stream = self.streams.get_mut(&stream_id);
         self.graphs.destroy(graph, stream);
         if let Err(err) = synced {
-            failed_writing(self, stream_id, written, err);
+            self.fail_writing(stream_id, written, err);
         }
     }
 
@@ -534,7 +542,7 @@ impl Server for MetalServer {
         }
         let mut streams = self.streams.resolve(stream_id, [].into_iter())?;
         let token = self.timestamps.start();
-        streams.current().queue().profile_windows.open(&token);
+        streams.current_mut().queue().profile_windows.open(&token);
         Ok(token)
     }
 
@@ -553,7 +561,7 @@ impl Server for MetalServer {
         // profile is exactly when the token errors, since a failure anywhere
         // in the window lands in it.
         let buffers = match self.streams.resolve(stream_id, [].into_iter()) {
-            Ok(mut streams) => streams.current().queue().profile_windows.close(&token),
+            Ok(mut streams) => streams.current_mut().queue().profile_windows.close(&token),
             Err(err) => {
                 self.timestamps.abandon(token);
                 return Err(ProfileError::from(&err));
@@ -601,7 +609,7 @@ impl Server for MetalServer {
         // every later flush's command buffers. No sync, which is the whole
         // difference from `end_profile`: nothing is going to read these
         // timestamps.
-        if let Some(stream) = self.streams.try_stream_mut(&stream_id) {
+        if let Some(stream) = self.streams.get_mut(&stream_id) {
             stream.queue().profile_windows.close(&token);
         }
         self.timestamps.abandon(token);
@@ -619,7 +627,7 @@ impl Server for MetalServer {
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
         if let Ok(mut command) = self.command_no_inputs(stream_id) {
-            command.stream().device_memory().mode(mode);
+            command.stream().device_memory_mut().mode(mode);
         }
     }
 }
@@ -631,7 +639,7 @@ impl ServerStorage for MetalServer {
         &mut self,
         binding: BufferBinding,
         stream_id: StreamId,
-    ) -> Result<ManagedResource<<MetalStorage as ComputeStorage>::Resource>, ServerError> {
+    ) -> Result<ManagedResource<<MetalStorage as StorageAllocator>::Resource>, ServerError> {
         // The same claim check a read makes: a buffer a failed launch never
         // filled reports the failure rather than handing back a pointer to
         // whatever was there before.

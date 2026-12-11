@@ -2,8 +2,22 @@
 
 use crate::prelude::*;
 use cubecl_core::ir::dialect::synchronization::{
-    FenceOp, MemoryOrder, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp, SyncScope,
+    FenceOp, MemoryOrder, ScheduleBarrierOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp,
+    SyncScope,
 };
+
+/// Only AMDGPU's scheduler takes a fence in the IR; elsewhere the barrier is nothing.
+#[op_interface_impl]
+impl LowerOp for ScheduleBarrierOp {
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        match scope.ctx().target() {
+            #[cfg(feature = "amdgpu")]
+            LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_schedule_barrier(scope),
+            _ => {}
+        }
+        vec![]
+    }
+}
 
 #[op_interface_impl]
 impl LowerOp for SyncOp {
@@ -51,15 +65,14 @@ impl LowerOp for SyncOp {
     }
 }
 
-/// The plane barrier: `bar.warp.sync` and the wavefront fence order every address space among
-/// the plane's units already, storage included.
+/// `bar.warp.sync` orders every address space among the plane's units, storage included.
 #[op_interface_impl]
 impl LowerOp for SyncPlaneStorageOp {
     fn lower(&self, scope: &Scope) -> Vec<Value> {
         match scope.ctx().target() {
             LlvmTarget::Cpu => {}
             #[cfg(feature = "amdgpu")]
-            LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_sync_plane(scope),
+            LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_sync_plane_storage(scope),
             #[cfg(feature = "nvptx")]
             LlvmTarget::Nvptx => crate::nvptx::synchronization::lower_sync_plane(scope),
         }

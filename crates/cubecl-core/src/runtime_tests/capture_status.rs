@@ -180,3 +180,11 @@ pub fn a_work_that_panics_leaves_no_capture<R: Runtime>() {
         "the stream runs its launches again"
     );
 }
+
+/// Capturing a window that enqueues no device work seals and replays as a no-op.
+pub fn an_empty_capture_seals_and_replays<R: Runtime>() {
+    let client = R::client(&Default::default());
+    let (graph, ()) = client.capture(|| {}).expect("empty capture should succeed");
+    unsafe { graph.replay() }.expect("empty replay should succeed");
+    unsafe { graph.replay() }.expect("second empty replay should succeed");
+}

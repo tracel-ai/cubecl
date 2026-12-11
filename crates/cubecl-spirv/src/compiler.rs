@@ -48,6 +48,7 @@ use cubecl_opt::passes::{
     sccp::SCCPPass,
     simple_cse::SimpleCSEPass,
     sroa::SROAPass,
+    stack_move::RemoveStackMoves,
     uniformity::{DYNAMICALLY_UNIFORM_ATTR, MarkDynamicallyUniformPass, UniformAttr},
 };
 use cubecl_runtime::compiler::CompilationError;
@@ -247,10 +248,14 @@ impl SpirvCompiler {
         // Polyfills such as powi can introduce loops after the initial branch conversion.
         func_passes.add_pass(BranchToSCFPass::default());
         func_passes.add_pass(DCEPass);
+        func_passes.add_pass(Mem2RegPass);
+        func_passes.add_pass(RemoveStackMoves);
+        func_passes.add_pass(DCEPass);
         func_passes.add_pass(SROAPass);
 
         func_passes.add_pass(Mem2RegPass);
         func_passes.add_pass(SROAPass);
+        func_passes.add_pass(Mem2RegPass);
         func_passes.add_pass(DCEPass);
 
         passes.add_pass(NestedOpsPass::new(func_passes));

@@ -1,142 +1,405 @@
 //! The manual-mma leaf: `acc += lhs · rhs` via
 //! [`MmaDefinition::execute`](cubecl::cmma::MmaDefinition).
 
-use cubecl::cmma::{MatrixIdent, MatrixLayout};
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::plane::base::PlaneTileExpand;
+use crate::tile::kind::plane::mma::base::{
+    MmaFragmentExpand, load_fragment, mma_execute, register_lhs_size, register_rhs_size,
+};
+use crate::tile::kind::plane::mma::block_scaled::mma_execute_block_scaled;
+use crate::tile::kind::plane::mma::lane_runs::instruction_depth;
+use crate::tile::kind::plane::mma::steps::steps_decline;
+use cubecl::cmma::{MatrixIdent, MatrixLayout, MmaDefinition};
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::operand::packing::Packing;
+use crate::ops::matmul::instruction::MmaShape;
+use crate::ops::matmul::mma_io::MmaIo;
+use crate::space::base::Space;
+use crate::stage::pipeline::pipelining::{FragmentLoads, PipelineBoundary};
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
+use crate::tile::kind::plane::mma::base::{
+    DeepLoad, FragmentWindow, MmaData, MmaFragment, MmaFragmentSpec,
+};
+use crate::tile::kind::plane::mma::widths::{NA, NL, NR};
 
+/// [`MmaData::mma`]: `this += lhs · rhs`, `k` deep, through the manual-mma instruction, its
+/// fragments loaded out of shared memory as `fragments` says.
 #[cube]
-impl MmaData {
-    /// `acc += lhs · rhs`, `k` deep: the leaf this accumulator was opened at, or the run of
-    /// accumulators its left factor holds ([`PlaneTile::mma`]).
-    pub(crate) fn mma<A: Numeric, L: Numeric, R: Numeric>(
-        &mut self,
-        lhs: &Tile,
-        rhs: &Tile,
-        #[comptime] k: usize,
-    ) {
-        let m = comptime!(self.m);
-        let n = comptime!(self.n);
-        let io = comptime!(self.io);
-        let operands = comptime!(self.operands);
-        let (lhs_layout, rhs_layout) =
-            comptime!(window_layouts(&lhs.place.space, &rhs.place.space));
-        let load = deep_load(lhs, rhs);
-        let keys = lhs.rhs_keys();
-        let rhs_io = comptime!(MmaIo {
+pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
+    this: &mut MmaData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] k: usize,
+    #[comptime] fragments: FragmentLoads,
+) {
+    let spec = comptime!(this.spec());
+    let shape = comptime!(MmaShape { k, ..spec.shape });
+    let (lhs_layout, rhs_layout) = comptime!(window_layouts(
+        &lhs.placement().space,
+        &rhs.placement().space
+    ));
+    let load = deep_load(lhs, rhs);
+    let keys = lhs.rhs_keys();
+    let lhs_spec = comptime!(MmaFragmentSpec {
+        shape,
+        layout: lhs_layout,
+        ..spec
+    });
+    let rhs_spec = comptime!(MmaFragmentSpec {
+        shape,
+        layout: rhs_layout,
+        io: MmaIo {
             rhs_keys: keys,
-            ..io
-        });
-        let a = lhs.mma_operand::<L>(MatrixIdent::A, m, n, k, lhs_layout, io, operands, load);
-        let b = rhs.mma_operand::<R>(MatrixIdent::B, m, n, k, rhs_layout, rhs_io, operands, load);
-
-        match &mut self.fragment {
-            MmaFragment::Acc(acc) => match (&a.fragment, &b.fragment) {
-                (MmaFragment::Lhs(af), MmaFragment::Rhs(bf)) => {
-                    mma_execute::<L, R, A>(af.at::<L>(), bf.at::<R>(), acc.at_mut::<A>(), m, n, k)
-                }
-                (
-                    MmaFragment::LhsBlockScaled(af, a_scales),
-                    MmaFragment::RhsBlockScaled(bf, b_scales),
-                ) => mma_execute_block_scaled::<A>(
-                    af,
-                    a_scales,
-                    bf,
-                    b_scales,
-                    acc.at_mut::<A>(),
-                    operands.block_scaled().expect(
-                        "MmaData::mma: block-scaled fragments are contracted under their form",
-                    ),
-                    m,
-                    n,
-                    k,
-                ),
-                _ => panic!(
-                    "MmaData::mma: operands must carry the Lhs/Rhs roles, both block-scaled or \
-                     neither"
-                ),
-            },
-            MmaFragment::Lhs(_)
-            | MmaFragment::Rhs(_)
-            | MmaFragment::LhsBlockScaled(..)
-            | MmaFragment::RhsBlockScaled(..) => {
-                panic!("MmaData::mma: the accumulator must carry the Acc role")
-            }
+            ..spec.io
+        },
+        ..spec
+    });
+    match this.fragment_mut() {
+        MmaFragment::Acc(acc) => contract_into::<A, L, R>(
+            lhs,
+            rhs,
+            acc.at_mut::<A>(),
+            lhs_spec,
+            rhs_spec,
+            load,
+            fragments,
+        ),
+        MmaFragment::Lhs(_)
+        | MmaFragment::Rhs(_)
+        | MmaFragment::LhsBlockScaled(..)
+        | MmaFragment::RhsBlockScaled(..) => {
+            panic!("MmaData::mma: the accumulator must carry the Acc role")
         }
     }
 }
 
+/// `acc += lhs · rhs`, a step at a time as its fragments load where the contraction
+/// [`contracts_as_it_loads`] and `fragments` loads them ahead, else every step loaded whole first.
 #[cube]
-impl Tile {
-    /// This factor as the `ident` operand of a manual-mma contraction: the fragment it holds, the
-    /// accumulators it holds along `k` reread as the `A` they contract as, or its window loaded in
-    /// `layout`, a fragment deeper than its instruction as `load` says.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn mma_operand<T: Numeric>(
-        &self,
-        #[comptime] ident: MatrixIdent,
-        #[comptime] m: usize,
-        #[comptime] n: usize,
-        #[comptime] k: usize,
-        #[comptime] layout: MatrixLayout,
-        #[comptime] io: MmaIo,
-        #[comptime] operands: MmaOperands,
-        #[comptime] load: DeepLoad,
-    ) -> MmaData {
-        match &self.kind {
-            TileKind::PlaneTile(tile) => match tile {
-                PlaneTile::Mma(data) => match &data.fragment {
-                    // A left factor held as an accumulator, a run of one.
-                    MmaFragment::Acc(_) => {
-                        comptime!(assert!(
-                            ident == MatrixIdent::A,
-                            "Tile::mma_operand: an accumulator is reread as the A operand alone"
-                        ));
-                        let mut run = Sequence::<PlaneTile>::new();
-                        run.push(tile.clone());
-                        accumulators_as_a::<T>(&run, m, n, k, io, operands)
-                    }
-                    MmaFragment::Lhs(_)
-                    | MmaFragment::Rhs(_)
-                    | MmaFragment::LhsBlockScaled(..)
-                    | MmaFragment::RhsBlockScaled(..) => data.clone(),
-                },
-                PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-                    panic!("Tile::mma_operand: a held operand must be an mma fragment")
-                }
-            },
-            // A left factor held as accumulators along `k`: an instruction deeper than they are
-            // wide reads them as one `A`, as an attention's value reads its scores.
-            TileKind::PlanePartition(partition) => {
-                comptime!(assert!(
-                    ident == MatrixIdent::A
-                        && partition.m_tiles == 1
-                        && layout == MatrixLayout::RowMajor,
-                    "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
-                     along the contraction, read as the A operand of one instruction"
-                ));
-                accumulators_as_a::<T>(&partition.frags, m, n, k, io, operands)
-            }
-            TileKind::Memory(_) => {
-                let mut data = MmaData::operand::<T>(ident, m, n, k, layout, io, operands);
-                data.load_window::<T>(self, load);
-                data
-            }
-            TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => {
-                panic!("Tile::mma_operand: an operand must be a fragment or a memory window")
-            }
+fn contract_into<A: Numeric, L: Numeric, R: Numeric>(
+    lhs: &Tile,
+    rhs: &Tile,
+    acc: &mut Array<Vector<A, NA>>,
+    #[comptime] lhs_spec: MmaFragmentSpec,
+    #[comptime] rhs_spec: MmaFragmentSpec,
+    #[comptime] load: DeepLoad,
+    #[comptime] fragments: FragmentLoads,
+) {
+    let stepped = contracts_as_it_loads::<L, R>(lhs, rhs, lhs_spec, rhs_spec, load);
+    match comptime!((stepped, fragments)) {
+        (true, FragmentLoads::Ahead { steps_ahead }) => mma_as_it_loads::<A, L, R>(
+            lhs,
+            rhs,
+            acc,
+            lhs_spec,
+            rhs_spec,
+            steps_ahead,
+            fragments.boundary(),
+        ),
+        _ => mma_loaded_whole::<A, L, R>(lhs, rhs, acc, lhs_spec, rhs_spec, load),
+    }
+}
+
+/// Whether a contraction of `lhs · rhs`, loaded as `load` says, is a step at a time out of two
+/// plain, unscaled shared-memory windows deeper than its instruction, under no block-scaled form:
+/// the contraction whose steps can each load their own fragments, ahead of their instruction.
+/// Each window is held to [`steps_decline`], the condition the whole load of its steps holds it to.
+#[cube]
+fn contracts_as_it_loads<L: Numeric, R: Numeric>(
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] lhs_spec: MmaFragmentSpec,
+    #[comptime] rhs_spec: MmaFragmentSpec,
+    #[comptime] load: DeepLoad,
+) -> comptime_type!(bool) {
+    let depth = instruction_depth::<L>(lhs_spec.shape);
+    let (lhs_memory, rhs_memory) = (lhs.is_memory(), rhs.is_memory());
+    let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
+    let lhs_decline = steps_decline::<L>(lhs, MatrixIdent::A, lhs_spec.layout, lhs_spec.shape);
+    let rhs_decline = steps_decline::<R>(rhs, MatrixIdent::B, rhs_spec.layout, rhs_spec.shape);
+    comptime!(
+        lhs_spec.shape.k > depth
+            && lhs_spec.operands.block_scaled().is_none()
+            && load == DeepLoad::Steps
+            && lhs_memory
+            && rhs_memory
+            && matches!(lhs_packing, Packing::Plain)
+            && matches!(rhs_packing, Packing::Plain)
+            && lhs_decline.is_none()
+            && rhs_decline.is_none()
+    )
+}
+
+/// `acc += lhs · rhs` out of two plain shared-memory windows `lhs_spec.shape.k` deep, an
+/// instruction at a time, each step's fragments loaded `steps_ahead` steps before its instruction
+/// into a ring of `steps_ahead + 1` slots of each factor, each instruction between two marks of
+/// `boundary`: no load moves across one, and the unit holds the ring alone, rather
+/// than every step of both factors.
+#[cube]
+fn mma_as_it_loads<A: Numeric, L: Numeric, R: Numeric>(
+    lhs: &Tile,
+    rhs: &Tile,
+    acc: &mut Array<Vector<A, NA>>,
+    #[comptime] lhs_spec: MmaFragmentSpec,
+    #[comptime] rhs_spec: MmaFragmentSpec,
+    #[comptime] steps_ahead: usize,
+    boundary: PipelineBoundary,
+) {
+    let shape = lhs_spec.shape;
+    let MmaShape { m, n, k } = shape;
+    let depth = instruction_depth::<L>(shape);
+    let def = MmaDefinition::<L, R, A>::new(m, n, depth);
+    register_lhs_size::<L>(&MmaDefinition::<L, L, L>::new(m, n, depth));
+    register_rhs_size::<R>(&MmaDefinition::<R, R, R>::new(m, n, depth));
+    let a_vectors = def.vectors_per_lane(MatrixIdent::A);
+    let b_vectors = def.vectors_per_lane(MatrixIdent::B);
+    let ring = comptime!(FragmentRing::new(k / depth, depth, steps_ahead));
+    let mut a_ring = Sequence::<Array<Vector<L, NL>>>::new();
+    let mut b_ring = Sequence::<Array<Vector<R, NR>>>::new();
+    #[unroll]
+    for _ in 0..ring.slot_count {
+        a_ring.push(Array::<Vector<L, NL>>::new(a_vectors));
+        b_ring.push(Array::<Vector<R, NR>>::new(b_vectors));
+    }
+    #[unroll]
+    for step in 0..ring.ahead_step_count {
+        let slot = ring.slot_of_step(step);
+        load_step::<A, L, R>(
+            lhs,
+            rhs,
+            a_ring.index_mut(slot),
+            b_ring.index_mut(slot),
+            &def,
+            lhs_spec,
+            rhs_spec,
+            step * ring.step_depth,
+        );
+    }
+    #[unroll]
+    for step in 0..ring.step_count {
+        let loaded = step + ring.ahead_step_count;
+        let load_slot = ring.slot_of_step(loaded);
+        if loaded < ring.step_count {
+            load_step::<A, L, R>(
+                lhs,
+                rhs,
+                a_ring.index_mut(load_slot),
+                b_ring.index_mut(load_slot),
+                &def,
+                lhs_spec,
+                rhs_spec,
+                loaded * ring.step_depth,
+            );
+        }
+        boundary.mark();
+        let slot = ring.slot_of_step(step);
+        def.execute_inplace(a_ring.index(slot), b_ring.index(slot), acc);
+        boundary.mark();
+    }
+}
+
+/// Where the fragments of each step of a contraction `step_count` instructions deep lie in the
+/// rings [`mma_as_it_loads`] keeps, `ahead_step_count` steps loading while one is contracted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FragmentRing {
+    /// The contraction's instructions.
+    pub step_count: usize,
+    /// The depth along `k` of one instruction.
+    pub step_depth: usize,
+    /// The steps loaded ahead of the one contracted, fewer than `step_count`.
+    pub ahead_step_count: usize,
+    /// The steps each ring holds.
+    pub slot_count: usize,
+}
+
+impl FragmentRing {
+    /// The ring of a contraction `step_count` instructions `step_depth` deep, loading
+    /// `steps_ahead` of them ahead where it has that many after the first.
+    pub fn new(step_count: usize, step_depth: usize, steps_ahead: usize) -> Self {
+        let ahead_step_count = steps_ahead.min(step_count.saturating_sub(1));
+        Self {
+            step_count,
+            step_depth,
+            ahead_step_count,
+            slot_count: ahead_step_count + 1,
         }
     }
+
+    /// Which slot of the rings holds step `step`'s fragments: the slot its index wraps to.
+    ///
+    /// # Assumptions
+    ///
+    /// `self.slot_count >= 1`.
+    pub fn slot_of_step(&self, step: usize) -> usize {
+        step % self.slot_count
+    }
+}
+
+/// One step's fragments of both factors at `k_offset`, loaded directly into `a_slot` and `b_slot`.
+#[cube]
+fn load_step<A: Numeric, L: Numeric, R: Numeric>(
+    lhs: &Tile,
+    rhs: &Tile,
+    a_slot: &mut Array<Vector<L, NL>>,
+    b_slot: &mut Array<Vector<R, NR>>,
+    def: &MmaDefinition<L, R, A>,
+    #[comptime] lhs_spec: MmaFragmentSpec,
+    #[comptime] rhs_spec: MmaFragmentSpec,
+    #[comptime] k_offset: usize,
+) {
+    let MmaShape { m, n, k } = lhs_spec.shape;
+    load_fragment(
+        lhs,
+        a_slot,
+        def,
+        comptime!(FragmentWindow {
+            ident: MatrixIdent::A,
+            layout: lhs_spec.layout,
+            edges: (m, k),
+            k_offset,
+        }),
+        lhs_spec.io,
+    );
+    load_fragment(
+        rhs,
+        b_slot,
+        def,
+        comptime!(FragmentWindow {
+            ident: MatrixIdent::B,
+            layout: rhs_spec.layout,
+            edges: (k, n),
+            k_offset,
+        }),
+        rhs_spec.io,
+    );
+}
+
+/// [`mma`] with each factor's fragments loaded whole, every step of them, before any instruction.
+#[cube]
+fn mma_loaded_whole<A: Numeric, L: Numeric, R: Numeric>(
+    lhs: &Tile,
+    rhs: &Tile,
+    acc: &mut Array<Vector<A, NA>>,
+    #[comptime] lhs_spec: MmaFragmentSpec,
+    #[comptime] rhs_spec: MmaFragmentSpec,
+    #[comptime] load: DeepLoad,
+) {
+    let shape = lhs_spec.shape;
+    let operands = lhs_spec.operands;
+    let a = lhs.mma_operand::<L>(MatrixIdent::A, lhs_spec, load);
+    let b = rhs.mma_operand::<R>(MatrixIdent::B, rhs_spec, load);
+
+    match (a.fragment(), b.fragment()) {
+        (MmaFragment::Lhs(af), MmaFragment::Rhs(bf)) => {
+            mma_execute::<L, R, A>(af.at::<L>(), bf.at::<R>(), acc, shape)
+        }
+        (MmaFragment::LhsBlockScaled(af, a_scales), MmaFragment::RhsBlockScaled(bf, b_scales)) => {
+            mma_execute_block_scaled::<A>(
+                af,
+                a_scales,
+                bf,
+                b_scales,
+                acc,
+                operands
+                    .block_scaled()
+                    .expect("MmaData::mma: block-scaled fragments are contracted under their form"),
+                shape,
+            )
+        }
+        _ => panic!(
+            "MmaData::mma: operands must carry the Lhs/Rhs roles, both block-scaled or neither"
+        ),
+    }
+}
+
+#[cube]
+pub fn mma_operand<T: Numeric>(
+    this: &Tile,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] spec: MmaFragmentSpec,
+    #[comptime] load: DeepLoad,
+) -> MmaData {
+    match &this.kind() {
+        TileKind::PlaneTile(tile) => match tile {
+            PlaneTile::Mma(data) => match data.fragment() {
+                // A left factor held as an accumulator, a run of one.
+                MmaFragment::Acc(_) => accumulator_as_a::<T>(data, ident, spec),
+                MmaFragment::Lhs(_)
+                | MmaFragment::Rhs(_)
+                | MmaFragment::LhsBlockScaled(..)
+                | MmaFragment::RhsBlockScaled(..) => data.clone(),
+            },
+            PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
+                panic!("Tile::mma_operand: a held operand must be an mma fragment")
+            }
+        },
+        // A left factor held as accumulators along `k`: an instruction deeper than they are
+        // wide reads them as one `A`, as an attention's value reads its scores.
+        TileKind::PlanePartition(partition) => grid_as_a::<T>(partition, ident, spec),
+        TileKind::Memory(_) => loaded_operand::<T>(this, ident, spec, load),
+        TileKind::TmaGmem(_) | TileKind::Procedural(_) | TileKind::Lines(_) => {
+            panic!("Tile::mma_operand: an operand must be a fragment or a memory window")
+        }
+    }
+}
+
+/// The one accumulator `data`, reread as a run of one as the `A` operand.
+#[cube]
+fn accumulator_as_a<T: Numeric>(
+    data: &MmaData,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] spec: MmaFragmentSpec,
+) -> MmaData {
+    comptime!(assert!(
+        ident == MatrixIdent::A,
+        "Tile::mma_operand: an accumulator is reread as the A operand alone"
+    ));
+    let mut run = Sequence::<MmaData>::new();
+    run.push(data.clone());
+    MmaData::from_accumulators_as_a::<T>(&run, spec)
+}
+
+/// The grid of accumulators `partition`, one along `m`, reread as the `A` operand of one
+/// instruction.
+#[cube]
+fn grid_as_a<T: Numeric>(
+    partition: &PlanePartition,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] spec: MmaFragmentSpec,
+) -> MmaData {
+    comptime!(assert!(
+        ident == MatrixIdent::A
+            && partition.tiles().0 == 1
+            && spec.layout == MatrixLayout::RowMajor,
+        "Tile::mma_operand: a grid of fragments is an operand only as accumulators \
+         along the contraction, read as the A operand of one instruction"
+    ));
+    MmaData::from_accumulators_as_a::<T>(partition.mma_fragments(), spec)
+}
+
+/// A new `ident` fragment loaded from the memory window `this` is.
+#[cube]
+fn loaded_operand<T: Numeric>(
+    this: &Tile,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] spec: MmaFragmentSpec,
+    #[comptime] load: DeepLoad,
+) -> MmaData {
+    let mut data = MmaData::operand::<T>(ident, spec);
+    data.load_window::<T>(this, load);
+    data
 }
 
 /// How a contraction loads its factors' fragments where they are deeper than its instruction:
-/// in lane runs where both are memory windows and either lies in global memory, where whole loads
-/// pay, or holds packed codes under scales that are not words, which only a lane run decodes as
-/// it loads; else a step at a time, which `ldmatrix` reads out of shared memory and a factor
-/// already in fragments holds.
+/// in lane runs where both are memory windows and either holds packed codes under scales that are
+/// not words, which only a lane run decodes as it loads, at any depth; in lane runs where either
+/// lies in global memory, where whole loads pay; else a step at a time, which `ldmatrix` reads out
+/// of shared memory and a factor already in fragments holds.
 #[cube]
-pub(crate) fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
+pub fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
     let (lhs_window, rhs_window) = (lhs.is_memory(), rhs.is_memory());
     let (lhs_shared, rhs_shared) = (lhs.is_shared(), rhs.is_shared());
     let (lhs_packing, rhs_packing) = (lhs.packing(), rhs.packing());
@@ -146,31 +409,69 @@ pub(crate) fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
         let decoded_in_runs = |packing: Packing, words: bool| !packing.as_stored() && !words;
         let packed_codes =
             decoded_in_runs(lhs_packing, lhs_words) || decoded_in_runs(rhs_packing, rhs_words);
-        match lhs_window && rhs_window && (!(lhs_shared && rhs_shared) || packed_codes) {
-            true => DeepLoad::LaneRuns,
-            false => DeepLoad::Steps,
+        match (
+            lhs_window && rhs_window,
+            packed_codes,
+            lhs_shared && rhs_shared,
+        ) {
+            (true, true, _) => DeepLoad::CodeRuns,
+            (true, false, false) => DeepLoad::LaneRuns,
+            _ => DeepLoad::Steps,
         }
     })
 }
 
 /// Each factor's window layout: `A` row-major and `B` col-major when its trailing dimension is
 /// contracted, the opposite otherwise.
-pub(crate) fn window_layouts(lhs: &Space, rhs: &Space) -> (MatrixLayout, MatrixLayout) {
-    let trailing = |space: &Space| space.dimension_at(space.rank() - 1);
-    let lhs_layout = match rhs.contains(trailing(lhs)) {
-        true => MatrixLayout::RowMajor,
-        false => MatrixLayout::ColMajor,
-    };
-    let rhs_layout = match lhs.contains(trailing(rhs)) {
-        true => MatrixLayout::ColMajor,
-        false => MatrixLayout::RowMajor,
-    };
-    (lhs_layout, rhs_layout)
+pub fn window_layouts(lhs: &Space, rhs: &Space) -> (MatrixLayout, MatrixLayout) {
+    (
+        window_layout(lhs, rhs, [MatrixLayout::RowMajor, MatrixLayout::ColMajor]),
+        window_layout(rhs, lhs, [MatrixLayout::ColMajor, MatrixLayout::RowMajor]),
+    )
+}
+
+/// The layout of a factor spanning `own` against one spanning `other`: the first of `layouts`
+/// where `other` spans its trailing dimension, the contracted one, the second otherwise.
+fn window_layout(own: &Space, other: &Space, layouts: [MatrixLayout; 2]) -> MatrixLayout {
+    if other.contains(own.dimension_at(own.rank() - 1)) {
+        layouts[0]
+    } else {
+        layouts[1]
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::FragmentRing;
+
+    /// Each step lands in the slot its index wraps to, the ring holding one step more than it
+    /// loads ahead.
+    #[test]
+    fn a_step_lands_in_its_wrapped_slot() {
+        let ring = FragmentRing::new(8, 16, 1);
+        assert_eq!(
+            [
+                ring.slot_of_step(0),
+                ring.slot_of_step(1),
+                ring.slot_of_step(2),
+                ring.slot_of_step(3),
+            ],
+            [0, 1, 0, 1]
+        );
+    }
+
+    /// A contraction loads ahead no further than its last step.
+    #[test]
+    fn ahead_stops_at_the_last_step() {
+        assert_eq!(FragmentRing::new(2, 16, 5).ahead_step_count, 1);
+        assert_eq!(FragmentRing::new(1, 16, 3).ahead_step_count, 0);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::space::dimension::Dimension;
 
     const B: Dimension = Dimension(0);
     const M: Dimension = Dimension(1);

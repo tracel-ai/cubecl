@@ -2,7 +2,7 @@ use cubecl::prelude::*;
 use cubecl_core::{self as cubecl, ir::ElemType};
 use cubecl_runtime::{
     server::Handle,
-    throughput::{DEFAULT_WORKING_SET_BYTES, MemorySpec, ThroughputError},
+    throughput::{DEFAULT_WORKING_SET_BYTES, MemoryAccess, MemorySpec, ThroughputError},
 };
 
 use crate::throughput::LaunchConfig;
@@ -17,6 +17,13 @@ const POOL_WINDOWS: usize = 2;
 /// much of the device's allocation as leaves room for the pool around it.
 pub(crate) fn window_cap(max_alloc: u64) -> u64 {
     (DEFAULT_WORKING_SET_BYTES.min(max_alloc / POOL_WINDOWS as u64)).max(1)
+}
+
+/// The largest working set `access` is probed at on a device that allocates at most
+/// `max_alloc` at once: the largest window one buffer holds, times the buffers the access
+/// touches.
+pub(crate) fn working_set_cap(max_alloc: u64, access: MemoryAccess) -> u64 {
+    window_cap(max_alloc) * access.buffer_count()
 }
 
 /// The buffer geometry and launch shape a memory probe uses to move a working
@@ -113,7 +120,7 @@ impl MemoryProbe {
     /// kernel that moves little has little in flight, and that is precisely
     /// what limits it.
     fn sized(shape: DeviceShape, line_bytes: usize, spec: MemorySpec, blocked: bool) -> Self {
-        let buffers = spec.access.buffers() as usize;
+        let buffers = spec.access.buffer_count() as usize;
         let window_bytes = (spec.bytes.min(usize::MAX as u64) as usize) / buffers;
 
         let cap_lines = (window_cap(shape.max_alloc as u64) as usize / line_bytes).max(1);

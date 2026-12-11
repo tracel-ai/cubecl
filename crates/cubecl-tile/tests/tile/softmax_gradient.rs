@@ -15,6 +15,7 @@
 
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{client::Client, prelude::*, zspace::Shape};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Dimension, Levels, Partitioning, Semiring, SoftwareMatmul, Space, StageStorage, Stages, Tile,
     TileSpec, TileTensor, TileTensorLaunch,
@@ -79,7 +80,7 @@ fn by_queries(
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let mut delta_u = delta.at(&unit);
@@ -140,7 +141,7 @@ fn by_keys(
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let (query_u, key_u, value_u) = (query.at(&unit), key.at(&unit), value.at(&unit));
@@ -226,12 +227,12 @@ fn by_plane_fragments(
             let walk = plane.walk();
             let mut rows_s = rows
                 .at(&plane)
-                .stage_for(&walk, StageStorage::Strided, None);
+                .stage_for(&walk, StageStorage::STRIDED, None);
             rows_s.copy_from(&rows.at(&plane));
             let mut rows_gradient_s =
                 rows_gradient
                     .at(&plane)
-                    .stage_for(&walk, StageStorage::Strided, None);
+                    .stage_for(&walk, StageStorage::STRIDED, None);
             rows_gradient_s.copy_from(&rows_gradient.at(&plane));
             sync_plane();
             let scores =
@@ -247,11 +248,11 @@ fn by_plane_fragments(
                 &walk,
                 &cols.at(&plane),
                 &cols_gradient.at(&plane),
-                StageStorage::Strided,
-                1usize,
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
                 None,
             );
-            stages.pipelined(walk, |slot, stage| {
+            stages.walk(walk, |slot, stage| {
                 let bias_s = bias_p.at(stage);
                 slot.consume(|cols_s, cols_gradient_s| {
                     let mut score = scores.clone();
@@ -297,6 +298,7 @@ fn logsumexp_of(
     space: Partitioning,
     #[comptime] rows: usize,
     #[comptime] block: usize,
+    #[comptime] probability_scale_exponent: u32,
 ) {
     let (query, key, logsumexp) = (
         query.tile(&space),
@@ -308,11 +310,12 @@ fn logsumexp_of(
         Causal { keys, queries },
     )
     .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let (query_u, key_u, bias_u) = (query.at(&unit), key.at(&unit), bias.at(&unit));
-            let mut softmax = OnlineSoftmax::<f32>::along(&bias_u, S);
+            let mut softmax = OnlineSoftmax::<f32>::along(&bias_u, S)
+                .with_probability_scale(probability_scale_exponent);
             for step in unit.walk() {
                 let bias_s = bias_u.at(&step);
                 let (query_s, key_s) = (query_u.at(&step), key_u.at(&step));
@@ -621,6 +624,18 @@ fn units_owning_keys_take_the_softmax_gradient_keys_first() {
 /// probabilities back from.
 #[test]
 fn an_online_softmax_leaves_its_logsumexp() {
+    check_logsumexp_at_probability_scale_exponent(0);
+}
+
+/// Under a probability scale the logsumexp is the plain softmax's: the max kept below the scores'
+/// and the sum's scale cancel.
+#[test]
+fn the_logsumexp_under_a_probability_scale_is_the_unscaled_one() {
+    check_logsumexp_at_probability_scale_exponent(15);
+}
+
+/// [`logsumexp_of`] at `probability_scale_exponent`, checked against the host's logsumexp.
+fn check_logsumexp_at_probability_scale_exponent(probability_scale_exponent: u32) {
     let client: Client = cubecl::test_device().client();
     let case = CASE;
     let (reference, [query, key, _, _]) = case.reference(&client);
@@ -651,6 +666,7 @@ fn an_online_softmax_leaves_its_logsumexp() {
         launcher.partitioning_arg(),
         case.rows,
         case.block,
+        probability_scale_exponent,
     );
     let logsumexp = HostData::from_tensor_handle(&client, logsumexp, HostDataType::F32);
     assert_close(

@@ -17,6 +17,7 @@ use cubecl_core::{
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::sync::Mutex;
 use cubecl_server::command::{CollectiveDriver, Elements, StreamSignal};
+use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig};
 
 use crate::compute::driver::Hip;
 use crate::compute::events::Fence;
@@ -139,7 +140,7 @@ impl CollectiveDriver for Hip {
         stream: StreamSignal<Self>,
         queued_on: StreamSignal<Self>,
     ) -> Result<(), ServerError> {
-        Fence::new(queued_on).wait_async(stream)
+        Fence::new(queued_on).sync_device(stream)
     }
 
     fn group_id(id: &CommunicationId) -> Result<Self::UniqueId, ServerError> {
@@ -161,7 +162,12 @@ impl CollectiveDriver for Hip {
     ) -> Result<Self::Communicator, ServerError> {
         let rccl = rccl()?;
         let comm = rccl
-            .comm_init_rank(ranks as c_int, id, rank as c_int)
+            .comm_init_rank(
+                ranks as c_int,
+                id,
+                rank as c_int,
+                CubeClRuntimeConfig::get().transport.provider.min_channels,
+            )
             .map_err(rccl_error)?;
         Ok(RcclComm { rccl, comm })
     }
@@ -170,7 +176,6 @@ impl CollectiveDriver for Hip {
         rccl_dtype(dtype)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn all_reduce(
         comm: &Self::Communicator,
         src: &GpuResource,
@@ -194,7 +199,6 @@ impl CollectiveDriver for Hip {
         .map_err(rccl_error)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn all_gather(
         comm: &Self::Communicator,
         src: &GpuResource,
@@ -211,7 +215,6 @@ impl CollectiveDriver for Hip {
         .map_err(rccl_error)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn reduce_scatter(
         comm: &Self::Communicator,
         src: &GpuResource,
@@ -235,7 +238,6 @@ impl CollectiveDriver for Hip {
         .map_err(rccl_error)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn broadcast(
         comm: &Self::Communicator,
         src: Option<&GpuResource>,
@@ -255,7 +257,6 @@ impl CollectiveDriver for Hip {
         .map_err(rccl_error)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn all_to_all(
         comm: &Self::Communicator,
         src: &GpuResource,
@@ -304,7 +305,6 @@ impl CollectiveDriver for Hip {
         queued.and(closed).map_err(rccl_error)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn send(
         comm: &Self::Communicator,
         src: &GpuResource,
@@ -321,7 +321,6 @@ impl CollectiveDriver for Hip {
         .map_err(rccl_error)
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn recv(
         comm: &Self::Communicator,
         dst: &GpuResource,

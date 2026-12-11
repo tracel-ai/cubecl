@@ -1,7 +1,8 @@
 //! A buffer layout's alignment in elements, along its innermost axis.
 
 use super::geometry::stride_order;
-use crate::{Dimension, Geometry, gcd, layout::StoragePartitioning};
+use crate::algebra::division::gcd;
+use crate::{Dimension, Geometry, layout::StoragePartitioning};
 use cubecl::prelude::TensorBinding;
 
 /// The alignment of a buffer's layout, counted in elements along its innermost axis: the number
@@ -25,8 +26,8 @@ pub struct ElemAlignment(Widths);
 enum Widths {
     /// Every width dividing this one.
     Dividing(usize),
-    /// This width alone: a storage-tiled buffer stores its read as a piece, which a reader takes
-    /// whole.
+    /// This width, or one value: a storage-tiled buffer stores its read as a piece, which a reader
+    /// takes whole or a value at a time.
     Exactly(usize),
 }
 
@@ -36,7 +37,15 @@ impl ElemAlignment {
     pub const ONE: Self = Self(Widths::Dividing(1));
 
     /// The alignment of a buffer of `shape` at `strides`, its axes taken in the order the buffer
-    /// steps them, whatever order the view names them in.
+    /// steps them, whatever order the view names them in. A width it admits is checked with
+    /// [`Geometry::serves`]: on the reordered geometry and labels for an untiled buffer, on the
+    /// original geometry and its physical-axis labels for a storage-tiled one.
+    ///
+    /// # Assumptions
+    ///
+    /// Every axis the alignment is read over can be reordered independently: an untiled binding
+    /// with folded dimensions or fixed leading batch axes reorders only its trailing labelled
+    /// axes.
     pub fn in_stride_order(shape: &[usize], strides: &[usize]) -> Self {
         let mut axes: Vec<(usize, usize)> =
             shape.iter().copied().zip(strides.iter().copied()).collect();
@@ -63,7 +72,7 @@ impl ElemAlignment {
             .filter(|&(&extent, _)| extent != 1)
             .unzip();
         let divides = match (shape.split_last(), strides.split_last()) {
-            (Some((&extent, _)), Some((&1, coarser))) => {
+            (Some((&extent, _)), Some((&1, coarser))) if extent > 0 => {
                 coarser.iter().fold(extent, |acc, &stride| gcd(acc, stride))
             }
             _ => 1,
@@ -75,11 +84,20 @@ impl ElemAlignment {
     /// elements: the start's offset in elements, which every line's first element sits a whole
     /// number of lines past, so a width dividing it keeps each line on its own boundary. A start
     /// at no whole element is aligned to one; a view at its buffer's start, to any width.
+    ///
+    /// # Assumptions
+    ///
+    /// `element_bytes` is at least one, as every element type's size is.
+    ///
+    /// # Panics
+    ///
+    /// Where `element_bytes` breaks that Assumption at a start of zero bytes.
     pub fn at_start(start_bytes: u64, element_bytes: usize) -> Self {
-        let element_bytes = element_bytes.max(1) as u64;
-        let divides = match start_bytes.is_multiple_of(element_bytes) {
-            true => (start_bytes / element_bytes) as usize,
-            false => 1,
+        let element_bytes = element_bytes as u64;
+        let divides = if start_bytes.is_multiple_of(element_bytes) {
+            (start_bytes / element_bytes) as usize
+        } else {
+            1
         };
         Self(Widths::Dividing(divides))
     }
@@ -109,25 +127,34 @@ impl ElemAlignment {
 impl From<&TensorBinding> for ElemAlignment {
     /// The alignment of a bound matrix operand: its geometry's, or, for a storage-tiled one, the
     /// piece its storage partitioning states as the finest along its columns, and a piece one
-    /// element wide where none does: no partitioning describes it, or its tiles step down a
-    /// column first, which the matmul kernels refuse before reading this.
+    /// element wide where none does: no partitioning describes it, its batch axes are not ahead,
+    /// or its tiles step down a column first, which the matmul kernels refuse before reading this.
     fn from(binding: &TensorBinding) -> Self {
-        if !binding.tiling.is_tiled() {
-            return Self::new(&binding.shape, &binding.strides);
+        if binding.tiling.is_tiled() {
+            storage_tiled_alignment(binding)
+        } else {
+            Self::new(&binding.shape, &binding.strides)
         }
-        const ROWS: Dimension = Dimension(0);
-        const COLS: Dimension = Dimension(1);
-        let geometry = Geometry::from(binding);
-        let storage = StoragePartitioning::new(&geometry, &geometry.labels(&[ROWS, COLS]));
-        match storage.as_ref().and_then(|storage| storage.tiles().first()) {
-            Some(&(COLS, read)) => Self::stored_piece(read),
-            _ => Self::stored_piece(1),
-        }
+    }
+}
+
+/// The alignment of a bound storage-tiled matrix operand ([`ElemAlignment::from`]).
+fn storage_tiled_alignment(binding: &TensorBinding) -> ElemAlignment {
+    const ROWS: Dimension = Dimension(0);
+    const COLS: Dimension = Dimension(1);
+    let geometry = Geometry::from(binding);
+    let labels = geometry.labels(&[ROWS, COLS]).ok();
+    let storage = labels.and_then(|labels| StoragePartitioning::new(geometry.as_stated(), &labels));
+    match storage.as_ref().and_then(|storage| storage.tiles().first()) {
+        Some(&(COLS, read)) => ElemAlignment::stored_piece(read),
+        _ => ElemAlignment::stored_piece(1),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// A row viewed out of a column keeps the column's stride on its single row, which steps
     /// nowhere: it is as aligned as the dense row it is.
     #[test]
@@ -147,9 +174,29 @@ mod tests {
             ElemAlignment::in_stride_order(&[k, 1], &[1, 1]),
             ElemAlignment::dense_rows(k)
         );
-        let (_, dimensions) =
-            Geometry::new(&[(k, 1), (1, 1)]).in_stride_order(&[Dimension(2), Dimension(1)]);
+        let (_, dimensions) = Geometry::new(&[(k, 1), (1, 1)])
+            .as_stated()
+            .in_stride_order(&[Dimension(2), Dimension(1)]);
         assert_eq!(dimensions, [Dimension(1), Dimension(2)]);
+    }
+
+    #[test]
+    fn stride_order_alignment_depends_on_whether_the_axes_are_folded() {
+        let k = Dimension(0);
+        let n = Dimension(1);
+        let geometry = Geometry::new(&[(2, 1), (3, 0)]);
+        assert!(ElemAlignment::in_stride_order(geometry.shape(), geometry.strides()).admits(2));
+
+        for (labels, expected) in [([k, n], true), ([k, k], false)] {
+            let (ordered, labels) = geometry.as_stated().in_stride_order(&labels);
+            assert_eq!(ordered.serves(&[(k, 2)], &labels).is_ok(), expected);
+        }
+    }
+
+    #[test]
+    fn an_empty_innermost_axis_admits_only_scalar_access() {
+        let alignment = ElemAlignment::in_stride_order(&[3, 0], &[0, 1]);
+        assert_eq!(alignment, ElemAlignment::ONE);
     }
 
     /// A col weight's rows run along `k`, a pitch apart, whichever way the view names them.
@@ -161,10 +208,6 @@ mod tests {
         assert!(ElemAlignment::in_stride_order(&[4, k, n], &[k * n, n, 1]).admits(16));
     }
 
-    use super::*;
-
-    /// A dense row is aligned to its length; padding past it to what the pad
-    /// divides too; a strided innermost axis to one element.
     /// A view's start aligns it to its offset in elements: any width at its buffer's start, the
     /// offset's divisors partway in, one element where the start splits an element.
     #[test]

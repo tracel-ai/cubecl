@@ -70,6 +70,29 @@ impl FloatKind {
             FloatKind::F64 => Float64Type::get(ctx).into(),
         }
     }
+
+    /// The largest finite value an element of this kind holds, the range a caller scales values
+    /// into before it casts them to the kind.
+    ///
+    /// # Guarantees
+    ///
+    /// - It is exact: every kind's largest finite value is an `f64`.
+    /// - A packed `e2m1x2`'s is one `e2m1`'s, and `flex32`'s and `tf32`'s are `f32`'s, the range
+    ///   each is stored in.
+    pub fn largest_finite(&self) -> f64 {
+        match self {
+            FloatKind::E2M1 | FloatKind::E2M1x2 => e2m1::MAX.to_f64(),
+            FloatKind::E2M3 => e2m3::MAX,
+            FloatKind::E3M2 => e3m2::MAX,
+            FloatKind::E4M3 => e4m3::MAX.to_f64(),
+            FloatKind::E5M2 => e5m2::MAX.to_f64(),
+            FloatKind::UE8M0 => ue8m0::MAX.to_f64(),
+            FloatKind::F16 => half::f16::MAX.to_f64(),
+            FloatKind::BF16 => half::bf16::MAX.to_f64(),
+            FloatKind::Flex32 | FloatKind::TF32 | FloatKind::F32 => f32::MAX as f64,
+            FloatKind::F64 => f64::MAX,
+        }
+    }
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -176,6 +199,9 @@ impl ElemType {
             QuantValue::E4M3 => Self::Float(FloatKind::E4M3),
             QuantValue::E2M1 => Self::Float(FloatKind::E2M1),
             QuantValue::Q8F | QuantValue::Q8S => Self::Int(IntKind::I8),
+            QuantValue::F32 => Self::Float(FloatKind::F32),
+            QuantValue::F16 => Self::Float(FloatKind::F16),
+            QuantValue::BF16 => Self::Float(FloatKind::BF16),
             other => panic!("Unsupported quant value {other:?}"),
         }
     }
@@ -281,6 +307,14 @@ impl ElemType {
         }
     }
 
+    /// The values one element of this type packs: two for `e2m1x2`, one for every other.
+    pub fn packing_factor(&self) -> usize {
+        match self {
+            ElemType::Float(FloatKind::E2M1x2) => 2,
+            _ => 1,
+        }
+    }
+
     pub const fn min_vector_size(&self) -> u8 {
         match self {
             ElemType::Float(FloatKind::E2M1) => 2,
@@ -332,20 +366,7 @@ impl ElemType {
                 let addr = scope.ctx().address_type().unsigned_type();
                 return addr.max_variable(scope);
             }
-            ElemType::Float(kind) => match kind {
-                FloatKind::E2M1 => e2m1::MAX.to_f64(),
-                FloatKind::E2M1x2 => e2m1::MAX.to_f64(),
-                FloatKind::E2M3 => e2m3::MAX,
-                FloatKind::E3M2 => e3m2::MAX,
-                FloatKind::E4M3 => e4m3::MAX.to_f64(),
-                FloatKind::E5M2 => e5m2::MAX.to_f64(),
-                FloatKind::UE8M0 => ue8m0::MAX.to_f64(),
-                FloatKind::F16 => half::f16::MAX.to_f64(),
-                FloatKind::BF16 => half::bf16::MAX.to_f64(),
-                FloatKind::Flex32 | FloatKind::TF32 | FloatKind::F32 => f32::MAX as f64,
-                FloatKind::F64 => f64::MAX,
-            }
-            .into(),
+            ElemType::Float(kind) => kind.largest_finite().into(),
             ElemType::Int(kind) => match kind {
                 IntKind::I8 => i8::MAX as i64,
                 IntKind::I16 => i16::MAX as i64,
@@ -902,6 +923,25 @@ mod tests {
         let mut hasher = StableHasher::new();
         ty.hash(&mut hasher);
         hasher.finalize()
+    }
+
+    #[test]
+    fn a_float_kind_reports_its_largest_finite_value() {
+        let f32_max = 3.402_823_466_385_288_6e38;
+        for (kind, largest) in [
+            (FloatKind::E2M1, 6.0),
+            (FloatKind::E2M1x2, 6.0),
+            (FloatKind::E4M3, 448.0),
+            (FloatKind::E5M2, 57344.0),
+            (FloatKind::UE8M0, 1.701_411_834_604_692_3e38),
+            (FloatKind::F16, 65504.0),
+            (FloatKind::BF16, 3.389_531_389_251_535_5e38),
+            (FloatKind::Flex32, f32_max),
+            (FloatKind::TF32, f32_max),
+            (FloatKind::F32, f32_max),
+        ] {
+            assert_eq!(kind.largest_finite(), largest, "{kind:?}");
+        }
     }
 
     #[test]

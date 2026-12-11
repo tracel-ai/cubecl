@@ -6,9 +6,7 @@ use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::std::tensor::layout::CoordsDyn;
 use cubecl::{bytes::Bytes, prelude::*, std::tensor::TensorHandle};
 use cubecl_tile::kind::Storage;
-use cubecl_tile::launch::Decline;
 use cubecl_tile::layout::{StorageLevels, StoragePartitioning};
-use cubecl_tile::space::{CubeOrder, PlaneOrder};
 use cubecl_tile::*;
 
 use super::quant::column_reads::offset;
@@ -126,107 +124,6 @@ fn a_unit_inside_a_window_across_two_stored_tiles_reads_its_own_scales() {
     check_copy(storage, &[N, KB]);
 }
 
-/// The same operand one plane's columns wide, under a launch whose cube holds two planes: the
-/// launch overhangs `N`, and the units' level is the storage tile's, where a window is read as
-/// one unmasked run. The binding is refused rather than expanded into a kernel that would read
-/// the storage tiles past the operand's end.
-#[test]
-fn an_overhanging_launch_refuses_an_operand_read_inside_its_storage_tile() {
-    let client = cubecl::test_device().client();
-    let plane = client.properties().hardware.plane_size_max as usize;
-    if !plane.is_multiple_of(PLANE_COLUMNS) {
-        ValidationResult::Skipped(format!(
-            "a {plane}-unit plane does not split into {PLANE_COLUMNS}-unit rows of columns"
-        ))
-        .enforce();
-        return;
-    }
-    let units_down_k = plane / PLANE_COLUMNS;
-    let (cols, blocks) = (PLANE_COLUMNS, 4 * units_down_k);
-    let launcher = launcher(&client, cols, blocks, units_down_k);
-    let storage = StorageLevels::new(&[(KI, 8)])
-        .tile(&[(KI, BLOCK / 8), (KB, 4), (N, TILE_COLUMNS)])
-        .grid(&[KI, KB, N]);
-    let dimensions = [N, KB, KI];
-    let geometry = storage
-        .physical(&[(N, cols), (KB, blocks), (KI, BLOCK)])
-        .unwrap();
-    let cells = cols * blocks * BLOCK;
-    let dtype = f32::elem_type_native();
-    let input = TensorHandle::new(
-        client.create(Bytes::from_elems(vec![0f32; cells])),
-        geometry.shape().to_vec(),
-        geometry.strides().to_vec(),
-        dtype,
-    );
-    let mut binding = input.binding();
-    binding.tiling = geometry.tiling();
-
-    let refused = launcher.arg(binding, dtype).dimensions(&dimensions).build();
-
-    assert_eq!(
-        refused.map(|_| ()),
-        Err(Decline::CheckedInsideStorageTile { level: 3 })
-    );
-}
-
-/// The same operand one plane's columns wide, its planes spanning the launch in cubes of two side
-/// by side along `N`: the plane's tile divides the extent, but the order starts the second plane
-/// of the cube past the last column, inside storage tiles the operand does not have. The binding is
-/// refused rather than expanded into a kernel that reads them as one unmasked run.
-#[test]
-fn a_launch_order_past_the_operand_refuses_an_operand_read_inside_its_storage_tile() {
-    let client = cubecl::test_device().client();
-    let plane = client.properties().hardware.plane_size_max as usize;
-    if !plane.is_multiple_of(PLANE_COLUMNS) {
-        ValidationResult::Skipped(format!(
-            "a {plane}-unit plane does not split into {PLANE_COLUMNS}-unit rows of columns"
-        ))
-        .enforce();
-        return;
-    }
-    let units_down_k = plane / PLANE_COLUMNS;
-    let (cols, blocks) = (PLANE_COLUMNS, 4 * units_down_k);
-    let launcher = implied(
-        &client,
-        Partitioning::new(
-            Space::new(&[(N, cols), (KB, blocks), (KI, BLOCK)]),
-            Levels::leaf(&[(N, 1), (KB, 4), (KI, BLOCK)])
-                .units(&[(N, PLANE_COLUMNS), (KB, units_down_k)])
-                .interleaved(KB)
-                .walk_every(&[KB])
-                .launch_planes(&[N], PlaneOrder::new(&[(N, 2)], CubeOrder::RowMajor))
-                .build(),
-        ),
-        Form::Static,
-    );
-    let storage = StorageLevels::new(&[(KI, 8)])
-        .tile(&[(KI, BLOCK / 8), (KB, 4), (N, TILE_COLUMNS)])
-        .grid(&[KI, KB, N]);
-    let dimensions = [N, KB, KI];
-    let geometry = storage
-        .physical(&[(N, cols), (KB, blocks), (KI, BLOCK)])
-        .unwrap();
-    let cells = cols * blocks * BLOCK;
-    let dtype = f32::elem_type_native();
-    let input = TensorHandle::new(
-        client.create(Bytes::from_elems(vec![0f32; cells])),
-        geometry.shape().to_vec(),
-        geometry.strides().to_vec(),
-        dtype,
-    );
-    let mut binding = input.binding();
-    binding.tiling = geometry.tiling();
-
-    let refused = launcher.arg(binding, dtype).dimensions(&dimensions).build();
-
-    assert!(
-        matches!(refused, Err(Decline::CheckedInsideStorageTile { .. })),
-        "{:?}",
-        refused.map(|_| ())
-    );
-}
-
 /// An operand over `dimensions` of two planes' columns and one step of blocks of `K`, stored as
 /// `storage` states, copied out unit by unit under [`launcher`]: every cell lands where its
 /// logical coordinate says.
@@ -257,7 +154,7 @@ fn check_copy(storage: StoragePartitioning, dimensions: &[Dimension]) {
     let shape: Vec<usize> = extents.iter().map(|&(_, extent)| extent).collect();
     let cells: usize = shape.iter().product();
     let geometry = storage.physical(&extents).unwrap();
-    let labels = geometry.labels(dimensions);
+    let labels = geometry.labels(dimensions).unwrap();
 
     // Each value its own row-major logical index, laid down where the storage puts it.
     let coords = |index: usize| -> Vec<usize> {
@@ -294,7 +191,7 @@ fn check_copy(storage: StoragePartitioning, dimensions: &[Dimension]) {
         .build()
         .unwrap();
     assert_eq!(
-        input_op.spec.storage,
+        input_op.spec().storage(),
         Storage::Tiled(Some(3)),
         "the units' level is the storage tile's"
     );

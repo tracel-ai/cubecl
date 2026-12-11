@@ -2,7 +2,11 @@
 
 use std::fmt::{self, Display, Formatter};
 
-use crate::{ComputeScope, Coverage, Dimension, Level, Partitioning, Space, Spread};
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::space::partition::count::Count;
+use crate::space::partition::coverage::Coverage;
+use crate::space::partition::spread::Spread;
+use crate::{Dimension, Level, Partitioning, Space};
 
 /// The leaf row's glyph.
 const LEAF: char = '◦';
@@ -156,8 +160,10 @@ impl Row {
     fn coverage(level: &Level, space: &Space) -> String {
         let counts: Vec<Option<usize>> = level
             .dimensions()
-            .iter()
-            .map(|&dimension| level.tiles_const(space, dimension))
+            .map(|dimension| match level.count(dimension) {
+                Some(Count::AllAcross(workers)) => Some(workers),
+                _ => level.tiles_const(space, dimension),
+            })
             .collect();
         let total = counts
             .iter()
@@ -168,8 +174,7 @@ impl Row {
         };
         let interleaved = level
             .dimensions()
-            .iter()
-            .any(|&dimension| level.spread(dimension) == Some(Spread::Interleaved));
+            .any(|dimension| level.spread(dimension) == Some(Spread::Interleaved));
         let mut note = match level.coverage() {
             Coverage::Distribute(ComputeScope::Cube) => match level.shared_by() {
                 Some(cubes) => format!("{cubes} cubes sharing {many} boxes"),
@@ -177,12 +182,16 @@ impl Row {
             },
             Coverage::Distribute(ComputeScope::Plane) => match level.shared_by() {
                 Some(planes) => format!("{planes} planes sharing {many} boxes"),
+                None if level.spans_launch() => format!("{many} planes of the launch"),
                 None => format!("{many} planes a cube"),
             },
             Coverage::Distribute(ComputeScope::PlaneGroup { planes }) => match level.shared_by() {
                 Some(groups) => format!("{groups} groups of {planes} planes sharing {many} boxes"),
                 None => format!("{many} groups of {planes} planes a cube"),
             },
+            Coverage::Distribute(ComputeScope::Unit) if level.spans_launch() => {
+                format!("{many} units of the launch")
+            }
             Coverage::Distribute(ComputeScope::Unit) => format!("{many} units"),
             Coverage::Walk => format!("{many} steps"),
         };
@@ -210,9 +219,10 @@ impl Row {
 
     /// `dimension`'s extent, or the mark a dynamic one prints as.
     fn extent(space: &Space, dimension: Dimension) -> String {
-        match space.is_dynamic(dimension) {
-            true => "?".to_string(),
-            false => space.extent(dimension).to_string(),
+        if space.is_dynamic(dimension) {
+            "?".to_string()
+        } else {
+            space.extent(dimension).to_string()
         }
     }
 }

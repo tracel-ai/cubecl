@@ -49,7 +49,7 @@ pub use cubecl_server::compiler::NamespaceRoot;
 
 impl NamespaceRow {
     pub fn root(&self) -> NamespaceRoot<'_> {
-        NamespaceRoot::new(&self.namespace)
+        NamespaceRoot::of_namespace(&self.namespace)
     }
 }
 
@@ -57,7 +57,7 @@ impl From<NamespaceSummary> for NamespaceRow {
     fn from(summary: NamespaceSummary) -> Self {
         Self {
             namespace: summary.namespace,
-            entries: summary.entries,
+            entries: summary.entry_count,
             bytes: summary.bytes,
         }
     }
@@ -104,11 +104,11 @@ impl Summary {
         self.namespaces.iter().map(|row| row.entries).sum()
     }
 
-    /// The autotune answers the file holds, one per key and candidate list.
-    pub fn autotune_answers(&self) -> u64 {
+    /// The tunes the file holds, one per key and candidate list.
+    pub fn tunes(&self) -> u64 {
         self.namespaces
             .iter()
-            .filter(|row| row.root().content() == NamespaceContent::AutotuneAnswers)
+            .filter(|row| row.root().content() == NamespaceContent::Tunes)
             .map(|row| row.entries)
             .sum()
     }

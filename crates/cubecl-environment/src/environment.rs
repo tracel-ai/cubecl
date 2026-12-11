@@ -49,6 +49,9 @@ pub use prune::*;
 mod summary;
 pub use summary::*;
 
+mod work_uses;
+pub use work_uses::*;
+
 /// The environment used when none is chosen.
 pub const DEFAULT: &str = "default";
 
@@ -148,8 +151,7 @@ pub fn activate<N: AsRef<str>>(name: N) {
 /// another for backends that key by it rather than by a file path.
 ///
 /// The database backend already isolates environments by their file path; the
-/// in-memory fallback ([`MemoryStorage`](crate::persistence::MemoryStorage))
-/// has no file, so it scopes its process-wide entries by this instead, and a
+/// in-memory fallback has no file, so it scopes its process-wide entries by this instead, and a
 /// switch reaches it the same way. On targets with a file system the identity
 /// is the database path, which folds in the name, the root and any mounted
 /// file; elsewhere the name is the whole identity, since [`load`]/[`set_root`]
@@ -305,7 +307,10 @@ pub fn list() -> Vec<String> {
 pub async fn open() {
     #[cfg(any(native_cache, browser_cache))]
     if let Err(error) = crate::persistence::database::open_ahead().await {
-        log::warn!("Unable to open the Turso cache ahead of its use: {error}");
+        log::warn!(
+            "Unable to open the {} cache ahead of its use: {error}",
+            crate::persistence::sql::ENGINE
+        );
     }
 }
 
@@ -389,7 +394,7 @@ pub(crate) fn active_namespaces() -> Result<Vec<crate::persistence::NamespaceSum
 
     // No database means nothing was ever written durably; whatever this
     // process warmed is in memory.
-    Ok(crate::persistence::MemoryStorage::namespaces())
+    Ok(crate::persistence::MemoryEntryKeeper::namespaces())
 }
 
 #[cfg(test)]

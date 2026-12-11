@@ -3,8 +3,9 @@
 use cubecl::ir::dialect::math::IsNanOp;
 use cubecl::prelude::*;
 
-use crate::space::UnitShare;
-use crate::{Carrier, Monoid};
+use super::carrier::Carrier;
+use super::monoid::Monoid;
+use super::unit_share::UnitShare;
 
 /// A value with the index it was read at, pointwise on vectors: `Monoid::Max` over it is the
 /// argmax, `Monoid::Min` the argmin.
@@ -13,7 +14,8 @@ use crate::{Carrier, Monoid};
 /// index. A NaN wins over every number under both, as the monoid keeps NaN on numbers, and
 /// between NaNs the lower index wins: the result is the first NaN's index. `-0` and `+0` are
 /// equal values. The identities are `(-inf, u32::MAX)` under `Max` and `(+inf, u32::MAX)` under
-/// `Min`, which every read value beats, `-inf` itself by its lower index.
+/// `Min`, an integer's bounds in place of the infinities, which every read value beats, `-inf`
+/// itself by its lower index.
 ///
 /// `Sum` and `Prod` have no meaning on an index, so they are refused when the kernel expands.
 #[derive(CubeType, CubeTypeMut, Clone, Copy)]
@@ -28,8 +30,7 @@ impl<E: Numeric, N: Size> Indexed<E, N> {
     /// [`combine`](Carrier::combine) where `later` was read at a higher index than any value
     /// `earlier` holds, as a unit's reads along a row are: a tie then keeps `earlier`, unless it
     /// holds no read yet (the identity, at index `u32::MAX`), so `later` wins where it is ahead
-    /// by value, NaN where `earlier` is not, or `earlier` is the identity. Three compares a lane,
-    /// against about ten for the full order, which a read loop pays on every value.
+    /// by value, NaN where `earlier` is not, or `earlier` is the identity.
     pub fn combine_later(earlier: Self, later: Self, #[comptime] monoid: Monoid) -> Self {
         ordered_only(monoid);
         let takes = later_takes::<E, N>(earlier.value, earlier.index, later.value, monoid);
@@ -42,8 +43,7 @@ impl<E: Numeric, N: Size> Indexed<E, N> {
 
 /// Where `later`, read at a higher index than `held` was read at (`held_index`), beats it: past
 /// it in the monoid's order or NaN, while `held` is no NaN; or anywhere `held` is no read yet
-/// (the identity, at index `u32::MAX`). Not being behind or level is being ahead or NaN, one
-/// unordered compare, and only a NaN is unequal to itself, which an integer never is.
+/// (the identity, at index `u32::MAX`).
 #[cube(harness)]
 fn later_takes<E: Numeric, N: Size>(
     held: Vector<E, N>,
@@ -51,13 +51,16 @@ fn later_takes<E: Numeric, N: Size>(
     later: Vector<E, N>,
     #[comptime] monoid: Monoid,
 ) -> Vector<bool, N> {
-    let behind_or_level = match monoid {
-        Monoid::Max => later.less_equal(&held),
-        _ => later.greater_equal(&held),
+    let takes = ahead::<E, N>(later, held, monoid);
+    let elem = elem_type_of::<E>();
+    let takes = if comptime!(elem.is_float()) {
+        // Metal fast math can fold a self-comparison even when the held value is NaN.
+        takes.vec_and(!nan_lanes::<E, N>(held))
+    } else {
+        takes
     };
-    let ahead_or_nan = !behind_or_level;
     let holds_no_read = held_index.equal(&Vector::new(u32::MAX));
-    ahead_or_nan.vec_and(held.equal(&held)).or(holds_no_read)
+    takes.or(holds_no_read)
 }
 
 #[cube]
@@ -84,40 +87,57 @@ impl<E: Numeric, N: Size> Carrier for Indexed<E, N> {
         match share {
             UnitShare::Repeated | UnitShare::Whole => value,
             // The winning value, then the lowest index among the units that hold it.
-            UnitShare::Plane => {
-                let best = Vector::<E, N>::across(value.value, share, monoid);
-                let holder = select_many(
-                    same_value::<E, N>(value.value, best),
-                    value.index,
-                    Vector::new(u32::MAX),
-                );
-                Indexed::<E, N> {
-                    value: best,
-                    index: plane_min(holder),
-                }
-            }
+            UnitShare::Plane => Indexed::<E, N>::across_plane(value, monoid),
             UnitShare::Group { unit_bits } => {
-                let mut total = value;
-                #[unroll]
-                for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
-                    if comptime!(unit_bits & (1 << bit) != 0) {
-                        let mask = 1u32 << bit;
-                        let other = Indexed::<E, N> {
-                            value: plane_shuffle_xor(total.value, mask),
-                            index: plane_shuffle_xor(total.index, mask),
-                        };
-                        total = Indexed::<E, N>::combine(total, other, monoid);
-                    }
-                }
-                total
+                Indexed::<E, N>::across_group(value, unit_bits, monoid)
             }
         }
     }
 }
 
+#[cube]
+impl<E: Numeric, N: Size> Indexed<E, N> {
+    /// The plane's winning value, then the lowest index among the units that hold it.
+    fn across_plane(value: Self, #[comptime] monoid: Monoid) -> Self {
+        let best = Vector::<E, N>::across(value.value, UnitShare::Plane, monoid);
+        let holder = select_many(
+            same_value::<E, N>(value.value, best),
+            value.index,
+            Vector::new(u32::MAX),
+        );
+        Indexed::<E, N> {
+            value: best,
+            index: plane_min(holder),
+        }
+    }
+
+    /// The pairs of the units whose index differs only in `unit_bits`, swapped and combined one
+    /// bit at a time.
+    fn across_group(value: Self, #[comptime] unit_bits: usize, #[comptime] monoid: Monoid) -> Self {
+        let mut total = value;
+        #[unroll]
+        for bit in 0..comptime!(usize::BITS - unit_bits.leading_zeros()) {
+            if unit_bits & (1 << bit) != 0 {
+                total = Indexed::<E, N>::combined_across_bit(total, bit, monoid);
+            }
+        }
+        total
+    }
+
+    /// `total` combined with the pair of the unit whose index differs in bit `bit`.
+    fn combined_across_bit(total: Self, #[comptime] bit: u32, #[comptime] monoid: Monoid) -> Self {
+        let mask = 1u32 << bit;
+        let other = Indexed::<E, N> {
+            value: plane_shuffle_xor(total.value, mask),
+            index: plane_shuffle_xor(total.index, mask),
+        };
+        Indexed::<E, N>::combine(total, other, monoid)
+    }
+}
+
 /// Where `lhs` wins over `rhs` under `monoid`: by value, then by the lower index.
 #[cube]
-pub(crate) fn wins<E: Numeric, N: Size>(
+pub fn wins<E: Numeric, N: Size>(
     lhs: Indexed<E, N>,
     rhs: Indexed<E, N>,
     #[comptime] monoid: Monoid,
@@ -131,7 +151,7 @@ pub(crate) fn wins<E: Numeric, N: Size>(
 
 /// Refuses `Sum` and `Prod`, which an index has no meaning under.
 #[cube]
-pub(crate) fn ordered_only(#[comptime] monoid: Monoid) {
+pub fn ordered_only(#[comptime] monoid: Monoid) {
     comptime!(assert!(
         matches!(monoid, Monoid::Max | Monoid::Min),
         "Indexed: {monoid:?} has no meaning on an index; an Indexed combines under Max or Min"
@@ -159,10 +179,7 @@ fn ahead<E: Numeric, N: Size>(
 
 /// Where `lhs` and `rhs` tie by value: equal, or both NaN.
 #[cube(harness)]
-pub(crate) fn same_value<E: Numeric, N: Size>(
-    lhs: Vector<E, N>,
-    rhs: Vector<E, N>,
-) -> Vector<bool, N> {
+pub fn same_value<E: Numeric, N: Size>(lhs: Vector<E, N>, rhs: Vector<E, N>) -> Vector<bool, N> {
     let elem = elem_type_of::<E>();
     if comptime!(elem.is_float()) {
         lhs.equal(&rhs)
@@ -172,10 +189,17 @@ pub(crate) fn same_value<E: Numeric, N: Size>(
     }
 }
 
+/// Moves `cursor` one on along a list of `len` entries: whether it still points at one.
+#[cube]
+pub fn step_cursor(cursor: &mut usize, #[comptime] len: usize) -> bool {
+    *cursor += 1;
+    *cursor < len
+}
+
 /// Where `value` is NaN. `cubecl`'s `is_nan` asks the type for a float element; this one takes any
 /// element and is called only once the element is known to be a float.
 #[cube]
-pub(crate) fn nan_lanes<E: Numeric, N: Size>(value: Vector<E, N>) -> Vector<bool, N> {
+pub fn nan_lanes<E: Numeric, N: Size>(value: Vector<E, N>) -> Vector<bool, N> {
     intrinsic!(|scope| {
         let value = value.read_value(scope);
         let op = IsNanOp::new(scope.ctx_mut(), value);

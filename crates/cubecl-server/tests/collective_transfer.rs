@@ -9,8 +9,8 @@ use cubecl_environment::stream::StreamId;
 use cubecl_ir::{ElemType, FloatKind};
 use cubecl_server::{
     command::{
-        CollectiveDriver, CollectiveServer, Collectives, Command, DeviceResource, Elements,
-        StreamSignal,
+        CollectiveDriver, CollectiveServer, Collectives, Command, DeviceResource, DeviceStream,
+        Elements, StreamSignal,
     },
     device_events::{EventApi, EventProfiler},
     driver::DriverError,
@@ -19,9 +19,9 @@ use cubecl_server::{
         BufferBinding, CommunicationId, CommunicationTiming, ComputeWait, CopyDescriptor, Handle,
         ReduceOperation, Reduction, SendOutcome, ServerError,
     },
-    stream::{FailureStore, MultiStream},
+    stream::{MultiStream, ScopedWriter, StreamCapture},
 };
-use fake::{Fake, FakeBackend};
+use fake::{Fake, FakeEventStreamSyncer};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -259,6 +259,10 @@ impl EventApi for FakeEvents {
         Ok(())
     }
 
+    fn event_query(_event: &Self::Event) -> Result<bool, DriverError> {
+        Ok(true)
+    }
+
     fn event_elapsed(
         start: &Self::Event,
         end: &Self::Event,
@@ -293,7 +297,7 @@ struct FakeServer {
     service: ServiceId,
     ctx: (),
     collectives: Collectives<Fake, FakeEvents>,
-    streams: MultiStream<FakeBackend>,
+    streams: MultiStream<FakeEventStreamSyncer>,
     profiler: EventProfiler<FakeEvents>,
 }
 
@@ -313,7 +317,7 @@ impl CollectiveServer for FakeServer {
         &mut self.profiler
     }
 
-    fn streams(&mut self) -> &mut MultiStream<FakeBackend> {
+    fn streams(&mut self) -> &mut MultiStream<FakeEventStreamSyncer> {
         &mut self.streams
     }
 
@@ -335,6 +339,20 @@ impl CollectiveServer for FakeServer {
     }
 }
 
+impl ScopedWriter for FakeServer {
+    type Streams = MultiStream<FakeEventStreamSyncer>;
+
+    fn write_streams(&mut self) -> &mut Self::Streams {
+        &mut self.streams
+    }
+
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+        self.streams
+            .get_mut(&stream)
+            .map(DeviceStream::capturing_mut)
+    }
+}
+
 impl FakeServer {
     fn new(device: DeviceId) -> Self {
         Self {
@@ -342,7 +360,11 @@ impl FakeServer {
             service: ServiceId::of::<Self>(device),
             ctx: (),
             collectives: Collectives::new(device),
-            streams: MultiStream::new(Arc::new(ServerLogger::default()), FakeBackend, 4),
+            streams: MultiStream::new(
+                Arc::new(ServerLogger::default()),
+                FakeEventStreamSyncer::default(),
+                4,
+            ),
             profiler: EventProfiler::default(),
         }
     }
@@ -355,7 +377,7 @@ impl FakeServer {
     fn allocated(&mut self) -> Handle {
         let handle = self.unallocated();
         let mut command = self.command(STREAM, [].into_iter()).unwrap();
-        command.allocate(SIZE, &handle.memory).unwrap();
+        command.allocate(SIZE, handle.memory.clone()).unwrap();
         drop(command);
         handle
     }
@@ -363,7 +385,8 @@ impl FakeServer {
     /// A buffer whose allocation failed with `reason`.
     fn out_of_memory(&mut self, reason: &str) -> Handle {
         let handle = self.unallocated();
-        self.streams.fail_unallocated(&handle.memory, error(reason));
+        self.streams
+            .fail_unallocated(&handle.memory.to_binding(), error(reason));
         handle
     }
 
@@ -408,6 +431,23 @@ fn a_refused_send_posts_nothing_and_fails_the_read_of_its_recv() {
     assert_eq!(Wire::between(src, dst).posted(), Posted::default());
     let failure = destination.read_failure(&received);
     assert!(failure.contains("out of device memory"), "{failure}");
+}
+
+#[test_log::test]
+fn a_recv_that_cannot_join_tells_its_read_why() {
+    let (src, dst) = devices(70);
+    // The pair's ranks follow the devices, so the destination joins as rank 1.
+    Wire::between(src, dst)
+        .refused_rank
+        .store(1, Ordering::Relaxed);
+    let mut destination = FakeServer::new(dst);
+    let received = destination.unallocated();
+    let (_report, outcome) = SendOutcome::channel();
+
+    let _refused = destination.recv(received.clone(), STREAM, src, outcome);
+
+    let failure = destination.read_failure(&received);
+    assert!(failure.contains("the source could not join"), "{failure}");
 }
 
 #[test_log::test]
@@ -769,4 +809,131 @@ fn a_timing_left_untaken_fails_the_next_one() {
     let mut collectives = Collectives::<Fake, FakeEvents>::new(DeviceId::new(0, 72));
     collectives.time_next(CommunicationTiming::default());
     collectives.time_next(CommunicationTiming::default());
+}
+
+/// Opens a recording window on `stream`, as `begin_capture` does once the work is planned.
+fn recording(server: &mut FakeServer, stream: StreamId) {
+    let capture = server
+        .capturing_mut(stream)
+        .expect("the stream should exist before recording");
+    capture.prepare(stream).unwrap();
+    capture.begin(stream).unwrap();
+}
+
+fn reduction() -> Reduction {
+    Reduction {
+        dtype: ElemType::Float(FloatKind::F32),
+        op: ReduceOperation::Sum,
+    }
+}
+
+#[test_log::test]
+fn a_collective_recorded_in_a_graph_is_in_its_write_set() {
+    let (mut server, device) = joined_alone(82);
+    let (src, dst) = (server.allocated(), server.allocated());
+    recording(&mut server, STREAM);
+
+    server
+        .all_reduce(
+            src.to_binding(),
+            dst.to_binding(),
+            reduction(),
+            STREAM,
+            vec![device],
+            ComputeWait::Now,
+        )
+        .unwrap();
+
+    let capture = server.capturing_mut(STREAM).unwrap();
+    capture.end(STREAM).unwrap();
+    let written: Vec<_> = capture
+        .take_recorded()
+        .iter()
+        .map(|binding| binding.memory.id())
+        .collect();
+    assert_eq!(written, vec![dst.to_binding().memory.id()]);
+}
+
+#[test_log::test]
+fn a_collective_refused_in_a_graph_dooms_it() {
+    let (mut server, device) = joined_alone(83);
+    let src = server.allocated();
+    let dst = Handle::new(server.service, STREAM, SIZE / 2);
+    let mut command = server.command(STREAM, [].into_iter()).unwrap();
+    command.allocate(SIZE / 2, dst.memory.clone()).unwrap();
+    drop(command);
+    recording(&mut server, STREAM);
+
+    server
+        .all_reduce(
+            src.binding(),
+            dst.binding(),
+            reduction(),
+            STREAM,
+            vec![device],
+            ComputeWait::Now,
+        )
+        .unwrap_err();
+
+    let capture = server.capturing_mut(STREAM).unwrap();
+    capture.end(STREAM).unwrap();
+    assert!(capture.take_failure().is_some());
+}
+
+#[test_log::test]
+fn a_recv_recorded_in_a_graph_is_in_its_write_set() {
+    let (src, dst) = devices(84);
+    let (report, outcome) = SendOutcome::channel();
+
+    let (written, received) = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut source = FakeServer::new(src);
+            let sent = source.allocated();
+            source.send(descriptor(sent), STREAM, dst, report).unwrap();
+        });
+        scope
+            .spawn(move || {
+                let mut destination = FakeServer::new(dst);
+                let _stream = destination.allocated();
+                let received = destination.unallocated();
+                recording(&mut destination, STREAM);
+                destination
+                    .recv(received.clone(), STREAM, src, outcome)
+                    .unwrap();
+                let capture = destination.capturing_mut(STREAM).unwrap();
+                capture.end(STREAM).unwrap();
+                let written: Vec<_> = capture
+                    .take_recorded()
+                    .iter()
+                    .map(|binding| binding.memory.id())
+                    .collect();
+                (written, received.to_binding().memory.id())
+            })
+            .join()
+            .unwrap()
+    });
+
+    assert_eq!(written, vec![received]);
+}
+
+#[test_log::test]
+fn a_recv_refused_in_a_graph_dooms_it() {
+    let (src, dst) = devices(86);
+    let (mut source, mut destination) = (FakeServer::new(src), FakeServer::new(dst));
+    let refused = source.out_of_memory("out of device memory");
+    let _stream = destination.allocated();
+    let received = destination.unallocated();
+    let (report, outcome) = SendOutcome::channel();
+    source
+        .send(descriptor(refused), STREAM, dst, report)
+        .unwrap_err();
+    recording(&mut destination, STREAM);
+
+    destination
+        .recv(received, STREAM, src, outcome)
+        .unwrap_err();
+
+    let capture = destination.capturing_mut(STREAM).unwrap();
+    capture.end(STREAM).unwrap();
+    assert!(capture.take_failure().is_some());
 }

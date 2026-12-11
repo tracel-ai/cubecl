@@ -3,7 +3,9 @@ use crate::{
     frontend::{NativeExpand, element::Atomic},
     ir::{
         Scope,
-        dialect::synchronization::{FenceOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp},
+        dialect::synchronization::{
+            FenceOp, ScheduleBarrierOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp,
+        },
     },
     prelude::{CubePrimitive, Numeric},
     unexpanded,
@@ -30,7 +32,24 @@ pub mod sync_cube {
     }
 }
 
-/// Synchronizes units within their plane (e.g., warp or SIMD group).
+/// Keeps the compiler's instruction scheduler from moving any instruction across this point, on a
+/// target whose scheduler can be fenced (AMDGPU); nothing elsewhere. It orders no memory and no
+/// unit waits at it: a software pipeline places it after the loads it issues ahead, so the
+/// scheduler cannot sink them below the work meant to hide their latency.
+pub fn schedule_barrier() {
+    unexpanded!()
+}
+
+pub mod schedule_barrier {
+    use super::*;
+
+    pub fn expand(scope: &Scope) {
+        scope.register(&ScheduleBarrierOp::new(scope.ctx_mut()));
+    }
+}
+
+/// Synchronizes units within their plane (e.g., warp or SIMD group), and orders what they wrote
+/// to shared memory alone.
 ///
 /// Warning: not all targets support plane-level synchronization.
 pub fn sync_plane() {

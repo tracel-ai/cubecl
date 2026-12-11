@@ -59,9 +59,17 @@ pub struct EventProfiler<A: EventApi> {
 
 /// A window that has opened and not yet closed.
 struct Open<A: EventApi> {
+    /// Where the window runs from: where it opened, until the launch it waits for moves it there.
     start: Mark<A>,
-    /// The stream whose next launch records `start`, until one does.
-    waits_for_launch: Option<A::Stream>,
+    /// The launch the window waits for, until one comes.
+    launch: Option<LaunchStart<A>>,
+}
+
+/// The start a window takes at the next kernel launched on a stream.
+struct LaunchStart<A: EventApi> {
+    stream: A::Stream,
+    /// Recorded by that launch, and the window's start from then on.
+    mark: Mark<A>,
 }
 
 /// A point on one of the device's streams, which a [`span`](EventProfiler::span) runs from or to.
@@ -91,8 +99,8 @@ impl<A: EventApi> Mark<A> {
     /// # Errors
     ///
     /// [`DriverError`] when the driver refuses the dependency.
-    pub fn wait_async(&self, stream: A::Stream) -> Result<(), DriverError> {
-        self.event.wait_async(stream)
+    pub fn sync_device(&self, stream: A::Stream) -> Result<(), DriverError> {
+        self.event.sync_device(stream)
     }
 }
 
@@ -160,7 +168,7 @@ impl<A: EventApi> EventProfiler<A> {
 
         Ok(self.opened(Open {
             start,
-            waits_for_launch: None,
+            launch: None,
         }))
     }
 
@@ -172,18 +180,28 @@ impl<A: EventApi> EventProfiler<A> {
     /// window opened before the preparation charges it to the kernel: a launch
     /// timed alone on an idle device read its own host latency as device time.
     /// The backend records the start right before it launches
-    /// ([`launching`](Self::launching)); a window closed with no launch in it
-    /// records its start as it closes, and reads empty.
+    /// ([`launching`](Self::launching)). A window closed with no launch in it
+    /// runs from where it opened, as one [`start`](Self::start) opens does:
+    /// work that launches no kernel is measured rather than read as free.
     ///
     /// # Errors
     ///
-    /// [`ServerError`] when the device refuses an event. No window is opened.
+    /// [`ServerError`] when the device refuses an event or the stream will not
+    /// record one. No window is opened.
     pub fn start_at_launch(&mut self, stream: A::Stream) -> Result<ProfilingToken, ServerError> {
         let start = self.mark()?;
+        start.record(stream)?;
+        let at_launch = Mark {
+            event: Arc::new(self.pool.acquire()?),
+            anchor: start.anchor.clone(),
+        };
 
         Ok(self.opened(Open {
             start,
-            waits_for_launch: Some(stream),
+            launch: Some(LaunchStart {
+                stream,
+                mark: at_launch,
+            }),
         }))
     }
 
@@ -194,12 +212,12 @@ impl<A: EventApi> EventProfiler<A> {
     pub fn launching(&mut self, stream: A::Stream) {
         for state in self.open.values_mut() {
             let Ok(open) = state else { continue };
-            if open.waits_for_launch != Some(stream) {
+            let Some(launch) = open.launch.take_if(|launch| launch.stream == stream) else {
                 continue;
-            }
-            open.waits_for_launch = None;
-            if let Err(err) = open.start.record(stream) {
-                *state = Err(profile_error(err));
+            };
+            match launch.mark.record(stream) {
+                Ok(()) => open.start = launch.mark,
+                Err(err) => *state = Err(profile_error(err)),
             }
         }
     }
@@ -235,10 +253,7 @@ impl<A: EventApi> EventProfiler<A> {
         stream: A::Stream,
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
-        let Open {
-            start,
-            waits_for_launch,
-        } = match self.open.remove(&token) {
+        let Open { start, .. } = match self.open.remove(&token) {
             Some(state) => state?,
             None => {
                 return Err(ProfileError::NotRegistered {
@@ -246,11 +261,6 @@ impl<A: EventApi> EventProfiler<A> {
                 });
             }
         };
-        if waits_for_launch.is_some() {
-            // No launch came: the window is empty, and starts where it ends.
-            start.record(stream).map_err(profile_error)?;
-        }
-
         // Under the start's anchor: refreshing one here waits on the device before the end is
         // recorded, and an idle device charges that wait to the window.
         let end = Mark {
@@ -268,21 +278,29 @@ impl<A: EventApi> EventProfiler<A> {
         self.open.remove(&token);
     }
 
-    /// Mark every open window invalid because device work failed.
+    /// Mark the innermost open window invalid because device work failed.
     ///
     /// This is what keeps a tuning candidate that failed from benchmarking at
-    /// close to zero and winning the tune. A no-op with no window open, so a
-    /// failure path calls it unconditionally and pays nothing for the common
-    /// case of no measurement in flight.
+    /// close to zero and winning the tune, without poisoning an outer window
+    /// that wraps a nested autotune race whose failure is handled inside the
+    /// inner window. A no-op with no window open, so a failure path calls it
+    /// unconditionally and pays nothing for the common case of no measurement
+    /// in flight.
+    ///
+    /// # Assumptions
+    ///
+    /// - Open windows are nested in LIFO order by their [`ProfilingToken::id`].
+    ///
+    /// # Guarantees
+    ///
+    /// - Only the most recently opened window is invalidated; outer open windows
+    ///   stay valid.
+    /// - When no window is open, the profiler state is unchanged.
     pub fn failure(&mut self, error: &ServerError) {
-        if self.open.is_empty() {
+        let Some((_, state)) = self.open.iter_mut().max_by_key(|(token, _)| token.id) else {
             return;
-        }
-
-        let error = ProfileError::from(error);
-        self.open
-            .values_mut()
-            .for_each(|state| *state = Err(error.clone()));
+        };
+        *state = Err(ProfileError::from(error));
     }
 
     /// The anchor a window opening now measures against, refreshed when the
@@ -330,8 +348,8 @@ fn read<A: EventApi>(
 ) -> Result<ProfileTicks, DriverError> {
     // Both: a span may run between two streams, where reaching the end implies nothing about the
     // start.
-    start.wait()?;
-    end.wait()?;
+    start.sync_host()?;
+    end.sync_host()?;
 
     // The span is measured between the window's own two events rather than as
     // the difference of two anchor offsets. A second out from the anchor, two
@@ -366,7 +384,7 @@ impl<A: EventApi> Anchor<A> {
     fn take(stream: A::Stream, pool: &EventPool<A>) -> Result<Self, DriverError> {
         let event = pool.acquire()?;
         event.record(stream)?;
-        event.wait()?;
+        event.sync_host()?;
 
         Ok(Self {
             event: Arc::new(event),
@@ -458,6 +476,10 @@ mod tests {
             Ok(())
         }
 
+        fn event_query(_event: &Self::Event) -> Result<bool, DriverError> {
+            Ok(true)
+        }
+
         fn event_elapsed(start: &Self::Event, end: &Self::Event) -> Result<Duration, DriverError> {
             let start = start.0.lock().expect("recorded");
             let end = end.0.lock().expect("recorded");
@@ -520,5 +542,106 @@ mod tests {
         recorded_at(&reached, compute, 9);
 
         assert_eq!(read(EventProfiler::span(&reached, &end)), Duration::ZERO);
+    }
+
+    /// A window opened at launch on `stream` at `opened_at`, with a kernel launched on
+    /// `launched_on` at `launched_at`, closed at `closed_at`.
+    fn window_at_launch(
+        stream: u8,
+        opened_at: u64,
+        (launched_on, launched_at): (u8, u64),
+        closed_at: u64,
+    ) -> Duration {
+        let mut profiler = EventProfiler::<Fake>::default();
+        CLOCK.lock()[stream as usize] = opened_at;
+        let token = profiler.start_at_launch(stream).unwrap();
+        CLOCK.lock()[launched_on as usize] = launched_at;
+        profiler.launching(launched_on);
+        CLOCK.lock()[stream as usize] = closed_at;
+        read(profiler.stop(stream, token).unwrap())
+    }
+
+    #[test]
+    fn a_window_at_launch_runs_from_the_launch() {
+        let stream = 5;
+
+        assert_eq!(
+            window_at_launch(stream, 2, (stream, 10), 15),
+            Duration::from_micros(5)
+        );
+    }
+
+    #[test]
+    fn a_window_at_launch_with_no_launch_on_its_stream_runs_from_where_it_opened() {
+        let (stream, other) = (6, 7);
+
+        assert_eq!(
+            window_at_launch(stream, 2, (other, 10), 15),
+            Duration::from_micros(13)
+        );
+    }
+
+    #[test]
+    fn a_failure_invalidates_only_the_innermost_open_window() {
+        let stream = 8;
+        let mut profiler = EventProfiler::<Fake>::default();
+        CLOCK.lock()[stream as usize] = 1;
+        let outer = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 3;
+        let inner = profiler.start(stream).unwrap();
+
+        profiler.failure(&ServerError::Generic {
+            reason: "candidate launch failed".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        CLOCK.lock()[stream as usize] = 5;
+        assert!(profiler.stop(stream, inner).is_err());
+        CLOCK.lock()[stream as usize] = 10;
+        assert_eq!(
+            read(profiler.stop(stream, outer).unwrap()),
+            Duration::from_micros(9)
+        );
+    }
+
+    #[test]
+    fn a_failure_with_no_open_window_leaves_subsequent_windows_valid() {
+        let stream = 9;
+        let mut profiler = EventProfiler::<Fake>::default();
+        profiler.failure(&ServerError::Generic {
+            reason: "failure outside any window".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        CLOCK.lock()[stream as usize] = 2;
+        let token = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 7;
+        assert_eq!(
+            read(profiler.stop(stream, token).unwrap()),
+            Duration::from_micros(5)
+        );
+    }
+
+    #[test]
+    fn a_failure_after_an_inner_window_closes_invalidates_the_outer_window() {
+        let stream = 10;
+        let mut profiler = EventProfiler::<Fake>::default();
+        CLOCK.lock()[stream as usize] = 1;
+        let outer = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 2;
+        let inner = profiler.start(stream).unwrap();
+        CLOCK.lock()[stream as usize] = 4;
+        assert_eq!(
+            read(profiler.stop(stream, inner).unwrap()),
+            Duration::from_micros(2)
+        );
+
+        profiler.failure(&ServerError::Generic {
+            reason: "outer launch failed".into(),
+            backtrace: BackTrace::capture(),
+        });
+
+        CLOCK.lock()[stream as usize] = 6;
+        assert!(profiler.stop(stream, outer).is_err());
     }
 }
