@@ -113,6 +113,7 @@ unop_to_spirv_dialect!(math::ArcSinhOp => gl::AsinhOp);
 unop_to_spirv_dialect!(math::ArcCoshOp => gl::AcoshOp);
 unop_to_spirv_dialect!(math::ArcTanhOp => gl::AtanhOp);
 binop_to_spirv_dialect!(math::ArcTan2Op => gl::Atan2Op);
+binop_to_spirv_dialect!(math::LdexpOp => gl::LdexpOp);
 
 unop_to_spirv_dialect!(math::DegreesOp => gl::DegreesOp);
 unop_to_spirv_dialect!(math::RadiansOp => gl::RadiansOp);
