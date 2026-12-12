@@ -1,9 +1,9 @@
-//! Stages filled by the copy engine ([`Delivery::AsyncPerUnit`], `cp.async`) against the same
-//! kernels filled by load and store ([`Delivery::SyncPerUnit`]): the delivery is a property of the
-//! operand, so each kernel here is launched twice, unchanged, and the two answers must be the
-//! reference's and each other's.
+//! Stages a device with the copy engine fills by it (`cp.async`): the
+//! Lowering chooses it for a stage that copies its source's lines as they lie, so each kernel here
+//! runs on it where the device has one, and its answer must be the reference's.
 //!
-//! A device without the copy engine skips: the async half has nothing to run on.
+//! A device without the copy engine skips: its stages are filled by the units, which the other
+//! suites cover.
 
 use crate::support::{
     HostData, HostDataType, HostDataVec, TestInput, TileInput, ValidationResult,
@@ -13,7 +13,7 @@ use cubecl::{
     bytes::Bytes, prelude::*, quant::scheme::QuantValue, std::tensor::TensorHandle, zspace::shape,
 };
 use cubecl_tile::kind::Boundary;
-use cubecl_tile::launch::{BoundaryPolicy, Delivery};
+use cubecl_tile::launch::BoundaryPolicy;
 use cubecl_tile::layout::PhysicalAxisMap;
 use cubecl_tile::*;
 
@@ -25,9 +25,7 @@ const N: Dimension = Dimension(1);
 const K: Dimension = Dimension(2);
 
 /// The software instruction the ring's leaf runs.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
-
-const DELIVERIES: [Delivery; 2] = [Delivery::SyncPerUnit, Delivery::AsyncPerUnit];
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// Whether this device has the copy engine; a test without it is skipped, not passed.
 fn has_copy_engine(client: &Client) -> bool {
@@ -54,8 +52,15 @@ fn ring_matmul(
     c.zero();
 
     let walk = space.walk();
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, depth, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        comptime!(crate::support::in_flight(depth)),
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let c_block = c.at(region);
         slot.consume(|a_s, b_s| {
             for cell in region {
@@ -87,8 +92,15 @@ fn ring_matmul_rounds(
 
     for _ in 0..rounds {
         let walk = space.walk();
-        let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, depth, None);
-        stages.pipelined(walk, |slot, region| {
+        let mut stages = Stages::smem(
+            &walk,
+            &a,
+            &b,
+            StageStorage::STRIDED,
+            comptime!(crate::support::in_flight(depth)),
+            None,
+        );
+        stages.walk(walk, |slot, region| {
             let c_block = c.at(region);
             slot.consume(|a_s, b_s| {
                 for cell in region {
@@ -115,7 +127,7 @@ fn staged_copy(
 ) {
     let src = src.tile(&space);
     let dst = dst.tile_mut(&space);
-    let mut stage = src.stage(level.clone(), StageStorage::Strided);
+    let mut stage = src.stage(level.clone(), StageStorage::STRIDED);
     for region in space.over(&level) {
         stage.copy_from(&src.at(&region));
         sync_cube();
@@ -137,7 +149,7 @@ fn staged_packed_copy(
 ) {
     let src = src.tile(&space);
     let dst = dst.tile_mut(&space);
-    let mut stage = src.stage(level.clone(), StageStorage::Strided);
+    let mut stage = src.stage(level.clone(), StageStorage::STRIDED);
     for region in space.over(&level) {
         stage.copy_from(&src.at(&region));
         sync_cube();
@@ -147,14 +159,7 @@ fn staged_packed_copy(
     }
 }
 
-fn ring_matmul_with(
-    m: usize,
-    n: usize,
-    k: usize,
-    block_k: usize,
-    depth: usize,
-    delivery: Delivery,
-) -> HostData {
+fn ring_matmul_with(m: usize, n: usize, k: usize, block_k: usize, depth: usize) -> HostData {
     let client = cubecl::test_device().client();
     let tile = 4usize;
     let launcher = implied(
@@ -182,8 +187,8 @@ fn ring_matmul_with(
         &client,
         launcher.cube_count(),
         launcher.cube_dim(),
-        a.bind(&launcher).delivery(delivery).build().unwrap().arg(),
-        b.bind(&launcher).delivery(delivery).build().unwrap().arg(),
+        a.bind(&launcher).build().unwrap().arg(),
+        b.bind(&launcher).build().unwrap().arg(),
         c.arg(&launcher, 1),
         launcher.partitioning_arg(),
         depth,
@@ -199,11 +204,8 @@ fn check_ring_matmul(m: usize, n: usize, k: usize, block_k: usize, depth: usize)
     let (_, expected) = TestInput::builder(client, shape![m / 4, n / 4, 4, 4])
         .custom(references::tiled_matmul(m, n, k, 4))
         .generate_with_f32_host_data();
-    let [sync, copied] =
-        DELIVERIES.map(|delivery| ring_matmul_with(m, n, k, block_k, depth, delivery));
-    assert_equals_approx(&sync, &expected, 1e-3).enforce();
+    let copied = ring_matmul_with(m, n, k, block_k, depth);
     assert_equals_approx(&copied, &expected, 1e-3).enforce();
-    assert_equals_approx(&copied, &sync, 0.0).enforce();
 }
 
 /// The pipelined walk, two slots deep: each region is copied in while the one before it is
@@ -220,7 +222,7 @@ fn an_async_ring_walk_triple_buffered_over_an_odd_walk() {
     check_ring_matmul(8, 8, 20, 4, 3);
 }
 
-fn ring_matmul_rounds_with(rounds: u32, depth: usize, delivery: Delivery) -> HostData {
+fn ring_matmul_rounds_with(rounds: u32, depth: usize) -> HostData {
     let client = cubecl::test_device().client();
     let (m, n, k, block_k, tile) = (8usize, 8usize, 20usize, 4usize, 4usize);
     let launcher = implied(
@@ -248,8 +250,8 @@ fn ring_matmul_rounds_with(rounds: u32, depth: usize, delivery: Delivery) -> Hos
         &client,
         launcher.cube_count(),
         launcher.cube_dim(),
-        a.bind(&launcher).delivery(delivery).build().unwrap().arg(),
-        b.bind(&launcher).delivery(delivery).build().unwrap().arg(),
+        a.bind(&launcher).build().unwrap().arg(),
+        b.bind(&launcher).build().unwrap().arg(),
         c.arg(&launcher, 1),
         launcher.partitioning_arg(),
         rounds,
@@ -280,20 +282,13 @@ fn an_async_ring_built_again_in_a_loop_meets_on_new_barriers() {
         ..once.clone()
     };
     for depth in [2, 3] {
-        let [sync, copied] = DELIVERIES.map(|delivery| ring_matmul_rounds_with(2, depth, delivery));
-        assert_equals_approx(&sync, &twice, 1e-3).enforce();
+        let copied = ring_matmul_rounds_with(2, depth);
         assert_equals_approx(&copied, &twice, 1e-3).enforce();
     }
 }
 
 /// `rows` of a `rows_space`-row space are real; the rest overhang the tensor and read as zero.
-fn staged_copy_with(
-    rows: usize,
-    rows_space: usize,
-    cols: usize,
-    tile_rows: usize,
-    delivery: Delivery,
-) -> Vec<f32> {
+fn staged_copy_with(rows: usize, rows_space: usize, cols: usize, tile_rows: usize) -> Vec<f32> {
     let client = cubecl::test_device().client();
     let dtype = f32::elem_type_native();
     let (src, _) = TestInput::builder(client.clone(), shape![rows, cols])
@@ -316,7 +311,7 @@ fn staged_copy_with(
         Form::Static,
     );
     let masked = rows != rows_space;
-    let src_spec = TileSpec::direct(&[M, N]).delivery(delivery);
+    let src_spec = TileSpec::direct(&[M, N]);
     let src_spec = match masked {
         true => src_spec.boundary(BoundaryPolicy::Every(Boundary::Zero)),
         false => src_spec,
@@ -349,10 +344,8 @@ fn check_staged_copy(rows: usize, rows_space: usize, cols: usize, tile_rows: usi
     let want: Vec<f32> = (0..rows_space * cols)
         .map(|i| if i < rows * cols { i as f32 } else { 0.0 })
         .collect();
-    for delivery in DELIVERIES {
-        let got = staged_copy_with(rows, rows_space, cols, tile_rows, delivery);
-        assert_eq!(got, want, "{delivery:?}");
-    }
+    let got = staged_copy_with(rows, rows_space, cols, tile_rows);
+    assert_eq!(got, want);
 }
 
 /// A blocking `copy_from` into a stage: the copy waits on a barrier of its own before the stage
@@ -369,13 +362,7 @@ fn an_async_copy_zero_fills_past_the_edge() {
     check_staged_copy(14, 16, 16, 4);
 }
 
-fn staged_packed_copy_with(
-    values: &[i32],
-    rows: usize,
-    cols: usize,
-    tile_rows: usize,
-    delivery: Delivery,
-) -> Vec<f32> {
+fn staged_packed_copy_with(values: &[i32], rows: usize, cols: usize, tile_rows: usize) -> Vec<f32> {
     let field = QuantValue::Q8S;
     let bits = field.size_bits();
     let factor = 32 / bits;
@@ -418,7 +405,7 @@ fn staged_packed_copy_with(
             input.binding().into_tensor_arg(),
             u32::elem_type_native(),
             1,
-            TileSpec::direct(&[M, N]).packed(field).delivery(delivery),
+            TileSpec::direct(&[M, N]).packed(field),
         ),
         TileTensorLaunch::new(
             output.clone().binding().into_tensor_arg(),
@@ -448,10 +435,8 @@ fn an_async_copy_stages_packed_words() {
         .map(|i| -128 + (i as i32 * 7) % 256)
         .collect();
     let want: Vec<f32> = values.iter().map(|&v| v as f32).collect();
-    for delivery in DELIVERIES {
-        let got = staged_packed_copy_with(&values, rows, cols, tile_rows, delivery);
-        assert_eq!(got, want, "{delivery:?}");
-    }
+    let got = staged_packed_copy_with(&values, rows, cols, tile_rows);
+    assert_eq!(got, want);
 }
 
 /// [`staged_packed_copy`] of words whose rows are stated as two dimensions, a block and the row

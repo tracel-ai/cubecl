@@ -9,7 +9,3 @@ pub(crate) mod planes_output;
 pub(crate) mod smem_accumulation;
 pub(crate) mod smem_cyclic;
 pub(crate) mod smem_slots;
-
-pub(crate) use accumulate_view::*;
-pub(crate) use base::*;
-pub(crate) use drain::*;

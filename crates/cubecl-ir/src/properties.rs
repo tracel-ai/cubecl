@@ -8,7 +8,7 @@ use core::{
 use crate::{
     AddressType, ElemType, EnumSet, EnumSetType, OpaqueType, SemanticType, Type, TypeHash,
     VectorSize,
-    features::{AtomicUsage, ComplexUsage, Features, TypeUsage},
+    features::{AtomicUsage, ComplexUsage, EmulatedInstruction, Features, TypeUsage},
 };
 use cubecl_common::profile::TimingMethod;
 
@@ -34,6 +34,11 @@ pub struct HardwareProperties {
     /// How many `load_width`-bit vector registers a kernel may keep live, or `None` where the
     /// runtime states no budget, as a GPU does.
     pub vector_register_count: Option<u32>,
+    /// Maximum 32-bit registers one unit addresses without spilling, or `None` where the runtime
+    /// states no per-unit register limit (for example WebGPU, or a CPU whose registers are
+    /// reported in [`vector_register_count`](Self::vector_register_count)).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_unit_register_count: Option<u32>,
     /// The minimum size of a plane on this device
     pub plane_size_min: u32,
     /// The maximum size of a plane on this device
@@ -596,6 +601,13 @@ impl DeviceProperties {
         self.features.types.emulated_arithmetic.insert(ty.into());
     }
 
+    /// Register `instruction` as lowered to a polyfill ([`Features::emulated_instructions`]).
+    ///
+    /// [`Features::emulated_instructions`]: crate::features::Features::emulated_instructions
+    pub fn register_emulated_instruction(&mut self, instruction: EmulatedInstruction) {
+        self.features.emulated_instructions.insert(instruction);
+    }
+
     /// Register complex capability families for an element type.
     pub fn register_complex_usage(
         &mut self,
@@ -660,6 +672,19 @@ pub enum FastMath {
 impl FastMath {
     pub const fn all() -> EnumSet<FastMath> {
         EnumSet::all()
+    }
+}
+
+impl HardwareProperties {
+    /// Addressable 32-bit registers per unit, from `max_unit_register_count` or
+    /// `vector_register_count * load_width / 32`, or `None` when neither is stated.
+    pub fn unit_register_count(&self) -> Option<usize> {
+        self.max_unit_register_count
+            .map(|count| count as usize)
+            .or_else(|| {
+                self.vector_register_count
+                    .map(|vectors| vectors as usize * self.load_width as usize / u32::BITS as usize)
+            })
     }
 }
 
@@ -1049,6 +1074,7 @@ mod tests {
         HardwareProperties {
             load_width,
             vector_register_count,
+            max_unit_register_count: None,
             plane_size_min: 1,
             plane_size_max: 1,
             max_bindings: u32::MAX,
@@ -1079,5 +1105,29 @@ mod tests {
             TimingMethod::System,
             DeviceIdentity::default(),
         )
+    }
+
+    #[test]
+    fn unit_register_count_prefers_explicit_per_unit_cap() {
+        let mut props = hardware(AVX2.0, Some(AVX2.1));
+        props.max_unit_register_count = Some(255);
+        assert_eq!(props.unit_register_count(), Some(255));
+    }
+
+    #[test]
+    fn unit_register_count_derives_from_vector_registers() {
+        assert_eq!(
+            hardware(AVX2.0, Some(AVX2.1)).unit_register_count(),
+            Some(128)
+        );
+        assert_eq!(
+            hardware(AVX512.0, Some(AVX512.1)).unit_register_count(),
+            Some(512)
+        );
+    }
+
+    #[test]
+    fn unit_register_count_is_none_when_neither_stated() {
+        assert_eq!(hardware(128, None).unit_register_count(), None);
     }
 }

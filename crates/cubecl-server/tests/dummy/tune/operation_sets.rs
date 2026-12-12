@@ -9,10 +9,11 @@ use std::{
 use cubecl_server::{
     server::Handle,
     tune::{
-        AutotuneBound, Bounds, CloneInputGenerator, OrderedSettings, Patience, ResourceBound,
-        Tunable, TunableSet, TuneGroup,
+        AutotuneBound, BoundReach, Bounds, OrderedSettings, Patience, ResourceBound, Tunable,
+        TunableSet, TuneDeviceAccess, TuneGroup, TuneStage,
     },
 };
+use std::sync::Mutex;
 
 use crate::dummy::{
     DummyClient, DummyElementwiseAddition, DummyElementwiseMultiplication,
@@ -33,10 +34,9 @@ pub fn addition_set(
         KernelTask::new(DummyElementwiseAdditionSlowWrong),
         client.clone(),
     );
-    TestSet::new(
-        move |_input: &Vec<Handle>| format!("{}-{}", "add", log_shape_input_key(&shapes)),
-        CloneInputGenerator,
-    )
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("{}-{}", "add", log_shape_input_key(&shapes))
+    })
     .with(Tunable::new("add", move |inputs| op_add.run(inputs)))
     .with(Tunable::new("add_slow_wrong", move |inputs| {
         op_add_slow.run(inputs)
@@ -70,7 +70,7 @@ impl core::fmt::Display for Addition {
 }
 
 /// [`addition_set`] with each tunable identified by an [`Addition`]. `slow_runs` counts the runs
-/// of the slow, wrong tunable: a round runs it, and an `execute` of the settled winner does not.
+/// of the slow, wrong tunable: a round runs it, and an `execute` of the settled decision does not.
 pub fn identified_addition_set(
     client: DummyClient,
     shapes: Vec<Vec<usize>>,
@@ -82,10 +82,9 @@ pub fn identified_addition_set(
         KernelTask::new(DummyElementwiseAdditionSlowWrong),
         client.clone(),
     );
-    TunableSet::new(
-        move |_input: &Vec<Handle>| format!("{}-{}", "add", log_shape_input_key(&shapes)),
-        CloneInputGenerator,
-    )
+    TunableSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("{}-{}", "add", log_shape_input_key(&shapes))
+    })
     .with(Tunable::identified(Addition::Correct, move |inputs| {
         op_add.run(inputs)
     }))
@@ -104,10 +103,9 @@ pub fn multiplication_set(client: DummyClient, shapes: Vec<Vec<usize>>) -> TestS
         KernelTask::new(DummyElementwiseMultiplication),
         client.clone(),
     );
-    TestSet::new(
-        move |_input: &Vec<Handle>| format!("{}-{}", "mul", log_shape_input_key(&shapes)),
-        CloneInputGenerator,
-    )
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("{}-{}", "mul", log_shape_input_key(&shapes))
+    })
     .with(Tunable::new("mul_slow_wrong", move |inputs| {
         op_mul_slow.run(inputs)
     }))
@@ -132,10 +130,9 @@ pub fn bounded_addition_set_slow_first(
     let op_add =
         OneKernelAutotuneOperation::new(KernelTask::new(DummyElementwiseAddition), client.clone());
 
-    TestSet::new(
-        move |_input: &Vec<Handle>| format!("{}-{}", "add_bounded", log_shape_input_key(&shapes)),
-        CloneInputGenerator,
-    )
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("{}-{}", "add_bounded", log_shape_input_key(&shapes))
+    })
     .with(Tunable::new("add_slow_wrong", move |inputs| {
         op_add_slow.run(inputs)
     }))
@@ -147,7 +144,49 @@ pub fn bounded_addition_set_slow_first(
                     amount: 1,
                     peak_per_s: throughput,
                 },
-                threshold,
+                threshold_fraction: threshold,
+            }],
+            launch_overhead: Duration::ZERO,
+        }
+    }))
+}
+
+/// [`bounded_addition_set_slow_first`]'s two candidates, each the one member of an
+/// [ordered](TuneGroup::ordered) group of its own whose bound ends what `bound_reach` names, both
+/// groups at one priority so they share a batch, the slow and wrong one measured first.
+pub fn bounded_addition_set_in_two_groups(
+    client: DummyClient,
+    shapes: Vec<Vec<usize>>,
+    bound_reach: BoundReach,
+) -> TestSet {
+    let settings = OrderedSettings::default().with_bound_reach(bound_reach);
+    let slow_group = TuneGroup::ordered("slow", |_| 1, settings);
+    let fast_group = TuneGroup::ordered("fast", |_| 1, settings);
+    let op_add_slow = OneKernelAutotuneOperation::new(
+        KernelTask::new(DummyElementwiseAdditionSlowWrong),
+        client.clone(),
+    );
+    let op_add =
+        OneKernelAutotuneOperation::new(KernelTask::new(DummyElementwiseAddition), client.clone());
+
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("{}-{}", "add_two_groups", log_shape_input_key(&shapes))
+    })
+    .with(
+        Tunable::new("add_slow_wrong", move |inputs| op_add_slow.run(inputs))
+            .group(&slow_group, |_| 1),
+    )
+    // Below the slow member, as a family listed after another's: alone, its group is a batch of
+    // its own after the slow one's.
+    .with(Tunable::new("add", move |inputs| op_add.run(inputs)).group(&fast_group, |_| 0))
+    .with_bounds(Arc::new(move |_key: &String, _inputs: &Vec<Handle>| {
+        Bounds {
+            bounds: vec![AutotuneBound {
+                resource: ResourceBound {
+                    amount: 1,
+                    peak_per_s: 1.0,
+                },
+                threshold_fraction: 1.0,
             }],
             launch_overhead: Duration::ZERO,
         }
@@ -201,10 +240,9 @@ pub fn ranked_addition_set(
     );
     let count = candidates.len();
 
-    let mut set = TestSet::new(
-        move |_input: &Vec<Handle>| format!("add_ranked-{uid}-{}", log_shape_input_key(&shapes)),
-        CloneInputGenerator,
-    );
+    let mut set = TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("add_ranked-{uid}-{}", log_shape_input_key(&shapes))
+    });
 
     for (place, candidate) in candidates.into_iter().enumerate() {
         let RankedCandidate {
@@ -266,12 +304,9 @@ pub fn bounded_addition_set_no_short_circuit(
     let op_add =
         OneKernelAutotuneOperation::new(KernelTask::new(DummyElementwiseAddition), client.clone());
 
-    TestSet::new(
-        move |_input: &Vec<Handle>| {
-            format!("{}-{}", "add_bounded_nosc", log_shape_input_key(&shapes))
-        },
-        CloneInputGenerator,
-    )
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("{}-{}", "add_bounded_nosc", log_shape_input_key(&shapes))
+    })
     .with(Tunable::new("add_slow_wrong", move |inputs| {
         op_add_slow.run(inputs)
     }))
@@ -283,7 +318,7 @@ pub fn bounded_addition_set_no_short_circuit(
                     amount: 1,
                     peak_per_s: 1.0,
                 },
-                threshold: 1.0,
+                threshold_fraction: 1.0,
             }],
             launch_overhead: Duration::ZERO,
         }
@@ -331,7 +366,7 @@ pub fn addition_set_with_eviction(
         calls.fetch_add(1, Ordering::Relaxed);
         op_add.run(inputs)
     }))
-    .with_eviction(Arc::new(move |_key: &String, inputs: &Vec<Handle>| {
+    .with_evictor(Arc::new(move |_key: &String, inputs: &Vec<Handle>| {
         // The generated output is the one byte larger.
         let on_reference = inputs[2].size() == inputs[0].size();
         let counter = if on_reference {
@@ -359,40 +394,11 @@ pub fn addition_set_with_rejected_candidate(
     let op_add =
         OneKernelAutotuneOperation::new(KernelTask::new(DummyElementwiseAddition), client.clone());
 
-    TestSet::new(
-        move |_input: &Vec<Handle>| format!("add_rejected-{uid}-{}", log_shape_input_key(&shapes)),
-        CloneInputGenerator,
-    )
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("add_rejected-{uid}-{}", log_shape_input_key(&shapes))
+    })
     .with(Tunable::new("add_rejected", move |_inputs| {
         calls.fetch_add(1, Ordering::Relaxed);
-        Result::<(), String>::Err("unsupported by this device".to_string())
-    }))
-    .with(Tunable::new("add", move |inputs| op_add.run(inputs)))
-}
-
-/// [`addition_set_with_rejected_candidate`], where the rejection also stops the device from
-/// profiling: the rejecting candidate's function runs and rejects the problem, then the correct
-/// `add` runs unmeasured, the way a round goes when memory runs out partway through it. A round
-/// over it measures nothing, so the tuner has to decide on something it did not time.
-pub fn addition_set_rejected_then_unmeasured(
-    client: DummyClient,
-    shapes: Vec<Vec<usize>>,
-    uid: String,
-) -> TestSet {
-    let op_add =
-        OneKernelAutotuneOperation::new(KernelTask::new(DummyElementwiseAddition), client.clone());
-
-    TestSet::new(
-        move |_input: &Vec<Handle>| {
-            format!(
-                "add_rejected_unmeasured-{uid}-{}",
-                log_shape_input_key(&shapes)
-            )
-        },
-        CloneInputGenerator,
-    )
-    .with(Tunable::new("add_rejected", move |_inputs| {
-        crate::dummy::REFUSE_PROFILES.store(true, Ordering::Relaxed);
         Result::<(), String>::Err("unsupported by this device".to_string())
     }))
     .with(Tunable::new("add", move |inputs| op_add.run(inputs)))
@@ -421,10 +427,9 @@ pub fn addition_set_with_slow_candidate(
         client.clone(),
     );
 
-    TestSet::new(
-        move |_input: &Vec<Handle>| format!("add_slow-{uid}-{}", log_shape_input_key(&shapes)),
-        CloneInputGenerator,
-    )
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("add_slow-{uid}-{}", log_shape_input_key(&shapes))
+    })
     .with(Tunable::new("add", move |inputs| {
         fast_calls.fetch_add(1, Ordering::Relaxed);
         op_add.run(inputs)
@@ -460,12 +465,9 @@ pub fn addition_set_with_failing_compilation(
     let op_add =
         OneKernelAutotuneOperation::new(KernelTask::new(DummyElementwiseAddition), client.clone());
 
-    TestSet::new(
-        move |_input: &Vec<Handle>| {
-            format!("add_no_compile-{uid}-{}", log_shape_input_key(&shapes))
-        },
-        CloneInputGenerator,
-    )
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("add_no_compile-{uid}-{}", log_shape_input_key(&shapes))
+    })
     .with(Tunable::new("add", move |inputs| op_add.run(inputs)))
     .with(Tunable::new("add_no_compile", move |inputs| {
         op_broken.run(inputs)
@@ -492,14 +494,132 @@ pub fn addition_set_with_failing_compilation_first(
     let op_add =
         OneKernelAutotuneOperation::new(KernelTask::new(DummyElementwiseAddition), client.clone());
 
-    TestSet::new(
-        move |_input: &Vec<Handle>| {
-            format!("no_compile_first-{uid}-{}", log_shape_input_key(&shapes))
-        },
-        CloneInputGenerator,
-    )
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("no_compile_first-{uid}-{}", log_shape_input_key(&shapes))
+    })
     .with(Tunable::new("add_no_compile", move |inputs| {
         op_broken.run(inputs)
     }))
     .with(Tunable::new("add", move |inputs| op_add.run(inputs)))
+}
+
+/// What the stages of a tune of [`addition_set_with_stage_enterer`] did.
+#[derive(Debug, Default)]
+pub struct StageTrace {
+    /// The stages open now, the innermost last.
+    pub open: Vec<TuneStage>,
+    /// The innermost stage open each time a candidate ran, `None` outside every stage.
+    pub ran_in: Vec<Option<TuneStage>>,
+    /// How many stages ended while a stage they opened around was still open.
+    pub misordered_count: usize,
+}
+
+/// Addition set whose stage enterer opens each stage in `trace` and closes it as its guard drops,
+/// and whose candidates record in `trace` the innermost stage open as they run.
+///
+/// `uid` keeps the key a cache miss, as in [`addition_set_with_rejected_candidate`].
+pub fn addition_set_with_stage_enterer(
+    client: DummyClient,
+    shapes: Vec<Vec<usize>>,
+    uid: String,
+    trace: Arc<Mutex<StageTrace>>,
+) -> TestSet {
+    /// Closes its stage as the stage ends.
+    struct StageCloser {
+        trace: Arc<Mutex<StageTrace>>,
+        stage: TuneStage,
+    }
+
+    impl StageCloser {
+        fn close(&self) {
+            let mut trace = self.trace.lock().unwrap();
+            if trace.open.pop() != Some(self.stage) {
+                trace.misordered_count += 1;
+            }
+        }
+    }
+
+    impl Drop for StageCloser {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+
+    let op_add_slow = OneKernelAutotuneOperation::new(
+        KernelTask::new(DummyElementwiseAdditionSlowWrong),
+        client.clone(),
+    );
+    let op_add =
+        OneKernelAutotuneOperation::new(KernelTask::new(DummyElementwiseAddition), client.clone());
+    let record = {
+        let trace = trace.clone();
+        move || {
+            let mut trace = trace.lock().unwrap();
+            let stage = trace.open.last().copied();
+            trace.ran_in.push(stage);
+        }
+    };
+    let record_slow = record.clone();
+
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("add_staged-{uid}-{}", log_shape_input_key(&shapes))
+    })
+    .with(Tunable::new("add_slow_wrong", move |inputs| {
+        record_slow();
+        op_add_slow.run(inputs)
+    }))
+    .with(Tunable::new("add", move |inputs| {
+        record();
+        op_add.run(inputs)
+    }))
+    .with_stage_enterer(Arc::new(
+        move |stage: TuneStage, _key: &String, _inputs: &Vec<Handle>| {
+            trace.lock().unwrap().open.push(stage);
+            StageCloser {
+                trace: trace.clone(),
+                stage,
+            }
+        },
+    ))
+}
+
+/// Addition set whose candidates hand their launch to another thread and wait there for the device
+/// to finish it, as a candidate does whose work a lazy queue drains on a thread of its own. Its
+/// tune holds the device as `access` says.
+///
+/// `uid` keeps the key a cache miss, as in [`addition_set_with_rejected_candidate`].
+pub fn addition_set_launched_elsewhere(
+    client: DummyClient,
+    shapes: Vec<Vec<usize>>,
+    uid: String,
+    access: TuneDeviceAccess,
+) -> TestSet {
+    let op_add_slow = OneKernelAutotuneOperation::new(
+        KernelTask::new(DummyElementwiseAdditionSlowWrong),
+        client.clone(),
+    );
+    let op_add =
+        OneKernelAutotuneOperation::new(KernelTask::new(DummyElementwiseAddition), client.clone());
+    let elsewhere = move |op: OneKernelAutotuneOperation, inputs: Vec<Handle>| {
+        let waited = client.clone();
+        std::thread::spawn(move || {
+            let launched = op.run(inputs);
+            let synced = cubecl_environment::future::block_on(waited.sync());
+            launched.and(synced.map_err(|err| err.to_string()))
+        })
+        .join()
+        .expect("the launching thread should not panic")
+    };
+    let elsewhere_slow = elsewhere.clone();
+
+    TestSet::new_cloning_inputs(move |_input: &Vec<Handle>| {
+        format!("add_elsewhere-{uid}-{}", log_shape_input_key(&shapes))
+    })
+    .with(Tunable::new("add_slow_wrong", move |inputs| {
+        elsewhere_slow(op_add_slow.clone(), inputs)
+    }))
+    .with(Tunable::new("add", move |inputs| {
+        elsewhere(op_add.clone(), inputs)
+    }))
+    .with_device_access(access)
 }

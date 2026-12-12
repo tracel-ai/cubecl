@@ -125,7 +125,7 @@ impl EmbeddedBundle {
     /// The blob is shared on the way in so that lookups can return zero-copy
     /// windows into it.
     pub fn open(bytes: Bytes) -> Result<Self, EmbeddedBundleError> {
-        Self::parse(bytes.shared())
+        Self::parse(bytes.into_shared())
     }
 
     /// Reads a flat bundle embedded in the binary with `include_bytes!`.
@@ -303,7 +303,7 @@ impl EmbeddedBundle {
             .filter_map(|index| {
                 Some(NamespaceSummary {
                     namespace: alloc::string::ToString::to_string(self.namespace(index)?),
-                    entries: 0,
+                    entry_count: 0,
                     bytes: 0,
                 })
             })
@@ -314,7 +314,7 @@ impl EmbeddedBundle {
                 break;
             };
             if let Some(namespace) = summary.get_mut(entry.namespace as usize) {
-                namespace.entries += 1;
+                namespace.entry_count += 1;
                 namespace.bytes += u64::from(entry.key_len) + u64::from(entry.value_len);
             }
         }

@@ -19,6 +19,7 @@
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{client::Client, prelude::*, zspace::Shape};
 use cubecl_tile::layout::PhysicalAxisMap;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Dimension, FragmentSource, Instruction, Levels, Partitioning, Projection, Scratch, Semiring,
     SoftwareMatmul, Space, StageStorage, Stages, Tile, TileSpec, TileTensor, TileTensorLaunch,
@@ -75,6 +76,8 @@ fn plane_attention<E: Float>(
     #[comptime] block_keys: usize,
     #[comptime] unbiased: bool,
     #[comptime] over_run: bool,
+    #[comptime] rescaled: bool,
+    #[comptime] probability_scale_exponent: u32,
     #[define(E)] _dtype: ElemType,
 ) {
     let q = q.tile(&space);
@@ -111,20 +114,37 @@ fn plane_attention<E: Float>(
             };
             let blocks = reach.div_ceil(block_keys).min(keys_walk.total());
             let walk = keys_walk.range(0, blocks);
-            let score = Tile::scratch::<f32>(&walk, comptime!(vec![Q, S]), StageStorage::Strided);
-            let mut p = Tile::scratch::<E>(&walk, comptime!(vec![Q, S]), StageStorage::Strided);
-            // The value's sum is opened against what it contracts: the probabilities.
-            let acc = out
-                .at(&plane)
-                .accumulator::<f32>(&p, &v_p, Semiring::SumProd)
-                .with_scratch(Scratch::OneTile);
-            let mut softmax = OnlineSoftmax::<f32>::along(&score, S);
+            let score = Tile::scratch::<f32>(&walk, comptime!(vec![Q, S]), StageStorage::STRIDED);
+            let mut p = Tile::scratch::<E>(&walk, comptime!(vec![Q, S]), StageStorage::STRIDED);
+            // The value's sum is opened against what it contracts: the probabilities. A rescaled
+            // one is held where its units scale a row in registers, where the device offers that.
+            let acc = match rescaled {
+                true => out.at(&plane).rescaled_accumulator::<f32>(
+                    &p,
+                    &v_p,
+                    Semiring::SumProd,
+                    Scratch::OneTile,
+                ),
+                false => out
+                    .at(&plane)
+                    .accumulator::<f32>(&p, &v_p, Semiring::SumProd)
+                    .with_scratch(Scratch::OneTile),
+            };
+            let mut softmax = OnlineSoftmax::<f32>::along(&score, S)
+                .with_probability_scale(probability_scale_exponent);
             // The query spans no key: staged once, before the walk, where the keys are staged.
-            let mut q_s = q_p.stage_for(&walk, StageStorage::Strided, None);
+            let mut q_s = q_p.stage_for(&walk, StageStorage::STRIDED, None);
             q_s.copy_from(&q_p);
             sync_plane();
-            let mut stages = Stages::smem(&walk, &k_p, &v_p, StageStorage::Strided, 1usize, None);
-            stages.pipelined(walk, |slot, stage| {
+            let mut stages = Stages::smem(
+                &walk,
+                &k_p,
+                &v_p,
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, stage| {
                 let bias_s = bias_p.at(stage);
                 slot.consume(|k_s, v_s| {
                     let logits = score.accumulator::<f32>(&q_s, k_s, Semiring::SumProd);
@@ -143,14 +163,22 @@ fn plane_attention<E: Float>(
                     p.copy_cast_from(&score);
                     // The probabilities land before the fragments load them.
                     sync_plane();
-                    acc.along(V).mul(&correction);
+                    // The window's state holds every row in every unit.
+                    match rescaled {
+                        true => acc.along(V).mul_every_slice(&correction),
+                        false => acc.along(V).mul(&correction),
+                    }
                     for fragment in stage.walk().routed(D, 0).unrolled() {
                         let mut cell = acc.at(&fragment);
                         cell.mma(&p.at(&fragment), &v_s.at(&fragment));
                     }
                 });
             });
-            acc.along(V).mul(&softmax.normalizer(&plane));
+            let normalizer = softmax.normalizer(&plane);
+            match rescaled {
+                true => acc.along(V).mul_every_slice(&normalizer),
+                false => acc.along(V).mul(&normalizer),
+            }
             out_cube.drain(&acc, &plane);
         }
         out_cube.write();
@@ -179,6 +207,8 @@ fn register_plane_attention<E: Float>(
     #[comptime] plane_rows: usize,
     #[comptime] ending: Ending,
     #[comptime] unbiased: bool,
+    #[comptime] probability_scale_exponent: u32,
+    #[comptime] held: bool,
     #[define(E)] _dtype: ElemType,
 ) {
     let q = q.tile(&space);
@@ -208,18 +238,43 @@ fn register_plane_attention<E: Float>(
             let keys_walk = plane.walk();
             let blocks = reach.div_ceil(block_keys).min(keys_walk.total());
             let walk = keys_walk.range(0, blocks);
-            let mut q_s = q_p.stage_for(&walk, StageStorage::Strided, None);
-            q_s.copy_from(&q_p);
-            sync_plane();
-            let logits = Tile::stage_accumulator::<f32>(&walk, comptime!(vec![Q, S]), &q_s);
+            let q_s = match held {
+                true => q_p.clone(),
+                false => {
+                    let mut staged = q_p.stage_for(&walk, StageStorage::STRIDED, None);
+                    staged.copy_from(&q_p);
+                    sync_plane();
+                    staged
+                }
+            };
+            let logits = match held {
+                true => Tile::held_factor_accumulator::<f32, E>(&walk, comptime!(vec![Q, S]), &q_s),
+                false => Tile::stage_accumulator::<f32>(&walk, comptime!(vec![Q, S]), &q_s),
+            };
+            let q_s = match held {
+                true => {
+                    let mut fragments = q_s.held_for::<E>(&logits);
+                    fragments.copy_cast_from(&q_s);
+                    fragments
+                }
+                false => q_s,
+            };
             // The value's sum is opened against what it contracts: the score's own fragments,
             // whose instruction it keeps.
             let acc = out
                 .at(&plane)
                 .accumulator::<f32>(&logits, &v_p, Semiring::SumProd);
-            let mut softmax = OnlineSoftmax::<f32>::along(&logits, S);
-            let mut stages = Stages::smem(&walk, &k_p, &v_p, StageStorage::Strided, 1usize, None);
-            stages.pipelined(walk, |slot, stage| {
+            let mut softmax = OnlineSoftmax::<f32>::along(&logits, S)
+                .with_probability_scale(probability_scale_exponent);
+            let mut stages = Stages::smem(
+                &walk,
+                &k_p,
+                &v_p,
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, stage| {
                 let bias_s = bias_p.at(stage);
                 slot.consume(|k_s, v_s| {
                     let mut logits = logits.clone();
@@ -247,9 +302,9 @@ fn register_plane_attention<E: Float>(
                     // any unit.
                     let rows_walk = plane.walk().range(0, blocks);
                     let mut max_w =
-                        Tile::scratch::<f32>(&rows_walk, comptime!(vec![Q]), StageStorage::Strided);
+                        Tile::scratch::<f32>(&rows_walk, comptime!(vec![Q]), StageStorage::STRIDED);
                     let mut sum_w =
-                        Tile::scratch::<f32>(&rows_walk, comptime!(vec![Q]), StageStorage::Strided);
+                        Tile::scratch::<f32>(&rows_walk, comptime!(vec![Q]), StageStorage::STRIDED);
                     softmax.store_rows(&logits, &mut max_w, &mut sum_w);
                     sync_plane();
                     let (max_r, sum_r) =
@@ -312,7 +367,7 @@ fn cut_plane_attention<E: Float>(
             let keys_walk = plane.walk();
             let blocks = reach.div_ceil(block_keys).min(keys_walk.total());
             let walk = keys_walk.range(0, blocks);
-            let mut q_s = q_p.stage_for(&walk, StageStorage::Strided, None);
+            let mut q_s = q_p.stage_for(&walk, StageStorage::STRIDED, None);
             q_s.copy_from(&q_p);
             sync_plane();
             let logits = Tile::stage_accumulator::<f32>(&walk, comptime!(vec![Q, S]), &q_s);
@@ -320,8 +375,15 @@ fn cut_plane_attention<E: Float>(
                 out.at(&plane)
                     .accumulator::<f32>(&logits.cast::<E>(), &v_p, Semiring::SumProd);
             let mut softmax = OnlineSoftmax::<f32>::along(&logits, S);
-            let mut stages = Stages::smem(&walk, &k_p, &v_p, StageStorage::Strided, 1usize, None);
-            stages.pipelined(walk, |slot, stage| {
+            let mut stages = Stages::smem(
+                &walk,
+                &k_p,
+                &v_p,
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, stage| {
                 let bias_s = bias_p.at(stage);
                 slot.consume(|k_s, v_s| {
                     let mut logits = logits.clone();
@@ -498,7 +560,7 @@ fn unit_attention(
             let mut acc = out_u.register_accumulator::<f32>(
                 &bias_u,
                 &v_u,
-                comptime!(SoftwareMatmul::new(rows * value)),
+                comptime!(SoftwareMatmul::with_register_budget(rows * value)),
                 Semiring::SumProd,
             );
             let mut softmax = OnlineSoftmax::<f32>::along(&bias_u, S);
@@ -512,7 +574,7 @@ fn unit_attention(
                 let mut score = bias_s.register_accumulator::<f32>(
                     &q_s,
                     &k_s,
-                    comptime!(SoftwareMatmul::new(rows * block_keys)),
+                    comptime!(SoftwareMatmul::with_register_budget(rows * block_keys)),
                     Semiring::SumProd,
                 );
                 score.mma(&q_s, &k_s);
@@ -582,7 +644,7 @@ fn unit_attention_over_scaled_keys(
             let mut acc = out_u.register_accumulator::<f32>(
                 &bias_u,
                 &v_u,
-                comptime!(SoftwareMatmul::new(rows * value)),
+                comptime!(SoftwareMatmul::with_register_budget(rows * value)),
                 Semiring::SumProd,
             );
             let mut softmax = OnlineSoftmax::<f32>::along(&bias_u, S);
@@ -596,12 +658,12 @@ fn unit_attention_over_scaled_keys(
                 let mut score = bias_s.register_accumulator::<f32>(
                     &q_s,
                     &k_s,
-                    comptime!(SoftwareMatmul::new(rows * block_keys)),
+                    comptime!(SoftwareMatmul::with_register_budget(rows * block_keys)),
                     Semiring::SumProd,
                 );
-                let (k_s, k_scale) = k_s.factor(&score);
+                let (k_s, k_scale) = k_s.factor();
                 score.mma(&q_s, &k_s);
-                let correction = softmax.step(&score.scaled(&k_scale), &bias_s, scale);
+                let correction = softmax.step(&score.mul(&k_scale), &bias_s, scale);
                 acc.along(V).mul(&correction);
                 acc.mma(&score, &v_s);
             }
@@ -651,6 +713,15 @@ struct Case {
     /// The walk told it steps the attended keys' run ([`Walk::over_run`]): every block but the
     /// last filled unchecked ([`plane_attention`] alone).
     over_run: bool,
+    /// The value's sum opened as a rescaled accumulator ([`Tile::rescaled_accumulator`]), scaled
+    /// by every row's factor ([`DimensionSlices::mul_every_slice`]) ([`plane_attention`] alone).
+    rescaled: bool,
+    /// The power of two the softmax stores its probabilities times
+    /// ([`OnlineSoftmax::with_probability_scale`]).
+    probability_scale_exponent: u32,
+    /// The query held in the plane's registers across the walk ([`Tile::held_for`]) rather than
+    /// staged ([`register_plane_attention`] alone).
+    held: bool,
 }
 
 impl Case {
@@ -746,6 +817,8 @@ fn run<E: Float + CubeElement>(case: Case) {
         edge * block,
         case.unbiased(),
         case.over_run,
+        case.rescaled,
+        case.probability_scale_exponent,
         e_ty,
     );
     let out = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
@@ -754,10 +827,12 @@ fn run<E: Float + CubeElement>(case: Case) {
     );
 }
 
-/// A case through [`register_plane_attention`]: the leaf one `16 × 8` instruction along the
-/// queries and keys, `16` deep along the head and `8` wide along the values, under a level that
-/// steps the keys `run` leaves at a time. The score contracts `m16n8k16` on each leaf of a run,
-/// and the value the run at once, `m16n8k8` for a run of one and `m16n8k16` for a run of two.
+/// A case through [`register_plane_attention`]: the leaf one `16 × n` instruction along the
+/// queries and keys, as deep along the head as a register holds two rows of its operand, and `n`
+/// wide along the values, under a level that steps the keys `run` leaves at a time. `n` is `8`
+/// where the device offers `m16n8` (`mma.sync`), else `16` where it offers `m16n16` (RDNA's
+/// WMMA). The score contracts each leaf of a run, and the value the run at once: on `m16n8`,
+/// `m16n8k8` for a run of one and `m16n8k16` for a run of two.
 fn run_registers<E: Float + CubeElement>(case: Case, ending: Ending, run: usize) {
     run_registers_at(E::elem_type_native(), case, ending, run)
 }
@@ -767,24 +842,45 @@ fn run_registers<E: Float + CubeElement>(case: Case, ending: Ending, run: usize)
 fn run_registers_at(e_ty: ElemType, case: Case, ending: Ending, run: usize) {
     let client: Client = cubecl::test_device().client();
     let f32_ty = f32::elem_type_native();
-    let offered = |k: u32| {
+    let offered = |n: u32, k: u32| {
         client.properties().features.matmul.mma.iter().any(|cfg| {
             cfg.a_type == e_ty
                 && cfg.b_type == e_ty
                 && cfg.cd_type == f32_ty
-                && [cfg.m, cfg.n, cfg.k] == [16, 8, k]
+                && [cfg.m, cfg.n, cfg.k] == [16, n, k]
         })
     };
     // The score's instruction is as deep as a register holds its operand's cells in two rows.
     let depth = 32 / e_ty.size();
-    let value_depth = 8 * run as u32;
-    if !(offered(depth as u32) && offered(value_depth)) {
+    // The score is held where the value rereads it only where the tile keeps it in the manual
+    // mma; a device whose fragment API offers the same calls keeps it there instead.
+    let pick = match case.held {
+        true => Instruction::for_held_factor_accumulator,
+        false => Instruction::for_stage_accumulator,
+    };
+    let kept_in_mma = |n: u32| {
+        pick(
+            client.properties(),
+            client.target_properties(),
+            FragmentSource::Values(e_ty),
+            FragmentSource::Values(e_ty),
+            f32_ty,
+            [16, n as usize, depth],
+        )
+        .is_some_and(|pick| matches!(pick.instruction, Instruction::Mma { .. }))
+    };
+    let Some(n) = [8u32, 16]
+        .into_iter()
+        .find(|&n| offered(n, depth as u32) && offered(n, n * run as u32) && kept_in_mma(n))
+    else {
         ValidationResult::Skipped(format!(
-            "no m16n8k{depth} and m16n8k{value_depth} {e_ty:?} instructions summing in f32"
+            "no m16n8 or m16n16 {e_ty:?} instructions summing in f32, {depth} deep for a score \
+             kept in the manual mma and a run of {run} leaves deep for the value"
         ))
         .enforce();
         return;
-    }
+    };
+    let n = n as usize;
     let Case {
         queries,
         keys,
@@ -797,7 +893,7 @@ fn run_registers_at(e_ty: ElemType, case: Case, ending: Ending, run: usize) {
         causal,
         ..
     } = case;
-    let (m, n) = (16, 8);
+    let m = 16;
     let launcher = implied(
         &client,
         Partitioning::new(
@@ -873,6 +969,8 @@ fn run_registers_at(e_ty: ElemType, case: Case, ending: Ending, run: usize) {
         m * rows,
         ending,
         case.unbiased(),
+        case.probability_scale_exponent,
+        case.held,
         e_ty,
     );
     let out = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
@@ -901,8 +999,21 @@ fn run_registers_at(e_ty: ElemType, case: Case, ending: Ending, run: usize) {
             let sum = HostData::from_tensor_handle(&client, sum_handle, HostDataType::F32);
             // f16 operands and probabilities: a few ulps of each through two contractions.
             check_undivided(
-                &out, &max, &sum, &q_data, &k_data, &v_data, queries, keys, attended, head, value,
-                causal, false, 2e-2,
+                &out,
+                &max,
+                &sum,
+                &q_data,
+                &k_data,
+                &v_data,
+                queries,
+                keys,
+                attended,
+                head,
+                value,
+                causal,
+                false,
+                case.probability_scale_exponent,
+                2e-2,
             );
         }
     }
@@ -1139,10 +1250,15 @@ fn check_undivided(
     value: usize,
     causal: bool,
     transposed_keys: bool,
+    probability_scale_exponent: u32,
     tolerance: f64,
 ) {
     let close =
         |actual: f64, expected: f64| (actual - expected).abs() <= tolerance * (1. + expected.abs());
+    // Under a probability scale the max is kept below the scores' and the sums carry the scale:
+    // each is checked with the scale taken out, at the tolerance of the plain softmax's state.
+    let scale = 2f64.powi(probability_scale_exponent as i32);
+    let below = probability_scale_exponent as f64 * core::f64::consts::LN_2;
     for i in 0..queries {
         let (row_max, row_sum, row) = reference_row(
             i,
@@ -1157,7 +1273,8 @@ fn check_undivided(
             causal,
             transposed_keys,
         );
-        let (held_max, held_sum) = (max.get_f32(&[i]) as f64, sum.get_f32(&[i]) as f64);
+        let held_max = max.get_f32(&[i]) as f64 + below;
+        let held_sum = sum.get_f32(&[i]) as f64 / scale;
         assert!(
             close(held_sum, row_sum),
             "sum[{i}] = {held_sum}, expected {row_sum}"
@@ -1169,7 +1286,7 @@ fn check_undivided(
             );
         }
         for (c, &normalized) in row.iter().enumerate() {
-            let (actual, expected) = (out.get_f32(&[i, c]) as f64, normalized * row_sum);
+            let (actual, expected) = (out.get_f32(&[i, c]) as f64 / scale, normalized * row_sum);
             assert!(
                 close(actual, expected),
                 "out[{i}, {c}] = {actual}, expected {expected}"
@@ -1294,9 +1411,10 @@ fn run_units<E: Float + CubeElement>(case: UnitCase) {
             let sum = HostData::from_tensor_handle(&client, sum_handle, HostDataType::F32);
             // f32 operands summed in f32: a few ulps through one contraction and the
             // exponentials. The keys are stored transposed.
+            let unscaled = 0;
             check_undivided(
                 &out, &max, &sum, &q_data, &k_data, &v_data, queries, keys, attended, head, value,
-                causal, true, 1e-4,
+                causal, true, unscaled, 1e-4,
             );
         }
     }
@@ -1397,6 +1515,9 @@ const PREFILL: Case = Case {
     causal: false,
     unbiased: false,
     over_run: false,
+    rescaled: false,
+    probability_scale_exponent: 0,
+    held: false,
 };
 
 #[test]
@@ -1438,6 +1559,32 @@ const WIDE_PREFILL: Case = Case {
     ..PREFILL
 };
 
+/// [`WIDE_PREFILL`] with a value four fragments wide: a plane's output holds a grid of fragments
+/// along both the queries and the values, each scaled by its own rows' factors.
+#[test]
+fn plane_attention_on_wide_fragments_holds_a_grid_of_output_fragments() {
+    run::<half::f16>(Case {
+        value: 64,
+        ..WIDE_PREFILL
+    });
+}
+
+/// [`plane_attention_on_wide_fragments_holds_a_grid_of_output_fragments`] with the value's sum
+/// opened as a rescaled accumulator, as a forward attention opens it: held where its units scale
+/// a row in registers, each picking its own rows' factors out of the window's state. Causally
+/// too, so a masked row's factor is the one its unit picks.
+#[test]
+fn plane_attention_rescales_a_grid_of_output_fragments_in_place() {
+    for causal in [false, true] {
+        run::<half::f16>(Case {
+            value: 64,
+            causal,
+            rescaled: true,
+            ..WIDE_PREFILL
+        });
+    }
+}
+
 /// Every block stepped as one no bias touches, the max over the raw scores and each cell's
 /// exponential one multiply-add.
 #[test]
@@ -1446,6 +1593,27 @@ fn plane_attention_steps_unbiased_blocks() {
         run::<half::f16>(Case {
             unbiased: true,
             ..case
+        });
+    }
+}
+
+/// A softmax storing its probabilities times `2^15`, `f16`'s largest power of two, normalizes to
+/// the plain softmax's output: unbiased, causally into a rescaled sum, and with the first twelve
+/// rows seeing no key, which stay zero.
+#[test]
+fn plane_attention_under_a_probability_scale_matches_the_reference() {
+    for (attended, causal, unbiased, rescaled) in [
+        (64, false, true, false),
+        (50, true, false, true),
+        (20, true, false, false),
+    ] {
+        run::<half::f16>(Case {
+            attended,
+            causal,
+            unbiased,
+            rescaled,
+            probability_scale_exponent: 15,
+            ..PREFILL
         });
     }
 }
@@ -1490,11 +1658,86 @@ const REGISTER_PREFILL: Case = Case {
     causal: false,
     unbiased: false,
     over_run: false,
+    rescaled: false,
+    probability_scale_exponent: 0,
+    held: false,
 };
 
 #[test]
 fn register_plane_attention_matches_the_reference() {
     run_registers::<half::f16>(REGISTER_PREFILL, Ending::Normalized, 1);
+}
+
+/// Each unit's rows under a probability scale, the keys masked causally: `f16` probabilities
+/// times `2^15`, `f16`'s largest power of two.
+#[test]
+fn register_plane_attention_under_a_probability_scale_matches_the_reference() {
+    run_registers::<half::f16>(
+        Case {
+            attended: 100,
+            causal: true,
+            probability_scale_exponent: 15,
+            ..REGISTER_PREFILL
+        },
+        Ending::Normalized,
+        1,
+    );
+}
+
+/// Each unit's rows under a probability scale at `e4m3`, the keys masked causally: the
+/// probabilities times `2^8`, which `e4m3`'s 448 holds.
+#[test]
+fn register_plane_attention_in_e4m3_under_a_probability_scale_matches_the_reference() {
+    run_registers_at(
+        ElemType::Float(cubecl::ir::FloatKind::E4M3),
+        Case {
+            attended: 100,
+            causal: true,
+            probability_scale_exponent: 8,
+            ..REGISTER_PREFILL
+        },
+        Ending::Normalized,
+        1,
+    );
+}
+
+/// The query read from global memory once, into fragments every block's scores then contract, as
+/// many a plane along the head dim as the contraction takes steps and along the queries as it holds
+/// rows.
+#[test]
+fn register_plane_attention_holds_its_query_in_registers() {
+    for rows in [1, 2] {
+        run_registers::<half::f16>(
+            Case {
+                rows,
+                queries: 32 * rows,
+                held: true,
+                ..REGISTER_PREFILL
+            },
+            Ending::Normalized,
+            1,
+        );
+    }
+}
+
+/// The same at `e4m3`, whose head dim the score walks in several steps of its instruction.
+#[test]
+fn register_plane_attention_holds_an_fp8_query_in_registers() {
+    let e4m3 = ElemType::Float(cubecl::ir::FloatKind::E4M3);
+    for head in [32, 128] {
+        run_registers_at(
+            e4m3,
+            Case {
+                rows: 1,
+                queries: 32,
+                head,
+                held: true,
+                ..REGISTER_PREFILL
+            },
+            Ending::Normalized,
+            1,
+        );
+    }
 }
 
 #[test]
@@ -1531,6 +1774,23 @@ fn register_plane_attention_hands_its_undivided_state_by_rows() {
         Case {
             attended: 100,
             causal: true,
+            ..REGISTER_PREFILL
+        },
+        Ending::Undivided,
+        1,
+    );
+}
+
+/// Under a probability scale, each row's state as it hands it out: its max `15 · ln 2` below its
+/// scores' max, to the check's tolerance, and its sum and undivided sum `2^15` times the plain
+/// ones. The first fourteen rows see no key and hand out nothing.
+#[test]
+fn register_plane_attention_hands_its_state_under_a_probability_scale() {
+    run_registers::<half::f16>(
+        Case {
+            attended: 50,
+            causal: true,
+            probability_scale_exponent: 15,
             ..REGISTER_PREFILL
         },
         Ending::Undivided,
@@ -1629,6 +1889,18 @@ fn plane_attention_split_keys_reads_nothing_past_the_attended_keys() {
     });
 }
 
+/// Four planes splitting the keys merge states kept under a probability scale, two of them
+/// past the attended keys and so fully masked.
+#[test]
+fn plane_attention_split_keys_under_a_probability_scale_matches_the_reference() {
+    run::<half::f16>(Case {
+        attended: 40,
+        planes: 4,
+        probability_scale_exponent: 15,
+        ..SPLIT_KEYS
+    });
+}
+
 #[test]
 fn plane_attention_split_keys_masks_causally_from_the_bottom_right() {
     run::<half::f16>(Case {
@@ -1709,6 +1981,9 @@ fn a_plane_stating_its_tile_holds_a_score_the_tile_cuts() {
         causal: false,
         unbiased: false,
         over_run: false,
+        rescaled: false,
+        probability_scale_exponent: 0,
+        held: false,
     };
     run_cut::<half::f16>(case);
     run_cut::<half::f16>(Case {

@@ -2,7 +2,7 @@
 
 use cubecl::prelude::*;
 
-use crate::Carrier;
+use super::carrier::Carrier;
 use crate::comptime_only;
 
 /// An identity and an associative operation, used by everything that merges values.
@@ -27,25 +27,11 @@ pub enum Monoid {
 impl Monoid {
     /// This monoid's identity element; a masked read past an operand's extent must return it.
     pub fn identity<E: Numeric>(#[comptime] monoid: Monoid) -> E {
-        let elem = elem_type_of::<E>();
-        let float = comptime!(elem.is_float());
         match monoid {
             Monoid::Sum => E::from_int(0),
             Monoid::Prod => E::from_int(1),
-            Monoid::Max => {
-                if float {
-                    E::cast_from(f32::NEG_INFINITY)
-                } else {
-                    E::min_value()
-                }
-            }
-            Monoid::Min => {
-                if float {
-                    E::cast_from(f32::INFINITY)
-                } else {
-                    E::max_value()
-                }
-            }
+            Monoid::Max => lowest::<E>(),
+            Monoid::Min => highest::<E>(),
         }
     }
 
@@ -64,8 +50,31 @@ impl Monoid {
     }
 }
 
-/// `monoid.combine(a, b)`, the carrier's [`Carrier::combine`]; hand-written since a comptime-only type has no `{Name}Expand`.
+/// The lowest value of `E`: `-inf` on floats, the lowest value on integers.
+#[cube]
+fn lowest<E: Numeric>() -> E {
+    let elem = elem_type_of::<E>();
+    if comptime!(elem.is_float()) {
+        E::cast_from(f32::NEG_INFINITY)
+    } else {
+        E::min_value()
+    }
+}
+
+/// The highest value of `E`: `+inf` on floats, the highest value on integers.
+#[cube]
+fn highest<E: Numeric>() -> E {
+    let elem = elem_type_of::<E>();
+    if comptime!(elem.is_float()) {
+        E::cast_from(f32::INFINITY)
+    } else {
+        E::max_value()
+    }
+}
+
+// Written by hand: a comptime-only type has no `{Name}Expand` for `#[cube]` to target.
 impl Monoid {
+    /// `lhs` and `rhs` combined under this monoid, as the carrier's [`Carrier::combine`] does.
     pub fn combine<T: Carrier>(self, lhs: T, rhs: T) -> T {
         T::combine(lhs, rhs, self)
     }

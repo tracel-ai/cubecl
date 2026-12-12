@@ -9,7 +9,7 @@
 use cubecl_common::bytes::Bytes;
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
-use cubecl_core::runtime_tests::capture_status;
+use cubecl_core::runtime_tests::{capture_status, graph_sharing};
 use cubecl_core::server::Handle;
 use cubecl_environment::stream::StreamId;
 use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig};
@@ -24,15 +24,15 @@ use std::sync::Mutex;
 static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Two logical streams that fold onto one pooled stream, since indexing is
-/// `id % max_streams`. The seed is far above the ids [`StreamId::current`]
+/// `id % max_stream_count`. The seed is far above the ids [`StreamId::current`]
 /// hands out per thread, which are small and sequential, so neither collides
 /// with a sibling test's thread.
 fn sharing_one_pooled_stream(seed: u64) -> (StreamId, StreamId) {
-    let max_streams = CubeClRuntimeConfig::get().streaming.max_streams as u64;
+    let max_stream_count = CubeClRuntimeConfig::get().streaming.max_stream_count as u64;
     (
         StreamId { value: seed },
         StreamId {
-            value: seed + max_streams,
+            value: seed + max_stream_count,
         },
     )
 }
@@ -1054,4 +1054,34 @@ fn wgpu_graph_prepared_capture_ends_at_stop_capture() {
 fn wgpu_graph_work_that_panics_leaves_no_capture() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     capture_status::a_work_that_panics_leaves_no_capture::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::an_info_miss_only_the_recording_makes_seals`].
+#[test]
+fn wgpu_graph_info_miss_only_the_recording_makes_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::an_info_miss_only_the_recording_makes_seals::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::a_graphs_info_survives_cleanup_and_eviction`].
+#[test]
+fn wgpu_graph_info_survives_cleanup_and_eviction() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_graphs_info_survives_cleanup_and_eviction::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::graphs_share_info_pages`].
+#[test]
+fn wgpu_graph_graphs_share_info_pages() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::graphs_share_info_pages::<WgpuRuntime>();
+}
+
+/// See [`graph_sharing::a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools`].
+#[test]
+fn wgpu_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools::<
+        WgpuRuntime,
+    >();
 }

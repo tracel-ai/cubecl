@@ -31,7 +31,7 @@ use cubecl_server::{
         Reduction, SendOutcome, SendReport, Server, ServerCommunication, ServerError,
         ServerUtilities, TransportProvider,
     },
-    storage::{BytesResource, BytesStorage, ComputeStorage, ManagedResource},
+    storage::{BytesResource, BytesStorage, ManagedResource, StorageAllocator},
     timestamp_profiler::TimestampProfiler,
 };
 use cubecl_zspace::{Shape, Strides};
@@ -54,7 +54,8 @@ impl Drop for ClearsRefusedProfiles {
 }
 
 /// Makes the server behave as a lost device while set: syncs report the poisoning and nothing
-/// can be profiled. Process-wide, so tests that flip it run `serial`.
+/// can be profiled. Process-wide, so tests that flip it run `serial`, and every other test on
+/// the dummy server is `serial` or `parallel`: an unmarked test runs beside a `serial` one.
 pub static POISONED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn poisoned() -> Option<ServerError> {
@@ -339,13 +340,13 @@ impl<M: Marker> Server for DummyServer<M> {
         size: u64,
         _stream_id: StreamId,
     ) -> Result<(), ServerError> {
+        // Returned, as every backend's reservation does: the client attaches it to the buffer.
         let reserved = self
             .memory_management
             .reserve(size, PageUpdate::Allow, &mut self.failures)
-            .unwrap();
+            .map_err(ServerError::from)?;
         self.memory_management
-            .bind(reserved, memory.clone(), 0, &mut self.failures)
-            .unwrap();
+            .bind(reserved, memory, 0, &mut self.failures);
         Ok(())
     }
 
@@ -394,7 +395,7 @@ impl<M: Marker> Server for DummyServer<M> {
                 .memory_management
                 .get_storage(descriptor.handle.memory)
                 .unwrap();
-            let mut bytes = self.memory_management.storage().get(&storage_h).unwrap();
+            let mut bytes = self.memory_management.storage().get(&storage_h);
             bytes.write()[..data.len()].copy_from_slice(&data);
         }
     }
@@ -573,6 +574,7 @@ impl<M: Marker> DummyServer<M> {
         let hardware = HardwareProperties {
             load_width: 128,
             vector_register_count: None,
+            max_unit_register_count: None,
             plane_size_min: 32,
             plane_size_max: 32,
             max_bindings: 32,
@@ -628,9 +630,9 @@ impl<M: Marker> DummyServer<M> {
 
     /// Fails when the buffers `handles` name carry a failure — the claim check
     /// a read makes, through the same [`ErrorGraph::reports`] a real server's
-    /// [`StreamPool::ensure_written`] goes through.
+    /// [`MultiStream::ensure_written`] goes through.
     ///
-    /// [`StreamPool::ensure_written`]: cubecl_server::stream::StreamPool::ensure_written
+    /// [`MultiStream::ensure_written`]: cubecl_server::stream::MultiStream::ensure_written
     fn ensure_written<'a>(
         &self,
         handles: impl Iterator<Item = &'a BufferBinding>,

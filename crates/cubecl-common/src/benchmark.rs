@@ -246,7 +246,14 @@ pub trait Benchmark {
     }
 
     /// Wait for computation to complete.
-    fn sync(&self);
+    ///
+    /// # Errors
+    ///
+    /// When the work it waits on failed on the device: a launch whose kernel
+    /// could not compile or run is often only heard of here, and an
+    /// implementation returns that failure rather than panicking, so a sweep
+    /// loses one benchmark instead of the whole run.
+    fn sync(&self) -> Result<(), String>;
 
     /// Start measuring the computation duration.
     #[cfg(feature = "std")]
@@ -258,10 +265,10 @@ pub trait Benchmark {
     /// device duration is available or not.
     #[cfg(feature = "std")]
     fn profile_full(&self, args: Self::Input) -> Result<ProfileDuration, String> {
-        self.sync();
+        self.sync()?;
         let start_time = Instant::now();
         let out = self.execute(args)?;
-        self.sync();
+        self.sync()?;
         core::mem::drop(out);
         Ok(ProfileDuration::new_system_time(start_time, Instant::now()))
     }
@@ -412,6 +419,8 @@ mod tests {
         executions: Cell<usize>,
         /// Launches that fail before any of them succeed.
         failures: Cell<usize>,
+        /// Syncs that report a device fault before any of them succeed.
+        sync_failures: Cell<usize>,
     }
 
     impl TimedBench {
@@ -420,11 +429,18 @@ mod tests {
                 per_execution,
                 executions: Cell::new(0),
                 failures: Cell::new(0),
+                sync_failures: Cell::new(0),
             }
         }
 
         fn failing(self, launches: usize) -> Self {
             self.failures.set(launches);
+
+            self
+        }
+
+        fn faulting(self, syncs: usize) -> Self {
+            self.sync_failures.set(syncs);
 
             self
         }
@@ -459,7 +475,14 @@ mod tests {
             "timed".into()
         }
 
-        fn sync(&self) {}
+        fn sync(&self) -> Result<(), String> {
+            if self.sync_failures.get() == 0 {
+                return Ok(());
+            }
+            self.sync_failures.set(self.sync_failures.get() - 1);
+
+            Err(String::from("the device faulted"))
+        }
     }
 
     /// The warmup is there to lift a device off its idle clocks, which takes
@@ -502,6 +525,15 @@ mod tests {
 
         assert!(bench.run(TimingMethod::System).is_err());
         assert!(start.elapsed() < bench.warmup_budget(), "kept failing");
+    }
+
+    /// A fault the device reports only at a sync is the benchmark's failure,
+    /// returned to the sweep rather than ending it.
+    #[test_log::test]
+    fn a_fault_heard_at_sync_fails_the_run() {
+        let bench = TimedBench::new(Duration::ZERO).faulting(usize::MAX);
+
+        assert!(bench.run(TimingMethod::System).is_err());
     }
 
     /// A budget that added launches to a kernel already filling it would make

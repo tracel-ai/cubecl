@@ -15,6 +15,7 @@ use cubecl::{
     zspace::Shape,
 };
 use cubecl_common::{e2m1, e4m3};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Dimension, Level, Levels, Partitioning, Projection, Semiring, Space, StageStorage, Stages,
     TileSpec, TileTensor, TileTensorLaunch, kind::Field, layout::PhysicalAxisMap,
@@ -61,8 +62,15 @@ fn block_scaled_matmul<E: Numeric>(
         Semiring::SumProd,
     );
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, 1usize, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         let a_scales_r = a_scales.at(region);
         let b_scales_r = b_scales.at(region);
@@ -88,18 +96,25 @@ fn block_scaled_matmul_under_words<E: Numeric>(
 ) {
     let mut c = c.tile_mut(&space);
     let (a, b) = (a.tile(&space), b.tile(&space));
+    let (a, a_global) = a.factor();
+    let (b, b_global) = b.factor();
     let acc = c.accumulator::<E>(&a, &b, Semiring::SumProd);
-    let (a, a_factor) = a.factor(&acc);
-    let (b, b_factor) = b.factor(&acc);
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, 1usize, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         slot.consume(|a_s, b_s| {
             acc_r.mma(a_s, b_s);
         });
     });
-    c.dequantize_from(&acc.scaled(&a_factor).scaled(&b_factor));
+    c.dequantize_from(&acc.mul(&a_global).mul(&b_global));
 }
 
 /// A `16 × 8` product of `k` deep, `a` row-major and `b` held `[n, k]`, against the host sum of

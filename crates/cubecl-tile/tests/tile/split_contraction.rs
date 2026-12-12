@@ -25,6 +25,7 @@ use cubecl::{
     prelude::*,
     zspace::shape,
 };
+use cubecl_tile::stage::Pipelining;
 
 use super::{Form, implied};
 use cubecl_tile::launch::AccumulateArg;
@@ -39,7 +40,7 @@ const KB: Dimension = Dimension(2);
 const KI: Dimension = Dimension(3);
 
 /// The leaf's register block, held fixed across every kernel here.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The split contraction: a batched matmul whose batch is the split index, writing one partial
 /// per split. One region per cube, contracted whole at the leaf, so `mm` owns the init and
@@ -799,11 +800,11 @@ fn atomic_split_cmma<E: Numeric>(
             &walk,
             &a_cube,
             &b_cube,
-            comptime!(StageStorage::Strided),
-            1usize,
+            comptime!(StageStorage::STRIDED),
+            Pipelining::SINGLE,
             None,
         );
-        stages.pipelined(walk, |slot, stage| {
+        stages.walk(walk, |slot, stage| {
             let mut acc_s = acc.at(stage);
             slot.consume(|a_s, b_s| {
                 acc_s.mma(a_s, b_s);

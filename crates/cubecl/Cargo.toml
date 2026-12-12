@@ -60,17 +60,11 @@ persistence = [
     "cubecl-metal?/persistence",
     "cubecl-wgpu?/persistence",
 ]
-# The native caches on SQLite instead of Turso; see `cubecl-environment`.
-rusqlite = ["persistence", "cubecl-runtime/rusqlite"]
+# Deprecated: native persistence is always on SQLite now, so this only turns on
+# `persistence`. Kept so that manifests naming it still build.
+rusqlite = ["persistence"]
 tokio = ["cubecl-core/tokio"]
 
-tracing = [
-    "cubecl-core/tracing",
-    "cubecl-cuda?/tracing",
-    "cubecl-cpu?/tracing",
-    "cubecl-hip?/tracing",
-    "cubecl-wgpu?/tracing",
-]
 
 # Runtimes. A kernel library depends on this crate with none of them on and
 # compiles against no runtime at all; a binary turns on the ones it links.
@@ -100,6 +94,13 @@ webgpu = ["wgpu"]
 wgpu = ["cubecl-wgpu"]
 wgpu-msl = ["wgpu", "cubecl-wgpu/msl"]
 wgpu-spirv = ["wgpu", "cubecl-wgpu/spirv"]
+# The wgpu runtime's sources of device utilization, on by default with it; see
+# `cubecl-wgpu`. With default features off, each can be turned back on alone.
+wgpu-monitoring = ["wgpu", "cubecl-wgpu/monitoring"]
+wgpu-monitoring-amdgpu-busy-percent = ["wgpu", "cubecl-wgpu/monitoring-amdgpu-busy-percent"]
+wgpu-monitoring-gpu-engine-counters = ["wgpu", "cubecl-wgpu/monitoring-gpu-engine-counters"]
+wgpu-monitoring-intel-idle-residency = ["wgpu", "cubecl-wgpu/monitoring-intel-idle-residency"]
+wgpu-monitoring-nvml = ["wgpu", "cubecl-wgpu/monitoring-nvml"]
 
 # The runtime tests run on: wgpu unless exactly one other runtime is enabled.
 test-runtime = ["wgpu"]

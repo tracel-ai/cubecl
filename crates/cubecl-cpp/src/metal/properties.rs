@@ -1,6 +1,6 @@
 use cubecl_core::ir::{
     AddressType, DeviceProperties, ElemType, FloatKind, IntKind, Type, UIntKind,
-    features::{AtomicUsage, Plane, TypeUsage},
+    features::{AtomicUsage, EmulatedInstruction, Plane, TypeUsage},
 };
 
 use crate::{
@@ -20,6 +20,8 @@ pub fn register_metal_features(props: &mut DeviceProperties) {
     props.features.plane.insert(Plane::Ops);
     props.features.plane.insert(Plane::Sync);
     props.features.plane.insert(Plane::NonUniformControlFlow);
+    // MSL has no byte permute: the compiler lowers it to shifts and masks.
+    props.register_emulated_instruction(EmulatedInstruction::BytePermute);
 
     props.register_address_type(AddressType::U32);
     props.register_address_type(AddressType::U64);

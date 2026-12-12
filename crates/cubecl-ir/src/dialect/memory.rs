@@ -1,7 +1,10 @@
 use core::fmt::Debug;
 
 use ::pliron::parsable::ParseResult;
-use alloc::string::{String, ToString};
+use alloc::{
+    boxed::Box,
+    string::{String, ToString},
+};
 use cubecl_macros_internal::cube_op;
 use derive_more::From;
 use derive_new::new;
@@ -32,6 +35,7 @@ use pliron::{
     utils::table::{HMap, SmallSet},
     verify_err,
 };
+use smallvec::{SmallVec, smallvec};
 use thiserror::Error;
 
 use crate::{
@@ -287,8 +291,12 @@ pub struct IndexOp {
 
 #[op_interface_impl]
 impl AliasingOp for IndexOp {
-    fn source_ptr(&self, ctx: &Context) -> Option<Value> {
-        Some(self.base(ctx))
+    fn source_ptr(&self, ctx: &Context) -> SmallVec<[Value; 4]> {
+        smallvec![self.base(ctx)]
+    }
+
+    fn dest_ptr(&self, ctx: &Context) -> SmallVec<[Value; 4]> {
+        smallvec![self.get_result(ctx)]
     }
 }
 
@@ -378,8 +386,12 @@ pub struct StructFieldOp {
 
 #[op_interface_impl]
 impl AliasingOp for StructFieldOp {
-    fn source_ptr(&self, ctx: &Context) -> Option<Value> {
-        Some(self.base(ctx))
+    fn source_ptr(&self, ctx: &Context) -> SmallVec<[Value; 4]> {
+        smallvec![self.base(ctx)]
+    }
+
+    fn dest_ptr(&self, ctx: &Context) -> SmallVec<[Value; 4]> {
+        smallvec![self.get_result(ctx)]
     }
 }
 
@@ -541,6 +553,53 @@ impl PromotableOpInterface for StoreOp {
         }
         rewriter.erase_operation(ctx, self.get_operation());
         Ok(())
+    }
+}
+
+fn is_zero_constant(ctx: &Context, value: Value) -> bool {
+    let Some(def_op) = value.defining_op() else {
+        return false;
+    };
+    let Some(const_def) = def_op.as_op::<ConstantOp>(ctx) else {
+        return false;
+    };
+    let attr = const_def.get_value(ctx);
+    (&*attr as &dyn Attribute).is::<ZeroAttr>()
+}
+
+#[op_interface_impl]
+impl DestructurableAccessorOpInterface for StoreOp {
+    fn can_rewire(
+        &self,
+        ctx: &Context,
+        value: &DestructurableValueSlot,
+        _used_indices: &mut SmallSet<AttrObj, 8>,
+        _must_be_safely_used: &mut Vec<ValueSlot>,
+    ) -> bool {
+        self.ptr(ctx) == value.slot.value
+            && self.value(ctx) != value.slot.value
+            && is_zero_constant(ctx, self.value(ctx))
+            && (0..value.subelement_types.len())
+                .all(|index| value.subelement_types.contains_key(&index_attr(index)))
+    }
+
+    fn rewire(
+        &self,
+        ctx: &mut Context,
+        value: &DestructurableValueSlot,
+        subvalues: &HMap<AttrObj, ValueSlot>,
+        rewriter: &mut PassRewriter,
+    ) -> DeletionKind {
+        for index in 0..value.subelement_types.len() {
+            let Some(subslot) = subvalues.get(&index_attr(index)) else {
+                continue;
+            };
+            let zero = ConstantOp::new(ctx, Box::new(ZeroAttr::new(subslot.elem_ty)));
+            rewriter.append_op(ctx, &zero);
+            let store = StoreOp::new(ctx, subslot.value, zero.get_result(ctx));
+            rewriter.append_op(ctx, &store);
+        }
+        DeletionKind::Delete
     }
 }
 

@@ -19,7 +19,7 @@
 use crate::WgpuResource;
 use crate::schedule::Addresses;
 use cubecl_core::server::BufferBinding;
-use cubecl_server::memory_management::{ManagedMemoryHandle, PageGuard, SharedMemoryBindings};
+use cubecl_server::memory_management::{PageGuard, SharedMemoryBindings};
 use std::sync::Arc;
 use wgpu::ComputePipeline;
 
@@ -38,9 +38,6 @@ pub struct WgpuGraph {
     /// so nothing on it moves or is reused while a replay still runs against
     /// it. Dropped with the graph.
     pub(crate) _guards: Vec<PageGuard>,
-    /// The uniforms the capture window created (Vulkan address buffers),
-    /// held so the uniforms pool cannot reuse them. Dropped with the graph.
-    pub(crate) _uniforms: Vec<ManagedMemoryHandle>,
     /// Cross-stream input bindings the recorded tasks reference, pinned for
     /// the graph's lifetime instead of until the next submission, which is
     /// where [`WgpuStream::flush`](super::stream::WgpuStream::flush) releases
@@ -96,7 +93,4 @@ pub(crate) struct GraphRecording {
     pub(crate) tasks: Vec<ReplayTask>,
     /// Cross-stream input bindings of recorded tasks (see [`WgpuGraph::_shared`]).
     pub(crate) shared: SharedMemoryBindings,
-    /// Uniform slices created inside the window, held alive until
-    /// `end_capture` hands them to the graph.
-    pub(crate) uniform_pins: Vec<ManagedMemoryHandle>,
 }

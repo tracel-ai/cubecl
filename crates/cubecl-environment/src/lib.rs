@@ -9,10 +9,18 @@
 //! The crate is organized in pillars:
 //! - Compatibility shims mirroring `std` module names: [`sync`], [`collections`],
 //!   [`time`], [`thread`], [`future`], plus [`rand`] and [`backtrace`].
+//! - [`bytes`]: byte payloads, [`bytes::Bytes`], read and written as an
+//!   [`AccessPolicy`](bytes::AccessPolicy) allows, through a [`Reader`](bytes::Reader)
+//!   or a [`Writer`](bytes::Writer); with `std` they read lazily from a path or from an
+//!   `OpenedFile`, the `FileReads` of a file following the reads.
 //! - [`stream`]: stream identity and policies, including tokio task-stable streams.
 //! - [`config`]: global configuration loading (`cubecl.toml` and friends).
-//! - [`persistence`]: key-value caches kept up to date in memory and synced to the
-//!   file system (std), browser storage (wasm) or nothing (no-std).
+//! - [`persistence`]: key-value caches, each a [`Store`](persistence::Store) made from
+//!   [`StoreOptions`](persistence::StoreOptions), kept up to date in memory and synced
+//!   under a [`Namespace`](persistence::Namespace) to the file system (std), browser
+//!   storage (wasm) or nothing (no-std); a [`NamespaceRoot`](persistence::NamespaceRoot)
+//!   says who wrote a namespace, and with `persistence` a `Database` reads and writes an
+//!   environment's file whole.
 //! - [`bundle`]: named environment bundles that ship pre-warmed caches.
 //! - [`records`]: what an environment remembers of how it was built.
 

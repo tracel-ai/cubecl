@@ -3,7 +3,7 @@
 use cubecl_common::bytes::Bytes;
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
-use cubecl_core::runtime_tests::{capture_status, graph_sharing};
+use cubecl_core::runtime_tests::{capture_status, graph_sharing, graph_streams};
 use cubecl_core::server::Handle;
 use cubecl_cuda::CudaRuntime;
 use cubecl_server::runtime::Runtime;
@@ -65,6 +65,15 @@ fn cuda_graph_capture_replay() {
     unsafe { graph.replay() }.expect("replay enqueues");
     let out = client.read_one(output).unwrap();
     assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
+}
+
+/// Capturing a window that enqueues no device work seals and replays as a no-op
+/// without querying `cuGraphGetNodes` with an empty buffer or instantiating an
+/// empty driver executable.
+#[test]
+fn cuda_graph_empty_capture_replay() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    capture_status::an_empty_capture_seals_and_replays::<CudaRuntime>();
 }
 
 /// A capture window that has to grow the memory pool must be REJECTED, not handed back.
@@ -390,4 +399,83 @@ fn cuda_graph_work_that_panics_leaves_no_capture() {
 fn cuda_graph_input_written_between_runs_survives_another_graphs_replay() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     graph_sharing::an_input_written_between_runs_survives_another_graphs_replay::<CudaRuntime>();
+}
+
+/// See [`graph_sharing::inputs_kept_per_graph_take_no_page_of_their_own`].
+#[test]
+fn cuda_graph_inputs_kept_per_graph_take_no_page_of_their_own() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::inputs_kept_per_graph_take_no_page_of_their_own::<CudaRuntime>();
+}
+
+/// See [`graph_sharing::small_buffers_kept_per_graph_take_no_page_of_their_own`].
+#[test]
+fn cuda_graph_small_buffers_kept_per_graph_take_no_page_of_their_own() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::small_buffers_kept_per_graph_take_no_page_of_their_own::<CudaRuntime>();
+}
+
+/// See [`graph_sharing::an_info_miss_only_the_recording_makes_seals`].
+#[test]
+fn cuda_graph_info_miss_only_the_recording_makes_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::an_info_miss_only_the_recording_makes_seals::<CudaRuntime>();
+}
+
+/// See [`graph_sharing::a_graphs_info_survives_cleanup_and_eviction`].
+#[test]
+fn cuda_graph_info_survives_cleanup_and_eviction() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_graphs_info_survives_cleanup_and_eviction::<CudaRuntime>();
+}
+
+/// See [`graph_sharing::graphs_share_info_pages`].
+#[test]
+fn cuda_graph_graphs_share_info_pages() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::graphs_share_info_pages::<CudaRuntime>();
+}
+
+/// See [`graph_sharing::a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools`].
+#[test]
+fn cuda_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools::<
+        CudaRuntime,
+    >();
+}
+
+/// See [`graph_sharing::a_recording_missing_past_its_headroom_seals_on_a_retry`].
+#[test]
+fn cuda_graph_recording_missing_past_its_headroom_seals_on_a_retry() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_missing_past_its_headroom_seals_on_a_retry::<CudaRuntime>();
+}
+
+/// See [`graph_sharing::a_recording_allocating_a_temporary_its_plan_did_not_seals`].
+#[test]
+fn cuda_graph_recording_allocating_a_temporary_its_plan_did_not_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_allocating_a_temporary_its_plan_did_not_seals::<CudaRuntime>();
+}
+
+/// See [`graph_sharing::a_recording_skipping_a_temporary_its_plan_made_seals`].
+#[test]
+fn cuda_graph_recording_skipping_a_temporary_its_plan_made_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_skipping_a_temporary_its_plan_made_seals::<CudaRuntime>();
+}
+
+/// See [`graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals`].
+#[test]
+fn cuda_graph_first_run_with_more_temporaries_than_the_next_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals::<CudaRuntime>();
+}
+
+/// See [`graph_streams::a_graph_holds_another_streams_input_until_it_drops`].
+#[test]
+fn cuda_graph_holds_another_streams_input_until_it_drops() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_streams::a_graph_holds_another_streams_input_until_it_drops::<CudaRuntime>();
 }

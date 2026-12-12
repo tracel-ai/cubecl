@@ -23,12 +23,17 @@ impl Mbarrier {
     fn arrive(&mut self) {
         self.arrived += 1;
         if self.arrived == self.arrivals {
-            self.arrived = 0;
-            self.parity ^= 1;
+            self.complete_phase();
         }
     }
 
-    fn passes(&self, waited: u32) -> bool {
+    /// Start the next phase: no arrivals yet, the parity flipped.
+    fn complete_phase(&mut self) {
+        self.arrived = 0;
+        self.parity ^= 1;
+    }
+
+    fn passes_waited_parity(&self, waited: u32) -> bool {
         self.parity != waited
     }
 }
@@ -57,7 +62,7 @@ impl Unit {
         }
     }
 
-    fn parity(&self, depth: usize) -> u32 {
+    fn parity_at_depth(&self, depth: usize) -> u32 {
         ((self.step / depth) % 2) as u32
     }
 }
@@ -124,94 +129,139 @@ impl Shape {
         while let Some(state) = stack.pop() {
             let next = state.moves(*self);
             if next.is_empty() {
-                assert!(
-                    self.done(&state),
-                    "every unfinished unit is waiting and none can pass: {self:?} deadlocks at \
-                     {state:?}"
-                );
-                for (s, slot) in state.slots.iter().enumerate() {
-                    assert_eq!(
-                        slot.full.parity, slot.empty.parity,
-                        "slot {s} was filled and read a different number of times"
-                    );
-                    assert_eq!(slot.readers, 0, "slot {s} ends with a reader in it");
-                }
-                continue;
+                self.check_ended(&state);
             }
-            for state in next {
-                if seen.insert(state.clone()) {
-                    stack.push(state);
-                }
-            }
+            push_unseen(&mut seen, &mut stack, next);
         }
 
         seen.len()
     }
+
+    /// Check `state`, where no unit can move, is the walk's end: every unit finished, every slot
+    /// filled as often as it was read and no reader left in it.
+    fn check_ended(&self, state: &State) {
+        assert!(
+            self.done(state),
+            "every unfinished unit is waiting and none can pass: {self:?} deadlocks at \
+             {state:?}"
+        );
+        for (s, slot) in state.slots.iter().enumerate() {
+            assert_eq!(
+                slot.full.parity, slot.empty.parity,
+                "slot {s} was filled and read a different number of times"
+            );
+            assert_eq!(slot.readers, 0, "slot {s} ends with a reader in it");
+        }
+    }
+}
+
+/// Push onto `stack` each state of `next` not yet in `seen`, recording it there.
+fn push_unseen(seen: &mut HashSet<State>, stack: &mut Vec<State>, next: Vec<State>) {
+    stack.extend(next.into_iter().filter(|state| seen.insert(state.clone())));
 }
 
 impl State {
-    /// Every state one unit's move could lead to.
+    /// Every state one unit's move could lead to: each producer's, then each consumer's.
     fn moves(&self, shape: Shape) -> Vec<State> {
-        let mut next = Vec::new();
+        let producers = (0..self.producers.len()).filter_map(|u| self.producer_move(shape, u));
+        let consumers = (0..self.consumers.len()).filter_map(|u| self.consumer_move(shape, u));
+        producers.chain(consumers).collect()
+    }
 
-        for u in 0..self.producers.len() {
-            let unit = self.producers[u].clone();
-            if unit.step == shape.regions {
-                continue;
-            }
-            let slot = unit.step % shape.depth;
-            let mut after = self.clone();
-            if unit.waiting {
-                if !after.slots[slot].empty.passes(unit.parity(shape.depth) ^ 1) {
-                    continue;
-                }
-                // Only the elected unit writes, so only its pass must mean the slot is free.
-                if u == 0 {
-                    assert!(
-                        after.slots[slot].holds.is_none() || after.slots[slot].readers == 0,
-                        "a slot was refilled while a consumer was still reading it"
-                    );
-                    after.slots[slot].holds = Some(unit.step);
-                }
-                after.producers[u].waiting = false;
-            } else {
-                if shape.publishes_all || u == 0 {
-                    after.slots[slot].full.arrive();
-                }
-                after.producers[u].step += 1;
-                after.producers[u].waiting = true;
-            }
-            next.push(after);
+    /// The state producer `u`'s move leads to, `None` where it finished or waits.
+    fn producer_move(&self, shape: Shape, u: usize) -> Option<State> {
+        let unit = &self.producers[u];
+        if unit.step == shape.regions {
+            return None;
         }
-
-        for u in 0..self.consumers.len() {
-            let unit = self.consumers[u].clone();
-            if unit.step == shape.regions {
-                continue;
-            }
-            let slot = unit.step % shape.depth;
-            let mut after = self.clone();
-            if unit.waiting {
-                if !after.slots[slot].full.passes(unit.parity(shape.depth)) {
-                    continue;
-                }
-                assert_eq!(
-                    after.slots[slot].holds,
-                    Some(unit.step),
-                    "a slot was read holding a region other than the one being walked"
-                );
-                after.slots[slot].readers += 1;
-                after.consumers[u].waiting = false;
-            } else {
-                after.slots[slot].readers -= 1;
-                after.slots[slot].empty.arrive();
-                after.consumers[u].step += 1;
-                after.consumers[u].waiting = true;
-            }
-            next.push(after);
+        let slot = unit.step % shape.depth;
+        if unit.waiting {
+            self.producer_acquires(shape, u, slot)
+        } else {
+            Some(self.producer_releases(shape, u, slot))
         }
+    }
 
-        next
+    /// Producer `u` passing `empty` on slot `slot`, `None` where it waits.
+    fn producer_acquires(&self, shape: Shape, u: usize, slot: usize) -> Option<State> {
+        let unit = &self.producers[u];
+        if !self.slots[slot]
+            .empty
+            .passes_waited_parity(unit.parity_at_depth(shape.depth) ^ 1)
+        {
+            return None;
+        }
+        let mut after = self.clone();
+        // Only the elected unit writes, so only its pass must mean the slot is free.
+        if u == 0 {
+            after.write_slot(slot, unit.step);
+        }
+        after.producers[u].waiting = false;
+        Some(after)
+    }
+
+    /// Slot `slot` written with region `step` by the elected unit.
+    fn write_slot(&mut self, slot: usize, step: usize) {
+        assert!(
+            self.slots[slot].holds.is_none() || self.slots[slot].readers == 0,
+            "a slot was refilled while a consumer was still reading it"
+        );
+        self.slots[slot].holds = Some(step);
+    }
+
+    /// Producer `u` publishing slot `slot` and stepping on.
+    fn producer_releases(&self, shape: Shape, u: usize, slot: usize) -> State {
+        let mut after = self.clone();
+        if shape.publishes_all || u == 0 {
+            after.slots[slot].full.arrive();
+        }
+        after.producers[u].step += 1;
+        after.producers[u].waiting = true;
+        after
+    }
+
+    /// The state consumer `u`'s move leads to, `None` where it finished or waits.
+    fn consumer_move(&self, shape: Shape, u: usize) -> Option<State> {
+        let unit = &self.consumers[u];
+        if unit.step == shape.regions {
+            return None;
+        }
+        let slot = unit.step % shape.depth;
+        if unit.waiting {
+            self.consumer_acquires(shape, u, slot)
+        } else {
+            Some(self.consumer_releases(u, slot))
+        }
+    }
+
+    /// Consumer `u` passing `full` on slot `slot` and reading it, `None` where it waits.
+    fn consumer_acquires(&self, shape: Shape, u: usize, slot: usize) -> Option<State> {
+        let unit = &self.consumers[u];
+        if !self.slots[slot]
+            .full
+            .passes_waited_parity(unit.parity_at_depth(shape.depth))
+        {
+            return None;
+        }
+        let mut after = self.clone();
+        assert_eq!(
+            after.slots[slot].holds,
+            Some(unit.step),
+            "a slot was read holding a region other than the one being walked"
+        );
+        after.slots[slot].readers += 1;
+        after.consumers[u].waiting = false;
+        Some(after)
+    }
+
+    /// Consumer `u` freeing slot `slot` and stepping on.
+    fn consumer_releases(&self, u: usize, slot: usize) -> State {
+        let mut after = self.clone();
+        after.slots[slot].readers -= 1;
+        after.slots[slot].empty.arrive();
+        after.consumers[u].step += 1;
+        after.consumers[u].waiting = true;
+        after
     }
 }
 
@@ -260,11 +310,7 @@ fn the_producer_runs_at_most_a_ring_ahead() {
     let mut lead = 0;
     while let Some(state) = stack.pop() {
         lead = lead.max(state.producers[0].step - state.consumers[0].step);
-        for state in state.moves(shape) {
-            if seen.insert(state.clone()) {
-                stack.push(state);
-            }
-        }
+        push_unseen(&mut seen, &mut stack, state.moves(shape));
     }
     assert_eq!(lead, shape.depth);
 }
