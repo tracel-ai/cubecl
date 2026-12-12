@@ -43,7 +43,7 @@ use cubecl_core::{
         rewrite::{CanonicalizePass, InheritLocationPass, LowerOpsPass, SimplifyOpsPass},
     },
     post_processing::{
-        bf16::LowerWideBf16CastPass, bitwise::PromoteBitwisePass,
+        bf16::LowerWideBf16CastPass, bitwise::PromoteBitwisePass, half_math::PromoteHalfMathPass,
         minifloat::LowerMinifloatComparePass,
     },
     prelude::*,
@@ -478,6 +478,8 @@ fn lower(
     analyses.set_config(KernelDump::new(&kernel.name).pass_config());
 
     let mut func_passes = OpPass::<FuncOp, Passes>::default();
+    // Before the polyfills, so that those of half-precision functions are evaluated in f32.
+    func_passes.add_pass(PromoteHalfMathPass::default());
     func_passes.add_pass(LowerOpsPass::default());
     target.prologue(&mut func_passes);
     func_passes.add_pass(BranchToSCFPass::default());

@@ -14,6 +14,7 @@ use cubecl_core::{
     codegen::KernelDump,
     post_processing::{
         checked_io::{CheckedIo, CheckedIoPass},
+        half_math::PromoteHalfMathPass,
         minifloat::{
             Fp8Container, LowerMinifloatCast, LowerMinifloatCastPass, LowerMinifloatCompare,
             LowerMinifloatComparePass,
@@ -147,6 +148,7 @@ impl WgslCompiler {
             value.settings.kernel_name.clone(),
         )));
         func_passes.add_pass(UnrollPass::new(MAX_VECTOR_SIZE));
+        func_passes.add_pass(PromoteHalfMathPass::default());
         // After the unroll so that an fp8 vector is at most one word, see `types.rs`.
         func_passes.add_pass(LowerMinifloatCastPass::new(LowerMinifloatCast::new(
             EnumSet::empty(),
