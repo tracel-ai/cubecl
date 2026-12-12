@@ -3,10 +3,60 @@ use core::ops::Deref;
 use super::*;
 use crate::tensor::layout::Coords1d;
 use cubecl::prelude::*;
-use cubecl_core::{self as cubecl, io::read_masked, prelude::barrier::Barrier};
+use cubecl_core::{self as cubecl, io::read_masked, prelude::barrier::Barrier, unexpanded};
 
-impl<T: CubePrimitive> ViewOperations<T, Coords1d> for Box<[T]> {}
-impl<T: CubePrimitive> ViewOperations<T, Coords1d> for [T] {}
+impl<T: CubePrimitive> ViewOperations<T, Coords1d> for Box<[T]> {
+    fn read(&self, _: Coords1d) -> T {
+        unexpanded!()
+    }
+    fn read_checked(&self, _: Coords1d) -> T {
+        unexpanded!()
+    }
+    fn read_masked(&self, _: Coords1d, _: T) -> T {
+        unexpanded!()
+    }
+    fn read_unchecked(&self, _: Coords1d) -> T {
+        unexpanded!()
+    }
+    fn as_linear_slice(&self, _: Coords1d, _: Coords1d) -> &[T] {
+        unexpanded!()
+    }
+    fn tensor_map_load(&self, _: &Barrier, _: &mut [T], _: Coords1d) {
+        unexpanded!()
+    }
+    fn shape(&self) -> Coords1d {
+        unexpanded!()
+    }
+    fn is_in_bounds(&self, _: Coords1d) -> bool {
+        unexpanded!()
+    }
+}
+impl<T: CubePrimitive> ViewOperations<T, Coords1d> for [T] {
+    fn read(&self, _: Coords1d) -> T {
+        unexpanded!()
+    }
+    fn read_checked(&self, _: Coords1d) -> T {
+        unexpanded!()
+    }
+    fn read_masked(&self, _: Coords1d, _: T) -> T {
+        unexpanded!()
+    }
+    fn read_unchecked(&self, _: Coords1d) -> T {
+        unexpanded!()
+    }
+    fn as_linear_slice(&self, _: Coords1d, _: Coords1d) -> &[T] {
+        unexpanded!()
+    }
+    fn tensor_map_load(&self, _: &Barrier, _: &mut [T], _: Coords1d) {
+        unexpanded!()
+    }
+    fn shape(&self) -> Coords1d {
+        unexpanded!()
+    }
+    fn is_in_bounds(&self, _: Coords1d) -> bool {
+        unexpanded!()
+    }
+}
 impl<T: CubePrimitive> ViewOperationsExpand<T, Coords1d> for SliceExpand<T> {
     fn __expand_read_method(&self, scope: &Scope, pos: NativeExpand<usize>) -> <T>::ExpandType {
         self.__expand_index_method(scope, pos)
@@ -148,8 +198,34 @@ impl<T: CubePrimitive> ViewOperationsExpand<T, Coords1d> for NativeExpand<Box<[T
     }
 }
 
-impl<T: CubePrimitive> ViewOperationsMut<T, Coords1d> for Box<[T]> {}
-impl<T: CubePrimitive> ViewOperationsMut<T, Coords1d> for [T] {}
+impl<T: CubePrimitive> ViewOperationsMut<T, Coords1d> for Box<[T]> {
+    fn write(&self, _: Coords1d, _: T) {
+        unexpanded!()
+    }
+    fn write_checked(&self, _: Coords1d, _: T) {
+        unexpanded!()
+    }
+    fn as_linear_slice_mut(&self, _: Coords1d, _: Coords1d) -> &mut [T] {
+        unexpanded!()
+    }
+    fn tensor_map_store(&self, _: &[T], _: Coords1d) -> Pending<()> {
+        unexpanded!()
+    }
+}
+impl<T: CubePrimitive> ViewOperationsMut<T, Coords1d> for [T] {
+    fn write(&self, _: Coords1d, _: T) {
+        unexpanded!()
+    }
+    fn write_checked(&self, _: Coords1d, _: T) {
+        unexpanded!()
+    }
+    fn as_linear_slice_mut(&self, _: Coords1d, _: Coords1d) -> &mut [T] {
+        unexpanded!()
+    }
+    fn tensor_map_store(&self, _: &[T], _: Coords1d) -> Pending<()> {
+        unexpanded!()
+    }
+}
 impl<T: CubePrimitive> ViewOperationsMutExpand<T, Coords1d> for SliceExpand<T> {
     fn __expand_write_method(
         &self,

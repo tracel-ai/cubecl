@@ -1164,6 +1164,7 @@ impl Scope {
             self.inserter().set_insertion_point_to_block_end(entry);
             self.register(&ReturnOp::new(self.ctx_mut()));
         }
+        self.state_mut().last_control_flag.clear();
         match self.ctx {
             CtxHandle::Rc(ctx) => Some(Rc::into_inner(ctx)?.into_inner()),
             CtxHandle::Ref(_) => None,

@@ -598,6 +598,30 @@ mod __cube_type {
 impl<E: Numeric, N: Size, IO: ErasedIo> ViewOperations<Vector<E, N>, Coords1d>
     for ErasedTensor<E, IO>
 {
+    fn read(&self, _: Coords1d) -> Vector<E, N> {
+        unexpanded!()
+    }
+    fn read_checked(&self, _: Coords1d) -> Vector<E, N> {
+        unexpanded!()
+    }
+    fn read_masked(&self, _: Coords1d, _: Vector<E, N>) -> Vector<E, N> {
+        unexpanded!()
+    }
+    fn read_unchecked(&self, _: Coords1d) -> Vector<E, N> {
+        unexpanded!()
+    }
+    fn as_linear_slice(&self, _: Coords1d, _: Coords1d) -> &[Vector<E, N>] {
+        todo!()
+    }
+    fn tensor_map_load(&self, _: &Barrier, _: &mut [Vector<E, N>], _: Coords1d) {
+        unexpanded!()
+    }
+    fn shape(&self) -> Coords1d {
+        unexpanded!()
+    }
+    fn is_in_bounds(&self, _: Coords1d) -> bool {
+        unexpanded!()
+    }
 }
 
 impl<E: Numeric, N: Size, IO: ErasedIo> ViewOperationsExpand<Vector<E, N>, Coords1d>
@@ -691,6 +715,18 @@ impl<E: Numeric, N: Size, IO: ErasedIo> ViewOperationsExpand<Vector<E, N>, Coord
 impl<E: Numeric, N: Size, IO: ErasedIoWrite> ViewOperationsMut<Vector<E, N>, Coords1d>
     for ErasedTensor<E, IO>
 {
+    fn write(&self, _: Coords1d, _: Vector<E, N>) {
+        unexpanded!()
+    }
+    fn write_checked(&self, _: Coords1d, _: Vector<E, N>) {
+        unexpanded!()
+    }
+    fn as_linear_slice_mut(&self, _: Coords1d, _: Coords1d) -> &mut [Vector<E, N>] {
+        unexpanded!()
+    }
+    fn tensor_map_store(&self, _: &[Vector<E, N>], _: Coords1d) -> Pending<()> {
+        unexpanded!()
+    }
 }
 
 impl<E: Numeric, N: Size, IO: ErasedIoWrite> ViewOperationsMutExpand<Vector<E, N>, Coords1d>
