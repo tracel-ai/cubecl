@@ -32,7 +32,8 @@ impl HeldWalker {
         HeldWalker::prime(stages, &walk, total);
 
         let ring = stages.ring();
-        let boundary = comptime!(ring.boundary());
+        let pipelining = stages.pipelining();
+        let boundary = comptime!(pipelining.boundary());
         let lap = comptime!(HeldStep::lap(ring));
         // The registers a fetch holds a region in are at the elements the sources hold, or the
         // words a decoded source is stored in.

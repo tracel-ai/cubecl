@@ -12,7 +12,6 @@ use cubecl_std::tensor::{
     layout::{Coordinates, Coords1d, CoordsDyn},
 };
 
-use crate::algebra::constant::{Integer, IntegerExpand};
 use crate::algebra::monoid::Monoid;
 use crate::algebra::semiring::Semiring;
 use crate::algebra::unit_share::UnitShare;
@@ -63,7 +62,7 @@ use crate::tile::kind::memory::view::matrix::{MatrixViewMut, ProjectedMatrix};
 use crate::tile::kind::memory::view::projected::TileLayout;
 use crate::tile::kind::memory::window::{SourceWindow, Window, WindowExpand};
 use crate::tile::kind::procedural::kind::Procedural;
-use crate::tile::kind::raw::{Raw, RawCall, Slice};
+use crate::tile::kind::raw::{Raw, RawCall, Slice, SliceGeometry};
 use crate::tile::slices::Broadcast;
 
 /// A lifetime-erased buffer, its fixed `layout`, and the window this tile looks at. The buffer
@@ -226,9 +225,6 @@ pub struct Store {
     /// covers follows from these and the width ([`Tile::vector_tile`]). Read in order.
     #[cube(comptime)]
     stored_tiles: Vec<(Dimension, usize)>,
-    /// Line offset of the backing slice from the start of its allocation, where known at expansion.
-    #[cube(comptime)]
-    first_line: Option<usize>,
 }
 
 #[cube]
@@ -758,17 +754,19 @@ impl Memory {
         access::restricted::<H>(self, dimension, index)
     }
 
-    /// This shared-memory window re-viewed at `width` values per line, without copying.
+    /// This shared-memory window re-viewed at the widest vector width the scope's device
+    /// properties, buffer alignment, and layout allow, without copying.
     ///
     /// # Assumptions
     ///
-    /// As [`Tile::revectored`](crate::Tile::revectored)'s.
+    /// - `H` is the element this memory's buffer holds, and `space` is this tile's logical Space.
     ///
-    /// # Panics
+    /// # Guarantees
     ///
-    /// As the kernel expands, where any Assumption is broken.
-    pub fn revectored<H: Numeric>(&self, #[comptime] width: usize) -> Memory {
-        access::revectored::<H>(self, width)
+    /// - Returns an alias of `self` with `vector_size >= self.store().vector_size()` over the same
+    ///   cells, leaving `self` unchanged when widening does not apply.
+    pub fn widened<H: Numeric>(&self, #[comptime] space: &Space) -> Memory {
+        access::widened::<H>(self, space)
     }
 
     /// The memory tile a launched operand becomes, its top window boxed over the physical axes.
@@ -1289,13 +1287,7 @@ impl Store {
             packing,
             placed: false,
             stored_tiles,
-            first_line: comptime!(Some(0)),
         }
-    }
-
-    /// Line offset of the backing slice from the start of its allocation, where known at expansion.
-    pub fn first_line(&self) -> comptime_type!(Option<usize>) {
-        comptime!(self.first_line)
     }
 
     /// A store whose buffer is laid down in rows, stored in no tiles: every stage.
@@ -1464,7 +1456,6 @@ impl Store {
     /// As the kernel expands, where the first Assumption is broken: a call has no address to
     /// move.
     pub fn starting_at_line<H: Numeric>(&self, start: usize) -> Store {
-        let delta = start.constant();
         let backing = match &self.backing {
             Backing::Buffer(buffer) => Backing::new_Buffer(raw_from::<H>(buffer, start)),
             Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_from::<H>(buffer, start)),
@@ -1473,37 +1464,59 @@ impl Store {
                  address to move; restrict the buffer the call writes or reads instead"
             ),
         };
-        Store {
+        Store::new(
             backing,
-            vector_size: comptime!(self.vector_size),
-            packing: comptime!(self.packing),
-            placed: comptime!(self.placed),
-            stored_tiles: comptime!(self.stored_tiles.clone()),
-            first_line: comptime!(match (self.first_line, delta) {
-                (Some(base), Some(offset)) => Some(base + offset as usize),
-                _ => None,
-            }),
-        }
+            comptime!(self.vector_size),
+            comptime!(self.packing),
+            comptime!(self.stored_tiles.clone()),
+        )
     }
 
-    /// This store's buffer re-viewed at `W` values per line, `ratio` times wider than its current
-    /// line width.
-    pub fn revectored<H: Numeric, W: Size>(&self, #[comptime] ratio: usize) -> Store {
+    /// This store's buffer re-viewed at `W` values per line.
+    ///
+    /// # Assumptions
+    ///
+    /// - The store is backed by a plain (unpacked) buffer holding `H`, aligned to at least
+    ///   `W * size_of::<H>()` bytes, whose underlying slice vector size matches
+    ///   [`vector_size`](Self::vector_size), and whose slice offset, length, and backing array
+    ///   length are divisible by `W / self.vector_size()`.
+    /// - `W` is a positive power-of-two multiple of [`vector_size`](Self::vector_size), and the
+    ///   target supports reinterpreting the backing pointer at width `W`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns a `Store` aliasing the same buffer at line width `W`, preserving its read/write
+    ///   backing kind, packing, placed state, and stored tiles.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, if the store is packed, if `W` is not a positive power-of-two
+    /// multiple of [`vector_size`](Self::vector_size), or if the store is call-backed.
+    pub fn widened<H: Numeric, W: Size>(&self) -> Store {
+        let target = W::value();
+        comptime!(assert!(
+            self.packing == Packing::Plain,
+            "Store::widened: packed stores cannot be widened directly"
+        ));
+        comptime!(assert!(
+            target > 0 && target.is_power_of_two() && target.is_multiple_of(self.vector_size),
+            "Store::widened: target width {target} must be a positive power-of-two multiple of {}",
+            self.vector_size
+        ));
         let backing = match &self.backing {
-            Backing::Buffer(buffer) => Backing::new_Buffer(raw_revectored::<H, W>(buffer)),
-            Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_revectored::<H, W>(buffer)),
+            Backing::Buffer(buffer) => Backing::new_Buffer(raw_widened::<H, W>(buffer)),
+            Backing::ReadBuffer(buffer) => Backing::new_ReadBuffer(raw_widened::<H, W>(buffer)),
             Backing::WriteCall(_) | Backing::ReadCall(_) => panic!(
-                "Store::revectored: this tile's backing is reached through a call, which has no \
-                 buffer to revector"
+                "Store::widened: this tile's backing is reached through a call, which has no \
+                 buffer to widen"
             ),
         };
         Store {
             backing,
-            vector_size: comptime!(self.vector_size * ratio),
+            vector_size: comptime!(target),
             packing: comptime!(self.packing),
             placed: comptime!(self.placed),
             stored_tiles: comptime!(self.stored_tiles.clone()),
-            first_line: comptime!(self.first_line.map(|line| line / ratio)),
         }
     }
 }
@@ -1517,7 +1530,7 @@ fn raw_from<H: Numeric>(buffer: &Raw<Slice>, start: usize) -> Raw<Slice> {
 
 /// `buffer`, holding `H`, re-viewed at `W` values per line.
 #[cube]
-fn raw_revectored<H: Numeric, W: Size>(buffer: &Raw<Slice>) -> Raw<Slice> {
+fn raw_widened<H: Numeric, W: Size>(buffer: &Raw<Slice>) -> Raw<Slice> {
     let widened = buffer.at::<H>().as_vectorized().with_vector_size::<W>();
     Raw::<Slice>::of::<H>(unsafe { widened.downcast_unchecked::<H>().as_boxed_unchecked() })
 }
@@ -1552,6 +1565,16 @@ impl StoreExpand {
     /// Serves the buffer's values placed (un-lifted), leaving their lift to the reader's factor.
     pub fn serve_placed(&mut self) {
         self.placed = true;
+    }
+
+    /// Static slice geometry of a buffer backing, or `None` for a call backing.
+    pub fn slice_geometry(&self, scope: &Scope) -> Option<SliceGeometry> {
+        match &self.backing {
+            BackingExpand::Buffer(buffer) | BackingExpand::ReadBuffer(buffer) => {
+                Some(buffer.slice_geometry(scope))
+            }
+            BackingExpand::WriteCall(_) | BackingExpand::ReadCall(_) => None,
+        }
     }
 }
 
@@ -1861,5 +1884,26 @@ mod tests {
         assert_eq!(updated.split_share, SplitShare::PartialAcrossCubes);
         assert_eq!(updated.init_from, InitFrom::Identity);
         assert_eq!(updated.contraction, Some(contraction));
+    }
+
+    #[test]
+    #[should_panic(expected = "positive power-of-two multiple")]
+    fn store_widened_refuses_non_power_of_two_width() {
+        use crate::tile::kind::base::TileKindExpand;
+
+        let scope = crate::test_scope::test_scope();
+        let tile = Memory::__expand_smem::<f32>(
+            &scope,
+            &Space::new(&[(Dimension(0), 12)]),
+            1,
+            StageStorage::STRIDED,
+            0,
+        );
+        let TileKindExpand::Memory(memory) = tile.kind() else {
+            panic!("expected memory tile");
+        };
+        let _ = memory
+            .store
+            .__expand_widened_method::<f32, Const<3>>(&scope);
     }
 }

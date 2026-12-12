@@ -99,6 +99,9 @@ pub struct CompilationState {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CppSupportedFeatures {
+    /// The kernel takes its info struct as a parameter rather than through a pointer to a buffer.
+    pub info_by_value: bool,
+    /// `__grid_constant__` is available, from `sm_70`.
     pub grid_constants: bool,
     pub clusters: bool,
     pub fast_math: bool,
@@ -299,6 +302,7 @@ where
         func_passes.add_pass(SimpleCSEPass::without_memory());
         func_passes.add_pass(SimplifyOpsPass::default());
         func_passes.add_pass(DCEPass);
+        func_passes.add_pass(Mem2RegPass);
         func_passes.add_pass(RemoveStackMoves);
         func_passes.add_pass(DCEPass);
         func_passes.add_pass(SROAPass);

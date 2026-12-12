@@ -573,6 +573,14 @@ impl ConstFoldInterface for PowiOp {
     }
 }
 
+#[cube_op(name = "math.ldexp")]
+#[result_ty(same_as = lhs)]
+#[op_traits(Pure, CanMaterialize, PropagatesUniformity)]
+pub struct LdexpOp {
+    pub lhs: Value,
+    pub rhs: Value,
+}
+
 pure_binop!("math.hypot", HypotOp);
 Commutative!(HypotOp);
 const_eval!(HypotOp, {

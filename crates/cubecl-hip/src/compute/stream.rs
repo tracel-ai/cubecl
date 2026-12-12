@@ -99,8 +99,11 @@ impl EventStreamSyncer for HipEventStreamSyncer {
             self.logger.clone(),
             MemoryManagementOptions::new("Main GPU Memory"),
         );
-        // We use the same page size and memory pools configuration for CPU pinned memory, since we
-        // expect the CPU to have at least the same amount of RAM as GPU memory.
+        // Pinned CPU memory is a staging pool: under `Adaptive`, periodic cleanup never releases
+        // idle arena pages, and a large host-staged transfer leaves the arena page size grown
+        // whenever any page stays live across cleanup, causing later small staging reservations
+        // to allocate multi-GiB pinned pages via `hipHostMalloc`. `ExclusivePages` sizes each
+        // staging page to its own bucket and releases idle pages periodically.
         // The host was never measured, so this pool states no capacity.
         let memory_management_cpu = MemoryManagement::from_configuration(
             PinnedMemoryStorage::new(),
@@ -108,7 +111,7 @@ impl EventStreamSyncer for HipEventStreamSyncer {
                 self.mem_props.max_page_size,
                 PINNED_MEMORY_ALIGNMENT as u64,
             ),
-            self.mem_config.clone(),
+            MemoryConfiguration::ExclusivePages,
             self.logger.clone(),
             MemoryManagementOptions::new("Pinned CPU Memory").mode(MemoryAllocationMode::Auto),
         );
