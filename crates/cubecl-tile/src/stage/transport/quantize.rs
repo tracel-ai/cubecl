@@ -309,9 +309,10 @@ pub fn calibrate<F: Float>(
     } else {
         1u32.runtime()
     };
-    let team_unit = unit / team;
-    let member = unit % team;
-    let teams = width / team;
+    let place = team_place(unit, team, width);
+    let team_unit = place.team_unit;
+    let member = place.member;
+    let teams = place.teams;
     for turn in 0..shares.div_ceil(teams) {
         let calibrated = calibrated_block(turn, teams, team_unit, shares, per, comptime!(n as u32));
         let start = load.start(calibrated.load, &space);
@@ -390,6 +391,28 @@ fn block_lines(space: &Space, from: &Space, line: &VectorTile) -> usize {
 /// dimensions the scales omit.
 fn block_of(space: &Space, from: &Space) -> Space {
     from.subspace(&from.shape().difference(space.shape()).collect::<Vec<_>>())
+}
+
+/// Where a unit of a fill lies among the teams the fill's units are cut into.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TeamPlace {
+    /// The unit's team, which takes a share of the blocks as one unit alone would.
+    pub team_unit: u32,
+    /// The unit's place in its team.
+    pub member: u32,
+    /// The teams the fill's units make.
+    pub teams: u32,
+}
+
+/// Where unit `unit` of `width` lies among the teams of `team` units each that the fill's units
+/// are cut into.
+#[cube(harness)]
+fn team_place(unit: u32, team: u32, width: u32) -> TeamPlace {
+    TeamPlace {
+        team_unit: unit / team,
+        member: unit % team,
+        teams: width / team,
+    }
 }
 
 /// The block of scales a unit calibrates at one turn of a fill, and where its scale lies.
