@@ -1,6 +1,6 @@
 use crate::{
     prelude::*,
-    shared::polyfill::transcendental::{cos, exp, ln, sin, tanh},
+    shared::polyfill::transcendental::{atan, atan2, cos, exp, ln, powf, sin, tanh},
 };
 pub use cubecl_core::frontend::polyfills::powi;
 use cubecl_core::{
@@ -8,9 +8,10 @@ use cubecl_core::{
         bitwise::{BitwiseNotOp, BytePermuteOp, FindFirstSetOp},
         cmp::{FClampOp, SClampOp, UClampOp},
         math::{
-            ArcCoshOp, ArcSinhOp, ArcTanhOp, CbrtOp, CosOp, DegreesOp, Dp4aOp, ErfOp, ExpOp,
-            Expm1Op, FModFloorOp, HypotOp, Log1pOp, LogOp, PowiOp, RadiansOp, RcbrtOp, RecipOp,
-            RhypotOp, RsqrtOp, SModFloorOp, SMulHiOp, SNegOp, SinOp, TanhOp, UMulHiOp,
+            ArcCoshOp, ArcSinhOp, ArcTan2Op, ArcTanOp, ArcTanhOp, CbrtOp, CosOp, DegreesOp, Dp4aOp,
+            ErfOp, ExpOp, Expm1Op, FModFloorOp, HypotOp, Log1pOp, LogOp, PowfOp, PowiOp, RadiansOp,
+            RcbrtOp, RecipOp, RhypotOp, RsqrtOp, SModFloorOp, SMulHiOp, SNegOp, SinOp, TanhOp,
+            UMulHiOp,
         },
         vector::{FDotOp, MagnitudeOp, NormalizeOp, SDotOp, UDotOp},
     },
@@ -84,11 +85,18 @@ lower_unary_math_arith!(LogOp => ln, is_cpu_narrow_float_line);
 lower_unary_math_arith!(SinOp => sin, is_cpu_narrow_float_line);
 lower_unary_math_arith!(CosOp => cos, is_cpu_narrow_float_line);
 lower_unary_math_arith!(TanhOp => tanh, is_cpu_narrow_float_line);
+lower_unary_math_arith!(ArcTanOp => atan, is_cpu_narrow_float_line);
 
 macro_rules! lower_binary_math_arith {
-    ($cube_op:ty => $polyfill:ident) => {
+    ($cube_op:ty => $polyfill:ident $(, $gate:path)?) => {
         #[op_interface_impl]
         impl LowerOp for $cube_op {
+            $(
+                fn should_lower(&self, ctx: &Context) -> bool {
+                    $gate(self.lhs(ctx), ctx)
+                }
+            )?
+
             fn lower(&self, scope: &Scope) -> Vec<Value> {
                 define_scalar!(T);
                 define_size!(S);
@@ -103,6 +111,8 @@ macro_rules! lower_binary_math_arith {
 
 lower_binary_math_arith!(HypotOp => hypot);
 lower_binary_math_arith!(RhypotOp => rhypot);
+lower_binary_math_arith!(ArcTan2Op => atan2, is_cpu_narrow_float_line);
+lower_binary_math_arith!(PowfOp => powf, is_cpu_narrow_float_line);
 
 #[cube]
 fn dot<T: Numeric, N: Size>(rhs: Vector<T, N>, lhs: Vector<T, N>) -> T {
