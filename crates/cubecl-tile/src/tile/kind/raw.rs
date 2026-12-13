@@ -365,7 +365,7 @@ fn declared_bytes(scope: &Scope, slice: cubecl::ir::pliron::value::Value) -> usi
 fn slice_geometry(scope: &Scope, value: ExpandValue) -> SliceGeometry {
     use cubecl::ir::{
         SliceMetadata,
-        dialect::{OperationPtrExt, vector::CompositeConstructOp},
+        dialect::OperationPtrExt,
         interfaces::TypedExt,
         pliron::r#type::Typed,
         types::{ArrayType, PointerType},
@@ -382,10 +382,7 @@ fn slice_geometry(scope: &Scope, value: ExpandValue) -> SliceGeometry {
         return empty;
     };
     let ctx = scope.ctx();
-    let Some(construct) = slice_val
-        .defining_op()
-        .filter(|op| op.as_op::<CompositeConstructOp>(ctx).is_some())
-    else {
+    let Some(construct) = construct_of(ctx, slice_val) else {
         return empty;
     };
 
@@ -459,17 +456,24 @@ fn constructed_field(
     ctx: &cubecl::ir::pliron::context::Context,
     op_dyn: &dyn cubecl::ir::pliron::op::Op,
 ) -> Option<cubecl::ir::pliron::value::Value> {
-    use cubecl::ir::dialect::{
-        OperationPtrExt,
-        vector::{CompositeConstructOp, CompositeExtractOp},
-    };
+    use cubecl::ir::dialect::{OperationPtrExt, vector::CompositeExtractOp};
 
     let extract = op_dyn.downcast_ref::<CompositeExtractOp>()?;
-    let aggregate = extract
-        .composite(ctx)
-        .defining_op()
-        .filter(|def| def.as_op::<CompositeConstructOp>(ctx).is_some())?;
+    let aggregate = construct_of(ctx, extract.composite(ctx))?;
     aggregate.operands(ctx).get(extract.index(ctx).0).copied()
+}
+
+/// The operation that builds `value`, where a `CompositeConstructOp` does; `None` where another
+/// operation builds it, or none does.
+fn construct_of(
+    ctx: &cubecl::ir::pliron::context::Context,
+    value: cubecl::ir::pliron::value::Value,
+) -> Option<cubecl::ir::pliron::context::Ptr<cubecl::ir::pliron::operation::Operation>> {
+    use cubecl::ir::dialect::{OperationPtrExt, vector::CompositeConstructOp};
+
+    value
+        .defining_op()
+        .filter(|op| op.as_op::<CompositeConstructOp>(ctx).is_some())
 }
 
 /// Evaluates an IR index/integer value to a constant `usize` across slice extracts and arithmetic.
