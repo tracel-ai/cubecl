@@ -1399,8 +1399,9 @@ pub enum WideningRefusal {
     StoredTiles,
     /// The window reads a storage-tiled buffer.
     NotStrided,
-    /// The window's buffer is not allocated to exactly the tile, so the window can overhang its
-    /// valid data.
+    /// The window's allocation does not rule out its passing the buffer's valid data: a run or a
+    /// bound cuts the window, even where the walk proves it inside its run, or the buffer is not
+    /// allocated to exactly the tile.
     Overhangs,
     /// The window's map from its dimensions to its buffer's axes is not the direct one.
     IndirectProjection,
