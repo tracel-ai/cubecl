@@ -1426,9 +1426,11 @@ pub enum WideningRefusal {
     /// The device offers no load of the tile's element wider than the tile's vector width: a limit
     /// of the device.
     AtWidestLoad,
+    /// A call serves the window rather than a buffer, so it has no slice to reinterpret.
+    ServedByCall,
     /// Some value the width walk reads is not known as the kernel expands: the logical inner
-    /// extent, the slice or its vector width, alignment, offset, length or array length, the
-    /// window's start, the innermost shape, origin, extent or bound, or an outer stride.
+    /// extent, the slice's vector width, alignment, offset, length or array length, the window's
+    /// start, the innermost shape, origin, extent or bound, or an outer stride.
     UnknownAtExpansion,
     /// The slice holds another vector width than the tile's.
     SliceWidthMismatch,
@@ -1624,7 +1626,11 @@ const WIDENING_CONDITIONS: [WideningCondition; 15] = [
 /// The conditions on what the width walk reads, tested in this order once the device offers a
 /// wider load, each naming a cause the walk would otherwise report as
 /// [`WideningRefusal::NoDividingWidth`].
-const WIDER_LOAD_CONDITIONS: [WideningCondition; 3] = [
+const WIDER_LOAD_CONDITIONS: [WideningCondition; 4] = [
+    (
+        |window| window.slice.is_some(),
+        WideningRefusal::ServedByCall,
+    ),
     (known_at_expansion, WideningRefusal::UnknownAtExpansion),
     (
         |window| {
@@ -1640,8 +1646,8 @@ const WIDER_LOAD_CONDITIONS: [WideningCondition; 3] = [
     ),
 ];
 
-/// Whether every value the width walk reads is known as `window`'s kernel expands: each value
-/// [`WideningRefusal::UnknownAtExpansion`] lists.
+/// Whether every value the width walk reads is known as `window`'s kernel expands: its slice, and
+/// each value [`WideningRefusal::UnknownAtExpansion`] lists.
 fn known_at_expansion(window: &WidenedWindow<'_>) -> bool {
     window.logical_inner_extent_values.is_some()
         && window.slice.is_some_and(|slice| {
@@ -2919,6 +2925,18 @@ mod tests {
         assert_eq!(
             WidenedPlan::choose(&window, Some(&device)),
             Err(WideningRefusal::SliceWidthMismatch)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_a_window_a_call_serves() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.slice = None;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::ServedByCall)
         );
     }
 
