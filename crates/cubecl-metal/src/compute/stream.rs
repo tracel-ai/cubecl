@@ -605,6 +605,16 @@ impl MetalEvent {
     /// to hear — a read reports it instead of returning garbage, a write
     /// taints its destinations with it.
     pub fn sync_host(self) -> Result<(), ServerError> {
+        self.wait_signaled()?;
+        self.fault()
+    }
+
+    /// Block until the event is signaled, by work that succeeded or faulted.
+    ///
+    /// # Errors
+    ///
+    /// A timeout.
+    pub fn wait_signaled(&self) -> Result<(), ServerError> {
         let timeout_ms = 60_000;
         let result = (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms);
         if !result {
@@ -613,7 +623,7 @@ impl MetalEvent {
                 backtrace: cubecl_environment::backtrace::BackTrace::capture(),
             });
         }
-        self.fault()
+        Ok(())
     }
 
     /// Make the work `queue` submits from here wait for this event.
@@ -791,7 +801,9 @@ impl EventStreamSyncer for MetalEventStreamSyncer {
     }
 
     fn sync_host(event: Self::Event) -> Result<(), ServerError> {
-        event.sync_host()
+        // A faulted queue keeps its fault, and reporting it here would leak what every later
+        // batch pins.
+        event.wait_signaled()
     }
 
     fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
