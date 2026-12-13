@@ -312,7 +312,7 @@ pub fn calibrate<F: Float>(
     let place = team_place(unit, team, width);
     let team_unit = place.team_unit;
     let member = place.member;
-    let teams = place.teams;
+    let teams = place.team_count;
     for turn in 0..shares.div_ceil(teams) {
         let calibrated = calibrated_block(turn, teams, team_unit, shares, per, comptime!(n as u32));
         let start = load.start(calibrated.load, &space);
@@ -400,18 +400,22 @@ pub struct TeamPlace {
     pub team_unit: u32,
     /// The unit's place in its team.
     pub member: u32,
-    /// The teams the fill's units make.
-    pub teams: u32,
+    /// The number of teams the fill's units make.
+    pub team_count: u32,
 }
 
 /// Where unit `unit` of `width` lies among the teams of `team` units each that the fill's units
 /// are cut into.
+///
+/// # Assumptions
+///
+/// `team` is at least one and divides `width`.
 #[cube(harness)]
 fn team_place(unit: u32, team: u32, width: u32) -> TeamPlace {
     TeamPlace {
         team_unit: unit / team,
         member: unit % team,
-        teams: width / team,
+        team_count: width / team,
     }
 }
 
@@ -844,7 +848,7 @@ mod tests {
             TeamPlace {
                 team_unit: 5,
                 member: 0,
-                teams: 32,
+                team_count: 32,
             }
         );
     }
@@ -856,7 +860,7 @@ mod tests {
             TeamPlace {
                 team_unit: 3,
                 member: 1,
-                teams: 8,
+                team_count: 8,
             }
         );
     }
