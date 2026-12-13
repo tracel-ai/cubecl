@@ -227,8 +227,15 @@ impl ToLLVMDialect for vector::FSumOp {
         let input = self.input(ctx);
         let elem_ty = input.get_type(ctx);
         let res_ty = self.get_result(ctx).get_type(ctx);
-        // Floating-point reductions require an initial accumulator value.
-        let attr = float_attr(ctx, res_ty, 0.0).unwrap_or_else(|| FPSingleAttr::from(0.0).into());
+        // Floating-point reductions require an initial accumulator value. On the CPU it is the
+        // identity `-0.0`, which is what lets the reduction be reassociated below.
+        let start: f32 = if ctx.target() == LlvmTarget::Cpu {
+            -0.0
+        } else {
+            0.0
+        };
+        let attr = float_attr(ctx, res_ty, start.into())
+            .unwrap_or_else(|| FPSingleAttr::from(start).into());
         let attr = boxed_attr_cast(attr).unwrap();
 
         let res_ty = cube_type_to_llvm(ctx, res_ty);
@@ -244,6 +251,15 @@ impl ToLLVMDialect for vector::FSumOp {
             intrinsic_type,
             vec![zero_const.get_result(ctx), input],
         );
+        if ctx.target() == LlvmTarget::Cpu {
+            // A sum over a vector has no stated order, and the GPU targets reduce in whatever
+            // order their hardware does. Reassociating lets the CPU backend use its pairwise
+            // adds (NEON `faddp`) instead of a serial chain of scalar adds.
+            op.set_attr_llvm_intrinsic_fastmath_flags(
+                ctx,
+                FastmathFlagsAttr(FastmathFlags::REASSOC),
+            );
+        }
 
         rewriter.insert_op(ctx, &op);
         rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![op.get_result(ctx)]);
