@@ -115,8 +115,8 @@ impl MetalServer {
         ))
     }
 
-    /// Mark every open profile invalid: a failure inside a profiling window
-    /// invalidates the measurement. A no-op with no profile open.
+    /// Mark the innermost open profile invalid: a failure inside a profiling
+    /// window invalidates the measurement. A no-op with no profile open.
     fn profile_failure(&mut self, error: &ServerError) {
         self.timestamps.failure(error);
     }

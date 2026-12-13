@@ -2,11 +2,11 @@ use alloc::boxed::Box;
 
 use cubecl_common::profile::{Duration, Instant, ProfileDuration, ProfileTicks};
 use cubecl_environment::backtrace::BackTrace;
-use cubecl_environment::collections::HashMap;
 use cubecl_environment::sync::Arc;
 
 use crate::device_events::{Event, EventApi, EventPool, Pooled};
 use crate::driver::DriverError;
+use crate::profile_windows::OpenWindows;
 use crate::server::{ProfileError, ProfilingToken, ServerError};
 
 /// How long an [anchor](Anchor) is trusted before the next window takes a fresh
@@ -49,8 +49,7 @@ const UNREADABLE: Duration = Duration::from_secs(3600);
 /// The state is the windows currently open, and the anchor that places them on
 /// the host clock.
 pub struct EventProfiler<A: EventApi> {
-    open: HashMap<ProfilingToken, Result<Open<A>, ProfileError>>,
-    counter: u64,
+    windows: OpenWindows<Result<Open<A>, ProfileError>>,
     pool: EventPool<A>,
     /// Created with the first window rather than with the profiler: a process
     /// that never profiles should not own a stream and an event for it.
@@ -166,10 +165,10 @@ impl<A: EventApi> EventProfiler<A> {
         let start = self.mark()?;
         start.record(stream)?;
 
-        Ok(self.opened(Open {
+        Ok(self.windows.open(Ok(Open {
             start,
             launch: None,
-        }))
+        })))
     }
 
     /// Open a window at the next kernel launched on `stream`, rather than at
@@ -196,13 +195,13 @@ impl<A: EventApi> EventProfiler<A> {
             anchor: start.anchor.clone(),
         };
 
-        Ok(self.opened(Open {
+        Ok(self.windows.open(Ok(Open {
             start,
             launch: Some(LaunchStart {
                 stream,
                 mark: at_launch,
             }),
-        }))
+        })))
     }
 
     /// A kernel is about to be launched on `stream`: every window waiting for
@@ -210,7 +209,7 @@ impl<A: EventApi> EventProfiler<A> {
     ///
     /// A start that cannot be recorded fails its window, not the launch.
     pub fn launching(&mut self, stream: A::Stream) {
-        for state in self.open.values_mut() {
+        for state in self.windows.values_mut() {
             let Ok(open) = state else { continue };
             let Some(launch) = open.launch.take_if(|launch| launch.stream == stream) else {
                 continue;
@@ -220,13 +219,6 @@ impl<A: EventApi> EventProfiler<A> {
                 Err(err) => *state = Err(profile_error(err)),
             }
         }
-    }
-
-    fn opened(&mut self, open: Open<A>) -> ProfilingToken {
-        let token = ProfilingToken { id: self.counter };
-        self.counter += 1;
-        self.open.insert(token, Ok(open));
-        token
     }
 
     /// Close the window `token` opened at the current position of `stream`.
@@ -253,7 +245,7 @@ impl<A: EventApi> EventProfiler<A> {
         stream: A::Stream,
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
-        let Open { start, .. } = match self.open.remove(&token) {
+        let Open { start, .. } = match self.windows.close(token) {
             Some(state) => state?,
             None => {
                 return Err(ProfileError::NotRegistered {
@@ -275,7 +267,7 @@ impl<A: EventApi> EventProfiler<A> {
     /// Drop the window `token` opened without measuring it, for a caller that
     /// has no way to record its end.
     pub fn abandon(&mut self, token: ProfilingToken) {
-        self.open.remove(&token);
+        self.windows.close(token);
     }
 
     /// Mark the innermost open window invalid because device work failed.
@@ -297,7 +289,7 @@ impl<A: EventApi> EventProfiler<A> {
     ///   stay valid.
     /// - When no window is open, the profiler state is unchanged.
     pub fn failure(&mut self, error: &ServerError) {
-        let Some((_, state)) = self.open.iter_mut().max_by_key(|(token, _)| token.id) else {
+        let Some(state) = self.windows.innermost_mut() else {
             return;
         };
         *state = Err(ProfileError::from(error));
@@ -322,8 +314,7 @@ impl<A: EventApi> EventProfiler<A> {
 impl<A: EventApi> Default for EventProfiler<A> {
     fn default() -> Self {
         Self {
-            open: HashMap::default(),
-            counter: 0,
+            windows: OpenWindows::default(),
             pool: EventPool::default(),
             anchoring: None,
         }
@@ -334,7 +325,7 @@ impl<A: EventApi> core::fmt::Debug for EventProfiler<A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("EventProfiler")
             .field("backend", &A::BACKEND)
-            .field("open", &self.open.len())
+            .field("open", &self.windows.len())
             .field("anchored", &self.anchoring.is_some())
             .finish()
     }

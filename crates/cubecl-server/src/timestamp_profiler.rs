@@ -1,15 +1,14 @@
 use cubecl_common::profile::{Instant, ProfileDuration};
 use cubecl_environment::backtrace::BackTrace;
-use cubecl_environment::collections::HashMap;
 
+use crate::profile_windows::OpenWindows;
 use crate::server::{ProfileError, ProfilingToken, ServerError};
 
 #[derive(Default, Debug)]
 /// A simple struct to keep track of timestamps for kernel execution.
 /// This should be used for servers that do not have native device profiling.
 pub struct TimestampProfiler {
-    state: HashMap<ProfilingToken, State>,
-    counter: u64,
+    windows: OpenWindows<State>,
 }
 
 #[derive(Debug)]
@@ -21,19 +20,16 @@ enum State {
 impl TimestampProfiler {
     /// If there is some profiling registered.
     pub fn is_empty(&self) -> bool {
-        self.state.is_empty()
+        self.windows.is_empty()
     }
     /// Start measuring
     pub fn start(&mut self) -> ProfilingToken {
-        let token = ProfilingToken { id: self.counter };
-        self.counter += 1;
-        self.state.insert(token, State::Start(Instant::now()));
-        token
+        self.windows.open(State::Start(Instant::now()))
     }
 
     /// Stop measuring
     pub fn stop(&mut self, token: ProfilingToken) -> Result<ProfileDuration, ProfileError> {
-        let state = self.state.remove(&token);
+        let state = self.windows.close(token);
         let start = match state {
             Some(val) => match val {
                 State::Start(instant) => instant,
@@ -54,14 +50,14 @@ impl TimestampProfiler {
     /// Nothing to wait for: a system-timed window is two host instants, and
     /// the one that would be taken here is not going to be read.
     pub fn abandon(&mut self, token: ProfilingToken) {
-        self.state.remove(&token);
+        self.windows.close(token);
     }
 
     /// Register an error during profiling.
     pub fn error(&mut self, error: ProfileError) {
-        self.state
-            .iter_mut()
-            .for_each(|(_, state)| *state = State::Error(error.clone()));
+        self.windows
+            .values_mut()
+            .for_each(|state| *state = State::Error(error.clone()));
     }
 
     /// Mark the innermost open profile invalid because device work failed.
@@ -83,7 +79,7 @@ impl TimestampProfiler {
     ///   stay valid.
     /// - When no window is open, the profiler state is unchanged.
     pub fn failure(&mut self, error: &ServerError) {
-        let Some((_, state)) = self.state.iter_mut().max_by_key(|(token, _)| token.id) else {
+        let Some(state) = self.windows.innermost_mut() else {
             return;
         };
         *state = State::Error(error.into());

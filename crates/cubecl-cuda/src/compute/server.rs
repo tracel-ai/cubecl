@@ -870,10 +870,10 @@ impl CudaServer {
         Ok(stream.sys)
     }
 
-    /// Mark every open profile invalid: a failure inside a profiling window
-    /// invalidates the measurement, and this is what keeps a tuning candidate
-    /// that failed from benchmarking at close to zero and winning the tune. A
-    /// no-op with no profile open.
+    /// Mark the innermost open profile invalid: a failure inside a profiling
+    /// window invalidates the measurement, and this is what keeps a tuning
+    /// candidate that failed from benchmarking at close to zero and winning the
+    /// tune. A no-op with no profile open.
     fn profile_failure(&mut self, error: &ServerError) {
         self.ctx.profiler.failure(error);
     }
