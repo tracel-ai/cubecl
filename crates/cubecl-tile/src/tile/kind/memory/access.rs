@@ -1426,10 +1426,10 @@ pub enum WideningRefusal {
     /// The device offers no load of the tile's element wider than the tile's vector width: a limit
     /// of the device.
     AtWidestLoad,
-    /// Some value the widening tests or rescales is not known as the kernel expands: the logical
-    /// inner extent, the slice or its vector width, alignment, offset, length or array length, the
+    /// Some value the width walk reads is not known as the kernel expands: the logical inner
+    /// extent, the slice or its vector width, alignment, offset, length or array length, the
     /// window's start, the innermost shape, origin, extent or bound, or an outer stride.
-    DynamicGeometry,
+    UnknownAtExpansion,
     /// The slice holds another vector width than the tile's.
     SliceWidthMismatch,
     /// The stage swizzles its rows.
@@ -1486,8 +1486,8 @@ struct WidenedPlan {
 impl WidenedPlan {
     /// Widest legal power-of-two widening plan for `window` under `properties`, or the first
     /// condition that refuses one: the device's features, then `window`'s kind, layout and
-    /// logical extent, then whether the device offers a wider load, then the conditions that
-    /// refuse every width, then each wider width in turn.
+    /// logical extent, then whether the device offers a wider load, then the values the width walk
+    /// reads, then the width walk itself, each wider width in turn.
     fn choose(
         window: &WidenedWindow<'_>,
         properties: Option<&cubecl::ir::DeviceProperties>,
@@ -1509,7 +1509,7 @@ impl WidenedPlan {
         if wider.peek().is_none() {
             return Err(WideningRefusal::AtWidestLoad);
         }
-        if let Some(refusal) = widening_refusal(window, &EVERY_WIDTH_CONDITIONS) {
+        if let Some(refusal) = widening_refusal(window, &WIDER_LOAD_CONDITIONS) {
             return Err(refusal);
         }
         wider
@@ -1621,11 +1621,11 @@ const WIDENING_CONDITIONS: [WideningCondition; 15] = [
     ),
 ];
 
-/// The conditions a window meets for any wider load to fit it, in the order they are tested: each
-/// one that fails refuses every width alike, so its refusal names a cause
-/// [`WideningRefusal::NoDividingWidth`] would otherwise hide.
-const EVERY_WIDTH_CONDITIONS: [WideningCondition; 3] = [
-    (geometry_known, WideningRefusal::DynamicGeometry),
+/// The conditions on what the width walk reads, tested in this order once the device offers a
+/// wider load, each naming a cause the walk would otherwise report as
+/// [`WideningRefusal::NoDividingWidth`].
+const WIDER_LOAD_CONDITIONS: [WideningCondition; 3] = [
+    (known_at_expansion, WideningRefusal::UnknownAtExpansion),
     (
         |window| {
             window
@@ -1640,10 +1640,9 @@ const EVERY_WIDTH_CONDITIONS: [WideningCondition; 3] = [
     ),
 ];
 
-/// Whether every value the widening tests or rescales is known as `window`'s kernel expands: its
-/// logical inner extent, its slice and the slice's vector width, alignment, offset, length and
-/// array length, its start, its innermost shape, origin, extent and bound, and its outer strides.
-fn geometry_known(window: &WidenedWindow<'_>) -> bool {
+/// Whether every value the width walk reads is known as `window`'s kernel expands: each value
+/// [`WideningRefusal::UnknownAtExpansion`] lists.
+fn known_at_expansion(window: &WidenedWindow<'_>) -> bool {
     window.logical_inner_extent_values.is_some()
         && window.slice.is_some_and(|slice| {
             slice.vector_width_values.is_some()
@@ -2937,7 +2936,7 @@ mod tests {
         });
         assert_eq!(
             WidenedPlan::choose(&window, Some(&device)),
-            Err(WideningRefusal::DynamicGeometry)
+            Err(WideningRefusal::UnknownAtExpansion)
         );
     }
 
