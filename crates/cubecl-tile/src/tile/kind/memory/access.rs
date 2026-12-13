@@ -2736,6 +2736,28 @@ mod tests {
     }
 
     #[test]
+    fn a_storage_tiled_stage_is_not_widened() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let stage = SmemStage {
+            space: Space::new(&[(A, 16), (B, 16)]),
+            vector_size: 1,
+            storage: StageStorage::Tiled {
+                block: vec![(A, 8), (B, 8)],
+                chunks: crate::layout::row_arrangement::base::RowChunks::InOrder,
+                order: StageOrder::AsSource,
+            },
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        assert_eq!(
+            tile.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::RankMismatch)
+        );
+    }
+
+    #[test]
     fn a_scope_stating_no_device_is_not_widened() {
         let projection = Projection::direct(&[A, B]);
         assert_eq!(
@@ -2892,6 +2914,108 @@ mod tests {
         assert_eq!(
             WidenedPlan::choose(&window, Some(&device)),
             Err(WideningRefusal::NotShared)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_packed_values() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.packing = Packing::Packed {
+            field: Field::Index { bits: 4 },
+        };
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Packed)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_window_cut_by_a_run() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.overhang = Overhang::Run;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Overhangs)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_indirect_projection() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let transposed = Projection::tiled(&[A, B], &[(B, 0), (A, 0)]);
+        let mut window = plain_widened_window(&projection);
+        window.projection = &transposed;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::IndirectProjection)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_stage_laid_along_a_run() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.order = StageOrder::AlongRun {
+            dimension: A,
+            run: 4,
+        };
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Reordered)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_window_read_through_its_source() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.reads_through_source = true;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::ReadsThroughSource)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_width_not_power_of_two() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.old_width_values = 3;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::WidthNotPowerOfTwo)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_inner_stride_past_one_line() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.inner_stride_lines = Some(2);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::InnerStrideNotOne)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_mismatched_inner_extent() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.logical_inner_extent_values = Some(15);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::InnerExtentMismatch)
         );
     }
 
