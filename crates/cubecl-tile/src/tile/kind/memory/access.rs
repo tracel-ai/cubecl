@@ -1358,6 +1358,79 @@ fn outside_a_load(at: usize, rank: usize, width: usize) -> bool {
     width == 1 || at + 1 < rank
 }
 
+/// What [`Tile::widened`](crate::Tile::widened) makes of a tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Widening {
+    /// It re-views the tile at a vector width wider than the tile's.
+    Wider {
+        /// The values one load of the widened tile moves.
+        vector_size: usize,
+    },
+    /// It leaves the tile at its vector width, for this cause.
+    Refused(WideningRefusal),
+}
+
+/// Why [`Tile::widened`](crate::Tile::widened) leaves a tile at its vector width: the first
+/// condition it tests that the tile fails, the variants in the order it tests them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WideningRefusal {
+    /// The tile carries scales.
+    Scaled,
+    /// The tile is not a window of memory: a fragment, a tensor map's box, a recipe or a plane's
+    /// lines.
+    NotMemory,
+    /// The window addresses no axis of its buffer.
+    NoAxes,
+    /// The tile's Space, its buffer's shape and strides, or its window's origin, extent and
+    /// bound do not hold one entry per axis the window addresses.
+    RankMismatch,
+    /// The scope the kernel expands in states no device properties.
+    NoDeviceProperties,
+    /// The device cannot reinterpret a buffer at another type as the kernel runs.
+    NoMemoryReinterpret,
+    /// The device neither applies explicit alignment nor moves vectors at unaligned addresses.
+    NoAlignedAccess,
+    /// The window is not in shared memory.
+    NotShared,
+    /// The buffer holds its values packed.
+    Packed,
+    /// The buffer states storage tiles it is stored in.
+    StoredTiles,
+    /// The window reads a storage-tiled buffer.
+    NotStrided,
+    /// The window's buffer is not allocated to exactly the tile, so the window can overhang its
+    /// valid data.
+    Overhangs,
+    /// The window's map from its dimensions to its buffer's axes is not the direct one.
+    IndirectProjection,
+    /// The buffer's layout splits a dimension across several of its axes.
+    TiledLayout,
+    /// The stage lays its axes down in another order than its Space's.
+    Reordered,
+    /// The window is read through a page table.
+    Paged,
+    /// The window reads through a gathered stage's source window or an index table.
+    ReadsThroughSource,
+    /// The window's origin can be negative.
+    Signed,
+    /// The window names a boundary along some axis, which masks or clamps what lies past its
+    /// edge.
+    Bounded,
+    /// The tile's vector width is not a power of two.
+    WidthNotPowerOfTwo,
+    /// The buffer's innermost stride is not one line, or is not known at expansion.
+    InnerStrideNotOne,
+    /// The buffer's innermost axis does not hold exactly the Space's innermost extent, or either
+    /// is not known at expansion.
+    InnerExtentMismatch,
+    /// The device offers no load of the tile's element wider than the tile's vector width: a limit
+    /// of the device.
+    AtWidestLoad,
+    /// No wider load the device offers divides, as the kernel expands, the window's logical
+    /// extent, slice, row arrangement, strides and window, at an alignment its slice holds.
+    NoDividingWidth,
+}
+
 /// Snapshot of a [`Memory`] window's comptime layout and backing geometry used to pick a wider
 /// load width for [`Memory::widened`].
 struct WidenedWindow<'a> {
@@ -1401,23 +1474,33 @@ struct WidenedPlan {
 }
 
 impl WidenedPlan {
-    /// Widest legal power-of-two widening plan for `window` under `properties`, or `None` when
-    /// `properties` lack memory reinterpretation/alignment support or no wider width satisfies the
-    /// layout and alignment requirements.
+    /// Widest legal power-of-two widening plan for `window` under `properties`, or the first
+    /// condition that refuses one: the device's features, then `window`'s kind, layout and
+    /// logical extent, then the widths the device offers.
     fn choose(
         window: &WidenedWindow<'_>,
         properties: Option<&cubecl::ir::DeviceProperties>,
-    ) -> Option<Self> {
-        let properties = properties?;
-        let supported = properties.features.memory_reinterpret
-            && (properties.features.alignment || properties.features.unaligned_io);
-        if !supported || !widening_eligible(window) {
-            return None;
+    ) -> Result<Self, WideningRefusal> {
+        let properties = properties.ok_or(WideningRefusal::NoDeviceProperties)?;
+        if !properties.features.memory_reinterpret {
+            return Err(WideningRefusal::NoMemoryReinterpret);
         }
-        properties
+        if !(properties.features.alignment || properties.features.unaligned_io) {
+            return Err(WideningRefusal::NoAlignedAccess);
+        }
+        if let Some(refusal) = widening_refusal(window) {
+            return Err(refusal);
+        }
+        let mut wider = properties
             .io_optimized_vector_sizes(window.elem_bytes)
             .filter(|&width| width > window.old_width_values)
+            .peekable();
+        if wider.peek().is_none() {
+            return Err(WideningRefusal::AtWidestLoad);
+        }
+        wider
             .find_map(|width| Self::at_width(window, width))
+            .ok_or(WideningRefusal::NoDividingWidth)
     }
 
     /// Rescaled plan for `window` at `width`, or `None` if `width` does not satisfy alignment,
@@ -1459,29 +1542,79 @@ impl WidenedPlan {
     }
 }
 
-/// Whether `window`'s kind, layout, and logical extent permit widening to a larger line width.
-fn widening_eligible(window: &WidenedWindow<'_>) -> bool {
-    let basic = window.address == AddressSpace::Shared
-        && window.packing == Packing::Plain
-        && !window.has_stored_tiles
-        && window.storage == WindowStorage::Stored(Storage::Strided)
-        && window.overhang == Overhang::Never
-        && window.projection.is_direct()
-        && !window.layout_projection.is_tiled()
-        && window.order == StageOrder::AsSource
-        && !window.paged
-        && !window.reads_through_source
-        && !window.signed
-        && !window.has_boundaries;
-    let valid_inner = window.old_width_values > 0
-        && window.old_width_values.is_power_of_two()
-        && window.inner_stride_lines == Some(1)
-        && window
-            .inner_shape_lines
-            .and_then(|lines| usize::try_from(lines).ok())
-            .and_then(|lines| lines.checked_mul(window.old_width_values))
-            == window.logical_inner_extent_values;
-    basic && valid_inner
+/// A condition a window's kind, layout or logical extent meets to be widened, with the refusal its
+/// failure names.
+type WideningCondition = (fn(&WidenedWindow<'_>) -> bool, WideningRefusal);
+
+/// The conditions under which a window's kind, layout and logical extent admit widening to a larger
+/// line width, in the order they are tested.
+const WIDENING_CONDITIONS: [WideningCondition; 15] = [
+    (
+        |window| window.address == AddressSpace::Shared,
+        WideningRefusal::NotShared,
+    ),
+    (
+        |window| window.packing == Packing::Plain,
+        WideningRefusal::Packed,
+    ),
+    (
+        |window| !window.has_stored_tiles,
+        WideningRefusal::StoredTiles,
+    ),
+    (
+        |window| window.storage == WindowStorage::Stored(Storage::Strided),
+        WideningRefusal::NotStrided,
+    ),
+    (
+        |window| window.overhang == Overhang::Never,
+        WideningRefusal::Overhangs,
+    ),
+    (
+        |window| window.projection.is_direct(),
+        WideningRefusal::IndirectProjection,
+    ),
+    (
+        |window| !window.layout_projection.is_tiled(),
+        WideningRefusal::TiledLayout,
+    ),
+    (
+        |window| window.order == StageOrder::AsSource,
+        WideningRefusal::Reordered,
+    ),
+    (|window| !window.paged, WideningRefusal::Paged),
+    (
+        |window| !window.reads_through_source,
+        WideningRefusal::ReadsThroughSource,
+    ),
+    (|window| !window.signed, WideningRefusal::Signed),
+    (|window| !window.has_boundaries, WideningRefusal::Bounded),
+    (
+        |window| window.old_width_values > 0 && window.old_width_values.is_power_of_two(),
+        WideningRefusal::WidthNotPowerOfTwo,
+    ),
+    (
+        |window| window.inner_stride_lines == Some(1),
+        WideningRefusal::InnerStrideNotOne,
+    ),
+    (
+        |window| {
+            window
+                .inner_shape_lines
+                .and_then(|lines| usize::try_from(lines).ok())
+                .and_then(|lines| lines.checked_mul(window.old_width_values))
+                == window.logical_inner_extent_values
+        },
+        WideningRefusal::InnerExtentMismatch,
+    ),
+];
+
+/// The refusal of the first of [`WIDENING_CONDITIONS`] that `window` fails, each tested only once
+/// every earlier one holds; `None` where every one holds.
+fn widening_refusal(window: &WidenedWindow<'_>) -> Option<WideningRefusal> {
+    WIDENING_CONDITIONS
+        .iter()
+        .find(|(holds, _)| !holds(window))
+        .map(|&(_, refusal)| refusal)
 }
 
 /// Whether `slice`'s backing vector width, alignment, and static line extents admit reinterpreting
@@ -1534,25 +1667,28 @@ fn static_inner_extent(space: &Space) -> Option<usize> {
     (!space.is_dynamic(dim)).then(|| space.extent(dim))
 }
 
-/// Chooses a [`WidenedPlan`] from `scope`'s device properties and `this`'s geometry.
+/// Chooses a [`WidenedPlan`] from `scope`'s device properties and `this`'s geometry, or the
+/// first condition that refuses one.
 fn choose_widened_plan(
     scope: &Scope,
     this: &MemoryExpand,
     space: &Space,
     elem_bytes: usize,
-) -> Option<WidenedPlan> {
+) -> Result<WidenedPlan, WideningRefusal> {
     let rank = this.projection().physical_rank();
     let layout = this.layout();
     let window_ref = this.window();
-    if rank == 0
-        || space.rank() != rank
+    if rank == 0 {
+        return Err(WideningRefusal::NoAxes);
+    }
+    if space.rank() != rank
         || layout.physical_shape.__expand_len_method(scope) != rank
         || layout.physical_strides.__expand_len_method(scope) != rank
         || window_ref.origin.__expand_len_method(scope) != rank
         || window_ref.extent.__expand_len_method(scope) != rank
         || window_ref.bound.__expand_len_method(scope) != rank
     {
-        return None;
+        return Err(WideningRefusal::RankMismatch);
     }
     let last = rank - 1;
     let store = this.store();
@@ -1663,13 +1799,13 @@ fn apply_widened_plan<H: Numeric>(this: &Memory, #[comptime] plan: WidenedPlan) 
     )
 }
 
-/// Queries [`choose_widened_plan`] during kernel expansion.
+/// Queries [`choose_widened_plan`] during kernel expansion, for a buffer holding `H`.
 #[cube]
-fn widened_plan(
+fn widened_plan<H: Numeric>(
     this: &Memory,
     #[comptime] space: &Space,
-    #[comptime] elem_bytes: usize,
-) -> comptime_type!(Option<WidenedPlan>) {
+) -> comptime_type!(Result<WidenedPlan, WideningRefusal>) {
+    let elem_bytes = H::size().comptime();
     intrinsic!(|scope| choose_widened_plan(scope, this, space, elem_bytes))
 }
 
@@ -1677,13 +1813,25 @@ fn widened_plan(
 /// layout allow, returning `this` unchanged when widening does not apply.
 #[cube]
 pub fn widened<H: Numeric>(this: &Memory, #[comptime] space: &Space) -> Memory {
-    let elem_bytes = H::size().comptime();
-    let plan = widened_plan(this, space, elem_bytes);
-    if comptime!(plan.is_some()) {
+    let plan = widened_plan::<H>(this, space);
+    if comptime!(plan.is_ok()) {
         apply_widened_plan::<H>(this, comptime!(plan.unwrap()))
     } else {
         this.clone()
     }
+}
+
+/// What [`widened`] makes of `this`: the vector size it re-views `this` at, or the first condition
+/// that refuses a wider one.
+#[cube]
+pub fn widening<H: Numeric>(this: &Memory, #[comptime] space: &Space) -> comptime_type!(Widening) {
+    let plan = widened_plan::<H>(this, space);
+    comptime!(match plan {
+        Ok(plan) => Widening::Wider {
+            vector_size: plan.width_values,
+        },
+        Err(refusal) => Widening::Refused(refusal),
+    })
 }
 
 #[cube]
@@ -2581,7 +2729,10 @@ mod tests {
         let projection = Projection::direct(&[A, B]);
         let mut window = plain_widened_window(&projection);
         window.has_boundaries = true;
-        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Bounded)
+        );
     }
 
     #[test]
@@ -2590,7 +2741,10 @@ mod tests {
         let projection = Projection::direct(&[A, B]);
         let mut window = plain_widened_window(&projection);
         window.address = AddressSpace::Global;
-        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::NotShared)
+        );
     }
 
     #[test]
@@ -2605,7 +2759,10 @@ mod tests {
         )
         .expect("8x64 of 16B lines should swizzle");
         window.rows = RowArrangement::Swizzled(swizzle);
-        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::NoDividingWidth)
+        );
     }
 
     #[test]
@@ -2618,6 +2775,9 @@ mod tests {
         window.inner_extent_lines = Some(8);
         window.inner_bound_lines = Some(8);
         window.outer_strides_lines = SmallVec::from_slice(&[Some(8)]);
-        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::NoDividingWidth)
+        );
     }
 }

@@ -49,6 +49,7 @@ use crate::tile::base::Tile;
 use crate::tile::index;
 use crate::tile::index::IndexTable;
 use crate::tile::kind::memory::access;
+use crate::tile::kind::memory::access::Widening;
 use crate::tile::kind::memory::codebook::{Codebook, CodebookExpand};
 use crate::tile::kind::memory::global;
 use crate::tile::kind::memory::global::GlobalOperand;
@@ -780,6 +781,16 @@ impl Memory {
     ///   cells, leaving `self` unchanged when widening does not apply.
     pub fn widened<H: Numeric>(&self, #[comptime] space: &Space) -> Memory {
         access::widened::<H>(self, space)
+    }
+
+    /// What [`widened`](Memory::widened) makes of this window: the vector size it re-views the
+    /// window at, or the first condition that refuses a wider one.
+    ///
+    /// # Assumptions
+    ///
+    /// - `H` is the element this memory's buffer holds, and `space` is this tile's logical Space.
+    pub fn widening<H: Numeric>(&self, #[comptime] space: &Space) -> comptime_type!(Widening) {
+        access::widening::<H>(self, space)
     }
 
     /// The memory tile a launched operand becomes, its top window boxed over the physical axes.

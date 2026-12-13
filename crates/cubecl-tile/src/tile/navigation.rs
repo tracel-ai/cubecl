@@ -16,6 +16,7 @@ use crate::space::walk::base::Walk;
 use crate::tile::base::Tile;
 use crate::tile::factor::Factor;
 use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::access::{Widening, WideningRefusal};
 use crate::tile::kind::plane::base::PlaneTile;
 use crate::tile::kind::plane::matrix_grid::MatrixGrid;
 
@@ -116,6 +117,30 @@ fn widened_unscaled(this: &Tile) -> Tile {
         | TileKind::Lines(_)
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_) => this.clone(),
+    }
+}
+
+/// [`Tile::widening`]: what [`widened_parts`] makes of `this`.
+#[cube]
+pub fn widening_parts(this: &Tile) -> comptime_type!(Widening) {
+    if comptime!(this.carried_scales().scaled()) {
+        comptime!(Widening::Refused(WideningRefusal::Scaled))
+    } else {
+        widening_unscaled(this)
+    }
+}
+
+/// What [`widened_unscaled`] makes of an unscaled tile.
+#[cube]
+fn widening_unscaled(this: &Tile) -> comptime_type!(Widening) {
+    let define!(H) = this.element();
+    match &this.kind() {
+        TileKind::Memory(g) => g.widening::<H>(&this.placement().space),
+        TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_) => comptime!(Widening::Refused(WideningRefusal::NotMemory)),
     }
 }
 

@@ -68,6 +68,7 @@ use crate::tile::index::IndexTable;
 use crate::tile::init;
 use crate::tile::kind::base::{TileKind, TileKindExpand};
 use crate::tile::kind::memory::access;
+use crate::tile::kind::memory::access::Widening;
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
 use crate::tile::kind::memory::view::decoded;
@@ -571,11 +572,27 @@ impl Tile {
     ///
     /// - The result has the same Space, placement, element, and scales as `self`, aliasing the
     ///   same values at a vector width greater than or equal to `self`'s.
-    /// - Leaves `self` unchanged at its current vector width when the device lacks memory
-    ///   reinterpretation or the tile's kind, scales, alignment, or layout admit no wider load.
+    /// - Leaves `self` unchanged at its current vector width exactly when
+    ///   [`widening`](Self::widening) is [`Widening::Refused`], which names why.
     /// - Allocates, copies, and synchronizes nothing.
     pub fn widened(&self) -> Tile {
         navigation::widened_parts(self)
+    }
+
+    /// What [`widened`](Self::widened) makes of this tile: the vector width it re-views the tile
+    /// at, or why it leaves the tile at its own.
+    ///
+    /// # Assumptions
+    ///
+    /// - None: any tile may be passed.
+    ///
+    /// # Guarantees
+    ///
+    /// - It is [`Widening::Wider`] with the vector size [`widened`](Self::widened) re-views this
+    ///   tile at exactly when `widened` widens it, and otherwise [`Widening::Refused`] with the
+    ///   first condition this tile fails.
+    pub fn widening(&self) -> comptime_type!(Widening) {
+        navigation::widening_parts(self)
     }
 
     /// Cuts `region` and returns the page table entry that window was cut with, loaded from the
