@@ -1198,7 +1198,7 @@ pub fn restricted<H: Numeric>(
             rows: &this.layout().rows,
             order: this.layout().order,
             paged: this.layout().paging.is_some(),
-            gathered: this.source_window().is_some() || this.index().is_some(),
+            reads_through_source: this.reads_through_source(),
             width: this.store().vector_size(),
             unpacked: this.store().packing().as_stored(),
             boundaries: &this.window().boundaries,
@@ -1280,8 +1280,9 @@ struct RestrictedWindow<'a> {
     rows: &'a RowArrangement,
     order: StageOrder,
     paged: bool,
-    /// Whether the window is a stage gathered by a stride or an offset, or reads an index table.
-    gathered: bool,
+    /// Whether the window reads through a gathered stage's source window or an index table
+    /// ([`MemoryExpand::reads_through_source`]).
+    reads_through_source: bool,
     /// Values a load.
     width: usize,
     /// Whether the buffer holds its values as they are served.
@@ -1312,7 +1313,10 @@ impl RestrictedAxes {
     /// Where the window is not one [`Memory::restricted`] serves, naming why.
     fn of(window: &RestrictedWindow<'_>, dimension: Dimension) -> RestrictedAxes {
         assert!(
-            window.coordinates.is_direct() && !window.paged && !window.gathered && window.unpacked,
+            window.coordinates.is_direct()
+                && !window.paged
+                && !window.reads_through_source
+                && window.unpacked,
             "Tile::restricted: a window gathered, indexed, paged or packed is not restricted; \
              restrict a window whose buffer each dimension addresses directly"
         );
@@ -1369,7 +1373,7 @@ struct WidenedWindow<'a> {
     pub rows: RowArrangement,
     pub order: StageOrder,
     pub paged: bool,
-    pub gathered_or_indexed: bool,
+    pub reads_through_source: bool,
     pub signed: bool,
     pub has_boundaries: bool,
     pub slice: Option<SliceGeometry>,
@@ -1466,7 +1470,7 @@ fn widening_eligible(window: &WidenedWindow<'_>) -> bool {
         && !window.layout_projection.is_tiled()
         && window.order == StageOrder::AsSource
         && !window.paged
-        && !window.gathered_or_indexed
+        && !window.reads_through_source
         && !window.signed
         && !window.has_boundaries;
     let valid_inner = window.old_width_values > 0
@@ -1572,7 +1576,7 @@ fn choose_widened_plan(
         rows: layout.rows,
         order: layout.order,
         paged: layout.paging.is_some(),
-        gathered_or_indexed: this.source_window().is_some() || this.index().is_some(),
+        reads_through_source: this.reads_through_source(),
         signed: window_ref.signed,
         has_boundaries: window_ref.boundaries.iter().any(Option::is_some),
         slice: store.slice_geometry(scope),
@@ -2192,7 +2196,7 @@ mod tests {
             rows,
             order: StageOrder::AsSource,
             paged: false,
-            gathered: false,
+            reads_through_source: false,
             width: 1,
             unpacked: true,
             boundaries,
@@ -2242,7 +2246,7 @@ mod tests {
     fn a_gathered_window_is_not_restricted() {
         let projection = Projection::direct(&[A, S, B]);
         let window = RestrictedWindow {
-            gathered: true,
+            reads_through_source: true,
             ..direct_window(&projection, &RowArrangement::InOrder, &[])
         };
         RestrictedAxes::of(&window, S);
@@ -2390,7 +2394,7 @@ mod tests {
             rows: RowArrangement::InOrder,
             order: StageOrder::AsSource,
             paged: false,
-            gathered_or_indexed: false,
+            reads_through_source: false,
             signed: false,
             has_boundaries: false,
             slice: Some(SliceGeometry {

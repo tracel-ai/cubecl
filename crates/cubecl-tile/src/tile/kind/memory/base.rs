@@ -164,6 +164,14 @@ impl SourceDecorations {
     }
 }
 
+impl SourceDecorationsExpand {
+    /// Whether the window these decorate reads through a gathered stage's source window or an
+    /// index table, readable as the kernel expands.
+    pub fn reads_through_source(&self) -> bool {
+        self.source_window.is_some() || self.index.is_some()
+    }
+}
+
 /// How a contraction into a memory window runs: the software matmul a unit's share is contracted
 /// by, and the semiring it sums under.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -383,6 +391,11 @@ impl Memory {
     /// The table that places this window; `None` for an operand read where its windows are cut.
     pub fn index(&self) -> &ComptimeOption<IndexTable> {
         &self.decorations.index
+    }
+
+    /// Whether this window reads through a gathered stage's source window or an index table.
+    pub fn reads_through_source(&self) -> comptime_type!(bool) {
+        intrinsic!(|_| self.reads_through_source())
     }
 
     /// State what the accumulation being lowered starts from.
@@ -1174,6 +1187,12 @@ impl MemoryExpand {
     /// The table that places this window, readable as the kernel expands.
     pub fn index(&self) -> &ComptimeOptionExpand<IndexTable> {
         &self.decorations.index
+    }
+
+    /// Whether this window reads through a gathered stage's source window or an index table,
+    /// readable as the kernel expands.
+    pub fn reads_through_source(&self) -> bool {
+        self.decorations.reads_through_source()
     }
 
     /// How the tile's dimensions address the buffer's physical ones, readable as the kernel
