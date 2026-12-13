@@ -264,14 +264,26 @@ pub fn log1p<T: Float, N: Size>(x: Vector<T, N>) -> Vector<T, N> {
 
 /// `exp(x) - 1` without losing precision for small `|x|`.
 ///
-/// For `|x| < 0.5` this uses the Taylor series `x + x^2/2! + ... + x^9/9!` in Horner form, whose
-/// truncation error there is below `0.5^9 / 10!` (about `5e-10`) relative to the result. Outside
-/// that range `exp(x)` is far enough from one that `exp(x) - 1` keeps full precision. The series
-/// doesn't rely on the rounding of `exp(x) - 1`, so compilers that fold `(a + 1) - 1` can't change
-/// the result. `0`, `-0`, `inf` (`inf`), `-inf` (`-1`) and `NaN` (`NaN`) are kept.
+/// For `|x| < 0.5` this uses the Taylor series `x + x^2/2! + ... + x^n/n!` in Horner form, whose
+/// truncation error there is below `0.5^n / (n + 1)!` relative to the result. `n` follows the
+/// precision of `T`: `9` (about `5e-10`) is enough for f32 and narrower types, while f64 takes
+/// `n = 15` (about `1.5e-18`, under its epsilon of `2.2e-16`). Outside that range `exp(x)` is far
+/// enough from one that `exp(x) - 1` keeps full precision. The series doesn't rely on the rounding
+/// of `exp(x) - 1`, so compilers that fold `(a + 1) - 1` can't change the result. `0`, `-0`, `inf`
+/// (`inf`), `-inf` (`-1`) and `NaN` (`NaN`) are kept.
 #[cube]
 pub fn expm1<T: Float, N: Size>(x: Vector<T, N>) -> Vector<T, N> {
     let mut p = Vector::new(T::new(1.0 / 362_880.0));
+    if T::size_bits().comptime() > 32 {
+        // Six more terms, from x^15/15! down to x^9/9!, keep f64 within a few ulp.
+        p = Vector::new(T::new(1.0 / 1_307_674_368_000.0));
+        p = p * x + Vector::new(T::new(1.0 / 87_178_291_200.0));
+        p = p * x + Vector::new(T::new(1.0 / 6_227_020_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 479_001_600.0));
+        p = p * x + Vector::new(T::new(1.0 / 39_916_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 3_628_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 362_880.0));
+    }
     p = p * x + Vector::new(T::new(1.0 / 40_320.0));
     p = p * x + Vector::new(T::new(1.0 / 5_040.0));
     p = p * x + Vector::new(T::new(1.0 / 720.0));

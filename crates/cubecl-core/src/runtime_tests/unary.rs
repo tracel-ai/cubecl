@@ -1226,6 +1226,77 @@ pub fn test_expm1_f32<R: Runtime>(client: Client) {
     }
 }
 
+#[cube(launch_unchecked)]
+fn expm1_f64_kernel(input: &[f64], output: &mut [f64]) {
+    if ABSOLUTE_POS < input.len() {
+        output[ABSOLUTE_POS] = input[ABSOLUTE_POS].exp_m1();
+    }
+}
+
+fn ordered_f64_bits(value: f64) -> i64 {
+    let bits = value.to_bits() as i64;
+    if bits < 0 { i64::MIN - bits } else { bits }
+}
+
+pub fn test_expm1_f64<R: Runtime>(client: Client) {
+    if !client
+        .properties()
+        .supports_type(cubecl_ir::ElemType::Float(cubecl_ir::FloatKind::F64))
+    {
+        return;
+    }
+    // The f32 series would leave f64 millions of ulp off near |x| = 0.5 (`expm1(-0.49)`); the
+    // longer f64 series keeps every magnitude within a few ulp.
+    let input = &[
+        1.0e-300f64,
+        -1.0e-17,
+        1.5e-5,
+        -1.3e-5,
+        3.0e-4,
+        -7.0e-4,
+        1.0e-2,
+        -3.0e-2,
+        0.25,
+        -0.4,
+        0.49,
+        -0.49,
+        0.4999,
+        -0.4999,
+        0.5,
+        -0.5,
+        0.75,
+        -0.9,
+        2.0,
+        -3.0,
+        10.0,
+        -20.0,
+        0.0,
+        -0.0,
+    ];
+    let output_handle = client.empty(core::mem::size_of_val(input));
+    let input_handle = client.create_from_slice(f64::as_bytes(input));
+
+    unsafe {
+        expm1_f64_kernel::launch_unchecked(
+            &client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(input.len() as u32),
+            BufferArg::from_raw_parts(input_handle, input.len()),
+            BufferArg::from_raw_parts(output_handle.clone(), input.len()),
+        )
+    };
+
+    let actual = client.read_one_unchecked(output_handle);
+    let actual = f64::from_bytes(&actual);
+    for (&x, &actual) in input.iter().zip(actual.iter()) {
+        assert!(
+            ordered_f64_bits(actual).abs_diff(ordered_f64_bits(x.exp_m1())) <= 4,
+            "expm1({x}): actual={actual}, expected={}",
+            x.exp_m1()
+        );
+    }
+}
+
 pub fn test_expm1_f32_edges<R: Runtime>(client: Client) {
     let input = &[
         0.0f32,
@@ -1474,6 +1545,12 @@ macro_rules! testgen_unary {
             fn test_expm1_f32() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::unary::test_expm1_f32::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_expm1_f64() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::unary::test_expm1_f64::<TestRuntime>(client);
             }
 
             #[$crate::runtime_tests::test_log::test]
