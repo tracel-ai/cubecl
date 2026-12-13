@@ -127,8 +127,8 @@ impl Batch {
 /// Installs a completion handler that drops `temporaries` and, on a failed
 /// command buffer, records the fault on the stream's sticky slot. The event
 /// the buffer signals is forced on failure so dependent waiters return
-/// promptly — and fail, because every wait checks the fault slot after its
-/// event lands.
+/// promptly — and fail, because [`MetalEvent::sync_host`] checks the fault slot
+/// after its event lands.
 fn install_completion_handler(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     temporaries: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
@@ -569,8 +569,9 @@ impl MetalStream {
 pub struct MetalEvent {
     shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub value: u64,
-    /// The stream's sticky fault slot, checked after every wait: a forced
-    /// event completes the wait, and this is what fails it.
+    /// The stream's sticky fault slot, checked after every wait but
+    /// [`wait_signaled`](Self::wait_signaled): a forced event completes the wait,
+    /// and this is what fails it.
     fault: Arc<Mutex<Option<String>>>,
 }
 

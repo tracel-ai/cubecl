@@ -169,10 +169,14 @@ mod tests {
 
         collector.collect_pinned(&mut tainter, &STREAM, &mut pinned);
 
-        assert!(pinned.is_empty(), "the collector takes what is pinned");
-        assert!(!observer.is_free(), "the stream's work is not done");
+        let taken = pinned.is_empty();
+        let released_early = observer.is_free();
+        // Opened before any assert: a panic joins the collector, which waits for the gate.
         gate.store(true, Ordering::Release);
         core::mem::drop(collector);
+
+        assert!(taken, "the collector takes what is pinned");
+        assert!(!released_early, "the stream's work is not done");
         assert!(observer.is_free(), "released once the wait is over");
     }
 }
