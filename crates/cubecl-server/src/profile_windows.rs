@@ -71,3 +71,35 @@ fn innermost<W>(windows: &mut HashMap<ProfilingToken, W>) -> Option<&mut W> {
         .max_by_key(|(token, _)| token.id)
         .map(|(_, window)| window)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_innermost_window_is_the_one_opened_last() {
+        let mut windows = OpenWindows::default();
+        windows.open("outer");
+        windows.open("inner");
+
+        assert_eq!(windows.innermost_mut(), Some(&mut "inner"));
+    }
+
+    #[test]
+    fn closing_the_innermost_window_makes_the_one_before_it_innermost() {
+        let mut windows = OpenWindows::default();
+        windows.open("outer");
+        let inner = windows.open("inner");
+
+        windows.close(inner);
+
+        assert_eq!(windows.innermost_mut(), Some(&mut "outer"));
+    }
+
+    #[test]
+    fn no_window_is_innermost_with_none_open() {
+        let mut windows = OpenWindows::<&str>::default();
+
+        assert_eq!(windows.innermost_mut(), None);
+    }
+}
