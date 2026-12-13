@@ -838,6 +838,30 @@ mod tests {
     use cubecl_runtime::TestRuntime;
 
     #[test]
+    fn a_team_of_one_holds_each_unit_alone() {
+        assert_eq!(
+            team_place::harness::<TestRuntime>(5, 1, 32),
+            TeamPlace {
+                team_unit: 5,
+                member: 0,
+                teams: 32,
+            }
+        );
+    }
+
+    #[test]
+    fn a_team_of_four_places_a_unit_by_its_quotient_and_remainder() {
+        assert_eq!(
+            team_place::harness::<TestRuntime>(13, 4, 32),
+            TeamPlace {
+                team_unit: 3,
+                member: 1,
+                teams: 8,
+            }
+        );
+    }
+
+    #[test]
     fn a_unit_calibrates_the_block_its_turn_reaches() {
         assert_eq!(
             calibrated_block::harness::<TestRuntime>(1, 4, 2, 10, 3, 4),
