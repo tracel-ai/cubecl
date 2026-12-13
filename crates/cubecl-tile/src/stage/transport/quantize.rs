@@ -409,7 +409,7 @@ pub struct TeamPlace {
 ///
 /// # Assumptions
 ///
-/// `team` is at least one and divides `width`.
+/// - `team` is at least one and divides `width`.
 #[cube(harness)]
 fn team_place(unit: u32, team: u32, width: u32) -> TeamPlace {
     TeamPlace {
