@@ -69,7 +69,7 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
         options: SchedulerMultiStreamOptions,
     ) -> Self {
         let creator = ScheduledStreamCreator::new(backend);
-        let pool = StreamPool::new(creator, options.max_stream_count, 0);
+        let pool = StreamPool::new(creator, options.max_stream_count);
         Self {
             tainter: PoolTainter::new(pool, logger),
             scheduler: Scheduler::new(options.strategy, options.max_task_count),

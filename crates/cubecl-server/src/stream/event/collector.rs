@@ -45,12 +45,11 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
 
     /// Release `pinned`, the memory of other streams the work just enqueued on `current` reads,
     /// once that work is done, leaving `pinned` empty: on a recording stream its capture holds
-    /// it for the graph's life, otherwise the release stream waits on `current`'s work and the
-    /// thread releases it once the release stream's event is reached.
+    /// it for the graph's life, otherwise the thread releases it.
     ///
     /// # Panics
     ///
-    /// When `current` or the release stream was not created: resolving creates both.
+    /// When `current` was not created: resolving creates it.
     pub fn collect_pinned(
         &self,
         tainter: &mut PoolTainter<EventStreamCreator<B>>,
@@ -60,8 +59,8 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
         if pinned.is_empty() {
             return;
         }
-        let pool = tainter.pool_mut();
-        let stream = pool
+        let stream = tainter
+            .pool_mut()
             .get_mut(current)
             .expect("the current stream should be created by resolving it")
             .stream_mut();
@@ -71,17 +70,9 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
         }
         let mut held = SharedMemoryBindings::default();
         held.append(pinned);
-        let consumed = B::flush(stream);
-        let release = pool
-            .special_mut(0)
-            .expect("the release stream should be created by resolving shared memory")
-            .stream_mut();
-        // Without the dependency, the release stream's event could be reached while the
-        // current stream still reads the pinned memory.
-        if let Err(err) = B::sync_device(release, consumed) {
-            return release_or_leak(held, &err);
-        }
-        let event = B::flush(release);
+        // Waited on by the host alone: a second device stream waiting on this one can slow every
+        // launch of a long recorded graph on HIP.
+        let event = B::flush(stream);
         self.collect(GcTask {
             pinned: held,
             event,
@@ -131,13 +122,13 @@ mod tests {
     use crate::server::Handle;
     use crate::stream::StreamPool;
     use crate::stream::test_harness::service;
-    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     const STREAM: StreamId = StreamId { value: 1 };
 
     fn tainter(backend: GatedStreamSyncer) -> PoolTainter<EventStreamCreator<GatedStreamSyncer>> {
-        let pool = StreamPool::new(EventStreamCreator::new(backend), MAX_STREAM_COUNT, 1);
+        let pool = StreamPool::new(EventStreamCreator::new(backend), MAX_STREAM_COUNT);
         PoolTainter::new(pool, Arc::new(ServerLogger::default()))
     }
 
@@ -154,27 +145,26 @@ mod tests {
         assert_eq!(tainter.parts().pool.streams().count(), 0);
     }
 
-    /// A release stream that cannot wait on the work releases the memory only once the device
-    /// can no longer read it: on a poisoned device, at once, without the collector's event.
     #[test]
-    fn a_failed_wait_releases_the_memory_of_a_poisoned_device_at_once() {
-        let closed = Arc::new(AtomicBool::new(false));
-        let mut backend = GatedStreamSyncer::new(closed);
+    fn pinned_memory_is_held_until_the_stream_event_without_a_device_wait() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut backend = GatedStreamSyncer::new(gate.clone());
+        // Fails every device wait, which would release the memory at once.
         backend.poisoned = true;
         let mut tainter = tainter(backend);
         tainter.pool_mut().get_or_create(&STREAM).unwrap();
-        tainter.pool_mut().get_or_create_special(0).unwrap();
         let handle = Handle::new(service(), STREAM, 10);
         let observer = handle.memory.clone();
         let mut pinned = SharedMemoryBindings::default();
         pinned.push(handle.binding().memory);
+        let collector = GarbageCollector::new();
 
-        GarbageCollector::new().collect_pinned(&mut tainter, &STREAM, &mut pinned);
+        collector.collect_pinned(&mut tainter, &STREAM, &mut pinned);
 
         assert!(pinned.is_empty(), "the collector takes what is pinned");
-        assert!(
-            observer.is_free(),
-            "released without waiting on the closed event"
-        );
+        assert!(!observer.is_free(), "the stream's work is not done");
+        gate.store(true, Ordering::Release);
+        core::mem::drop(collector);
+        assert!(observer.is_free(), "released once the work is done");
     }
 }

@@ -104,7 +104,6 @@ pub fn tainter() -> PoolTainter<EventStreamCreator<GatedStreamSyncer>> {
     let pool = StreamPool::new(
         EventStreamCreator::new(GatedStreamSyncer::open()),
         MAX_STREAM_COUNT,
-        1,
     );
     PoolTainter::new(pool, Arc::new(ServerLogger::default()))
 }
