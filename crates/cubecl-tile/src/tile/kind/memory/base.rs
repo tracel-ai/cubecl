@@ -1494,12 +1494,13 @@ impl Store {
                  address to move; restrict the buffer the call writes or reads instead"
             ),
         };
-        Store::new(
+        Store {
             backing,
-            comptime!(self.vector_size),
-            comptime!(self.packing),
-            comptime!(self.stored_tiles.clone()),
-        )
+            vector_size: comptime!(self.vector_size),
+            packing: comptime!(self.packing),
+            placed: comptime!(self.placed),
+            stored_tiles: comptime!(self.stored_tiles.clone()),
+        }
     }
 
     /// This store's buffer re-viewed at `W` values per line.
