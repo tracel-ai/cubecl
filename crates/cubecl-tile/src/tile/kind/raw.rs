@@ -445,23 +445,30 @@ fn zero_offset_source_ptr(
     op_dyn: &dyn cubecl::ir::pliron::op::Op,
 ) -> Option<cubecl::ir::pliron::value::Value> {
     use cubecl::ir::dialect::{
-        OperationPtrExt,
         general::{CopyOp, ReinterpretCastOp},
-        vector::{CompositeConstructOp, CompositeExtractOp},
+        vector::CompositeExtractOp,
     };
 
     op_dyn
         .downcast_ref::<ReinterpretCastOp>()
         .map(|cast| cast.input(ctx))
         .or_else(|| op_dyn.downcast_ref::<CopyOp>().map(|copy| copy.value(ctx)))
-        .or_else(|| {
-            let extract = op_dyn.downcast_ref::<CompositeExtractOp>()?;
-            let aggregate = extract
-                .composite(ctx)
-                .defining_op()
-                .filter(|def| def.as_op::<CompositeConstructOp>(ctx).is_some())?;
-            aggregate.operands(ctx).get(extract.index(ctx).0).copied()
-        })
+        .or_else(|| constructed_field(ctx, op_dyn.downcast_ref::<CompositeExtractOp>()?))
+}
+
+/// The field `extract` reads of an aggregate a `CompositeConstructOp` builds, or `None` where
+/// another operation builds the aggregate.
+fn constructed_field(
+    ctx: &cubecl::ir::pliron::context::Context,
+    extract: &cubecl::ir::dialect::vector::CompositeExtractOp,
+) -> Option<cubecl::ir::pliron::value::Value> {
+    use cubecl::ir::dialect::{OperationPtrExt, vector::CompositeConstructOp};
+
+    let aggregate = extract
+        .composite(ctx)
+        .defining_op()
+        .filter(|def| def.as_op::<CompositeConstructOp>(ctx).is_some())?;
+    aggregate.operands(ctx).get(extract.index(ctx).0).copied()
 }
 
 /// Evaluates an IR index/integer value to a constant `usize` across slice extracts and arithmetic.
@@ -470,10 +477,7 @@ fn eval_const_usize(
     value: cubecl::ir::pliron::value::Value,
 ) -> Option<usize> {
     use cubecl::ir::{
-        dialect::{
-            OperationPtrExt,
-            vector::{CompositeConstructOp, CompositeExtractOp},
-        },
+        dialect::vector::CompositeExtractOp,
         pliron::{builtin::ops::ConstantOp, operation::Operation},
     };
 
@@ -483,12 +487,7 @@ fn eval_const_usize(
         .downcast_ref::<ConstantOp>()
         .and_then(|c| constant_op_usize(ctx, c))
         .or_else(|| {
-            let extract = op_dyn.downcast_ref::<CompositeExtractOp>()?;
-            let aggregate = extract
-                .composite(ctx)
-                .defining_op()
-                .filter(|def| def.as_op::<CompositeConstructOp>(ctx).is_some())?;
-            let field = aggregate.operands(ctx).get(extract.index(ctx).0).copied()?;
+            let field = constructed_field(ctx, op_dyn.downcast_ref::<CompositeExtractOp>()?)?;
             eval_const_usize(ctx, field)
         })
         .or_else(|| eval_binary_usize(ctx, op, &*op_dyn))
