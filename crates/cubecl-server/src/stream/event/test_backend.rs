@@ -15,7 +15,7 @@ pub const MAX_STREAM_COUNT: u8 = 4;
 pub struct GatedStreamSyncer {
     pub gate: Arc<AtomicBool>,
     pub captures: DeviceCaptures,
-    /// Whether a stream's wait on another's event fails, as on a poisoned device.
+    /// Whether every wait on an event fails, as on a poisoned device.
     pub poisoned: bool,
 }
 
@@ -45,6 +45,7 @@ pub struct GatedStream {
 #[derive(Debug)]
 pub struct GatedEvent {
     gate: Arc<AtomicBool>,
+    poisoned: bool,
 }
 
 impl Tainter for GatedStream {
@@ -73,21 +74,19 @@ impl EventStreamSyncer for GatedStreamSyncer {
     fn flush(stream: &mut Self::Stream) -> Self::Event {
         GatedEvent {
             gate: stream.gate.clone(),
+            poisoned: stream.poisoned,
         }
     }
 
     fn sync_device(stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
-        match stream.poisoned {
-            true => Err(crate::driver::DevicePoison::new("the test device").into()),
-            false => Ok(()),
-        }
+        ensure_healthy(stream.poisoned)
     }
 
     fn sync_host(event: Self::Event) -> Result<(), ServerError> {
         while !event.gate.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        Ok(())
+        ensure_healthy(event.poisoned)
     }
 
     fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
@@ -96,6 +95,13 @@ impl EventStreamSyncer for GatedStreamSyncer {
 
     fn handle_cursor(_stream: &Self::Stream, _handle: &BufferBinding) -> u64 {
         0
+    }
+}
+
+fn ensure_healthy(poisoned: bool) -> Result<(), ServerError> {
+    match poisoned {
+        true => Err(crate::driver::DevicePoison::new("the test device").into()),
+        false => Ok(()),
     }
 }
 

@@ -146,11 +146,19 @@ mod tests {
     }
 
     #[test]
-    fn pinned_memory_is_held_until_the_stream_event_without_a_device_wait() {
+    fn pinned_memory_is_held_until_the_stream_event() {
+        assert_held_until_the_gate_opens(false);
+    }
+
+    #[test]
+    fn a_poisoned_device_releases_the_memory_after_the_host_wait() {
+        assert_held_until_the_gate_opens(true);
+    }
+
+    fn assert_held_until_the_gate_opens(poisoned: bool) {
         let gate = Arc::new(AtomicBool::new(false));
         let mut backend = GatedStreamSyncer::new(gate.clone());
-        // Fails every device wait, which would release the memory at once.
-        backend.poisoned = true;
+        backend.poisoned = poisoned;
         let mut tainter = tainter(backend);
         tainter.pool_mut().get_or_create(&STREAM).unwrap();
         let handle = Handle::new(service(), STREAM, 10);
@@ -165,6 +173,6 @@ mod tests {
         assert!(!observer.is_free(), "the stream's work is not done");
         gate.store(true, Ordering::Release);
         core::mem::drop(collector);
-        assert!(observer.is_free(), "released once the work is done");
+        assert!(observer.is_free(), "released once the wait is over");
     }
 }
