@@ -1426,8 +1426,18 @@ pub enum WideningRefusal {
     /// The device offers no load of the tile's element wider than the tile's vector width: a limit
     /// of the device.
     AtWidestLoad,
-    /// No wider load the device offers divides, as the kernel expands, the window's logical
-    /// extent, slice, row arrangement, strides and window, at an alignment its slice holds.
+    /// Some value the widening rescales is not known as the kernel expands: the logical inner
+    /// extent, the slice, the window's start, the innermost shape, origin, extent or bound, or an
+    /// outer stride.
+    DynamicGeometry,
+    /// The slice holds another vector width than the tile's.
+    SliceWidthMismatch,
+    /// The stage swizzles its rows.
+    Swizzled,
+    /// No wider load the device offers fits the window: a width must be a power of two and a
+    /// multiple of the tile's vector width, divide the logical inner extent, find the slice aligned
+    /// to it and its lines divisible, divide the padded rows, the strides and the window, and leave
+    /// each rescaled value fitting in 32 bits.
     NoDividingWidth,
 }
 
@@ -1476,7 +1486,8 @@ struct WidenedPlan {
 impl WidenedPlan {
     /// Widest legal power-of-two widening plan for `window` under `properties`, or the first
     /// condition that refuses one: the device's features, then `window`'s kind, layout and
-    /// logical extent, then the widths the device offers.
+    /// logical extent, then whether the device offers a wider load, then the conditions that
+    /// refuse every width, then each wider width in turn.
     fn choose(
         window: &WidenedWindow<'_>,
         properties: Option<&cubecl::ir::DeviceProperties>,
@@ -1488,7 +1499,7 @@ impl WidenedPlan {
         if !(properties.features.alignment || properties.features.unaligned_io) {
             return Err(WideningRefusal::NoAlignedAccess);
         }
-        if let Some(refusal) = widening_refusal(window) {
+        if let Some(refusal) = widening_refusal(window, &WIDENING_CONDITIONS) {
             return Err(refusal);
         }
         let mut wider = properties
@@ -1497,6 +1508,9 @@ impl WidenedPlan {
             .peekable();
         if wider.peek().is_none() {
             return Err(WideningRefusal::AtWidestLoad);
+        }
+        if let Some(refusal) = widening_refusal(window, &EVERY_WIDTH_CONDITIONS) {
+            return Err(refusal);
         }
         wider
             .find_map(|width| Self::at_width(window, width))
@@ -1542,8 +1556,7 @@ impl WidenedPlan {
     }
 }
 
-/// A condition a window's kind, layout or logical extent meets to be widened, with the refusal its
-/// failure names.
+/// A condition a window meets to be widened, with the refusal its failure names.
 type WideningCondition = (fn(&WidenedWindow<'_>) -> bool, WideningRefusal);
 
 /// The conditions under which a window's kind, layout and logical extent admit widening to a larger
@@ -1608,10 +1621,46 @@ const WIDENING_CONDITIONS: [WideningCondition; 15] = [
     ),
 ];
 
-/// The refusal of the first of [`WIDENING_CONDITIONS`] that `window` fails, each tested only once
-/// every earlier one holds; `None` where every one holds.
-fn widening_refusal(window: &WidenedWindow<'_>) -> Option<WideningRefusal> {
-    WIDENING_CONDITIONS
+/// The conditions a window meets for any wider load to fit it, in the order they are tested: each
+/// one that fails refuses every width alike, so its refusal names a cause
+/// [`WideningRefusal::NoDividingWidth`] would otherwise hide.
+const EVERY_WIDTH_CONDITIONS: [WideningCondition; 3] = [
+    (rescaled_values_known, WideningRefusal::DynamicGeometry),
+    (
+        |window| {
+            window
+                .slice
+                .is_some_and(|slice| slice.vector_width_values == Some(window.old_width_values))
+        },
+        WideningRefusal::SliceWidthMismatch,
+    ),
+    (
+        |window| !matches!(window.rows, RowArrangement::Swizzled(_)),
+        WideningRefusal::Swizzled,
+    ),
+];
+
+/// Whether every value the widening rescales is known as `window`'s kernel expands: its logical
+/// inner extent, its slice, its start, its innermost shape, origin, extent and bound, and its outer
+/// strides.
+fn rescaled_values_known(window: &WidenedWindow<'_>) -> bool {
+    window.logical_inner_extent_values.is_some()
+        && window.slice.is_some()
+        && window.window_start_lines.is_some()
+        && window.inner_shape_lines.is_some()
+        && window.inner_origin_lines.is_some()
+        && window.inner_extent_lines.is_some()
+        && window.inner_bound_lines.is_some()
+        && window.outer_strides_lines.iter().all(Option::is_some)
+}
+
+/// The refusal of the first of `conditions` that `window` fails, each tested only once every
+/// earlier one holds; `None` where every one holds.
+fn widening_refusal(
+    window: &WidenedWindow<'_>,
+    conditions: &[WideningCondition],
+) -> Option<WideningRefusal> {
+    conditions
         .iter()
         .find(|(holds, _)| !holds(window))
         .map(|&(_, refusal)| refusal)
@@ -2848,7 +2897,7 @@ mod tests {
         window.rows = RowArrangement::Swizzled(swizzle);
         assert_eq!(
             WidenedPlan::choose(&window, Some(&device)),
-            Err(WideningRefusal::NoDividingWidth)
+            Err(WideningRefusal::Swizzled)
         );
     }
 
@@ -2862,6 +2911,34 @@ mod tests {
         window.inner_extent_lines = Some(8);
         window.inner_bound_lines = Some(8);
         window.outer_strides_lines = SmallVec::from_slice(&[Some(8)]);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::SliceWidthMismatch)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_window_start_unknown_at_expansion() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.window_start_lines = None;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::DynamicGeometry)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_inner_extent_no_wider_width_divides() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.logical_inner_extent_values = Some(3);
+        window.inner_shape_lines = Some(3);
+        window.inner_extent_lines = Some(3);
+        window.inner_bound_lines = Some(3);
+        window.outer_strides_lines = SmallVec::from_slice(&[Some(3)]);
         assert_eq!(
             WidenedPlan::choose(&window, Some(&device)),
             Err(WideningRefusal::NoDividingWidth)
