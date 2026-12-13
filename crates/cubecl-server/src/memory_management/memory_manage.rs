@@ -104,6 +104,35 @@ impl<Storage: StorageAllocator> MemoryManagement<Storage> {
         }
     }
 
+    /// A staging pool named `name`, over `storage`: memory a transfer passes through between the
+    /// host and the device.
+    ///
+    /// A staging pool serves transfers of every size in turn. Under the `Adaptive` layout,
+    /// periodic cleanup never releases an idle page, and a large transfer leaves the page size
+    /// grown whenever any page stays live across a cleanup, so every later small reservation
+    /// takes a page of the grown size. Exclusive pages size each page to its own bucket and
+    /// release idle pages periodically.
+    ///
+    /// # Guarantees
+    ///
+    /// - The pool is laid out on [`ExclusivePages`](MemoryConfiguration::ExclusivePages) and
+    ///   starts in the [`Auto`](MemoryAllocationMode::Auto) mode, whatever the runtime config asks
+    ///   for.
+    pub fn staging<S: Into<String>>(
+        storage: Storage,
+        properties: &MemoryDeviceProperties,
+        logger: Arc<ServerLogger>,
+        name: S,
+    ) -> Self {
+        Self::from_configuration(
+            storage,
+            properties,
+            MemoryConfiguration::ExclusivePages,
+            logger,
+            MemoryManagementOptions::new(name).mode(MemoryAllocationMode::Auto),
+        )
+    }
+
     /// Open or close an allocation window.
     ///
     /// Windows **nest**: a `Persistent` or `Dedicated` call opens one, an
