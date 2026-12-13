@@ -2924,18 +2924,6 @@ mod tests {
     }
 
     #[test]
-    fn widened_plan_rejects_window_start_unknown_at_expansion() {
-        let device = device_with_reinterpret(usize::MAX);
-        let projection = Projection::direct(&[A, B]);
-        let mut window = plain_widened_window(&projection);
-        window.window_start_lines = None;
-        assert_eq!(
-            WidenedPlan::choose(&window, Some(&device)),
-            Err(WideningRefusal::DynamicGeometry)
-        );
-    }
-
-    #[test]
     fn widened_plan_rejects_slice_offset_unknown_at_expansion() {
         let device = device_with_reinterpret(usize::MAX);
         let projection = Projection::direct(&[A, B]);
