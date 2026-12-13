@@ -41,7 +41,9 @@ mod tests {
     fn largest(exponent_bits: i32, mantissa_bits: i32) -> f64 {
         let bias = (1 << (exponent_bits - 1)) - 1;
         let top_exponent = (1 << exponent_bits) - 1 - bias;
-        (2.0 - f64::powi(2.0, -mantissa_bits)) * f64::powi(2.0, top_exponent)
+        // Integers, because miri gives `powi` a small random error.
+        let all_ones = (1u32 << (mantissa_bits + 1)) - 1;
+        f64::from(all_ones << top_exponent) / f64::from(1u32 << mantissa_bits)
     }
 
     #[test]
