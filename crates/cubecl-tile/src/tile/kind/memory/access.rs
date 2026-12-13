@@ -1426,9 +1426,9 @@ pub enum WideningRefusal {
     /// The device offers no load of the tile's element wider than the tile's vector width: a limit
     /// of the device.
     AtWidestLoad,
-    /// Some value the widening rescales is not known as the kernel expands: the logical inner
-    /// extent, the slice, the window's start, the innermost shape, origin, extent or bound, or an
-    /// outer stride.
+    /// Some value the widening tests or rescales is not known as the kernel expands: the logical
+    /// inner extent, the slice or its vector width, alignment, offset, length or array length, the
+    /// window's start, the innermost shape, origin, extent or bound, or an outer stride.
     DynamicGeometry,
     /// The slice holds another vector width than the tile's.
     SliceWidthMismatch,
@@ -1625,7 +1625,7 @@ const WIDENING_CONDITIONS: [WideningCondition; 15] = [
 /// one that fails refuses every width alike, so its refusal names a cause
 /// [`WideningRefusal::NoDividingWidth`] would otherwise hide.
 const EVERY_WIDTH_CONDITIONS: [WideningCondition; 3] = [
-    (rescaled_values_known, WideningRefusal::DynamicGeometry),
+    (geometry_known, WideningRefusal::DynamicGeometry),
     (
         |window| {
             window
@@ -1640,12 +1640,18 @@ const EVERY_WIDTH_CONDITIONS: [WideningCondition; 3] = [
     ),
 ];
 
-/// Whether every value the widening rescales is known as `window`'s kernel expands: its logical
-/// inner extent, its slice, its start, its innermost shape, origin, extent and bound, and its outer
-/// strides.
-fn rescaled_values_known(window: &WidenedWindow<'_>) -> bool {
+/// Whether every value the widening tests or rescales is known as `window`'s kernel expands: its
+/// logical inner extent, its slice and the slice's vector width, alignment, offset, length and
+/// array length, its start, its innermost shape, origin, extent and bound, and its outer strides.
+fn geometry_known(window: &WidenedWindow<'_>) -> bool {
     window.logical_inner_extent_values.is_some()
-        && window.slice.is_some()
+        && window.slice.is_some_and(|slice| {
+            slice.vector_width_values.is_some()
+                && slice.alignment_bytes.is_some()
+                && slice.offset_lines.is_some()
+                && slice.length_lines.is_some()
+                && slice.array_lines.is_some()
+        })
         && window.window_start_lines.is_some()
         && window.inner_shape_lines.is_some()
         && window.inner_origin_lines.is_some()
@@ -2923,6 +2929,24 @@ mod tests {
         let projection = Projection::direct(&[A, B]);
         let mut window = plain_widened_window(&projection);
         window.window_start_lines = None;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::DynamicGeometry)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_slice_offset_unknown_at_expansion() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.slice = Some(SliceGeometry {
+            offset_lines: None,
+            length_lines: Some(64),
+            array_lines: Some(64),
+            vector_width_values: Some(1),
+            alignment_bytes: Some(128),
+        });
         assert_eq!(
             WidenedPlan::choose(&window, Some(&device)),
             Err(WideningRefusal::DynamicGeometry)
