@@ -210,7 +210,6 @@ mod tests_spirv {
     cubecl_std::testgen_quantized_view!(f16);
     cubecl_core::testgen_profiling!();
 
-
     /// The GLSL.std.450 math that is not defined for f64 is emulated.
     mod f64_math {
         use super::*;
