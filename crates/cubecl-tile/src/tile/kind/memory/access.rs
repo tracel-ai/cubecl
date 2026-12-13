@@ -1642,7 +1642,7 @@ const WIDER_LOAD_CONDITIONS: [WideningCondition; 4] = [
         WideningRefusal::SliceWidthMismatch,
     ),
     (
-        |window| !matches!(window.rows, RowArrangement::Swizzled(_)),
+        |window| window.rows.swizzle().is_none(),
         WideningRefusal::Swizzled,
     ),
 ];
