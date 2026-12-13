@@ -134,6 +134,7 @@ mod tests {
         sin: &mut [Vector<f32, N>],
         cos: &mut [Vector<f32, N>],
         tanh: &mut [Vector<f32, N>],
+        exp2: &mut [Vector<f32, N>],
     ) {
         if ABSOLUTE_POS < input.len() {
             let x = input[ABSOLUTE_POS];
@@ -142,13 +143,14 @@ mod tests {
             sin[ABSOLUTE_POS] = x.sin();
             cos[ABSOLUTE_POS] = x.cos();
             tanh[ABSOLUTE_POS] = x.tanh();
+            exp2[ABSOLUTE_POS] = x.exp2();
         }
     }
 
-    /// `[exp, ln, sin, cos, tanh]` of `input`, at `width` lanes to a vector.
+    /// `[exp, ln, sin, cos, tanh, exp2]` of `input`, at `width` lanes to a vector.
     ///
     /// A width above one is what selects the polyfill over the target's own intrinsic.
-    fn transcendentals_of(input: &[f32], width: usize) -> [Vec<f32>; 5] {
+    fn transcendentals_of(input: &[f32], width: usize) -> [Vec<f32>; 6] {
         assert_eq!(
             input.len() % width,
             0,
@@ -160,7 +162,7 @@ mod tests {
         let client = TestRuntime::client(&Default::default());
         let n = input.len();
         let handle = client.create_from_slice(f32::as_bytes(input));
-        let out: Vec<_> = (0..5)
+        let out: Vec<_> = (0..6)
             .map(|_| client.empty(core::mem::size_of_val(input)))
             .collect();
 
@@ -176,6 +178,7 @@ mod tests {
                 BufferArg::from_raw_parts(out[2].clone(), n),
                 BufferArg::from_raw_parts(out[3].clone(), n),
                 BufferArg::from_raw_parts(out[4].clone(), n),
+                BufferArg::from_raw_parts(out[5].clone(), n),
             )
         }
 
@@ -188,6 +191,7 @@ mod tests {
             read(&out[2]),
             read(&out[3]),
             read(&out[4]),
+            read(&out[5]),
         ]
     }
 
@@ -259,14 +263,15 @@ mod tests {
         ];
 
         for width in [1, 2, 4, 8] {
-            let [exp, ln, _, _, tanh] = transcendentals_of(&magnitudes, width);
+            let [exp, ln, _, _, tanh, exp2] = transcendentals_of(&magnitudes, width);
             for (i, &x) in magnitudes.iter().enumerate() {
                 assert_matches_library("exp", x, exp[i], x.exp());
                 assert_matches_library("ln", x, ln[i], x.ln());
                 assert_matches_library("tanh", x, tanh[i], x.tanh());
+                assert_matches_library("exp2", x, exp2[i], x.exp2());
             }
 
-            let [_, _, sin, cos, _] = transcendentals_of(&finite_angles, width);
+            let [_, _, sin, cos, _, _] = transcendentals_of(&finite_angles, width);
             for (i, &x) in finite_angles.iter().enumerate() {
                 assert_matches_library("sin", x, sin[i], x.sin());
                 assert_matches_library("cos", x, cos[i], x.cos());
@@ -283,7 +288,7 @@ mod tests {
         let beyond = [2.0 * REDUCTION_LIMIT, -2.0 * REDUCTION_LIMIT, 1e7, 1e30];
 
         for width in [2, 4] {
-            let [_, _, sin, cos, _] = transcendentals_of(&beyond, width);
+            let [_, _, sin, cos, _, _] = transcendentals_of(&beyond, width);
             for (i, &x) in beyond.iter().enumerate() {
                 assert!(
                     sin[i].is_nan(),
@@ -298,7 +303,7 @@ mod tests {
             }
         }
 
-        let [_, _, sin, cos, _] = transcendentals_of(&beyond, 1);
+        let [_, _, sin, cos, _, _] = transcendentals_of(&beyond, 1);
         for (i, &x) in beyond.iter().enumerate() {
             assert!(sin[i].is_finite(), "scalar sin({x:e}) gave {:e}", sin[i]);
             assert!(cos[i].is_finite(), "scalar cos({x:e}) gave {:e}", cos[i]);
