@@ -557,7 +557,8 @@ impl Tile {
     /// `dimension` not in its Space, on a kind that is not memory, naming it, on a backing reached
     /// through a call, on scales, on an `index` past a static extent, and on a window or a
     /// `dimension` the third and fourth Assumptions exclude. A window [`widened`](Self::widened)
-    /// past one value a load is refused along its innermost dimension.
+    /// past one value a load is refused along its innermost dimension, which the third Assumption
+    /// excludes.
     pub fn restricted(&self, #[comptime] dimension: Dimension, #[comptime] index: usize) -> Tile {
         navigation::restricted_parts(self, dimension, index)
     }
@@ -577,7 +578,7 @@ impl Tile {
     ///   [`widening`](Self::widening) is [`Widening::Refused`], which names why.
     /// - Where it widens a tile of one value a load, a load of the result spans several values
     ///   along the innermost dimension, so [`restricted`](Self::restricted) along that dimension
-    ///   panics on the result though it served `self`. Whether it widens depends on the device.
+    ///   panics on the result though it served `self`.
     /// - Allocates, copies, and synchronizes nothing.
     pub fn widened(&self) -> Tile {
         navigation::widened_parts(self)
