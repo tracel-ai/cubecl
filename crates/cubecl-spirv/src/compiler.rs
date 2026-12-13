@@ -541,20 +541,18 @@ pub(crate) fn decorate_strict_float(ctx: &Context, from: Ptr<Operation>, to: Ptr
     let Some(decoratable) = op_cast::<dyn DecoratableOp>(&*to_op) else {
         return;
     };
-    if !ctx
+    if ctx
         .aux_ty::<WgpuCompilationOptions>()
         .vulkan
         .supports_fp_fast_math
     {
-        if is_float_arithmetic(ctx, from) {
-            set_decoration_no_contraction(decoratable, ctx);
-        }
-    } else {
         set_decoration_fp_fast_math_mode(
             decoratable,
             ctx,
             FPFastMathModeAttr::new(FPFastMathMode::NONE),
         );
+    } else if is_float_arithmetic(ctx, from) {
+        set_decoration_no_contraction(decoratable, ctx);
     }
 }
 

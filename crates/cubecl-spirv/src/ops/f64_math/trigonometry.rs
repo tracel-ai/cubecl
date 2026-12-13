@@ -261,7 +261,7 @@ fn reduce_quarter(x: f64) -> (f64, i32) {
 /// with `k = ex + 2`, cut into 52-bit parts. Rows past 645 carry an extra 2^64.
 #[cube]
 fn rempi_part(table: Array<u32>, ex: i32, #[comptime] part: u32) -> f64 {
-    let start = u32::cast_from(ex + 2) + comptime![part * 52];
+    let start = u32::cast_from(ex + 2) + part * 52;
     let high = bits_after(table, start) >> 12;
     let low = bits_after(table, start + 20);
     // Exact: the sum has 52 bits.
