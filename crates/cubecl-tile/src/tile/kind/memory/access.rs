@@ -1420,8 +1420,8 @@ pub enum WideningRefusal {
     WidthNotPowerOfTwo,
     /// The buffer's innermost stride is not one line, or is not known at expansion.
     InnerStrideNotOne,
-    /// The buffer's innermost axis does not hold exactly the Space's innermost extent, or either
-    /// is not known at expansion.
+    /// The buffer's innermost axis does not hold exactly the Space's innermost extent, or exactly
+    /// one of them is known at expansion.
     InnerExtentMismatch,
     /// The device offers no load of the tile's element wider than the tile's vector width: a limit
     /// of the device.
@@ -1811,6 +1811,10 @@ fn widened_plan<H: Numeric>(
 
 /// Re-views `this` at the widest vector width the scope's device properties, buffer alignment, and
 /// layout allow, returning `this` unchanged when widening does not apply.
+///
+/// # Assumptions
+///
+/// - `H` is the element `this`'s buffer holds, and `space` is its tile's logical Space.
 #[cube]
 pub fn widened<H: Numeric>(this: &Memory, #[comptime] space: &Space) -> Memory {
     let plan = widened_plan::<H>(this, space);
@@ -1823,6 +1827,10 @@ pub fn widened<H: Numeric>(this: &Memory, #[comptime] space: &Space) -> Memory {
 
 /// What [`widened`] makes of `this`: the vector size it re-views `this` at, or the first condition
 /// that refuses a wider one.
+///
+/// # Assumptions
+///
+/// - `H` is the element `this`'s buffer holds, and `space` is its tile's logical Space.
 #[cube]
 pub fn widening<H: Numeric>(this: &Memory, #[comptime] space: &Space) -> comptime_type!(Widening) {
     let plan = widened_plan::<H>(this, space);
