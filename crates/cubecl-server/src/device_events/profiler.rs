@@ -234,8 +234,8 @@ impl<A: EventApi> EventProfiler<A> {
     ///
     /// # Errors
     ///
-    /// [`ProfileError::NotRegistered`] for a token this profiler never issued
-    /// or has already closed, the error registered against the window by
+    /// [`ProfileError::NotRegistered`] for a token under which no window is
+    /// open, the error registered against the window by
     /// [`failure`](Self::failure) when device work failed inside it, and
     /// [`ProfileError::Server`] when the closing event cannot be recorded.
     /// There is nothing to measure in any of those cases and the window is
