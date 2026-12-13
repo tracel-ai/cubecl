@@ -1373,6 +1373,7 @@ pub enum Widening {
 /// Why [`Tile::widened`](crate::Tile::widened) leaves a tile at its vector width: the first
 /// condition it tests that the tile fails, the variants in the order it tests them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WideningRefusal {
     /// The tile carries scales.
     Scaled,
