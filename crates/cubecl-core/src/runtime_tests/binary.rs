@@ -438,6 +438,42 @@ test_powi_impl!(
 );
 
 #[cube(launch_unchecked)]
+fn test_ldexp_kernel<F: Float, N: Size>(
+    lhs: &[Vector<F, N>],
+    rhs: &[Vector<i32, N>],
+    output: &mut [Vector<F, N>],
+) {
+    if ABSOLUTE_POS < rhs.len() {
+        output[ABSOLUTE_POS] = Ldexp::ldexp(lhs[ABSOLUTE_POS], rhs[ABSOLUTE_POS]);
+    }
+}
+
+pub fn test_ldexp<R: Runtime, F: Float + num_traits::Float + CubeElement + Display>(
+    client: Client,
+) {
+    let tiny = <F as num_traits::Float>::min_positive_value();
+    let tiny_exp = num_traits::cast::<F, i32>(-<F as num_traits::Float>::log2(tiny)).unwrap();
+    let lhs = [F::new(1.5), F::new(-3.), F::new(0.75), tiny];
+    let rhs = [3, -2, 0, tiny_exp];
+    let expected = [F::new(12.), F::new(-0.75), F::new(0.75), F::new(1.)];
+    for lanes in [1, 2, 4] {
+        let output = client.empty(size_of_val(&expected));
+        unsafe {
+            test_ldexp_kernel::launch_unchecked::<F>(
+                &client,
+                CubeCount::new_single(),
+                CubeDim::new_1d((lhs.len() / lanes) as u32),
+                lanes,
+                BufferArg::from_raw_parts(client.create_from_slice(F::as_bytes(&lhs)), lhs.len()),
+                BufferArg::from_raw_parts(client.create_from_slice(i32::as_bytes(&rhs)), rhs.len()),
+                BufferArg::from_raw_parts(output.clone(), expected.len()),
+            );
+        }
+        assert_equals_exact::<F>(&client, output, &expected);
+    }
+}
+
+#[cube(launch_unchecked)]
 fn test_powi_square_kernel<F: Float, N: Size>(
     input: &[Vector<F, N>],
     exponents: &[Vector<i32, N>],
@@ -1329,6 +1365,7 @@ macro_rules! testgen_binary {
             add_test!(test_powi_square);
             add_test!(test_powi_exponents);
             add_test!(test_powi_constants);
+            add_test!(test_ldexp);
             add_test!(test_max);
             add_test!(test_min);
             add_test!(test_atan2);

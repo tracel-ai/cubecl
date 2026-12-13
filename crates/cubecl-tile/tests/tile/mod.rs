@@ -61,6 +61,7 @@ mod top_values;
 mod vector_tile;
 mod wgmma;
 mod wide_window;
+mod widened;
 mod written_operands;
 
 use cubecl::prelude::*;

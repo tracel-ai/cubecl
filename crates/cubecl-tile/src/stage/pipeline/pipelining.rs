@@ -39,7 +39,8 @@ pub struct Pipelining {
 ///   than its instruction whose factors are plain, unscaled windows in shared memory; for a grid
 ///   of manual-mma fragments, whose cells then each load their own fragments at that cell; and
 ///   for a walk of the contraction a level below the accumulator, whose steps are then each
-///   closed by its [`boundary`](FragmentLoads::boundary). Anywhere else it compiles what [`Whole`](FragmentLoads::Whole) does.
+///   closed by the fragment pipeline boundary. Anywhere else it compiles what
+///   [`Whole`](FragmentLoads::Whole) does.
 /// - `Ahead { steps_ahead }` past the contraction's last step loads as the last step does: a
 ///   contraction `s` steps deep compiles the same for every `steps_ahead` of `s - 1` or more.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -48,8 +49,9 @@ pub enum FragmentLoads {
     /// schedules them freely, and a unit holds them all at once.
     Whole,
     /// Each step's fragments `steps_ahead` steps before its instruction, every step's
-    /// instruction between two marks of its [`boundary`](FragmentLoads::boundary) so each load stays where it was issued: a
-    /// unit holds at most `steps_ahead + 1` steps of each factor.
+    /// instruction between two marks of the fragment pipeline boundary so each load stays where it
+    /// was issued: a unit holds at most `steps_ahead + 1` steps of each factor (`steps_ahead = 0`
+    /// streams one step at a time rather than holding the whole contraction).
     Ahead {
         /// The steps whose fragments load while one is contracted.
         steps_ahead: usize,
@@ -57,7 +59,7 @@ pub enum FragmentLoads {
 }
 
 /// The boundary between two steps of a pipeline through registers, made by the setting that
-/// pipelines them ([`FragmentLoads::boundary`], [`RingShape::boundary`](crate::RingShape::boundary)).
+/// pipelines them ([`Pipelining::boundary`], [`FragmentLoads::boundary`]).
 ///
 /// A pipeline through registers issues a later step's loads, marks the boundary, computes the
 /// current step and marks it again: the loads stay ahead of the compute that hides their latency,
@@ -73,13 +75,6 @@ pub enum FragmentLoads {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct PipelineBoundary {
     pipelined: bool,
-}
-
-impl PipelineBoundary {
-    /// The boundary of a setting that pipelines nothing.
-    pub(crate) const UNPIPELINED: Self = Self { pipelined: false };
-    /// The boundary between the steps of a pipeline.
-    pub(crate) const BETWEEN_STEPS: Self = Self { pipelined: true };
 }
 
 // Written by hand: a comptime-only type has no `{Name}Expand` for `#[cube]` to target. A kernel
@@ -98,11 +93,18 @@ impl PipelineBoundary {
     }
 }
 
+impl PipelineBoundary {
+    /// The boundary of a setting that pipelines nothing.
+    pub(crate) const UNPIPELINED: Self = Self { pipelined: false };
+    /// The boundary between the steps of a pipeline.
+    pub(crate) const BETWEEN_STEPS: Self = Self { pipelined: true };
+}
+
 comptime_only!(PipelineBoundary);
 
 impl FragmentLoads {
     /// The boundary between this schedule's steps: marked only where fragments load ahead.
-    pub fn boundary(self) -> PipelineBoundary {
+    pub(crate) fn boundary(self) -> PipelineBoundary {
         match self {
             FragmentLoads::Whole => PipelineBoundary::UNPIPELINED,
             FragmentLoads::Ahead { .. } => PipelineBoundary::BETWEEN_STEPS,
@@ -131,6 +133,17 @@ impl Pipelining {
     /// The stages in flight at once, as a count.
     pub fn stage_count(self) -> usize {
         self.in_flight_stage_count.get()
+    }
+}
+
+impl Pipelining {
+    /// The boundary between this schedule's stages: marked only where more than one stage is in
+    /// flight.
+    pub(crate) fn boundary(self) -> PipelineBoundary {
+        match self.stage_count() {
+            1 => PipelineBoundary::UNPIPELINED,
+            _ => PipelineBoundary::BETWEEN_STEPS,
+        }
     }
 
     const fn of(count: usize) -> Self {
@@ -193,5 +206,37 @@ mod tests {
     #[test]
     fn the_default_is_one_stage() {
         assert_eq!(Pipelining::default().stage_count(), 1);
+    }
+
+    /// A single stage in flight pipelines nothing; past one, stages are bounded between steps.
+    #[test]
+    fn pipelining_boundary_is_unpipelined_only_for_one_stage() {
+        assert_eq!(Pipelining::SINGLE.boundary(), PipelineBoundary::UNPIPELINED);
+        assert_eq!(
+            Pipelining::DOUBLE.boundary(),
+            PipelineBoundary::BETWEEN_STEPS
+        );
+        assert_eq!(
+            Pipelining::TRIPLE.boundary(),
+            PipelineBoundary::BETWEEN_STEPS
+        );
+        assert_eq!(Pipelining::QUAD.boundary(), PipelineBoundary::BETWEEN_STEPS);
+    }
+
+    /// Whole fragment loads pipeline nothing; ahead loads mark boundaries between steps.
+    #[test]
+    fn fragment_loads_boundary_marks_only_ahead() {
+        assert_eq!(
+            FragmentLoads::Whole.boundary(),
+            PipelineBoundary::UNPIPELINED
+        );
+        assert_eq!(
+            FragmentLoads::Ahead { steps_ahead: 0 }.boundary(),
+            PipelineBoundary::BETWEEN_STEPS
+        );
+        assert_eq!(
+            FragmentLoads::Ahead { steps_ahead: 1 }.boundary(),
+            PipelineBoundary::BETWEEN_STEPS
+        );
     }
 }

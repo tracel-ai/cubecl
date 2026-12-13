@@ -191,9 +191,9 @@ fn load_plain_steps<T: Numeric, N: Size>(
 ) {
     let (depth, k) = comptime!(depths);
     let per_step = def.vectors_per_lane(ident);
+    let mut step = Array::<Vector<T, N>>::new(per_step);
     #[unroll]
     for s in 0..k / depth {
-        let mut step = Array::<Vector<T, N>>::new(per_step);
         let window = comptime!(FragmentWindow {
             ident,
             layout,

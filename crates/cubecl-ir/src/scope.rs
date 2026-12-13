@@ -1284,4 +1284,17 @@ mod tests {
         pliron::operation::verify_operation(scope.state().entry_func.get_operation(), scope.ctx())
             .expect("inner lazy flag declaration should dominate store after predication");
     }
+
+    #[test]
+    fn a_kernel_ref_drops_with_its_root_scope() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let value = alloc::rc::Rc::new(());
+        let scope = Scope::root(settings);
+        scope.create_kernel_ref(value.clone());
+
+        drop(scope);
+
+        assert_eq!(alloc::rc::Rc::strong_count(&value), 1);
+    }
 }

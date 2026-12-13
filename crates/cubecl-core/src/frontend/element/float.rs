@@ -42,6 +42,7 @@ pub trait Float:
     + ScalarArcTan2
     + ScalarPowf
     + Powi<i32>
+    + Ldexp<i32>
     + ScalarHypot
     + ScalarRhypot
     + ScalarSqrt

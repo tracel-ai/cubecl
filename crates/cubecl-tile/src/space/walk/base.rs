@@ -629,15 +629,24 @@ impl Iterable for WalkExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
         match self.expansion() {
             WalkExpansion::Bounded { sure, most } => self.expand_bounded(scope, body, sure, most),
-            WalkExpansion::Strided => self.expand_strided(scope, body),
-            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll),
+            WalkExpansion::Strided => self.expand_strided(scope, body, likely_uniform),
+            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll, likely_uniform),
         }
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.expand_steps(scope, body, true)
+        self.expand_steps(scope, body, true, false)
     }
 
     /// The region count when it is a constant, so a single region needs no loop.
@@ -813,16 +822,22 @@ impl WalkExpand {
         step: NativeExpand<usize>,
     ) {
         let taken = self.__expand_takes_step_method(scope, step);
-        if_expand(scope, taken, |scope| {
+        if_expand(scope, taken, false, |scope| {
             body(scope, self.__expand_region_method(scope, step))
         });
     }
 
     /// `body` over the regions of a walk whose units take its one dimension in turns, as a
     /// stride from the unit's place.
-    fn expand_strided(&self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+    fn expand_strided(
+        &self,
+        scope: &Scope,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+        likely_uniform: bool,
+    ) {
         let (first, lines, units) = self.__expand_stride_method(scope);
-        range_stepped::expand(scope, first, lines, units).expand(scope, &mut |scope, tile| {
+        let tiles = range_stepped::expand(scope, first, lines, units);
+        tiles.expand_with_likely_uniform(scope, likely_uniform, &mut |scope, tile| {
             body(scope, self.__expand_region_at_tile_method(scope, tile))
         });
     }
@@ -833,6 +848,7 @@ impl WalkExpand {
         scope: &Scope,
         body: &mut dyn FnMut(&Scope, RegionExpand),
         unroll: bool,
+        likely_uniform: bool,
     ) {
         let start = 0usize.into_expand(scope);
         let total = self.__expand_total_method(scope);
@@ -841,7 +857,7 @@ impl WalkExpand {
         if unroll {
             range.expand_unroll(scope, &mut each)
         } else {
-            range.expand(scope, &mut each)
+            range.expand_with_likely_uniform(scope, likely_uniform, &mut each)
         }
     }
 }
