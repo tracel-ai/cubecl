@@ -453,8 +453,8 @@ fn zero_offset_source_ptr(
         .or_else(|| constructed_field(ctx, op_dyn))
 }
 
-/// The field `op_dyn`, a `CompositeExtractOp`, reads of an aggregate a `CompositeConstructOp`
-/// builds; `None` where `op_dyn` is another operation, or another operation builds the aggregate.
+/// The value `op_dyn` reads as a field of an aggregate; `None` unless `op_dyn` is a
+/// `CompositeExtractOp` reading an existing field of an aggregate a `CompositeConstructOp` builds.
 fn constructed_field(
     ctx: &cubecl::ir::pliron::context::Context,
     op_dyn: &dyn cubecl::ir::pliron::op::Op,
