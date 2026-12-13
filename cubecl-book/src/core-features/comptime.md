@@ -30,6 +30,24 @@ fn sum<F: Float>(input: &[F], output: &mut [F], #[comptime] end: Option<u32>) {
 Note that if you provide a variable `end` that can't be determined at compile time, a panic will
 arise when trying to execute that kernel.
 
+## Hinting at Uniform Control Flow
+
+At a divergent branch, the optimizer may hoist work out of the branches so it runs once for every
+unit instead of once on each path. When each branch reads different memory, such as one input out of
+many, that turns one read into a read per branch. Use `#[likely_uniform]` when units in a plane
+are likely to take the same path. The optimizer treats that branch as uniform for speculative
+code motion, so it does not speculate across the branch. The hint does not require the condition
+to be uniform for correctness. It also applies to `for`, `while`, and `loop` conditions and has no
+effect on an unrolled loop.
+
+```rust
+#[cube]
+fn select<F: Float>(lhs: &Tensor<F>, rhs: &Tensor<F>, pos: usize, take_lhs: bool) -> F {
+    #[likely_uniform]
+    if take_lhs { lhs[pos % lhs.len()] } else { rhs[pos % rhs.len()] }
+}
+```
+
 ## Feature Specialization
 
 You could also achieve the sum using plane operations. We will write a kernel that uses that
