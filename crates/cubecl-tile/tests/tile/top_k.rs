@@ -3,6 +3,7 @@
 //! identity. By a unit inserting values one at a time, two halves reduced apart and combined, a
 //! plane's units at once and groups of four units, on two-lane vectors whose lanes reduce apart.
 
+use crate::support::skip_unless_plane_holds;
 use cubecl::prelude::*;
 use cubecl_tile::space::UnitShare;
 use cubecl_tile::{Carrier, Monoid, TopK};
@@ -25,10 +26,10 @@ fn write(at: usize, best: Best, values: &mut [f32], indices: &mut [u32]) {
     #[unroll]
     for j in 0..3usize {
         let slot = (at * 3 + j) * 2;
-        values[slot] = best.values[j].extract(0usize);
-        values[slot + 1] = best.values[j].extract(1usize);
-        indices[slot] = best.indices[j].extract(0usize);
-        indices[slot + 1] = best.indices[j].extract(1usize);
+        values[slot] = best.value(j).extract(0usize);
+        values[slot + 1] = best.value(j).extract(1usize);
+        indices[slot] = best.index(j).extract(0usize);
+        indices[slot + 1] = best.index(j).extract(1usize);
     }
 }
 
@@ -93,10 +94,10 @@ fn long_lists(input: &[f32], values: &mut [f32], indices: &mut [u32], #[comptime
     let plane = UnitShare::Plane.reduce::<Long>(own, monoid);
     if unit == 0 {
         for j in 0..LONG {
-            values[j] = own.values[j].extract(0usize);
-            indices[j] = own.indices[j].extract(0usize);
-            values[LONG + j] = plane.values[j].extract(0usize);
-            indices[LONG + j] = plane.indices[j].extract(0usize);
+            values[j] = own.value(j).extract(0usize);
+            indices[j] = own.index(j).extract(0usize);
+            values[LONG + j] = plane.value(j).extract(0usize);
+            indices[LONG + j] = plane.index(j).extract(0usize);
         }
     }
 }
@@ -237,10 +238,10 @@ fn inserts_and_a_combine_keep_the_k_best() {
 #[test]
 fn a_plane_and_its_groups_keep_the_k_best() {
     let client = cubecl::test_device().client();
-    let units = client.properties().hardware.plane_size_max as usize;
-    if units < 4 {
+    if skip_unless_plane_holds(&client, 4) {
         return;
     }
+    let units = client.properties().hardware.plane_size_max as usize;
     for (share, group) in [
         (UnitShare::Plane, units),
         (UnitShare::Group { unit_bits: 0b11 }, 4),

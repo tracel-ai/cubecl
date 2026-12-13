@@ -42,6 +42,7 @@ pub trait Float:
     + ScalarArcTan2
     + ScalarPowf
     + Powi<i32>
+    + Ldexp<i32>
     + ScalarHypot
     + ScalarRhypot
     + ScalarSqrt
@@ -180,8 +181,11 @@ macro_rules! impl_float {
 
         impl NativeAssign for $primitive {}
 
-        impl IntoMut for $primitive {
-            fn into_mut(self, _scope: &Scope) -> Self {
+        impl PlaceExpand for $primitive {
+            fn create_mut_place(self, _scope: &Scope) -> Self {
+                self
+            }
+            fn read_place(self, _scope: &Scope) -> Self {
                 self
             }
         }

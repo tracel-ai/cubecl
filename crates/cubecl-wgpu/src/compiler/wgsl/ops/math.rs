@@ -142,6 +142,10 @@ wgsl_op_with_out!(FmaOp; |op, ctx| {
     format!("fma({a}, {b}, {c})",)
 });
 
+wgsl_op_with_out!(LdexpOp; |op, ctx| {
+    format!("ldexp({}, {})", op.lhs(ctx).name(ctx), op.rhs(ctx).name(ctx))
+});
+
 wgsl_op_with_out!(SimplePowOp; |op, ctx| {
     format!("pow({}, {})", op.base(ctx).name(ctx), op.exp(ctx).name(ctx))
 });

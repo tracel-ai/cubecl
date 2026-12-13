@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cubecl_core::server::LaunchError;
+use cubecl_core::server::{KernelArguments, KernelResource, LaunchError};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::{PlironCompiler, PlironOptions};
 #[cfg(compilation_cache)]
@@ -13,6 +13,7 @@ use cubecl_server::compiler::{
 };
 use cubecl_server::kernel::{CompiledKernel, CubeKernel};
 use cubecl_server::logging::ServerLogger;
+use cubecl_server::storage::BytesStorage;
 
 use crate::CpuCompiler;
 #[cfg(compilation_cache)]
@@ -25,6 +26,35 @@ use crate::compute::cpu_kernel::CpuCompiledKernel;
 /// that, so a kernel is compiled once per alignment its launches guarantee.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BufferAlignment(pub u32);
+
+impl BufferAlignment {
+    /// The alignment every buffer `arguments` binds starts on: the storage's own, weakened to
+    /// the largest power of two dividing every buffer's start offset.
+    ///
+    /// Reads only the descriptors, so a discarded launch materializes no buffer.
+    pub fn from_arguments(arguments: &KernelArguments) -> Self {
+        Self::from_offsets(
+            arguments
+                .resources
+                .iter()
+                .filter_map(|resource| match resource {
+                    KernelResource::Buffer(binding) => Some(binding.offset_start.unwrap_or(0)),
+                    _ => None,
+                }),
+        )
+    }
+}
+
+impl BufferAlignment {
+    /// The storage's alignment, weakened by each of `offsets`.
+    fn from_offsets(offsets: impl Iterator<Item = u64>) -> Self {
+        Self(
+            offsets.fold(BytesStorage::ALIGNMENT as u32, |align, offset| {
+                1u32 << offset.trailing_zeros().min(align.trailing_zeros())
+            }),
+        )
+    }
+}
 
 /// The compiler half that lowers kernels and may run on worker threads.
 #[derive(Debug, Clone)]
@@ -220,5 +250,24 @@ impl CompilationTarget for CpuKernelCompiler {
             let _ = (id, artifact);
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The weakest start offset decides, and an offset of zero keeps the storage's alignment.
+    #[test]
+    fn alignment_is_the_weakest_offset() {
+        let storage = BytesStorage::ALIGNMENT as u32;
+        assert_eq!(
+            BufferAlignment::from_offsets([0, 0].into_iter()),
+            BufferAlignment(storage)
+        );
+        assert_eq!(
+            BufferAlignment::from_offsets([0, 32, 8].into_iter()),
+            BufferAlignment(8)
+        );
     }
 }

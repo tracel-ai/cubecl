@@ -102,7 +102,7 @@ impl Pass for LowerInfoPass {
         let mut info_st = None;
         let mut dyn_meta = None;
 
-        if supports_features.grid_constants {
+        if supports_features.info_by_value {
             if has_dynamic_meta {
                 let usize = IndexType::get(ctx).to_handle();
                 let index_ptr = UniformPointerType::get(ctx, usize);
@@ -114,7 +114,9 @@ impl Pass for LowerInfoPass {
 
             if has_info {
                 let id = func.push_argument(ctx, InfoStructType::get(ctx).into());
-                func.set_arg_attr_unit(ctx, id, &ATTR_GRID_CONSTANT);
+                if supports_features.grid_constants {
+                    func.set_arg_attr_unit(ctx, id, &ATTR_GRID_CONSTANT);
+                }
                 insert_block_arg_name(ctx, entry_block, id, Some(info_name));
                 let value = entry_block.deref(ctx).get_argument(id);
                 info_st = Some(value);
@@ -206,5 +208,48 @@ impl RewriteOp<StrideOp> for ReplaceStride {
         offs.get_operation().insert_before(ctx, op.get_operation());
         let new_op = CppReadDynamicMetaOp::new(ctx, dynamic, offs.get_result(ctx), dim);
         rewriter.replace_op_with(ctx, op.get_operation(), new_op.get_operation());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::sync::Arc;
+    use cubecl_core::{
+        Compiler, CubeKernel,
+        ir::settings::DebugInfo,
+        runtime_tests::offline::{nested_calls_kernel, offline_device_properties},
+    };
+
+    use crate::{
+        shared::{CompilationOptions, CppCompiler},
+        target::Cuda,
+    };
+
+    fn signature(grid_constants: bool) -> String {
+        let mut options = CompilationOptions::default();
+        options.supports_features.info_by_value = true;
+        options.supports_features.grid_constants = grid_constants;
+        let kernel = nested_calls_kernel(Arc::new(offline_device_properties(32)), DebugInfo::None);
+        let source = CppCompiler::<Cuda>::default()
+            .compile(kernel.define(), &options)
+            .unwrap()
+            .source;
+        let line = source.lines().find(|l| l.contains("__global__"));
+        line.unwrap().to_string()
+    }
+
+    /// Below `sm_70` the info struct is still a parameter, without the `__grid_constant__` NVRTC
+    /// rejects there.
+    #[test]
+    fn info_is_a_parameter_with_or_without_grid_constant() {
+        let pre_volta = signature(false);
+        assert!(pre_volta.contains(" info_st const info"), "{pre_volta}");
+        assert!(!pre_volta.contains("__grid_constant__"), "{pre_volta}");
+
+        let volta = signature(true);
+        assert!(
+            volta.contains("__grid_constant__ info_st const info"),
+            "{volta}"
+        );
     }
 }

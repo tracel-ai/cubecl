@@ -9,17 +9,17 @@
 use crate::compute::capture::RecordedDispatch;
 use crate::compute::context::MetalContext;
 use crate::compute::pipelines::MetalCompiledKernel;
-use crate::compute::stream::{MetalEvent, MetalStream, MetalStreamBackend, QueueRef};
+use crate::compute::stream::{MetalEvent, MetalEventStreamSyncer, MetalStream, QueueRef};
 use crate::memory::{MetalResource, MetalStorage};
 use cubecl_common::bytes::Bytes;
 use cubecl_server::command::{CopyLayout, DeviceStream, Driver};
 use cubecl_server::id::KernelId;
+use cubecl_server::info_memory::InfoMemory;
 use cubecl_server::memory_management::drop_queue::PendingDropQueue;
 use cubecl_server::memory_management::{ManagedMemoryBinding, MemoryManagement};
-use cubecl_server::metadata_cache::MetadataInfoCache;
-use cubecl_server::server::{Handle, IoError, LaunchError};
+use cubecl_server::server::{IoError, LaunchError};
 use cubecl_server::storage::{
-    BytesResource, BytesStorage, PinnedMemoryAllocController, PinnedMemoryResource,
+    BytesResource, BytesStorage, PinnedMemoryProvider, PinnedMemoryResource,
 };
 use cubecl_server::stream::StreamCapture;
 use objc2_metal::MTLBlitCommandEncoder;
@@ -30,7 +30,11 @@ impl DeviceStream for MetalStream {
     type HostStorage = BytesStorage;
     type Signal = QueueRef;
 
-    fn device_memory(&mut self) -> &mut MemoryManagement<MetalStorage> {
+    fn device_memory(&self) -> &MemoryManagement<MetalStorage> {
+        &self.memory_management
+    }
+
+    fn device_memory_mut(&mut self) -> &mut MemoryManagement<MetalStorage> {
         &mut self.memory_management
     }
 
@@ -42,12 +46,20 @@ impl DeviceStream for MetalStream {
         &mut self.drop_queue
     }
 
-    fn capturing(&mut self) -> &mut StreamCapture {
+    fn capturing(&self) -> &StreamCapture {
+        &self.capturing
+    }
+
+    fn capturing_mut(&mut self) -> &mut StreamCapture {
         &mut self.capturing
     }
 
-    fn info_cache(&mut self) -> &mut MetadataInfoCache<Handle> {
-        &mut self.info_cache
+    fn info_memory(&self) -> &InfoMemory<MetalStorage> {
+        &self.info_memory
+    }
+
+    fn info_memory_mut(&mut self) -> &mut InfoMemory<MetalStorage> {
+        &mut self.info_memory
     }
 
     fn signal(&self) -> QueueRef {
@@ -73,7 +85,7 @@ pub struct MetalBindings {
 pub(crate) struct Metal;
 
 impl Driver for Metal {
-    type Backend = MetalStreamBackend;
+    type Backend = MetalEventStreamSyncer;
     type Stream = MetalStream;
     type Context = MetalContext;
     type LaunchArgs = MetalBindings;
@@ -88,10 +100,11 @@ impl Driver for Metal {
         // are the host's own.
         let (ptr, len) = resource.get_write_ptr_and_length();
         let resource = PinnedMemoryResource { ptr, size: len };
-        let controller = Box::new(PinnedMemoryAllocController::init(binding, resource));
+        let provider = Box::new(PinnedMemoryProvider::init(binding, resource));
         // SAFETY: the caller guarantees `binding` names initialized memory of
-        // at least `size` bytes.
-        unsafe { Bytes::from_controller(controller, size) }
+        // at least `size` bytes, within the resource, and the provider never
+        // hands it over.
+        unsafe { Bytes::from_provider(provider, size) }
     }
 
     unsafe fn copy_to_host(

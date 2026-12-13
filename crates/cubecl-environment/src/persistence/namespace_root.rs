@@ -15,12 +15,12 @@ pub enum NamespaceContent {
     /// each entry names a kernel stored under the compiler's own root, and is
     /// not a kernel itself.
     KernelSources,
-    /// The answers autotune measured, one per key and candidate list.
-    AutotuneAnswers,
+    /// The tunes autotune decided, one per key and candidate list.
+    Tunes,
     /// How the environment was built.
     Records,
-    /// Anything else: the throughput measurements, the work's launches, an
-    /// application's own data.
+    /// Anything else: the throughput measurements, the records of what the
+    /// work used, an application's own data.
     Other,
 }
 
@@ -29,7 +29,7 @@ impl<'a> NamespaceRoot<'a> {
     pub const AUTOTUNE: &'static str = "autotune";
 
     /// The root of `namespace`.
-    pub fn new(namespace: &'a str) -> Self {
+    pub fn of_namespace(namespace: &'a str) -> Self {
         Self(namespace.split('/').next().unwrap_or_default())
     }
 
@@ -51,10 +51,17 @@ impl<'a> NamespaceRoot<'a> {
 
     /// What the namespace's entries are.
     pub fn content(self) -> NamespaceContent {
-        match self.0 {
-            Self::AUTOTUNE => NamespaceContent::AutotuneAnswers,
-            crate::records::EVERY_LAYOUT => NamespaceContent::Records,
-            root => ArtifactRoot::content_of(root),
+        NamespaceContent::of_root(self.0)
+    }
+}
+
+impl NamespaceContent {
+    /// What the namespaces under `root` hold.
+    fn of_root(root: &str) -> Self {
+        match root {
+            NamespaceRoot::AUTOTUNE => Self::Tunes,
+            crate::records::EVERY_LAYOUT => Self::Records,
+            root => ArtifactRoot::content_of_spelling(root),
         }
     }
 }
@@ -107,11 +114,13 @@ impl ArtifactRoot {
             Self::Vulkan => "vulkan",
         }
     }
+}
 
+impl ArtifactRoot {
     /// What the namespaces under the root stored as `spelling` hold:
     /// [`Other`](NamespaceContent::Other) when no compiler keeps artifacts
     /// under it.
-    fn content_of(spelling: &str) -> NamespaceContent {
+    fn content_of_spelling(spelling: &str) -> NamespaceContent {
         Self::ALL
             .into_iter()
             .find(|root| root.as_str() == spelling)
@@ -134,24 +143,53 @@ mod tests {
     use super::*;
 
     /// Only a compiler's namespace holds artifacts: the measurements, the
-    /// records, the work's launches and an application's data never do.
+    /// records, the records of what the work used and an application's data
+    /// never do.
     #[test]
     fn only_a_compilers_namespace_holds_artifacts() {
         for root in ArtifactRoot::ALL {
             let namespace = alloc::format!("{}/0.12.0/fingerprint", root.as_str());
-            assert!(NamespaceRoot::new(&namespace).holds_artifacts(), "{root:?}");
+            assert!(
+                NamespaceRoot::of_namespace(&namespace).holds_artifacts(),
+                "{root:?}"
+            );
         }
         for namespace in [
             "autotune/0.12.0/matmul",
             "throughput/0.12.0/probe",
             "records/v1/sessions",
-            "launched/0.12.0/00ff",
+            "used/0.12.0/00ff/kernels",
             "my-application/0.1.0/settings",
         ] {
             assert!(
-                !NamespaceRoot::new(namespace).holds_artifacts(),
+                !NamespaceRoot::of_namespace(namespace).holds_artifacts(),
                 "{namespace}"
             );
         }
+    }
+
+    #[test]
+    fn the_records_root_holds_records() {
+        let namespace = alloc::format!("{}/sessions", crate::records::EVERY_LAYOUT);
+        assert_eq!(
+            NamespaceRoot::of_namespace(&namespace).content(),
+            NamespaceContent::Records
+        );
+    }
+
+    #[test]
+    fn the_autotune_root_holds_tunes() {
+        assert_eq!(
+            NamespaceRoot::of_namespace("autotune/0.12.0/matmul").content(),
+            NamespaceContent::Tunes
+        );
+    }
+
+    #[test]
+    fn a_sources_root_holds_kernel_sources() {
+        assert_eq!(
+            NamespaceRoot::of_namespace("cuda-second-line/0.12.0/ptx_sm89").content(),
+            NamespaceContent::KernelSources
+        );
     }
 }

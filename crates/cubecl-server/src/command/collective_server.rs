@@ -14,7 +14,7 @@ use crate::server::{
     BufferBinding, CollectiveBuffer, CommunicationId, CommunicationTiming, ComputeWait,
     CopyDescriptor, Handle, ReduceOperation, Reduction, SendOutcome, SendReport, ServerError,
 };
-use crate::stream::{FailureStore, MultiStream};
+use crate::stream::{ExecuteScope, MultiStream, ScopedWriter};
 use alloc::{format, vec, vec::Vec};
 use core::convert::Infallible;
 use cubecl_common::device::DeviceId;
@@ -29,7 +29,10 @@ const BYTES: ElemType = ElemType::UInt(UIntKind::U8);
 pub const CONNECT_ELEMENT_SIZE: u64 = 4;
 
 /// A server whose device runs collectives and transfers through a [`CollectiveDriver`].
-pub trait CollectiveServer: Sized {
+///
+/// A collective is device work like a launch, so it runs in the server's write scope: a graph
+/// recording it writes its destination on every replay.
+pub trait CollectiveServer: ScopedWriter {
     /// The library collectives run through.
     type Driver: CollectiveDriver;
 
@@ -95,7 +98,6 @@ pub trait CollectiveServer: Sized {
     /// # Errors
     ///
     /// A refusal, which `dst` carries as well.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn all_reduce(
         &mut self,
         src: BufferBinding,
@@ -113,6 +115,7 @@ pub trait CollectiveServer: Sized {
         let group = CommunicationId::from(device_ids);
         settle(
             self,
+            stream_id,
             &group,
             [src],
             dst,
@@ -138,7 +141,6 @@ pub trait CollectiveServer: Sized {
     /// # Errors
     ///
     /// A refusal, which `dst` carries as well.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn all_gather(
         &mut self,
         src: BufferBinding,
@@ -154,6 +156,7 @@ pub trait CollectiveServer: Sized {
         let group = CommunicationId::from(device_ids);
         settle(
             self,
+            stream_id,
             &group,
             [src],
             dst,
@@ -179,7 +182,6 @@ pub trait CollectiveServer: Sized {
     /// # Errors
     ///
     /// A refusal, which `dst` carries as well.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn reduce_scatter(
         &mut self,
         src: BufferBinding,
@@ -196,6 +198,7 @@ pub trait CollectiveServer: Sized {
         let group = CommunicationId::from(device_ids);
         settle(
             self,
+            stream_id,
             &group,
             [src],
             dst,
@@ -221,7 +224,6 @@ pub trait CollectiveServer: Sized {
     /// # Errors
     ///
     /// A refusal, which `dst` carries as well.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn broadcast(
         &mut self,
         src: Option<BufferBinding>,
@@ -241,6 +243,7 @@ pub trait CollectiveServer: Sized {
                     .and(root_rank);
                 settle(
                     self,
+                    stream_id,
                     &group,
                     [src],
                     dst,
@@ -268,20 +271,28 @@ pub trait CollectiveServer: Sized {
                     },
                 )
             }
-            (None, false) => settle(self, &group, [], dst, root_rank, |server, [], dst, root| {
-                run(
-                    server,
-                    stream_id,
-                    &group,
-                    [dst],
-                    ComputeWait::Now,
-                    timing,
-                    |comm, [dst], stream| {
-                        let elements = Self::Driver::elements(BYTES, size)?;
-                        Self::Driver::broadcast(comm, None, dst, elements, root, stream)
-                    },
-                )
-            }),
+            (None, false) => settle(
+                self,
+                stream_id,
+                &group,
+                [],
+                dst,
+                root_rank,
+                |server, [], dst, root| {
+                    run(
+                        server,
+                        stream_id,
+                        &group,
+                        [dst],
+                        ComputeWait::Now,
+                        timing,
+                        |comm, [dst], stream| {
+                            let elements = Self::Driver::elements(BYTES, size)?;
+                            Self::Driver::broadcast(comm, None, dst, elements, root, stream)
+                        },
+                    )
+                },
+            ),
             // Only the root sends, so a source anywhere else, or none there, has nothing to send.
             _ => {
                 let refused = Err::<Infallible, _>(ServerError::Generic {
@@ -292,6 +303,7 @@ pub trait CollectiveServer: Sized {
                 });
                 settle(
                     self,
+                    stream_id,
                     &group,
                     [],
                     dst,
@@ -307,7 +319,6 @@ pub trait CollectiveServer: Sized {
     /// # Errors
     ///
     /// A refusal, which `dst` carries as well.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn all_to_all(
         &mut self,
         src: BufferBinding,
@@ -332,6 +343,7 @@ pub trait CollectiveServer: Sized {
         let group = CommunicationId::from(device_ids);
         settle(
             self,
+            stream_id,
             &group,
             [src],
             dst,
@@ -387,7 +399,6 @@ pub trait CollectiveServer: Sized {
     /// # Errors
     ///
     /// A source some failure left unwritten, and the driver's refusal to join or send.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn send(
         &mut self,
         desc: CopyDescriptor,
@@ -405,7 +416,6 @@ pub trait CollectiveServer: Sized {
     /// # Errors
     ///
     /// A refusal, which `handle` carries as well.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn recv(
         &mut self,
         handle: Handle,
@@ -414,25 +424,17 @@ pub trait CollectiveServer: Sized {
         outcome: SendOutcome,
     ) -> Result<(), ServerError> {
         let timing = self.collectives().take_timing();
-        // Staged before the handle is consumed below.
-        let destination = handle.clone().binding();
-
-        // Every failure from here leaves the destination holding whatever it
-        // held, so a read of it has to fail on that rather than take those
-        // bytes for a result.
-        match receive(self, handle, stream_id, device_id_src, outcome, timing) {
-            Ok(()) => {
-                // The data is on its way, so an earlier failure that left the
-                // destination stale has nothing left to say about it.
-                self.streams().written([&destination].into_iter());
-                Ok(())
-            }
-            Err(error) => {
-                self.streams()
-                    .taint(error.clone(), [&destination].into_iter());
-                Err(error)
-            }
-        }
+        let mut written = self.write_set();
+        written.push(handle.to_binding());
+        // Every failure from here leaves the destination holding whatever it held, so a read of
+        // it has to fail on that rather than take those bytes for a result.
+        let landing = match self.land(handle, stream_id, device_id_src, timing) {
+            Ok(landing) => landing,
+            Err(error) => return Err(self.fail_landing(stream_id, written, error)),
+        };
+        ExecuteScope::over(self, stream_id, written)
+            .execute(|server| server.receive(landing, outcome))
+            .into_result()
     }
 }
 
@@ -458,40 +460,40 @@ fn connect<S: CollectiveServer>(server: &mut S, id: &CommunicationId) -> Result<
     connected
 }
 
-/// Runs `collective` over `group`, which reads `reads` and writes `dst`, under the
-/// tainted-buffer rules: a broken group, a tainted read, a failed `checked` or any later
-/// refusal leaves `dst` carrying the failure and breaks the group.
-#[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
+/// Runs `collective` over `group` in the write scope of `stream_id`, which reads `reads` and
+/// writes `dst`, under the tainted-buffer rules: a broken group, a tainted read, a failed
+/// `checked` or any later refusal leaves `dst` carrying the failure and breaks the group.
 fn settle<S: CollectiveServer, const N: usize, Plan>(
     server: &mut S,
+    stream_id: StreamId,
     group: &CommunicationId,
     reads: [BufferBinding; N],
     dst: BufferBinding,
     checked: Result<Plan, ServerError>,
     collective: impl FnOnce(&mut S, [BufferBinding; N], BufferBinding, Plan) -> Result<(), ServerError>,
 ) -> Result<(), ServerError> {
-    let destination = dst.clone();
-    let ran = server
+    // Checked before the scope claims `dst`, which an in-place collective also reads.
+    let planned = server
         .collectives()
         .ensure_intact(group)
         .and_then(|()| server.streams().ensure_written(reads.iter()))
-        .and(checked)
-        .and_then(|plan| collective(server, reads, dst, plan));
-    match ran {
-        Ok(()) => {
-            // The result is on its way, so an earlier failure that left the
-            // destination stale has nothing left to say about it.
-            server.streams().written([&destination].into_iter());
-            Ok(())
-        }
-        Err(error) => {
-            server.collectives().mark_broken(group, error.clone());
-            server
-                .streams()
-                .taint(error.clone(), [&destination].into_iter());
-            Err(error)
-        }
+        .and_then(|()| {
+            reads
+                .iter()
+                .chain([&dst])
+                .try_for_each(BufferBinding::ensure_shareable)
+                .map_err(ServerError::from)
+        })
+        .and(checked);
+    let mut written = server.write_set();
+    written.push(dst.clone());
+    let ran = ExecuteScope::over(server, stream_id, written)
+        .execute(|server| collective(server, reads, dst, planned?))
+        .into_result();
+    if let Err(error) = &ran {
+        server.collectives().mark_broken(group, error.clone());
     }
+    ran
 }
 
 /// Runs `collective` over `bindings` once the compute stream has written them, keeping them
@@ -505,7 +507,6 @@ fn settle<S: CollectiveServer, const N: usize, Plan>(
 ///
 /// A group never joined, a binding that names no live allocation, a wait the driver refuses,
 /// and whatever `collective` returns.
-#[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
 fn run<S: CollectiveServer, const N: usize>(
     server: &mut S,
     stream_id: StreamId,
@@ -558,7 +559,6 @@ fn run<S: CollectiveServer, const N: usize>(
 /// # Errors
 ///
 /// A source some failure left unwritten, and the driver's refusal to join or send.
-#[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
 fn post_send<S: CollectiveServer>(
     server: &mut S,
     desc: CopyDescriptor,
@@ -581,6 +581,7 @@ fn post_send<S: CollectiveServer>(
     server
         .streams()
         .ensure_written([&desc.handle].into_iter())?;
+    desc.handle.ensure_shareable()?;
 
     let binding = desc.handle.clone();
     let size = binding.size_in_used();
@@ -604,51 +605,117 @@ fn post_send<S: CollectiveServer>(
     Ok(())
 }
 
-/// The receive itself, so every way it can fail settles the destination through one path in
-/// [`CollectiveServer::recv`].
-///
-/// # Errors
-///
-/// A reservation the device cannot back, a group never joined, a peer outside it, and the
-/// driver's refusal to enqueue.
-#[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
-fn receive<S: CollectiveServer>(
-    server: &mut S,
-    handle: Handle,
-    stream_id: StreamId,
-    device_id_src: DeviceId,
-    outcome: SendOutcome,
-    timing: Option<CommunicationTiming>,
-) -> Result<(), ServerError> {
-    // Joined before anything that can fail or relocate: on a pair's first
-    // transfer the peer's thread waits in its own join until this one arrives.
-    let comm = *server.collectives().transfers_with(device_id_src)?;
-    let devices = pair(server.device_id(), device_id_src);
-    let peer = server.collectives().peer_rank(&devices)?;
-    let size = handle.size_in_used();
-    let marks = CommunicationMarks::new(server, timing);
+/// The steps of a collective receive, which every collective server takes.
+trait Receiver: CollectiveServer {
+    /// Settle `written`, the destination of a receive that failed with `error` before it landed, and
+    /// answer `error`. A destination the receive never reserved has no slice to carry the failure, so
+    /// the failure is recorded as the reason it was never allocated.
+    fn fail_landing(
+        &mut self,
+        stream_id: StreamId,
+        written: Vec<BufferBinding>,
+        error: ServerError,
+    ) -> ServerError {
+        let unallocated = written
+            .iter()
+            .filter(|binding| !binding.memory.descriptor().is_allocated());
+        for binding in unallocated {
+            self.streams()
+                .fail_unallocated(&binding.memory, error.clone());
+        }
+        self.fail_writing(stream_id, written, error.clone());
+        error
+    }
 
-    // A command on the destination server reserves the memory the incoming
-    // data lands in.
-    let mut command = server.command(stream_id, [].into_iter())?;
-    command.allocate(handle.size(), &handle.memory)?;
-    let resource = command.resource(handle.binding())?;
-    let mut marks = marks.unless_capturing(command.stream());
-    let stream = command.stream().signal();
-    drop(command);
+    /// Where a receive from `device_id_src` lands: the pair's transfers joined, and the memory of
+    /// `handle` reserved on `stream_id`.
+    ///
+    /// Joined before anything that can fail or relocate: on a pair's first transfer the peer's
+    /// thread waits in its own join until this one arrives.
+    fn land(
+        &mut self,
+        handle: Handle,
+        stream_id: StreamId,
+        device_id_src: DeviceId,
+        timing: Option<CommunicationTiming>,
+    ) -> Result<LandingOf<Self>, ServerError> {
+        let comm = *self.collectives().transfers_with(device_id_src)?;
+        let devices = pair(self.device_id(), device_id_src);
+        let peer = self.collectives().peer_rank(&devices)?;
+        let size_bytes = handle.size_in_used();
+        let marks = CommunicationMarks::new(self, timing);
 
-    // After the reservation, so a refusal has memory to taint. A send that refused posts nothing,
-    // and a recv posted without it would wait forever.
-    outcome.wait()?;
+        // A command on the destination server reserves the memory the incoming data lands in. The
+        // task's handle goes to the pool rather than a clone of it, as `initialize_memory`'s does.
+        let mut command = self.command(stream_id, [].into_iter())?;
+        let destination = handle.to_binding();
+        command.allocate(handle.size(), handle.memory)?;
+        let resource = command.resource(destination)?;
+        let marks = marks.unless_capturing(command.stream());
+        let stream = command.stream().signal();
+        Ok(Landing {
+            comm,
+            peer,
+            size_bytes,
+            resource,
+            marks,
+            stream,
+        })
+    }
 
-    // Compute work queued before the reservation may still use its memory, and compute work
-    // queued after it reads what arrives.
-    let transfers = server.transfer_stream();
-    marks.hand_over(transfers, stream)?;
-    let bytes = S::Driver::elements(BYTES, size)?;
-    S::Driver::recv(&comm, &resource, bytes, peer, transfers)?;
-    marks.ended(transfers, stream, ComputeWait::Now)
+    /// Receive into `landing` what its peer sends.
+    fn receive(
+        &mut self,
+        landing: LandingOf<Self>,
+        outcome: SendOutcome,
+    ) -> Result<(), ServerError> {
+        let Landing {
+            comm,
+            peer,
+            size_bytes,
+            resource,
+            mut marks,
+            stream,
+        } = landing;
+        // After the reservation, so a refusal has memory to taint. A send that refused posts nothing,
+        // and a recv posted without it would wait forever.
+        outcome.wait()?;
+
+        // Compute work queued before the reservation may still use its memory, and compute work
+        // queued after it reads what arrives.
+        let transfers = self.transfer_stream();
+        marks.hand_over(transfers, stream)?;
+        let bytes = Self::Driver::elements(BYTES, size_bytes)?;
+        Self::Driver::recv(&comm, &resource, bytes, peer, transfers)?;
+        marks.ended(transfers, stream, ComputeWait::Now)
+    }
 }
+
+impl<S: CollectiveServer> Receiver for S {}
+
+/// Where a receive lands, once its pair's transfers joined and its memory is reserved.
+struct Landing<Comm, Resource, Marks, Signal> {
+    /// The pair's transfer communicator.
+    pub comm: Comm,
+    /// The sender's rank in the pair.
+    pub peer: usize,
+    /// How many bytes arrive.
+    pub size_bytes: u64,
+    /// The memory they land in.
+    pub resource: Resource,
+    /// What times the receive.
+    pub marks: Marks,
+    /// The compute stream the destination was reserved on.
+    pub stream: Signal,
+}
+
+/// The [`Landing`] of a receive on the server `S`.
+type LandingOf<S> = Landing<
+    <<S as CollectiveServer>::Driver as CollectiveDriver>::Communicator,
+    DeviceResource<<S as CollectiveServer>::Driver>,
+    CommunicationMarks<S>,
+    StreamSignal<<S as CollectiveServer>::Driver>,
+>;
 
 /// The marks that time one communication part on its own stream and a compute stream's wait on
 /// it, as a [`CommunicationTiming`] asks for them.
@@ -670,7 +737,6 @@ struct CommunicationMarks<S: CollectiveServer> {
 
 impl<S: CollectiveServer> CommunicationMarks<S> {
     /// The marks `timing` asks for, reaching for `server`'s profiler only when it asks for any.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn new(server: &mut S, timing: Option<CommunicationTiming>) -> Self {
         let Some(timing) = timing else {
             return Self::untimed();
@@ -722,7 +788,6 @@ impl<S: CollectiveServer> CommunicationMarks<S> {
     /// # Errors
     ///
     /// The driver's refusal to order the two.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn hand_over(
         &mut self,
         part_stream: StreamSignal<S::Driver>,
@@ -731,7 +796,7 @@ impl<S: CollectiveServer> CommunicationMarks<S> {
         if let Some(reached) = &self.reached {
             match reached
                 .record(compute)
-                .and_then(|()| reached.wait_async(part_stream))
+                .and_then(|()| reached.sync_device(part_stream))
             {
                 Ok(()) => {
                     self.started(part_stream);
@@ -824,7 +889,6 @@ impl<S: CollectiveServer> CommunicationMarks<S> {
     /// # Errors
     ///
     /// The driver's refusal to order the two.
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip_all))]
     fn ended(
         &mut self,
         part_stream: StreamSignal<S::Driver>,
@@ -875,7 +939,7 @@ impl<S: CollectiveServer> CommunicationMarks<S> {
     ) -> Result<(), ServerError> {
         if let Some(end) = &self.end {
             let ordered = end.record(part_stream).and_then(|()| match wait {
-                ComputeWait::Now => end.wait_async(compute),
+                ComputeWait::Now => end.sync_device(compute),
                 ComputeWait::AtSync => Ok(()),
             });
             match ordered {

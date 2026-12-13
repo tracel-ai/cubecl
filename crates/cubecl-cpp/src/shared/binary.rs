@@ -1,6 +1,6 @@
 use cubecl_core::{
     self as cubecl, define_scalar, define_size,
-    frontend::polyfills::{expand_dp4a_polyfill, powi_int},
+    frontend::polyfills::{expand_byte_permute_polyfill, expand_dp4a_polyfill, powi_int},
     ir::{
         dialect::{
             bitwise::*,
@@ -46,6 +46,18 @@ impl LowerOp for Dp4aOp {
         )]
     }
 }
+
+#[op_interface_impl]
+impl LowerOp for BytePermuteOp {
+    fn should_lower(&self, ctx: &Context) -> bool {
+        ctx.target() == Target::Metal
+    }
+
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        vec![expand_byte_permute_polyfill(scope, self)]
+    }
+}
+unrolling!(BytePermuteOp);
 
 macro_rules! operator {
     ($name:ident, $op:expr) => {
@@ -444,6 +456,14 @@ no_half!(PowiOp);
 //         write!(f, "__powf({lhs}, {rhs})")
 //     }
 // }
+
+shared_op_with_out!(LdexpOp, |op, ctx| {
+    let lhs = op.lhs(ctx).name(ctx);
+    let rhs = op.rhs(ctx).name(ctx);
+    format!("ldexp({lhs}, {rhs})")
+});
+unrolling!(LdexpOp);
+no_half!(LdexpOp);
 
 shared_op_with_out!(ArcTan2Op, |op, ctx| {
     let lhs = op.lhs(ctx).name(ctx);

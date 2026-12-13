@@ -5,8 +5,14 @@
 //! separate because the two name their devices nothing alike: AMD has a gfx string the driver
 //! reports verbatim, NVIDIA a pair of integers.
 
-use alloc::format;
-use alloc::string::String;
+use crate::{
+    CoordinatePart, ElemType, ElementIndex, ElementPositions, VectorSize,
+    types::matrix::MatrixIdent,
+};
+use alloc::{format, string::String, vec};
+
+/// The bits each register of an `mma.sync` fragment holds.
+const REGISTER_BITS: usize = 32;
 
 /// A compute capability, as `cuDeviceGetAttribute` reports it.
 ///
@@ -61,12 +67,88 @@ impl SmArch {
     pub fn plane_dim(&self) -> u32 {
         32
     }
+
+    /// Where the elements a lane holds of operand `ident`, of `elem`, lie in it, in the manual
+    /// `mma.sync` matrix API.
+    ///
+    /// NVIDIA documents that mapping, and every backend generating `mma.sync` has to agree with it
+    /// exactly -- a kernel that indexes its own fragment differently from the way the instruction
+    /// reads it computes a wrong answer rather than failing -- so it is written once here.
+    ///
+    /// Derived from the PTX shape documentation:
+    /// <https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-for-mma>
+    pub fn element_positions(ident: MatrixIdent, elem: ElemType) -> ElementPositions {
+        let register = REGISTER_BITS / (elem.size() * 8 / elem.packing_factor());
+        let (lane, nth) = (
+            CoordinatePart::of(ElementIndex::Lane),
+            CoordinatePart::of(ElementIndex::Nth),
+        );
+        // The lanes come in groups of four, and their registers in pairs.
+        let group = lane.in_runs_of(4);
+        let lane_of_group = lane.counted_over(4);
+        let of_register = nth.counted_over(register);
+        let of_pair = |part: CoordinatePart| part.counted_over(2);
+        match ident {
+            MatrixIdent::A => ElementPositions {
+                row: vec![group, of_pair(nth.in_runs_of(register)).spaced_by(8)],
+                col: vec![
+                    lane_of_group.spaced_by(register),
+                    of_register,
+                    of_pair(nth.in_runs_of(2 * register)).spaced_by(4 * register),
+                ],
+            },
+            MatrixIdent::B => ElementPositions {
+                row: vec![
+                    lane_of_group.spaced_by(register),
+                    of_register,
+                    nth.in_runs_of(register).spaced_by(4 * register),
+                ],
+                col: vec![group],
+            },
+            MatrixIdent::Accumulator => ElementPositions {
+                row: vec![group, of_pair(nth.in_runs_of(2)).spaced_by(8)],
+                col: vec![lane_of_group.spaced_by(2), of_pair(nth)],
+            },
+        }
+    }
+
+    /// The consecutive elements of operand `ident`, of `elem`, a lane holds in one register of
+    /// `mma.sync`: as many of A's and B's as a register packs, two of the accumulator's.
+    pub fn contiguous_elements(ident: MatrixIdent, elem: ElemType) -> VectorSize {
+        match ident {
+            MatrixIdent::A | MatrixIdent::B => REGISTER_BITS / (elem.size() * 8),
+            MatrixIdent::Accumulator => 2,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{FloatKind, types::matrix::MatrixShape};
     use alloc::string::ToString;
+
+    /// Every cell of an operand is held once, whatever its elements' width.
+    #[test]
+    fn the_lanes_of_a_plane_hold_an_operand_together() {
+        const LANES: usize = 32;
+        for (elem, shape) in [
+            (FloatKind::F32, (16, 8, 8)),
+            (FloatKind::F16, (16, 8, 16)),
+            (FloatKind::E4M3, (16, 8, 32)),
+        ] {
+            let shape = MatrixShape::from(shape);
+            for ident in [MatrixIdent::A, MatrixIdent::B, MatrixIdent::Accumulator] {
+                let cells = shape.num_elems(ident);
+                let held = SmArch::element_positions(ident, ElemType::Float(elem)).held_cells(
+                    (shape, ident),
+                    LANES,
+                    cells / LANES,
+                );
+                assert_eq!(held, vec![1; cells], "{elem:?} {ident}");
+            }
+        }
+    }
 
     /// Hopper and Blackwell need the `a` suffix to reach their tensor-core instructions;
     /// everything before it must not carry one, since `sm_86a` is not a target that exists.

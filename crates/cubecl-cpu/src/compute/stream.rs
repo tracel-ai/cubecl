@@ -1,5 +1,10 @@
 use crate::compute::{
-    alloc_controller::CpuAllocController,
+    graph::{
+        CpuGraph, GraphRecorder, PendingRecordedKernel, RecordedCount, ReplayKernel, ReplayTask,
+        decode_cube_count,
+    },
+    memory_provider::CpuMemoryProvider,
+    relocation_copier::CpuRelocationCopier,
     schedule::ScheduleTask,
     threadpool::{Threadpool, completion_counter::LaunchProgress},
 };
@@ -7,13 +12,18 @@ use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::{
     MemoryConfiguration,
     ir::MemoryDeviceProperties,
-    server::{BufferBinding, CopyDescriptor, IoError, ProfileError, ProfilingToken, ServerError},
+    server::{
+        BufferBinding, CopyDescriptor, DeviceCaptures, IoError, ProfileError, ProfilingToken,
+        ServerError,
+    },
 };
 use cubecl_environment::stream::StreamId;
 use cubecl_server::memory_management::relocation::{
-    HostCopies, RelocatableStream, RelocationNeed, RelocationReason,
+    RelocationReason, StreamRelocationState, StreamRelocator, StreamsSubmitted,
 };
-use cubecl_server::memory_management::{Cleanup, PageUpdate};
+use cubecl_server::memory_management::{
+    AllocationKind, Cleanup, ManagedMemoryBinding, PageGuard, PageUpdate, SharedMemoryBindings,
+};
 use cubecl_server::{
     logging::ServerLogger,
     memory_management::{
@@ -21,7 +31,7 @@ use cubecl_server::{
         MemoryManagementOptions,
     },
     storage::{BytesResource, BytesStorage},
-    stream::StreamMemory,
+    stream::{StreamCapture, Tainter},
     timestamp_profiler::TimestampProfiler,
 };
 use std::sync::Arc;
@@ -36,11 +46,13 @@ pub struct CpuStream {
     /// slice to shared memory, aliasing an input and corrupting it in place.
     pub(crate) shared_memory_management: MemoryManagement<BytesStorage>,
     pub(crate) timestamps: TimestampProfiler,
+    capturing: StreamCapture,
+    recorder: GraphRecorder,
     threadpool: &'static spin::Mutex<Threadpool>,
     progress: LaunchProgress,
 }
 
-impl StreamMemory for CpuStream {
+impl Tainter for CpuStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management
             .failure(&binding.memory, binding.range())
@@ -57,31 +69,41 @@ impl StreamMemory for CpuStream {
     }
 }
 
-impl RelocatableStream for CpuStream {
-    /// Never: the CPU records no graphs.
-    fn recording(&self) -> bool {
-        false
+impl StreamRelocator for CpuStream {
+    fn relocation_state(&self) -> StreamRelocationState {
+        StreamRelocationState {
+            need: self
+                .memory_management
+                .relocation_need()
+                .while_recording(self.capturing.device().any_recording()),
+            allocated_bytes: self.memory_management.bytes_allocated(),
+        }
     }
 
-    fn has_outdated(&self) -> bool {
-        self.memory_management.has_outdated()
-    }
-
-    fn relocation_need(&self) -> RelocationNeed {
-        self.memory_management.relocation_need()
-    }
-
-    fn bytes_allocated(&self) -> u64 {
-        self.memory_management.bytes_allocated()
-    }
-
-    fn relocate(&mut self, reason: RelocationReason, failures: &mut ErrorGraph) {
+    fn relocate(
+        &mut self,
+        reason: RelocationReason,
+        submitted: &StreamsSubmitted,
+        failures: &mut ErrorGraph,
+    ) {
+        let mut copier = CpuRelocationCopier::new(&mut self.progress, submitted);
         self.memory_management
-            .relocate(&mut HostCopies, reason, failures);
+            .relocate(&mut copier, reason, failures);
     }
 
     fn cleanup_memory(&mut self, failures: &mut ErrorGraph) {
         self.memory_management.cleanup(Cleanup::Explicit, failures);
+    }
+
+    fn move_apart(
+        &mut self,
+        kept: &[ManagedMemoryBinding],
+        submitted: &StreamsSubmitted,
+        failures: &mut ErrorGraph,
+    ) -> Result<(), ServerError> {
+        let mut copier = CpuRelocationCopier::new(&mut self.progress, submitted);
+        self.memory_management
+            .move_apart(kept, &mut copier, failures)
     }
 }
 
@@ -91,11 +113,20 @@ impl core::fmt::Debug for CpuStream {
     }
 }
 
+impl Drop for CpuStream {
+    fn drop(&mut self) {
+        // Every unit running on the process-wide threadpool reads pointers into
+        // `memory_management`'s `BytesStorage`, so wait for them before dropping it.
+        self.submit();
+    }
+}
+
 impl CpuStream {
     pub fn new(
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
         logger: Arc<ServerLogger>,
+        captures: &DeviceCaptures,
     ) -> Self {
         // `memory_config` shapes the main pool only; the shared pool below is
         // left alone, as it has a deliberate configuration that must not be
@@ -119,8 +150,118 @@ impl CpuStream {
             memory_management,
             shared_memory_management,
             timestamps: TimestampProfiler::default(),
+            capturing: StreamCapture::new(captures),
+            recorder: GraphRecorder::new(),
             threadpool,
             progress: LaunchProgress::default(),
+        }
+    }
+
+    /// Whether a capture is prepared or recording on this pooled stream.
+    pub fn is_capturing(&self) -> bool {
+        self.capturing.is_active()
+    }
+
+    /// Whether this pooled stream is actively recording a graph.
+    pub fn is_recording(&self) -> bool {
+        self.capturing.is_recording()
+    }
+
+    /// Capture state of this pooled stream.
+    pub fn capturing(&mut self) -> &mut StreamCapture {
+        &mut self.capturing
+    }
+
+    /// Refuses `operation` while this pooled stream is recording a graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Generic`] naming `operation` when recording is active.
+    pub fn reject_while_recording(&self, operation: &str) -> Result<(), ServerError> {
+        if !self.capturing.is_recording() {
+            return Ok(());
+        }
+        Err(ServerError::graph_state(format!(
+            "{operation}: cannot run while this stream is recording a graph"
+        )))
+    }
+
+    /// Refuses `operation` when this pooled stream is recording a graph owned by another logical
+    /// stream than `caller`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::Generic`] when another logical stream holds an open recording on
+    /// this pooled stream.
+    pub fn reject_neighbour_while_recording(
+        &self,
+        operation: &str,
+        caller: StreamId,
+    ) -> Result<(), ServerError> {
+        if !self.capturing.is_recording() || self.capturing.is_owned_by(caller) {
+            return Ok(());
+        }
+        Err(ServerError::graph_state(format!(
+            "{operation}: another logical stream is recording a graph on this pooled stream"
+        )))
+    }
+
+    /// Records a resolved kernel launch into the open graph recording.
+    ///
+    /// # Safety
+    ///
+    /// Every pointer in `kernel.buffer_ptrs` and any dynamic count resource must remain at a fixed
+    /// address until [`seal_recording`](Self::seal_recording) guards its page.
+    pub unsafe fn record_execute(&mut self, kernel: PendingRecordedKernel) {
+        // SAFETY: forwarded to `GraphRecorder::record_execute` under the same address invariant.
+        unsafe { self.recorder.record_execute(kernel) };
+    }
+
+    /// Records a host-to-device write into the open graph recording.
+    ///
+    /// # Safety
+    ///
+    /// `target` must remain at a fixed address until [`seal_recording`](Self::seal_recording)
+    /// guards its page, and `data` must not alias mutable storage backing `target`.
+    pub unsafe fn record_write(&mut self, data: Bytes, target: BytesResource) {
+        // SAFETY: forwarded to `GraphRecorder::record_write` under the same invariants.
+        unsafe { self.recorder.record_write(data, target) };
+    }
+
+    /// Discards any recorded operations in place.
+    pub fn discard_recording(&mut self) {
+        self.recorder.discard();
+    }
+
+    /// Seals the recorded operations into a [`CpuGraph`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if allocating shared-memory scratch for the graph fails.
+    pub fn seal_recording(
+        &mut self,
+        guards: Vec<PageGuard>,
+        retained_shared: SharedMemoryBindings,
+        retained_outputs: Vec<ManagedMemoryBinding>,
+        written: Vec<BufferBinding>,
+    ) -> Result<CpuGraph, ServerError> {
+        self.recorder
+            .seal(guards, retained_shared, retained_outputs, written)
+    }
+
+    /// Replays every task of `graph` on this stream in recording order.
+    ///
+    /// # Safety
+    ///
+    /// Every caller-owned input and output handle referenced by `graph` must remain live for the
+    /// replay, and no prior replay of `graph` may still be in flight on another stream.
+    pub unsafe fn replay_graph(&mut self, graph: &mut CpuGraph) {
+        for task in &mut graph.tasks {
+            match task {
+                // SAFETY: caller guarantees handles remain live and no concurrent replay runs.
+                ReplayTask::Execute(kernel) => unsafe { self.replay_kernel(kernel) },
+                ReplayTask::Write { data, target } => self.replay_write(data, target),
+            }
         }
     }
 
@@ -192,14 +333,16 @@ impl CpuStream {
         self.timestamps.failure(error);
     }
 
-    /// Allocates a new empty buffer using the main memory pool.
-    pub fn empty(
+    /// Reserves `size` bytes from the main memory pool under `update` and `kind`.
+    pub fn reserve_as(
         &mut self,
         size: u64,
+        update: PageUpdate,
+        kind: AllocationKind,
         failures: &mut ErrorGraph,
     ) -> Result<ManagedMemoryHandle, IoError> {
         self.memory_management
-            .reserve(size, PageUpdate::Allow, failures)
+            .reserve_as(size, update, kind, failures)
     }
 
     /// Maps handles to their corresponding buffers.
@@ -209,9 +352,7 @@ impl CpuStream {
         new: ManagedMemoryHandle,
         failures: &mut ErrorGraph,
     ) {
-        self.memory_management
-            .bind(reserved, new, 0, failures)
-            .unwrap();
+        self.memory_management.bind(reserved, new, 0, failures);
     }
 
     pub fn read_async(
@@ -223,10 +364,10 @@ impl CpuStream {
             descriptor: CopyDescriptor,
         ) -> Result<Bytes, IoError> {
             let len = descriptor.handle.size_in_used() as usize;
-            let controller = Box::new(CpuAllocController::init(descriptor.handle, mem)?);
-            // SAFETY:
-            // - The binding has initialized memory for at least `len` bytes.
-            Ok(unsafe { Bytes::from_controller(controller, len) })
+            let provider = Box::new(CpuMemoryProvider::init(descriptor.handle, mem)?);
+            // SAFETY: the binding has initialized memory for at least `len` bytes, within the
+            // resource, and the provider never hands it over.
+            Ok(unsafe { Bytes::from_provider(provider, len) })
         }
 
         let res = inner(&mut self.memory_management, descriptor);
@@ -272,5 +413,124 @@ impl CpuStream {
             binding.offset_start,
             binding.offset_end,
         )
+    }
+}
+
+impl CpuStream {
+    /// # Safety
+    ///
+    /// Every buffer and shared-memory pointer inside `kernel.data` must remain valid for the
+    /// lifetime of the dispatched work on the threadpool.
+    unsafe fn replay_kernel(&mut self, kernel: &mut ReplayKernel) {
+        if !self.refresh_dynamic_count(kernel) {
+            return;
+        }
+        // SAFETY: caller guarantees every pointer in `kernel.data` remains valid while the
+        // threadpool executes this kernel.
+        unsafe {
+            self.threadpool.lock().dispatch(
+                &kernel.pliron_engine,
+                &kernel.data,
+                kernel.cube_dim,
+                &mut self.progress,
+            );
+        }
+    }
+
+    /// Refreshes `kernel.data.builtins` from a dynamic count buffer, returning `false` when the
+    /// grid is empty and the dispatch should be skipped.
+    fn refresh_dynamic_count(&mut self, kernel: &mut ReplayKernel) -> bool {
+        let RecordedCount::Dynamic(resource) = &kernel.count else {
+            return true;
+        };
+        self.submit();
+        let dims = decode_cube_count(resource.read())
+            .expect("a recorded dynamic cube count should span at least 12 bytes");
+        kernel.data.builtins[0] = dims[0];
+        kernel.data.builtins[1] = dims[1];
+        kernel.data.builtins[2] = dims[2];
+        dims[0] != 0 && dims[1] != 0 && dims[2] != 0
+    }
+
+    fn replay_write(&mut self, data: &Bytes, target: &mut BytesResource) {
+        self.submit();
+        target.write()[..data.len()].copy_from_slice(data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_stream() -> CpuStream {
+        CpuStream::new(
+            MemoryDeviceProperties::new(1 << 20, BytesStorage::ALIGNMENT as u64),
+            MemoryConfiguration::default(),
+            Arc::new(ServerLogger::default()),
+            &DeviceCaptures::default(),
+        )
+    }
+
+    fn start_recording(stream: &mut CpuStream, owner: StreamId) {
+        stream
+            .capturing()
+            .prepare(owner)
+            .expect("prepare should succeed");
+        stream
+            .capturing()
+            .end_run(owner)
+            .expect("end_run should succeed");
+        stream
+            .capturing()
+            .begin(owner)
+            .expect("begin should succeed");
+    }
+
+    #[test]
+    fn reject_while_recording_allows_idle_stream() {
+        let stream = test_stream();
+        assert!(stream.reject_while_recording("read").is_ok());
+    }
+
+    #[test]
+    fn reject_while_recording_refuses_recording_stream() {
+        let mut stream = test_stream();
+        start_recording(&mut stream, StreamId { value: 1 });
+        let err = stream
+            .reject_while_recording("read")
+            .expect_err("read should be refused while recording");
+        assert!(err.to_string().contains("read"));
+    }
+
+    #[test]
+    fn reject_neighbour_while_recording_allows_idle_stream() {
+        let stream = test_stream();
+        assert!(
+            stream
+                .reject_neighbour_while_recording("launch", StreamId { value: 2 })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn reject_neighbour_while_recording_allows_capture_owner() {
+        let mut stream = test_stream();
+        let owner = StreamId { value: 1 };
+        start_recording(&mut stream, owner);
+        assert!(
+            stream
+                .reject_neighbour_while_recording("launch", owner)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn reject_neighbour_while_recording_refuses_other_logical_stream() {
+        let mut stream = test_stream();
+        start_recording(&mut stream, StreamId { value: 1 });
+        let err = stream
+            .reject_neighbour_while_recording("launch", StreamId { value: 2 })
+            .expect_err("a neighbour should be refused while another stream records");
+        assert!(err.to_string().contains("launch"));
     }
 }

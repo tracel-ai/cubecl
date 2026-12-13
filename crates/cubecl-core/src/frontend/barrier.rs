@@ -227,7 +227,7 @@ impl Barrier {
             }
             let value =
                 scope.create_shared(BarrierType::get(scope.ctx(), BarrierLevel::Cube), None);
-            if_expand(scope, is_elected, |scope| {
+            if_expand(scope, is_elected, false, |scope| {
                 let arrival_count = arrival_count.read_value(scope);
                 let op = InitOp::new(scope.ctx_mut(), value, arrival_count);
                 scope.register(&op);

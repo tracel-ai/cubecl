@@ -10,7 +10,7 @@ use itertools::Itertools;
 use pliron::{
     attribute::AttrObj,
     basic_block::BasicBlock,
-    builtin::attributes::IntegerAttr,
+    builtin::attributes::{IntegerAttr, UnitAttr},
     combine::{
         Parser, attempt, optional,
         parser::char::{self, spaces},
@@ -38,7 +38,7 @@ use crate::{
     attributes::{BoolAttr, IntegerVecAttr, ZeroAttr},
     dialect::{
         BlockPtrExt,
-        branch::{self, ConditionOp, YieldOp},
+        branch::{self, ConditionOp, LIKELY_UNIFORM_ATTR, YieldOp},
     },
     interfaces::{
         CanonicalizeInterface,
@@ -138,6 +138,15 @@ fn inline_block(
     }
 }
 
+fn copy_likely_uniform(ctx: &Context, from: Ptr<Operation>, to: Ptr<Operation>) {
+    if from
+        .get_attr::<UnitAttr>(ctx, &LIKELY_UNIFORM_ATTR)
+        .is_some()
+    {
+        to.set_attr(ctx, &LIKELY_UNIFORM_ATTR, UnitAttr::new());
+    }
+}
+
 #[op_interface_impl]
 impl BranchToSCFOp for branch::IfOp {
     fn to_scf(
@@ -146,16 +155,18 @@ impl BranchToSCFOp for branch::IfOp {
         rewriter: &mut DialectConversionRewriter,
         _: &OperandsInfo,
     ) -> Result<()> {
-        let opds = self.get_operation().operands(ctx);
+        let branch = self.get_operation();
+        let opds = branch.operands(ctx);
         let op = Operation::new(ctx, IfOp::get_concrete_op_info(), vec![], opds, vec![], 0);
+        copy_likely_uniform(ctx, branch, op);
 
-        let regions = self.get_operation().regions(ctx);
+        let regions = branch.regions(ctx);
         for region in regions {
             Region::move_to_op(region, op, ctx);
         }
 
         rewriter.append_operation(ctx, op);
-        rewriter.replace_operation(ctx, self.get_operation(), op);
+        rewriter.replace_operation(ctx, branch, op);
         Ok(())
     }
 }
@@ -978,6 +989,7 @@ impl BranchToSCFOp for branch::RangeLoopOp {
         let (operands, segments) = ForOp::compute_segment_sizes(vec![opds, vec![]]);
         let info = ForOp::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], operands, vec![], 0);
+        copy_likely_uniform(ctx, self.get_operation(), op);
 
         let regions = self.get_operation().regions(ctx);
         for region in regions {
@@ -1276,6 +1288,7 @@ impl BranchToSCFOp for branch::WhileOp {
         let opds = self.get_operation().operands(ctx);
         let info = WhileOp::get_concrete_op_info();
         let op = Operation::new(ctx, info, vec![], opds, vec![], 0);
+        copy_likely_uniform(ctx, self.get_operation(), op);
 
         let regions = self.get_operation().regions(ctx);
         for region in regions {

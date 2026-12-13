@@ -556,8 +556,11 @@ mod __cube_type {
         }
     }
 
-    impl<E: Numeric, IO> IntoMut for ErasedTensorExpand<E, IO> {
-        fn into_mut(self, _scope: &Scope) -> Self {
+    impl<E: Numeric, IO> PlaceExpand for ErasedTensorExpand<E, IO> {
+        fn create_mut_place(self, _scope: &Scope) -> Self {
+            self
+        }
+        fn read_place(self, _scope: &Scope) -> Self {
             self
         }
     }
@@ -714,7 +717,7 @@ impl<E: Numeric, N: Size, IO: ErasedIoWrite> ViewOperationsMutExpand<Vector<E, N
             <Self as ViewOperationsExpand<Vector<E, N>, Coords1d>>::__expand_is_in_bounds_method(
                 self, scope, pos,
             );
-        if_expand(scope, in_bounds, |scope| {
+        if_expand(scope, in_bounds, false, |scope| {
             <Self as ViewOperationsMutExpand<Vector<E, N>, Coords1d>>::__expand_write_method(
                 self, scope, pos, value,
             )

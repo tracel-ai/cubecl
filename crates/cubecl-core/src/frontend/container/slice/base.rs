@@ -13,10 +13,7 @@ use cubecl::prelude::*;
 use cubecl_ir::{
     ExpandValue, OpInserter, SliceMetadata, VectorSize,
     attributes::{ATTR_BUFFER_BINDING, BufferBindingAttr, FuncInterface},
-    dialect::{
-        OperationPtrExt, branch::RangeLoopOp, general::ReinterpretCastOp,
-        vector::CompositeConstructOp,
-    },
+    dialect::{OperationPtrExt, general::ReinterpretCastOp, vector::CompositeConstructOp},
     interfaces::{TypedExt, aliasing::PointerExt},
     pliron::{context::Context, printable::Printable, r#type::Typed, value::Value},
     types::{
@@ -69,7 +66,7 @@ fn buffer_binding(scope: &Scope, list: Value) -> BufferBindingAttr {
         // Op is only allowed as a source for pointers (i.e. slice), so chase the pointer to its root
         DefiningEntity::Op(_) => {
             let block = list
-                .get_root_defining_block(ctx)
+                .get_root_ptr_defining_block(ctx)
                 .expect("Should be block arg");
             let idx = list.find_root_index(ctx);
             (block, idx)
@@ -638,8 +635,11 @@ macro_rules! impl_expand_traits {
             }
         }
 
-        impl<$generic: $bound> IntoMut for $ty {
-            fn into_mut(self, _scope: &Scope) -> Self {
+        impl<$generic: $bound> PlaceExpand for $ty {
+            fn create_mut_place(self, _scope: &Scope) -> Self {
+                self
+            }
+            fn read_place(self, _scope: &Scope) -> Self {
                 self
             }
         }
@@ -677,11 +677,20 @@ impl<E: CubePrimitive> Iterable for SliceExpand<E> {
     type Item = E::ExpandType;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, Self::Item)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, Self::Item),
+    ) {
         let start = scope.const_usize(0);
         let end = self.__extract_length(scope).value(scope);
         let step = scope.const_usize(1);
 
-        let range_loop = RangeLoopOp::new(scope.ctx_mut(), start, end, step);
+        let range_loop = new_range_loop(scope, start, end, step, likely_uniform);
         let i = range_loop.iter_var(scope.ctx());
         let loop_body = range_loop.loop_body(scope.ctx());
 
@@ -707,11 +716,20 @@ impl<'a, E: CubePrimitive> Iterable for &'a SliceExpand<E> {
     type Item = &'a E::ExpandType;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, Self::Item)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, Self::Item),
+    ) {
         let start = scope.const_usize(0);
         let end = self.__extract_length(scope).value(scope);
         let step = scope.const_usize(1);
 
-        let range_loop = RangeLoopOp::new(scope.ctx_mut(), start, end, step);
+        let range_loop = new_range_loop(scope, start, end, step, likely_uniform);
         let i = range_loop.iter_var(scope.ctx());
         let loop_body = range_loop.loop_body(scope.ctx());
 
@@ -735,11 +753,20 @@ impl<'a, E: CubePrimitive> Iterable for &'a mut SliceExpand<E> {
     type Item = &'a mut E::ExpandType;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, Self::Item)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, Self::Item),
+    ) {
         let start = scope.const_usize(0);
         let end = self.__extract_length(scope).value(scope);
         let step = scope.const_usize(1);
 
-        let range_loop = RangeLoopOp::new(scope.ctx_mut(), start, end, step);
+        let range_loop = new_range_loop(scope, start, end, step, likely_uniform);
         let i = range_loop.iter_var(scope.ctx());
         let loop_body = range_loop.loop_body(scope.ctx());
 
@@ -766,7 +793,7 @@ impl<E: CubePrimitive> SliceExpand<E> {
         scope: &Scope,
         index: NativeExpand<usize>,
     ) -> &NativeExpand<E> {
-        read_offset::expand::<E>(scope, self, index, false)
+        scope.create_kernel_ref(elem_ptr::expand::<E>(scope, self, index, false))
     }
 
     #[doc(hidden)]
@@ -775,15 +802,27 @@ impl<E: CubePrimitive> SliceExpand<E> {
         scope: &Scope,
         index: NativeExpand<usize>,
     ) -> &mut NativeExpand<E> {
-        write_offset::expand::<E>(scope, self, index, false)
+        scope.create_kernel_ref(elem_ptr::expand::<E>(scope, self, index, false))
     }
 }
 
 impl<E: SliceElement> IndexExpand<NativeExpand<usize>> for SliceExpand<E> {
     type Output = E::ExpandType;
+    type PlaceOutput<'a>
+        = E::ExpandType
+    where
+        E: 'a;
 
     fn __expand_index_method(&self, scope: &Scope, index: NativeExpand<usize>) -> &Self::Output {
-        read_offset::expand::<E>(scope, self, index, true)
+        scope.create_kernel_ref(elem_ptr::expand::<E>(scope, self, index, true))
+    }
+
+    fn __expand_index_owned_method(
+        &self,
+        scope: &Scope,
+        index: NativeExpand<usize>,
+    ) -> Self::Output {
+        elem_ptr::expand::<E>(scope, self, index, true)
     }
 }
 
@@ -793,7 +832,7 @@ impl<E: SliceElement> IndexMutExpand<NativeExpand<usize>> for SliceExpand<E> {
         scope: &Scope,
         index: NativeExpand<usize>,
     ) -> &mut Self::Output {
-        write_offset::expand::<E>(scope, self, index, true)
+        scope.create_kernel_ref(elem_ptr::expand::<E>(scope, self, index, true))
     }
 }
 
@@ -832,30 +871,16 @@ fn elem_ptr<E: SliceElement>(
     index_expand(scope, list, index, checked)
 }
 
-mod read_offset {
+mod elem_ptr {
     use super::*;
 
-    pub fn expand<'a, E: SliceElement>(
+    pub(super) fn expand<E: SliceElement>(
         scope: &Scope,
         slice: &SliceExpand<E>,
         index: NativeExpand<usize>,
         checked: bool,
-    ) -> &'a <E as cubecl::prelude::CubeType>::ExpandType {
+    ) -> <E as cubecl::prelude::CubeType>::ExpandType {
         let elem = elem_ptr(scope, slice, index, checked);
-        scope.create_kernel_ref(E::__expand_place(scope, elem.into()))
-    }
-}
-
-mod write_offset {
-    use super::*;
-
-    pub fn expand<'a, E: SliceElement>(
-        scope: &Scope,
-        slice: &SliceExpand<E>,
-        index: <usize as CubeType>::ExpandType,
-        checked: bool,
-    ) -> &'a mut E::ExpandType {
-        let elem = elem_ptr(scope, slice, index, checked);
-        scope.create_kernel_ref(E::__expand_place(scope, elem.into()))
+        E::__expand_place(scope, elem.into())
     }
 }

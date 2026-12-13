@@ -1,20 +1,30 @@
-/// Scheduler based multi-stream support.
-pub mod scheduler;
-
-mod allocation_planner;
-pub mod base;
 mod capture;
+mod creator;
 mod execute_scope;
-mod failures;
+mod pool;
+mod pool_tainter;
+mod scheduler;
+mod tainter;
+mod tainter_lender;
+
+#[cfg(test)]
+mod test_harness;
 
 #[cfg(multi_threading)]
 mod event;
 
-pub use allocation_planner::{Divergence, Placement, PlannedAllocation};
-pub use base::*;
-pub use capture::*;
-pub use execute_scope::*;
-pub use failures::*;
+pub use capture::{CaptureEnd, Divergence, Placement, StreamCapture, TouchedPage};
+pub use execute_scope::{ExecuteScope, ScopedOutcome, ScopedWriter};
+pub use scheduler::{
+    SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerRelocation, SchedulerStrategy,
+    TaskEnqueuer,
+};
+pub use tainter::Tainter;
 
 #[cfg(multi_threading)]
-pub use event::*;
+pub use event::{EventStreamSyncer, MultiStream, ResolvedStreams};
+
+use creator::StreamCreator;
+use pool::StreamPool;
+use pool_tainter::PoolTainter;
+use tainter_lender::TainterLender;
