@@ -18,7 +18,7 @@ enum State {
 }
 
 impl TimestampProfiler {
-    /// If there is some profiling registered.
+    /// Whether no profiling window is open.
     pub fn is_empty(&self) -> bool {
         self.windows.is_empty()
     }
