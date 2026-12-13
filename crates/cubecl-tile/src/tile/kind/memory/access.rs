@@ -2643,6 +2643,85 @@ mod tests {
     }
 
     #[test]
+    fn widening_names_the_width_widened_gives() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let tile = dense_smem_bf16(&scope, Space::new(&[(A, 4), (S, 2), (B, 16)]));
+        let width = tile
+            .__expand_widened_method(&scope)
+            .__expand_vector_size_method(&scope);
+        assert_eq!(
+            tile.__expand_widening_method(&scope),
+            Widening::Wider { vector_size: width }
+        );
+    }
+
+    #[test]
+    fn a_window_addressing_no_axis_is_not_widened() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let tile = dense_smem_bf16(&scope, Space::new(&[(B, 16)]));
+        let held = tile.__expand_restricted_method(&scope, B, 3);
+        assert_eq!(
+            held.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::NoAxes)
+        );
+    }
+
+    #[test]
+    fn a_scope_stating_no_device_is_not_widened() {
+        let projection = Projection::direct(&[A, B]);
+        assert_eq!(
+            WidenedPlan::choose(&plain_widened_window(&projection), None),
+            Err(WideningRefusal::NoDeviceProperties)
+        );
+    }
+
+    #[test]
+    fn a_device_without_memory_reinterpret_does_not_widen() {
+        let device = crate::test_scope::bare_device();
+        let projection = Projection::direct(&[A, B]);
+        assert_eq!(
+            WidenedPlan::choose(&plain_widened_window(&projection), Some(&device)),
+            Err(WideningRefusal::NoMemoryReinterpret)
+        );
+    }
+
+    #[test]
+    fn a_device_without_aligned_or_unaligned_access_does_not_widen() {
+        let mut device = device_with_reinterpret(usize::MAX);
+        device.features.alignment = false;
+        device.features.unaligned_io = false;
+        let projection = Projection::direct(&[A, B]);
+        assert_eq!(
+            WidenedPlan::choose(&plain_widened_window(&projection), Some(&device)),
+            Err(WideningRefusal::NoAlignedAccess)
+        );
+    }
+
+    #[test]
+    fn a_window_failing_two_conditions_names_the_one_tested_first() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.paged = true;
+        window.signed = true;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Paged)
+        );
+    }
+
+    #[test]
+    fn a_tile_at_the_widest_load_the_device_offers_is_not_widened() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let wide =
+            dense_smem_bf16(&scope, Space::new(&[(A, 4), (B, 16)])).__expand_widened_method(&scope);
+        assert_eq!(
+            wide.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::AtWidestLoad)
+        );
+    }
+
+    #[test]
     fn widened_composes_with_padded_row_arrangement() {
         let device = device_with_reinterpret(usize::MAX);
         let projection = Projection::direct(&[A, B]);

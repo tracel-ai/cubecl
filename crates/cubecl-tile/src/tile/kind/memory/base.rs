@@ -1937,4 +1937,28 @@ mod tests {
             .store
             .__expand_widened_method::<f32, Const<3>>(&scope);
     }
+
+    #[test]
+    fn a_placed_store_moved_to_a_later_line_stays_placed() {
+        use crate::tile::kind::base::TileKindExpand;
+
+        let scope = crate::test_scope::test_scope();
+        let tile = Memory::__expand_smem::<f32>(
+            &scope,
+            &Space::new(&[(Dimension(0), 12)]),
+            1,
+            StageStorage::STRIDED,
+            0,
+        );
+        let TileKindExpand::Memory(memory) = tile.kind() else {
+            panic!("expected memory tile");
+        };
+        let mut store = memory.store.clone();
+        store.serve_placed();
+        let start: NativeExpand<usize> = 4usize.into_expand(&scope);
+
+        let moved = store.__expand_starting_at_line_method::<f32>(&scope, start);
+
+        assert!(moved.is_placed());
+    }
 }

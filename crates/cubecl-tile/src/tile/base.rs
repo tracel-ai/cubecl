@@ -1991,6 +1991,7 @@ mod tests {
     use crate::space::base::Space;
     use crate::space::dimension::Dimension;
     use crate::stage::base::StageStorage;
+    use crate::tile::kind::memory::access::WideningRefusal;
     use crate::tile::kind::plane::base::PlaneTile;
     use crate::tile::kind::plane::registers::{Accumulation, RegisterData};
     use cubecl::ir::Scope;
@@ -2123,6 +2124,32 @@ mod tests {
             .__expand_tile_method::<f32>(&scope);
 
         recipe.__expand_restricted_method(&scope, ROW, 2);
+    }
+
+    #[test]
+    fn a_scaled_tile_is_not_widened() {
+        let scope = test_scope();
+        let values = shared(&scope, &[(ROW, 4), (COL, 8)]);
+        let scale = shared(&scope, &[(ROW, 4), (COL, 8)]);
+
+        let scaled = values.__expand_mul_method(&scope, &scale);
+
+        assert_eq!(
+            scaled.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::Scaled)
+        );
+    }
+
+    #[test]
+    fn a_recipe_is_not_widened() {
+        let scope = test_scope();
+        let recipe = Procedural::__expand_zero::<f32>(&scope, Space::new(&[(ROW, 4), (COL, 8)]))
+            .__expand_tile_method::<f32>(&scope);
+
+        assert_eq!(
+            recipe.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::NotMemory)
+        );
     }
 
     #[test]
