@@ -9,6 +9,7 @@ use crate::stream::{PoolTainter, StreamCapture, StreamPool, Tainter};
 use core::sync::atomic::{AtomicBool, Ordering};
 use cubecl_runtime::server::DeviceCaptures;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 
 pub const MAX_STREAM_COUNT: u8 = 4;
 
@@ -17,6 +18,8 @@ pub struct GatedStreamSyncer {
     pub captures: DeviceCaptures,
     /// Whether every wait on an event fails, as on a poisoned device.
     pub poisoned: bool,
+    /// Told of each host wait as it starts.
+    pub waits: Option<Sender<()>>,
 }
 
 impl GatedStreamSyncer {
@@ -26,6 +29,7 @@ impl GatedStreamSyncer {
             gate,
             captures: DeviceCaptures::default(),
             poisoned: false,
+            waits: None,
         }
     }
 
@@ -39,6 +43,7 @@ impl GatedStreamSyncer {
 pub struct GatedStream {
     gate: Arc<AtomicBool>,
     poisoned: bool,
+    waits: Option<Sender<()>>,
     pub capturing: StreamCapture,
 }
 
@@ -46,6 +51,7 @@ pub struct GatedStream {
 pub struct GatedEvent {
     gate: Arc<AtomicBool>,
     poisoned: bool,
+    waits: Option<Sender<()>>,
 }
 
 impl Tainter for GatedStream {
@@ -67,6 +73,7 @@ impl EventStreamSyncer for GatedStreamSyncer {
         Ok(GatedStream {
             gate: self.gate.clone(),
             poisoned: self.poisoned,
+            waits: self.waits.clone(),
             capturing: StreamCapture::new(&self.captures),
         })
     }
@@ -75,6 +82,7 @@ impl EventStreamSyncer for GatedStreamSyncer {
         GatedEvent {
             gate: stream.gate.clone(),
             poisoned: stream.poisoned,
+            waits: stream.waits.clone(),
         }
     }
 
@@ -83,6 +91,11 @@ impl EventStreamSyncer for GatedStreamSyncer {
     }
 
     fn sync_host(event: Self::Event) -> Result<(), ServerError> {
+        if let Some(waits) = &event.waits {
+            waits
+                .send(())
+                .expect("the test should listen for the waits");
+        }
         while !event.gate.load(Ordering::Acquire) {
             std::thread::yield_now();
         }

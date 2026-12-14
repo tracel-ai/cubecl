@@ -610,23 +610,6 @@ impl MetalEvent {
         self.fault()
     }
 
-    /// Block until the event is signaled, by work that succeeded or faulted.
-    ///
-    /// # Errors
-    ///
-    /// A timeout.
-    pub fn wait_signaled(&self) -> Result<(), ServerError> {
-        let timeout_ms = 60_000;
-        let result = (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms);
-        if !result {
-            return Err(ServerError::Generic {
-                reason: "Metal event wait timed out".to_string(),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
-            });
-        }
-        Ok(())
-    }
-
     /// Make the work `queue` submits from here wait for this event.
     pub fn sync_device(self, queue: &mut MetalQueue) {
         if std::ptr::eq(
@@ -651,6 +634,23 @@ impl MetalEvent {
 }
 
 impl MetalEvent {
+    /// Block until the event is signaled, by work that succeeded or faulted.
+    ///
+    /// # Errors
+    ///
+    /// A timeout.
+    fn wait_signaled(&self) -> Result<(), ServerError> {
+        let timeout_ms = 60_000;
+        let result = (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms);
+        if !result {
+            return Err(ServerError::Generic {
+                reason: "Metal event wait timed out".to_string(),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            });
+        }
+        Ok(())
+    }
+
     /// The stream's sticky fault slot, as the error a wait on a signaled
     /// event fails with. Read after an acquire fence, so it sees every fault
     /// recorded before the event was signaled.
