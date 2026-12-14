@@ -307,7 +307,7 @@ fn held_over_summed_weights(
     }
 }
 
-/// Four times the sum, plus where the cell lies in the drained window.
+/// Four times the sum, plus where its line starts, counted from the tile's origin.
 #[derive(CubeType, Clone)]
 struct Ramp;
 
@@ -319,12 +319,13 @@ impl CellMapper for Ramp {
     }
 }
 
-/// What [`Ramp`] makes of the sum at `[m, n]`, a tile's cells counted from the tile's origin.
+/// What [`Ramp`] makes of the sum at `[m, n]`, the first cell of its line.
 fn ramped(sum: f32, m: usize, n: usize) -> i32 {
     (4. * sum) as i32 + (100 * (m % TILE_ROWS) + n % TILE_COLUMNS) as i32
 }
 
-/// Halves, so a sum of their products is no integer until the mapper scales it.
+/// Half-integers, exact in `f32`, whose products sum to quarters: [`Ramp`]'s `4 ×` makes a sum an
+/// integer.
 fn halves(len: usize, salt: usize) -> Vec<f32> {
     (0..len)
         .map(|i| ((i * 7 + salt) % 9) as f32 - 3.5)
@@ -335,7 +336,7 @@ fn halves(len: usize, salt: usize) -> Vec<f32> {
 /// buffer filled with `fill`: the whole buffer, and the operands on the host.
 fn run_mapped(stride: usize, fill: f32) -> (HostData, Vec<f32>, Vec<f32>) {
     let client: Client = cubecl::test_device().client();
-    let launcher = tap_launcher(&client);
+    let launcher = tap_launcher(&client, COLUMNS);
     let x = halves(ROWS + TAPS - 1, 1);
     let w = halves(TAPS * COLUMNS, 3);
     let lhs = tensor(&client, &[x.len()], x.clone());
@@ -384,12 +385,60 @@ fn a_mapped_sum_drains_only_its_window_cells() {
     }
 }
 
+/// Columns in whole lines of [`LINE`], the last tile half past them.
+const LINED_COLUMNS: usize = 36;
+
+#[test]
+fn a_sum_mapped_in_lines_stores_at_f16() {
+    let client: Client = cubecl::test_device().client();
+    let (f16_ty, f32_ty) = (half::f16::elem_type_native(), f32::elem_type_native());
+    if !client.properties().supports_type(f16_ty) {
+        ValidationResult::Skipped("device stores no f16".to_string()).enforce();
+        return;
+    }
+    let launcher = tap_launcher(&client, LINED_COLUMNS);
+    let x = halves(ROWS + TAPS - 1, 1);
+    let w = halves(TAPS * LINED_COLUMNS, 3);
+    let lhs = tensor(&client, &[x.len()], x.clone());
+    let rhs = tensor(&client, &[TAPS, LINED_COLUMNS], w.clone());
+    let out = TestInput::builder(client.clone(), Shape::new([ROWS, LINED_COLUMNS]))
+        .dtype(f16_ty)
+        .zeros()
+        .generate_without_host_data();
+    let lined = |handle: &TensorHandle, dtype, dimensions: &[Dimension]| {
+        TileTensorLaunch::new(
+            handle.clone().binding().into_tensor_arg(),
+            dtype,
+            LINE,
+            TileSpec::direct(dimensions).boundary(BoundaryPolicy::Every(Boundary::Zero)),
+        )
+    };
+
+    held_over_steps::launch::<RampSumFinisher>(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        operand(&lhs, windowed_rows()),
+        lined(&rhs, f32_ty, &[K, N]),
+        lined(&out, f16_ty, &[M, N]),
+        launcher.partitioning_arg(),
+    );
+
+    let out = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+    for m in 0..ROWS {
+        for n in 0..LINED_COLUMNS {
+            let want = ramped(window_sum(&x, &w, m, n), m, n - n % LINE);
+            assert_eq!(out.get_f32(&[m, n]), want as f32, "[{m}, {n}]");
+        }
+    }
+}
+
 /// One tile of the output a turn, its taps walked in steps.
-fn tap_launcher(client: &Client) -> Launcher {
+fn tap_launcher(client: &Client, columns: usize) -> Launcher {
     implied(
         client,
         Partitioning::new(
-            Space::new(&[(M, ROWS), (N, COLUMNS), (K, TAPS)]),
+            Space::new(&[(M, ROWS), (N, columns), (K, TAPS)]),
             Levels::leaf(&[(M, TILE_ROWS), (N, TILE_COLUMNS), (K, TAP_STEP)])
                 .walk_every(&[K])
                 .walk_every(&[M, N])
@@ -397,12 +446,6 @@ fn tap_launcher(client: &Client) -> Launcher {
         ),
         Form::Static,
     )
-}
-
-fn values(len: usize, salt: usize) -> Vec<f32> {
-    (0..len)
-        .map(|i| ((i * 7 + salt) % 9) as f32 * 0.5 - 2.)
-        .collect()
 }
 
 fn tensor(client: &Client, shape: &[usize], values: Vec<f32>) -> TensorHandle {
@@ -432,15 +475,16 @@ fn windowed_rows() -> TileSpec {
 
 /// `Σ_k x[m + k] · w[k, n]` on the host.
 fn window_sum(x: &[f32], w: &[f32], m: usize, n: usize) -> f32 {
-    (0..TAPS).map(|k| x[m + k] * w[k * COLUMNS + n]).sum()
+    let columns = w.len() / TAPS;
+    (0..TAPS).map(|k| x[m + k] * w[k * columns + n]).sum()
 }
 
 #[test]
 fn held_sum_over_a_gathered_lhs_matches_the_host() {
     let client: Client = cubecl::test_device().client();
-    let launcher = tap_launcher(&client);
-    let x = values(ROWS + TAPS - 1, 1);
-    let w = values(TAPS * COLUMNS, 3);
+    let launcher = tap_launcher(&client, COLUMNS);
+    let x = halves(ROWS + TAPS - 1, 1);
+    let w = halves(TAPS * COLUMNS, 3);
     let lhs = tensor(&client, &[x.len()], x.clone());
     let rhs = tensor(&client, &[TAPS, COLUMNS], w.clone());
     let out = tensor(&client, &[ROWS, COLUMNS], vec![0.; ROWS * COLUMNS]);
@@ -467,9 +511,9 @@ fn held_sum_over_a_gathered_lhs_matches_the_host() {
 #[test]
 fn held_sum_with_a_procedural_sum_rhs() {
     let client: Client = cubecl::test_device().client();
-    let launcher = tap_launcher(&client);
-    let x = values(ROWS + TAPS - 1, 1);
-    let (w, o) = (values(TAPS * COLUMNS, 3), values(TAPS * COLUMNS, 5));
+    let launcher = tap_launcher(&client, COLUMNS);
+    let x = halves(ROWS + TAPS - 1, 1);
+    let (w, o) = (halves(TAPS * COLUMNS, 3), halves(TAPS * COLUMNS, 5));
     let lhs = tensor(&client, &[x.len()], x.clone());
     let weight = tensor(&client, &[TAPS, COLUMNS], w.clone());
     let offsets = tensor(&client, &[TAPS, COLUMNS], o.clone());
