@@ -220,7 +220,9 @@ fn sinks_window(
     #[comptime] plane_rows: usize,
 ) -> Tile {
     let mut window = Tile::scratch::<f32>(&plane.walk(), comptime!(vec![Q]), StageStorage::STRIDED);
-    fill_rows(&mut window, sinks, plane.origin(Q), queries, plane_rows);
+    if UNIT_POS_PLANE == 0 {
+        fill_rows(&mut window, sinks, plane.origin(Q), queries, plane_rows);
+    }
     sync_plane();
     window
 }
@@ -245,7 +247,7 @@ fn write_logsumexp(
 }
 
 /// Each of a plane's `plane_rows` rows from `first` read from `values` into `window`, one cell a
-/// row, the plane's first unit copying them all. A row past `queries` reads the last.
+/// row, all by the calling unit. A row past `queries` reads the last.
 #[cube]
 fn fill_rows(
     window: &mut Tile,
@@ -256,15 +258,13 @@ fn fill_rows(
 ) {
     let mut cells = window.flat_mut::<f32, Const<1>>();
     let last = queries as usize - 1;
-    if UNIT_POS_PLANE == 0 {
-        for r in 0..plane_rows {
-            cells.write(r, Vector::cast_from(values[(first + r).min(last)]));
-        }
+    for r in 0..plane_rows {
+        cells.write(r, Vector::cast_from(values[(first + r).min(last)]));
     }
 }
 
 /// Each of a plane's `plane_rows` rows from `first` copied from `window`, one cell a row, into
-/// `values`, the plane's first unit copying them all. A row past `queries` is not written.
+/// `values`, the plane's units taking the rows in turns. A row past `queries` is not written.
 #[cube]
 fn copy_rows(
     window: &Tile,
@@ -274,12 +274,12 @@ fn copy_rows(
     #[comptime] plane_rows: usize,
 ) {
     let cells = window.flat::<f32, Const<1>>();
-    if UNIT_POS_PLANE == 0 {
-        for r in 0..plane_rows {
-            if first + r < queries as usize {
-                values[first + r] = cells.read(r).extract(0usize);
-            }
+    let mut r = UNIT_POS_PLANE as usize;
+    while r < plane_rows {
+        if first + r < queries as usize {
+            values[first + r] = cells.read(r).extract(0usize);
         }
+        r += PLANE_DIM as usize;
     }
 }
 
