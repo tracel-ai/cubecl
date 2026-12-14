@@ -546,7 +546,8 @@ fn gather_problem(
 ///
 /// # Assumptions
 ///
-/// - `lhs` and `rhs` are unscaled, and `lhs` is not factorized.
+/// - `lhs` and `rhs` are unscaled.
+/// - `lhs` is a buffer or a recipe evaluated whole at each coordinate.
 /// - Their walk fills the block: its rows, its columns, its line width, the values a step sums,
 ///   and one matrix.
 #[cube]
@@ -566,8 +567,8 @@ pub fn contract_held<E: Numeric, EL: Numeric, ER: Numeric>(
     let factors = lhs.factors();
     comptime!(assert!(
         factors.is_none(),
-        "mma: the separable schedule of a factorized lhs is not served into a register block; \
-         contract it into a memory window"
+        "mma: a register block gathers a lhs evaluated whole; contract a factorized one, on its \
+         separable schedule, into a memory window"
     ));
     let (width, step) = (held.vector_size(), held.contracted_per_step());
     // A block summing runs drains each into one value.
@@ -733,11 +734,14 @@ mod tests {
     use super::*;
     use crate::layout::projection::axis_map::PhysicalAxisMap;
     use crate::ops::matmul::software_matmul::SoftwareMatmul;
+    use crate::stage::base::StageStorage;
     use crate::test_scope::test_scope;
     use crate::tile::base::TileExpand;
-    use crate::tile::kind::plane::registers::Accumulation;
+    use crate::tile::kind::plane::registers::{Accumulation, BlockFill, RegisterDataExpand};
+    use crate::tile::kind::procedural::constant::{Constant, ConstantExpand};
     use crate::tile::kind::procedural::kind::Procedural;
     use crate::tile::kind::procedural::normalization::DivGuard;
+    use crate::tile::kind::procedural::separable::Factors;
     use cubecl::ir::Scope;
 
     const M: Dimension = Dimension(0);
@@ -1031,23 +1035,70 @@ mod tests {
         Procedural::__expand_zero::<f32>(scope, space).__expand_tile_method::<f32>(scope)
     }
 
+    /// A `rows × cols` block over `[M, N]` that gathers its operands.
+    fn held(scope: &Scope, rows: usize, cols: usize) -> RegisterDataExpand {
+        // A line of one value, and a step contracting one.
+        let scalar = 1;
+        let out = Space::new(&[(M, rows), (N, cols)]);
+        RegisterData::__expand_alloc::<f32>(
+            scope,
+            rows,
+            cols,
+            MatrixDimensions::trailing(&out),
+            scalar,
+            scalar,
+            BlockFill::Gather,
+            SoftwareMatmul::with_register_budget(64),
+            Accumulation::Contraction(Semiring::SumProd),
+        )
+    }
+
+    /// A one computed at each coordinate of `space`, stated as one factor.
+    #[cube]
+    fn factorized<T: Numeric>(#[comptime] space: Space) -> Tile {
+        let mut factors = Sequence::<Constant<T>>::new();
+        factors.push(Constant::<T> {
+            value: T::from_int(1),
+        });
+        let recipe = Factors::<Constant<T>>::new(factors);
+        Procedural::separable::<T, Factors<Constant<T>>>(space, recipe).tile::<T>()
+    }
+
     #[test]
     #[should_panic(expected = "does not fill the held block")]
     fn opening_one_shape_then_contracting_another_panics() {
         let scope = test_scope();
-        let out = Space::new(&[(M, 4), (N, 8)]);
-        let mut held = RegisterData::__expand_alloc::<f32>(
-            &scope,
-            4,
-            6,
-            MatrixDimensions::trailing(&out),
-            1,
-            1,
-            SoftwareMatmul::with_register_budget(64),
-            Accumulation::Contraction(Semiring::SumProd),
-        );
+        let mut held = held(&scope, 4, 6);
         let lhs = computed(&scope, Space::new(&[(M, 4), (K0, 2)]));
         let rhs = computed(&scope, Space::new(&[(K0, 2), (N, 8)]));
+        let out = Space::new(&[(M, 4), (N, 8)]);
+
+        contract_held::expand::<f32, f32, f32>(&scope, &mut held, &lhs, &rhs, &out);
+    }
+
+    #[test]
+    #[should_panic(expected = "reaches a register block unscaled")]
+    fn a_gathered_scaled_operand_is_refused() {
+        let scope = test_scope();
+        let mut held = held(&scope, 4, 8);
+        let buffer = |space| Tile::__expand_shared::<f32>(&scope, space, StageStorage::STRIDED);
+        let values = buffer(Space::new(&[(M, 4), (K0, 2)]));
+        let scale = buffer(Space::new(&[(M, 4), (K0, 2)]));
+        let lhs = values.__expand_mul_method(&scope, &scale);
+        let rhs = computed(&scope, Space::new(&[(K0, 2), (N, 8)]));
+        let out = Space::new(&[(M, 4), (N, 8)]);
+
+        contract_held::expand::<f32, f32, f32>(&scope, &mut held, &lhs, &rhs, &out);
+    }
+
+    #[test]
+    #[should_panic(expected = "gathers a lhs evaluated whole")]
+    fn a_factorized_lhs_is_refused() {
+        let scope = test_scope();
+        let mut held = held(&scope, 4, 8);
+        let lhs = factorized::expand::<f32>(&scope, Space::new(&[(M, 4), (K0, 2)]));
+        let rhs = computed(&scope, Space::new(&[(K0, 2), (N, 8)]));
+        let out = Space::new(&[(M, 4), (N, 8)]);
 
         contract_held::expand::<f32, f32, f32>(&scope, &mut held, &lhs, &rhs, &out);
     }

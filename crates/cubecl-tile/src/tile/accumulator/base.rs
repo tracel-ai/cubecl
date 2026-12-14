@@ -13,6 +13,7 @@ use crate::algebra::semiring::Semiring;
 use crate::dialect::DrainOp;
 use crate::ops::matmul::instruction::{FragmentSource, Instruction, MmaShape};
 use crate::ops::matmul::instruction::{OpenedBy, ShapedInstruction};
+use crate::ops::matmul::leaf::memory::shape::ContractShape;
 use crate::ops::matmul::leaf::{Side, memory};
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
 use crate::space::base::Space;
@@ -38,7 +39,7 @@ use crate::tile::kind::plane::base::{
 };
 use crate::tile::kind::plane::matrix_grid::partition_shape;
 use crate::tile::kind::plane::mma::base::MmaFragmentSpec;
-use crate::tile::kind::plane::registers::Accumulation;
+use crate::tile::kind::plane::registers::{Accumulation, BlockFill};
 use crate::tile::placement::Placement;
 
 /// The shape a plane-resident accumulator is opened at: `tiles` per plane, each the `m × n` of
@@ -235,6 +236,7 @@ pub fn block_reducer<EA: Numeric>(
         register_cells: Some(RegisterCellShape {
             vector_size,
             contracted_per_step: 1,
+            fill: BlockFill::Matrices,
         }),
         accumulation: Accumulation::Reduction(monoid),
     });
@@ -293,7 +295,7 @@ pub fn drained_into(this: &Tile, dest: &Tile) {
 }
 
 #[cube]
-pub fn drained_mapped_into<M: CellMapper>(this: &Tile, dest: &Tile, mapper: &M) {
+pub fn drained_mapped_into<M: CellMapper>(this: &Tile, dest: &Tile, mapper: M) {
     intrinsic!(|scope| DrainOp::trace(scope, |scope| {
         drain_mapped::expand::<M>(scope, this, dest, mapper)
     }))
@@ -552,30 +554,34 @@ pub fn register_accumulator<EA: Numeric>(
          (Tile::accumulating)"
     ));
     let gathers = memory::gather::needs_gather(lhs, rhs);
-    // A block contracting runs along the contraction sums each into its cell, one value wide, or,
-    // asked for partials, keeps a run's products a lane each in a cell as wide as the run. The
-    // gathered walk always keeps them.
-    let width = comptime!(if contracted_per_step > 1 {
-        contracting_width(config.partials || gathers, contracted_per_step)
-    } else {
+    let fill = comptime!(BlockFill::of(gathers));
+    // The gathered walk always keeps a run's products a lane each.
+    let width = comptime!(block_line_width(
+        config.partials || gathers,
+        contracted_per_step,
         rw
-    });
+    ));
     let place = comptime!(out.placement().clone());
     let spec = comptime!(AccumulatorSpec {
         form: Instruction::Registers { config },
         register_cells: Some(RegisterCellShape {
             vector_size: width,
             contracted_per_step,
+            fill,
         }),
         accumulation: Accumulation::Contraction(semiring),
     });
     accumulator_in::<EA>(&place, lhs, spec)
 }
 
-/// The width of a cell of a block contracting runs of `contracted_per_step` values: the run's
-/// where it keeps `partials`, one value otherwise.
-fn contracting_width(partials: bool, contracted_per_step: usize) -> usize {
-    if partials { contracted_per_step } else { 1 }
+/// The width of a block's lines over an rhs `rw` wide: the walk's, or one value where a run of
+/// `contracted_per_step` values is summed into its cell, its partials not kept.
+fn block_line_width(keeps_partials: bool, contracted_per_step: usize, rw: usize) -> usize {
+    if contracted_per_step > 1 && !keeps_partials {
+        1
+    } else {
+        ContractShape::line_width_of(contracted_per_step, rw)
+    }
 }
 
 /// `place`, the output's, as an accumulator of `rows · cols` lays it: its rows along the free
@@ -755,7 +761,7 @@ fn drain_into(this: &Tile, dest: &Tile) {
 /// [`drained_mapped_into`](Tile::drained_mapped_into)'s drain, as tracing writes it inside the
 /// op.
 #[cube]
-fn drain_mapped<M: CellMapper>(this: &Tile, dest: &Tile, mapper: &M) {
+fn drain_mapped<M: CellMapper>(this: &Tile, dest: &Tile, mapper: M) {
     let place = comptime!(this.placement().clone());
     // Each holder drains its one block, whose coordinates the mapper takes as `dest`'s.
     comptime!(assert!(
@@ -788,17 +794,17 @@ fn drain_mapped<M: CellMapper>(this: &Tile, dest: &Tile, mapper: &M) {
 fn store_mapped<A: Numeric, O: Numeric, M: CellMapper>(
     sum: &PlaneTile,
     dest: &mut Tile,
-    mapper: &M,
+    mapper: M,
     #[comptime] space: &Space,
 ) {
     match (sum, dest.kind_mut()) {
         (PlaneTile::Registers(block), TileKind::Memory(d)) => {
             block.store_mapped_window::<A, O, M>(d, space, mapper)
         }
-        _ => panic!(
-            "Tile::drained_mapped_into: a register sum (Tile::register_accumulator) drains \
-             through a mapper into a memory window"
-        ),
+        (PlaneTile::Registers(_), _) => {
+            panic!("Tile::drained_mapped_into: a sum drains through a mapper into a memory window")
+        }
+        _ => panic!("Tile::drained_mapped_into: only a register sum drains through a mapper"),
     }
 }
 
@@ -1377,9 +1383,15 @@ mod tests {
     use super::*;
     use crate::space::partition::base::Partitioning;
     extern crate cubecl as cubecl_runtime;
+    use crate::operand::storage::Write;
     use crate::space::{CubeOrder, PlaneOrder};
+    use crate::stage::base::StageStorage;
     use crate::test_scope::test_scope;
+    use crate::tile::accumulator::cell_mapper::Unmapped;
+    use crate::tile::base::TileExpand;
+    use crate::tile::kind::plane::registers::RegisterData;
     use crate::tile::kind::procedural::kind::Procedural;
+    use cubecl::ir::Scope;
     use cubecl_runtime::TestRuntime;
 
     const M: Dimension = Dimension(0);
@@ -1468,5 +1480,81 @@ mod tests {
             block.contracted_per_step(),
         );
         assert_eq!(shape, (4, 6, 1, 1));
+        assert_eq!(block.__expand_fill_method(&scope), BlockFill::Gather);
+    }
+
+    /// The extents of the small sums a mapped drain is refused on.
+    const ROWS: usize = 2;
+    const COLS: usize = 4;
+    /// A line of one value, and a step contracting one.
+    const SCALAR: usize = 1;
+
+    /// A `ROWS × COLS` register sum over `[M, N]` with `levels` below it.
+    #[cube]
+    fn register_sum(#[comptime] levels: Vec<Level>) -> Tile {
+        let space = comptime!(Space::new(&[(M, ROWS), (N, COLS)]));
+        let block = RegisterData::alloc::<f32>(
+            ROWS,
+            COLS,
+            comptime!(MatrixDimensions::trailing(&space)),
+            SCALAR,
+            SCALAR,
+            comptime!(BlockFill::Matrices),
+            comptime!(SoftwareMatmul::with_register_budget(16)),
+            comptime!(Accumulation::Contraction(Semiring::SumProd)),
+        );
+        Tile::new::<f32>(
+            TileKind::new_PlaneTile(PlaneTile::new_Registers(block)),
+            comptime!(Placement::new(space, 0, levels)),
+        )
+    }
+
+    /// A `2 × 4` memory window over `[M, N]`.
+    fn window(scope: &Scope) -> TileExpand {
+        let space = Space::new(&[(M, 2), (N, 4)]);
+        Tile::__expand_shared::<f32>(scope, space, StageStorage::STRIDED)
+    }
+
+    #[test]
+    #[should_panic(expected = "the leaf below the sum should span")]
+    fn a_mapped_drain_refuses_a_sum_cut_into_blocks() {
+        let scope = test_scope();
+        let levels = Levels::leaf(&[(M, 1), (N, 4)]).walk_every(&[M]).build();
+        let sum = register_sum::expand(&scope, levels);
+
+        drain_mapped::expand::<Unmapped>(&scope, &sum, &window(&scope), ());
+    }
+
+    #[test]
+    #[should_panic(expected = "only a register sum")]
+    fn a_mapped_drain_refuses_a_sum_that_is_no_register_block() {
+        let scope = test_scope();
+
+        drain_mapped::expand::<Unmapped>(&scope, &window(&scope), &window(&scope), ());
+    }
+
+    #[test]
+    #[should_panic(expected = "through a mapper into a memory window")]
+    fn a_mapped_drain_refuses_a_destination_outside_memory() {
+        let scope = test_scope();
+        let sum = register_sum::expand(&scope, Vec::new());
+        let computed = Procedural::__expand_zero::<f32>(&scope, Space::new(&[(M, 2), (N, 4)]))
+            .__expand_tile_method::<f32>(&scope);
+
+        drain_mapped::expand::<Unmapped>(&scope, &sum, &computed, ());
+    }
+
+    #[test]
+    #[should_panic(expected = "the destination should replace its cells")]
+    fn a_mapped_drain_refuses_a_destination_that_adds() {
+        let scope = test_scope();
+        let sum = register_sum::expand(&scope, Vec::new());
+        let mut adding = window(&scope);
+        let TileKindExpand::Memory(memory) = adding.kind_mut() else {
+            panic!("Tile::shared should be a memory tile");
+        };
+        memory.access_mut().write = Write::Accumulate;
+
+        drain_mapped::expand::<Unmapped>(&scope, &sum, &adding, ());
     }
 }

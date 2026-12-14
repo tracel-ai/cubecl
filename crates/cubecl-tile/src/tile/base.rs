@@ -200,6 +200,12 @@ impl Tile {
     /// - An operand packed under scales is the one this sum was opened over, a window of it, a
     ///   stage of it filled for this sum, or fragments [`factor_fragments`](Tile::factor_fragments)
     ///   loaded of it for this sum.
+    /// - Into a [register sum](Tile::register_accumulator) opened against operands read as one
+    ///   matrix each, every operand in memory is read as one matrix.
+    /// - Into a register sum opened against a gathered or computed operand, every operand is
+    ///   unscaled, `lhs` is a buffer or a recipe evaluated whole at each coordinate, and the
+    ///   operands have the shape the sum was opened against: the same rows, columns, line width
+    ///   and contracted values a step, and one matrix.
     ///
     /// # Guarantees
     ///
@@ -211,6 +217,7 @@ impl Tile {
     ///
     /// - Expansion panics when an operand is decoded under another split than the one this sum
     ///   decided for it, which breaks the Assumption.
+    /// - Expansion panics when an Assumption on a register sum is broken.
     pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
         matmul::mma(self, lhs, rhs, FragmentLoads::Whole)
     }
@@ -347,22 +354,13 @@ impl Tile {
     /// What this output sums `lhs · rhs` into under `semiring`, at the element `EA`, opened at
     /// the semiring's identity: a register block run under `config`, each unit holding its own
     /// cells. Asks nothing of the hardware. An operand gathered through its projection or computed
-    /// from its coordinates is read a cell at a time.
-    ///
-    /// # Assumptions
-    ///
-    /// - Every [`mma`](Tile::mma) contracts operands of the shape the sum was opened against: the
-    ///   same rows, columns, line width and contracted values a step, and one matrix.
+    /// from its coordinates is read a cell at a time. A sum opened against one, whose step
+    /// contracts more than one value, holds partials of each cell, so it can only be drained.
     ///
     /// # Guarantees
     ///
     /// - The block holds the sum, at `EA`, of every [`mma`](Tile::mma) since it was opened, and
     ///   nothing is written before it drains.
-    ///
-    /// # Panics
-    ///
-    /// - Expansion panics where a gathered or computed operand does not fill the block, is scaled,
-    ///   or is factorized.
     pub fn register_accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,
@@ -397,8 +395,9 @@ impl Tile {
     ///
     /// # Assumptions
     ///
-    /// - `self` is a register sum and `dest` a memory window.
+    /// - `self` is a register sum.
     /// - The sum is held whole: the leaf below it spans exactly the sum's extents.
+    /// - `dest` is a memory window that replaces its cells ([`Write::Replace`](crate::kind::Write)).
     ///
     /// # Guarantees
     ///
@@ -407,8 +406,9 @@ impl Tile {
     ///
     /// # Panics
     ///
-    /// - Expansion panics where an Assumption is broken.
-    pub fn drained_mapped_into<M: CellMapper>(&self, dest: &Tile, mapper: &M) {
+    /// - Expansion panics where `self` is no register sum, where it is not held whole, where
+    ///   `dest` is no memory window, or where `dest` adds into its cells.
+    pub fn drained_mapped_into<M: CellMapper>(&self, dest: &Tile, mapper: M) {
         accumulator::drained_mapped_into::<M>(self, dest, mapper)
     }
 
@@ -2065,6 +2065,7 @@ mod tests {
     use crate::stage::base::StageStorage;
     use crate::tile::kind::memory::access::WideningRefusal;
     use crate::tile::kind::plane::base::PlaneTile;
+    use crate::tile::kind::plane::registers::BlockFill;
     use crate::tile::kind::plane::registers::{Accumulation, RegisterData};
     use cubecl::ir::Scope;
 
@@ -2150,6 +2151,7 @@ mod tests {
             comptime!(MatrixDimensions::trailing(&space)),
             1usize,
             1usize,
+            comptime!(BlockFill::Matrices),
             comptime!(SoftwareMatmul::with_register_budget(16)),
             comptime!(Accumulation::Contraction(Semiring::SumProd)),
         );

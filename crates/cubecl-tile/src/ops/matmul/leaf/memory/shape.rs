@@ -100,13 +100,18 @@ impl ContractShape {
         self.rhs_matrix(rhs).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// The values one line of the walk's register block holds: a run's partials at a summing
-    /// step, the rhs's width otherwise.
+    /// The values one line of the walk's register block holds.
     pub fn line_width(&self) -> usize {
-        if self.contracted_per_step > 1 {
-            self.contracted_per_step
+        ContractShape::line_width_of(self.contracted_per_step, self.vw)
+    }
+
+    /// [`line_width`](Self::line_width) of a walk summing `contracted_per_step` values a step over
+    /// an rhs `vw` wide: a run's partials at a summing step, the rhs's width otherwise.
+    pub fn line_width_of(contracted_per_step: usize, vw: usize) -> usize {
+        if contracted_per_step > 1 {
+            contracted_per_step
         } else {
-            self.vw
+            vw
         }
     }
 

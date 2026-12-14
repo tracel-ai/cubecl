@@ -6,7 +6,7 @@ use crate::tile::kind::base::TileKindExpand;
 use crate::tile::kind::plane::mma::base::MmaFragmentExpand;
 use crate::tile::kind::plane::mma::block_scaled::assert_block_scaled;
 use crate::tile::kind::plane::mma::lane_runs::{lane_run_steps, loads_one_deep_run};
-use crate::tile::kind::plane::registers::assert_whole_cells;
+use crate::tile::kind::plane::registers::{BlockFill, assert_whole_cells};
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout},
     prelude::*,
@@ -61,6 +61,8 @@ pub struct RegisterCellShape {
     pub vector_size: usize,
     /// The values of a cell one step of the rhs brings, in values.
     pub contracted_per_step: usize,
+    /// How the block takes the operands it does not hold.
+    pub fill: BlockFill,
 }
 
 /// One plane-level tile, by encoding ([`Instruction`]). A plane group MMA's is a plane group's
@@ -1773,6 +1775,7 @@ fn register_acc_tiles<T: Numeric>(
             dimensions,
             cells.vector_size,
             cells.contracted_per_step,
+            cells.fill,
             config,
             spec.accumulation,
         ));
@@ -2252,6 +2255,7 @@ mod tests {
             register_cells: Some(RegisterCellShape {
                 vector_size: 1,
                 contracted_per_step: 1,
+                fill: BlockFill::Matrices,
             }),
             accumulation: Accumulation::Contraction(Semiring::SumProd),
         };

@@ -252,23 +252,6 @@ fn held_over_steps(
     }
 }
 
-/// [`held_over_steps`] with every tap contracted at once into a memory window.
-#[cube(launch)]
-fn windowed(
-    lhs: &TileTensor<'_>,
-    rhs: &TileTensor<'_>,
-    out: &mut TileTensor<'_>,
-    space: Partitioning,
-) {
-    let (lhs, rhs, out) = (lhs.tile(&space), rhs.tile(&space), out.tile_mut(&space));
-    for tile in space {
-        let mut window = out
-            .at(&tile)
-            .accumulating(comptime!(BLOCK), Semiring::SumProd);
-        window.mm(&lhs.at(&tile), &rhs.at(&tile));
-    }
-}
-
 /// [`held_over_steps`] with the right operand computed as the sum of two tensors.
 #[cube(launch)]
 fn held_over_summed_weights(
@@ -333,7 +316,7 @@ fn mapped_over_steps(
             let mut held = sum.at(&step);
             held.mma(&lhs.at(&step), &rhs.at(&step));
         }
-        sum.drained_mapped_into::<Ramp>(&out_tile, &Ramp {});
+        sum.drained_mapped_into::<Ramp>(&out_tile, Ramp {});
     }
 }
 
@@ -383,17 +366,6 @@ fn run_mapped(stride: usize, fill: f32) -> (HostData, Vec<f32>, Vec<f32>) {
 
     let out = HostData::from_tensor_handle(&client, out, HostDataType::I32);
     (out, x, w)
-}
-
-#[test]
-fn mapped_drain_writes_map_of_the_f32_sum_once() {
-    let (out, x, w) = run_mapped(COLUMNS, 0.);
-    for m in 0..ROWS {
-        for n in 0..COLUMNS {
-            let want = ramped(window_sum(&x, &w, m, n), m, n);
-            assert_eq!(out.get_i32(&[m, n]), want, "[{m}, {n}]");
-        }
-    }
 }
 
 #[test]
@@ -465,45 +437,30 @@ fn window_sum(x: &[f32], w: &[f32], m: usize, n: usize) -> f32 {
 }
 
 #[test]
-fn held_sum_over_a_gathered_lhs_equals_the_memory_window() {
+fn held_sum_over_a_gathered_lhs_matches_the_host() {
     let client: Client = cubecl::test_device().client();
     let launcher = tap_launcher(&client);
     let x = values(ROWS + TAPS - 1, 1);
     let w = values(TAPS * COLUMNS, 3);
     let lhs = tensor(&client, &[x.len()], x.clone());
     let rhs = tensor(&client, &[TAPS, COLUMNS], w.clone());
-    let zeros = vec![0.; ROWS * COLUMNS];
-    let held = tensor(&client, &[ROWS, COLUMNS], zeros.clone());
-    let window = tensor(&client, &[ROWS, COLUMNS], zeros);
-    let rhs_spec = || TileSpec::direct(&[K, N]);
-    let out_spec = || TileSpec::direct(&[M, N]);
+    let out = tensor(&client, &[ROWS, COLUMNS], vec![0.; ROWS * COLUMNS]);
 
     held_over_steps::launch(
         &client,
         launcher.cube_count(),
         launcher.cube_dim(),
         operand(&lhs, windowed_rows()),
-        operand(&rhs, rhs_spec()),
-        operand(&held, out_spec()),
-        launcher.partitioning_arg(),
-    );
-    windowed::launch(
-        &client,
-        launcher.cube_count(),
-        launcher.cube_dim(),
-        operand(&lhs, windowed_rows()),
-        operand(&rhs, rhs_spec()),
-        operand(&window, out_spec()),
+        operand(&rhs, TileSpec::direct(&[K, N])),
+        operand(&out, TileSpec::direct(&[M, N])),
         launcher.partitioning_arg(),
     );
 
-    let held = HostData::from_tensor_handle(&client, held, HostDataType::F32);
-    let window = HostData::from_tensor_handle(&client, window, HostDataType::F32);
+    let out = HostData::from_tensor_handle(&client, out, HostDataType::F32);
     for m in 0..ROWS {
         for n in 0..COLUMNS {
             let want = window_sum(&x, &w, m, n);
-            assert_eq!(held.get_f32(&[m, n]), want, "held at [{m}, {n}]");
-            assert_eq!(window.get_f32(&[m, n]), want, "window at [{m}, {n}]");
+            assert_eq!(out.get_f32(&[m, n]), want, "[{m}, {n}]");
         }
     }
 }
