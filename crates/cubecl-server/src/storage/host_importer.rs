@@ -266,8 +266,10 @@ mod tests {
 
     #[test]
     fn an_atomic_range_registers_once() {
-        let (driver, mut first, _) = devices();
-        first.import(&HostAtomicRange::zeroed(1).into()).unwrap();
+        let (driver, mut first, mut second) = devices();
+        let host = HostImport::from(HostAtomicRange::zeroed(1));
+        first.import(&host).unwrap();
+        second.import(&host).unwrap();
         assert_eq!(driver.pins.get(), 1);
     }
 

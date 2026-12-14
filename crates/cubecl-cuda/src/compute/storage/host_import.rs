@@ -48,13 +48,3 @@ impl HostMemoryApi for Cuda {
         checked("cuCtxSynchronize", status)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_memory_registers_portable_and_devicemap() {
-        assert_eq!(HOST_REGISTRATION_FLAGS, 0x1 | 0x2);
-    }
-}

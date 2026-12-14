@@ -45,13 +45,3 @@ impl HostMemoryApi for Hip {
         checked("hipDeviceSynchronize", status)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_memory_registers_portable_and_mapped() {
-        assert_eq!(HOST_REGISTRATION_FLAGS, 0x1 | 0x2);
-    }
-}

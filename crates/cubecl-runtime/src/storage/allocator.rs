@@ -44,7 +44,7 @@ pub trait StorageAllocator: Send {
     /// # Errors
     ///
     /// [`IoError::HostMemoryRefused`] when this storage imports no host memory, which is the
-    /// default, or the driver refuses to pin it.
+    /// default, or no atomic range, or the driver refuses to pin it.
     fn import_host_memory(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
         Err(IoError::HostMemoryRefused {
             reason: format!("this storage imports no host memory ({host:?})").into(),

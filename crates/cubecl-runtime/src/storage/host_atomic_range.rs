@@ -11,14 +11,15 @@ const WORD_BYTES: usize = core::mem::size_of::<AtomicU32>();
 /// kernels read in place, while the host stores to it.
 ///
 /// The words are shared behind an [`Arc`]: the host stores through [`AtomicU32`], so a device
-/// reading them concurrently sees whole words, and the memory stays pinned while any clone or
-/// import lives. It is not built on `Bytes`, which hands out `&[u8]` while the host stores
+/// reading them concurrently sees whole words. The memory stays allocated while any clone lives,
+/// and pinned while any import does. It is not built on `Bytes`, which hands out `&[u8]` while the host stores
 /// through atomics.
 ///
 /// # Assumptions
 ///
-/// - A kernel that spins on a word sees the exit value stored before the device is synchronized,
-///   cleaned up or dropped, since each waits for its work.
+/// - The value a spinning kernel waits for is stored without first waiting on any call to that
+///   device's client: a read, a sync, a cleanup, an allocation that frees memory and dropping the
+///   device all wait for the kernel. Storing it from a drop guard covers a panic.
 /// - Kernels read the words only with `Atomic::load_at(SyncScope::System)`: a plain read may be
 ///   hoisted or cached and never see a store.
 ///
@@ -29,7 +30,7 @@ const WORD_BYTES: usize = core::mem::size_of::<AtomicU32>();
 ///
 /// Only per-word visibility is promised: a host `Relaxed` store with a device relaxed system-scope
 /// load orders nothing across words, so a protocol that writes data and then raises a flag needs
-/// a `Release` store on the host and an acquire load on the device.
+/// a `Release` store on the host and, after the load that sees it, `sync_system` on the device.
 ///
 /// # Examples
 ///
@@ -47,18 +48,18 @@ pub struct HostAtomicRange {
 }
 
 impl HostAtomicRange {
-    /// At least `words` zeroed words, rounded up to whole [`HOST_MEMORY_ALIGNMENT_BYTES`] pages.
+    /// At least `word_count` zeroed words, rounded up to whole [`HOST_MEMORY_ALIGNMENT_BYTES`] pages.
     ///
     /// # Assumptions
     ///
-    /// `words`, in bytes and rounded up to whole pages, fits the largest allocation.
+    /// `word_count`, in bytes and rounded up to whole pages, fits the largest allocation.
     ///
     /// # Panics
     ///
     /// When the size in bytes overflows `usize` or the largest allocation, which breaks the
     /// Assumption.
-    pub fn zeroed(words: usize) -> Self {
-        let bytes = words
+    pub fn zeroed(word_count: usize) -> Self {
+        let bytes = word_count
             .checked_mul(WORD_BYTES)
             .map(|bytes| bytes.max(1))
             .and_then(|bytes| bytes.checked_next_multiple_of(HOST_MEMORY_ALIGNMENT_BYTES))

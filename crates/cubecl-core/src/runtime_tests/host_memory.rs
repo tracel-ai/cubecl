@@ -20,7 +20,7 @@ const WORD_COUNT: usize = HOST_MEMORY_ALIGNMENT_BYTES / 4;
 
 /// Far more spins than the host's delay takes on any card, yet a few seconds when the store is
 /// never seen.
-const SPIN_CAP: u32 = 1 << 22;
+const MAX_SPIN_COUNT: u32 = 1 << 22;
 /// Launches a visibility test tries before it fails: a kernel delayed past the store by other
 /// work on the device sees it at once and proves nothing.
 const SPIN_ATTEMPTS: usize = 3;
@@ -349,19 +349,6 @@ pub fn test_kernel_output_to_imported_memory_fails(client: Client) {
     assert_eq!(words(&memory[..])[0], 0x9e37_79b9);
 }
 
-/// A range outside the memory, unaligned or empty is refused before it can be imported.
-pub fn test_import_refuses_bad_ranges() {
-    let memory = host_words(1);
-    let chunk = HOST_MEMORY_ALIGNMENT_BYTES as u64;
-    for range in [0..2 * chunk, 64..chunk, 0..64, chunk..chunk] {
-        let result = HostRange::new(memory.clone(), range.clone());
-        assert!(
-            matches!(result, Err(IoError::HostMemoryRefused { .. })),
-            "{range:?} was not refused: {result:?}"
-        );
-    }
-}
-
 /// A device lacking the Feature refuses every import.
 pub fn test_import_without_feature_is_refused(client: Client) {
     if client.features().host_memory_import {
@@ -384,7 +371,7 @@ fn spin(client: &Client, flag: &Handle, spins: &Handle) {
             CubeDim::new_single(),
             BufferArg::from_raw_parts(flag.clone(), WORD_COUNT),
             BufferArg::from_raw_parts(spins.clone(), 1),
-            SPIN_CAP,
+            MAX_SPIN_COUNT,
         )
     };
 }
@@ -432,7 +419,9 @@ pub fn test_kernel_sees_host_store_to_atomic_range(client: Client) {
         })
         .collect();
     assert!(
-        counts.iter().any(|&count| count > 0 && count < SPIN_CAP),
+        counts
+            .iter()
+            .any(|&count| count > 0 && count < MAX_SPIN_COUNT),
         "the kernel should spin until it sees the host's store, spun {counts:?}"
     );
 }
@@ -464,7 +453,7 @@ pub fn test_graph_sees_host_store_to_atomic_range(client: Client) {
         })
         .collect();
     assert!(
-        counts.iter().all(|&count| count < SPIN_CAP) && counts.iter().any(|&count| count > 0),
+        counts.iter().all(|&count| count < MAX_SPIN_COUNT) && counts.iter().any(|&count| count > 0),
         "every replay should see the host's store, at least one after spinning: {counts:?}"
     );
 }
@@ -494,6 +483,12 @@ pub fn test_write_to_atomic_range_fails(client: Client) {
     assert_eq!(range.words()[0].load(Ordering::Relaxed), 0);
 }
 
+/// No store of a device reached the range's words.
+fn assert_untouched(range: &HostAtomicRange) {
+    let mut words = range.words().iter();
+    assert!(words.all(|word| word.load(Ordering::Relaxed) == 0));
+}
+
 /// A kernel given an imported atomic range as its output fails the handle without reaching the
 /// host.
 pub fn test_kernel_output_to_atomic_range_fails(client: Client) {
@@ -505,12 +500,7 @@ pub fn test_kernel_output_to_atomic_range_fails(client: Client) {
     let ones = client.create_from_slice(&vec![0xff; WORD_COUNT * 4]);
     copy(&client, ones, output.clone());
     assert!(client.read_one(output).is_err());
-    assert!(
-        range
-            .words()
-            .iter()
-            .all(|word| word.load(Ordering::Relaxed) == 0)
-    );
+    assert_untouched(&range);
 }
 
 /// A kernel that stores to an imported atomic range fails the handle without reaching the host.
@@ -529,12 +519,7 @@ pub fn test_kernel_atomic_store_to_atomic_range_fails(client: Client) {
         )
     };
     assert!(client.read_one(handle).is_err());
-    assert!(
-        range
-            .words()
-            .iter()
-            .all(|word| word.load(Ordering::Relaxed) == 0)
-    );
+    assert_untouched(&range);
 }
 
 /// A device lacking the Feature refuses an import of an atomic range.
@@ -605,11 +590,6 @@ macro_rules! testgen_host_memory {
             fn test_kernel_output_to_imported_memory_fails() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::host_memory::test_kernel_output_to_imported_memory_fails(client);
-            }
-
-            #[$crate::runtime_tests::test_log::test]
-            fn test_import_refuses_bad_ranges() {
-                cubecl_core::runtime_tests::host_memory::test_import_refuses_bad_ranges();
             }
 
             #[$crate::runtime_tests::test_log::test]

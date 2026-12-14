@@ -871,7 +871,7 @@ pub trait Server:
     /// # Errors
     ///
     /// [`IoError::HostMemoryRefused`] when the device imports no host memory, which is the
-    /// default, a stream records a graph, or the driver refuses it.
+    /// default, or no atomic range, a stream records a graph, or the driver refuses it.
     fn import_host_memory(
         &mut self,
         host: HostImport,
