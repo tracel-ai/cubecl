@@ -25,6 +25,7 @@ pub struct Driver {
     pub refuse_pin: Cell<bool>,
     pub refuse_mapping: Cell<bool>,
     pub refuse_unpin: Cell<bool>,
+    pub refuse_wait: Cell<bool>,
     /// Whether a recorded event completed, or the error its query returns.
     pub done: Cell<Option<Result<bool, DriverError>>>,
     pub queries: Cell<usize>,
@@ -76,9 +77,11 @@ impl EventApi for Fake {
 
     fn event_wait(event: &usize) -> Result<(), DriverError> {
         driver().waited.borrow_mut().push(*event);
-        let done = driver().done.take().unwrap_or(Ok(true));
-        driver().done.set(Some(done.clone().map(|_| true)));
-        done.map(|_| ())
+        if driver().refuse_wait.get() {
+            return Err(DriverError::new("wait", 1));
+        }
+        driver().done.set(Some(Ok(true)));
+        Ok(())
     }
 
     fn event_elapsed(_start: &usize, _end: &usize) -> Result<Duration, DriverError> {
