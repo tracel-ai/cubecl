@@ -16,6 +16,13 @@ Each one arrives as a `PlironArtifact`, which a runtime calls into.
 LLVM is vendored through `tracel-llvm-bundler` by this crate's `build.rs`, so
 there is no system LLVM to install.
 
+The build links a system LLVM instead when `CUBECL_LLVM_PREFIX` names one
+(the directory holding `bin/llvm-config`), or when the `llvm-config` on `PATH`
+points at a shared install of the bundled LLVM's major.minor version, the one
+`llvm-sys` accepts. The install is linked the way its `llvm-config` reports it.
+Without `CUBECL_LLVM_PREFIX`, a `llvm-config` of another version, or a
+static-only one, is ignored, and the bundled LLVM is the fallback.
+
 ## Layout
 
 | Module             | What it does                                                                  |
