@@ -25,6 +25,7 @@ use crate::space::partition::level::Level;
 use crate::space::partition::levels::Levels;
 use crate::space::region::Region;
 use crate::space::walk::base::Walk;
+use crate::tile::accumulator::cell_mapper::CellMapper;
 use crate::tile::accumulator::drain::{DrainPass, DrainPlan};
 use crate::tile::base::Tile;
 use crate::tile::destination::{
@@ -289,6 +290,13 @@ fn partition_with_scratch<Served: Numeric>(
 #[cube]
 pub fn drained_into(this: &Tile, dest: &Tile) {
     intrinsic!(|scope| DrainOp::trace(scope, |scope| { drain_into::expand(scope, this, dest) }))
+}
+
+#[cube]
+pub fn drained_mapped_into<M: CellMapper>(this: &Tile, dest: &Tile, mapper: &M) {
+    intrinsic!(|scope| DrainOp::trace(scope, |scope| {
+        drain_mapped::expand::<M>(scope, this, dest, mapper)
+    }))
 }
 
 #[cube]
@@ -741,6 +749,56 @@ fn drain_into(this: &Tile, dest: &Tile) {
         SumDrain::Scaled => drain_into(&this.with_scales_applied(), dest),
         SumDrain::OpensScratch => drain_into(&this.clone().with_scratch(Scratch::OneTile), dest),
         SumDrain::AsOpened => drain_as_opened::<Served, Out>(this, dest),
+    }
+}
+
+/// [`drained_mapped_into`](Tile::drained_mapped_into)'s drain, as tracing writes it inside the
+/// op.
+#[cube]
+fn drain_mapped<M: CellMapper>(this: &Tile, dest: &Tile, mapper: &M) {
+    let place = comptime!(this.placement().clone());
+    // Each holder drains its one block, whose coordinates the mapper takes as `dest`'s.
+    comptime!(assert!(
+        place.space.leaf(place.below()) == place.space,
+        "Tile::drained_mapped_into: the leaf below the sum should span {:?} exactly; drain a sum \
+         cut into blocks region by region, each block into its own window",
+        place.space
+    ));
+    let define!(Served) = this.element();
+    let define!(Out) = dest.element();
+    let sum = this.with_scales_applied();
+    let held = comptime!(dest.placement().space.in_order_of(&place.space));
+    let mut window = dest.clone();
+    match &sum.kind() {
+        TileKind::PlanePartition(p) => {
+            store_mapped::<Served, Out, M>(&p.fragment(), &mut window, mapper, &held)
+        }
+        TileKind::PlaneTile(t) => store_mapped::<Served, Out, M>(t, &mut window, mapper, &held),
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!("Tile::drained_mapped_into: only a register sum drains through a mapper")
+        }
+    }
+}
+
+/// The register block `sum` stored into the memory window `dest` through `mapper`.
+#[cube]
+fn store_mapped<A: Numeric, O: Numeric, M: CellMapper>(
+    sum: &PlaneTile,
+    dest: &mut Tile,
+    mapper: &M,
+    #[comptime] space: &Space,
+) {
+    match (sum, dest.kind_mut()) {
+        (PlaneTile::Registers(block), TileKind::Memory(d)) => {
+            block.store_mapped_window::<A, O, M>(d, space, mapper)
+        }
+        _ => panic!(
+            "Tile::drained_mapped_into: a register sum (Tile::register_accumulator) drains \
+             through a mapper into a memory window"
+        ),
     }
 }
 

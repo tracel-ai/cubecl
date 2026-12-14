@@ -3,8 +3,8 @@
 //! ([`DimensionSlices::scale_add`]), then drained into a window that lists its dimensions in the
 //! other order, a one-wide one between them, against the host.
 //!
-//! Also a register sum over a gathered or a computed operand, contracted a tap step at a time,
-//! against the host.
+//! Also a register sum over a gathered or a computed operand, contracted a tap step at a time and
+//! drained as it is or through a [`CellMapper`], against the host.
 //!
 //! [`Tile::scratch_in_lines`]: cubecl_tile::Tile::scratch_in_lines
 //! [`DimensionSlices::scale_add`]: cubecl_tile::DimensionSlices::scale_add
@@ -12,12 +12,14 @@
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{client::Client, prelude::*, std::tensor::TensorHandle, zspace::Shape};
 use cubecl_tile::{
-    Dimension, Launcher, Levels, Partitioning, Projection, Region, Scratch, Semiring,
-    SoftwareMatmul, Space, StageStorage, Tile, TileSpec, TileTensor, TileTensorLaunch,
+    CellMapper, CellMapperExpand, Dimension, Launcher, Levels, Partitioning, Projection, Region,
+    Scratch, Semiring, SoftwareMatmul, Space, StageStorage, Tile, TileSpec, TileTensor,
+    TileTensorLaunch,
     kind::Boundary,
     launch::BoundaryPolicy,
     layout::PhysicalAxisMap,
     procedural::{MemoryValues, Procedural, Reads, Recipe, RecipeCoords, RecipeExpand, Sum},
+    space::Coords,
 };
 
 use super::{Form, implied};
@@ -295,6 +297,119 @@ fn held_over_summed_weights(
             held.mma(&lhs.at(&step), &rhs.at(&step));
         }
         sum.drained_into(&out_tile);
+    }
+}
+
+/// Four times the sum, plus where the cell lies in the drained window.
+#[derive(CubeType, Clone)]
+struct Ramp;
+
+#[cube]
+impl CellMapper for Ramp {
+    fn map<W: Size>(&self, at: &Coords<u32>, sum: Vector<f32, W>) -> Vector<f32, W> {
+        let offset = at.at(0usize) * 100 + at.at(1usize);
+        sum * Vector::new(4.0) + Vector::<f32, W>::cast_from(f32::cast_from(offset))
+    }
+}
+
+/// [`held_over_steps`] drained through [`Ramp`].
+#[cube(launch)]
+fn mapped_over_steps(
+    lhs: &TileTensor<'_>,
+    rhs: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
+    space: Partitioning,
+) {
+    let (lhs, rhs, out) = (lhs.tile(&space), rhs.tile(&space), out.tile_mut(&space));
+    for tile in space {
+        let out_tile = out.at(&tile);
+        let sum = out_tile.register_accumulator::<f32>(
+            &lhs.at(&tile),
+            &rhs.at(&tile),
+            comptime!(BLOCK),
+            Semiring::SumProd,
+        );
+        for step in tile {
+            let mut held = sum.at(&step);
+            held.mma(&lhs.at(&step), &rhs.at(&step));
+        }
+        sum.drained_mapped_into::<Ramp>(&out_tile, &Ramp {});
+    }
+}
+
+/// What [`Ramp`] makes of the sum at `[m, n]`, a tile's cells counted from the tile's origin.
+fn ramped(sum: f32, m: usize, n: usize) -> i32 {
+    (4. * sum) as i32 + (100 * (m % TILE_ROWS) + n % TILE_COLUMNS) as i32
+}
+
+/// Halves, so a sum of their products is no integer until the mapper scales it.
+fn halves(len: usize, salt: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| ((i * 7 + salt) % 9) as f32 - 3.5)
+        .collect()
+}
+
+/// [`mapped_over_steps`] into an `i32` output `[ROWS, COLUMNS]` whose rows lie `stride` apart in a
+/// buffer filled with `fill`: the whole buffer, and the operands on the host.
+fn run_mapped(stride: usize, fill: f32) -> (HostData, Vec<f32>, Vec<f32>) {
+    let client: Client = cubecl::test_device().client();
+    let launcher = tap_launcher(&client);
+    let x = halves(ROWS + TAPS - 1, 1);
+    let w = halves(TAPS * COLUMNS, 3);
+    let lhs = tensor(&client, &[x.len()], x.clone());
+    let rhs = tensor(&client, &[TAPS, COLUMNS], w.clone());
+    let out = TestInput::builder(client.clone(), Shape::new([ROWS, stride]))
+        .dtype(i32::elem_type_native())
+        .custom(vec![fill; ROWS * stride])
+        .generate_without_host_data();
+    let mut window = out.clone().binding();
+    window.shape = [ROWS, COLUMNS].into();
+    window.strides = [stride, 1].into();
+
+    mapped_over_steps::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        operand(&lhs, windowed_rows()),
+        operand(&rhs, TileSpec::direct(&[K, N])),
+        TileTensorLaunch::new(
+            window.into_tensor_arg(),
+            i32::elem_type_native(),
+            1,
+            TileSpec::direct(&[M, N]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
+        ),
+        launcher.partitioning_arg(),
+    );
+
+    let out = HostData::from_tensor_handle(&client, out, HostDataType::I32);
+    (out, x, w)
+}
+
+#[test]
+fn mapped_drain_writes_map_of_the_f32_sum_once() {
+    let (out, x, w) = run_mapped(COLUMNS, 0.);
+    for m in 0..ROWS {
+        for n in 0..COLUMNS {
+            let want = ramped(window_sum(&x, &w, m, n), m, n);
+            assert_eq!(out.get_i32(&[m, n]), want, "[{m}, {n}]");
+        }
+    }
+}
+
+#[test]
+fn mapped_drain_skips_masked_cells() {
+    const FILL: i32 = -999_999;
+    let stride = COLUMNS + TILE_COLUMNS;
+    let (out, x, w) = run_mapped(stride, FILL as f32);
+    for m in 0..ROWS {
+        for n in 0..stride {
+            let want = if n < COLUMNS {
+                ramped(window_sum(&x, &w, m, n), m, n)
+            } else {
+                FILL
+            };
+            assert_eq!(out.get_i32(&[m, n]), want, "[{m}, {n}]");
+        }
     }
 }
 

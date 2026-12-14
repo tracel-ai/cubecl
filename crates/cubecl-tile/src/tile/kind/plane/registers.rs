@@ -10,11 +10,12 @@ use crate::ops::matmul::leaf::promoted;
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
 use crate::space::base::Space;
 use crate::space::matrix::MatrixDimensions;
+use crate::tile::accumulator::cell_mapper::{CellMapper, CellMapperExpand, IdentityCellMapper};
 use crate::tile::accumulator::drain::Drain;
 use crate::tile::base::Tile;
 use crate::tile::cell_scales::{CellScales, HeldCell};
 use crate::tile::kind::memory::base::Memory;
-use crate::tile::kind::memory::view::matrix::MatrixViewMut;
+use crate::tile::kind::memory::view::matrix::{MatrixViewMut, TileMatrix};
 use crate::tile::kind::procedural::kind::Procedural;
 use crate::tile::kind::raw::{Raw, Registers};
 use crate::tile::slices::{Broadcast, DimensionSlices};
@@ -81,6 +82,15 @@ pub struct RegisterData {
     /// What this block accumulates, and so the `⊕` its partials merge under.
     #[cube(comptime)]
     accumulation: Accumulation,
+}
+
+/// What a drain stores of a finished line.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum CellMapping {
+    /// The line cast to the sink's element.
+    Unmapped,
+    /// The mapper's value of the line in `f32`, then cast.
+    Mapped,
 }
 
 /// Whether a block of `vector_size`-wide lines contracting `contracted_per_step` values a step
@@ -311,7 +321,23 @@ impl RegisterData {
     ) {
         register_line_width(self.vector_size);
         let size!(A) = comptime!(cells_per_line(self.contracted_per_step, self.vector_size));
-        self.drain::<T, Out, A>(mem, space);
+        let identity = IdentityCellMapper {};
+        let mapping = comptime!(CellMapping::Unmapped);
+        self.drain::<T, Out, A, IdentityCellMapper>(mem, space, &identity, mapping);
+    }
+
+    /// [`store_cast_window`](Self::store_cast_window), each line handed to `mapper` in `f32`
+    /// before it is cast.
+    pub fn store_mapped_window<T: Numeric, Out: Numeric, M: CellMapper>(
+        &self,
+        mem: &mut Memory,
+        #[comptime] space: &Space,
+        mapper: &M,
+    ) {
+        register_line_width(self.vector_size);
+        let size!(A) = comptime!(cells_per_line(self.contracted_per_step, self.vector_size));
+        let mapping = comptime!(CellMapping::Mapped);
+        self.drain::<T, Out, A, M>(mem, space, mapper, mapping);
     }
 }
 
@@ -542,11 +568,51 @@ impl RegisterData {
         }
     }
 
+    /// What the drain stores for the finished `line` at row `row`, column line `col`.
+    fn stored<T: Numeric, Out: Numeric, A: Size, M: CellMapper>(
+        &self,
+        line: Vector<T, RA>,
+        #[comptime] row: usize,
+        #[comptime] col: usize,
+        mapper: &M,
+        #[comptime] mapping: CellMapping,
+        #[comptime] space: &Space,
+    ) -> Vector<Out, A> {
+        match comptime!(mapping) {
+            CellMapping::Unmapped => self.drained::<T, Out, A>(line),
+            CellMapping::Mapped => self.mapped::<T, Out, A, M>(line, row, col, mapper, space),
+        }
+    }
+
+    /// `mapper`'s value of the finished `line`, cast to the sink's element.
+    fn mapped<T: Numeric, Out: Numeric, A: Size, M: CellMapper>(
+        &self,
+        line: Vector<T, RA>,
+        #[comptime] row: usize,
+        #[comptime] col: usize,
+        mapper: &M,
+        #[comptime] space: &Space,
+    ) -> Vector<Out, A> {
+        let width = comptime!(cells_per_line(self.contracted_per_step, self.vector_size));
+        let at = TileMatrix::value_coords(
+            (row as u32).runtime(),
+            (col as u32).runtime(),
+            0usize,
+            space,
+            comptime!(self.dimensions),
+            width,
+        );
+        let sum = self.drained::<T, f32, A>(line);
+        Vector::<Out, A>::cast_from(mapper.map::<A>(&at, sum))
+    }
+
     /// [`store_cast_window`](Self::store_cast_window) into a sink of `A`-wide cells.
-    fn drain<T: Numeric, Out: Numeric, A: Size>(
+    fn drain<T: Numeric, Out: Numeric, A: Size, M: CellMapper>(
         &self,
         mem: &mut Memory,
         #[comptime] space: &Space,
+        mapper: &M,
+        #[comptime] mapping: CellMapping,
     ) {
         let data = self.data.at::<T>();
         let mem_write = comptime!(mem.access().write);
@@ -556,42 +622,56 @@ impl RegisterData {
 
         // Split at comptime: a per-line `match` plus a unit guard breaks the CPU backend.
         match comptime!(Drain::of(unit_share, mem_write)) {
-            Drain::EachUnit => self.drain_each_unit::<T, Out, A>(data, &mut sink),
-            Drain::UnitZero => self.drain_from_unit_zero::<T, Out, A>(data, &mut sink),
-            Drain::PlaneReduce => self.drain_plane_reduced::<T, Out, A>(data, &mut sink, monoid),
-            Drain::GroupReduce { unit_bits } => {
-                self.drain_group_reduced::<T, Out, A>(data, &mut sink, monoid, unit_bits)
+            Drain::EachUnit => {
+                self.drain_each_unit::<T, Out, A, M>(data, &mut sink, mapper, mapping, space)
             }
+            Drain::UnitZero => {
+                self.drain_from_unit_zero::<T, Out, A, M>(data, &mut sink, mapper, mapping, space)
+            }
+            Drain::PlaneReduce => self.drain_plane_reduced::<T, Out, A, M>(
+                data, &mut sink, monoid, mapper, mapping, space,
+            ),
+            Drain::GroupReduce { unit_bits } => self.drain_group_reduced::<T, Out, A, M>(
+                data, &mut sink, monoid, unit_bits, mapper, mapping, space,
+            ),
         }
     }
 
     /// [`drain`](Self::drain) where every unit writes its own block.
-    fn drain_each_unit<T: Numeric, Out: Numeric, A: Size>(
+    fn drain_each_unit<T: Numeric, Out: Numeric, A: Size, M: CellMapper>(
         &self,
         data: &Array<Vector<T, RA>>,
         sink: &mut MatrixViewMut<'_, Vector<Out, A>>,
+        mapper: &M,
+        #[comptime] mapping: CellMapping,
+        #[comptime] space: &Space,
     ) {
         #[unroll]
         for i in 0..comptime!(self.mr) {
             #[unroll]
             for n in 0..comptime!(self.nr) {
-                let cell = self.drained::<T, Out, A>(data[self.line_index(i, n)]);
+                let line = data[self.line_index(i, n)];
+                let cell = self.stored::<T, Out, A, M>(line, i, n, mapper, mapping, space);
                 sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
             }
         }
     }
 
     /// [`drain`](Self::drain) where the units hold the same block and the first one writes it.
-    fn drain_from_unit_zero<T: Numeric, Out: Numeric, A: Size>(
+    fn drain_from_unit_zero<T: Numeric, Out: Numeric, A: Size, M: CellMapper>(
         &self,
         data: &Array<Vector<T, RA>>,
         sink: &mut MatrixViewMut<'_, Vector<Out, A>>,
+        mapper: &M,
+        #[comptime] mapping: CellMapping,
+        #[comptime] space: &Space,
     ) {
         #[unroll]
         for i in 0..comptime!(self.mr) {
             #[unroll]
             for n in 0..comptime!(self.nr) {
-                let cell = self.drained::<T, Out, A>(data[self.line_index(i, n)]);
+                let line = data[self.line_index(i, n)];
+                let cell = self.stored::<T, Out, A, M>(line, i, n, mapper, mapping, space);
                 if UNIT_POS_X == 0 {
                     sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
                 }
@@ -601,11 +681,14 @@ impl RegisterData {
 
     /// [`drain`](Self::drain) where the plane's units hold parts of one block, combined under
     /// `monoid` and written by the first unit.
-    fn drain_plane_reduced<T: Numeric, Out: Numeric, A: Size>(
+    fn drain_plane_reduced<T: Numeric, Out: Numeric, A: Size, M: CellMapper>(
         &self,
         data: &Array<Vector<T, RA>>,
         sink: &mut MatrixViewMut<'_, Vector<Out, A>>,
         #[comptime] monoid: Monoid,
+        mapper: &M,
+        #[comptime] mapping: CellMapping,
+        #[comptime] space: &Space,
     ) {
         #[unroll]
         for i in 0..comptime!(self.mr) {
@@ -613,7 +696,7 @@ impl RegisterData {
             for n in 0..comptime!(self.nr) {
                 let combined =
                     UnitShare::Plane.reduce::<Vector<T, RA>>(data[self.line_index(i, n)], monoid);
-                let cell = self.drained::<T, Out, A>(combined);
+                let cell = self.stored::<T, Out, A, M>(combined, i, n, mapper, mapping, space);
                 if UNIT_POS_X == 0 {
                     sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);
                 }
@@ -623,12 +706,15 @@ impl RegisterData {
 
     /// [`drain`](Self::drain) where each group of units `unit_bits` spans holds parts of one
     /// block, combined under `monoid` and written by the group's first unit.
-    fn drain_group_reduced<T: Numeric, Out: Numeric, A: Size>(
+    fn drain_group_reduced<T: Numeric, Out: Numeric, A: Size, M: CellMapper>(
         &self,
         data: &Array<Vector<T, RA>>,
         sink: &mut MatrixViewMut<'_, Vector<Out, A>>,
         #[comptime] monoid: Monoid,
         #[comptime] unit_bits: usize,
+        mapper: &M,
+        #[comptime] mapping: CellMapping,
+        #[comptime] space: &Space,
     ) {
         #[unroll]
         for i in 0..comptime!(self.mr) {
@@ -636,7 +722,7 @@ impl RegisterData {
             for n in 0..comptime!(self.nr) {
                 let combined = comptime!(UnitShare::Group { unit_bits })
                     .reduce::<Vector<T, RA>>(data[self.line_index(i, n)], monoid);
-                let cell = self.drained::<T, Out, A>(combined);
+                let cell = self.stored::<T, Out, A, M>(combined, i, n, mapper, mapping, space);
                 let unit_in_group = UNIT_POS_X & comptime!(unit_bits as u32);
                 if unit_in_group == 0 {
                     sink.write(((i as u32).runtime(), (n as u32).runtime()), cell);

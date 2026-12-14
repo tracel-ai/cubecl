@@ -6,8 +6,8 @@ use cubecl_ir::{
 };
 use pliron::derive::op_interface_impl;
 
-/// An accumulator written out to a destination tile: its sums, scaled and cast, stored where the
-/// destination says.
+/// An accumulator written out to a destination tile: its sums, scaled, mapped where a mapper is
+/// given, and cast, stored where the destination says.
 ///
 /// Its region holds the drain as tracing wrote it, and yields nothing: what it does is the writes.
 /// Its lowering inlines the region; a backend that drains a tile another way lowers it its own way.

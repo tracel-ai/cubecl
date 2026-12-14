@@ -49,6 +49,7 @@ use crate::stage::transport::scaled;
 use crate::tile::accumulator::accumulate_view::InitFrom;
 use crate::tile::accumulator::base as accumulator;
 use crate::tile::accumulator::base::Scratch;
+use crate::tile::accumulator::cell_mapper::CellMapper;
 use crate::tile::accumulator::planes_output;
 use crate::tile::accumulator::planes_output::PlanesOutput;
 use crate::tile::accumulator::smem_accumulation;
@@ -387,6 +388,28 @@ impl Tile {
     /// It reaches the IR as one `tile.drained_into` op.
     pub fn drained_into(&self, dest: &Tile) {
         accumulator::drained_into(self, dest)
+    }
+
+    /// [`drained_into`](Tile::drained_into) for a register sum
+    /// ([`register_accumulator`](Tile::register_accumulator)), each finished line handed to
+    /// `mapper` in `f32` before the one cast to `dest`'s element. It reaches the IR as one
+    /// `tile.drained_into` op.
+    ///
+    /// # Assumptions
+    ///
+    /// - `self` is a register sum and `dest` a memory window.
+    /// - The sum is held whole: the leaf below it spans exactly the sum's extents.
+    ///
+    /// # Guarantees
+    ///
+    /// - Each cell inside `dest`'s window holds `mapper`'s value of its sum, cast to `dest`'s
+    ///   element; cells the window masks are not written.
+    ///
+    /// # Panics
+    ///
+    /// - Expansion panics where an Assumption is broken.
+    pub fn drained_mapped_into<M: CellMapper>(&self, dest: &Tile, mapper: &M) {
+        accumulator::drained_mapped_into::<M>(self, dest, mapper)
     }
 
     /// This sum, the output tile at `at`, handed to `dest`: open, consume, close. It opens and
