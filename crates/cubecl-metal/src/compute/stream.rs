@@ -127,8 +127,8 @@ impl Batch {
 /// Installs a completion handler that drops `temporaries` and, on a failed
 /// command buffer, records the fault on the stream's sticky slot. The event
 /// the buffer signals is forced on failure so dependent waiters return
-/// promptly — and fail, because every wait checks the fault slot after its
-/// event lands.
+/// promptly — and fail, because [`MetalEvent::sync_host`] checks the fault slot
+/// after its event lands.
 fn install_completion_handler(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     temporaries: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
@@ -569,8 +569,9 @@ impl MetalStream {
 pub struct MetalEvent {
     shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub value: u64,
-    /// The stream's sticky fault slot, checked after every wait: a forced
-    /// event completes the wait, and this is what fails it.
+    /// The stream's sticky fault slot, checked after every wait but
+    /// [`wait_signaled`](Self::wait_signaled): a forced event completes the wait,
+    /// and this is what fails it.
     fault: Arc<Mutex<Option<String>>>,
 }
 
@@ -605,14 +606,7 @@ impl MetalEvent {
     /// to hear — a read reports it instead of returning garbage, a write
     /// taints its destinations with it.
     pub fn sync_host(self) -> Result<(), ServerError> {
-        let timeout_ms = 60_000;
-        let result = (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms);
-        if !result {
-            return Err(ServerError::Generic {
-                reason: "Metal event wait timed out".to_string(),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
-            });
-        }
+        self.wait_signaled()?;
         self.fault()
     }
 
@@ -640,6 +634,23 @@ impl MetalEvent {
 }
 
 impl MetalEvent {
+    /// Block until the event is signaled, by work that succeeded or faulted.
+    ///
+    /// # Errors
+    ///
+    /// A timeout.
+    fn wait_signaled(&self) -> Result<(), ServerError> {
+        let timeout_ms = 60_000;
+        let result = (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms);
+        if !result {
+            return Err(ServerError::Generic {
+                reason: "Metal event wait timed out".to_string(),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            });
+        }
+        Ok(())
+    }
+
     /// The stream's sticky fault slot, as the error a wait on a signaled
     /// event fails with. Read after an acquire fence, so it sees every fault
     /// recorded before the event was signaled.
@@ -791,10 +802,34 @@ impl EventStreamSyncer for MetalEventStreamSyncer {
     }
 
     fn sync_host(event: Self::Event) -> Result<(), ServerError> {
-        event.sync_host()
+        // A faulted queue keeps its fault, and reporting it here would leak what every later
+        // batch pins.
+        event.wait_signaled()
     }
 
     fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signaled_fault_allows_collection_but_fails_the_host_wait() {
+        let device = crate::device::default_device().expect("a Metal device should be available");
+        let shared = device
+            .newSharedEvent()
+            .expect("the device should create an event");
+        let fault = Arc::new(Mutex::new(Some("batch failed".to_string())));
+        let event = MetalEvent::new(shared, 1, fault);
+        event.shared_event.setSignaledValue(event.value);
+
+        MetalEventStreamSyncer::sync_host(event.clone()).unwrap();
+        assert!(matches!(
+            event.sync_host(),
+            Err(ServerError::Generic { reason, .. }) if reason.contains("batch failed")
+        ));
     }
 }

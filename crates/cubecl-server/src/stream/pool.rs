@@ -4,12 +4,11 @@ use core::convert::Infallible;
 use cubecl_environment::stream::StreamId;
 
 /// The backend streams of a multi-stream, created on first use: a slot per
-/// regular stream, which every logical stream folds onto by `id % max_stream_count`,
-/// then the special streams.
+/// stream, which every logical stream folds onto by `id % max_stream_count`.
 ///
 /// # Assumptions
 ///
-/// - The pool holds at least one regular stream.
+/// - The pool holds at least one stream.
 ///
 /// # Guarantees
 ///
@@ -23,41 +22,40 @@ pub struct StreamPool<F: StreamCreator> {
 }
 
 impl<F: StreamCreator> StreamPool<F> {
-    /// A pool of `max_stream_count` regular and `special_stream_count` special streams,
-    /// each created by `factory` on first use.
+    /// A pool of `max_stream_count` streams, each created by `factory` on first use.
     ///
     /// # Panics
     ///
     /// When `max_stream_count` is zero.
-    pub fn new(factory: F, max_stream_count: u8, special_stream_count: u8) -> Self {
+    pub fn new(factory: F, max_stream_count: u8) -> Self {
         assert!(
             max_stream_count > 0,
-            "a stream pool should hold at least one regular stream"
+            "a stream pool should hold at least one stream"
         );
-        let len = max_stream_count as usize + special_stream_count as usize;
+        let len = max_stream_count as usize;
         let mut streams = Vec::with_capacity(len);
         streams.resize_with(len, || None);
         Self {
             streams,
             factory,
-            max_stream_count: max_stream_count as usize,
+            max_stream_count: len,
         }
     }
 
-    /// Every created stream, regular and special.
+    /// Every created stream.
     pub fn streams(&self) -> impl Iterator<Item = &F::Stream> {
         self.streams.iter().flatten()
     }
 
-    /// Every created stream, regular and special, mutably.
+    /// Every created stream, mutably.
     pub fn streams_mut(&mut self) -> impl Iterator<Item = &mut F::Stream> {
         self.streams.iter_mut().flatten()
     }
 
-    /// One id per created regular slot, `StreamId { value: slot }`, which folds back onto that
+    /// One id per created slot, `StreamId { value: slot }`, which folds back onto that
     /// slot.
     pub fn stream_ids(&self) -> impl Iterator<Item = StreamId> + '_ {
-        created_slot_ids(&self.streams[..self.max_stream_count])
+        created_slot_ids(&self.streams)
     }
 
     /// The slot `id` folds onto.
@@ -83,18 +81,9 @@ impl<F: StreamCreator> StreamPool<F> {
     ///
     /// # Panics
     ///
-    /// When `slot` is past the special streams.
+    /// When `slot` is past the pool's streams.
     pub fn get_mut_slot(&mut self, slot: usize) -> Option<&mut F::Stream> {
         self.streams[slot].as_mut()
-    }
-
-    /// The special stream `index`, mutably, when it was created.
-    ///
-    /// # Panics
-    ///
-    /// When `index` is not one of the pool's special streams.
-    pub fn special_mut(&mut self, index: u8) -> Option<&mut F::Stream> {
-        self.streams[self.max_stream_count + index as usize].as_mut()
     }
 
     /// The stream on `id`'s slot, created if it does not exist yet.
@@ -105,19 +94,6 @@ impl<F: StreamCreator> StreamPool<F> {
     pub fn get_or_create(&mut self, id: &StreamId) -> Result<&mut F::Stream, F::Error> {
         let index = self.slot_of(id);
         self.get_or_create_index(index)
-    }
-
-    /// The special stream `index`, created if it does not exist yet.
-    ///
-    /// # Errors
-    ///
-    /// As [`get_or_create`](Self::get_or_create).
-    ///
-    /// # Panics
-    ///
-    /// When `index` is not one of the pool's special streams.
-    pub fn get_or_create_special(&mut self, index: u8) -> Result<&mut F::Stream, F::Error> {
-        self.get_or_create_index(self.max_stream_count + index as usize)
     }
 }
 
@@ -165,53 +141,23 @@ mod tests {
     }
 
     #[test]
-    fn a_full_pool_reaches_its_special_stream() {
-        let mut pool = StreamPool::new(Counter(0), u8::MAX, 1);
-        let regular = *pool
-            .get_or_create(&StreamId {
-                value: u8::MAX as u64 - 1,
-            })
-            .unwrap();
-        let special = *pool.get_or_create_special(0).unwrap();
-        assert_ne!(regular, special, "the special stream has a slot of its own");
-        assert_eq!(
-            pool.streams().count(),
-            2,
-            "the special stream is in the pool"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "at least one regular stream")]
+    #[should_panic(expected = "at least one stream")]
     fn a_pool_without_streams_is_refused() {
-        StreamPool::new(Counter(0), 0, 1);
+        StreamPool::new(Counter(0), 0);
     }
 
     #[test]
     fn a_lookup_creates_no_stream() {
-        let mut pool = StreamPool::new(Counter(0), 4, 1);
+        let mut pool = StreamPool::new(Counter(0), 4);
         let id = StreamId { value: 5 };
 
         assert!(pool.get_mut(&id).is_none());
-        assert!(pool.special_mut(0).is_none());
         assert_eq!(pool.streams().count(), 0);
     }
 
     #[test]
-    fn the_stream_ids_name_regular_streams_only() {
-        let mut pool = StreamPool::new(Counter(0), 4, 1);
-        pool.get_or_create_special(0).unwrap();
-        pool.get_or_create(&StreamId { value: 2 }).unwrap();
-
-        assert_eq!(
-            pool.stream_ids().collect::<Vec<_>>(),
-            [StreamId { value: 2 }]
-        );
-    }
-
-    #[test]
     fn logical_streams_fold_onto_one_slot() {
-        let mut pool = StreamPool::new(Counter(0), 4, 0);
+        let mut pool = StreamPool::new(Counter(0), 4);
         let created = *pool.get_or_create(&StreamId { value: 1 }).unwrap();
 
         assert_eq!(pool.get(&StreamId { value: 5 }), Some(&created));
@@ -233,7 +179,7 @@ mod tests {
             }
         }
 
-        let mut pool = StreamPool::new(Failing, 4, 0);
+        let mut pool = StreamPool::new(Failing, 4);
         let id = StreamId { value: 1 };
 
         assert_eq!(pool.get_or_create(&id), Err("poisoned"));

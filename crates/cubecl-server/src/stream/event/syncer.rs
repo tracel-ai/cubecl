@@ -39,11 +39,12 @@ pub trait EventStreamSyncer: 'static {
     /// When the dependency cannot be honoured, because the work the event marks failed.
     fn sync_device(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError>;
 
-    /// Block the calling thread until `event` is reached.
+    /// Block until `event` is reached. Work preceding it on that stream has finished reading
+    /// its bindings. Other streams may still be reading them.
     ///
     /// # Errors
     ///
-    /// When the work the event marks failed, or the device is poisoned.
+    /// When the device cannot say the event was reached, e.g. because it is poisoned.
     fn sync_host(event: Self::Event) -> Result<(), ServerError>;
 
     /// Where `stream` is in the graph-capture lifecycle, and the memory its recording holds.
