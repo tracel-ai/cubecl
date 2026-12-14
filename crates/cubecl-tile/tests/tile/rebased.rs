@@ -109,8 +109,13 @@ fn handle(client: &Client, data: &[f32], rows: usize, cols: usize) -> TensorHand
 }
 
 fn arg(handle: TensorHandle, spec: TileSpec) -> TileTensorLaunch {
+    lines(handle, spec, 1)
+}
+
+/// `handle` read `width` values a line.
+fn lines(handle: TensorHandle, spec: TileSpec, width: usize) -> TileTensorLaunch {
     let dtype = handle.dtype;
-    TileTensorLaunch::new(handle.binding().into_tensor_arg(), dtype, 1, spec)
+    TileTensorLaunch::new(handle.binding().into_tensor_arg(), dtype, width, spec)
 }
 
 fn assert_rows(client: &Client, got: TensorHandle, want: &[f32]) {
@@ -122,8 +127,9 @@ fn assert_rows(client: &Client, got: TensorHandle, want: &[f32]) {
     }
 }
 
-/// `matmul_from_run` against the host's product over rows `from + i + shift`.
-fn check_read(from: usize, shift: i32, extent: usize) {
+/// `matmul_from_run` against the host's product over rows `from + i + shift`, `a` and `b` read
+/// `width` values of `k` and of `n` a line.
+fn check_read(from: usize, shift: i32, extent: usize, width: usize) {
     let client = cubecl::test_device().client();
     let launcher = implied(&client, matmul_space(), Form::Static);
     let a = values(PACKED * DEPTH);
@@ -133,12 +139,17 @@ fn check_read(from: usize, shift: i32, extent: usize) {
         &client,
         launcher.cube_count(),
         launcher.cube_dim(),
-        arg(
+        lines(
             handle(&client, &a, PACKED, DEPTH),
             TileSpec::direct(&[M, K]),
+            width,
         ),
-        arg(handle(&client, &b, DEPTH, COLS), TileSpec::direct(&[K, N])),
-        arg(c.clone(), TileSpec::direct(&[M, N])),
+        lines(
+            handle(&client, &b, DEPTH, COLS),
+            TileSpec::direct(&[K, N]),
+            width,
+        ),
+        lines(c.clone(), TileSpec::direct(&[M, N]), width),
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
         from,
@@ -173,12 +184,17 @@ fn matmul_space() -> Partitioning {
 
 #[test]
 fn a_run_reads_from_its_start_and_zero_past_its_extent() {
-    check_read(5, 0, 6);
+    check_read(5, 0, 6, 1);
 }
 
 #[test]
 fn a_run_moved_back_reads_zero_before_its_start() {
-    check_read(5, -3, 7);
+    check_read(5, -3, 7, 1);
+}
+
+#[test]
+fn a_run_of_a_vectorized_operand_reads_from_its_start() {
+    check_read(5, -1, 6, 4);
 }
 
 #[test]

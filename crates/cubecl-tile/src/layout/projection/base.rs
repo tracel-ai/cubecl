@@ -504,7 +504,10 @@ impl Projection {
     ///
     /// Where it addresses none, or several.
     pub(crate) fn sole_axis(&self, dimension: Dimension) -> usize {
-        let mut axes = (0..self.physical_rank()).filter(|&pa| self.scale(pa, dimension) != 0);
+        let mut axes = (0..self.physical_rank()).filter(|&pa| {
+            let terms = self.physical[pa].as_stated().terms;
+            terms.iter().any(|term| term.dimension == dimension)
+        });
         match (axes.next(), axes.next()) {
             (Some(pa), None) => pa,
             _ => panic!("Projection: {dimension:?} should address exactly one axis of the buffer"),

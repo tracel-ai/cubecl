@@ -525,23 +525,30 @@ impl Tile {
     }
 
     /// This operand's run of a buffer packed with several: the window as if the buffer started
-    /// `from` elements on along the axis `dimension` reads, its origin there moved by `shift`,
-    /// reading zero and skipping writes outside `[0, extent)`. Unlike [`within`](Tile::within) it
-    /// takes a gathered operand, and masks before the start as past the end.
+    /// `from` elements on along the axis `dimension` reads, its origin there moved by `shift`.
     ///
     /// # Assumptions
     ///
-    /// - This tile is a window of a strided buffer, neither paged, storage-tiled nor reached
-    ///   through a call, and carries no scales.
+    /// - This tile is a window of a strided buffer of unpacked values, neither paged,
+    ///   storage-tiled nor reached through a call, holds no source window or index table, and
+    ///   carries no scales.
     /// - `dimension` reads exactly one axis of the buffer, outside a load where a load holds more
     ///   than one value.
-    /// - `from + extent` is at most the buffer's length along that axis.
+    /// - `from` is below the buffer's length along that axis, an empty run's too, and
+    ///   `from + extent` is at most that length.
     /// - No other axis reads a monoid's identity past its edge but the sum's, which is zero: a
     ///   window reads one fill.
+    /// - The values are read through the tile's operations, not [`values`](Tile::values), which
+    ///   ignores a window.
+    ///
+    /// # Guarantees
+    ///
+    /// The tile reads zero and skips writes outside `[0, extent)` along that axis, before its
+    /// start as past its end, whether its operand is direct or gathered.
     ///
     /// # Panics
     ///
-    /// As the kernel expands, where an Assumption other than the third is broken.
+    /// As the kernel expands, where the first, second or fourth Assumption is broken.
     pub fn rebased_along(
         &self,
         #[comptime] dimension: Dimension,
