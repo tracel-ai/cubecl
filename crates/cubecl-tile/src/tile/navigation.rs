@@ -42,6 +42,43 @@ pub fn within(this: &Tile, #[comptime] dimension: Dimension, from: usize, until:
     )
 }
 
+/// [`Tile::rebased_along`].
+#[cube]
+pub fn rebased_along_parts(
+    this: &Tile,
+    #[comptime] dimension: Dimension,
+    from: usize,
+    shift: i32,
+    extent: usize,
+) -> Tile {
+    let define!(H) = this.element();
+    let scaled = this.carried_scales().scaled();
+    if comptime!(scaled) {
+        panic!(
+            "Tile::rebased_along: these values carry scales, which moving the values alone would \
+             leave where they were; take them out first (`Tile::factor`)"
+        )
+    }
+    let kind = match &this.kind() {
+        TileKind::Memory(g) => {
+            TileKind::new_Memory(g.rebased_along::<H>(dimension, from, shift, extent))
+        }
+        TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_) => {
+            panic!("Tile::rebased_along: only a memory operand has a buffer start to move")
+        }
+    };
+    Tile::from_parts(
+        kind,
+        this.carried_scales().clone(),
+        comptime!(this.placement().clone()),
+        comptime!(this.element()),
+    )
+}
+
 /// [`Tile::restricted`]: the memory window at `index` along `dimension`, placed on the Subspace of
 /// the other dimensions.
 #[cube]

@@ -498,6 +498,19 @@ impl Projection {
         }
     }
 
+    /// The one physical axis `dimension` addresses.
+    ///
+    /// # Panics
+    ///
+    /// Where it addresses none, or several.
+    pub(crate) fn sole_axis(&self, dimension: Dimension) -> usize {
+        let mut axes = (0..self.physical_rank()).filter(|&pa| self.scale(pa, dimension) != 0);
+        match (axes.next(), axes.next()) {
+            (Some(pa), None) => pa,
+            _ => panic!("Projection: {dimension:?} should address exactly one axis of the buffer"),
+        }
+    }
+
     /// Whether this is the [`direct`](Projection::direct) mapping.
     pub(crate) fn is_direct(&self) -> bool {
         self.physical.len() == self.dimensions.len()
