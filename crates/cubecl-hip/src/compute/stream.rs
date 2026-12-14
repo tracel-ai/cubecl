@@ -16,7 +16,7 @@ use cubecl_server::{
     info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
     memory_management::{
-        ErrorGraph, FailureId, MemoryAllocationMode, MemoryManagement, MemoryManagementOptions,
+        ErrorGraph, FailureId, MemoryManagement, MemoryManagementOptions,
         drop_queue::{self, FlushingPolicy, PendingDropQueue},
     },
     stream::{EventStreamSyncer, StreamCapture, Tainter},
@@ -99,21 +99,15 @@ impl EventStreamSyncer for HipEventStreamSyncer {
             self.logger.clone(),
             MemoryManagementOptions::new("Main GPU Memory"),
         );
-        // Pinned CPU memory is a staging pool: under `Adaptive`, periodic cleanup never releases
-        // idle arena pages, and a large host-staged transfer leaves the arena page size grown
-        // whenever any page stays live across cleanup, causing later small staging reservations
-        // to allocate multi-GiB pinned pages via `hipHostMalloc`. `ExclusivePages` sizes each
-        // staging page to its own bucket and releases idle pages periodically.
         // The host was never measured, so this pool states no capacity.
-        let memory_management_cpu = MemoryManagement::from_configuration(
+        let memory_management_cpu = MemoryManagement::staging(
             PinnedMemoryStorage::new(),
             &MemoryDeviceProperties::new(
                 self.mem_props.max_page_size,
                 PINNED_MEMORY_ALIGNMENT as u64,
             ),
-            MemoryConfiguration::ExclusivePages,
             self.logger.clone(),
-            MemoryManagementOptions::new("Pinned CPU Memory").mode(MemoryAllocationMode::Auto),
+            "Pinned CPU Memory",
         );
 
         Ok(Stream {

@@ -309,9 +309,10 @@ pub fn calibrate<F: Float>(
     } else {
         1u32.runtime()
     };
-    let team_unit = unit / team;
-    let member = unit % team;
-    let teams = width / team;
+    let place = team_place(unit, team, width);
+    let team_unit = place.team_unit;
+    let member = place.member;
+    let teams = place.team_count;
     for turn in 0..shares.div_ceil(teams) {
         let calibrated = calibrated_block(turn, teams, team_unit, shares, per, comptime!(n as u32));
         let start = load.start(calibrated.load, &space);
@@ -390,6 +391,32 @@ fn block_lines(space: &Space, from: &Space, line: &VectorTile) -> usize {
 /// dimensions the scales omit.
 fn block_of(space: &Space, from: &Space) -> Space {
     from.subspace(&from.shape().difference(space.shape()).collect::<Vec<_>>())
+}
+
+/// Where a unit of a fill lies among the teams the fill's units are cut into.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TeamPlace {
+    /// The unit's team, which takes a share of the blocks as one unit alone would.
+    pub team_unit: u32,
+    /// The unit's place in its team.
+    pub member: u32,
+    /// The number of teams the fill's units make.
+    pub team_count: u32,
+}
+
+/// Where unit `unit` of `width` lies among the teams of `team` units each that the fill's units
+/// are cut into.
+///
+/// # Assumptions
+///
+/// - `team` is at least one and divides `width`.
+#[cube(harness)]
+fn team_place(unit: u32, team: u32, width: u32) -> TeamPlace {
+    TeamPlace {
+        team_unit: unit / team,
+        member: unit % team,
+        team_count: width / team,
+    }
 }
 
 /// The block of scales a unit calibrates at one turn of a fill, and where its scale lies.
@@ -813,6 +840,30 @@ mod tests {
     use super::*;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
+
+    #[test]
+    fn a_team_of_one_holds_each_unit_alone() {
+        assert_eq!(
+            team_place::harness::<TestRuntime>(5, 1, 32),
+            TeamPlace {
+                team_unit: 5,
+                member: 0,
+                team_count: 32,
+            }
+        );
+    }
+
+    #[test]
+    fn a_team_of_four_places_a_unit_by_its_quotient_and_remainder() {
+        assert_eq!(
+            team_place::harness::<TestRuntime>(13, 4, 32),
+            TeamPlace {
+                team_unit: 3,
+                member: 1,
+                team_count: 8,
+            }
+        );
+    }
 
     #[test]
     fn a_unit_calibrates_the_block_its_turn_reaches() {

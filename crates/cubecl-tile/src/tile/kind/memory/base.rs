@@ -49,6 +49,7 @@ use crate::tile::base::Tile;
 use crate::tile::index;
 use crate::tile::index::IndexTable;
 use crate::tile::kind::memory::access;
+use crate::tile::kind::memory::access::Widening;
 use crate::tile::kind::memory::codebook::{Codebook, CodebookExpand};
 use crate::tile::kind::memory::global;
 use crate::tile::kind::memory::global::GlobalOperand;
@@ -161,6 +162,14 @@ impl SourceDecorations {
             codebook: Codebook::none(),
             index: ComptimeOption::new_None(),
         }
+    }
+}
+
+impl SourceDecorationsExpand {
+    /// Whether the window these decorate reads through a gathered stage's source window or an
+    /// index table, readable as the kernel expands.
+    pub fn reads_through_source(&self) -> bool {
+        self.source_window.is_some() || self.index.is_some()
     }
 }
 
@@ -383,6 +392,11 @@ impl Memory {
     /// The table that places this window; `None` for an operand read where its windows are cut.
     pub fn index(&self) -> &ComptimeOption<IndexTable> {
         &self.decorations.index
+    }
+
+    /// Whether this window reads through a gathered stage's source window or an index table.
+    pub fn reads_through_source(&self) -> comptime_type!(bool) {
+        intrinsic!(|_| self.reads_through_source())
     }
 
     /// State what the accumulation being lowered starts from.
@@ -767,6 +781,16 @@ impl Memory {
     ///   cells, leaving `self` unchanged when widening does not apply.
     pub fn widened<H: Numeric>(&self, #[comptime] space: &Space) -> Memory {
         access::widened::<H>(self, space)
+    }
+
+    /// What [`widened`](Memory::widened) makes of this window: the vector size it re-views the
+    /// window at, or the first condition that refuses a wider one.
+    ///
+    /// # Assumptions
+    ///
+    /// - `H` is the element this memory's buffer holds, and `space` is this tile's logical Space.
+    pub fn widening<H: Numeric>(&self, #[comptime] space: &Space) -> comptime_type!(Widening) {
+        access::widening::<H>(self, space)
     }
 
     /// The memory tile a launched operand becomes, its top window boxed over the physical axes.
@@ -1176,6 +1200,12 @@ impl MemoryExpand {
         &self.decorations.index
     }
 
+    /// Whether this window reads through a gathered stage's source window or an index table,
+    /// readable as the kernel expands.
+    pub fn reads_through_source(&self) -> bool {
+        self.decorations.reads_through_source()
+    }
+
     /// How the tile's dimensions address the buffer's physical ones, readable as the kernel
     /// expands.
     pub fn projection(&self) -> &Projection {
@@ -1464,12 +1494,13 @@ impl Store {
                  address to move; restrict the buffer the call writes or reads instead"
             ),
         };
-        Store::new(
+        Store {
             backing,
-            comptime!(self.vector_size),
-            comptime!(self.packing),
-            comptime!(self.stored_tiles.clone()),
-        )
+            vector_size: comptime!(self.vector_size),
+            packing: comptime!(self.packing),
+            placed: comptime!(self.placed),
+            stored_tiles: comptime!(self.stored_tiles.clone()),
+        }
     }
 
     /// This store's buffer re-viewed at `W` values per line.
@@ -1905,5 +1936,29 @@ mod tests {
         let _ = memory
             .store
             .__expand_widened_method::<f32, Const<3>>(&scope);
+    }
+
+    #[test]
+    fn a_placed_store_moved_to_a_later_line_stays_placed() {
+        use crate::tile::kind::base::TileKindExpand;
+
+        let scope = crate::test_scope::test_scope();
+        let tile = Memory::__expand_smem::<f32>(
+            &scope,
+            &Space::new(&[(Dimension(0), 12)]),
+            1,
+            StageStorage::STRIDED,
+            0,
+        );
+        let TileKindExpand::Memory(memory) = tile.kind() else {
+            panic!("expected memory tile");
+        };
+        let mut store = memory.store.clone();
+        store.serve_placed();
+        let start: NativeExpand<usize> = 4usize.into_expand(&scope);
+
+        let moved = store.__expand_starting_at_line_method::<f32>(&scope, start);
+
+        assert!(moved.is_placed());
     }
 }

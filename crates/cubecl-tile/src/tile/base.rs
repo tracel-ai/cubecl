@@ -68,6 +68,7 @@ use crate::tile::index::IndexTable;
 use crate::tile::init;
 use crate::tile::kind::base::{TileKind, TileKindExpand};
 use crate::tile::kind::memory::access;
+use crate::tile::kind::memory::access::Widening;
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
 use crate::tile::kind::memory::view::decoded;
@@ -555,7 +556,9 @@ impl Tile {
     /// As the kernel expands, where this tile breaks an Assumption a kernel can see: on a
     /// `dimension` not in its Space, on a kind that is not memory, naming it, on a backing reached
     /// through a call, on scales, on an `index` past a static extent, and on a window or a
-    /// `dimension` the third and fourth Assumptions exclude.
+    /// `dimension` the third and fourth Assumptions exclude. A window [`widened`](Self::widened)
+    /// past one value a load is refused along its innermost dimension, which the third Assumption
+    /// excludes.
     pub fn restricted(&self, #[comptime] dimension: Dimension, #[comptime] index: usize) -> Tile {
         navigation::restricted_parts(self, dimension, index)
     }
@@ -571,11 +574,30 @@ impl Tile {
     ///
     /// - The result has the same Space, placement, element, and scales as `self`, aliasing the
     ///   same values at a vector width greater than or equal to `self`'s.
-    /// - Leaves `self` unchanged at its current vector width when the device lacks memory
-    ///   reinterpretation or the tile's kind, scales, alignment, or layout admit no wider load.
+    /// - Leaves `self` unchanged at its current vector width exactly when
+    ///   [`widening`](Self::widening) is [`Widening::Refused`], which names why.
+    /// - Where it widens a tile of one value a load, a load of the result spans several values
+    ///   along the innermost dimension, so [`restricted`](Self::restricted) along that dimension
+    ///   panics on the result though it served `self`.
     /// - Allocates, copies, and synchronizes nothing.
     pub fn widened(&self) -> Tile {
         navigation::widened_parts(self)
+    }
+
+    /// What [`widened`](Self::widened) makes of this tile: the vector width it re-views the tile
+    /// at, or why it leaves the tile at its own.
+    ///
+    /// # Assumptions
+    ///
+    /// - None: any tile may be passed.
+    ///
+    /// # Guarantees
+    ///
+    /// - It is [`Widening::Wider`] with the vector size [`widened`](Self::widened) re-views this
+    ///   tile at exactly when `widened` widens it, and otherwise [`Widening::Refused`] with the
+    ///   first condition this tile fails.
+    pub fn widening(&self) -> comptime_type!(Widening) {
+        navigation::widening_parts(self)
     }
 
     /// Cuts `region` and returns the page table entry that window was cut with, loaded from the
@@ -1970,6 +1992,7 @@ mod tests {
     use crate::space::base::Space;
     use crate::space::dimension::Dimension;
     use crate::stage::base::StageStorage;
+    use crate::tile::kind::memory::access::WideningRefusal;
     use crate::tile::kind::plane::base::PlaneTile;
     use crate::tile::kind::plane::registers::{Accumulation, RegisterData};
     use cubecl::ir::Scope;
@@ -2102,6 +2125,32 @@ mod tests {
             .__expand_tile_method::<f32>(&scope);
 
         recipe.__expand_restricted_method(&scope, ROW, 2);
+    }
+
+    #[test]
+    fn a_scaled_tile_is_not_widened() {
+        let scope = test_scope();
+        let values = shared(&scope, &[(ROW, 4), (COL, 8)]);
+        let scale = shared(&scope, &[(ROW, 4), (COL, 8)]);
+
+        let scaled = values.__expand_mul_method(&scope, &scale);
+
+        assert_eq!(
+            scaled.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::Scaled)
+        );
+    }
+
+    #[test]
+    fn a_recipe_is_not_widened() {
+        let scope = test_scope();
+        let recipe = Procedural::__expand_zero::<f32>(&scope, Space::new(&[(ROW, 4), (COL, 8)]))
+            .__expand_tile_method::<f32>(&scope);
+
+        assert_eq!(
+            recipe.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::NotMemory)
+        );
     }
 
     #[test]

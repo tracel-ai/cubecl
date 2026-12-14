@@ -9,8 +9,8 @@ use cubecl_server::{
     info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
     memory_management::{
-        AuxiliaryMemoryReport, ErrorGraph, ManagedMemoryBinding, MemoryAllocationMode,
-        MemoryManagement, MemoryManagementOptions, PageUpdate,
+        AuxiliaryMemoryReport, ErrorGraph, ManagedMemoryBinding, MemoryManagement,
+        MemoryManagementOptions, PageUpdate,
     },
 };
 use wgpu::BufferUsages;
@@ -83,17 +83,16 @@ impl AuxiliaryMemory {
         properties: &MemoryDeviceProperties,
         logger: Arc<ServerLogger>,
     ) -> Self {
-        let staging = MemoryManagement::from_configuration(
+        // A mapped buffer is mapped whole, so two reads cannot share one.
+        let staging = MemoryManagement::staging(
             WgpuStorage::new(
                 device.clone(),
                 BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                 false,
             ),
             properties,
-            // A mapped buffer is mapped whole, so two reads cannot share one.
-            MemoryConfiguration::ExclusivePages,
             logger,
-            MemoryManagementOptions::new(STAGING).mode(MemoryAllocationMode::Auto),
+            STAGING,
         );
 
         Self {

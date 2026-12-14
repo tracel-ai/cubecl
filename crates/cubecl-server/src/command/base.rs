@@ -786,8 +786,9 @@ impl<'a, D: Driver> Command<'a, D> {
     /// The driver's refusal to enqueue the launch, returned whether or not a
     /// profile is open. An open profile is not a reason to hold the failure
     /// here: the caller's write scope is what claims the buffers the launch
-    /// never wrote, and the caller invalidates every open profile on the same
-    /// path, so keeping it would lose the claim and duplicate the report.
+    /// never wrote, and the caller invalidates the innermost open profile on
+    /// the same path, so keeping it would lose the claim and duplicate the
+    /// report.
     pub fn kernel(
         &mut self,
         id: &KernelId,
