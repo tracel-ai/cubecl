@@ -82,7 +82,7 @@ impl Timings {
 #[derive(Debug)]
 pub struct WgpuStream {
     /// The memory every buffer a user allocates lives in.
-    pub memory: MemoryManagement<WgpuStorage>,
+    pub(crate) memory: MemoryManagement<WgpuStorage>,
     /// The staging memory the stream's reads map.
     pub auxiliary: AuxiliaryMemory,
     pub device: wgpu::Device,
@@ -245,6 +245,32 @@ impl WgpuStream {
             capturing: StreamCapture::new(captures),
             recording: GraphRecording::default(),
         }
+    }
+
+    /// Lets wgpu destroy the buffers whose submissions finished, which is when a host import
+    /// lets go of its memory.
+    ///
+    /// # Errors
+    ///
+    /// When the device is lost.
+    pub(crate) fn release_finished(&self) -> Result<(), ServerError> {
+        if let Err(err) = self.device.poll(wgpu::PollType::Poll) {
+            log::warn!("wgpu: poll to release finished buffers failed ({err})");
+        }
+        self.poison.check()
+    }
+
+    /// Waits for the submitted work reading each host import the stream let go of, after which
+    /// wgpu holds none of their memory.
+    ///
+    /// # Errors
+    ///
+    /// When the device is lost or the wait fails.
+    pub(crate) fn complete_import_releases(&mut self) -> Result<(), ServerError> {
+        let (poison, device, queue) = (&self.poison, &self.device, &self.queue);
+        self.memory
+            .storage()
+            .complete_import_releases(|| poison.wait_unless_lost(device, queue, None))
     }
 
     /// Refuse `operation` while a capture is recording on this stream.

@@ -339,8 +339,10 @@ impl Client {
     /// # Errors
     ///
     /// [`ServerError::ForeignHandle`] for a handle of another device,
-    /// [`ServerError::ServiceMismatch`] when the server is not an `S`, and the failure the
-    /// buffer carries.
+    /// [`ServerError::ServiceMismatch`] when the server is not an `S`,
+    /// [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused) for
+    /// [imported](Self::import_host_memory) host memory, which whoever holds the raw resource
+    /// could write, and the failure the buffer carries.
     pub fn get_resource<S: ServerStorage>(
         &self,
         handle: Handle,
@@ -501,11 +503,6 @@ impl Client {
     /// [`HOST_MEMORY_ALIGNMENT_BYTES`](crate::storage::HOST_MEMORY_ALIGNMENT_BYTES). On a host
     /// with several sockets, a device reading memory of the other socket crosses the link between
     /// them: one memory per socket, each device importing the nearest, avoids it.
-    ///
-    /// # Assumptions
-    ///
-    /// No [resource](Self::get_resource) of the handle outlives its device's service, which lets go
-    /// of the import as it closes.
     ///
     /// # Guarantees
     ///
