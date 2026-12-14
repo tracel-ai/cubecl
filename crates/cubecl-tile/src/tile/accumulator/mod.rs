@@ -11,3 +11,4 @@ pub(crate) mod planes_output;
 pub(crate) mod smem_accumulation;
 pub(crate) mod smem_cyclic;
 pub(crate) mod smem_slots;
+pub(crate) mod unmapped_cell_mapper;

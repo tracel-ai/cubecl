@@ -406,6 +406,13 @@ impl Memory {
         });
     }
 
+    /// State what the plane's units are to these cells.
+    pub fn set_unit_share(&mut self, #[comptime] unit_share: UnitShare) {
+        comptime!({
+            self.accumulation.unit_share = unit_share;
+        });
+    }
+
     /// State how a contraction into this window runs.
     pub fn set_contraction(&mut self, #[comptime] contraction: WindowContraction) {
         comptime!({

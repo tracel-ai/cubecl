@@ -320,6 +320,34 @@ fn mapped_over_steps(
     }
 }
 
+/// [`mapped_over_steps`] with each tile's taps dealt to the units of its plane, each holding a
+/// partial of every cell.
+#[cube(launch)]
+fn mapped_over_split_taps(
+    lhs: &TileTensor<'_>,
+    rhs: &TileTensor<'_>,
+    out: &mut TileTensor<'_>,
+    space: Partitioning,
+) {
+    let (lhs, rhs, out) = (lhs.tile(&space), rhs.tile(&space), out.tile_mut(&space));
+    for tile in space {
+        let out_tile = out.at(&tile);
+        let sum = out_tile.register_accumulator::<f32>(
+            &lhs.at(&tile),
+            &rhs.at(&tile),
+            comptime!(BLOCK),
+            Semiring::SumProd,
+        );
+        for turn in tile {
+            for step in turn {
+                let mut held = sum.at(&step);
+                held.mma(&lhs.at(&step), &rhs.at(&step));
+            }
+        }
+        sum.drained_mapped_into::<Ramp>(&out_tile, Ramp {});
+    }
+}
+
 /// What [`Ramp`] makes of the sum at `[m, n]`, a tile's cells counted from the tile's origin.
 fn ramped(sum: f32, m: usize, n: usize) -> i32 {
     (4. * sum) as i32 + (100 * (m % TILE_ROWS) + n % TILE_COLUMNS) as i32
@@ -366,6 +394,69 @@ fn run_mapped(stride: usize, fill: f32) -> (HostData, Vec<f32>, Vec<f32>) {
 
     let out = HostData::from_tensor_handle(&client, out, HostDataType::I32);
     (out, x, w)
+}
+
+#[test]
+fn mapped_drain_combines_the_units_partials() {
+    let client: Client = cubecl::test_device().client();
+    let plane = client.properties().hardware.plane_size_max as usize;
+    // Two steps a unit, so every unit holds a partial.
+    let taps = 2 * TAP_STEP * plane;
+    let leaf = Levels::leaf(&[(M, TILE_ROWS), (N, TILE_COLUMNS), (K, TAP_STEP)]);
+    // A one-unit plane cuts nothing, and a level states only what it cuts.
+    let dealt = match plane {
+        1 => leaf.units(&[]),
+        _ => leaf.units(&[(K, plane)]).interleaved(K),
+    };
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, ROWS), (N, COLUMNS), (K, taps)]),
+            dealt.walk_every(&[K]).walk_every(&[M, N]).build(),
+        ),
+        Form::Static,
+    );
+    let x = halves(ROWS + taps - 1, 1);
+    let w = halves(taps * COLUMNS, 3);
+    let lhs = tensor(&client, &[x.len()], x.clone());
+    let rhs = tensor(&client, &[taps, COLUMNS], w.clone());
+    const FILL: i32 = -999_999;
+    let stride = COLUMNS + TILE_COLUMNS;
+    let out = TestInput::builder(client.clone(), Shape::new([ROWS, stride]))
+        .dtype(i32::elem_type_native())
+        .custom(vec![FILL as f32; ROWS * stride])
+        .generate_without_host_data();
+    let mut window = out.clone().binding();
+    window.shape = [ROWS, COLUMNS].into();
+    window.strides = [stride, 1].into();
+
+    mapped_over_split_taps::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        operand(&lhs, windowed_rows()),
+        operand(&rhs, TileSpec::direct(&[K, N])),
+        TileTensorLaunch::new(
+            window.into_tensor_arg(),
+            i32::elem_type_native(),
+            1,
+            TileSpec::direct(&[M, N]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
+        ),
+        launcher.partitioning_arg(),
+    );
+
+    let out = HostData::from_tensor_handle(&client, out, HostDataType::I32);
+    for m in 0..ROWS {
+        for n in 0..stride {
+            let sum = (n < COLUMNS).then(|| {
+                (0..taps)
+                    .map(|k| x[m + k] * w[k * COLUMNS + n])
+                    .sum::<f32>()
+            });
+            let want = sum.map_or(FILL, |sum| ramped(sum, m, n));
+            assert_eq!(out.get_i32(&[m, n]), want, "[{m}, {n}]");
+        }
+    }
 }
 
 #[test]

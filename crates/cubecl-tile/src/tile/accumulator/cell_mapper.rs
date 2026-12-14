@@ -21,17 +21,3 @@ pub trait CellMapper: CubeType {
     /// dimension of the sum's space, in its order, counted from the drained window's origin.
     fn map<W: Size>(&self, at: &Coords<u32>, sum: Vector<f32, W>) -> Vector<f32, W>;
 }
-
-/// The mapper type of a drain that has none: it types that drain's `ComptimeOption::None` and is
-/// never called.
-pub type Unmapped = ();
-
-/// The name `#[cube]` gives [`Unmapped`]'s expand type.
-type UnmappedExpand = ();
-
-#[cube]
-impl CellMapper for Unmapped {
-    fn map<W: Size>(&self, _at: &Coords<u32>, sum: Vector<f32, W>) -> Vector<f32, W> {
-        sum
-    }
-}

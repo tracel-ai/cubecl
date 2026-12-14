@@ -10,6 +10,7 @@ use cubecl::prelude::*;
 #[cfg(test)]
 use crate::algebra::monoid::Monoid;
 use crate::algebra::semiring::Semiring;
+use crate::algebra::unit_share::UnitShare;
 use crate::dialect::DrainOp;
 use crate::ops::matmul::instruction::{FragmentSource, Instruction, MmaShape};
 use crate::ops::matmul::instruction::{OpenedBy, ShapedInstruction};
@@ -25,6 +26,7 @@ use crate::space::partition::coverage::Coverage;
 use crate::space::partition::level::Level;
 use crate::space::partition::levels::Levels;
 use crate::space::region::Region;
+use crate::space::share::unit_share;
 use crate::space::walk::base::Walk;
 use crate::tile::accumulator::cell_mapper::CellMapper;
 use crate::tile::accumulator::drain::{DrainPass, DrainPlan};
@@ -34,12 +36,13 @@ use crate::tile::destination::{
 };
 use crate::tile::factor::Factor;
 use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::plane::base::{
     AccumulatorSpec, PlanePartition, PlaneTile, RegisterCellShape,
 };
 use crate::tile::kind::plane::matrix_grid::partition_shape;
 use crate::tile::kind::plane::mma::base::MmaFragmentSpec;
-use crate::tile::kind::plane::registers::{Accumulation, BlockFill};
+use crate::tile::kind::plane::registers::{Accumulation, BlockFill, RegisterData};
 use crate::tile::placement::Placement;
 
 /// The shape a plane-resident accumulator is opened at: `tiles` per plane, each the `m × n` of
@@ -554,7 +557,7 @@ pub fn register_accumulator<EA: Numeric>(
          (Tile::accumulating)"
     ));
     let gathers = memory::gather::needs_gather(lhs, rhs);
-    let fill = comptime!(BlockFill::of(gathers));
+    let fill = comptime!(BlockFill::from_gathers(gathers));
     // The gathered walk always keeps a run's products a lane each.
     let width = comptime!(block_line_width(
         config.partials || gathers,
@@ -774,12 +777,15 @@ fn drain_mapped<M: CellMapper>(this: &Tile, dest: &Tile, mapper: M) {
     let define!(Out) = dest.element();
     let sum = this.with_scales_applied();
     let held = comptime!(dest.placement().space.in_order_of(&place.space));
+    let levels = comptime!(place.below().to_vec());
     let mut window = dest.clone();
     match &sum.kind() {
         TileKind::PlanePartition(p) => {
-            store_mapped::<Served, Out, M>(&p.fragment(), &mut window, mapper, &held)
+            store_mapped::<Served, Out, M>(&p.fragment(), &mut window, mapper, &held, levels)
         }
-        TileKind::PlaneTile(t) => store_mapped::<Served, Out, M>(t, &mut window, mapper, &held),
+        TileKind::PlaneTile(t) => {
+            store_mapped::<Served, Out, M>(t, &mut window, mapper, &held, levels)
+        }
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
@@ -789,23 +795,50 @@ fn drain_mapped<M: CellMapper>(this: &Tile, dest: &Tile, mapper: M) {
     }
 }
 
-/// The register block `sum` stored into the memory window `dest` through `mapper`.
+/// The register block `sum`, contracted over the `levels` below it, stored into the memory window
+/// `dest` through `mapper`.
 #[cube]
 fn store_mapped<A: Numeric, O: Numeric, M: CellMapper>(
     sum: &PlaneTile,
     dest: &mut Tile,
     mapper: M,
     #[comptime] space: &Space,
+    #[comptime] levels: Vec<Level>,
 ) {
     match (sum, dest.kind_mut()) {
         (PlaneTile::Registers(block), TileKind::Memory(d)) => {
-            block.store_mapped_window::<A, O, M>(d, space, mapper)
+            store_mapped_block::<A, O, M>(block, d, mapper, space, levels)
         }
         (PlaneTile::Registers(_), _) => {
             panic!("Tile::drained_mapped_into: a sum drains through a mapper into a memory window")
         }
         _ => panic!("Tile::drained_mapped_into: only a register sum drains through a mapper"),
     }
+}
+
+/// [`store_mapped`] of a register `block` into the window `dest`.
+#[cube]
+fn store_mapped_block<A: Numeric, O: Numeric, M: CellMapper>(
+    block: &RegisterData,
+    dest: &mut Memory,
+    mapper: M,
+    #[comptime] space: &Space,
+    #[comptime] levels: Vec<Level>,
+) {
+    // Units dealt a contracted dimension hold partials, which the window has to say for the block
+    // to combine them.
+    let own = dest.unit_share();
+    let share = comptime!(share_below(own, &levels, space));
+    dest.set_unit_share(share);
+    block.store_mapped_window::<A, O, M>(dest, space, mapper)
+}
+
+/// What the plane's units are to the cells of a sum over `space` held as `own` says, once the
+/// `levels` below it have dealt them their work.
+fn share_below(own: UnitShare, levels: &[Level], space: &Space) -> UnitShare {
+    levels
+        .iter()
+        .fold(own, |share, level| unit_share(level, space).under(share))
 }
 
 /// Whether this accumulator's fragments cast to `Out` are fragments the device holds
@@ -1387,9 +1420,10 @@ mod tests {
     use crate::space::{CubeOrder, PlaneOrder};
     use crate::stage::base::StageStorage;
     use crate::test_scope::test_scope;
-    use crate::tile::accumulator::cell_mapper::Unmapped;
+    use crate::tile::accumulator::unmapped_cell_mapper::{
+        UnmappedCellMapper, UnmappedCellMapperExpand,
+    };
     use crate::tile::base::TileExpand;
-    use crate::tile::kind::plane::registers::RegisterData;
     use crate::tile::kind::procedural::kind::Procedural;
     use cubecl::ir::Scope;
     use cubecl_runtime::TestRuntime;
@@ -1522,7 +1556,12 @@ mod tests {
         let levels = Levels::leaf(&[(M, 1), (N, 4)]).walk_every(&[M]).build();
         let sum = register_sum::expand(&scope, levels);
 
-        drain_mapped::expand::<Unmapped>(&scope, &sum, &window(&scope), ());
+        drain_mapped::expand::<UnmappedCellMapper>(
+            &scope,
+            &sum,
+            &window(&scope),
+            UnmappedCellMapperExpand {},
+        );
     }
 
     #[test]
@@ -1530,7 +1569,12 @@ mod tests {
     fn a_mapped_drain_refuses_a_sum_that_is_no_register_block() {
         let scope = test_scope();
 
-        drain_mapped::expand::<Unmapped>(&scope, &window(&scope), &window(&scope), ());
+        drain_mapped::expand::<UnmappedCellMapper>(
+            &scope,
+            &window(&scope),
+            &window(&scope),
+            UnmappedCellMapperExpand {},
+        );
     }
 
     #[test]
@@ -1541,7 +1585,12 @@ mod tests {
         let computed = Procedural::__expand_zero::<f32>(&scope, Space::new(&[(M, 2), (N, 4)]))
             .__expand_tile_method::<f32>(&scope);
 
-        drain_mapped::expand::<Unmapped>(&scope, &sum, &computed, ());
+        drain_mapped::expand::<UnmappedCellMapper>(
+            &scope,
+            &sum,
+            &computed,
+            UnmappedCellMapperExpand {},
+        );
     }
 
     #[test]
@@ -1555,6 +1604,11 @@ mod tests {
         };
         memory.access_mut().write = Write::Accumulate;
 
-        drain_mapped::expand::<Unmapped>(&scope, &sum, &adding, ());
+        drain_mapped::expand::<UnmappedCellMapper>(
+            &scope,
+            &sum,
+            &adding,
+            UnmappedCellMapperExpand {},
+        );
     }
 }

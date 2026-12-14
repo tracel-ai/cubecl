@@ -217,7 +217,11 @@ impl Tile {
     ///
     /// - Expansion panics when an operand is decoded under another split than the one this sum
     ///   decided for it, which breaks the Assumption.
-    /// - Expansion panics when an Assumption on a register sum is broken.
+    /// - Expansion panics where a register sum opened against operands read as one matrix each is
+    ///   handed a gathered or computed one.
+    /// - Expansion panics where a register sum opened against a gathered or computed operand is
+    ///   handed a scaled operand, a factorized `lhs`, or operands whose walk does not fill its
+    ///   block: its rows, columns, line width, contracted values a step and one matrix.
     pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
         matmul::mma(self, lhs, rhs, FragmentLoads::Whole)
     }
@@ -403,6 +407,8 @@ impl Tile {
     ///
     /// - Each cell inside `dest`'s window holds `mapper`'s value of its sum, cast to `dest`'s
     ///   element; cells the window masks are not written.
+    /// - Where units levels below the sum deal them a contracted dimension, their partials are
+    ///   combined before `mapper` reads the sum.
     ///
     /// # Panics
     ///

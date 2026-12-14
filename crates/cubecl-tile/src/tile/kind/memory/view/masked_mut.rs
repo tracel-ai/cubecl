@@ -33,7 +33,7 @@ impl<'a, T: CubePrimitive, C: Coordinates + 'a> MaskedMut<'a, T, C> {
         }
     }
 
-    /// Whether a write at `pos` lands; always `true` when `check` is `false`.
+    /// Whether a write at `pos` lands; always `true` where writes are unchecked.
     pub fn is_in_bounds(&self, pos: C) -> bool {
         if comptime!(self.check) {
             self.view.is_in_bounds(pos)

@@ -11,8 +11,9 @@ use crate::ops::matmul::leaf::promoted;
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
 use crate::space::base::Space;
 use crate::space::matrix::MatrixDimensions;
-use crate::tile::accumulator::cell_mapper::{CellMapper, CellMapperExpand, Unmapped};
+use crate::tile::accumulator::cell_mapper::{CellMapper, CellMapperExpand};
 use crate::tile::accumulator::drain::Drain;
+use crate::tile::accumulator::unmapped_cell_mapper::UnmappedCellMapper;
 use crate::tile::base::Tile;
 use crate::tile::cell_scales::{CellScales, HeldCell};
 use crate::tile::kind::memory::base::Memory;
@@ -65,7 +66,7 @@ pub enum BlockFill {
 impl BlockFill {
     /// The fill of a block opened against operands one of which is gathered or computed where
     /// `gathers`.
-    pub fn of(gathers: bool) -> Self {
+    pub fn from_gathers(gathers: bool) -> Self {
         if gathers {
             Self::Gather
         } else {
@@ -344,8 +345,8 @@ impl RegisterData {
     ) {
         register_line_width(self.vector_size);
         let size!(A) = comptime!(cells_per_line(self.contracted_per_step, self.vector_size));
-        let unmapped = ComptimeOption::<Unmapped>::new_None();
-        self.drain::<T, Out, A, Unmapped>(mem, space, &unmapped);
+        let unmapped = ComptimeOption::<UnmappedCellMapper>::new_None();
+        self.drain::<T, Out, A, UnmappedCellMapper>(mem, space, &unmapped);
     }
 
     /// [`store_cast_window`](Self::store_cast_window), each line handed to `mapper` in `f32`
