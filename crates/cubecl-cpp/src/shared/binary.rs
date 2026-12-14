@@ -457,6 +457,14 @@ no_half!(PowiOp);
 //     }
 // }
 
+shared_op_with_out!(LdexpOp, |op, ctx| {
+    let lhs = op.lhs(ctx).name(ctx);
+    let rhs = op.rhs(ctx).name(ctx);
+    format!("ldexp({lhs}, {rhs})")
+});
+unrolling!(LdexpOp);
+no_half!(LdexpOp);
+
 shared_op_with_out!(ArcTan2Op, |op, ctx| {
     let lhs = op.lhs(ctx).name(ctx);
     let rhs = op.rhs(ctx).name(ctx);

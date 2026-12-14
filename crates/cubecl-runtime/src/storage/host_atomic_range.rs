@@ -17,12 +17,10 @@ const WORD_BYTES: usize = core::mem::size_of::<AtomicU32>();
 ///
 /// # Assumptions
 ///
-/// - A kernel that spins on a word sees the exit value stored before the device is synchronized
-///   or dropped, since dropping the device waits for its work.
+/// - A kernel that spins on a word sees the exit value stored before the device is synchronized,
+///   cleaned up or dropped, since each waits for its work.
 /// - Kernels read the words only with `Atomic::load_at(SyncScope::System)`: a plain read may be
 ///   hoisted or cached and never see a store.
-/// - No resource of an import outlives its device's service, as
-///   [`Client::import_host_memory`](crate::client::Client::import_host_memory) assumes.
 ///
 /// # Guarantees
 ///

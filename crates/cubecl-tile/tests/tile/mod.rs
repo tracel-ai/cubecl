@@ -34,6 +34,7 @@ mod procedural;
 pub(crate) mod quant;
 mod quantized_decode;
 mod ragged;
+mod rebased;
 mod recursive;
 mod reduce;
 mod reduce_scaled;

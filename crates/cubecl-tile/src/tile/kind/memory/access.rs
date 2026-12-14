@@ -1198,7 +1198,7 @@ pub fn restricted<H: Numeric>(
             rows: &this.layout().rows,
             order: this.layout().order,
             paged: this.layout().paging.is_some(),
-            gathered: this.source_window().is_some() || this.index().is_some(),
+            reads_through_source: this.reads_through_source(),
             width: this.store().vector_size(),
             unpacked: this.store().packing().as_stored(),
             boundaries: &this.window().boundaries,
@@ -1280,8 +1280,9 @@ struct RestrictedWindow<'a> {
     rows: &'a RowArrangement,
     order: StageOrder,
     paged: bool,
-    /// Whether the window is a stage gathered by a stride or an offset, or reads an index table.
-    gathered: bool,
+    /// Whether the window reads through a gathered stage's source window or an index table
+    /// ([`MemoryExpand::reads_through_source`]).
+    reads_through_source: bool,
     /// Values a load.
     width: usize,
     /// Whether the buffer holds its values as they are served.
@@ -1312,7 +1313,10 @@ impl RestrictedAxes {
     /// Where the window is not one [`Memory::restricted`] serves, naming why.
     fn of(window: &RestrictedWindow<'_>, dimension: Dimension) -> RestrictedAxes {
         assert!(
-            window.coordinates.is_direct() && !window.paged && !window.gathered && window.unpacked,
+            window.coordinates.is_direct()
+                && !window.paged
+                && !window.reads_through_source
+                && window.unpacked,
             "Tile::restricted: a window gathered, indexed, paged or packed is not restricted; \
              restrict a window whose buffer each dimension addresses directly"
         );
@@ -1354,6 +1358,93 @@ fn outside_a_load(at: usize, rank: usize, width: usize) -> bool {
     width == 1 || at + 1 < rank
 }
 
+/// What [`Tile::widened`](crate::Tile::widened) makes of a tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Widening {
+    /// It re-views the tile at a vector width wider than the tile's.
+    Wider {
+        /// The values one load of the widened tile moves.
+        vector_size: usize,
+    },
+    /// It leaves the tile at its vector width, for this cause.
+    Refused(WideningRefusal),
+}
+
+/// Why [`Tile::widened`](crate::Tile::widened) leaves a tile at its vector width: the first
+/// condition it tests that the tile fails, the variants in the order it tests them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WideningRefusal {
+    /// The tile carries scales.
+    Scaled,
+    /// The tile is not a window of memory: a fragment, a tensor map's box, a recipe or a plane's
+    /// lines.
+    NotMemory,
+    /// The window addresses no axis of its buffer.
+    NoAxes,
+    /// The tile's Space, its buffer's shape and strides, or its window's origin, extent and
+    /// bound do not hold one entry per axis the window addresses.
+    RankMismatch,
+    /// The scope the kernel expands in states no device properties.
+    NoDeviceProperties,
+    /// The device cannot reinterpret a buffer at another type as the kernel runs.
+    NoMemoryReinterpret,
+    /// The device neither applies explicit alignment nor moves vectors at unaligned addresses.
+    NoAlignedAccess,
+    /// The window is not in shared memory.
+    NotShared,
+    /// The buffer holds its values packed.
+    Packed,
+    /// The buffer states storage tiles it is stored in.
+    StoredTiles,
+    /// The window reads a storage-tiled buffer.
+    NotStrided,
+    /// The window's allocation does not rule out its passing the buffer's valid data: a run or a
+    /// bound cuts the window, even where the walk proves it inside its run, or the buffer is not
+    /// allocated to exactly the tile.
+    Overhangs,
+    /// The window's map from its dimensions to its buffer's axes is not the direct one.
+    IndirectProjection,
+    /// The buffer's layout splits a dimension across several of its axes.
+    TiledLayout,
+    /// The stage lays its axes down in another order than its Space's.
+    Reordered,
+    /// The window is read through a page table.
+    Paged,
+    /// The window reads through a gathered stage's source window or an index table.
+    ReadsThroughSource,
+    /// The window's origin can be negative.
+    Signed,
+    /// The window names a boundary along some axis, which masks or clamps what lies past its
+    /// edge.
+    Bounded,
+    /// The tile's vector width is not a power of two.
+    WidthNotPowerOfTwo,
+    /// The buffer's innermost stride is not one line, or is not known at expansion.
+    InnerStrideNotOne,
+    /// The buffer's innermost axis does not hold exactly the Space's innermost extent, or exactly
+    /// one of them is known at expansion.
+    InnerExtentMismatch,
+    /// The device offers no load of the tile's element wider than the tile's vector width: a limit
+    /// of the device.
+    AtWidestLoad,
+    /// A call serves the window rather than a buffer, so it has no slice to reinterpret.
+    ServedByCall,
+    /// Some value the width walk reads is not known as the kernel expands: the logical inner
+    /// extent, the slice's vector width, alignment, offset, length or array length, the window's
+    /// start, the innermost shape, origin, extent or bound, or an outer stride.
+    UnknownAtExpansion,
+    /// The slice holds another vector width than the tile's.
+    SliceWidthMismatch,
+    /// The stage swizzles its rows.
+    Swizzled,
+    /// No wider load the device offers fits the window: a width must be a power of two and a
+    /// multiple of the tile's vector width, divide the logical inner extent, find the slice aligned
+    /// to it and its lines divisible, divide the padded rows, the strides and the window, and leave
+    /// each rescaled value fitting in 32 bits.
+    NoDividingWidth,
+}
+
 /// Snapshot of a [`Memory`] window's comptime layout and backing geometry used to pick a wider
 /// load width for [`Memory::widened`].
 struct WidenedWindow<'a> {
@@ -1369,7 +1460,7 @@ struct WidenedWindow<'a> {
     pub rows: RowArrangement,
     pub order: StageOrder,
     pub paged: bool,
-    pub gathered_or_indexed: bool,
+    pub reads_through_source: bool,
     pub signed: bool,
     pub has_boundaries: bool,
     pub slice: Option<SliceGeometry>,
@@ -1397,23 +1488,37 @@ struct WidenedPlan {
 }
 
 impl WidenedPlan {
-    /// Widest legal power-of-two widening plan for `window` under `properties`, or `None` when
-    /// `properties` lack memory reinterpretation/alignment support or no wider width satisfies the
-    /// layout and alignment requirements.
+    /// Widest legal power-of-two widening plan for `window` under `properties`, or the first
+    /// condition that refuses one: the device's features, then `window`'s kind, layout and
+    /// logical extent, then whether the device offers a wider load, then the values the width walk
+    /// reads, then the width walk itself, each wider width in turn.
     fn choose(
         window: &WidenedWindow<'_>,
         properties: Option<&cubecl::ir::DeviceProperties>,
-    ) -> Option<Self> {
-        let properties = properties?;
-        let supported = properties.features.memory_reinterpret
-            && (properties.features.alignment || properties.features.unaligned_io);
-        if !supported || !widening_eligible(window) {
-            return None;
+    ) -> Result<Self, WideningRefusal> {
+        let properties = properties.ok_or(WideningRefusal::NoDeviceProperties)?;
+        if !properties.features.memory_reinterpret {
+            return Err(WideningRefusal::NoMemoryReinterpret);
         }
-        properties
+        if !(properties.features.alignment || properties.features.unaligned_io) {
+            return Err(WideningRefusal::NoAlignedAccess);
+        }
+        if let Some(refusal) = widening_refusal(window, &WIDENING_CONDITIONS) {
+            return Err(refusal);
+        }
+        let mut wider = properties
             .io_optimized_vector_sizes(window.elem_bytes)
             .filter(|&width| width > window.old_width_values)
+            .peekable();
+        if wider.peek().is_none() {
+            return Err(WideningRefusal::AtWidestLoad);
+        }
+        if let Some(refusal) = widening_refusal(window, &WIDER_LOAD_CONDITIONS) {
+            return Err(refusal);
+        }
+        wider
             .find_map(|width| Self::at_width(window, width))
+            .ok_or(WideningRefusal::NoDividingWidth)
     }
 
     /// Rescaled plan for `window` at `width`, or `None` if `width` does not satisfy alignment,
@@ -1455,29 +1560,123 @@ impl WidenedPlan {
     }
 }
 
-/// Whether `window`'s kind, layout, and logical extent permit widening to a larger line width.
-fn widening_eligible(window: &WidenedWindow<'_>) -> bool {
-    let basic = window.address == AddressSpace::Shared
-        && window.packing == Packing::Plain
-        && !window.has_stored_tiles
-        && window.storage == WindowStorage::Stored(Storage::Strided)
-        && window.overhang == Overhang::Never
-        && window.projection.is_direct()
-        && !window.layout_projection.is_tiled()
-        && window.order == StageOrder::AsSource
-        && !window.paged
-        && !window.gathered_or_indexed
-        && !window.signed
-        && !window.has_boundaries;
-    let valid_inner = window.old_width_values > 0
-        && window.old_width_values.is_power_of_two()
-        && window.inner_stride_lines == Some(1)
-        && window
-            .inner_shape_lines
-            .and_then(|lines| usize::try_from(lines).ok())
-            .and_then(|lines| lines.checked_mul(window.old_width_values))
-            == window.logical_inner_extent_values;
-    basic && valid_inner
+/// A condition a window meets to be widened, with the refusal its failure names.
+type WideningCondition = (fn(&WidenedWindow<'_>) -> bool, WideningRefusal);
+
+/// The conditions under which a window's kind, layout and logical extent admit widening to a larger
+/// line width, in the order they are tested.
+const WIDENING_CONDITIONS: [WideningCondition; 15] = [
+    (
+        |window| window.address == AddressSpace::Shared,
+        WideningRefusal::NotShared,
+    ),
+    (
+        |window| window.packing == Packing::Plain,
+        WideningRefusal::Packed,
+    ),
+    (
+        |window| !window.has_stored_tiles,
+        WideningRefusal::StoredTiles,
+    ),
+    (
+        |window| window.storage == WindowStorage::Stored(Storage::Strided),
+        WideningRefusal::NotStrided,
+    ),
+    (
+        |window| window.overhang == Overhang::Never,
+        WideningRefusal::Overhangs,
+    ),
+    (
+        |window| window.projection.is_direct(),
+        WideningRefusal::IndirectProjection,
+    ),
+    (
+        |window| !window.layout_projection.is_tiled(),
+        WideningRefusal::TiledLayout,
+    ),
+    (
+        |window| window.order == StageOrder::AsSource,
+        WideningRefusal::Reordered,
+    ),
+    (|window| !window.paged, WideningRefusal::Paged),
+    (
+        |window| !window.reads_through_source,
+        WideningRefusal::ReadsThroughSource,
+    ),
+    (|window| !window.signed, WideningRefusal::Signed),
+    (|window| !window.has_boundaries, WideningRefusal::Bounded),
+    (
+        |window| window.old_width_values > 0 && window.old_width_values.is_power_of_two(),
+        WideningRefusal::WidthNotPowerOfTwo,
+    ),
+    (
+        |window| window.inner_stride_lines == Some(1),
+        WideningRefusal::InnerStrideNotOne,
+    ),
+    (
+        |window| {
+            window
+                .inner_shape_lines
+                .and_then(|lines| usize::try_from(lines).ok())
+                .and_then(|lines| lines.checked_mul(window.old_width_values))
+                == window.logical_inner_extent_values
+        },
+        WideningRefusal::InnerExtentMismatch,
+    ),
+];
+
+/// The conditions on what the width walk reads, tested in this order once the device offers a
+/// wider load, each naming a cause the walk would otherwise report as
+/// [`WideningRefusal::NoDividingWidth`].
+const WIDER_LOAD_CONDITIONS: [WideningCondition; 4] = [
+    (
+        |window| window.slice.is_some(),
+        WideningRefusal::ServedByCall,
+    ),
+    (known_at_expansion, WideningRefusal::UnknownAtExpansion),
+    (
+        |window| {
+            window
+                .slice
+                .is_some_and(|slice| slice.vector_width_values == Some(window.old_width_values))
+        },
+        WideningRefusal::SliceWidthMismatch,
+    ),
+    (
+        |window| window.rows.swizzle().is_none(),
+        WideningRefusal::Swizzled,
+    ),
+];
+
+/// Whether every value the width walk reads is known as `window`'s kernel expands: its slice, and
+/// each value [`WideningRefusal::UnknownAtExpansion`] lists.
+fn known_at_expansion(window: &WidenedWindow<'_>) -> bool {
+    window.logical_inner_extent_values.is_some()
+        && window.slice.is_some_and(|slice| {
+            slice.vector_width_values.is_some()
+                && slice.alignment_bytes.is_some()
+                && slice.offset_lines.is_some()
+                && slice.length_lines.is_some()
+                && slice.array_lines.is_some()
+        })
+        && window.window_start_lines.is_some()
+        && window.inner_shape_lines.is_some()
+        && window.inner_origin_lines.is_some()
+        && window.inner_extent_lines.is_some()
+        && window.inner_bound_lines.is_some()
+        && window.outer_strides_lines.iter().all(Option::is_some)
+}
+
+/// The refusal of the first of `conditions` that `window` fails, each tested only once every
+/// earlier one holds; `None` where every one holds.
+fn widening_refusal(
+    window: &WidenedWindow<'_>,
+    conditions: &[WideningCondition],
+) -> Option<WideningRefusal> {
+    conditions
+        .iter()
+        .find(|(holds, _)| !holds(window))
+        .map(|&(_, refusal)| refusal)
 }
 
 /// Whether `slice`'s backing vector width, alignment, and static line extents admit reinterpreting
@@ -1530,25 +1729,28 @@ fn static_inner_extent(space: &Space) -> Option<usize> {
     (!space.is_dynamic(dim)).then(|| space.extent(dim))
 }
 
-/// Chooses a [`WidenedPlan`] from `scope`'s device properties and `this`'s geometry.
+/// Chooses a [`WidenedPlan`] from `scope`'s device properties and `this`'s geometry, or the
+/// first condition that refuses one.
 fn choose_widened_plan(
     scope: &Scope,
     this: &MemoryExpand,
     space: &Space,
     elem_bytes: usize,
-) -> Option<WidenedPlan> {
+) -> Result<WidenedPlan, WideningRefusal> {
     let rank = this.projection().physical_rank();
     let layout = this.layout();
     let window_ref = this.window();
-    if rank == 0
-        || space.rank() != rank
+    if rank == 0 {
+        return Err(WideningRefusal::NoAxes);
+    }
+    if space.rank() != rank
         || layout.physical_shape.__expand_len_method(scope) != rank
         || layout.physical_strides.__expand_len_method(scope) != rank
         || window_ref.origin.__expand_len_method(scope) != rank
         || window_ref.extent.__expand_len_method(scope) != rank
         || window_ref.bound.__expand_len_method(scope) != rank
     {
-        return None;
+        return Err(WideningRefusal::RankMismatch);
     }
     let last = rank - 1;
     let store = this.store();
@@ -1572,7 +1774,7 @@ fn choose_widened_plan(
         rows: layout.rows,
         order: layout.order,
         paged: layout.paging.is_some(),
-        gathered_or_indexed: this.source_window().is_some() || this.index().is_some(),
+        reads_through_source: this.reads_through_source(),
         signed: window_ref.signed,
         has_boundaries: window_ref.boundaries.iter().any(Option::is_some),
         slice: store.slice_geometry(scope),
@@ -1659,27 +1861,47 @@ fn apply_widened_plan<H: Numeric>(this: &Memory, #[comptime] plan: WidenedPlan) 
     )
 }
 
-/// Queries [`choose_widened_plan`] during kernel expansion.
+/// Queries [`choose_widened_plan`] during kernel expansion, for a buffer holding `H`.
 #[cube]
-fn widened_plan(
+fn widened_plan<H: Numeric>(
     this: &Memory,
     #[comptime] space: &Space,
-    #[comptime] elem_bytes: usize,
-) -> comptime_type!(Option<WidenedPlan>) {
+) -> comptime_type!(Result<WidenedPlan, WideningRefusal>) {
+    let elem_bytes = H::size().comptime();
     intrinsic!(|scope| choose_widened_plan(scope, this, space, elem_bytes))
 }
 
 /// Re-views `this` at the widest vector width the scope's device properties, buffer alignment, and
 /// layout allow, returning `this` unchanged when widening does not apply.
+///
+/// # Assumptions
+///
+/// - `H` is the element `this`'s buffer holds, and `space` is its tile's logical Space.
 #[cube]
 pub fn widened<H: Numeric>(this: &Memory, #[comptime] space: &Space) -> Memory {
-    let elem_bytes = H::size().comptime();
-    let plan = widened_plan(this, space, elem_bytes);
-    if comptime!(plan.is_some()) {
+    let plan = widened_plan::<H>(this, space);
+    if comptime!(plan.is_ok()) {
         apply_widened_plan::<H>(this, comptime!(plan.unwrap()))
     } else {
         this.clone()
     }
+}
+
+/// What [`widened`] makes of `this`: the vector size it re-views `this` at, or the first condition
+/// that refuses a wider one.
+///
+/// # Assumptions
+///
+/// - `H` is the element `this`'s buffer holds, and `space` is its tile's logical Space.
+#[cube]
+pub fn widening<H: Numeric>(this: &Memory, #[comptime] space: &Space) -> comptime_type!(Widening) {
+    let plan = widened_plan::<H>(this, space);
+    comptime!(match plan {
+        Ok(plan) => Widening::Wider {
+            vector_size: plan.width_values,
+        },
+        Err(refusal) => Widening::Refused(refusal),
+    })
 }
 
 #[cube]
@@ -1705,14 +1927,8 @@ pub fn within(
         this.store().vector_size()
     ));
 
-    // Past `until` the window reads zero, and a masked read fills every axis with one value.
-    let boundaries = comptime!(zeroed_along(&this.window().boundaries, rank, at));
-    comptime!(assert!(
-        BoundaryModes { modes: &boundaries }.identity().is_none(),
-        "Memory::within: a window reads zero past `until` along {dimension:?}, so no other \
-         dimension of it should read a monoid's identity but the sum's past its edge; it reads {:?}'s",
-        BoundaryModes { modes: &boundaries }.identity()
-    ));
+    // Past `until` the window reads zero.
+    let boundaries = comptime!(zeroed_alone(&this.window().boundaries, rank, at));
 
     let mut origin = Coords::<i32>::new();
     let mut bound = Coords::<u32>::new();
@@ -1797,6 +2013,177 @@ fn cut_where_moved(moved: bool) -> WindowCut {
         WindowCut::Shifted
     } else {
         WindowCut::Unmoved
+    }
+}
+
+/// What [`RunAxis::of`] reads of a window to move it onto a run of its buffer.
+struct RunWindow<'a> {
+    /// The mapping its coordinates are read through.
+    coordinates: &'a Projection,
+    rows: &'a RowArrangement,
+    order: StageOrder,
+    paged: bool,
+    strided: bool,
+    reads_through_source: bool,
+    /// The values one load holds.
+    width_values: usize,
+    unpacked: bool,
+    boundaries: &'a [Option<Boundary>],
+}
+
+/// The axis of the buffer a run lies along, and the window's boundaries once it masks there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunAxis {
+    physical: usize,
+    boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
+}
+
+impl RunAxis {
+    /// # Panics
+    ///
+    /// Where `window` breaks an Assumption of [`Tile::rebased_along`](crate::Tile::rebased_along).
+    fn of(window: &RunWindow<'_>, dimension: Dimension) -> Self {
+        assert!(
+            !window.coordinates.is_tiled() && !window.paged && window.strided,
+            "Memory::rebased_along: only a strided buffer, addressed from its one start, can be \
+             rebased"
+        );
+        assert!(
+            !window.reads_through_source && window.unpacked,
+            "Memory::rebased_along: a window holding a source window or an index table, or packed \
+             values, has offsets the move would leave behind"
+        );
+        assert!(
+            window.rows.swizzle().is_none() && window.order == StageOrder::AsSource,
+            "Memory::rebased_along: a stage whose rows are swizzled, or laid in another order than \
+             its Space's, moves with its coordinates"
+        );
+        let rank = window.coordinates.physical_rank();
+        let physical = window.coordinates.sole_axis(dimension);
+        assert!(
+            outside_a_load(physical, rank, window.width_values),
+            "Memory::rebased_along: the buffer starts at an element along {dimension:?}, and this \
+             operand is read {} a line along it",
+            window.width_values
+        );
+        RunAxis {
+            physical,
+            boundaries: zeroed_alone(window.boundaries, rank, physical),
+        }
+    }
+}
+
+#[cube]
+pub fn rebased_along<H: Numeric>(
+    this: &Memory,
+    #[comptime] dimension: Dimension,
+    from: usize,
+    shift: i32,
+    extent: usize,
+) -> Memory {
+    let proj = comptime!(this.projection().clone());
+    let run = comptime!(RunAxis::of(
+        &RunWindow {
+            coordinates: &proj,
+            rows: &this.layout().rows,
+            order: this.layout().order,
+            paged: this.layout().paging.is_some(),
+            strided: matches!(
+                this.access().storage,
+                WindowStorage::Stored(Storage::Strided)
+            ),
+            reads_through_source: this.reads_through_source(),
+            width_values: this.store().vector_size(),
+            unpacked: this.store().packing().as_stored(),
+            boundaries: &this.window().boundaries,
+        },
+        dimension,
+    ));
+    let rank = proj.physical_rank();
+    let (at, boundaries) = comptime!((run.physical, run.boundaries));
+
+    let span = run_in_buffer(
+        from.cast::<u32>(),
+        extent.cast::<u32>(),
+        this.layout().physical_shape.at(at),
+    );
+    let mut origin = Coords::<i32>::new();
+    let mut bound = Coords::<u32>::new();
+    #[unroll]
+    for p in 0..rank {
+        let (start, edge) = rebased_axis(this, p, at, shift, span.extent);
+        origin.push(start);
+        bound.push(edge);
+    }
+
+    let first_line = span.start.times(dimension_offset(
+        &this.layout().projection,
+        comptime!(Dimension(at as u8)),
+        1u32.runtime(),
+        &this.layout().physical_shape,
+        &this.layout().physical_strides,
+    ));
+    this.rebased(
+        this.store()
+            .starting_at_line::<H>(first_line.cast::<usize>()),
+        this.layout().clone(),
+        Window::new(
+            origin,
+            this.window().extent.clone(),
+            bound,
+            comptime!(true),
+            boundaries.clone(),
+        ),
+        proj.clone(),
+        this.window_start(),
+        this.map().clone(),
+        comptime!(Access {
+            whole: false,
+            overhang: Overhang::Masked,
+            write: this.access().write,
+            copy: this.access().copy.clone(),
+            storage: this.access().storage,
+            delivery: this.access().delivery,
+        }),
+        comptime!(this.unit_share()),
+        comptime!(this.split_share()),
+    )
+}
+
+/// Where a run is read in its buffer.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunSpan {
+    /// The row the buffer is sliced from, one of its own even where the run starts past them.
+    pub start: u32,
+    /// The rows of the run the buffer holds.
+    pub extent: u32,
+}
+
+/// The run of `extent` rows from `from` of a buffer `len` rows long, kept inside it: a masked
+/// read still loads the row it is clamped to.
+#[cube(harness)]
+fn run_in_buffer(from: u32, extent: u32, len: u32) -> RunSpan {
+    let within = from.min_with(len);
+    RunSpan {
+        start: from.min_with(len.max_with(1u32).minus(1u32)),
+        extent: extent.min_with(len.minus(within)),
+    }
+}
+
+/// Axis `p` of a window [`rebased_along`](Memory::rebased_along) axis `at`: its origin and its
+/// bound.
+#[cube]
+fn rebased_axis(
+    this: &Memory,
+    #[comptime] p: usize,
+    #[comptime] at: usize,
+    shift: i32,
+    extent: u32,
+) -> (i32, u32) {
+    if p == at {
+        (this.window().origin.at(p).plus(shift), extent)
+    } else {
+        (this.window().origin.at(p), this.window().bound.at(p))
     }
 }
 
@@ -2150,14 +2537,31 @@ fn level_cut(
     WindowCut::Level { edges, nested }
 }
 
-/// `boundaries` over `rank` axes, every axis unchecked where it names none, with axis `at` zeroed
-/// past its bound.
-fn zeroed_along(
-    boundaries: &SmallVec<[Option<Boundary>; MAX_RANK]>,
+/// [`zeroed_along`], refused where another axis reads a monoid's identity: a masked read fills
+/// every axis with one value.
+fn zeroed_alone(
+    boundaries: &[Option<Boundary>],
     rank: usize,
     at: usize,
 ) -> SmallVec<[Option<Boundary>; MAX_RANK]> {
-    let mut boundaries = boundaries.clone();
+    let boundaries = zeroed_along(boundaries, rank, at);
+    assert!(
+        BoundaryModes { modes: &boundaries }.identity().is_none(),
+        "Memory: a window reads zero past its bound along axis {at}, so no other axis of it should \
+         read a monoid's identity but the sum's past its edge; it reads {:?}'s",
+        BoundaryModes { modes: &boundaries }.identity()
+    );
+    boundaries
+}
+
+/// `boundaries` over `rank` axes, every axis unchecked where it names none, with axis `at` zeroed
+/// past its bound.
+fn zeroed_along(
+    boundaries: &[Option<Boundary>],
+    rank: usize,
+    at: usize,
+) -> SmallVec<[Option<Boundary>; MAX_RANK]> {
+    let mut boundaries: SmallVec<[Option<Boundary>; MAX_RANK]> = SmallVec::from(boundaries);
     if boundaries.is_empty() {
         boundaries = (0..rank).map(|_| None).collect();
     }
@@ -2192,12 +2596,148 @@ mod tests {
             rows,
             order: StageOrder::AsSource,
             paged: false,
-            gathered: false,
+            reads_through_source: false,
             width: 1,
             unpacked: true,
             boundaries,
             masks: true,
         }
+    }
+
+    /// A window of `[A, S, B]` a run can be read from.
+    fn run_window<'a>(
+        projection: &'a Projection,
+        boundaries: &'a [Option<Boundary>],
+    ) -> RunWindow<'a> {
+        RunWindow {
+            coordinates: projection,
+            rows: &RowArrangement::InOrder,
+            order: StageOrder::AsSource,
+            paged: false,
+            strided: true,
+            reads_through_source: false,
+            width_values: 1,
+            unpacked: true,
+            boundaries,
+        }
+    }
+
+    #[test]
+    fn a_run_past_its_buffer_is_cut_to_the_rows_it_holds() {
+        let span = run_in_buffer::harness::<TestRuntime>(18, 6, 20);
+        let want = RunSpan {
+            start: 18,
+            extent: 2,
+        };
+        assert_eq!(span, want);
+    }
+
+    #[test]
+    fn an_empty_run_at_the_end_starts_on_a_row_of_its_buffer() {
+        let span = run_in_buffer::harness::<TestRuntime>(20, 0, 20);
+        let want = RunSpan {
+            start: 19,
+            extent: 0,
+        };
+        assert_eq!(span, want);
+    }
+
+    #[test]
+    #[should_panic(expected = "addressed from its one start")]
+    fn a_window_not_strided_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            strided: false,
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "offsets the move would leave behind")]
+    fn a_packed_window_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            unpacked: false,
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "moves with its coordinates")]
+    fn a_stage_laid_along_a_run_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            order: StageOrder::AlongRun {
+                dimension: B,
+                run: 4,
+            },
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "read a monoid's identity")]
+    fn a_window_reading_an_identity_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let boundaries = [None, None, Some(Boundary::Identity(Monoid::Max))];
+        RunAxis::of(&run_window(&projection, &boundaries), S);
+    }
+
+    #[test]
+    fn a_run_masks_its_axis_whatever_the_window_stated() {
+        let projection = Projection::direct(&[A, S, B]);
+        let run = RunAxis::of(&run_window(&projection, &[]), S);
+        assert_eq!(run.physical, 1);
+        assert_eq!(
+            run.boundaries.as_slice(),
+            [None, Some(Boundary::Zero), None]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "addressed from its one start")]
+    fn a_paged_window_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            paged: true,
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "offsets the move would leave behind")]
+    fn a_window_holding_a_source_window_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            reads_through_source: true,
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "read 2 a line along it")]
+    fn a_run_does_not_start_inside_a_load() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            width_values: 2,
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, B);
+    }
+
+    #[test]
+    #[should_panic(expected = "addresses no physical axis")]
+    fn a_dimension_on_no_axis_holds_no_run() {
+        let projection = Projection::new(
+            &[A, S, B],
+            &[PhysicalAxisMap::of(A), PhysicalAxisMap::of(S)],
+        );
+        RunAxis::of(&run_window(&projection, &[]), B);
     }
 
     /// The slice starts where the index lands past the window's origin, and the window as far
@@ -2242,7 +2782,7 @@ mod tests {
     fn a_gathered_window_is_not_restricted() {
         let projection = Projection::direct(&[A, S, B]);
         let window = RestrictedWindow {
-            gathered: true,
+            reads_through_source: true,
             ..direct_window(&projection, &RowArrangement::InOrder, &[])
         };
         RestrictedAxes::of(&window, S);
@@ -2390,7 +2930,7 @@ mod tests {
             rows: RowArrangement::InOrder,
             order: StageOrder::AsSource,
             paged: false,
-            gathered_or_indexed: false,
+            reads_through_source: false,
             signed: false,
             has_boundaries: false,
             slice: Some(SliceGeometry {
@@ -2491,6 +3031,107 @@ mod tests {
     }
 
     #[test]
+    fn widening_names_the_width_widened_gives() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let tile = dense_smem_bf16(&scope, Space::new(&[(A, 4), (S, 2), (B, 16)]));
+        let width = tile
+            .__expand_widened_method(&scope)
+            .__expand_vector_size_method(&scope);
+        assert_eq!(
+            tile.__expand_widening_method(&scope),
+            Widening::Wider { vector_size: width }
+        );
+    }
+
+    #[test]
+    fn a_window_addressing_no_axis_is_not_widened() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let tile = dense_smem_bf16(&scope, Space::new(&[(B, 16)]));
+        let held = tile.__expand_restricted_method(&scope, B, 3);
+        assert_eq!(
+            held.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::NoAxes)
+        );
+    }
+
+    #[test]
+    fn a_storage_tiled_stage_is_not_widened() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let stage = SmemStage {
+            space: Space::new(&[(A, 16), (B, 16)]),
+            vector_size: 1,
+            storage: StageStorage::Tiled {
+                block: vec![(A, 8), (B, 8)],
+                chunks: crate::layout::row_arrangement::base::RowChunks::InOrder,
+                order: StageOrder::AsSource,
+            },
+            units: None,
+            alignment: Some(crate::operand::copy_engine::CopyEngine::TMA_STAGE_ALIGNMENT),
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<half::bf16>(&scope, &stage);
+        assert_eq!(
+            tile.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::RankMismatch)
+        );
+    }
+
+    #[test]
+    fn a_scope_stating_no_device_is_not_widened() {
+        let projection = Projection::direct(&[A, B]);
+        assert_eq!(
+            WidenedPlan::choose(&plain_widened_window(&projection), None),
+            Err(WideningRefusal::NoDeviceProperties)
+        );
+    }
+
+    #[test]
+    fn a_device_without_memory_reinterpret_does_not_widen() {
+        let device = crate::test_scope::bare_device();
+        let projection = Projection::direct(&[A, B]);
+        assert_eq!(
+            WidenedPlan::choose(&plain_widened_window(&projection), Some(&device)),
+            Err(WideningRefusal::NoMemoryReinterpret)
+        );
+    }
+
+    #[test]
+    fn a_device_without_aligned_or_unaligned_access_does_not_widen() {
+        let mut device = device_with_reinterpret(usize::MAX);
+        device.features.alignment = false;
+        device.features.unaligned_io = false;
+        let projection = Projection::direct(&[A, B]);
+        assert_eq!(
+            WidenedPlan::choose(&plain_widened_window(&projection), Some(&device)),
+            Err(WideningRefusal::NoAlignedAccess)
+        );
+    }
+
+    #[test]
+    fn a_window_failing_two_conditions_names_the_one_tested_first() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.paged = true;
+        window.signed = true;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Paged)
+        );
+    }
+
+    #[test]
+    fn a_tile_at_the_widest_load_the_device_offers_is_not_widened() {
+        let scope = scope_with_reinterpret(usize::MAX);
+        let wide =
+            dense_smem_bf16(&scope, Space::new(&[(A, 4), (B, 16)])).__expand_widened_method(&scope);
+        assert_eq!(
+            wide.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::AtWidestLoad)
+        );
+    }
+
+    #[test]
     fn widened_composes_with_padded_row_arrangement() {
         let device = device_with_reinterpret(usize::MAX);
         let projection = Projection::direct(&[A, B]);
@@ -2577,7 +3218,10 @@ mod tests {
         let projection = Projection::direct(&[A, B]);
         let mut window = plain_widened_window(&projection);
         window.has_boundaries = true;
-        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Bounded)
+        );
     }
 
     #[test]
@@ -2586,7 +3230,112 @@ mod tests {
         let projection = Projection::direct(&[A, B]);
         let mut window = plain_widened_window(&projection);
         window.address = AddressSpace::Global;
-        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::NotShared)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_packed_values() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.packing = Packing::Packed {
+            field: Field::Index { bits: 4 },
+        };
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Packed)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_window_cut_by_a_run() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.overhang = Overhang::Run;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Overhangs)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_indirect_projection() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let transposed = Projection::tiled(&[A, B], &[(B, 0), (A, 0)]);
+        let mut window = plain_widened_window(&projection);
+        window.projection = &transposed;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::IndirectProjection)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_stage_laid_along_a_run() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.order = StageOrder::AlongRun {
+            dimension: A,
+            run: 4,
+        };
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Reordered)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_window_read_through_its_source() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.reads_through_source = true;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::ReadsThroughSource)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_width_not_power_of_two() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.old_width_values = 3;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::WidthNotPowerOfTwo)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_inner_stride_past_one_line() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.inner_stride_lines = Some(2);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::InnerStrideNotOne)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_mismatched_inner_extent() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.logical_inner_extent_values = Some(15);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::InnerExtentMismatch)
+        );
     }
 
     #[test]
@@ -2601,7 +3350,10 @@ mod tests {
         )
         .expect("8x64 of 16B lines should swizzle");
         window.rows = RowArrangement::Swizzled(swizzle);
-        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::Swizzled)
+        );
     }
 
     #[test]
@@ -2614,6 +3366,55 @@ mod tests {
         window.inner_extent_lines = Some(8);
         window.inner_bound_lines = Some(8);
         window.outer_strides_lines = SmallVec::from_slice(&[Some(8)]);
-        assert_eq!(WidenedPlan::choose(&window, Some(&device)), None);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::SliceWidthMismatch)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_a_window_a_call_serves() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.slice = None;
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::ServedByCall)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_slice_offset_unknown_at_expansion() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.slice = Some(SliceGeometry {
+            offset_lines: None,
+            length_lines: Some(64),
+            array_lines: Some(64),
+            vector_width_values: Some(1),
+            alignment_bytes: Some(128),
+        });
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::UnknownAtExpansion)
+        );
+    }
+
+    #[test]
+    fn widened_plan_rejects_inner_extent_no_wider_width_divides() {
+        let device = device_with_reinterpret(usize::MAX);
+        let projection = Projection::direct(&[A, B]);
+        let mut window = plain_widened_window(&projection);
+        window.logical_inner_extent_values = Some(3);
+        window.inner_shape_lines = Some(3);
+        window.inner_extent_lines = Some(3);
+        window.inner_bound_lines = Some(3);
+        window.outer_strides_lines = SmallVec::from_slice(&[Some(3)]);
+        assert_eq!(
+            WidenedPlan::choose(&window, Some(&device)),
+            Err(WideningRefusal::NoDividingWidth)
+        );
     }
 }

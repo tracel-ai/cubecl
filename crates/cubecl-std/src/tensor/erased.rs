@@ -717,7 +717,7 @@ impl<E: Numeric, N: Size, IO: ErasedIoWrite> ViewOperationsMutExpand<Vector<E, N
             <Self as ViewOperationsExpand<Vector<E, N>, Coords1d>>::__expand_is_in_bounds_method(
                 self, scope, pos,
             );
-        if_expand(scope, in_bounds, |scope| {
+        if_expand(scope, in_bounds, false, |scope| {
             <Self as ViewOperationsMutExpand<Vector<E, N>, Coords1d>>::__expand_write_method(
                 self, scope, pos, value,
             )

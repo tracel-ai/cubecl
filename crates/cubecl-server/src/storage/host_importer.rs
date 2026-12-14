@@ -75,13 +75,7 @@ impl<A: HostMemoryApi> HostImporter<A> {
     /// Imports `host`, which the device reads until its id is released.
     pub fn import(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
         let (held, first) = match host {
-            HostImport::Range(range) => (
-                HeldMemory::Range(range.memory().clone()),
-                range
-                    .memory()
-                    .as_ptr()
-                    .wrapping_add(range.offset() as usize),
-            ),
+            HostImport::Range(range) => (HeldMemory::Range(range.memory().clone()), range.as_ptr()),
             HostImport::AtomicRange(words) => {
                 (HeldMemory::AtomicRange(words.clone()), words.as_ptr())
             }
@@ -92,6 +86,27 @@ impl<A: HostMemoryApi> HostImporter<A> {
     /// The device's address of import `id`, or `None` when it is no import.
     pub fn device_ptr(&self, id: &StorageId) -> Option<u64> {
         self.imported.get(id).map(|(ptr, _)| *ptr)
+    }
+
+    /// Waits for the work queued on the stream before the last release, then lets go of every
+    /// release, which all complete by then.
+    ///
+    /// # Errors
+    ///
+    /// The driver's failure to wait, after which a release stays pending while a query finds its
+    /// work unfinished.
+    pub fn complete_releases(&mut self) -> Result<(), DriverError> {
+        let Some(last) = self.pending.back() else {
+            return Ok(());
+        };
+        if let Err(err) = last.event.sync_host() {
+            self.drop_completed();
+            return Err(err);
+        }
+        (self.pending.drain(..))
+            .flat_map(|release| release.released)
+            .for_each(Self::let_go);
+        Ok(())
     }
 
     /// Releases the imports among `ids` behind the work queued on the stream so far.
@@ -336,6 +351,38 @@ mod tests {
     fn a_failure_poisoning_the_device_is_no_refusal() {
         let failed = refused_unless_poisoned(DriverError::poisoned("map", 1), 1);
         assert!(!matches!(failed, IoError::HostMemoryRefused { .. }));
+    }
+
+    #[test]
+    fn completing_the_releases_waits_for_the_stream_once() {
+        let (driver, mut first, _) = devices();
+        let (one, other) = (host(), host());
+        let handles = [first.import(&one).unwrap(), first.import(&other).unwrap()];
+        driver.done.set(Some(Ok(false)));
+        first.release_after_stream(&[handles[0].id]);
+        first.release_after_stream(&[handles[1].id]);
+        let (queried, last) = (driver.queries.get(), driver.events.get() - 1);
+        first.complete_releases().unwrap();
+        assert_eq!(driver.queries.get(), queried);
+        assert_eq!(*driver.waited.borrow(), [last]);
+        assert_eq!(Arc::strong_count(bytes_of(&one)), 1);
+        assert_eq!(Arc::strong_count(bytes_of(&other)), 1);
+        assert_eq!(driver.unpins.get(), 2);
+    }
+
+    #[test]
+    fn a_failed_wait_leaves_the_releases_to_the_next_one() {
+        let (driver, mut first, _) = devices();
+        let host = host();
+        let handle = first.import(&host).unwrap();
+        driver.done.set(Some(Ok(false)));
+        first.release_after_stream(&[handle.id]);
+        driver.refuse_wait.set(true);
+        assert!(first.complete_releases().is_err());
+        assert_eq!(driver.unpins.get(), 0);
+        driver.refuse_wait.set(false);
+        first.complete_releases().unwrap();
+        assert_eq!(driver.unpins.get(), 1);
     }
 
     #[test]

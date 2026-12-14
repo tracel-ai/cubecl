@@ -870,10 +870,10 @@ impl CudaServer {
         Ok(stream.sys)
     }
 
-    /// Mark every open profile invalid: a failure inside a profiling window
-    /// invalidates the measurement, and this is what keeps a tuning candidate
-    /// that failed from benchmarking at close to zero and winning the tune. A
-    /// no-op with no profile open.
+    /// Mark the innermost open profile invalid: a failure inside a profiling
+    /// window invalidates the measurement, and this is what keeps a tuning
+    /// candidate that failed from benchmarking at close to zero and winning the
+    /// tune. A no-op with no profile open.
     fn profile_failure(&mut self, error: &ServerError) {
         self.ctx.profiler.failure(error);
     }
@@ -932,12 +932,12 @@ impl CudaServer {
         // leaves the outputs carrying why.
         bindings.check_arguments()?;
         let address_type = kernel_id.address_type();
-        let grid_constants = self
+        let info_by_value = self
             .ctx
             .compilation_options()
             .cpp
             .supports_features
-            .grid_constants;
+            .info_by_value;
         for peer in bindings.peers() {
             self.enable_peer(peer.binding().service.device)?;
         }
@@ -950,7 +950,7 @@ impl CudaServer {
 
         let mut command = self.command(stream_id, bindings.buffers())?;
 
-        let (info_const, info_binding) = if grid_constants {
+        let (info_const, info_binding) = if info_by_value {
             let info = &bindings.info;
 
             let mut handle = Option::None;

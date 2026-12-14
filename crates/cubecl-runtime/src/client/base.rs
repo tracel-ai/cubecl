@@ -338,8 +338,10 @@ impl Client {
     /// # Errors
     ///
     /// [`ServerError::ForeignHandle`] for a handle of another device,
-    /// [`ServerError::ServiceMismatch`] when the server is not an `S`, and the failure the
-    /// buffer carries.
+    /// [`ServerError::ServiceMismatch`] when the server is not an `S`,
+    /// [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused) for
+    /// [imported](Self::import_host_memory) host memory, which whoever holds the raw resource
+    /// could write, and the failure the buffer carries.
     pub fn get_resource<S: ServerStorage>(
         &self,
         handle: Handle,
@@ -504,18 +506,18 @@ impl Client {
     ///
     /// # Assumptions
     ///
-    /// - No [resource](Self::get_resource) of the handle outlives its device's service, which
-    ///   lets go of the import as it closes.
     /// - For a [`HostAtomicRange`](crate::storage::HostAtomicRange), those of the type.
     ///
     /// # Guarantees
     ///
     /// - `host` stays pinned and alive until the last work reading the handle completes. Once
-    ///   nothing holds the handle, a binding of it or a graph reading it, an import or
-    ///   [cleanup](Self::memory_cleanup) on the stream that imported it queues the release behind
-    ///   that work, and a later one lets go of `host` once the release completes, unpinning it
-    ///   when no other device still imports it. Dropping the caller's own `host` frees nothing
-    ///   the devices still read.
+    ///   nothing holds the handle, a binding of it or a graph reading it, an import on the stream
+    ///   that imported it queues the release behind that work, and a later import or cleanup lets
+    ///   go of `host` once the release completes; a [cleanup](Self::memory_cleanup) waits for
+    ///   that work and lets go of it itself. Letting go unpins `host` when no other device still
+    ///   imports it. A driver that refuses the unpin, or cannot say whether the work completed on
+    ///   a device that still runs, leaks `host` pinned. Dropping the caller's own `host` frees
+    ///   nothing the devices still read.
     /// - The handle is never [mutable in place](Handle::can_mut), and a [write](Self::write) to
     ///   it, or a launch that may write it, fails the handle.
     /// - A graph records kernels reading an import made before the recording.
@@ -523,8 +525,9 @@ impl Client {
     /// # Errors
     ///
     /// [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused) when the device
-    /// lacks [`Features::host_memory_import`], when a stream of the device records a graph, or
-    /// when the driver refuses it, such as past a limit on the memory it pins.
+    /// lacks [`Features::host_memory_import`], when a stream of the device records a graph, when
+    /// the driver refuses it, such as past a limit on the memory it pins, or for a
+    /// [`HostAtomicRange`](crate::storage::HostAtomicRange) on a runtime that imports none.
     pub fn import_host_memory(&self, host: impl Into<HostImport>) -> Result<Handle, ServerError> {
         BufferCreator::new(self).import_host_memory(host.into())
     }
@@ -1098,7 +1101,8 @@ impl Client {
     /// # Errors
     ///
     /// Refused while a stream records a graph: releasing memory waits on the
-    /// device, and a wait on a stream that records aborts its capture.
+    /// device, and a wait on a stream that records aborts its capture. The
+    /// driver's failure to wait for the work before a host memory import's release.
     pub fn memory_cleanup(&self) -> Result<(), ServerError> {
         BufferCreator::new(self).cleanup()
     }

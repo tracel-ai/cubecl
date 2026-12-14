@@ -1140,7 +1140,8 @@ pub trait Server:
     /// # Errors
     ///
     /// Refused while a stream records a graph: releasing memory waits on the
-    /// device, and a wait on a stream that records aborts its capture.
+    /// device, and a wait on a stream that records aborts its capture. The
+    /// driver's failure to wait for the work before a host memory import's release.
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError>;
 
     /// Bytes the device could still allocate for the buffers of `stream_id`
@@ -1219,6 +1220,12 @@ pub trait ServerStorage: Server {
     /// launch never filled reports the failure rather than handing back a
     /// pointer to whatever was there before. It costs a field read on a slice
     /// the resolution walks anyway.
+    ///
+    /// # Errors
+    ///
+    /// An implementation refuses a binding the device may not write, such as
+    /// read-only [imported](crate::client::Client::import_host_memory) host
+    /// memory, since whoever holds the raw resource could write it.
     fn get_resource(
         &mut self,
         binding: BufferBinding,

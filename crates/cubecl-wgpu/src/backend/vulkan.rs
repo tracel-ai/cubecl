@@ -39,6 +39,7 @@ use super::vulkan_memory::{map_buffer_usage, storage_memory_type};
 use crate::{HostPtr, WgpuCompiler, WgpuMemory};
 
 mod features;
+pub(crate) mod host_memory;
 
 pub type VkSpirvCompiler = SpirvCompiler;
 
@@ -356,6 +357,11 @@ fn register_features(
     comp_options.vulkan.supports_non_semantic_info = extended_feat.non_semantic_info.is_some();
 
     props.features.plane.insert(Plane::Sync);
+    props.features.host_memory_import = host_memory::HostImporter::is_supported(
+        ash.raw_instance(),
+        adapter.raw_physical_device(),
+        extended_feat.external_memory_host.as_ref(),
+    );
     // SPIR-V spells the device scope on the barrier itself: `OpControlBarrier` with a
     // `Workgroup` execution scope and a `Device` memory scope, acquire-release.
     props.features.device_memory_scope = true;
@@ -376,6 +382,14 @@ fn register_features(
         && float_controls2.shader_float_controls2 == TRUE
     {
         comp_options.vulkan.supports_fp_fast_math = true;
+    }
+
+    if let Some(float_controls) = &extended_feat.float_controls_properties
+        && float_controls.shader_signed_zero_inf_nan_preserve_float64 == TRUE
+    {
+        comp_options
+            .vulkan
+            .supports_f64_signed_zero_inf_nan_preserve = true;
     }
 
     // Native fp8 takes no comparison, so equality and the bool conversion read the value as an

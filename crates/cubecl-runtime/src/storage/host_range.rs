@@ -88,6 +88,11 @@ impl HostRange {
         self.range.start
     }
 
+    /// The range's first byte in host memory.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.memory.as_ptr().wrapping_add(self.range.start as usize)
+    }
+
     /// The range's bytes.
     pub fn len(&self) -> u64 {
         self.range.end - self.range.start
@@ -118,6 +123,17 @@ mod tests {
     fn an_aligned_range_inside_is_importable() {
         let range = HostRange::new(aligned(2), CHUNK_BYTES..2 * CHUNK_BYTES).unwrap();
         assert_eq!((range.offset(), range.len()), (CHUNK_BYTES, CHUNK_BYTES));
+    }
+
+    #[test]
+    fn the_pointer_starts_at_the_range() {
+        let mut bytes =
+            Bytes::zeroed_aligned(2 * HOST_MEMORY_ALIGNMENT_BYTES, HOST_MEMORY_ALIGNMENT_BYTES)
+                .unwrap();
+        bytes[HOST_MEMORY_ALIGNMENT_BYTES] = 7;
+        let range = HostRange::new(Arc::new(bytes), CHUNK_BYTES..2 * CHUNK_BYTES).unwrap();
+        // SAFETY: the range holds at least one byte, and the memory outlives the read.
+        assert_eq!(unsafe { *range.as_ptr() }, 7);
     }
 
     #[test]

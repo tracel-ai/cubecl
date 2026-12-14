@@ -252,6 +252,13 @@ pub fn unscaled(this: &Tile) -> Tile {
     intrinsic!(|_| this.with_factor(FactorExpand::default()))
 }
 
+/// [`Tile::take_whole_scale`].
+#[cube]
+pub fn take_whole_scale(this: &Tile) -> (Tile, f32) {
+    let whole = this.carried_scales().whole();
+    (this.unscaled(), whole)
+}
+
 /// [`Tile::decodes`].
 #[cube]
 pub fn decodes(this: &Tile) -> comptime_type!(bool) {
@@ -1062,5 +1069,30 @@ mod tests {
         let scope = test_scope();
         let kept = nvfp4_codes(&scope).carried_scales().kept_by_decode(&scope);
         assert_eq!(kept.depth(), 2);
+    }
+
+    /// Absorbing a tile's whole scale strips its carried scales from the returned tile.
+    #[test]
+    fn take_whole_scale_strips_carried_scale() {
+        let scope = test_scope();
+        let values = shared(&scope, &[(M, 4), (K, 16)]);
+        let global = Procedural::__expand_constant_tile::<f32>(&scope, 0.5);
+        let scaled = values.__expand_mul_method(&scope, &global);
+        assert!(scaled.carried_scales().scaled());
+
+        let (stripped, _whole) = take_whole_scale::expand(&scope, &scaled);
+        assert!(!stripped.carried_scales().scaled());
+    }
+
+    /// Absorbing a whole scale from a tile whose scale varies along a dimension panics at
+    /// expansion.
+    #[test]
+    #[should_panic]
+    fn take_whole_scale_refuses_varying_scale() {
+        let scope = test_scope();
+        let values = shared(&scope, &[(M, 4), (K, 16)]);
+        let varying = shared(&scope, &[(M, 4), (K, 16)]);
+        let scaled = values.__expand_mul_method(&scope, &varying);
+        let _ = take_whole_scale::expand(&scope, &scaled);
     }
 }

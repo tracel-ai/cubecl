@@ -143,11 +143,30 @@ impl<'a, D: Driver> Command<'a, D> {
     /// Release everything the current stream is holding that nothing still
     /// needs.
     ///
+    /// # Guarantees
+    ///
+    /// Waits for the current stream's work before each import it released, then lets go of the
+    /// import as [`HostImports`](crate::storage::HostImports) does, rather than leave it to a
+    /// later cleanup. The wait for a release is made only where one is pending.
+    ///
     /// # Errors
     ///
     /// Refused while any stream records a graph: releasing memory waits on
     /// the device, and a wait on a stream that records aborts its capture.
+    /// The driver's failure to wait for a release.
     pub fn memory_cleanup(&mut self) -> Result<(), ServerError> {
+        self.clean_up_pools()?;
+        let storage = self.streams.current_mut().device_memory_mut().storage();
+        Ok(storage.complete_releases()?)
+    }
+
+    /// Give back what the current stream's pools hold and nothing needs, and queue the release of
+    /// each import among it without waiting for one.
+    ///
+    /// # Errors
+    ///
+    /// Refused while any stream records a graph.
+    fn clean_up_pools(&mut self) -> Result<(), ServerError> {
         self.refuse_while_recording()?;
         let stream = self.streams.current_mut();
         // Deferred frees sit in the drop queue until a fenced flush, so an
@@ -260,9 +279,9 @@ impl<'a, D: Driver> Command<'a, D> {
             // the shared room.
             (IoError::PageSizesExhausted { .. }, AllocationKind::GraphOutput) => {}
             // No stream records (the caller checked), which is the only
-            // refusal a cleanup has.
+            // refusal a cleanup of the pools has.
             _ => {
-                let _ = self.memory_cleanup();
+                let _ = self.clean_up_pools();
             }
         }
     }
@@ -798,8 +817,9 @@ impl<'a, D: Driver> Command<'a, D> {
     /// The driver's refusal to enqueue the launch, returned whether or not a
     /// profile is open. An open profile is not a reason to hold the failure
     /// here: the caller's write scope is what claims the buffers the launch
-    /// never wrote, and the caller invalidates every open profile on the same
-    /// path, so keeping it would lose the claim and duplicate the report.
+    /// never wrote, and the caller invalidates the innermost open profile on
+    /// the same path, so keeping it would lose the claim and duplicate the
+    /// report.
     pub fn kernel(
         &mut self,
         id: &KernelId,

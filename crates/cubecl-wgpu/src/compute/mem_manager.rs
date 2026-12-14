@@ -9,13 +9,19 @@ use cubecl_server::{
     info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
     memory_management::{
-        AuxiliaryMemoryReport, ErrorGraph, ManagedMemoryBinding, MemoryAllocationMode,
-        MemoryManagement, MemoryManagementOptions, PageUpdate,
+        AuxiliaryMemoryReport, ErrorGraph, ManagedMemoryBinding, MemoryManagement,
+        MemoryManagementOptions, PageUpdate,
     },
 };
 use wgpu::BufferUsages;
 
 const STAGING: &str = "Staging CPU Memory";
+
+/// The usages of every buffer the main memory allocates.
+pub const MAIN_STORAGE_USAGES: BufferUsages = BufferUsages::STORAGE
+    .union(BufferUsages::COPY_SRC)
+    .union(BufferUsages::COPY_DST)
+    .union(BufferUsages::INDIRECT);
 
 /// The memory every buffer a user allocates lives in, laid out as `config`
 /// says.
@@ -27,14 +33,8 @@ pub(crate) fn main_memory(
     use_vulkan_compiler: bool,
 ) -> MemoryManagement<WgpuStorage> {
     MemoryManagement::from_configuration(
-        WgpuStorage::new(
-            device.clone(),
-            BufferUsages::STORAGE
-                | BufferUsages::COPY_SRC
-                | BufferUsages::COPY_DST
-                | BufferUsages::INDIRECT,
-            use_vulkan_compiler,
-        ),
+        WgpuStorage::new(device.clone(), MAIN_STORAGE_USAGES, use_vulkan_compiler)
+            .with_host_import(),
         properties,
         config,
         logger,
@@ -83,17 +83,16 @@ impl AuxiliaryMemory {
         properties: &MemoryDeviceProperties,
         logger: Arc<ServerLogger>,
     ) -> Self {
-        let staging = MemoryManagement::from_configuration(
+        // A mapped buffer is mapped whole, so two reads cannot share one.
+        let staging = MemoryManagement::staging(
             WgpuStorage::new(
                 device.clone(),
                 BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                 false,
             ),
             properties,
-            // A mapped buffer is mapped whole, so two reads cannot share one.
-            MemoryConfiguration::ExclusivePages,
             logger,
-            MemoryManagementOptions::new(STAGING).mode(MemoryAllocationMode::Auto),
+            STAGING,
         );
 
         Self {

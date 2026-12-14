@@ -95,6 +95,8 @@ pub mod prune;
 /// Simple system profiling using timestamps.
 pub mod timestamp_profiler;
 
+mod profile_windows;
+
 /// Validation utils for shared properties
 pub mod validation;
 
