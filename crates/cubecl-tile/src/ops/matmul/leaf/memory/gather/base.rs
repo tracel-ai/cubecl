@@ -738,7 +738,7 @@ mod tests {
     use crate::test_scope::test_scope;
     use crate::tile::base::TileExpand;
     use crate::tile::kind::plane::registers::{Accumulation, BlockFill, RegisterDataExpand};
-    use crate::tile::kind::procedural::constant::{Constant, ConstantExpand};
+    use crate::tile::kind::procedural::constant::Constant;
     use crate::tile::kind::procedural::kind::Procedural;
     use crate::tile::kind::procedural::normalization::DivGuard;
     use crate::tile::kind::procedural::separable::Factors;
