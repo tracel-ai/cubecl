@@ -12,14 +12,15 @@ const WORD_BYTES: usize = core::mem::size_of::<AtomicU32>();
 ///
 /// The words are shared behind an [`Arc`]: the host stores through [`AtomicU32`], so a device
 /// reading them concurrently sees whole words. The memory stays allocated while any clone lives,
-/// and pinned while any import does. It is not built on `Bytes`, which hands out `&[u8]` while the host stores
-/// through atomics.
+/// and pinned while any import does. It is not built on `Bytes`, which hands out `&[u8]` while
+/// the host stores through atomics.
 ///
 /// # Assumptions
 ///
-/// - The value a spinning kernel waits for is stored without first waiting on any call to that
-///   device's client: a read, a sync, a cleanup, an allocation that frees memory and dropping the
-///   device all wait for the kernel. Storing it from a drop guard covers a panic.
+/// - The value a spinning kernel waits for is stored without first waiting on any call to any
+///   device client of its runtime: a read, a sync, a cleanup, a free and dropping a device can
+///   wait for the kernel, and unpinning memory may make another device's call wait too. Storing
+///   it from a drop guard covers a panic.
 /// - Kernels read the words only with `Atomic::load_at(SyncScope::System)`: a plain read may be
 ///   hoisted or cached and never see a store.
 ///
@@ -78,19 +79,10 @@ impl HostAtomicRange {
 
     /// The words, which the host may store to while a device reads them.
     pub fn words(&self) -> &[AtomicU32] {
-        // SAFETY: the allocation holds `len` zero-initialized words, valid for as long as it lives,
-        // and an `AtomicU32` allows concurrent access through a shared reference.
-        unsafe { core::slice::from_raw_parts(self.allocation.ptr.as_ptr(), self.len()) }
-    }
-
-    /// The number of words, at least a page's worth and so possibly more than `zeroed` was asked.
-    pub fn len(&self) -> usize {
-        self.allocation.layout.size() / WORD_BYTES
-    }
-
-    /// Always false: the range spans at least one page.
-    pub fn is_empty(&self) -> bool {
-        false
+        let word_count = self.allocation.layout.size() / WORD_BYTES;
+        // SAFETY: the allocation holds `word_count` zero-initialized words, valid for as long as
+        // it lives, and an `AtomicU32` allows concurrent access through a shared reference.
+        unsafe { core::slice::from_raw_parts(self.allocation.ptr.as_ptr(), word_count) }
     }
 
     /// The first byte of the memory, which a runtime pins.
@@ -133,7 +125,7 @@ mod tests {
         for (words, pages) in [(0, 1), (1, 1), (page_words, 1), (page_words + 1, 2)] {
             let range = HostAtomicRange::zeroed(words);
             assert_eq!(range.size_bytes(), pages * HOST_MEMORY_ALIGNMENT_BYTES);
-            assert_eq!(range.len(), pages * page_words);
+            assert_eq!(range.words().len(), pages * page_words);
         }
     }
 

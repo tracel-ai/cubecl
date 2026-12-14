@@ -381,9 +381,23 @@ impl<'a, D: Driver> Command<'a, D> {
     /// [`IoError::HostMemoryRefused`] when a stream of the device records a graph, the device
     /// imports no host memory, or its driver refuses the range.
     pub fn import_host_memory(&mut self, host: &HostImport) -> Result<Handle, IoError> {
-        self.import_host(host.size_bytes(), |storage| {
-            storage.import_host_memory(host)
-        })
+        // Pinning fails a recording on drivers such as HIP, and so would the releases it retires.
+        if self.device_records() {
+            return Err(IoError::HostMemoryRefused {
+                reason: "a stream is recording a graph: import before recording".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
+        let size_bytes = host.size_bytes();
+        let handle = Handle::new(self.service, self.streams.current_id(), size_bytes);
+        let (stream, failures) = self.streams.current_and_failures();
+        let device_memory = stream.device_memory_mut();
+        // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
+        device_memory.cleanup(Cleanup::Periodic, failures);
+        let storage = device_memory.storage().import_host_memory(host)?;
+        let reserved = device_memory.adopt_import(storage);
+        self.bind(reserved, handle.memory.clone());
+        Ok(handle)
     }
 
     /// The current stream's cursor.
@@ -400,31 +414,6 @@ impl<'a, D: Driver> Command<'a, D> {
         let handle = Handle::new(self.service, self.streams.current_id(), size);
         self.allocate(size, handle.memory.clone())?;
 
-        Ok(handle)
-    }
-
-    fn import_host(
-        &mut self,
-        size_bytes: u64,
-        import: impl FnOnce(
-            &mut <D::Stream as DeviceStream>::DeviceStorage,
-        ) -> Result<StorageHandle, IoError>,
-    ) -> Result<Handle, IoError> {
-        // Pinning fails a recording on drivers such as HIP, and so would the releases it retires.
-        if self.device_records() {
-            return Err(IoError::HostMemoryRefused {
-                reason: "a stream is recording a graph: import before recording".into(),
-                backtrace: BackTrace::capture(),
-            });
-        }
-        let handle = Handle::new(self.service, self.streams.current_id(), size_bytes);
-        let (stream, failures) = self.streams.current_and_failures();
-        let device_memory = stream.device_memory_mut();
-        // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
-        device_memory.cleanup(Cleanup::Periodic, failures);
-        let storage = import(device_memory.storage())?;
-        let reserved = device_memory.adopt_import(storage);
-        self.bind(reserved, handle.memory.clone());
         Ok(handle)
     }
 
