@@ -385,7 +385,9 @@ pub trait ExpressionCanonicalize: OneResultInterface {
 #[attr_interface]
 pub trait ConstantAttr: TypedAttrInterface {
     verify_attr_succ!();
-    fn as_const_val(&self, ctx: &Context) -> ConstantValue;
+    /// The scalar value of this constant, or `None` for a non-scalar constant such as a vector
+    /// zero.
+    fn as_const_val(&self, ctx: &Context) -> Option<ConstantValue>;
     fn as_int(&self, ctx: &Context) -> Option<APInt> {
         let _ = ctx;
         None
@@ -393,8 +395,7 @@ pub trait ConstantAttr: TypedAttrInterface {
     fn float_as_f64(&self, _ctx: &Context) -> Option<f64> {
         None
     }
-    /// The value of a scalar bool constant, without the panic `as_const_val` has for a zero of an
-    /// unsupported type such as a vector.
+    /// The value of a scalar bool constant.
     fn as_bool(&self, _ctx: &Context) -> Option<bool> {
         None
     }

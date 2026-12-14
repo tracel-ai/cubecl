@@ -334,7 +334,7 @@ const_eval!(FSubOp, {
     FloatAttr(f16, bf16, f32, f64): |lhs, rhs| lhs - rhs,
 });
 simplify!(FSubOp, {
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Float(val) if val.to_bits() == 0 => Some(self.lhs(ctx)),
         _ => None?,
     }
@@ -373,13 +373,13 @@ const_eval!(IMulOp, {
     }
 });
 simplify!(IMulOp, {
-    |lhs, _| match lhs?.as_const_val(ctx) {
+    |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Int(1) | ConstantValue::UInt(1) => {
             Some(self.rhs(ctx))
         }
         _ => None?,
     },
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Int(1) | ConstantValue::UInt(1) => {
             Some(self.lhs(ctx))
         }
@@ -437,7 +437,7 @@ const_eval!(SDivOp, {
     }
 });
 simplify!(SDivOp, {
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Int(1) => Some(self.lhs(ctx)),
         _ => None?,
     }
@@ -488,7 +488,7 @@ const_eval!(UDivOp, {
     }
 });
 simplify!(UDivOp, {
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::UInt(1) => Some(self.lhs(ctx)),
         _ => None?,
     }
@@ -609,12 +609,12 @@ pub struct SRemOp {
 const_eval!(SRemOp, {
     [IntegerAttr(i8, i16, i32, i64)]: |lhs, rhs| lhs % rhs,
     // 0 % x -> 0
-    custom: |lhs, _| match lhs?.as_const_val(ctx) {
+    custom: |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Int(0) => Some(int_attr(ctx, lhs?.get_type(ctx), 0)),
         _ => None
     },
     // x % 1 -> 0; x % -1 -> 0, so no `MIN % -1` is left to run
-    custom: |_, rhs| match rhs?.as_const_val(ctx) {
+    custom: |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Int(1 | -1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
         _ => None
     }
@@ -650,12 +650,12 @@ pub struct URemOp {
 const_eval!(URemOp, {
     [IndexAttr, IntegerAttr(u8, u16, u32, u64)]: |lhs, rhs| lhs % rhs,
     // 0 % x -> 0
-    custom: |lhs, _| match lhs?.as_const_val(ctx) {
+    custom: |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::UInt(0) => Some(int_attr(ctx, lhs?.get_type(ctx), 0)),
         _ => None
     },
     // x % 1 -> 0
-    custom: |_, rhs| match rhs?.as_const_val(ctx) {
+    custom: |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::UInt(1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
         _ => None
     }
@@ -699,12 +699,12 @@ pub struct SModFloorOp {
 const_eval!(SModFloorOp, {
     IntegerAttr(i8, i16, i32, i64): |lhs, rhs| lhs.mod_floor(&rhs),
     // 0 % x -> 0
-    custom: |lhs, _| match lhs?.as_const_val(ctx) {
+    custom: |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Int(0) => Some(int_attr(ctx, lhs?.get_type(ctx), 0)),
         _ => None?
     },
     // x % 1 -> 0; x % -1 -> 0, so no `MIN mod_floor -1` is left to run
-    custom: |_, rhs| match rhs?.as_const_val(ctx) {
+    custom: |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Int(1 | -1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
         _ => None?
     }
@@ -738,7 +738,7 @@ const_eval!(SMulHiOp, {
     // 0 * x -> 0; x * 0 -> 0
     // No rule for a factor of one: the high half of `x * 1` is the sign of `x` (0 or -1), a
     // shift of `x` and no operand of this op.
-    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx) {
+    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx)? {
         ConstantValue::Int(0) => Some(int_attr(ctx, self.result_type(ctx), 0)),
         _ => None?
     }
@@ -751,12 +751,12 @@ const_eval!(UMulHiOp, {
     IntegerAttr(u64): |lhs, rhs| ((lhs as u128 * rhs as u128) >> 64) as u64,
     IntegerAttr(u32): |lhs, rhs| ((lhs as u64 * rhs as u64) >> 32) as u32,
     // 0 * x -> 0; x * 0 -> 0
-    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx) {
+    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx)? {
         ConstantValue::UInt(0) => Some(int_attr(ctx, self.result_type(ctx), 0)),
         _ => None?
     },
     // 1 * x -> 0; x * 1 -> 0: the product fits in the low half
-    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx) {
+    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx)? {
         ConstantValue::UInt(1) => Some(int_attr(ctx, self.result_type(ctx), 0)),
         _ => None?
     }
