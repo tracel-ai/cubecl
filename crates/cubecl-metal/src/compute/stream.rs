@@ -811,3 +811,25 @@ impl EventStreamSyncer for MetalEventStreamSyncer {
         &mut stream.capturing
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signaled_fault_allows_collection_but_fails_the_host_wait() {
+        let device = crate::device::default_device().expect("a Metal device should be available");
+        let shared = device
+            .newSharedEvent()
+            .expect("the device should create an event");
+        let fault = Arc::new(Mutex::new(Some("batch failed".to_string())));
+        let event = MetalEvent::new(shared, 1, fault);
+        event.shared_event.setSignaledValue(event.value);
+
+        MetalEventStreamSyncer::sync_host(event.clone()).unwrap();
+        assert!(matches!(
+            event.sync_host(),
+            Err(ServerError::Generic { reason, .. }) if reason.contains("batch failed")
+        ));
+    }
+}

@@ -39,8 +39,8 @@ pub trait EventStreamSyncer: 'static {
     /// When the dependency cannot be honoured, because the work the event marks failed.
     fn sync_device(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError>;
 
-    /// Block the calling thread until `event` is reached, after which the device no longer reads
-    /// what the work before it binds.
+    /// Block until `event` is reached. Work preceding it on that stream has finished reading
+    /// its bindings. Other streams may still be reading them.
     ///
     /// # Errors
     ///
