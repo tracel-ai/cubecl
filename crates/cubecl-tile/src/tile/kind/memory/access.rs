@@ -2628,15 +2628,12 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "exactly one axis")]
-    fn a_dimension_on_two_axes_holds_no_run() {
+    fn a_dimension_on_no_axis_holds_no_run() {
         let projection = Projection::new(
-            &[A, S],
-            &[
-                PhysicalAxisMap::of(A),
-                PhysicalAxisMap::affine(&[(A, 1), (S, 1)]),
-            ],
+            &[A, S, B],
+            &[PhysicalAxisMap::of(A), PhysicalAxisMap::of(S)],
         );
-        RunAxis::of(&run_window(&projection, &[]), A);
+        RunAxis::of(&run_window(&projection, &[]), B);
     }
 
     /// The slice starts where the index lands past the window's origin, and the window as far

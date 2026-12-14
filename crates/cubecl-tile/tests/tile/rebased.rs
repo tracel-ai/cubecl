@@ -3,7 +3,6 @@
 
 use crate::support::{HostData, HostDataType};
 use cubecl::{prelude::*, std::tensor::TensorHandle};
-use cubecl_tile::kind::Boundary;
 use cubecl_tile::layout::PhysicalAxisMap;
 use cubecl_tile::{
     Dimension, Level, Levels, Partitioning, Projection, Semiring, SoftwareMatmul, Space, Tile,
