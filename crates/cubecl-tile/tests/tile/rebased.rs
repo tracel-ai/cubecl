@@ -51,9 +51,10 @@ fn matmul_into_run(
     space: Partitioning,
     #[comptime] level: Level,
     from: usize,
+    shift: i32,
     extent: usize,
 ) {
-    let mut c = c.tile_mut(&space).rebased_along(M, from, 0i32, extent);
+    let mut c = c.tile_mut(&space).rebased_along(M, from, shift, extent);
     contract(&a.tile(&space), &b.tile(&space), &mut c, &space, level);
 }
 
@@ -197,10 +198,15 @@ fn a_run_of_a_vectorized_operand_reads_from_its_start() {
 }
 
 #[test]
+fn an_empty_run_at_the_end_of_its_buffer_reads_zero() {
+    check_read(PACKED, 0, 0, 1);
+}
+
+#[test]
 fn a_run_written_leaves_the_rest_of_the_buffer() {
     let client = cubecl::test_device().client();
     let launcher = implied(&client, matmul_space(), Form::Static);
-    let (from, extent) = (5, 6);
+    let (from, shift, extent) = (5, -2, 5);
     let a = values(ROWS * DEPTH);
     let b = values(DEPTH * COLS);
     let c = handle(&client, &[UNWRITTEN; PACKED * COLS], PACKED, COLS);
@@ -214,13 +220,18 @@ fn a_run_written_leaves_the_rest_of_the_buffer() {
         launcher.partitioning_arg(),
         launcher.partitioning().level(0),
         from,
+        shift,
         extent,
     );
 
     let mut want = vec![UNWRITTEN; PACKED * COLS];
-    for i in 0..extent {
+    for i in 0..ROWS {
+        let at = i as i32 + shift;
+        if at < 0 || at as usize >= extent {
+            continue;
+        }
         for j in 0..COLS {
-            want[(from + i) * COLS + j] =
+            want[(from + at as usize) * COLS + j] =
                 (0..DEPTH).map(|k| a[i * DEPTH + k] * b[k * COLS + j]).sum();
         }
     }
