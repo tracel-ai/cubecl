@@ -7,6 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use cubecl::prelude::*;
 use cubecl_common::bytes::Bytes;
+use cubecl_runtime::runtime::Runtime;
 use cubecl_runtime::server::{Handle, IoError, ServerError};
 use cubecl_runtime::storage::HOST_MEMORY_ALIGNMENT_BYTES;
 use std::println;
@@ -216,6 +217,25 @@ pub fn test_cleanup_releases_imported_memory(client: Client) {
     assert!(Arc::get_mut(&mut memory).is_some());
 }
 
+/// One cleanup waits for the kernels still reading a dropped import, then lets go of the memory.
+pub fn test_cleanup_waits_for_work_reading_an_import(client: Client) {
+    if skips(&client) {
+        return;
+    }
+    let mut memory = host_words(1);
+    let handle = client
+        .import_host_memory(&memory, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
+        .unwrap();
+    let output = client.empty(WORD_COUNT * 4);
+    for _ in 0..256 {
+        copy(&client, handle.clone(), output.clone());
+    }
+    drop(handle);
+
+    client.memory_cleanup().unwrap();
+    assert!(Arc::get_mut(&mut memory).is_some());
+}
+
 /// An imported handle is never mutable in place.
 pub fn test_imported_handle_is_not_mutable(client: Client) {
     if skips(&client) {
@@ -226,6 +246,21 @@ pub fn test_imported_handle_is_not_mutable(client: Client) {
         .import_host_memory(&memory, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
         .unwrap();
     assert!(!handle.can_mut());
+}
+
+/// The raw resource of an import would let its holder write the host memory.
+pub fn test_imported_memory_has_no_resource<R: Runtime>(client: Client) {
+    if skips(&client) {
+        return;
+    }
+    let memory = host_words(1);
+    let handle = client
+        .import_host_memory(&memory, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
+        .unwrap();
+    assert!(matches!(
+        client.get_resource::<R::Server>(handle),
+        Err(ServerError::Io(IoError::HostMemoryRefused { .. }))
+    ));
 }
 
 /// An imported handle is never shared with peers: each device imports the memory on its own.
@@ -337,6 +372,12 @@ macro_rules! testgen_host_memory {
             }
 
             #[$crate::runtime_tests::test_log::test]
+            fn test_cleanup_waits_for_work_reading_an_import() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::host_memory::test_cleanup_waits_for_work_reading_an_import(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
             fn test_imported_handle_is_not_mutable() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::host_memory::test_imported_handle_is_not_mutable(client);
@@ -370,6 +411,14 @@ macro_rules! testgen_host_memory {
             fn test_import_refuses_bad_ranges() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::host_memory::test_import_refuses_bad_ranges(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_imported_memory_has_no_resource() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::host_memory::test_imported_memory_has_no_resource::<
+                    TestRuntime,
+                >(client);
             }
 
             #[$crate::runtime_tests::test_log::test]

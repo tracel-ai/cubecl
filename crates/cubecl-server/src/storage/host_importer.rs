@@ -52,8 +52,7 @@ impl<A: HostMemoryApi> HostImporter<A> {
         let memory = host.memory();
         let refused = |err: DriverError| refused_unless_poisoned(err, memory.len());
         A::host_pins().pin::<A>(memory).map_err(refused)?;
-        let first = memory.as_ptr().wrapping_add(host.offset() as usize);
-        let ptr = A::host_device_ptr(first)
+        let ptr = A::host_device_ptr(host.as_ptr())
             .inspect_err(|_| Self::let_go(memory.clone()))
             .map_err(refused)?;
         let id = StorageId::new();

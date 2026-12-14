@@ -47,6 +47,7 @@ pub struct ExtendedFeatures<'a> {
     // Properties
     pub long_vector_properties: Option<PhysicalDeviceShaderLongVectorPropertiesEXT<'a>>,
     pub float_controls_properties: Option<PhysicalDeviceFloatControlsProperties<'a>>,
+    pub external_memory_host: Option<PhysicalDeviceExternalMemoryHostPropertiesEXT<'a>>,
 
     pub max_spirv_version: (u8, u8),
 
@@ -156,6 +157,7 @@ impl<'a> ExtendedFeatures<'a> {
 
             // Properties
             EXT_SHADER_LONG_VECTOR_NAME => long_vector_properties,
+            EXT_EXTERNAL_MEMORY_HOST_NAME => external_memory_host,
         );
     }
 
@@ -282,6 +284,7 @@ impl<'a> ExtendedFeatures<'a> {
 
         properties = push_opt(properties, &mut self.long_vector_properties);
         properties = push_opt(properties, &mut self.float_controls_properties);
+        properties = push_opt(properties, &mut self.external_memory_host);
 
         unsafe {
             // convert to ash version, they represent the same type so this is safe
@@ -327,6 +330,7 @@ impl<'a> ExtendedFeatures<'a> {
             // Properties
             long_vector_properties,
             float_controls_properties,
+            external_memory_host,
         );
     }
 
