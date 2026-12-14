@@ -543,10 +543,12 @@ pub fn register_accumulator<EA: Numeric>(
          {aw}-wide cells; a stage served wider than its sink is the memory-backed leaf's \
          (Tile::accumulating)"
     ));
+    let gathers = memory::gather::needs_gather(lhs, rhs);
     // A block contracting runs along the contraction sums each into its cell, one value wide, or,
-    // asked for partials, keeps a run's products a lane each in a cell as wide as the run.
+    // asked for partials, keeps a run's products a lane each in a cell as wide as the run. The
+    // gathered walk always keeps them.
     let width = comptime!(if contracted_per_step > 1 {
-        contracting_width(config.partials, contracted_per_step)
+        contracting_width(config.partials || gathers, contracted_per_step)
     } else {
         rw
     });
@@ -1318,6 +1320,8 @@ mod tests {
     use crate::space::partition::base::Partitioning;
     extern crate cubecl as cubecl_runtime;
     use crate::space::{CubeOrder, PlaneOrder};
+    use crate::test_scope::test_scope;
+    use crate::tile::kind::procedural::kind::Procedural;
     use cubecl_runtime::TestRuntime;
 
     const M: Dimension = Dimension(0);
@@ -1371,5 +1375,40 @@ mod tests {
     #[test]
     fn a_lane_lies_after_the_lines_before_it() {
         assert_eq!(line_cell::harness::<TestRuntime>(3, 4, 1), 13);
+    }
+
+    #[test]
+    fn held_block_takes_the_gather_contract_shape() {
+        let scope = test_scope();
+        let computed = |dimensions: &[(Dimension, usize)]| {
+            Procedural::__expand_zero::<f32>(&scope, Space::new(dimensions))
+                .__expand_tile_method::<f32>(&scope)
+        };
+        let out = computed(&[(M, 4), (N, 6)]);
+        let lhs = computed(&[(M, 4), (K, 8)]);
+        let rhs = computed(&[(K, 8), (N, 6)]);
+
+        let sum = register_accumulator::expand::<f32>(
+            &scope,
+            &out,
+            &lhs,
+            &rhs,
+            SoftwareMatmul::with_register_budget(64),
+            Semiring::SumProd,
+        );
+
+        let TileKindExpand::PlanePartition(partition) = sum.kind().clone() else {
+            panic!("register_accumulator should open a partition");
+        };
+        let PlaneTileExpand::Registers(block) = partition.__expand_at_method(&scope, 0, 0) else {
+            panic!("register_accumulator should hold a register block");
+        };
+        let shape = (
+            block.mr(),
+            block.nr(),
+            block.vector_size(),
+            block.contracted_per_step(),
+        );
+        assert_eq!(shape, (4, 6, 1, 1));
     }
 }

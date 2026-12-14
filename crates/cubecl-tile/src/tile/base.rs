@@ -345,7 +345,23 @@ impl Tile {
 
     /// What this output sums `lhs · rhs` into under `semiring`, at the element `EA`, opened at
     /// the semiring's identity: a register block run under `config`, each unit holding its own
-    /// cells. Asks nothing of the hardware.
+    /// cells. Asks nothing of the hardware. An operand gathered through its projection or computed
+    /// from its coordinates is read a cell at a time.
+    ///
+    /// # Assumptions
+    ///
+    /// - Every [`mma`](Tile::mma) contracts operands of the shape the sum was opened against: the
+    ///   same rows, columns, line width and contracted values a step, and one matrix.
+    ///
+    /// # Guarantees
+    ///
+    /// - The block holds the sum, at `EA`, of every [`mma`](Tile::mma) since it was opened, and
+    ///   nothing is written before it drains.
+    ///
+    /// # Panics
+    ///
+    /// - Expansion panics where a gathered or computed operand does not fill the block, is scaled,
+    ///   or is factorized.
     pub fn register_accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,
