@@ -6,7 +6,7 @@ use crate::logging::ServerLogger;
 use crate::memory_management::{ErrorGraph, FailureId};
 use crate::server::{BufferBinding, ServerError};
 use crate::stream::{PoolTainter, StreamCapture, StreamPool, Tainter};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use cubecl_runtime::server::DeviceCaptures;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -18,8 +18,9 @@ pub struct GatedStreamSyncer {
     pub captures: DeviceCaptures,
     /// Whether every wait on an event fails, as on a poisoned device.
     pub poisoned: bool,
-    /// Told of each host wait as it starts.
-    pub waits: Option<Sender<()>>,
+    /// Told, as each host wait starts, the place in creation order of the stream waited on.
+    pub waits: Option<Sender<usize>>,
+    created_count: AtomicUsize,
 }
 
 impl GatedStreamSyncer {
@@ -30,6 +31,7 @@ impl GatedStreamSyncer {
             captures: DeviceCaptures::default(),
             poisoned: false,
             waits: None,
+            created_count: AtomicUsize::new(0),
         }
     }
 
@@ -43,7 +45,8 @@ impl GatedStreamSyncer {
 pub struct GatedStream {
     gate: Arc<AtomicBool>,
     poisoned: bool,
-    waits: Option<Sender<()>>,
+    waits: Option<Sender<usize>>,
+    index: usize,
     pub capturing: StreamCapture,
 }
 
@@ -51,7 +54,8 @@ pub struct GatedStream {
 pub struct GatedEvent {
     gate: Arc<AtomicBool>,
     poisoned: bool,
-    waits: Option<Sender<()>>,
+    waits: Option<Sender<usize>>,
+    stream_index: usize,
 }
 
 impl Tainter for GatedStream {
@@ -74,6 +78,7 @@ impl EventStreamSyncer for GatedStreamSyncer {
             gate: self.gate.clone(),
             poisoned: self.poisoned,
             waits: self.waits.clone(),
+            index: self.created_count.fetch_add(1, Ordering::Relaxed),
             capturing: StreamCapture::new(&self.captures),
         })
     }
@@ -83,6 +88,7 @@ impl EventStreamSyncer for GatedStreamSyncer {
             gate: stream.gate.clone(),
             poisoned: stream.poisoned,
             waits: stream.waits.clone(),
+            stream_index: stream.index,
         }
     }
 
@@ -93,7 +99,7 @@ impl EventStreamSyncer for GatedStreamSyncer {
     fn sync_host(event: Self::Event) -> Result<(), ServerError> {
         if let Some(waits) = &event.waits {
             waits
-                .send(())
+                .send(event.stream_index)
                 .expect("the test should listen for the waits");
         }
         while !event.gate.load(Ordering::Acquire) {

@@ -128,6 +128,7 @@ mod tests {
     use std::sync::mpsc::channel;
 
     const STREAM: StreamId = StreamId { value: 1 };
+    const PRODUCER: StreamId = StreamId { value: 2 };
     const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn tainter(backend: GatedStreamSyncer) -> PoolTainter<EventStreamCreator<GatedStreamSyncer>> {
@@ -165,8 +166,10 @@ mod tests {
         let (entered, waits) = channel();
         backend.waits = Some(entered);
         let mut tainter = tainter(backend);
+        tainter.pool_mut().get_or_create(&PRODUCER).unwrap();
         tainter.pool_mut().get_or_create(&STREAM).unwrap();
-        let handle = Handle::new(service(), STREAM, 10);
+        let consumer_index = 1;
+        let handle = Handle::new(service(), PRODUCER, 10);
         let observer = handle.memory.clone();
         let mut pinned = SharedMemoryBindings::default();
         pinned.push(handle.binding().memory);
@@ -174,14 +177,18 @@ mod tests {
 
         collector.collect_pinned(&mut tainter, &STREAM, &mut pinned);
 
-        let waited = waits.recv_timeout(WAIT_TIMEOUT).is_ok();
+        let waited = waits.recv_timeout(WAIT_TIMEOUT);
         let taken = pinned.is_empty();
         let released_early = observer.is_free();
         // Opened before any assert: a panic joins the collector, which waits for the gate.
         gate.store(true, Ordering::Release);
         core::mem::drop(collector);
 
-        assert!(waited, "the collector waits for the stream's work");
+        assert_eq!(
+            waited,
+            Ok(consumer_index),
+            "waits for the stream that reads"
+        );
         assert!(taken, "the collector takes what is pinned");
         assert!(!released_early, "the stream's work is not done");
         assert!(observer.is_free(), "released once the wait is over");
