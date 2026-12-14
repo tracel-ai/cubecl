@@ -49,7 +49,6 @@ use crate::stage::transport::scaled;
 use crate::tile::accumulator::accumulate_view::InitFrom;
 use crate::tile::accumulator::base as accumulator;
 use crate::tile::accumulator::base::Scratch;
-use crate::tile::accumulator::cell_mapper::CellMapper;
 use crate::tile::accumulator::planes_output;
 use crate::tile::accumulator::planes_output::PlanesOutput;
 use crate::tile::accumulator::smem_accumulation;
@@ -200,12 +199,10 @@ impl Tile {
     /// - An operand packed under scales is the one this sum was opened over, a window of it, a
     ///   stage of it filled for this sum, or fragments [`factor_fragments`](Tile::factor_fragments)
     ///   loaded of it for this sum.
-    /// - Into a [register sum](Tile::register_accumulator) opened against operands read as one
-    ///   matrix each, every operand in memory is read as one matrix.
-    /// - Into a register sum opened against a gathered or computed operand, every operand is
-    ///   unscaled, `lhs` is a buffer or a recipe evaluated whole at each coordinate, and the
-    ///   operands have the shape the sum was opened against: the same rows, columns, line width
-    ///   and contracted values a step, and one matrix.
+    /// - Into a [register sum](Tile::register_accumulator), a gathered or computed operand is
+    ///   unscaled, such an `lhs` is a buffer or a recipe evaluated whole at each coordinate, and
+    ///   the walk fills the block the sum was opened with: the same rows, columns, line width and
+    ///   contracted values a step, and one matrix.
     ///
     /// # Guarantees
     ///
@@ -217,11 +214,9 @@ impl Tile {
     ///
     /// - Expansion panics when an operand is decoded under another split than the one this sum
     ///   decided for it, which breaks the Assumption.
-    /// - Expansion panics where a register sum opened against operands read as one matrix each is
-    ///   handed a gathered or computed one.
-    /// - Expansion panics where a register sum opened against a gathered or computed operand is
-    ///   handed a scaled operand, a factorized `lhs`, or operands whose walk does not fill its
-    ///   block: its rows, columns, line width, contracted values a step and one matrix.
+    /// - Expansion panics where a register sum is handed a gathered or computed operand that is
+    ///   scaled, a factorized `lhs`, or operands whose walk does not fill its block: its rows,
+    ///   columns, line width, contracted values a step and one matrix.
     pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
         matmul::mma(self, lhs, rhs, FragmentLoads::Whole)
     }
@@ -390,35 +385,6 @@ impl Tile {
     /// It reaches the IR as one `tile.drained_into` op.
     pub fn drained_into(&self, dest: &Tile) {
         accumulator::drained_into(self, dest)
-    }
-
-    /// [`drained_into`](Tile::drained_into) for a register sum
-    /// ([`register_accumulator`](Tile::register_accumulator)), each finished line handed to
-    /// `mapper` in `f32` before the one cast to `dest`'s element. It reaches the IR as one
-    /// `tile.drained_into` op.
-    ///
-    /// # Assumptions
-    ///
-    /// - `self` is a register sum.
-    /// - The sum is held whole: the leaf below it spans exactly the sum's extents.
-    /// - `dest` is a memory window that replaces its cells ([`Write::Replace`](crate::kind::Write)).
-    /// - No level above or below the sum deals a contracted dimension to planes or cubes, unless it
-    ///   states one instance along it.
-    ///
-    /// # Guarantees
-    ///
-    /// - Each cell inside `dest`'s window holds `mapper`'s value of its sum, cast to `dest`'s
-    ///   element; cells the window masks are not written.
-    /// - `mapper` reads each cell's whole sum, also where the units of a plane each contracted a
-    ///   part of it.
-    ///
-    /// # Panics
-    ///
-    /// - Expansion panics where `self` is no register sum, where it is not held whole, where
-    ///   `dest` is no memory window, where `dest` adds into its cells, or where planes or cubes
-    ///   split a contracted dimension.
-    pub fn drained_mapped_into<M: CellMapper>(&self, dest: &Tile, mapper: M) {
-        accumulator::drained_mapped_into::<M>(self, dest, mapper)
     }
 
     /// This sum, the output tile at `at`, handed to `dest`: open, consume, close. It opens and
@@ -2074,7 +2040,6 @@ mod tests {
     use crate::stage::base::StageStorage;
     use crate::tile::kind::memory::access::WideningRefusal;
     use crate::tile::kind::plane::base::PlaneTile;
-    use crate::tile::kind::plane::registers::BlockFill;
     use crate::tile::kind::plane::registers::{Accumulation, RegisterData};
     use cubecl::ir::Scope;
 
@@ -2160,7 +2125,6 @@ mod tests {
             comptime!(MatrixDimensions::trailing(&space)),
             1usize,
             1usize,
-            comptime!(BlockFill::Matrices),
             comptime!(SoftwareMatmul::with_register_budget(16)),
             comptime!(Accumulation::Contraction(Semiring::SumProd)),
         );

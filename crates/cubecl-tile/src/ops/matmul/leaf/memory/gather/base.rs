@@ -737,7 +737,7 @@ mod tests {
     use crate::stage::base::StageStorage;
     use crate::test_scope::test_scope;
     use crate::tile::base::TileExpand;
-    use crate::tile::kind::plane::registers::{Accumulation, BlockFill, RegisterDataExpand};
+    use crate::tile::kind::plane::registers::{Accumulation, RegisterDataExpand};
     use crate::tile::kind::procedural::constant::Constant;
     use crate::tile::kind::procedural::kind::Procedural;
     use crate::tile::kind::procedural::normalization::DivGuard;
@@ -1035,7 +1035,7 @@ mod tests {
         Procedural::__expand_zero::<f32>(scope, space).__expand_tile_method::<f32>(scope)
     }
 
-    /// A `rows × cols` block over `[M, N]` that gathers its operands.
+    /// A `rows × cols` block over `[M, N]`.
     fn held(scope: &Scope, rows: usize, cols: usize) -> RegisterDataExpand {
         // A line of one value, and a step contracting one.
         let scalar = 1;
@@ -1047,7 +1047,6 @@ mod tests {
             MatrixDimensions::trailing(&out),
             scalar,
             scalar,
-            BlockFill::Gather,
             SoftwareMatmul::with_register_budget(64),
             Accumulation::Contraction(Semiring::SumProd),
         )

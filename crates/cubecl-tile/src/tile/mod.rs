@@ -2,6 +2,7 @@
 
 pub(crate) mod accumulator;
 pub(crate) mod base;
+pub(crate) mod cell_mapper;
 pub(crate) mod cell_scales;
 pub(crate) mod destination;
 pub(crate) mod factor;

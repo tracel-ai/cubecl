@@ -5,9 +5,6 @@ use cubecl::prelude::*;
 
 use super::carrier::Carrier;
 use super::monoid::Monoid;
-use crate::space::base::Space;
-use crate::space::partition::level::Level;
-use crate::space::share::unit_share;
 
 /// What the plane's units each hold of a tile's cells once a units level is distributed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -53,12 +50,6 @@ impl UnitShare {
                 panic!("UnitShare::under: {self:?} under {parent:?}: nothing reduces under a plane")
             }
         }
-    }
-
-    /// What the units are to a cell of an operand spanning `spanned`, held as `self` says, once
-    /// `level` deals them its work.
-    pub(crate) fn dealt(self, level: &Level, spanned: &Space) -> UnitShare {
-        unit_share(level, spanned).under(self)
     }
 
     /// Whether a cell's partials sit on several units, so a drain has to reduce.

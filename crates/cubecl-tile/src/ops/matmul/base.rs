@@ -28,7 +28,7 @@ use crate::tile::kind::memory::base::{AddressSpace, Memory, WindowContraction};
 use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
 use crate::tile::kind::plane::cmma::CmmaData;
 use crate::tile::kind::plane::mma::base::{DeepLoad, MmaData};
-use crate::tile::kind::plane::registers::{BlockFill, RegisterData};
+use crate::tile::kind::plane::registers::RegisterData;
 use crate::tile::kind::plane::wgmma::WgmmaData;
 
 #[cube]
@@ -623,10 +623,11 @@ fn registers_mma_from_memory<E: Numeric, EL: Numeric, ER: Numeric>(
     rhs: &Tile,
     #[comptime] out: &Space,
 ) {
-    let fill = d.fill();
-    match comptime!(fill) {
-        BlockFill::Matrices => registers_mma_from_matrices::<E, EL, ER>(d, lhs, rhs, out),
-        BlockFill::Gather => gather::contract_held::<E, EL, ER>(d, lhs, rhs, out),
+    let gathers = gather::needs_gather(lhs, rhs);
+    if comptime!(gathers) {
+        gather::contract_held::<E, EL, ER>(d, lhs, rhs, out)
+    } else {
+        registers_mma_from_matrices::<E, EL, ER>(d, lhs, rhs, out)
     }
 }
 
@@ -638,12 +639,6 @@ fn registers_mma_from_matrices<E: Numeric, EL: Numeric, ER: Numeric>(
     rhs: &Tile,
     #[comptime] out: &Space,
 ) {
-    let gathers = gather::needs_gather(lhs, rhs);
-    comptime!(assert!(
-        !gathers,
-        "mma: a register block opened against operands read as one matrix each takes no gathered \
-         or computed one; open the sum against it"
-    ));
     let rhs_along_k = comptime!(
         lhs.placement().space.contains(
             rhs.placement()
@@ -745,43 +740,4 @@ fn flattened_k(lhs: &Tile, rhs: &Tile, #[comptime] out: &Space) {
             .difference(out.shape())
             .collect::<Vec<_>>()
     ));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::space::dimension::Dimension;
-    use crate::test_scope::test_scope;
-    use crate::tile::kind::plane::registers::Accumulation;
-    use crate::tile::kind::procedural::kind::Procedural;
-
-    const M: Dimension = Dimension(0);
-    const N: Dimension = Dimension(1);
-    const K: Dimension = Dimension(2);
-
-    #[test]
-    #[should_panic(expected = "takes no gathered or computed one")]
-    fn a_block_opened_on_matrices_refuses_a_computed_operand() {
-        let scope = test_scope();
-        let out = Space::new(&[(M, 4), (N, 8)]);
-        let mut block = RegisterData::__expand_alloc::<f32>(
-            &scope,
-            4,
-            8,
-            MatrixDimensions::trailing(&out),
-            1,
-            1,
-            BlockFill::Matrices,
-            SoftwareMatmul::with_register_budget(64),
-            Accumulation::Contraction(Semiring::SumProd),
-        );
-        let computed = |dimensions: &[(Dimension, usize)]| {
-            Procedural::__expand_zero::<f32>(&scope, Space::new(dimensions))
-                .__expand_tile_method::<f32>(&scope)
-        };
-        let lhs = computed(&[(M, 4), (K, 2)]);
-        let rhs = computed(&[(K, 2), (N, 8)]);
-
-        registers_mma_from_memory::expand::<f32, f32, f32>(&scope, &mut block, &lhs, &rhs, &out);
-    }
 }

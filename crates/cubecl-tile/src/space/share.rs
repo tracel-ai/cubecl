@@ -109,12 +109,6 @@ impl SplitShare {
         }
     }
 
-    /// What one instance of an operand spanning `spanned`, held as `self` says, holds once
-    /// `level` is distributed over `space`, under the Assumptions of [`new`](SplitShare::new).
-    pub fn dealt(self, level: &Level, space: &Space, spanned: &Space) -> SplitShare {
-        SplitShare::new(level, space, spanned).under(self)
-    }
-
     /// This share under `parent`'s: partial stays partial, and a split across planes, which
     /// writes a cell from several places at once, outranks one across cubes.
     pub fn under(self, parent: SplitShare) -> SplitShare {
