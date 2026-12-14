@@ -744,6 +744,17 @@ impl Memory {
         access::within(self, dimension, from, until)
     }
 
+    /// [`Tile::rebased_along`](crate::Tile::rebased_along). `H` is the element the buffer holds.
+    pub fn rebased_along<H: Numeric>(
+        &self,
+        #[comptime] dimension: Dimension,
+        from: usize,
+        shift: i32,
+        extent: usize,
+    ) -> Memory {
+        access::rebased_along::<H>(self, dimension, from, shift, extent)
+    }
+
     /// This window at `index` along `dimension`, as a window of the same buffer over its other
     /// dimensions: the buffer from the line that index lands on, read through the map and the
     /// window without `dimension`'s axis. `H` is the element the buffer holds.

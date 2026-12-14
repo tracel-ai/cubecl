@@ -1927,14 +1927,8 @@ pub fn within(
         this.store().vector_size()
     ));
 
-    // Past `until` the window reads zero, and a masked read fills every axis with one value.
-    let boundaries = comptime!(zeroed_along(&this.window().boundaries, rank, at));
-    comptime!(assert!(
-        BoundaryModes { modes: &boundaries }.identity().is_none(),
-        "Memory::within: a window reads zero past `until` along {dimension:?}, so no other \
-         dimension of it should read a monoid's identity but the sum's past its edge; it reads {:?}'s",
-        BoundaryModes { modes: &boundaries }.identity()
-    ));
+    // Past `until` the window reads zero.
+    let boundaries = comptime!(zeroed_alone(&this.window().boundaries, rank, at));
 
     let mut origin = Coords::<i32>::new();
     let mut bound = Coords::<u32>::new();
@@ -2019,6 +2013,177 @@ fn cut_where_moved(moved: bool) -> WindowCut {
         WindowCut::Shifted
     } else {
         WindowCut::Unmoved
+    }
+}
+
+/// What [`RunAxis::of`] reads of a window to move it onto a run of its buffer.
+struct RunWindow<'a> {
+    /// The mapping its coordinates are read through.
+    coordinates: &'a Projection,
+    rows: &'a RowArrangement,
+    order: StageOrder,
+    paged: bool,
+    strided: bool,
+    reads_through_source: bool,
+    /// The values one load holds.
+    width_values: usize,
+    unpacked: bool,
+    boundaries: &'a [Option<Boundary>],
+}
+
+/// The axis of the buffer a run lies along, and the window's boundaries once it masks there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunAxis {
+    physical: usize,
+    boundaries: SmallVec<[Option<Boundary>; MAX_RANK]>,
+}
+
+impl RunAxis {
+    /// # Panics
+    ///
+    /// Where `window` breaks an Assumption of [`Tile::rebased_along`](crate::Tile::rebased_along).
+    fn of(window: &RunWindow<'_>, dimension: Dimension) -> Self {
+        assert!(
+            !window.coordinates.is_tiled() && !window.paged && window.strided,
+            "Memory::rebased_along: only a strided buffer, addressed from its one start, can be \
+             rebased"
+        );
+        assert!(
+            !window.reads_through_source && window.unpacked,
+            "Memory::rebased_along: a window holding a source window or an index table, or packed \
+             values, has offsets the move would leave behind"
+        );
+        assert!(
+            window.rows.swizzle().is_none() && window.order == StageOrder::AsSource,
+            "Memory::rebased_along: a stage whose rows are swizzled, or laid in another order than \
+             its Space's, moves with its coordinates"
+        );
+        let rank = window.coordinates.physical_rank();
+        let physical = window.coordinates.sole_axis(dimension);
+        assert!(
+            outside_a_load(physical, rank, window.width_values),
+            "Memory::rebased_along: the buffer starts at an element along {dimension:?}, and this \
+             operand is read {} a line along it",
+            window.width_values
+        );
+        RunAxis {
+            physical,
+            boundaries: zeroed_alone(window.boundaries, rank, physical),
+        }
+    }
+}
+
+#[cube]
+pub fn rebased_along<H: Numeric>(
+    this: &Memory,
+    #[comptime] dimension: Dimension,
+    from: usize,
+    shift: i32,
+    extent: usize,
+) -> Memory {
+    let proj = comptime!(this.projection().clone());
+    let run = comptime!(RunAxis::of(
+        &RunWindow {
+            coordinates: &proj,
+            rows: &this.layout().rows,
+            order: this.layout().order,
+            paged: this.layout().paging.is_some(),
+            strided: matches!(
+                this.access().storage,
+                WindowStorage::Stored(Storage::Strided)
+            ),
+            reads_through_source: this.reads_through_source(),
+            width_values: this.store().vector_size(),
+            unpacked: this.store().packing().as_stored(),
+            boundaries: &this.window().boundaries,
+        },
+        dimension,
+    ));
+    let rank = proj.physical_rank();
+    let (at, boundaries) = comptime!((run.physical, run.boundaries));
+
+    let span = run_in_buffer(
+        from.cast::<u32>(),
+        extent.cast::<u32>(),
+        this.layout().physical_shape.at(at),
+    );
+    let mut origin = Coords::<i32>::new();
+    let mut bound = Coords::<u32>::new();
+    #[unroll]
+    for p in 0..rank {
+        let (start, edge) = rebased_axis(this, p, at, shift, span.extent);
+        origin.push(start);
+        bound.push(edge);
+    }
+
+    let first_line = span.start.times(dimension_offset(
+        &this.layout().projection,
+        comptime!(Dimension(at as u8)),
+        1u32.runtime(),
+        &this.layout().physical_shape,
+        &this.layout().physical_strides,
+    ));
+    this.rebased(
+        this.store()
+            .starting_at_line::<H>(first_line.cast::<usize>()),
+        this.layout().clone(),
+        Window::new(
+            origin,
+            this.window().extent.clone(),
+            bound,
+            comptime!(true),
+            boundaries.clone(),
+        ),
+        proj.clone(),
+        this.window_start(),
+        this.map().clone(),
+        comptime!(Access {
+            whole: false,
+            overhang: Overhang::Masked,
+            write: this.access().write,
+            copy: this.access().copy.clone(),
+            storage: this.access().storage,
+            delivery: this.access().delivery,
+        }),
+        comptime!(this.unit_share()),
+        comptime!(this.split_share()),
+    )
+}
+
+/// Where a run is read in its buffer.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunSpan {
+    /// The row the buffer is sliced from, one of its own even where the run starts past them.
+    pub start: u32,
+    /// The rows of the run the buffer holds.
+    pub extent: u32,
+}
+
+/// The run of `extent` rows from `from` of a buffer `len` rows long, kept inside it: a masked
+/// read still loads the row it is clamped to.
+#[cube(harness)]
+fn run_in_buffer(from: u32, extent: u32, len: u32) -> RunSpan {
+    let within = from.min_with(len);
+    RunSpan {
+        start: from.min_with(len.max_with(1u32).minus(1u32)),
+        extent: extent.min_with(len.minus(within)),
+    }
+}
+
+/// Axis `p` of a window [`rebased_along`](Memory::rebased_along) axis `at`: its origin and its
+/// bound.
+#[cube]
+fn rebased_axis(
+    this: &Memory,
+    #[comptime] p: usize,
+    #[comptime] at: usize,
+    shift: i32,
+    extent: u32,
+) -> (i32, u32) {
+    if p == at {
+        (this.window().origin.at(p).plus(shift), extent)
+    } else {
+        (this.window().origin.at(p), this.window().bound.at(p))
     }
 }
 
@@ -2372,14 +2537,31 @@ fn level_cut(
     WindowCut::Level { edges, nested }
 }
 
-/// `boundaries` over `rank` axes, every axis unchecked where it names none, with axis `at` zeroed
-/// past its bound.
-fn zeroed_along(
-    boundaries: &SmallVec<[Option<Boundary>; MAX_RANK]>,
+/// [`zeroed_along`], refused where another axis reads a monoid's identity: a masked read fills
+/// every axis with one value.
+fn zeroed_alone(
+    boundaries: &[Option<Boundary>],
     rank: usize,
     at: usize,
 ) -> SmallVec<[Option<Boundary>; MAX_RANK]> {
-    let mut boundaries = boundaries.clone();
+    let boundaries = zeroed_along(boundaries, rank, at);
+    assert!(
+        BoundaryModes { modes: &boundaries }.identity().is_none(),
+        "Memory: a window reads zero past its bound along axis {at}, so no other axis of it should \
+         read a monoid's identity but the sum's past its edge; it reads {:?}'s",
+        BoundaryModes { modes: &boundaries }.identity()
+    );
+    boundaries
+}
+
+/// `boundaries` over `rank` axes, every axis unchecked where it names none, with axis `at` zeroed
+/// past its bound.
+fn zeroed_along(
+    boundaries: &[Option<Boundary>],
+    rank: usize,
+    at: usize,
+) -> SmallVec<[Option<Boundary>; MAX_RANK]> {
+    let mut boundaries: SmallVec<[Option<Boundary>; MAX_RANK]> = SmallVec::from(boundaries);
     if boundaries.is_empty() {
         boundaries = (0..rank).map(|_| None).collect();
     }
@@ -2420,6 +2602,142 @@ mod tests {
             boundaries,
             masks: true,
         }
+    }
+
+    /// A window of `[A, S, B]` a run can be read from.
+    fn run_window<'a>(
+        projection: &'a Projection,
+        boundaries: &'a [Option<Boundary>],
+    ) -> RunWindow<'a> {
+        RunWindow {
+            coordinates: projection,
+            rows: &RowArrangement::InOrder,
+            order: StageOrder::AsSource,
+            paged: false,
+            strided: true,
+            reads_through_source: false,
+            width_values: 1,
+            unpacked: true,
+            boundaries,
+        }
+    }
+
+    #[test]
+    fn a_run_past_its_buffer_is_cut_to_the_rows_it_holds() {
+        let span = run_in_buffer::harness::<TestRuntime>(18, 6, 20);
+        let want = RunSpan {
+            start: 18,
+            extent: 2,
+        };
+        assert_eq!(span, want);
+    }
+
+    #[test]
+    fn an_empty_run_at_the_end_starts_on_a_row_of_its_buffer() {
+        let span = run_in_buffer::harness::<TestRuntime>(20, 0, 20);
+        let want = RunSpan {
+            start: 19,
+            extent: 0,
+        };
+        assert_eq!(span, want);
+    }
+
+    #[test]
+    #[should_panic(expected = "addressed from its one start")]
+    fn a_window_not_strided_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            strided: false,
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "offsets the move would leave behind")]
+    fn a_packed_window_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            unpacked: false,
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "moves with its coordinates")]
+    fn a_stage_laid_along_a_run_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            order: StageOrder::AlongRun {
+                dimension: B,
+                run: 4,
+            },
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "read a monoid's identity")]
+    fn a_window_reading_an_identity_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let boundaries = [None, None, Some(Boundary::Identity(Monoid::Max))];
+        RunAxis::of(&run_window(&projection, &boundaries), S);
+    }
+
+    #[test]
+    fn a_run_masks_its_axis_whatever_the_window_stated() {
+        let projection = Projection::direct(&[A, S, B]);
+        let run = RunAxis::of(&run_window(&projection, &[]), S);
+        assert_eq!(run.physical, 1);
+        assert_eq!(
+            run.boundaries.as_slice(),
+            [None, Some(Boundary::Zero), None]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "addressed from its one start")]
+    fn a_paged_window_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            paged: true,
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "offsets the move would leave behind")]
+    fn a_window_holding_a_source_window_holds_no_run() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            reads_through_source: true,
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, S);
+    }
+
+    #[test]
+    #[should_panic(expected = "read 2 a line along it")]
+    fn a_run_does_not_start_inside_a_load() {
+        let projection = Projection::direct(&[A, S, B]);
+        let window = RunWindow {
+            width_values: 2,
+            ..run_window(&projection, &[])
+        };
+        RunAxis::of(&window, B);
+    }
+
+    #[test]
+    #[should_panic(expected = "addresses no physical axis")]
+    fn a_dimension_on_no_axis_holds_no_run() {
+        let projection = Projection::new(
+            &[A, S, B],
+            &[PhysicalAxisMap::of(A), PhysicalAxisMap::of(S)],
+        );
+        RunAxis::of(&run_window(&projection, &[]), B);
     }
 
     /// The slice starts where the index lands past the window's origin, and the window as far
