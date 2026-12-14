@@ -28,7 +28,9 @@ pub(crate) fn is_flex32_cast<C: CubePrimitive, T: CubePrimitive>(scope: &Scope) 
 
 type ArrayExpand<E> = NativeExpand<Array<E>>;
 
-impl<E: CubePrimitive, T: Deref<Target = SliceExpand<E>> + DerefMut> SliceOperatorExpand<E> for T {
+impl<E: CubePrimitive, T: Deref<Target = SliceExpand<E>> + DerefMut + PlaceExpand>
+    SliceOperatorExpand<E> for T
+{
     fn __expand_slice_method(
         &self,
         scope: &Scope,

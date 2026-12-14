@@ -1,9 +1,9 @@
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
 use syn::{
-    Attribute, FnArg, Generics, Ident, ImplItem, ItemImpl, ItemTrait, Path, Signature, Token,
-    TraitItem, Type, TypeParamBound, Visibility, parse_quote, punctuated::Punctuated,
-    spanned::Spanned, visit_mut::VisitMut,
+    Attribute, FnArg, Generics, Ident, ImplItem, ItemImpl, ItemTrait, Path, Receiver, ReceiverKind,
+    Signature, Token, TraitItem, Type, TypeParamBound, Visibility, parse_quote,
+    punctuated::Punctuated, spanned::Spanned, visit_mut::VisitMut,
 };
 
 use crate::{
@@ -33,6 +33,7 @@ pub struct CubeTraitImpl {
     pub generics: Generics,
     pub items: Vec<CubeTraitImplItem>,
     pub original_items: Vec<ImplItem>,
+    pub force_expand: bool,
 }
 
 pub enum CubeTraitItem {
@@ -163,6 +164,23 @@ impl CubeTraitItem {
                 })
             }
             CubeTraitItem::Fn(_) | CubeTraitItem::DefaultFn(_) | CubeTraitItem::Other(..) => None,
+        }
+    }
+
+    pub fn has_owned_self(&self) -> bool {
+        match self {
+            CubeTraitItem::Method(sig) | CubeTraitItem::DefaultMethod(KernelFn { sig, .. }) => {
+                matches!(
+                    sig.receiver_arg,
+                    Some(FnArg::Receiver(Receiver {
+                        kind: ReceiverKind::Value,
+                        ..
+                    }))
+                )
+            }
+            CubeTraitItem::Fn(..) | CubeTraitItem::DefaultFn(..) | CubeTraitItem::Other(..) => {
+                false
+            }
         }
     }
 }
@@ -303,6 +321,7 @@ impl CubeTraitImpl {
         let unsafety = item_impl.unsafety;
 
         let generics = item_impl.generics;
+        let force_expand = args.force_expand.is_present();
 
         Ok(Self {
             unsafety,
@@ -311,6 +330,7 @@ impl CubeTraitImpl {
             generics,
             items,
             original_items: item_impl.items,
+            force_expand,
         })
     }
 }

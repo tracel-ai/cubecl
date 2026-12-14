@@ -34,12 +34,24 @@ impl CubeTrait {
             .iter()
             .filter_map(CubeTraitItem::associated_method);
 
-        let has_expand = self.items.iter().any(|it| {
+        let has_method = self.items.iter().any(|it| {
             matches!(
                 it,
                 CubeTraitItem::Method(_) | CubeTraitItem::DefaultMethod(_)
             )
         });
+        let all_default = self.items.iter().all(|it| {
+            matches!(
+                it,
+                CubeTraitItem::DefaultMethod(..)
+                    | CubeTraitItem::DefaultFn(..)
+                    | CubeTraitItem::Other(..)
+            )
+        });
+        // Methods need an expand, and a trait with all default fns must be implementable by an
+        // empty block which requires assuming an expand exists. This still breaks for default methods
+        // mixed with overriden associated fns but it's the best possible with the current model.
+        let has_expand = has_method || all_default;
 
         if has_expand {
             let cube_type = prelude_type("CubeType");
@@ -128,7 +140,14 @@ impl CubeTrait {
                 method.sig.plain_self();
                 method.to_tokens_mut()
             });
-        let supertraits = &self.expand_supertraits;
+        let mut supertraits = self.expand_supertraits.clone();
+        if self.is_sized() {
+            supertraits.push(parse_quote!(Sized));
+        }
+        if self.items.iter().any(|it| it.has_owned_self()) {
+            let place_expand = prelude_type("PlaceExpand");
+            supertraits.push(parse_quote!(#place_expand));
+        }
         let colon = (!supertraits.is_empty()).then(|| quote![:]);
 
         quote! {
@@ -149,14 +168,23 @@ impl CubeTrait {
             }
         }
     }
+
+    fn is_sized(&self) -> bool {
+        self.original_trait.supertraits.iter().any(|it| match it {
+            syn::TypeParamBound::Trait(trait_bound) => trait_bound.path.is_ident("Sized"),
+            _ => false,
+        })
+    }
 }
 
 impl CubeTraitImpl {
     pub fn to_tokens_mut(&mut self) -> TokenStream {
-        let has_expand = self
+        let has_method = self
             .items
             .iter()
             .any(|it| matches!(it, CubeTraitImplItem::Method(_)));
+        let is_empty = self.items.is_empty();
+        let has_expand = has_method || is_empty || self.force_expand;
 
         let expand = if has_expand {
             self.generate_expand()

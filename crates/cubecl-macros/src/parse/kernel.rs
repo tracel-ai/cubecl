@@ -38,6 +38,8 @@ pub(crate) struct KernelArgs {
     pub src_file: Option<LitStr>,
     /// Base traits for a split expand trait
     pub expand_base_traits: Option<String>,
+    /// Force the expand for a trait impl
+    pub force_expand: Flag,
     /// Pass define types explicitly, to allow concrete types instead of auto-generating them
     pub explicit_define: Flag,
     #[darling(default)]
