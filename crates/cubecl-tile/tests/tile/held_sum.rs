@@ -29,6 +29,8 @@ const N: Dimension = Dimension(1);
 const K: Dimension = Dimension(2);
 /// A head, one wide.
 const H: Dimension = Dimension(3);
+/// Channels, contracted within each tap.
+const C: Dimension = Dimension(4);
 
 const SCALE: f32 = 2.0;
 const SLOPE: f32 = 0.25;
@@ -225,6 +227,10 @@ const TILE_ROWS: usize = 4;
 const TILE_COLUMNS: usize = 8;
 /// Taps one `mma` contracts, so a sum takes several.
 const TAP_STEP: usize = 2;
+/// Not a power of two.
+const CHANNELS: usize = 6;
+/// Channels a line of each lined operand holds, so one step sums that many into a cell.
+const CHANNEL_LINE: usize = 2;
 const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(64);
 
 /// What the launch does to a finished sum before draining it.
@@ -457,10 +463,15 @@ fn tensor(client: &Client, shape: &[usize], values: Vec<f32>) -> TensorHandle {
 
 /// `handle` bound as an operand of `spec`, read as zero past its extents.
 fn operand(handle: &TensorHandle, spec: TileSpec) -> TileTensorLaunch {
+    operand_in_lines(handle, 1, spec)
+}
+
+/// [`operand`] read `width` values a line.
+fn operand_in_lines(handle: &TensorHandle, width: usize, spec: TileSpec) -> TileTensorLaunch {
     TileTensorLaunch::new(
         handle.clone().binding().into_tensor_arg(),
         f32::elem_type_native(),
-        1,
+        width,
         spec.boundary(BoundaryPolicy::Every(Boundary::Zero)),
     )
 }
@@ -503,6 +514,63 @@ fn held_sum_over_a_gathered_lhs_matches_the_host() {
     for m in 0..ROWS {
         for n in 0..COLUMNS {
             let want = window_sum(&x, &w, m, n);
+            assert_eq!(out.get_f32(&[m, n]), want, "[{m}, {n}]");
+        }
+    }
+}
+
+/// Both operands lined along the channels, so the block keeps each cell's partials a lane each
+/// until it drains.
+#[test]
+fn held_partials_over_a_gathered_lhs_match_the_host() {
+    let client: Client = cubecl::test_device().client();
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, ROWS), (N, COLUMNS), (K, TAPS), (C, CHANNELS)]),
+            Levels::leaf(&[
+                (M, TILE_ROWS),
+                (N, TILE_COLUMNS),
+                (K, TAP_STEP),
+                (C, CHANNELS),
+            ])
+            .walk_every(&[K])
+            .walk_every(&[M, N])
+            .build(),
+        ),
+        Form::Static,
+    );
+    let positions = ROWS + TAPS - 1;
+    let x = halves(positions * CHANNELS, 1);
+    let w = halves(COLUMNS * TAPS * CHANNELS, 3);
+    let lhs = tensor(&client, &[positions, CHANNELS], x.clone());
+    let rhs = tensor(&client, &[COLUMNS, TAPS, CHANNELS], w.clone());
+    let out = tensor(&client, &[ROWS, COLUMNS], vec![0.; ROWS * COLUMNS]);
+    let windowed = TileSpec::new(Projection::new(
+        &[M, K, C],
+        &[
+            PhysicalAxisMap::affine(&[(M, 1), (K, 1)]),
+            PhysicalAxisMap::of(C),
+        ],
+    ));
+
+    held_over_steps::launch::<PlainSumFinisher>(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        operand_in_lines(&lhs, CHANNEL_LINE, windowed),
+        operand_in_lines(&rhs, CHANNEL_LINE, TileSpec::direct(&[N, K, C])),
+        operand(&out, TileSpec::direct(&[M, N])),
+        launcher.partitioning_arg(),
+    );
+
+    let out = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+    for m in 0..ROWS {
+        for n in 0..COLUMNS {
+            let want: f32 = (0..TAPS)
+                .flat_map(|k| (0..CHANNELS).map(move |c| (k, c)))
+                .map(|(k, c)| x[(m + k) * CHANNELS + c] * w[(n * TAPS + k) * CHANNELS + c])
+                .sum();
             assert_eq!(out.get_f32(&[m, n]), want, "[{m}, {n}]");
         }
     }
