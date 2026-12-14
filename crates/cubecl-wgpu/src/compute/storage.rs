@@ -2,7 +2,7 @@ use cubecl_core::server::{IoError, ServerError};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::collections::HashMap;
 use cubecl_server::storage::{
-    HostRange, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
+    HostImport, HostRange, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
 };
 use std::{num::NonZeroU64, ptr::NonNull};
 use wgpu::BufferUsages;
@@ -168,7 +168,13 @@ impl StorageAllocator for WgpuStorage {
         ))
     }
 
-    fn import_host_memory(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
+    fn import_host_memory(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
+        let HostImport::Range(host) = host else {
+            return Err(IoError::HostMemoryRefused {
+                reason: "a wgpu device imports no atomic range".into(),
+                backtrace: BackTrace::capture(),
+            });
+        };
         let memory = self.import_buffer(host)?;
         let id = StorageId::new();
         self.imported.insert(id, memory);
@@ -280,5 +286,26 @@ fn create_wgpu_buffer(
             }),
             None => Ok(buffer),
         }
+    }
+}
+
+#[cfg(test)]
+mod host_atomic_tests {
+    use crate::WgpuRuntime;
+    use cubecl_core::storage::HostAtomicRange;
+    use cubecl_server::runtime::Runtime;
+    use cubecl_server::server::{IoError, ServerError};
+
+    #[test]
+    fn a_wgpu_device_imports_no_atomic_range() {
+        let client = <WgpuRuntime>::client(&Default::default());
+        if !client.features().host_memory_import {
+            return;
+        }
+        let refused = client.import_host_memory(HostAtomicRange::zeroed(1));
+        assert!(matches!(
+            refused,
+            Err(ServerError::Io(IoError::HostMemoryRefused { .. }))
+        ));
     }
 }

@@ -11,7 +11,7 @@
 use cubecl_common::bytes::Bytes;
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
-use cubecl_core::storage::HOST_MEMORY_ALIGNMENT_BYTES;
+use cubecl_core::storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange};
 use cubecl_server::runtime::Runtime;
 use cubecl_wgpu::{
     AutoGraphicsApi, RuntimeOptions, WgpuDevice, WgpuRuntime, init_device, init_setup,
@@ -68,7 +68,8 @@ fn a_poisoned_device_surfaces_at_every_sync_point_and_import() {
     if client.features().host_memory_import {
         let size = HOST_MEMORY_ALIGNMENT_BYTES;
         let memory = Arc::new(Bytes::zeroed_aligned(size, size).unwrap());
-        let import = client.import_host_memory(&memory, 0..size as u64);
+        let range = HostRange::new(memory.clone(), 0..size as u64).unwrap();
+        let import = client.import_host_memory(range);
         let import = import.expect_err("a poisoned device must refuse an import");
         assert!(import.is_device_poisoned(), "got: {import}");
     }

@@ -22,12 +22,11 @@ use crate::{
         MemoryLayoutDescriptor, PeerAccess, ProfileError, ReduceOperation, Server, ServerError,
         ServerStorage, ServerUtilities,
     },
-    storage::{ManagedResource, StorageAllocator},
+    storage::{HostImport, ManagedResource, StorageAllocator},
     throughput::{ThroughputError, ThroughputKey, ThroughputValue},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
-use core::ops::Range;
 use cubecl_common::{
     bytes::Bytes,
     device::{DeviceId, ServiceId},
@@ -492,8 +491,9 @@ impl Client {
         BufferCreator::new(self).empty_contiguous(size)
     }
 
-    /// A handle to `range` of `host`, the [`HostRange`](crate::storage::HostRange) this device's
-    /// kernels read in place: nothing is copied to the device.
+    /// A handle to `host`, a [`HostRange`](crate::storage::HostRange) or a
+    /// [`HostAtomicRange`](crate::storage::HostAtomicRange) this device's kernels read in place:
+    /// nothing is copied to the device.
     ///
     /// One device may import several ranges of a memory, and each device imports on its own:
     /// [sharing](Self::share_with_peers) an import and collectives refuse it.
@@ -503,6 +503,10 @@ impl Client {
     /// [`HOST_MEMORY_ALIGNMENT_BYTES`](crate::storage::HOST_MEMORY_ALIGNMENT_BYTES). On a host
     /// with several sockets, a device reading memory of the other socket crosses the link between
     /// them: one memory per socket, each device importing the nearest, avoids it.
+    ///
+    /// # Assumptions
+    ///
+    /// - For a [`HostAtomicRange`](crate::storage::HostAtomicRange), those of the type.
     ///
     /// # Guarantees
     ///
@@ -522,14 +526,10 @@ impl Client {
     ///
     /// [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused) when the device
     /// lacks [`Features::host_memory_import`], when a stream of the device records a graph, when
-    /// `host` and `range` make no [`HostRange`](crate::storage::HostRange), or when the driver
-    /// refuses it, such as past a limit on the memory it pins.
-    pub fn import_host_memory(
-        &self,
-        host: &Arc<Bytes>,
-        range: Range<u64>,
-    ) -> Result<Handle, ServerError> {
-        BufferCreator::new(self).import_host_memory(host, range)
+    /// the driver refuses it, such as past a limit on the memory it pins, or for a
+    /// [`HostAtomicRange`](crate::storage::HostAtomicRange) on a runtime that imports none.
+    pub fn import_host_memory(&self, host: impl Into<HostImport>) -> Result<Handle, ServerError> {
+        BufferCreator::new(self).import_host_memory(host.into())
     }
 
     /// Reserves `shape` in the storage, and returns a tensor handle for it.

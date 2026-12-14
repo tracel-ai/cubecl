@@ -47,7 +47,8 @@ pub struct Features {
     #[cfg_attr(feature = "serde", serde(default))]
     pub narrow_bindings: bool,
     /// Whether the device can import host memory, which a kernel then reads in place beside its
-    /// device buffers.
+    /// device buffers. It does not say the device imports memory the host stores to meanwhile
+    /// (`HostAtomicRange`): a wgpu device refuses that.
     #[cfg_attr(feature = "serde", serde(default))]
     pub host_memory_import: bool,
     /// Instructions the compiler lowers to a sequence of other instructions, where the device

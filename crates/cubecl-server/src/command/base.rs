@@ -26,7 +26,7 @@ use crate::memory_management::{Cleanup, release_or_leak};
 use crate::server::{
     BufferBinding, CopyDescriptor, Handle, IoError, LaunchError, PeerBinding, ServerError,
 };
-use crate::storage::{HostRange, ManagedResource, StorageAllocator};
+use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 use crate::stream::ResolvedStreams;
 use crate::stream::{Placement, TouchedPage};
 use alloc::boxed::Box;
@@ -380,7 +380,7 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// [`IoError::HostMemoryRefused`] when a stream of the device records a graph, the device
     /// imports no host memory, or its driver refuses the range.
-    pub fn import_host_memory(&mut self, host: &HostRange) -> Result<Handle, IoError> {
+    pub fn import_host_memory(&mut self, host: &HostImport) -> Result<Handle, IoError> {
         // Pinning fails a recording on drivers such as HIP, and so would the releases it retires.
         if self.device_records() {
             return Err(IoError::HostMemoryRefused {
@@ -388,7 +388,8 @@ impl<'a, D: Driver> Command<'a, D> {
                 backtrace: BackTrace::capture(),
             });
         }
-        let handle = Handle::new(self.service, self.streams.current_id(), host.len());
+        let size_bytes = host.size_bytes();
+        let handle = Handle::new(self.service, self.streams.current_id(), size_bytes);
         let (stream, failures) = self.streams.current_and_failures();
         let device_memory = stream.device_memory_mut();
         // A reservation is what releases freed imports otherwise, and a loop of imports makes none.

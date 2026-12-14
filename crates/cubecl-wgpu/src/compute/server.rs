@@ -46,7 +46,7 @@ use cubecl_server::{
     logging::ServerLogger,
     memory_management::MemoryAllocationMode,
     server::Server,
-    storage::{HostRange, ManagedResource, StorageAllocator},
+    storage::{HostImport, ManagedResource, StorageAllocator},
     stream::{ExecuteScope, ScopedWriter, StreamCapture},
     stream::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
 };
@@ -259,7 +259,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
 
     fn import_host_memory(
         &mut self,
-        host: HostRange,
+        host: HostImport,
         stream_id: StreamId,
     ) -> Result<Handle, ServerError> {
         if self
@@ -275,7 +275,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             }
             .into());
         }
-        let handle = Handle::new(self.utilities.service, stream_id, host.len());
+        let handle = Handle::new(self.utilities.service, stream_id, host.size_bytes());
         let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
         stream.memory.cleanup(Cleanup::Periodic, failures);

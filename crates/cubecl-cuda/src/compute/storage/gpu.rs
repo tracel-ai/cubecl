@@ -3,7 +3,7 @@ use crate::compute::uninit_vec;
 use cubecl_core::server::IoError;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::storage::{
-    HostImports, HostRange, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
+    HostImport, HostImports, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
 };
 use cudarc::driver::DriverError;
 use std::collections::HashMap;
@@ -217,7 +217,7 @@ impl StorageAllocator for GpuStorage {
         ))
     }
 
-    fn import_host_memory(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
+    fn import_host_memory(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
         self.host_imports.import(host)
     }
 

@@ -1,7 +1,6 @@
 use super::HostPins;
 use crate::device_events::EventApi;
 use crate::driver::DriverError;
-use cubecl_environment::bytes::Bytes;
 
 /// The driver calls a runtime pins host memory for its devices with. A release is ordered behind
 /// its stream's work by the runtime's [`EventApi`].
@@ -15,7 +14,7 @@ pub trait HostMemoryApi: EventApi {
     /// The memory this runtime pinned, which every device of the runtime shares.
     fn host_pins() -> &'static HostPins;
 
-    /// Pins `memory` and maps it for every device of the process.
+    /// Pins `len` bytes at `ptr` and maps them for every device of the process.
     ///
     /// # Errors
     ///
@@ -24,8 +23,9 @@ pub trait HostMemoryApi: EventApi {
     ///
     /// # Safety
     ///
-    /// `memory` stays allocated and in place until [`host_unregister`](Self::host_unregister).
-    unsafe fn host_register(memory: &Bytes) -> Result<(), DriverError>;
+    /// The `len` bytes at `ptr` stay allocated and in place until
+    /// [`host_unregister`](Self::host_unregister).
+    unsafe fn host_register(ptr: *const u8, len: usize) -> Result<(), DriverError>;
 
     /// Undoes [`host_register`](Self::host_register).
     ///
@@ -36,8 +36,9 @@ pub trait HostMemoryApi: EventApi {
     ///
     /// # Safety
     ///
-    /// `memory` was registered, and no device of the process reads it any more.
-    unsafe fn host_unregister(memory: &Bytes) -> Result<(), DriverError>;
+    /// `ptr` is the address [`host_register`](Self::host_register) pinned, and no device of the
+    /// process reads that memory any more.
+    unsafe fn host_unregister(ptr: *const u8) -> Result<(), DriverError>;
 
     /// The current device's address of `host`, a byte of pinned memory.
     ///
