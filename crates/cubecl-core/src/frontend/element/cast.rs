@@ -47,6 +47,7 @@ pub fn cast_value(scope: &Scope, from: Value, to_ty: TypeHandle) -> Value {
 
     let elems_in = from.vector_size(ctx) * from.packing_factor(ctx);
     let elems_out = to_ty.vector_size(ctx) * to_ty.packing_factor(ctx);
+    // Broadcast one logical value, not one physical lane: an e2m1x2 scalar holds two values.
     if elems_in == 1 && elems_out > 1 {
         let value = broadcast_value(scope, from, elems_out);
         return cast_value(scope, value, to_ty);
