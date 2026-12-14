@@ -1661,6 +1661,11 @@ impl Tile {
     ) -> comptime_type!(usize) {
         slices::slices_per_unit(self, dimension)
     }
+
+    /// Slices along `dimension` the tile holds in all, whichever unit keeps them.
+    pub(crate) fn slices_along(&self, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
+        comptime!(self.placement().space.shape().slices_along(dimension))
+    }
 }
 
 #[cube]
