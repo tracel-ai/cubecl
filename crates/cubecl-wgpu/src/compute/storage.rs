@@ -298,7 +298,7 @@ mod host_atomic_tests {
 
     #[test]
     fn a_wgpu_device_imports_no_atomic_range() {
-        let client = WgpuRuntime::client(&Default::default());
+        let client = <WgpuRuntime>::client(&Default::default());
         if !client.features().host_memory_import {
             return;
         }
