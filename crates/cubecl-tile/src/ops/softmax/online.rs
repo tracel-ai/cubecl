@@ -243,11 +243,11 @@ impl<E: Float> OnlineSoftmax<E> {
     ///   units of `score · scale + bias`.
     /// - It is called once, after the last [`step`](OnlineSoftmax::step).
     /// - Planes sharing a slice pass it the same logit.
-    /// - A state handed out afterwards counts the logit, so none of it merges with another's.
+    /// - Every merge of this state with another holder's happens before this call, or inside it.
     ///
     /// # Guarantees
     ///
-    /// - A logsumexp stored afterwards counts the logit.
+    /// - A logsumexp stored and a state handed out afterwards count the logit.
     /// - A slice whose every cell was masked gives zero, and its logit as its logsumexp.
     /// - The planes are read in plane order, as [`normalizer`](OnlineSoftmax::normalizer) promises.
     pub fn normalizer_with_sinks(
@@ -278,11 +278,11 @@ impl<E: Float> OnlineSoftmax<E> {
     /// - It is called once, after the last [`step`](OnlineSoftmax::step).
     /// - This plane holds every cell of its slices; where planes split the dimension,
     ///   [`normalizer_with_sinks`](OnlineSoftmax::normalizer_with_sinks) is used.
-    /// - A state handed out afterwards counts the logit, so none of it merges with another's.
+    /// - Every merge of this state with another holder's happens before this call, or inside it.
     ///
     /// # Guarantees
     ///
-    /// - A logsumexp stored afterwards counts the logit.
+    /// - A logsumexp stored and a state handed out afterwards count the logit.
     /// - A slice whose every cell was masked gives zero, and its logit as its logsumexp.
     pub fn recip_l_with_sinks(&mut self, score: &Tile, sinks: &Tile) -> Array<E> {
         let sinks = self.held_sinks(score, sinks);

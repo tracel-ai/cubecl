@@ -291,7 +291,7 @@ fn copy_rows(
 ///
 /// Where `sunk`, the kernel folds in each query's logit from `sinks` and writes its logsumexp into
 /// `lse`, as [`plane_attention`] does with `plane_rows` rows a plane; the host never asks it for an
-/// undivided ending, whose rows are written before any fold.
+/// undivided ending, whose rows merge with other holders', which a folded state must not.
 #[cube(launch)]
 fn register_plane_attention<E: Float>(
     q: &TileTensor<'_>,
@@ -2167,8 +2167,7 @@ fn plane_attention_folds_a_valueless_logit_once_across_planes() {
     }
 }
 
-/// A plane whose rows run past the queries reads its last logit again there and writes no
-/// logsumexp past them.
+/// The rows within the queries of a plane that runs past them fold their logits.
 #[test]
 fn plane_attention_folds_a_valueless_logit_into_rows_short_of_a_plane() {
     run::<half::f16>(Case {
