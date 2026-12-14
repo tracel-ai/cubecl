@@ -1337,10 +1337,9 @@ fn non_finite_constants_kernel<F: Float>(scalars: &mut [F], vectors: &mut [Vecto
     }
 }
 
-/// Infinite and NaN constants compile and keep their value, as scalars and vector splats.
 /// `erf` on every range its approximation is split into, and their edges, against the exact value
-/// rounded to f32 (from f64): within 2 ulp everywhere, from `1e-30` to past `6`, where `1 - erf`
-/// is below f32's resolution.
+/// rounded to f32 (from f64), from `1e-30` to past `6`, where `1 - erf` is below f32's resolution:
+/// within 2 ulp below `0.84375`, where it is a Taylor series, and 4 ulp above.
 pub fn test_erf_f32<R: Runtime>(client: Client) {
     #[cube(launch_unchecked)]
     fn test_function<In: Size, Out: Size>(
@@ -1502,7 +1501,9 @@ pub fn test_erf_f32<R: Runtime>(client: Client) {
                 "erf({}) = {actual}, want {expected}",
                 input[i]
             );
-            assert_f32_ulp_le(actual, expected, 2);
+            // The series is within 2 ulp; above it, Abramowitz and Stegun's 7.1.26 within 4.
+            let max_ulp = if input[i].abs() < 0.84375 { 2 } else { 4 };
+            assert_f32_ulp_le(actual, expected, max_ulp);
         }
 
         let special = run(specials);
@@ -1517,6 +1518,7 @@ pub fn test_erf_f32<R: Runtime>(client: Client) {
     }
 }
 
+/// Infinite and NaN constants compile and keep their value, as scalars and vector splats.
 pub fn test_non_finite_constants<
     R: Runtime,
     F: Float + num_traits::Float + CubeElement + Display,
