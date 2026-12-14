@@ -178,7 +178,7 @@ impl HostImporter {
         // SAFETY: the create info is complete, and the buffer is destroyed if binding fails.
         let buffer = unsafe { self.device.create_buffer(&info, None) }
             .map_err(|err| format!("vkCreateBuffer: {err}"))?;
-        let types = coherent_types(&self.memory_props, size) & pointer_props.memory_type_bits;
+        let types = cache_coherent_types(&self.memory_props, size) & pointer_props.memory_type_bits;
         self.bind_host_memory(buffer, pointer, size, types)
             // SAFETY: the buffer was created above, and nothing else holds it.
             .inspect_err(|_| unsafe { self.device.destroy_buffer(buffer, None) })
@@ -199,7 +199,7 @@ impl HostImporter {
         let types = requirements.memory_type_bits & types;
         if types == 0 {
             return Err(
-                "no host-coherent memory type on a heap this large imports it as this buffer"
+                "no cache-coherent memory type on a heap this large imports it as this buffer"
                     .into(),
             );
         }
@@ -325,10 +325,13 @@ fn imports_host_allocations(
         .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
 }
 
-/// The memory types, on a heap of at least `size` bytes, whose bytes the host and the device see
-/// alike with no flush: an import of any other type may hold undefined bytes.
-fn coherent_types(props: &PhysicalDeviceMemoryProperties, size: u64) -> u32 {
-    let coherent = MemoryPropertyFlags::HOST_VISIBLE | MemoryPropertyFlags::HOST_COHERENT;
+/// The memory types, on a heap of at least `size` bytes, through which the device reads what the
+/// host's caches hold. Coherence alone is not enough: it covers only Vulkan's own mappings, and
+/// the host writes through its cached pages.
+fn cache_coherent_types(props: &PhysicalDeviceMemoryProperties, size: u64) -> u32 {
+    let coherent = MemoryPropertyFlags::HOST_VISIBLE
+        | MemoryPropertyFlags::HOST_COHERENT
+        | MemoryPropertyFlags::HOST_CACHED;
     props.memory_types[..props.memory_type_count as usize]
         .iter()
         .enumerate()
@@ -343,8 +346,11 @@ mod tests {
     use ash::vk::{MemoryHeap, MemoryHeapFlags, MemoryType};
 
     const HEAP_BYTES: u64 = 1 << 20;
-    const COHERENT: MemoryPropertyFlags = MemoryPropertyFlags::from_raw(
+    const UNCACHED: MemoryPropertyFlags = MemoryPropertyFlags::from_raw(
         MemoryPropertyFlags::HOST_VISIBLE.as_raw() | MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+    );
+    const CACHE_COHERENT: MemoryPropertyFlags = MemoryPropertyFlags::from_raw(
+        UNCACHED.as_raw() | MemoryPropertyFlags::HOST_CACHED.as_raw(),
     );
 
     /// Memory types, each as its flags and heap index, over heaps of the given sizes.
@@ -383,26 +389,30 @@ mod tests {
     }
 
     #[test]
-    fn a_coherent_type_on_a_large_enough_heap_is_kept() {
-        let props = memory(&[(COHERENT, 0)], &[HEAP_BYTES]);
-        assert_eq!(coherent_types(&props, HEAP_BYTES), 0b1);
+    fn a_cache_coherent_type_on_a_large_enough_heap_is_kept() {
+        let props = memory(&[(CACHE_COHERENT, 0)], &[HEAP_BYTES]);
+        assert_eq!(cache_coherent_types(&props, HEAP_BYTES), 0b1);
     }
 
     #[test]
     fn a_type_the_host_must_flush_is_left_out() {
-        let props = memory(
-            &[(MemoryPropertyFlags::HOST_VISIBLE, 0), (COHERENT, 0)],
-            &[HEAP_BYTES],
-        );
-        assert_eq!(coherent_types(&props, HEAP_BYTES), 0b10);
+        let flushed = MemoryPropertyFlags::HOST_VISIBLE | MemoryPropertyFlags::HOST_CACHED;
+        let props = memory(&[(flushed, 0), (CACHE_COHERENT, 0)], &[HEAP_BYTES]);
+        assert_eq!(cache_coherent_types(&props, HEAP_BYTES), 0b10);
+    }
+
+    #[test]
+    fn a_type_past_the_host_caches_is_left_out() {
+        let props = memory(&[(UNCACHED, 0), (CACHE_COHERENT, 0)], &[HEAP_BYTES]);
+        assert_eq!(cache_coherent_types(&props, HEAP_BYTES), 0b10);
     }
 
     #[test]
     fn a_type_on_a_heap_smaller_than_the_range_is_left_out() {
         let props = memory(
-            &[(COHERENT, 0), (COHERENT, 1)],
+            &[(CACHE_COHERENT, 0), (CACHE_COHERENT, 1)],
             &[HEAP_BYTES / 2, HEAP_BYTES],
         );
-        assert_eq!(coherent_types(&props, HEAP_BYTES), 0b10);
+        assert_eq!(cache_coherent_types(&props, HEAP_BYTES), 0b10);
     }
 }
