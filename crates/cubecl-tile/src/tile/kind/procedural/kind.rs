@@ -17,6 +17,25 @@ use crate::tile::placement::Placement;
 use super::constant::Constant;
 use super::{ErasedRecipe, FactorReads, Identity, RecipeCoords, Separable, SeparableExpand};
 
+/// Cell-wise binary operation combining a tile's cells with a procedural tile in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ProceduralBinaryOp {
+    Add,
+    Mul,
+}
+
+#[cube]
+pub(crate) fn combine_procedural<T: Numeric>(
+    lhs: T,
+    rhs: T,
+    #[comptime] op: ProceduralBinaryOp,
+) -> T {
+    match op {
+        ProceduralBinaryOp::Add => lhs + rhs,
+        ProceduralBinaryOp::Mul => lhs * rhs,
+    }
+}
+
 /// Runtime state of a procedural source. `origin` tracks regions selected by `Tile::at`. Its
 /// recipe computes at its own element; a read names the element it wants.
 #[derive(CubeType, Clone)]

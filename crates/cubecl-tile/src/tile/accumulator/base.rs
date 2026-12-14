@@ -828,6 +828,167 @@ pub fn with_scales_applied(this: &Tile) -> Tile {
     sum.unscaled()
 }
 
+/// Apply `bias` (a procedural tile windowed over the same region as `this`) cell-wise by addition
+/// to `this` in registers, local memory, or shared scratch without reading back from global memory.
+#[cube]
+pub fn add_procedural(this: &Tile, bias: &Tile) -> Tile {
+    apply_procedural(
+        this,
+        bias,
+        comptime!(crate::tile::kind::procedural::kind::ProceduralBinaryOp::Add),
+    )
+}
+
+/// Apply `scale` (a procedural tile windowed over the same region as `this`) cell-wise by
+/// multiplication to `this` in registers, local memory, or shared scratch without reading back
+/// from global memory.
+#[cube]
+pub fn mul_procedural(this: &Tile, scale: &Tile) -> Tile {
+    apply_procedural(
+        this,
+        scale,
+        comptime!(crate::tile::kind::procedural::kind::ProceduralBinaryOp::Mul),
+    )
+}
+
+#[cube]
+fn apply_procedural(
+    this: &Tile,
+    rhs: &Tile,
+    #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+) -> Tile {
+    let levels = this.factor_levels();
+    let sum = if comptime!(levels > 0) {
+        with_scales_applied(this)
+    } else {
+        this.clone()
+    };
+    let unopened = scratch_unopened(&sum);
+    let sum = if comptime!(unopened) {
+        sum.with_scratch(Scratch::OneTile)
+    } else {
+        sum
+    };
+    let is_mem = sum.is_memory();
+    if comptime!(is_mem) {
+        apply_procedural_memory(&sum, rhs, op)
+    } else {
+        apply_procedural_below(
+            &sum,
+            rhs,
+            comptime!(sum.placement().below().to_vec()),
+            0usize,
+            op,
+        );
+        sum
+    }
+}
+
+#[cube]
+fn is_writable_memory(this: &Tile) -> comptime_type!(bool) {
+    match &this.kind() {
+        TileKind::Memory(m) => m.is_writable_buffer(),
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!(false),
+    }
+}
+
+#[cube]
+fn apply_procedural_memory(
+    this: &Tile,
+    rhs: &Tile,
+    #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+) -> Tile {
+    let define!(Served) = this.element();
+    let space = comptime!(this.placement().space.clone());
+    let holder = comptime!(this.placement().holder());
+    let writable = is_writable_memory(this);
+    let mut target = if comptime!(writable) {
+        this.clone()
+    } else {
+        let mut staged = this.smem_box();
+        staged.copy_cast_from(this);
+        sync_cube();
+        staged
+    };
+    let recipe = rhs.recipe();
+    match target.kind_mut() {
+        TileKind::Memory(m) => m.apply_procedural::<Served>(recipe, &space, holder, op),
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!("Tile::apply_procedural: target should be a memory tile")
+        }
+    }
+    target
+}
+
+#[cube]
+fn apply_procedural_below(
+    sum: &Tile,
+    rhs: &Tile,
+    #[comptime] levels: Vec<Level>,
+    #[comptime] depth: usize,
+    #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+) {
+    let held = comptime!(
+        levels[depth..]
+            .iter()
+            .all(|level| level.coverage() == Coverage::Walk)
+    );
+    if held {
+        apply_procedural_held(&mut sum.clone(), rhs, op);
+    } else {
+        let level = comptime!(levels[depth].clone());
+        let walk = sum.over(&level);
+        let walk = if comptime!(level.coverage() == Coverage::Walk) {
+            walk.unrolled()
+        } else {
+            walk
+        };
+        for region in walk {
+            apply_procedural_below(
+                &sum.at(&region),
+                &rhs.at(&region),
+                levels.clone(),
+                comptime!(depth + 1),
+                op,
+            );
+        }
+    }
+}
+
+#[cube]
+fn apply_procedural_held(
+    sum: &mut Tile,
+    rhs: &Tile,
+    #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+) {
+    let define!(Served) = sum.element();
+    let space = comptime!(sum.placement().space.clone());
+    let recipe = rhs.recipe();
+    match sum.kind_mut() {
+        TileKind::PlaneTile(tile) => {
+            tile.apply_procedural::<Served>(recipe, &space, (0usize, 0usize), op)
+        }
+        TileKind::PlanePartition(grid) => grid.apply_procedural::<Served>(recipe, &space, op),
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!(
+                "Tile::apply_procedural: only an accumulator or memory tile should receive a \
+                 procedural transform"
+            )
+        }
+    }
+}
+
 #[cube]
 pub fn drained_chunk_into<A: Numeric, Out: Numeric>(
     this: &Tile,

@@ -24,7 +24,9 @@ use cubecl::std::tensor::{
 use cubecl::{prelude::*, unexpanded, zspace::shape};
 use cubecl_tile::kind::{GlobalOperand, Write};
 use cubecl_tile::launch::{
-    Buffered, Destination, DestinationLaunch, ServedDestination, ServedDestinationExpand, Unbound,
+    Buffered, ChainedTransform, Destination, DestinationLaunch, MappedDestination,
+    OpenedDestination, OpenedDestinationExpand, ServedDestination, ServedDestinationExpand,
+    TileTransform, TileTransformLaunch, Unbound,
 };
 use cubecl_tile::layout::RuntimeGeometry;
 use cubecl_tile::*;
@@ -481,6 +483,10 @@ impl<E: Numeric> ServedDestination for TotaledServed<E> {
         self.tile.clone()
     }
 
+    fn writes_directly(&self) -> comptime_type!(bool) {
+        comptime!(false)
+    }
+
     fn finish(&self) {
         sync_storage();
         let before = self.arrivals[0].fetch_add(1);
@@ -610,5 +616,173 @@ fn every_unit_reaches_finish_and_the_last_cube_totals() {
         }
         assert_eq!(arrived, units, "{extra} extra cubes: units that finished");
         assert_eq!(total, want, "{extra} extra cubes: the total");
+    }
+}
+
+// ===========================================================================
+// Composable TileTransform + ChainedTransform + MappedDestination
+// ===========================================================================
+
+/// A [`TileTransform`] that multiplies every finished sum tile by a runtime scalar before the
+/// inner [`Destination`] consumes it.
+struct ScaleTransform;
+
+#[cube]
+impl TileTransform for ScaleTransform {
+    type Arg<E: Numeric> = f32;
+    type Served<E: Numeric> = Tile;
+
+    fn serve<E: Numeric, V: Size>(arg: &mut Self::Arg<E>, partitioning: &Partitioning) -> Tile {
+        cubecl_tile::procedural::Procedural::new::<E, cubecl_tile::procedural::Constant<E>>(
+            comptime!(partitioning.space().subspace(&[])),
+            cubecl_tile::procedural::Constant::<E> {
+                value: E::cast_from(*arg),
+            },
+        )
+        .tile_in::<E>(partitioning)
+    }
+
+    fn apply<E: Numeric>(served: &mut Self::Served<E>, at: &Region, sum: &Tile) -> Tile {
+        sum.mul(&served.at(at))
+    }
+}
+
+impl TileTransformLaunch for ScaleTransform {
+    type Operand = f32;
+
+    fn arg<E: Numeric>(operand: f32) -> f32 {
+        operand
+    }
+}
+
+/// Contraction opening and consuming through `O::Served<E>` so [`MappedDestination`] transforms
+/// each finished register tile before draining it.
+#[cube(launch)]
+fn contract_opened<E: Numeric, EA: Numeric, O: Destination>(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    out: &mut O::Arg<E>,
+    space: Partitioning,
+    #[define(E)] _dtype: ElemType,
+    #[define(EA)] _acc_dtype: ElemType,
+) {
+    let a = a.tile(&space);
+    let b = b.tile(&space);
+    let dest = O::serve::<E, Const<1>>(out, &space);
+    let c = dest.tile();
+    for owner in &space {
+        let acc = c.at(&owner).register_accumulator::<EA>(
+            &a.at(&owner),
+            &b.at(&owner),
+            comptime!(BLOCK),
+            Semiring::SumProd,
+        );
+        for region in owner.walk() {
+            let mut acc_region = acc.at(&region);
+            acc_region.mma(&a.at(&region), &b.at(&region));
+        }
+        let mut opened = dest.open(&owner, &acc);
+        opened.consume(&owner, &acc);
+        opened.close();
+    }
+    dest.finish();
+}
+
+/// [`ChainedTransform`] composed ahead of both [`Buffered`] and a custom sink ([`Doubled`]) via
+/// [`MappedDestination`] applies every transform in order with no intermediate global store.
+#[test]
+fn chained_tile_transforms_compose_ahead_of_buffered_and_sink_destinations() {
+    let (m, n, k, edge) = (8usize, 8usize, 16usize, 4usize);
+    let client = cubecl::test_device().client();
+    let dtype = f32::elem_type_native();
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (K, k)]),
+            Levels::leaf(&[(M, edge), (N, edge), (K, edge)])
+                .walk_every(&[K])
+                .cubes(&[M, N])
+                .build(),
+        ),
+        Form::Static,
+    );
+    let a = TileInput::builder(&client, launcher.space().subspace(&[M, K]))
+        .untiled()
+        .arange();
+    let b = TileInput::builder(&client, launcher.space().subspace(&[K, N]))
+        .untiled()
+        .arange();
+    let (count, axis) = (launcher.cube_count(), launcher.cube_dim());
+
+    // Chained (×3 then ×5) into Buffered -> ×15.
+    let c_buf = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
+        .untiled()
+        .uniform(101, 10., 100.);
+    let bound = launcher
+        .arg(c_buf.handle().binding(), dtype)
+        .dimensions(&[M, N])
+        .build()
+        .unwrap();
+    type ChainedBuffered =
+        MappedDestination<ChainedTransform<ScaleTransform, ScaleTransform>, Buffered>;
+    contract_opened::launch::<ChainedBuffered>(
+        &client,
+        count.clone(),
+        axis,
+        a.arg(&launcher, 1),
+        b.arg(&launcher, 1),
+        ChainedBuffered::arg(((3.0, 5.0), (bound, Write::Replace))),
+        launcher.partitioning_arg(),
+        dtype,
+        dtype,
+    );
+    let buffered_data = HostData::from_tensor_handle(&client, c_buf.handle(), HostDataType::F32);
+
+    // Chained (×3 then ×5) into Doubled sink (×2) -> ×30.
+    let c_sink = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
+        .untiled()
+        .uniform(202, 10., 100.);
+    let derived = launcher
+        .unbound(&Geometry::new(&[(m, n), (n, 1)]))
+        .dimensions(&[M, N])
+        .build_spec()
+        .unwrap();
+    type ChainedDoubled =
+        MappedDestination<ChainedTransform<ScaleTransform, ScaleTransform>, Doubled>;
+    contract_opened::launch::<ChainedDoubled>(
+        &client,
+        count,
+        axis,
+        a.arg(&launcher, 1),
+        b.arg(&launcher, 1),
+        ChainedDoubled::arg((
+            (3.0, 5.0),
+            DoubledOperand {
+                values: c_sink.handle().binding().into_tensor_arg(),
+                sink: derived,
+            },
+        )),
+        launcher.partitioning_arg(),
+        dtype,
+        dtype,
+    );
+    let sink_data = HostData::from_tensor_handle(&client, c_sink.handle(), HostDataType::F32);
+
+    for i in 0..m {
+        for j in 0..n {
+            let expected: f32 = (0..k).map(|p| ((i * k + p) * (p * n + j)) as f32).sum();
+            assert!(
+                (buffered_data.get_f32(&[i, j]) - 15.0 * expected).abs() < 1e-2,
+                "chained buffered mismatch at [{i}, {j}]: got {}, want {}",
+                buffered_data.get_f32(&[i, j]),
+                15.0 * expected
+            );
+            assert!(
+                (sink_data.get_f32(&[i, j]) - 30.0 * expected).abs() < 1e-2,
+                "chained sink mismatch at [{i}, {j}]: got {}, want {}",
+                sink_data.get_f32(&[i, j]),
+                30.0 * expected
+            );
+        }
     }
 }

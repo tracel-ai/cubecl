@@ -317,6 +317,36 @@ fn smem_over<T: Numeric, H: Numeric, S: CubePrimitive<Scalar = H>>(
 }
 
 #[cube]
+pub fn local_owned<T: Numeric>(#[comptime] space: &Space) -> Tile {
+    let elem_bytes = T::size().comptime();
+    let form = comptime!(StageForm::dense(
+        space,
+        1,
+        StageStorage::STRIDED,
+        LineBytes(elem_bytes)
+    ));
+    let mut local = Array::<T>::new(comptime!(form.cells()));
+    let backing = Backing::new_Buffer(Raw::<Slice>::of::<T>(unsafe {
+        local
+            .slice_mut(0usize, comptime!(form.cells()))
+            .as_boxed_unchecked()
+    }));
+    let map = RuntimeMap::integral(form.projection.physical_rank());
+    Memory::smem_backed::<T>(
+        space,
+        1usize,
+        comptime!(Level::copied_by(ComputeScope::Unit, Some(1))),
+        backing,
+        comptime!(Packing::Plain),
+        form,
+        map,
+        ComptimeOption::new_None(),
+        comptime!(Write::Replace),
+        comptime!(Overhang::Never),
+    )
+}
+
+#[cube]
 pub fn smem_backed<T: Numeric>(
     #[comptime] space: &Space,
     #[comptime] vector_size: usize,

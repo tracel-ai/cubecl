@@ -10,7 +10,7 @@ use crate::space::dimension::Dimension;
 use crate::space::partition::compute_scope::ComputeScope;
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::memory::view::flat::FlatViewMut;
-use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::procedural::kind::{Procedural, ProceduralBinaryOp, combine_procedural};
 use crate::tile::slices::{Broadcast, DimensionSlices};
 
 /// Load `load` of slice `slice` of a window of `loads` loads a slice, slices laid one after another.
@@ -24,6 +24,78 @@ fn slice_load(#[comptime] slice: usize, load: usize, #[comptime] loads: usize) -
 #[cube(harness)]
 fn broadcast_slot(#[comptime] first: usize, position: usize, #[comptime] step: usize) -> usize {
     first + position * step
+}
+
+#[cube]
+pub(crate) fn apply_procedural<T: Numeric>(
+    this: &mut Memory,
+    rhs: &Procedural,
+    #[comptime] space: &Space,
+    #[comptime] holder: ComputeScope,
+    #[comptime] op: ProceduralBinaryOp,
+) {
+    let dimension = comptime!(space.dimension_at(space.rank() - 1));
+    let (slices, length) = comptime!((
+        space.shape().slices_along(dimension),
+        space.extent(dimension)
+    ));
+    let width = this.load_width(space, length, "Tile::apply_procedural");
+    let loads = comptime!(length / width);
+    let size!(W) = width;
+    let mut view = this.flat_mut::<T, W>();
+    let total = comptime!(slices * loads);
+    match holder {
+        ComputeScope::Unit =>
+        {
+            #[unroll]
+            for i in 0..slices {
+                #[unroll]
+                for l in 0..loads {
+                    let at = slice_load(i, l, loads);
+                    let mut line = view.read(at);
+                    #[unroll]
+                    for lane in 0..width {
+                        let cell =
+                            rhs.value_at::<T>(i as u32, line_cell(l, width, lane) as u32, space);
+                        line.insert(lane, combine_procedural::<T>(line.extract(lane), cell, op));
+                    }
+                    view.write(at, line);
+                }
+            }
+        }
+        ComputeScope::Plane => {
+            let mut at = UNIT_POS_PLANE as usize;
+            while at < total {
+                let i = at / loads;
+                let l = at % loads;
+                let mut line = view.read(at);
+                #[unroll]
+                for lane in 0..width {
+                    let cell = rhs.value_at::<T>(i as u32, line_cell(l, width, lane) as u32, space);
+                    line.insert(lane, combine_procedural::<T>(line.extract(lane), cell, op));
+                }
+                view.write(at, line);
+                at += PLANE_DIM as usize;
+            }
+            sync_plane();
+        }
+        ComputeScope::Cube | ComputeScope::PlaneGroup { .. } => {
+            let mut at = UNIT_POS as usize;
+            while at < total {
+                let i = at / loads;
+                let l = at % loads;
+                let mut line = view.read(at);
+                #[unroll]
+                for lane in 0..width {
+                    let cell = rhs.value_at::<T>(i as u32, line_cell(l, width, lane) as u32, space);
+                    line.insert(lane, combine_procedural::<T>(line.extract(lane), cell, op));
+                }
+                view.write(at, line);
+                at += CUBE_DIM as usize;
+            }
+            sync_cube();
+        }
+    }
 }
 
 #[cube]

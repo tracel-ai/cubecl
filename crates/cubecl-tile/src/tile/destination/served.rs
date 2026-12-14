@@ -36,6 +36,14 @@ pub trait ServedDestination: CubeType {
     /// kept per slice follows.
     fn open(&self, owner: &Region, sum: &Tile) -> Self::Opened;
 
+    /// Whether writing directly into [`tile`](Self::tile) is equivalent to streaming through
+    /// [`open`](Self::open), [`consume`](OpenedDestination::consume), and
+    /// [`close`](OpenedDestination::close): true for a plain storing [`Tile`], false for any
+    /// transforming or stateful destination.
+    fn writes_directly(&self) -> comptime_type!(bool) {
+        comptime!(false)
+    }
+
     /// End the kernel's use of the destination. An implementation may synchronize the cube and
     /// use plane operations here.
     fn finish(&self);
@@ -52,6 +60,10 @@ impl ServedDestination for Tile {
 
     fn open(&self, _owner: &Region, _sum: &Tile) -> Tile {
         self.clone()
+    }
+
+    fn writes_directly(&self) -> comptime_type!(bool) {
+        comptime!(true)
     }
 
     fn finish(&self) {}

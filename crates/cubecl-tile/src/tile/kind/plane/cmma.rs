@@ -23,6 +23,7 @@ use crate::tile::base::Tile;
 use crate::tile::cell_scales::{CellScales, HeldCell};
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::plane::cells::CellLines;
+use crate::tile::kind::procedural::kind::Procedural;
 use crate::tile::kind::raw::{Raw, SharedSlice};
 
 /// A tensor-core fragment plus the comptime config its load/store paths dispatch on.
@@ -178,6 +179,18 @@ impl CmmaData {
     /// [`mul_along`](Self::mul_along) bounces it: a cmma fragment is not read cell by cell.
     pub fn scale<T: Numeric>(&self, scales: &mut CellScales, #[comptime] origin: (usize, usize)) {
         self.bounced::<T>(|| self.scale_spilled::<T>(scales, origin));
+    }
+
+    /// Combine every cell with `rhs` via `op`, bounced through the fragment's slot of the plane's
+    /// scratch.
+    pub(crate) fn apply_procedural<T: Numeric>(
+        &self,
+        rhs: &Procedural,
+        #[comptime] space: &Space,
+        #[comptime] origin: (usize, usize),
+        #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+    ) {
+        self.bounced::<T>(|| self.apply_procedural_spilled::<T>(rhs, space, origin, op));
     }
 
     /// `self[i, :] *= factors[first + i]` for every slice `i` along the fragment's columns,
@@ -416,6 +429,28 @@ impl CmmaData {
             });
             let cell = Vector::<T, Const<1>>::cast_from(scratch[nth]);
             scratch[nth] = scales.applied::<T, Const<1>>(cell, &cells).extract(0usize);
+        }
+    }
+
+    fn apply_procedural_spilled<T: Numeric>(
+        &self,
+        rhs: &Procedural,
+        #[comptime] space: &Space,
+        #[comptime] origin: (usize, usize),
+        #[comptime] op: crate::tile::kind::procedural::kind::ProceduralBinaryOp,
+    ) {
+        let mut scratch = self.scratch_slot::<T>();
+        let (m, n) = self.shape;
+        let (first, stride) = plane_turns();
+        for nth in range_stepped(first, m * n, stride) {
+            let row = (nth / n) as u32 + comptime!(origin.0 as u32);
+            let col = (nth % n) as u32 + comptime!(origin.1 as u32);
+            let cell = rhs.value_at::<T>(row, col, space);
+            scratch[nth] = crate::tile::kind::procedural::kind::combine_procedural::<T>(
+                scratch[nth],
+                cell,
+                op,
+            );
         }
     }
 
