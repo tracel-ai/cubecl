@@ -514,9 +514,9 @@ impl Client {
     ///   that imported it queues the release behind that work, and a later import or cleanup lets
     ///   go of `host` once the release completes; a [cleanup](Self::memory_cleanup) waits for
     ///   that work and lets go of it itself. Letting go unpins `host` when no other device still
-    ///   imports it. A driver that refuses the unpin, or cannot say whether the work completed,
-    ///   leaks `host` pinned. Dropping the caller's own `host` frees nothing the devices still
-    ///   read.
+    ///   imports it. A driver that refuses the unpin, or cannot say whether the work completed on
+    ///   a device that still runs, leaks `host` pinned. Dropping the caller's own `host` frees
+    ///   nothing the devices still read.
     /// - The handle is never [mutable in place](Handle::can_mut), and a [write](Self::write) to
     ///   it, or a launch that may write it, fails the handle.
     /// - A graph records kernels reading an import made before the recording.

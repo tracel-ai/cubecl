@@ -220,13 +220,17 @@ impl<'a> BufferCreator<'a> {
         }
     }
 
-    /// Releases the memory every stream of the device can release.
+    /// Releases the memory every stream of the device can release, past a stream that fails to
+    /// unless it poisoned the device, and reports that poisoning or else the first failure.
     pub fn cleanup(&self) -> Result<(), ServerError> {
         answer_or_closed(self.client.device().submit_blocking(move |server| {
             server
                 .stream_ids()
                 .into_iter()
-                .try_for_each(|id| server.memory_cleanup(id))
+                .try_fold(Ok(()), |first, id| match server.memory_cleanup(id) {
+                    Err(err) if err.is_device_poisoned() => Err(err),
+                    cleaned => Ok(first.and(cleaned)),
+                })?
         }))
     }
 }

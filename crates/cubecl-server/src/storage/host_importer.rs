@@ -77,8 +77,8 @@ impl<A: HostMemoryApi> HostImporter<A> {
     ///
     /// # Errors
     ///
-    /// The driver's failure to wait, after which only the releases a query finds complete are let
-    /// go of, and one whose event the driver cannot query as a failed query lets go of it.
+    /// The driver's failure to wait, after which a release stays pending while a query finds its
+    /// work unfinished.
     pub fn complete_releases(&mut self) -> Result<(), DriverError> {
         let Some(last) = self.pending.back() else {
             return Ok(());
@@ -295,15 +295,18 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_wait_to_complete_the_releases_is_reported() {
+    fn a_failed_wait_leaves_the_releases_to_the_next_one() {
         let (driver, mut first, _) = devices();
         let host = host();
         let handle = first.import(&host).unwrap();
         driver.done.set(Some(Ok(false)));
         first.release_after_stream(&[handle.id]);
-        driver.done.set(Some(Err(DriverError::new("wait", 1))));
+        driver.refuse_wait.set(true);
         assert!(first.complete_releases().is_err());
         assert_eq!(driver.unpins.get(), 0);
+        driver.refuse_wait.set(false);
+        first.complete_releases().unwrap();
+        assert_eq!(driver.unpins.get(), 1);
     }
 
     #[test]
