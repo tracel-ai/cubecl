@@ -245,7 +245,7 @@ fn write_logsumexp(
 }
 
 /// Each of a plane's `plane_rows` rows from `first` read from `values` into `window`, one cell a
-/// row, the plane's units taking the rows in turns. A row past `queries` reads the last.
+/// row, the plane's first unit copying them all. A row past `queries` reads the last.
 #[cube]
 fn fill_rows(
     window: &mut Tile,
@@ -256,15 +256,15 @@ fn fill_rows(
 ) {
     let mut cells = window.flat_mut::<f32, Const<1>>();
     let last = queries as usize - 1;
-    let mut r = UNIT_POS_PLANE as usize;
-    while r < plane_rows {
-        cells.write(r, Vector::cast_from(values[(first + r).min(last)]));
-        r += PLANE_DIM as usize;
+    if UNIT_POS_PLANE == 0 {
+        for r in 0..plane_rows {
+            cells.write(r, Vector::cast_from(values[(first + r).min(last)]));
+        }
     }
 }
 
 /// Each of a plane's `plane_rows` rows from `first` copied from `window`, one cell a row, into
-/// `values`, the plane's units taking the rows in turns. A row past `queries` is not written.
+/// `values`, the plane's first unit copying them all. A row past `queries` is not written.
 #[cube]
 fn copy_rows(
     window: &Tile,
@@ -274,12 +274,12 @@ fn copy_rows(
     #[comptime] plane_rows: usize,
 ) {
     let cells = window.flat::<f32, Const<1>>();
-    let mut r = UNIT_POS_PLANE as usize;
-    while r < plane_rows {
-        if first + r < queries as usize {
-            values[first + r] = cells.read(r).extract(0usize);
+    if UNIT_POS_PLANE == 0 {
+        for r in 0..plane_rows {
+            if first + r < queries as usize {
+                values[first + r] = cells.read(r).extract(0usize);
+            }
         }
-        r += PLANE_DIM as usize;
     }
 }
 
@@ -1405,7 +1405,8 @@ fn check_within(
 /// `out` and the `lse` handle's rows against the attention computed on the host
 /// ([`reference_row`]) with each row's logit of `case`'s sink taken in as one more score with no
 /// value: a row that saw no key holds a zero output and its logit as its logsumexp. Each within
-/// [`SUNK_TOLERANCE`] of the host's relative to one plus its size.
+/// [`SUNK_TOLERANCE`] of the host's relative to one plus its size, a logsumexp's size taken from
+/// the logit where that is nearer, so a logit far above the scores does not widen it.
 fn check_sunk(
     client: &Client,
     out: &HostData,
@@ -1438,8 +1439,9 @@ fn check_sunk(
         let kept = (row_max - max).exp();
         let sum = row_sum * kept + (sink - max).exp();
         let (held_lse, expected_lse) = (lse.get_f32(&[i]) as f64, max + sum.ln());
+        let size = expected_lse.abs().min((expected_lse - sink).abs());
         assert!(
-            close(held_lse, expected_lse),
+            (held_lse - expected_lse).abs() <= SUNK_TOLERANCE * (1. + size),
             "lse[{i}] = {held_lse}, expected {expected_lse}"
         );
         for (c, &normalized) in row.iter().enumerate() {
@@ -2146,8 +2148,9 @@ const SUNK_LOW: Sink = Sink::Around(-1e4);
 /// A logit far above every score: it takes the whole softmax, every output zero.
 const SUNK_HIGH: Sink = Sink::Around(1e4);
 
-/// A logit among the scores, sharing the softmax with them.
-const SUNK_AMONG: Sink = Sink::Around(0.5);
+/// A logit near a full row's logsumexp, taking about half of its softmax: counted twice, or not at
+/// all, it moves both checks past their tolerance.
+const SUNK_AMONG: Sink = Sink::Around(5.);
 
 #[test]
 fn plane_attention_folds_a_valueless_logit_into_one_plane() {

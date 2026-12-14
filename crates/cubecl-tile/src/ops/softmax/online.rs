@@ -242,6 +242,8 @@ impl<E: Float> OnlineSoftmax<E> {
     /// - `sinks` is a window of one cell a slice in slice order, written before the call, in the
     ///   units of `score · scale + bias`.
     /// - It is called once, after the last [`step`](OnlineSoftmax::step).
+    /// - Planes sharing a slice pass it the same logit.
+    /// - A state handed out afterwards counts the logit, so none of it merges with another's.
     ///
     /// # Guarantees
     ///
@@ -276,6 +278,7 @@ impl<E: Float> OnlineSoftmax<E> {
     /// - It is called once, after the last [`step`](OnlineSoftmax::step).
     /// - This plane holds every cell of its slices; where planes split the dimension,
     ///   [`normalizer_with_sinks`](OnlineSoftmax::normalizer_with_sinks) is used.
+    /// - A state handed out afterwards counts the logit, so none of it merges with another's.
     ///
     /// # Guarantees
     ///

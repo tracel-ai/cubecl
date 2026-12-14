@@ -89,11 +89,6 @@ fn window_slices(window: &Memory, #[comptime] holder: ComputeScope) -> Dimension
 }
 
 #[cube]
-pub fn slices_along(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
-    comptime!(this.placement().space.shape().slices_along(dimension))
-}
-
-#[cube]
 pub fn slices_per_unit(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
     let define!(Served) = this.element();
     let every = this.slices_along(dimension);
