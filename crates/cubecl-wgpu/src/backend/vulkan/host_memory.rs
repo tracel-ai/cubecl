@@ -82,13 +82,16 @@ impl HostImporter {
         phys_device: PhysicalDevice,
         host: Option<&PhysicalDeviceExternalMemoryHostPropertiesEXT<'_>>,
     ) -> bool {
-        host.is_some_and(|host| {
-            host.min_imported_host_pointer_alignment <= HOST_MEMORY_ALIGNMENT_BYTES as u64
-        }) && imports_host_allocations(
-            instance,
-            phys_device,
-            usage_flags(MAIN_STORAGE_USAGES - DROPPED_USAGES),
-        )
+        let range_size = HOST_MEMORY_ALIGNMENT_BYTES as u64;
+        // SAFETY: the physical device is live.
+        let memory_props = unsafe { instance.get_physical_device_memory_properties(phys_device) };
+        host.is_some_and(|host| host.min_imported_host_pointer_alignment <= range_size)
+            && cache_coherent_types(&memory_props, range_size) != 0
+            && imports_host_allocations(
+                instance,
+                phys_device,
+                usage_flags(MAIN_STORAGE_USAGES - DROPPED_USAGES),
+            )
     }
 
     /// Whether the device was opened with `VK_EXT_external_memory_host`, as one a caller opened
