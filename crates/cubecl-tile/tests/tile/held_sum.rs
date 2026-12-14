@@ -399,7 +399,8 @@ fn run_mapped(stride: usize, fill: f32) -> (HostData, Vec<f32>, Vec<f32>) {
 #[test]
 fn mapped_drain_combines_the_units_partials() {
     let client: Client = cubecl::test_device().client();
-    let plane = client.properties().hardware.plane_size_max as usize;
+    // Every plane the device may run holds at least this many units.
+    let plane = client.properties().hardware.plane_size_min as usize;
     // Two steps a unit, so every unit holds a partial.
     let taps = 2 * TAP_STEP * plane;
     let leaf = Levels::leaf(&[(M, TILE_ROWS), (N, TILE_COLUMNS), (K, TAP_STEP)]);

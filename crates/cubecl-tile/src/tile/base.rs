@@ -402,18 +402,20 @@ impl Tile {
     /// - `self` is a register sum.
     /// - The sum is held whole: the leaf below it spans exactly the sum's extents.
     /// - `dest` is a memory window that replaces its cells ([`Write::Replace`](crate::kind::Write)).
+    /// - Every contracted dimension is whole to each plane and cube, above the sum and below it.
     ///
     /// # Guarantees
     ///
     /// - Each cell inside `dest`'s window holds `mapper`'s value of its sum, cast to `dest`'s
     ///   element; cells the window masks are not written.
-    /// - Where units levels below the sum deal them a contracted dimension, their partials are
-    ///   combined before `mapper` reads the sum.
+    /// - `mapper` reads each cell's whole sum, also where the units of a plane each contracted a
+    ///   part of it.
     ///
     /// # Panics
     ///
     /// - Expansion panics where `self` is no register sum, where it is not held whole, where
-    ///   `dest` is no memory window, or where `dest` adds into its cells.
+    ///   `dest` is no memory window, where `dest` adds into its cells, or where planes or cubes
+    ///   split a contracted dimension.
     pub fn drained_mapped_into<M: CellMapper>(&self, dest: &Tile, mapper: M) {
         accumulator::drained_mapped_into::<M>(self, dest, mapper)
     }

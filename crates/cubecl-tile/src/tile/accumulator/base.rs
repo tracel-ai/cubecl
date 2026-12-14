@@ -10,7 +10,6 @@ use cubecl::prelude::*;
 #[cfg(test)]
 use crate::algebra::monoid::Monoid;
 use crate::algebra::semiring::Semiring;
-use crate::algebra::unit_share::UnitShare;
 use crate::dialect::DrainOp;
 use crate::ops::matmul::instruction::{FragmentSource, Instruction, MmaShape};
 use crate::ops::matmul::instruction::{OpenedBy, ShapedInstruction};
@@ -26,7 +25,7 @@ use crate::space::partition::coverage::Coverage;
 use crate::space::partition::level::Level;
 use crate::space::partition::levels::Levels;
 use crate::space::region::Region;
-use crate::space::share::unit_share;
+use crate::space::share::SplitShare;
 use crate::space::walk::base::Walk;
 use crate::tile::accumulator::cell_mapper::CellMapper;
 use crate::tile::accumulator::drain::{DrainPass, DrainPlan};
@@ -825,20 +824,27 @@ fn store_mapped_block<A: Numeric, O: Numeric, M: CellMapper>(
     #[comptime] space: &Space,
     #[comptime] levels: Vec<Level>,
 ) {
+    let (split, own) = (dest.split_share(), dest.unit_share());
+    // A plane or cube dealt part of the contraction would store the mapper's value of its partial.
+    comptime!({
+        let split = levels.iter().fold(split, |split, level| {
+            SplitShare::new(level, space, space).under(split)
+        });
+        assert!(
+            split == SplitShare::Whole,
+            "Tile::drained_mapped_into: each holder should have its cells' whole sums, not \
+             {split:?}; combine the planes' or cubes' partials before mapping them"
+        );
+    });
     // Units dealt a contracted dimension hold partials, which the window has to say for the block
     // to combine them.
-    let own = dest.unit_share();
-    let share = comptime!(share_below(own, &levels, space));
+    let share = comptime!(
+        levels
+            .iter()
+            .fold(own, |share, level| share.dealt(level, space))
+    );
     dest.set_unit_share(share);
     block.store_mapped_window::<A, O, M>(dest, space, mapper)
-}
-
-/// What the plane's units are to the cells of a sum over `space` held as `own` says, once the
-/// `levels` below it have dealt them their work.
-fn share_below(own: UnitShare, levels: &[Level], space: &Space) -> UnitShare {
-    levels
-        .iter()
-        .fold(own, |share, level| unit_share(level, space).under(share))
 }
 
 /// Whether this accumulator's fragments cast to `Out` are fragments the device holds
@@ -1554,6 +1560,21 @@ mod tests {
     fn a_mapped_drain_refuses_a_sum_cut_into_blocks() {
         let scope = test_scope();
         let levels = Levels::leaf(&[(M, 1), (N, 4)]).walk_every(&[M]).build();
+        let sum = register_sum::expand(&scope, levels);
+
+        drain_mapped::expand::<UnmappedCellMapper>(
+            &scope,
+            &sum,
+            &window(&scope),
+            UnmappedCellMapperExpand {},
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "should have its cells' whole sums")]
+    fn a_mapped_drain_refuses_partials_split_across_planes() {
+        let scope = test_scope();
+        let levels = Levels::leaf(&[(K, 4)]).planes(&[(K, 2)]).build();
         let sum = register_sum::expand(&scope, levels);
 
         drain_mapped::expand::<UnmappedCellMapper>(
