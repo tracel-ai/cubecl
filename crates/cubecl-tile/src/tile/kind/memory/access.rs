@@ -888,7 +888,7 @@ fn descended_to(
         }),
         comptime!(this.unit_share().dealt(&step.level, space)),
         // Per level: the level's space still has the dimension the projection dropped.
-        comptime!(SplitShare::new(&step.level, &step.space, space).under(this.split_share())),
+        comptime!(this.split_share().dealt(&step.level, &step.space, space)),
     )
 }
 

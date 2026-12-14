@@ -402,7 +402,8 @@ impl Tile {
     /// - `self` is a register sum.
     /// - The sum is held whole: the leaf below it spans exactly the sum's extents.
     /// - `dest` is a memory window that replaces its cells ([`Write::Replace`](crate::kind::Write)).
-    /// - Every contracted dimension is whole to each plane and cube, above the sum and below it.
+    /// - No level above or below the sum deals a contracted dimension to planes or cubes, unless it
+    ///   states one instance along it.
     ///
     /// # Guarantees
     ///

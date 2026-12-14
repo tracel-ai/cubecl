@@ -827,9 +827,9 @@ fn store_mapped_block<A: Numeric, O: Numeric, M: CellMapper>(
     let (split, own) = (dest.split_share(), dest.unit_share());
     // A plane or cube dealt part of the contraction would store the mapper's value of its partial.
     comptime!({
-        let split = levels.iter().fold(split, |split, level| {
-            SplitShare::new(level, space, space).under(split)
-        });
+        let split = levels
+            .iter()
+            .fold(split, |split, level| split.dealt(level, space, space));
         assert!(
             split == SplitShare::Whole,
             "Tile::drained_mapped_into: each holder should have its cells' whole sums, not \
