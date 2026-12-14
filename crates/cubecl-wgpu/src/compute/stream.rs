@@ -249,10 +249,15 @@ impl WgpuStream {
 
     /// Lets wgpu destroy the buffers whose submissions finished, which is when a host import
     /// lets go of its memory.
-    pub(crate) fn release_finished(&self) {
+    ///
+    /// # Errors
+    ///
+    /// When the device is lost.
+    pub(crate) fn release_finished(&self) -> Result<(), ServerError> {
         if let Err(err) = self.device.poll(wgpu::PollType::Poll) {
             log::warn!("wgpu: poll to release finished buffers failed ({err})");
         }
+        self.poison.check()
     }
 
     /// Waits for the submitted work reading each host import the stream let go of, after which

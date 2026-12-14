@@ -279,7 +279,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
         stream.memory.cleanup(Cleanup::Periodic, failures);
-        stream.release_finished();
+        stream.release_finished()?;
         let storage = stream.memory.storage().import_host_memory(&host)?;
         let reserved = stream.memory.adopt_import(storage);
         stream
