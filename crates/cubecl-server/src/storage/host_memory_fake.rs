@@ -27,6 +27,11 @@ pub struct Driver {
     pub refuse_unpin: Cell<bool>,
     /// Whether a recorded event completed, or the error its query returns.
     pub done: Cell<Option<Result<bool, DriverError>>>,
+    pub queries: Cell<usize>,
+    /// The events created so far, each numbered by its place among them.
+    pub events: Cell<usize>,
+    /// Arrival: the event of each wait.
+    pub waited: RefCell<Vec<usize>>,
 }
 
 std::thread_local! {
@@ -43,38 +48,44 @@ pub fn driver() -> &'static Driver {
 pub struct Fake;
 
 impl EventApi for Fake {
-    type Event = ();
+    type Event = usize;
     type Stream = ();
 
     const BACKEND: &'static str = "fake";
 
-    fn event_create() -> Result<(), DriverError> {
+    fn event_create() -> Result<usize, DriverError> {
+        let event = driver().events.get();
+        driver().events.set(event + 1);
+        Ok(event)
+    }
+
+    fn event_destroy(_event: &mut usize) -> Result<(), DriverError> {
         Ok(())
     }
 
-    fn event_destroy(_event: &mut ()) -> Result<(), DriverError> {
+    fn event_record(_event: &usize, _stream: ()) -> Result<(), DriverError> {
         Ok(())
     }
 
-    fn event_record(_event: &(), _stream: ()) -> Result<(), DriverError> {
-        Ok(())
-    }
-
-    fn event_query(_event: &()) -> Result<bool, DriverError> {
+    fn event_query(_event: &usize) -> Result<bool, DriverError> {
+        driver().queries.set(driver().queries.get() + 1);
         let done = driver().done.take().unwrap_or(Ok(true));
         driver().done.set(Some(done.clone()));
         done
     }
 
-    fn event_wait(_event: &()) -> Result<(), DriverError> {
-        unreachable!("the importer should never block on an event")
+    fn event_wait(event: &usize) -> Result<(), DriverError> {
+        driver().waited.borrow_mut().push(*event);
+        let done = driver().done.take().unwrap_or(Ok(true));
+        driver().done.set(Some(done.clone().map(|_| true)));
+        done.map(|_| ())
     }
 
-    fn event_elapsed(_start: &(), _end: &()) -> Result<Duration, DriverError> {
+    fn event_elapsed(_start: &usize, _end: &usize) -> Result<Duration, DriverError> {
         unreachable!("the importer should never time events")
     }
 
-    fn stream_wait_event(_stream: (), _event: &()) -> Result<(), DriverError> {
+    fn stream_wait_event(_stream: (), _event: &usize) -> Result<(), DriverError> {
         unreachable!("the importer should never order streams")
     }
 

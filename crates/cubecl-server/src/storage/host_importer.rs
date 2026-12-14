@@ -72,6 +72,27 @@ impl<A: HostMemoryApi> HostImporter<A> {
         self.imported.get(id).map(|(ptr, _)| *ptr)
     }
 
+    /// Waits for the work queued on the stream before the last release, then lets go of every
+    /// release, which all complete by then.
+    ///
+    /// # Errors
+    ///
+    /// The driver's failure to wait, after which only the releases a query finds complete are let
+    /// go of, and one whose event the driver cannot query as a failed query lets go of it.
+    pub fn complete_releases(&mut self) -> Result<(), DriverError> {
+        let Some(last) = self.pending.back() else {
+            return Ok(());
+        };
+        if let Err(err) = last.event.sync_host() {
+            self.drop_completed();
+            return Err(err);
+        }
+        (self.pending.drain(..))
+            .flat_map(|release| release.released)
+            .for_each(Self::let_go);
+        Ok(())
+    }
+
     /// Releases the imports among `ids` behind the work queued on the stream so far.
     pub fn release_after_stream(&mut self, ids: &[StorageId]) {
         let released: Vec<_> = ids
@@ -254,6 +275,35 @@ mod tests {
     fn a_failure_poisoning_the_device_is_no_refusal() {
         let failed = refused_unless_poisoned(DriverError::poisoned("map", 1), 1);
         assert!(!matches!(failed, IoError::HostMemoryRefused { .. }));
+    }
+
+    #[test]
+    fn completing_the_releases_waits_for_the_stream_once() {
+        let (driver, mut first, _) = devices();
+        let (one, other) = (host(), host());
+        let handles = [first.import(&one).unwrap(), first.import(&other).unwrap()];
+        driver.done.set(Some(Ok(false)));
+        first.release_after_stream(&[handles[0].id]);
+        first.release_after_stream(&[handles[1].id]);
+        let (queried, last) = (driver.queries.get(), driver.events.get() - 1);
+        first.complete_releases().unwrap();
+        assert_eq!(driver.queries.get(), queried);
+        assert_eq!(*driver.waited.borrow(), [last]);
+        assert_eq!(Arc::strong_count(one.memory()), 1);
+        assert_eq!(Arc::strong_count(other.memory()), 1);
+        assert_eq!(driver.unpins.get(), 2);
+    }
+
+    #[test]
+    fn a_failed_wait_to_complete_the_releases_is_reported() {
+        let (driver, mut first, _) = devices();
+        let host = host();
+        let handle = first.import(&host).unwrap();
+        driver.done.set(Some(Ok(false)));
+        first.release_after_stream(&[handle.id]);
+        driver.done.set(Some(Err(DriverError::new("wait", 1))));
+        assert!(first.complete_releases().is_err());
+        assert_eq!(driver.unpins.get(), 0);
     }
 
     #[test]

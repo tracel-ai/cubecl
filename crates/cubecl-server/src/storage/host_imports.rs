@@ -54,6 +54,15 @@ impl<A: HostMemoryApi> HostImports<A> {
         self.importer.device_ptr(id)
     }
 
+    /// Waits for the work queued on the stream before each release, then lets go of it.
+    ///
+    /// # Errors
+    ///
+    /// When the driver fails the wait.
+    pub fn complete_releases(&mut self) -> Result<(), IoError> {
+        self.importer.complete_releases().map_err(Into::into)
+    }
+
     /// Releases the imports among `ids` behind the work queued on the stream so far, and lets go
     /// of those whose release completed.
     pub fn release_after_stream(&mut self, ids: &[StorageId]) {
