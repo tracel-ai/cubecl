@@ -264,6 +264,43 @@ impl Expression {
                 associated_type: None,
                 span,
                 ..
+            } if is_select_call(func, args) => {
+                let mut operands = Operands::new(context);
+                let cond = operands.track(context, |ctx| {
+                    into_expand(
+                        args[0]
+                            .as_const(ctx)
+                            .unwrap_or_else(|| args[0].to_tokens(ctx)),
+                    )
+                });
+                let then = operands.track(context, |ctx| expand_select_arg(&args[1], ctx));
+                let or_else = operands.track(context, |ctx| expand_select_arg(&args[2], ctx));
+                let (generics, path) = operands.track(context, |ctx| split_generics(func, ctx));
+                let args = args_with_position(
+                    args,
+                    vec![cond, then, or_else],
+                    operands.position(context, *span),
+                    false,
+                );
+                let call = quote_spanned! {*span=> #path::expand_select(#args)};
+                if let PathArguments::AngleBracketed(ref gen_args) = generics
+                    && let Some(GenericArgument::Type(ty)) = gen_args.args.first()
+                {
+                    let cube_type = prelude_type("CubeType");
+                    quote_spanned! {*span=> {
+                        let __cube_select: <#ty as #cube_type>::ExpandType = #call;
+                        __cube_select
+                    }}
+                } else {
+                    call
+                }
+            }
+            Expression::FunctionCall {
+                func,
+                args,
+                associated_type: None,
+                span,
+                ..
             } => {
                 let mut operands = Operands::new(context);
                 let arg_tokens = operands.track_args(context, args);
@@ -1140,6 +1177,37 @@ fn split_generics(path: &Expression, context: &mut Context) -> (PathArguments, T
         PathArguments::None
     };
     (generics, quote![#path])
+}
+
+fn is_select_call(func: &Expression, args: &[Expression]) -> bool {
+    let Expression::Path { path, qself: None } = func else {
+        return false;
+    };
+    args.len() == 3
+        && path.segments.last().is_some_and(|s| s.ident == "select")
+        && (path.segments.len() == 1
+            || path.segments.iter().rev().nth(1).is_some_and(|s| {
+                matches!(
+                    s.ident.to_string().as_str(),
+                    "prelude" | "frontend" | "operation" | "branch"
+                )
+            }))
+}
+
+/// Expands a `select` branch into its `ExpandType`, converting literals via `NativeExpand::from_lit`
+/// so unsuffixed literals unify directly against the other branch.
+fn expand_select_arg(expr: &Expression, context: &mut Context) -> TokenStream {
+    match expr {
+        Expression::Literal { .. } => expr.to_tokens(context),
+        Expression::Tuple { elements, .. } => {
+            let elements = elements.iter().map(|it| expand_select_arg(it, context));
+            quote![(#(#elements,)*)]
+        }
+        _ => into_expand(
+            expr.as_const(context)
+                .unwrap_or_else(|| expr.to_tokens(context)),
+        ),
+    }
 }
 
 fn map_args(args: &[Expression], context: &mut Context) -> Vec<TokenStream> {
