@@ -679,11 +679,16 @@ pub fn batch_matrix(
 ) -> ProjectedMatrix {
     let bound = extent(this);
     let load = this.vector_tile(space);
+    // The window has one extent per buffer axis, which is one per dimension only under a direct
+    // mapping.
+    let window_sizes_dimensions = comptime!(
+        this.projection().is_direct() && this.projection().composition() == Composition::Disjoint
+    );
     ProjectedMatrix::new(
         TileMatrix::batch(
             &bound,
             space,
-            comptime!(this.projection().composition()),
+            window_sizes_dimensions,
             comptime!(&load),
             dimensions,
             i,

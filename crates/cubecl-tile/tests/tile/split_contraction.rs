@@ -38,6 +38,7 @@ const N: Dimension = Dimension(1);
 // `K` as two dimensions: `KB` counts the splits (one per cube), `KI` walks inside one.
 const KB: Dimension = Dimension(2);
 const KI: Dimension = Dimension(3);
+const B: Dimension = Dimension(4);
 
 /// The leaf's register block, held fixed across every kernel here.
 const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
@@ -1019,6 +1020,95 @@ fn a_copy_into_a_summing_output_adds() {
                 values[r * cols + c] + seed,
                 "at ({r}, {c}): the copy replaced the seed instead of adding to it"
             );
+        }
+    }
+}
+
+/// An output whose buffer interleaves a batch dimension into its rows has one axis fewer than the
+/// tile has dimensions, so the batch extents are the tile's, not the buffer's.
+#[test]
+fn a_batched_product_into_rows_interleaving_a_batch_dimension() {
+    let (splits, batch, m, n, k) = (2usize, 3usize, 4usize, 4usize, 4usize);
+    let client = cubecl::test_device().client();
+    let dtype = f32::elem_type_native();
+
+    let a: Vec<f32> = (0..splits * batch * m * k)
+        .map(|i| (i % 7) as f32 - 3.0)
+        .collect();
+    let b: Vec<f32> = (0..splits * batch * k * n)
+        .map(|i| (i % 5) as f32 - 2.0)
+        .collect();
+    let (a_handle, _) = TestInput::builder(client.clone(), shape![splits, batch, m, k])
+        .dtype(dtype)
+        .custom(a.clone())
+        .generate_with_f32_host_data();
+    let (b_handle, _) = TestInput::builder(client.clone(), shape![splits, batch, k, n])
+        .dtype(dtype)
+        .custom(b.clone())
+        .generate_with_f32_host_data();
+    let out = TestInput::builder(client.clone(), shape![batch, m * splits, n])
+        .dtype(dtype)
+        .zeros()
+        .generate_without_host_data();
+
+    let space = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(KB, splits), (B, batch), (M, m), (N, n), (KI, k)]),
+            Levels::leaf(&[(M, 1)]).cubes(&[M]).build(),
+        ),
+        Form::Static,
+    );
+
+    split_partials::launch(
+        &client,
+        space.cube_count(),
+        space.cube_dim(),
+        TileTensorLaunch::new(
+            a_handle.binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::direct(&[KB, B, M, KI]),
+        ),
+        TileTensorLaunch::new(
+            b_handle.binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::direct(&[KB, B, KI, N]),
+        ),
+        TileTensorLaunch::new(
+            out.clone().binding().into_tensor_arg(),
+            dtype,
+            1,
+            TileSpec::new(Projection::new(
+                &[KB, B, M, N],
+                &[
+                    PhysicalAxisMap::of(B),
+                    PhysicalAxisMap::disjoint(&[(M, splits), (KB, 1)]),
+                    PhysicalAxisMap::of(N),
+                ],
+            )),
+        ),
+        space.partitioning_arg(),
+        space.partitioning().level(0),
+    );
+
+    let got = HostData::from_tensor_handle(&client, out, HostDataType::F32);
+    for split in 0..splits {
+        for image in 0..batch {
+            for row in 0..m {
+                for col in 0..n {
+                    let matrix = split * batch + image;
+                    let want: f32 = (0..k)
+                        .map(|p| a[(matrix * m + row) * k + p] * b[(matrix * k + p) * n + col])
+                        .sum();
+                    let have = got.get_f32(&[image, row * splits + split, col]);
+                    assert!(
+                        (have - want).abs() < 1e-3,
+                        "split {split}, image {image} at ({row}, {col}): got {have}, want {want}"
+                    );
+                }
+            }
         }
     }
 }
