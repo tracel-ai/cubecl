@@ -37,7 +37,7 @@ use cubecl_server::{
     logging::ServerLogger,
     memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
     server::Server,
-    storage::{HostRange, ManagedResource, StorageAllocator},
+    storage::{HostImport, ManagedResource, StorageAllocator},
     stream::{ExecuteScope, MultiStream, ScopedWriter, StreamCapture},
     timestamp_profiler::TimestampProfiler,
 };
@@ -541,7 +541,7 @@ impl Server for MetalServer {
 
     fn import_host_memory(
         &mut self,
-        host: HostRange,
+        host: HostImport,
         stream_id: StreamId,
     ) -> Result<Handle, ServerError> {
         Ok(self
@@ -839,7 +839,9 @@ impl Server for MetalServer {
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         DeferredLaunches::resolve_pending(self);
-        self.command_no_inputs(stream_id)?.memory_cleanup()
+        let mut command = self.command_no_inputs(stream_id)?;
+        command.memory_cleanup()?;
+        command.stream().complete_import_releases()
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
