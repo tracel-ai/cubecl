@@ -15,7 +15,9 @@
 
 use super::FailureId;
 use crate::id::KernelId;
-use crate::memory_management::{ManagedMemoryBinding, ManagedMemoryId, WeakMemoryBinding};
+use crate::memory_management::{
+    ManagedMemoryBinding, ManagedMemoryHandle, ManagedMemoryId, WeakMemoryBinding,
+};
 use crate::server::{IoError, ServerError};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -173,6 +175,17 @@ impl ErrorGraph {
     /// reports that error.
     pub fn fail_unallocated(&mut self, memory: &ManagedMemoryBinding, error: ServerError) {
         self.recorder.fail_unallocated(memory, error);
+    }
+
+    /// [`fail_unallocated`](Self::fail_unallocated) for the memory `handle` names, handing
+    /// `error` back for the caller to report.
+    pub fn fail_handle_unallocated(
+        &mut self,
+        handle: &ManagedMemoryHandle,
+        error: ServerError,
+    ) -> ServerError {
+        self.fail_unallocated(&handle.to_binding(), error.clone());
+        error
     }
 
     /// The failure recorded for `memory` by [`fail_unallocated`](Self::fail_unallocated), if any.

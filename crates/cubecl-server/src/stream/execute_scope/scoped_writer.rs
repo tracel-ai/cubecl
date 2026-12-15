@@ -1,5 +1,6 @@
 use super::ExecuteScope;
-use crate::server::{BufferBinding, ServerError};
+use crate::memory_management::ManagedMemoryHandle;
+use crate::server::{BufferBinding, KernelArguments, ServerError};
 use crate::stream::{StreamCapture, TainterLender};
 use alloc::vec::Vec;
 use cubecl_environment::stream::StreamId;
@@ -71,6 +72,27 @@ pub trait ScopedWriter: Sized {
             return ExecuteScope::refuse(self, stream, written, &error);
         }
         let _ = ExecuteScope::over(self, stream, written).execute(|_| Err::<(), _>(error));
+    }
+
+    /// [`fail_writing`](Self::fail_writing) the outputs `bindings` declares: a launch on `stream`
+    /// whose kernel never loaded, which has no compiled IO, so the caller's declared IO decides.
+    /// Only the declared outputs carry the failure, never the buffers the kernel was only going
+    /// to read, which would refuse every later launch sharing them, an autotune sweep above all.
+    fn fail_outputs(&mut self, stream: StreamId, bindings: &KernelArguments, error: ServerError) {
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(None).cloned());
+        self.fail_writing(stream, written, error);
+    }
+
+    /// Record `error` as the reason the memory `handle` names was never allocated, so a read of
+    /// it reports that error, and hand it back for the caller to report.
+    fn fail_unallocated(
+        &mut self,
+        handle: &ManagedMemoryHandle,
+        error: ServerError,
+    ) -> ServerError {
+        let (_, failures, _) = self.write_streams().lend_tainter().parts_mut();
+        failures.fail_handle_unallocated(handle, error)
     }
 }
 

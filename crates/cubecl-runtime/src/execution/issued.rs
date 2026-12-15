@@ -64,7 +64,7 @@ impl IssuedLaunch {
     }
 
     /// Whether the launch running on this thread carries a recorder, without cloning it.
-    pub fn is_recorded() -> Option<bool> {
+    pub(crate) fn is_recorded() -> Option<bool> {
         running::is_recorded()
     }
 }

@@ -133,6 +133,12 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
         self.scheduler.execute(&mut self.tainter, stream_ids);
     }
 
+    /// Run every stream's queued tasks, then flush each stream with the backend, so the memory
+    /// those tasks were the last to use can be freed.
+    pub fn flush_all(&mut self) {
+        self.scheduler.flush_all(&mut self.tainter);
+    }
+
     /// Fails when the bytes `handles` name carry a failure: a read of them would hand back
     /// whatever was in memory before the work that failed to write them.
     ///
