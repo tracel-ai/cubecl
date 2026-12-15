@@ -217,6 +217,10 @@ pub trait DeviceHandleSpec: Sized + Clone {
     /// If a runner thread for this `device_id` does not exist, it will be spawned.
     fn new<S: DeviceService>(device_id: DeviceId) -> Self;
 
+    /// Returns a transport for an already-initialized service on `device_id`, or `None` when none
+    /// is registered. Never initializes `S` or spawns a runner.
+    fn try_get<S: DeviceService>(device_id: DeviceId) -> Option<Self>;
+
     /// Retrieves the device ID for this handle.
     fn device_id(&self) -> DeviceId;
 

@@ -97,6 +97,23 @@ fn test_a_service_failing_to_start_leaves_the_other_services_of_its_device_servi
     assert_eq!(context.submit_blocking(|state| state.counter).unwrap(), 0);
 }
 
+#[test]
+fn test_try_get_returns_none_before_registration_and_some_after() {
+    let unused = next_test_device_id();
+    assert!(DeviceHandle::<UnavailableService>::try_get(unused).is_none());
+
+    let context = DeviceFixture::new(
+        DeviceHandle::<TestDeviceState<1>>::new,
+        DeviceHandle::<TestDeviceState<1>>::shutdown,
+    );
+    // Touch the service so lazy transports initialize it.
+    assert_eq!(context.submit_blocking(|state| state.counter).unwrap(), 0);
+
+    let existing = DeviceHandle::<TestDeviceState<1>>::try_get(context.device_id())
+        .expect("try_get should find an initialized service");
+    assert_eq!(existing.submit_blocking(|state| state.counter).unwrap(), 0);
+}
+
 #[derive(Debug, Clone, Default, new)]
 /// Type is only to create different type ids. Device ids come from the test fixture,
 /// so this only exists to keep the [`Device`] implementation below compiling.

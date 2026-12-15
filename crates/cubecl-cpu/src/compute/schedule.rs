@@ -150,6 +150,6 @@ impl TaskEnqueuer for CpuTaskEnqueuer {
         // For the whole prepare → record window: planning runs must prime this
         // stream's own pools, and recording must keep tasks isolated to this
         // stream without interleaving.
-        stream.is_capturing()
+        stream.status().capturing
     }
 }

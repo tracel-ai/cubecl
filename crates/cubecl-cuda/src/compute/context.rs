@@ -98,6 +98,11 @@ impl CudaContext {
         unsafe { cudarc::driver::result::ctx::set_current(self.retained.context()) }
     }
 
+    /// Whether `id` is already loaded on the device under the active environment.
+    pub fn is_kernel_loaded(&self, id: &ArtifactId<()>) -> bool {
+        self.kernels.is_loaded(id)
+    }
+
     /// Loads `kernel`, whose id is `id`, on the device, compiling it first
     /// when no store holds it. A kernel already loaded costs a map lookup.
     pub fn load_kernel(

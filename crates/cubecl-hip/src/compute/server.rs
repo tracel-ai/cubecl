@@ -30,6 +30,7 @@ use cubecl_environment::stream::StreamId;
 use cubecl_hip_sys::hipStream_t;
 use cubecl_server::command::{CollectiveServer, Collectives, PeerLaunch, Refused};
 use cubecl_server::compiler::ArtifactId;
+use cubecl_server::deferral::{DeferredLaunches, DeferredRunner};
 use cubecl_server::device::AmdDevice;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig},
@@ -60,6 +61,8 @@ pub struct HipServer {
     collectives: Collectives<Hip, crate::compute::events::Hip>,
     /// The graphs this server has captured — see [`Captures`].
     graphs: Captures,
+    /// Launches waiting for deferred batch compilation and parked reads or syncs.
+    deferred: DeferredLaunches,
 }
 
 impl Drop for HipServer {
@@ -132,12 +135,7 @@ impl Server for HipServer {
         // Taken before the handle moves into the pool, for a failure to land on: a binding,
         // which no `can_mut` counts, rather than a clone of the handle.
         let binding = memory.to_binding();
-        let result = match self.command_no_inputs(stream_id) {
-            Ok(mut command) => command
-                .initialize_memory(memory, size)
-                .map_err(ServerError::from),
-            Err(error) => Err(error),
-        };
+        let result = self.try_initialize_memory(memory, size, stream_id);
         // No stream to allocate on, or no memory to allocate: the buffer carries the
         // error instead.
         if let Err(error) = &result {
@@ -151,19 +149,7 @@ impl Server for HipServer {
         descriptors: Vec<CopyDescriptor>,
         stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
-        // The bytes are only as good as the work that wrote them.
-        if let Err(err) = self
-            .streams
-            .ensure_written(descriptors.iter().map(|d| &d.handle))
-        {
-            return Box::pin(async move { Err(err) });
-        }
-
-        let mut command = match self.command(stream_id, descriptors.iter().map(|d| &d.handle)) {
-            Ok(command) => command,
-            Err(err) => return Box::pin(async move { Err(err) }),
-        };
-        Box::pin(command.read_async(descriptors))
+        DeferredLaunches::read(self, descriptors, stream_id)
     }
 
     fn write(&mut self, descriptors: Vec<(CopyDescriptor, Bytes)>, stream_id: StreamId) {
@@ -181,6 +167,7 @@ impl Server for HipServer {
         // and the failure of one copy says nothing about the next, which may
         // name a different buffer on a different stream.
         for (descriptor, data) in descriptors {
+            DeferredLaunches::resolve_for_write(self, &descriptor.handle);
             let mut written = self.write_set();
             written.push(descriptor.handle.clone());
             ExecuteScope::over(self, stream_id, written).execute(|server| {
@@ -198,102 +185,18 @@ impl Server for HipServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
-        if launch_mode == LaunchMode::Queue {
-            self.ctx.queue_kernel(kernel);
-            return;
-        }
         let id = ArtifactId {
             kernel: kernel.id(),
             variant: (),
         };
-        let Some(loaded) = self.load_or_fail(kernel, &id, &bindings, stream_id, launch_mode) else {
-            return;
-        };
-        // A discarded launch stops right here, after compilation and before anything
-        // that touches a buffer: resolving resources, uploading metadata or
-        // reading a dynamic cube count would materialize memory the run
-        // exists to leave unmapped.
-        // A planning run's launch builds what the launch path allocates — its
-        // metadata buffer, the staging that uploads it — and stops before the
-        // dispatch, so the recorded run allocates none of it.
-        if launch_mode == LaunchMode::Resolve {
-            // A failure here is the recorded run's to report: it repeats this
-            // launch and needs what failed to build.
-            let _ = self.launch_checked(
-                id.kernel,
-                &loaded,
-                (1, 1, 1),
-                bindings,
-                stream_id,
-                launch_mode,
-            );
-            return;
-        }
-        if launch_mode.discards_launch() {
-            return;
-        }
-        let kernel_id = id.kernel;
-        let io = loaded.io.as_deref();
-        // What the launch does with memory of other devices, settled with
-        // their owners however the launch ends.
-        let peers = PeerLaunch::new(&bindings, io);
-
-        // The count resolves before the scope opens, because entering the
-        // scope replaces whatever claim the outputs carry — and a count that
-        // resolves to zero enqueues nothing, so those claims must be left
-        // exactly as they were, which no exit can restore once entry took
-        // them.
-        let count = match self.resolve_cube_count(count, stream_id) {
-            Ok(count) => count,
-            Err(err) => {
-                // The launch cannot run, so its outputs take the failure
-                // exactly as a failed launch's would: a tainted or unreadable
-                // count buffer travels to everything downstream of it.
-                let mut written = self.write_set();
-                written.extend(bindings.buffers_written(io).cloned());
-                peers.failed(&err);
-                self.fail_writing(stream_id, written, err);
-                return;
+        match launch_mode {
+            LaunchMode::Queue => self.ctx.queue_kernel(kernel),
+            LaunchMode::Execute => {
+                DeferredLaunches::launch(self, kernel, id, count, bindings, stream_id)
             }
-        };
-        // Zero threads: the driver rejects a zero grid dim, and a launch of
-        // zero threads writes nothing — no scope opens, so a claim an earlier
-        // failure holds on the outputs stays exactly where it was.
-        if count.0 == 0 || count.1 == 0 || count.2 == 0 {
-            return;
-        }
-
-        // The scope claims what the launch writes until the body proves the
-        // work enqueued, so a failure — or a panic — anywhere in it leaves a
-        // read of those buffers failing on the error rather than copying
-        // bytes nothing wrote. An input that already carries a failure skips
-        // the launch instead, and the scope settles that too.
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(io).cloned());
-        let Some(written) = peers.refuse_forbidden_writes(self, stream_id, &bindings, io, written)
-        else {
-            return;
-        };
-        // A peer input that carries a failure stops the launch as a failed
-        // input of this device would: nothing runs on its stale bytes.
-        if let Some(error) = peers.input_failure() {
-            peers.failed(&error);
-            self.fail_writing(stream_id, written, error);
-            return;
-        }
-        let outcome = ExecuteScope::launching(
-            self,
-            kernel_id.clone(),
-            stream_id,
-            bindings.buffers_read(io),
-            written,
-        )
-        .execute(|server| {
-            server.launch_checked(kernel_id, &loaded, count, bindings, stream_id, launch_mode)
-        });
-        match outcome {
-            ScopedOutcome::Executed(()) => peers.enqueued(),
-            ScopedOutcome::Failed(error) | ScopedOutcome::Skipped(error) => peers.failed(&error),
+            LaunchMode::Compile | LaunchMode::Resolve => {
+                self.launch_discarded(kernel.as_ref(), &id, bindings, stream_id, launch_mode)
+            }
         }
     }
 
@@ -302,6 +205,7 @@ impl Server for HipServer {
         handles: Vec<BufferBinding>,
         _stream_id: StreamId,
     ) -> Result<(), ServerError> {
+        DeferredLaunches::resolve_pending(self);
         self.streams.ensure_written(handles.iter())
     }
 
@@ -310,6 +214,7 @@ impl Server for HipServer {
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        DeferredLaunches::resolve_pending(self);
         // A flush reports nothing: a failure lives on the buffers the work
         // left unwritten, and a read of one of them is what surfaces it.
         let mut command = self.command_no_inputs(stream_id)?;
@@ -320,31 +225,37 @@ impl Server for HipServer {
     }
 
     fn graph_prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        DeferredLaunches::resolve_pending(self);
         let mut command = self.command_no_inputs(stream_id)?;
         Window::on(&mut command).prepare(stream_id)
     }
 
     fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        DeferredLaunches::resolve_pending(self);
         let mut command = self.command_no_inputs(stream_id)?;
         Window::on(&mut command).prepare_retry(stream_id)
     }
 
     fn graph_end_run(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        DeferredLaunches::resolve_pending(self);
         let mut command = self.command_no_inputs(stream_id)?;
         Window::on(&mut command).end_run(stream_id)
     }
 
     fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        DeferredLaunches::resolve_pending(self);
         let mut command = self.command_no_inputs(stream_id)?;
         Window::on(&mut command).start_run(stream_id)
     }
 
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        DeferredLaunches::resolve_pending(self);
         let mut command = self.command_no_inputs(stream_id)?;
         Window::on(&mut command).begin()
     }
 
     fn end_capture(&mut self, stream_id: StreamId) -> Result<GraphId, ServerError> {
+        DeferredLaunches::resolve_pending(self);
         let id = GraphId::new();
         let instantiated = {
             let mut command = self.command_no_inputs(stream_id)?;
@@ -367,6 +278,7 @@ impl Server for HipServer {
     }
 
     fn replay(&mut self, graph: GraphId, stream_id: StreamId) -> Result<(), ServerError> {
+        DeferredLaunches::resolve_pending(self);
         // A replay writes the buffers its recorded launches were given, so it
         // takes the same scope over that write set and settles it: a failed
         // enqueue leaves them carrying the failure, and the next replay that
@@ -390,6 +302,7 @@ impl Server for HipServer {
         if !self.graphs.contains(graph) {
             return;
         }
+        DeferredLaunches::resolve_pending(self);
         // What this graph's replays write, taken before the graph goes: if the
         // wait below fails, these are the buffers a replay may not have
         // finished writing, and the failure belongs to them.
@@ -399,7 +312,7 @@ impl Server for HipServer {
         // Wait for in-flight replays before dropping the executable: `replay`
         // returns at enqueue time, so one may still be running against it. A
         // failed wait means no replay is still running, so destroying is safe.
-        let synced = cubecl_environment::future::block_on(self.sync(Vec::new(), stream_id));
+        let synced = cubecl_environment::future::block_on(self.sync_now(Vec::new(), stream_id));
         let stream = self.streams.get_mut(&stream_id);
         self.graphs.destroy(graph, stream);
         if let Err(err) = synced {
@@ -421,19 +334,11 @@ impl Server for HipServer {
         handles: Vec<BufferBinding>,
         stream_id: StreamId,
     ) -> DynFut<Result<(), ServerError>> {
-        // The claim check a read would have made, without the read; claims
-        // are set at enqueue time, so they are already in place. A fault the
-        // barrier itself reveals comes back through the fence below.
-        if let Err(err) = self.streams.ensure_written(handles.iter()) {
-            return Box::pin(async move { Err(err) });
-        }
-        match self.command_no_inputs(stream_id) {
-            Ok(mut command) => command.sync(),
-            Err(err) => Box::pin(async move { Err(err) }),
-        }
+        DeferredLaunches::sync(self, handles, stream_id)
     }
 
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
+        DeferredLaunches::resolve_pending(self);
         // No drain: the window opens where the stream already is, and the
         // device stamps it there. See [`EventProfiler`].
         let sys = self.profiled_stream(stream_id, "start_profile")?;
@@ -444,6 +349,7 @@ impl Server for HipServer {
         &mut self,
         stream_id: StreamId,
     ) -> Result<ProfilingToken, ServerError> {
+        DeferredLaunches::resolve_pending(self);
         // Stamped by the launch itself, right before `hipModuleLaunchKernel`
         // (`HipContext::execute_task`).
         let sys = self.profiled_stream(stream_id, "start_profile_at_launch")?;
@@ -455,6 +361,7 @@ impl Server for HipServer {
         stream_id: StreamId,
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
+        DeferredLaunches::resolve_pending(self);
         let sys = match self.profiled_stream(stream_id, "end_profile") {
             Ok(sys) => sys,
             Err(err) => {
@@ -475,6 +382,7 @@ impl Server for HipServer {
     }
 
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
+        DeferredLaunches::resolve_pending(self);
         // A stream that cannot be created has no memory to report.
         self.streams.get_mut(&stream_id)?;
         // The stream exists, so resolving it creates nothing and cannot fail.
@@ -488,6 +396,7 @@ impl Server for HipServer {
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        DeferredLaunches::resolve_pending(self);
         self.command_no_inputs(stream_id)?.memory_cleanup()
     }
 
@@ -614,6 +523,7 @@ impl ServerCommunication for HipServer {
     }
 
     fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {
+        DeferredLaunches::resolve_pending(self);
         let Some(stream) = written.first().map(|binding| binding.stream) else {
             return;
         };
@@ -689,6 +599,70 @@ impl CollectiveServer for HipServer {
     fn connect_element(&self) -> &GpuResource {
         &self.ctx.connect_element
     }
+
+    fn resolve_pending(&mut self) {
+        DeferredLaunches::resolve_pending(self);
+    }
+}
+
+impl DeferredRunner for HipServer {
+    type Variant = ();
+
+    fn deferred_launches(&self) -> &DeferredLaunches {
+        &self.deferred
+    }
+
+    fn deferred_launches_mut(&mut self) -> &mut DeferredLaunches {
+        &mut self.deferred
+    }
+
+    fn can_defer(&self, stream_id: StreamId) -> bool {
+        !self.utilities.captures.any_recording()
+            && !self
+                .streams
+                .get(&stream_id)
+                .is_some_and(|stream| stream.capturing.is_active())
+            && self.ctx.profiler.is_empty()
+    }
+
+    fn is_kernel_loaded(&self, id: &ArtifactId<()>) -> bool {
+        self.ctx.is_kernel_loaded(id)
+    }
+
+    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, _variant: ()) {
+        self.ctx.queue_kernel(kernel);
+    }
+
+    fn compile_queued(&mut self) {
+        self.ctx.compile_queued(self.streams.logger());
+    }
+
+    fn run_launch(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: ArtifactId<()>,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        HipServer::run_launch(self, kernel, id, count, bindings, stream_id);
+    }
+
+    fn run_read(
+        &mut self,
+        descriptors: Vec<CopyDescriptor>,
+        stream_id: StreamId,
+    ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+        self.read_now(descriptors, stream_id)
+    }
+
+    fn run_sync(
+        &mut self,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> DynFut<Result<(), ServerError>> {
+        self.sync_now(handles, stream_id)
+    }
 }
 
 impl ScopedWriter for HipServer {
@@ -742,6 +716,185 @@ impl HipServer {
             utilities: Arc::new(utilities),
             collectives: Collectives::new(device_id),
             graphs: Captures::default(),
+            deferred: DeferredLaunches::new(device_id, "HIP"),
+        }
+    }
+
+    fn try_initialize_memory(
+        &mut self,
+        memory: ManagedMemoryHandle,
+        size: u64,
+        stream_id: StreamId,
+    ) -> Result<(), ServerError> {
+        let attempt = self
+            .command_no_inputs(stream_id)?
+            .initialize_memory(memory, size);
+        match attempt {
+            Ok(()) => Ok(()),
+            Err((memory, err))
+                if err.may_succeed_after_reclaim() && DeferredLaunches::has_pending(self) =>
+            {
+                DeferredLaunches::resolve_pending(self);
+                self.command_no_inputs(stream_id)?
+                    .initialize_memory(memory, size)
+                    .map_err(|(_, err)| ServerError::from(err))
+            }
+            Err((_, err)) => Err(ServerError::from(err)),
+        }
+    }
+
+    fn read_now(
+        &mut self,
+        descriptors: Vec<CopyDescriptor>,
+        stream_id: StreamId,
+    ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
+        // The bytes are only as good as the work that wrote them.
+        if let Err(err) = self
+            .streams
+            .ensure_written(descriptors.iter().map(|d| &d.handle))
+        {
+            return Box::pin(async move { Err(err) });
+        }
+
+        let mut command = match self.command(stream_id, descriptors.iter().map(|d| &d.handle)) {
+            Ok(command) => command,
+            Err(err) => return Box::pin(async move { Err(err) }),
+        };
+        Box::pin(command.read_async(descriptors))
+    }
+
+    fn sync_now(
+        &mut self,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> DynFut<Result<(), ServerError>> {
+        // The claim check a read would have made, without the read; claims
+        // are set at enqueue time, so they are already in place. A fault the
+        // barrier itself reveals comes back through the fence below.
+        if let Err(err) = self.streams.ensure_written(handles.iter()) {
+            return Box::pin(async move { Err(err) });
+        }
+        match self.command_no_inputs(stream_id) {
+            Ok(mut command) => command.sync(),
+            Err(err) => Box::pin(async move { Err(err) }),
+        }
+    }
+
+    fn launch_discarded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<()>,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) {
+        DeferredLaunches::resolve_pending(self);
+        let Some(loaded) = self.load_or_fail(kernel, id, &bindings, stream_id, launch_mode) else {
+            return;
+        };
+        // A discarded launch stops right here, after compilation and before anything
+        // that touches a buffer: resolving resources, uploading metadata or
+        // reading a dynamic cube count would materialize memory the run
+        // exists to leave unmapped.
+        // A planning run's launch builds what the launch path allocates — its
+        // metadata buffer, the staging that uploads it — and stops before the
+        // dispatch, so the recorded run allocates none of it.
+        if launch_mode == LaunchMode::Resolve {
+            // A failure here is the recorded run's to report: it repeats this
+            // launch and needs what failed to build.
+            drop(self.launch_checked(
+                id.kernel.clone(),
+                &loaded,
+                (1, 1, 1),
+                bindings,
+                stream_id,
+                launch_mode,
+            ));
+        }
+    }
+
+    fn run_launch(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: ArtifactId<()>,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        let Some(loaded) =
+            self.load_or_fail(kernel, &id, &bindings, stream_id, LaunchMode::Execute)
+        else {
+            return;
+        };
+        let kernel_id = id.kernel;
+        let io = loaded.io.as_deref();
+        // What the launch does with memory of other devices, settled with
+        // their owners however the launch ends.
+        let peers = PeerLaunch::new(&bindings, io);
+
+        // The count resolves before the scope opens, because entering the
+        // scope replaces whatever claim the outputs carry — and a count that
+        // resolves to zero enqueues nothing, so those claims must be left
+        // exactly as they were, which no exit can restore once entry took
+        // them.
+        let count = match self.resolve_cube_count(count, stream_id) {
+            Ok(count) => count,
+            Err(err) => {
+                // The launch cannot run, so its outputs take the failure
+                // exactly as a failed launch's would: a tainted or unreadable
+                // count buffer travels to everything downstream of it.
+                let mut written = self.write_set();
+                written.extend(bindings.buffers_written(io).cloned());
+                peers.failed(&err);
+                self.fail_writing(stream_id, written, err);
+                return;
+            }
+        };
+        // Zero threads: the driver rejects a zero grid dim, and a launch of
+        // zero threads writes nothing — no scope opens, so a claim an earlier
+        // failure holds on the outputs stays exactly where it was.
+        if count.0 == 0 || count.1 == 0 || count.2 == 0 {
+            return;
+        }
+
+        // The scope claims what the launch writes until the body proves the
+        // work enqueued, so a failure — or a panic — anywhere in it leaves a
+        // read of those buffers failing on the error rather than copying
+        // bytes nothing wrote. An input that already carries a failure skips
+        // the launch instead, and the scope settles that too.
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(io).cloned());
+        let Some(written) = peers.refuse_forbidden_writes(self, stream_id, &bindings, io, written)
+        else {
+            return;
+        };
+        // A peer input that carries a failure stops the launch as a failed
+        // input of this device would: nothing runs on its stale bytes.
+        if let Some(error) = peers.input_failure() {
+            peers.failed(&error);
+            self.fail_writing(stream_id, written, error);
+            return;
+        }
+        let outcome = ExecuteScope::launching(
+            self,
+            kernel_id.clone(),
+            stream_id,
+            bindings.buffers_read(io),
+            written,
+        )
+        .execute(|server| {
+            server.launch_checked(
+                kernel_id,
+                &loaded,
+                count,
+                bindings,
+                stream_id,
+                LaunchMode::Execute,
+            )
+        });
+        match outcome {
+            ScopedOutcome::Executed(()) => peers.enqueued(),
+            ScopedOutcome::Failed(error) | ScopedOutcome::Skipped(error) => peers.failed(&error),
         }
     }
 
@@ -775,13 +928,13 @@ impl HipServer {
     /// reads of memory the run deliberately left alone.
     fn load_or_fail(
         &mut self,
-        kernel: Box<dyn CubeKernel>,
+        kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
         bindings: &KernelArguments,
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) -> Option<HipCompiledKernel> {
-        let err = match self.ctx.load_kernel(&*kernel, id, self.streams.logger()) {
+        let err = match self.ctx.load_kernel(kernel, id, self.streams.logger()) {
             Ok(loaded) => return Some(loaded),
             Err(err) => err,
         };
@@ -955,6 +1108,7 @@ impl ServerStorage for HipServer {
         binding: BufferBinding,
         stream_id: StreamId,
     ) -> Result<ManagedResource<GpuResource>, ServerError> {
+        DeferredLaunches::resolve_pending(self);
         // The same claim check a read makes: a buffer a failed launch never
         // filled reports the failure rather than handing back a pointer to
         // whatever was there before.

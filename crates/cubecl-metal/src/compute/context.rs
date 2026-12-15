@@ -29,6 +29,11 @@ impl MetalContext {
         }
     }
 
+    /// Whether `id` is already loaded on the device under the active environment.
+    pub fn is_loaded(&self, id: &ArtifactId<()>) -> bool {
+        self.kernels.is_loaded(id)
+    }
+
     /// The pipeline for `kernel`, whose id is `id`, compiling it first when
     /// no store holds it.
     pub fn load(

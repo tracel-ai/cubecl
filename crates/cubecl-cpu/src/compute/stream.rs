@@ -36,6 +36,17 @@ use cubecl_server::{
 };
 use std::sync::Arc;
 
+/// Capture and profiling flags of a [`CpuStream`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuStreamStatus {
+    /// Whether a capture is prepared or recording on this pooled stream.
+    pub capturing: bool,
+    /// Whether this pooled stream is actively recording a graph.
+    pub recording: bool,
+    /// Whether any profiling window is currently open on this stream.
+    pub profiling: bool,
+}
+
 pub struct CpuStream {
     pub(crate) memory_management: MemoryManagement<BytesStorage>,
     /// Dedicated pool for per-launch shared memory.
@@ -157,14 +168,13 @@ impl CpuStream {
         }
     }
 
-    /// Whether a capture is prepared or recording on this pooled stream.
-    pub fn is_capturing(&self) -> bool {
-        self.capturing.is_active()
-    }
-
-    /// Whether this pooled stream is actively recording a graph.
-    pub fn is_recording(&self) -> bool {
-        self.capturing.is_recording()
+    /// Capture and profiling status of this pooled stream.
+    pub fn status(&self) -> CpuStreamStatus {
+        CpuStreamStatus {
+            capturing: self.capturing.is_active(),
+            recording: self.capturing.is_recording(),
+            profiling: !self.timestamps.is_empty(),
+        }
     }
 
     /// Capture state of this pooled stream.

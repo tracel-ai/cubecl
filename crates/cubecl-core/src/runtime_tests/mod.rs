@@ -35,6 +35,7 @@ pub mod host_memory;
 pub mod index;
 pub mod iter;
 pub mod launch;
+pub mod lazy_compile;
 pub mod metadata;
 pub mod minifloat;
 pub mod native_array;

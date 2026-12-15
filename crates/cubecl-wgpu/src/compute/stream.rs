@@ -531,11 +531,20 @@ impl WgpuStream {
         timing
     }
 
+    /// Whether any profiling window is currently open on this stream.
+    pub fn is_profiling(&self) -> bool {
+        match &self.timings {
+            Timings::Unclaimed { .. } => false,
+            Timings::Device(profiler) => !profiler.state().is_empty,
+            Timings::System(profiler) => !profiler.is_empty(),
+        }
+    }
+
     pub fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
         self.claim_timings();
         match &self.timings {
             Timings::System(_) => cubecl_environment::future::block_on(self.sync(stream_id))?,
-            Timings::Device(query) if query.sampling().drains_before_window() => {
+            Timings::Device(query) if query.state().sampling.drains_before_window() => {
                 self.flush(stream_id)?;
                 // Waits like system timing's sync, for the reason `drains_before_window` gives:
                 // work still running when the window's first pass starts is timed as its own.
@@ -628,7 +637,7 @@ impl WgpuStream {
                 match result {
                     Ok(_) => {
                         let map_buffer = readback.map(|readback| {
-                            if timing.sampling().resolves_after_completion() {
+                            if timing.state().sampling.resolves_after_completion() {
                                 // Blocks like system timing's sync at a window's end. Resolving
                                 // later without waiting is not an option: the window's query
                                 // sets return to the pool here, and a pass that reuses one

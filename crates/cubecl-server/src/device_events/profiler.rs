@@ -154,6 +154,11 @@ impl<A: EventApi> EventProfiler<A> {
         })
     }
 
+    /// Whether no profiling window is currently open.
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
     /// Open a window at the current position of `stream`.
     ///
     /// # Errors
@@ -294,7 +299,9 @@ impl<A: EventApi> EventProfiler<A> {
         };
         *state = Err(ProfileError::from(error));
     }
+}
 
+impl<A: EventApi> EventProfiler<A> {
     /// The anchor a window opening now measures against, refreshed when the
     /// current one has aged past [`ANCHOR_MAX_AGE`].
     fn anchor(&mut self) -> Result<Anchor<A>, DriverError> {
@@ -634,5 +641,18 @@ mod tests {
 
         CLOCK.lock()[stream as usize] = 6;
         assert!(profiler.stop(stream, outer).is_err());
+    }
+
+    #[test]
+    fn is_empty_reflects_open_windows() {
+        let stream = 11;
+        let mut profiler = EventProfiler::<Fake>::default();
+        assert!(profiler.is_empty());
+
+        let token = profiler.start_at_launch(stream).unwrap();
+        assert!(!profiler.is_empty());
+
+        profiler.abandon(token);
+        assert!(profiler.is_empty());
     }
 }

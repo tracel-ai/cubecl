@@ -75,12 +75,23 @@ pub trait CollectiveServer: ScopedWriter {
     /// joining on the others.
     fn connect_element(&self) -> &DeviceResource<Self::Driver>;
 
+    /// Compiles and dispatches any launches waiting in this server's deferred launch queue before
+    /// a collective or point-to-point operation touches device memory or synchronizes across
+    /// devices.
+    ///
+    /// # Guarantees
+    ///
+    /// No deferred launches remain pending when this method returns. The default no-op is valid
+    /// only for servers that never defer launches.
+    fn resolve_pending(&mut self) {}
+
     /// Joins the group over `device_ids` and connects its peers, unless this device already has.
     ///
     /// # Errors
     ///
     /// The driver's refusal to join or connect.
     fn comm_init(&mut self, device_ids: Vec<DeviceId>) -> Result<(), ServerError> {
+        self.resolve_pending();
         // A group already joined is joined once, so the membership is announced once too.
         if let Some(id) = self.collectives().join(device_ids)? {
             connect(self, &id)?;
@@ -107,6 +118,7 @@ pub trait CollectiveServer: ScopedWriter {
         device_ids: Vec<DeviceId>,
         wait: ComputeWait,
     ) -> Result<(), ServerError> {
+        self.resolve_pending();
         let timing = self.collectives().take_timing();
         let size = src.size_in_used();
         let checked = CollectiveBuffer::Destination
@@ -148,6 +160,7 @@ pub trait CollectiveServer: ScopedWriter {
         stream_id: StreamId,
         device_ids: Vec<DeviceId>,
     ) -> Result<(), ServerError> {
+        self.resolve_pending();
         let timing = self.collectives().take_timing();
         let size = src.size_in_used();
         let checked = CollectiveBuffer::Destination
@@ -190,6 +203,7 @@ pub trait CollectiveServer: ScopedWriter {
         stream_id: StreamId,
         device_ids: Vec<DeviceId>,
     ) -> Result<(), ServerError> {
+        self.resolve_pending();
         let timing = self.collectives().take_timing();
         let size = dst.size_in_used();
         let checked = CollectiveBuffer::Source
@@ -232,6 +246,7 @@ pub trait CollectiveServer: ScopedWriter {
         root: DeviceId,
         device_ids: Vec<DeviceId>,
     ) -> Result<(), ServerError> {
+        self.resolve_pending();
         let timing = self.collectives().take_timing();
         let size = dst.size_in_used();
         let root_rank = self.collectives().rank(root, &device_ids);
@@ -326,6 +341,7 @@ pub trait CollectiveServer: ScopedWriter {
         stream_id: StreamId,
         device_ids: Vec<DeviceId>,
     ) -> Result<(), ServerError> {
+        self.resolve_pending();
         let timing = self.collectives().take_timing();
         let ranks = device_ids.len();
         let size = src.size_in_used();
@@ -370,6 +386,7 @@ pub trait CollectiveServer: ScopedWriter {
     ///
     /// A stream that cannot be resolved, and the driver's refusal to order the two.
     fn sync_collective(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        self.resolve_pending();
         let timing = self.collectives().take_timing();
         let last_end = self.collectives().take_last_end();
         let compute_tail = self.collectives().compute_tail_other_than(Some(stream_id));
@@ -406,6 +423,7 @@ pub trait CollectiveServer: ScopedWriter {
         device_id_dst: DeviceId,
         report: SendReport,
     ) -> Result<(), ServerError> {
+        self.resolve_pending();
         let timing = self.collectives().take_timing();
         post_send(self, desc, stream_id, device_id_dst, &report, timing)
             .inspect_err(|refusal| report.refused(refusal.clone()))
@@ -423,6 +441,7 @@ pub trait CollectiveServer: ScopedWriter {
         device_id_src: DeviceId,
         outcome: SendOutcome,
     ) -> Result<(), ServerError> {
+        self.resolve_pending();
         let timing = self.collectives().take_timing();
         let mut written = self.write_set();
         written.push(handle.to_binding());

@@ -1,11 +1,11 @@
 //! One kernel reached from two places: the loader's queue, which compiles it, and the launch
 //! waiting for it, which runs it.
 
-use std::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
+use cubecl_ir::ElemType;
 
-use cubecl_core::ir::ElemType;
-use cubecl_server::id::KernelId;
-use cubecl_server::kernel::{CubeKernel, KernelDefinition, KernelMetadata, PrecompiledSource};
+use crate::id::KernelId;
+use crate::kernel::{CubeKernel, KernelDefinition, KernelMetadata, PrecompiledSource};
 
 /// A kernel shared by every clone, answering as the kernel it was built from.
 ///
@@ -87,7 +87,7 @@ mod tests {
         }
 
         fn address_type(&self) -> ElemType {
-            ElemType::UInt(cubecl_core::ir::UIntKind::U32)
+            ElemType::UInt(cubecl_ir::UIntKind::U32)
         }
     }
 
@@ -106,5 +106,16 @@ mod tests {
         assert_eq!(boxed.name(), Named.name());
         assert_eq!(boxed.address_type(), Named.address_type());
         assert!(boxed.source().is_none());
+    }
+
+    #[test]
+    fn as_kernel_answers_as_the_wrapped_kernel() {
+        let shared = SharedKernel::from(Box::new(Named) as Box<dyn CubeKernel>);
+        let kernel = shared.as_kernel();
+
+        assert_eq!(kernel.id(), Named.id());
+        assert_eq!(kernel.name(), Named.name());
+        assert_eq!(kernel.address_type(), Named.address_type());
+        assert!(kernel.source().is_none());
     }
 }

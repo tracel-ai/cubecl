@@ -295,20 +295,26 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// # Errors
     ///
-    /// Returns an [`IoError`] when the memory cannot be reserved or bound, e.g. when the device
-    /// is out of memory. The caller records it on `memory`, which has no binding to carry it:
-    /// it takes `memory`'s [binding](ManagedMemoryHandle::to_binding) before handing it over.
+    /// Returns `(memory, err)` when the memory cannot be reserved or bound, e.g. when the device
+    /// is out of memory, giving `memory` back so the caller may resolve deferred work and retry or
+    /// record the failure on its [binding](ManagedMemoryHandle::to_binding).
     pub fn initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
         size: u64,
-    ) -> Result<(), IoError> {
-        match self.allocate(size, memory) {
+    ) -> Result<(), (ManagedMemoryHandle, IoError)> {
+        let current = self.streams.current_id();
+        let placement = self
+            .streams
+            .current_mut()
+            .capturing_mut()
+            .place(current, size);
+        match self.try_allocate_at(size, memory, placement) {
             Ok(()) => Ok(()),
             // The recording already failed on it, and `stop_capture` reports
             // that: the handle stays unbound, and whatever uses it belongs to
             // a recording that will not seal.
-            Err(IoError::PageUpdateForbidden { .. }) => Ok(()),
+            Err((_, IoError::PageUpdateForbidden { .. })) => Ok(()),
             Err(err) => Err(err),
         }
     }
@@ -328,18 +334,23 @@ impl<'a, D: Driver> Command<'a, D> {
             .current_mut()
             .capturing_mut()
             .place(current, size);
-        self.allocate_at(size, memory, placement)
+        self.try_allocate_at(size, memory, placement)
+            .map_err(|(_, err)| err)
     }
 
-    fn allocate_at(
+    fn try_allocate_at(
         &mut self,
         size: u64,
         memory: ManagedMemoryHandle,
         placement: Placement,
-    ) -> Result<(), IoError> {
+    ) -> Result<(), (ManagedMemoryHandle, IoError)> {
         let reserved = match placement {
-            Placement::Output => self.reserve_as(size, AllocationKind::GraphOutput)?,
-            Placement::Pools => self.reserve(size)?,
+            Placement::Output => self.reserve_as(size, AllocationKind::GraphOutput),
+            Placement::Pools => self.reserve(size),
+        };
+        let reserved = match reserved {
+            Ok(reserved) => reserved,
+            Err(err) => return Err((memory, err)),
         };
         // Taken before the handle moves into the pool. A recorded output's binding outlives this
         // command: the graph it seals into writes the buffer on every replay, in stream order.

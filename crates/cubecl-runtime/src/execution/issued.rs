@@ -29,6 +29,20 @@ impl IssuedLaunch {
         }
     }
 
+    /// A launch issued for `purpose` under no override: the work it triggers counts nowhere, even
+    /// if an override opens before it runs.
+    ///
+    /// # Guarantees
+    ///
+    /// Running a closure under the returned launch sets [`StatisticsRecorder::current`] to `None`
+    /// even while a process override is active.
+    pub fn unrecorded(purpose: LaunchPurpose) -> Self {
+        Self {
+            purpose,
+            recorder: None,
+        }
+    }
+
     /// Runs `launch` on this thread as this launch: the kernels it loads are
     /// loaded for its purpose, and the work it registers counts where it was
     /// issued.
@@ -116,10 +130,7 @@ mod small_tests {
 
     #[test]
     fn a_launch_issued_under_no_override_counts_nowhere() {
-        let issued = IssuedLaunch {
-            purpose: LaunchPurpose::Work,
-            recorder: None,
-        };
+        let issued = IssuedLaunch::unrecorded(LaunchPurpose::Work);
         assert!(issued.run(StatisticsRecorder::current).is_none());
     }
 }

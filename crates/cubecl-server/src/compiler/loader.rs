@@ -92,7 +92,22 @@ impl<T: CompilationTarget> KernelLoader<T> {
             },
         }
     }
+}
 
+impl<T: CompilationTarget> KernelLoader<T> {
+    /// Whether `id` is currently loaded in memory under the active environment.
+    ///
+    /// # Guarantees
+    ///
+    /// Side-effect-free: returns `true` only if `id` is loaded for the active environment
+    /// generation, returning `false` after an environment switch even before the next mutable call
+    /// clears stale entries.
+    pub fn is_loaded(&self, id: &ArtifactId<VariantOf<T>>) -> bool {
+        self.loaded.has(id)
+    }
+}
+
+impl<T: CompilationTarget> KernelLoader<T> {
     /// The kernel loaded for `id`, if it is.
     #[cfg(test)]
     fn get(&mut self, id: &ArtifactId<VariantOf<T>>) -> Option<&T::Loaded> {
@@ -519,6 +534,17 @@ impl<K: Eq + core::hash::Hash, V> CompilationCache<K, V> {
     fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         self.reset_if_switched();
         self.entries.get_mut(key)
+    }
+
+    /// Whether `key` is loaded and still valid under the active environment, without mutating.
+    fn has(&self, key: &K) -> bool {
+        self.is_current() && self.entries.contains_key(key)
+    }
+
+    /// Whether the cache's generation still matches the active environment.
+    fn is_current(&self) -> bool {
+        self.generation
+            .is_none_or(|generation| generation == cubecl_environment::environment::generation())
     }
 
     /// Whether a kernel is loaded for `key` and still valid.
@@ -1066,14 +1092,44 @@ mod tests {
         );
 
         assert_eq!(loader.load(&Numbered(3), &id(3), &logger).unwrap(), 3);
+        assert!(loader.is_loaded(&id(3)));
         assert_eq!(
             loader.target.compiler.lowered(),
             4,
             "the queue compiled with it"
         );
         for number in 0..3 {
+            assert!(loader.is_loaded(&id(number)));
             assert_eq!(loader.get(&id(number)), Some(&number));
         }
+    }
+
+    #[test]
+    fn is_loaded_is_false_before_load() {
+        let loader = loader(2);
+        assert!(!loader.is_loaded(&id(1)));
+    }
+
+    #[test]
+    #[serial_test::serial(records)]
+    fn is_loaded_is_false_after_failed_load() {
+        let mut loader = loader(2);
+        let logger = ServerLogger::default();
+
+        loader.target.compiler.failing = Some(1);
+        assert!(loader.load(&Numbered(1), &id(1), &logger).is_err());
+        assert!(!loader.is_loaded(&id(1)));
+    }
+
+    #[test]
+    fn compilation_cache_has_is_false_after_generation_mismatch() {
+        let mut cache = CompilationCache {
+            entries: HashMap::new(),
+            generation: Some(cubecl_environment::environment::generation().wrapping_add(1)),
+        };
+        cache.entries.insert(1u32, 42u32);
+
+        assert!(!cache.has(&1));
     }
 
     /// A collector registers each kernel as it is queued under one of its
