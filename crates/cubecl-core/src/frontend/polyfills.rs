@@ -51,7 +51,19 @@ fn signed_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Ve
 const F32_FRACTION_BITS: u32 = f32::MANTISSA_DIGITS - 1;
 const F32_HEADROOM: u32 = u32::BITS - f32::MANTISSA_DIGITS;
 
-/// Truncating remainder on targets where division may round across an integer.
+/// Truncating `f32` remainder without rounding the quotient.
+///
+/// Some GPU targets compute `x % y` as `x - trunc(x / y) * y`. For example,
+/// `2.0f32 / 0.4f32` rounds up to `5.0`, so this formula subtracts five copies
+/// of the divisor instead of four. The correct remainder is `0.39999998`.
+///
+/// For finite `|x| >= |y| > 0`, express both magnitudes at the divisor's scale.
+/// The remainder in those units is `(x_sig * 2^gap) % y_sig`. Reducing after
+/// each shift gives the same result without forming the full product.
+/// See the algorithm notes in [LLVM libc] and [glibc].
+///
+/// [LLVM libc]: https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/libc/src/__support/FPUtil/generic/FMod.h#L60-L78
+/// [glibc]: https://github.com/bminor/glibc/blob/glibc-2.41/sysdeps/ieee754/flt-32/e_fmodf.c#L23-L57
 ///
 /// # Assumptions
 ///
@@ -110,12 +122,13 @@ fn reduce_significand<N: Size>(
     divisor: Vector<u32, N>,
     mut gap: Vector<u32, N>,
 ) -> Vector<u32, N> {
-    // Even equal exponents need one reduction.
+    // All lanes run for the largest gap. Even equal exponents need one reduction.
     let mut max_gap = 1u32;
     #[unroll]
     for lane in 0..gap.vector_size() {
         max_gap = max_gap.max(gap.extract(lane));
     }
+    // A finished lane shifts by zero, so repeating `value % divisor` leaves it unchanged.
     for _ in range_stepped(0u32, max_gap, F32_HEADROOM) {
         let step = gap.min(Vector::new(F32_HEADROOM));
         value = (value << step) % divisor;
