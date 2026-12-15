@@ -7,7 +7,6 @@ use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn, Layout, LayoutExpand};
 
-use crate::layout::projection::axis_map::Composition;
 use crate::layout::storage::vector_tile::VectorTile;
 use crate::space::base::Space;
 use crate::space::coords::Coords;
@@ -65,7 +64,7 @@ impl TileMatrix {
     pub fn batch(
         bound: &Coords<u32>,
         #[comptime] space: &Space,
-        #[comptime] composition: Composition,
+        #[comptime] window_sizes_dimensions: bool,
         #[comptime] load: &VectorTile,
         #[comptime] dimensions: MatrixDimensions,
         i: usize,
@@ -100,8 +99,12 @@ impl TileMatrix {
                 .product::<usize>()
         );
         let cols = comptime!(counts[dimensions.col_split..rank].iter().product::<usize>());
-        let extents =
-            Self::leading_extents(bound, comptime!(space), composition, dimensions.row_split);
+        let extents = Self::leading_extents(
+            bound,
+            comptime!(space),
+            window_sizes_dimensions,
+            dimensions.row_split,
+        );
 
         Self::new(
             extents.unravel(i.cast::<u32>()),
@@ -191,18 +194,17 @@ impl TileMatrix {
     fn leading_extents(
         bound: &Coords<u32>,
         #[comptime] space: &Space,
-        #[comptime] composition: Composition,
+        #[comptime] window_sizes_dimensions: bool,
         #[comptime] upto: usize,
     ) -> Coords<u32> {
         let mut out = Coords::<u32>::new();
 
         #[unroll]
         for p in 0..upto {
-            // A partition's windows tile, so the window still sizes every dimension.
-            if comptime!(composition != Composition::Disjoint) {
-                out.push(comptime!(space.extent_at(p) as u32));
-            } else {
+            if comptime!(window_sizes_dimensions) {
                 out.push(bound.at(p));
+            } else {
+                out.push(comptime!(space.extent_at(p) as u32));
             }
         }
 
