@@ -48,6 +48,9 @@ fn signed_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Ve
     remainder + select_many(adjust, rhs, zero)
 }
 
+const F32_FRACTION_BITS: u32 = f32::MANTISSA_DIGITS - 1;
+const F32_HEADROOM: u32 = u32::BITS - f32::MANTISSA_DIGITS;
+
 /// Truncating remainder on targets where division may round across an integer.
 ///
 /// # Assumptions
@@ -60,47 +63,42 @@ fn signed_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Ve
 #[cube]
 pub fn f32_remainder<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
     let sign = Vector::new(0x8000_0000u32);
-    let inf = Vector::new(0x7f80_0000u32);
-    let bits = Vector::<u32, N>::reinterpret(lhs);
-    let x = bits & !sign;
+    let lhs_bits = Vector::<u32, N>::reinterpret(lhs);
+    let x = lhs_bits & !sign;
     let y = Vector::<u32, N>::reinterpret(rhs) & !sign;
 
-    let (mx, ex) = f32_parts(x);
-    let (my, ey) = f32_parts(y);
-    // All lanes execute the reduction, including those discarded below.
-    let divisor = my.max(Vector::one());
-    let residue = reduce_significand(mx, divisor, ex.max(ey) - ey);
-    let magnitude = select_many(x.less_than(&y), x, f32_magnitude(residue, ey));
+    let (x_sig, x_scale) = f32_parts(x);
+    let (y_sig, y_scale) = f32_parts(y);
+    let gap = x_scale.max(y_scale) - y_scale;
+    // Even lanes discarded below must have a nonzero divisor.
+    let residue = reduce_significand(x_sig, y_sig.max(Vector::one()), gap);
+    let result = f32_magnitude(residue, y_scale) | (lhs_bits & sign);
+    let result = select_many(x.less_than(&y), lhs_bits, result);
 
+    let inf = Vector::new(comptime!(f32::INFINITY.to_bits()));
+    let nan = Vector::new(comptime!(f32::NAN.to_bits()));
     let invalid = x
         .greater_equal(&inf)
         .or(y.greater_than(&inf))
         .or(y.equal(&Vector::zero()));
-    let result = select_many(
-        invalid,
-        Vector::new(0x7fc0_0000u32),
-        magnitude | (bits & sign),
-    );
-    Vector::reinterpret(result)
+    Vector::reinterpret(select_many(invalid, nan, result))
 }
 
-/// Subnormals have the scale of exponent 1 but no implicit leading bit.
+/// For a finite magnitude, `value = significand * 2^(scale - 149)`.
+/// Leaving one exponent unit in the significand supplies the implicit bit for
+/// normals. Subnormals already contain their significand and have scale zero.
 #[cube]
 fn f32_parts<N: Size>(bits: Vector<u32, N>) -> (Vector<u32, N>, Vector<u32, N>) {
-    let exponent = bits >> Vector::new(23u32);
-    let fraction = bits & Vector::new(0x007f_ffffu32);
-    let hidden = Vector::new(0x0080_0000u32);
-    let significand = select_many(bits.less_than(&hidden), bits, fraction | hidden);
-    (significand, exponent.max(Vector::one()))
+    let shift = Vector::new(F32_FRACTION_BITS);
+    let scale = (bits >> shift).max(Vector::one()) - Vector::one();
+    (bits - (scale << shift), scale)
 }
 
-/// Normalize at the divisor's scale, stopping at the subnormal boundary.
+/// Undo `f32_parts`, normalizing the residue as far as its scale allows.
 #[cube]
-fn f32_magnitude<N: Size>(residue: Vector<u32, N>, exponent: Vector<u32, N>) -> Vector<u32, N> {
-    // The leading bit of a normal significand supplies the last exponent unit.
-    let scale = exponent - Vector::one();
-    let shift = (residue.leading_zeros() - Vector::new(8u32)).min(scale);
-    let bits = (residue << shift) + ((scale - shift) << Vector::new(23u32));
+fn f32_magnitude<N: Size>(residue: Vector<u32, N>, scale: Vector<u32, N>) -> Vector<u32, N> {
+    let shift = (residue.leading_zeros() - Vector::new(F32_HEADROOM)).min(scale);
+    let bits = (residue << shift) + ((scale - shift) << Vector::new(F32_FRACTION_BITS));
     select_many(residue.equal(&Vector::zero()), Vector::zero(), bits)
 }
 
@@ -112,18 +110,18 @@ fn reduce_significand<N: Size>(
     divisor: Vector<u32, N>,
     mut gap: Vector<u32, N>,
 ) -> Vector<u32, N> {
-    let mut remaining = 0u32;
+    // Even equal exponents need one reduction.
+    let mut max_gap = 1u32;
     #[unroll]
     for lane in 0..gap.vector_size() {
-        remaining = remaining.max(gap.extract(lane));
+        max_gap = max_gap.max(gap.extract(lane));
     }
-    while remaining > 8 {
-        let step = gap.min(Vector::new(8u32));
+    for _ in range_stepped(0u32, max_gap, F32_HEADROOM) {
+        let step = gap.min(Vector::new(F32_HEADROOM));
         value = (value << step) % divisor;
         gap -= step;
-        remaining -= 8;
     }
-    (value << gap) % divisor
+    value
 }
 
 /// Floor modulo using the target's truncating remainder for `f32`.

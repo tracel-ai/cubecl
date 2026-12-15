@@ -702,7 +702,7 @@ fn check_remainders<T: Numeric + CubeElement + Display, const K: usize>(
 
 /// Check both remainder conventions with scalar and mixed-exponent vector inputs.
 pub fn test_float_remainder<R: Runtime>(client: Client) {
-    let cases: [(f32, f32); 12] = [
+    let cases: [(f32, f32); 16] = [
         (37.0, 37.0),
         (30.0, 7.5),
         (2.0, 0.4),
@@ -715,6 +715,11 @@ pub fn test_float_remainder<R: Runtime>(client: Client) {
         (7.0f32.next_down(), 7.0),
         (7.0f32.next_up(), 7.0),
         (f32::MAX, 7.0),
+        // One vector with no scale gap, including the normal/subnormal boundary.
+        (7.0, 4.0),
+        (-7.0, 7.0),
+        (1.5 * f32::MIN_POSITIVE, f32::MIN_POSITIVE),
+        (f32::MIN_POSITIVE, f32::from_bits(3)),
     ];
     check_remainders(
         &client,
