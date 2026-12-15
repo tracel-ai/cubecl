@@ -655,7 +655,7 @@ pub fn test_powi_constants<R: Runtime, F: Float + num_traits::Float + CubeElemen
 }
 
 #[cube(launch_unchecked)]
-fn signed_remainder_kernel<I: Int, N: Size>(
+fn remainder_kernel<I: Numeric, N: Size>(
     lhs: &[Vector<I, N>],
     rhs: &[Vector<I, N>],
     remainder: &mut [Vector<I, N>],
@@ -664,6 +664,53 @@ fn signed_remainder_kernel<I: Int, N: Size>(
     if ABSOLUTE_POS < lhs.len() {
         remainder[ABSOLUTE_POS] = lhs[ABSOLUTE_POS] % rhs[ABSOLUTE_POS];
         modulo[ABSOLUTE_POS] = Vector::mod_floor(lhs[ABSOLUTE_POS], rhs[ABSOLUTE_POS]);
+    }
+}
+
+/// Check both remainder conventions with scalar and mixed-exponent vector inputs.
+pub fn test_float_remainder<R: Runtime>(client: Client) {
+    let cases: [(f32, f32); 12] = [
+        (37.0, 37.0),
+        (30.0, 7.5),
+        (2.0, 0.4),
+        (180.1875, 1e-6),
+        (-7.0, 3.0),
+        (7.0, -3.0),
+        (-7.0, -3.0),
+        (-1e-20, 1.0),
+        (7.0, 7.0),
+        (7.0f32.next_down(), 7.0),
+        (7.0f32.next_up(), 7.0),
+        (f32::MAX, 7.0),
+    ];
+    let expected = cases.map(|(x, y)| x % y);
+    let floor = cases.map(|(x, y)| {
+        let r = x % y;
+        if r != 0.0 && r.is_sign_negative() != y.is_sign_negative() {
+            r + y
+        } else {
+            r
+        }
+    });
+    for vector_size in [1, 4] {
+        let [lhs, rhs] = [cases.map(|c| c.0), cases.map(|c| c.1)]
+            .map(|values| client.create_from_slice(f32::as_bytes(&values)));
+        let remainder = client.empty(core::mem::size_of_val(&expected));
+        let modulo = client.empty(core::mem::size_of_val(&expected));
+        unsafe {
+            remainder_kernel::launch_unchecked::<f32>(
+                &client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(32),
+                vector_size,
+                BufferArg::from_raw_parts(lhs, cases.len()),
+                BufferArg::from_raw_parts(rhs, cases.len()),
+                BufferArg::from_raw_parts(remainder.clone(), cases.len()),
+                BufferArg::from_raw_parts(modulo.clone(), cases.len()),
+            );
+        }
+        assert_equals_exact(&client, remainder, &expected);
+        assert_equals_exact(&client, modulo, &floor);
     }
 }
 
@@ -691,7 +738,7 @@ pub fn test_signed_remainder<R: Runtime>(client: Client) {
                     let remainder = client.empty(cases.len() * core::mem::size_of::<$ty>());
                     let modulo = client.empty(cases.len() * core::mem::size_of::<$ty>());
                     unsafe {
-                        signed_remainder_kernel::launch_unchecked::<$ty>(
+                        remainder_kernel::launch_unchecked::<$ty>(
                             &client,
                             CubeCount::Static(1, 1, 1),
                             CubeDim::new_1d(32),
@@ -1438,6 +1485,7 @@ macro_rules! testgen_binary_untyped {
             add_test!(test_powi_unsigned);
             add_test!(test_powi_negative_near_one);
             add_test!(test_signed_remainder);
+            add_test!(test_float_remainder);
             add_test!(test_self_div);
 
             #[$crate::runtime_tests::test_log::test]

@@ -48,6 +48,109 @@ fn signed_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Ve
     remainder + select_many(adjust, rhs, zero)
 }
 
+/// Compute the truncating remainder of binary32 lanes without rounding a quotient.
+/// The caller selects this lowering only for f32. Exact multiples, large quotients
+/// and quotients just below an integer can all fail with x - trunc(x / y) * y.
+#[cube]
+pub fn f32_remainder<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
+    let sign = Vector::new(0x8000_0000u32);
+    let inf = Vector::new(0x7f80_0000u32);
+    let bits = Vector::<u32, N>::reinterpret(lhs);
+    let x = bits & !sign;
+    let y = Vector::<u32, N>::reinterpret(rhs) & !sign;
+    let zero = Vector::new(0u32);
+    let one = Vector::new(1u32);
+
+    // Subnormals have the scale of exponent 1 but no implicit leading bit.
+    let ex = (x >> Vector::new(23u32)).max(one);
+    let ey = (y >> Vector::new(23u32)).max(one);
+    let gap = ex.max(ey) - ey;
+    // Never issue an integer remainder by zero, even in a discarded lane.
+    let r = reduce_significand(significand(x), significand(y).max(one), gap);
+
+    // Normalize at the divisor's scale, stopping at the subnormal boundary.
+    // The leading bit of a normal significand supplies the last exponent unit.
+    let shift = (r.leading_zeros() - Vector::new(8u32)).min(ey - one);
+    let magnitude = (r << shift) + ((ey - one - shift) << Vector::new(23u32));
+    let magnitude = select_many(r.equal(&zero), zero, magnitude);
+    let magnitude = select_many(x.less_than(&y), x, magnitude);
+    let invalid = x
+        .greater_equal(&inf)
+        .or(y.greater_than(&inf))
+        .or(y.equal(&zero));
+    let result = select_many(
+        invalid,
+        Vector::new(0x7fc0_0000u32),
+        magnitude | (bits & sign),
+    );
+    Vector::reinterpret(result)
+}
+
+#[cube]
+fn significand<N: Size>(bits: Vector<u32, N>) -> Vector<u32, N> {
+    let hidden = Vector::new(0x0080_0000u32);
+    let fraction = bits & Vector::new(0x007f_ffffu32);
+    select_many(bits.less_than(&hidden), fraction, fraction | hidden)
+}
+
+/// Reduce (value * 2^gap) modulo a nonzero divisor. Each residue fits in
+/// 24 bits, leaving room to shift by eight without overflowing u32.
+#[cube]
+fn reduce_significand<N: Size>(
+    mut value: Vector<u32, N>,
+    divisor: Vector<u32, N>,
+    mut gap: Vector<u32, N>,
+) -> Vector<u32, N> {
+    let mut remaining = 0u32;
+    #[unroll]
+    for lane in 0..gap.vector_size() {
+        remaining = remaining.max(gap.extract(lane));
+    }
+    while remaining > 8 {
+        let step = gap.min(Vector::new(8u32));
+        value = (value << step) % divisor;
+        gap -= step;
+        remaining -= 8;
+    }
+    (value << gap) % divisor
+}
+
+/// Expand floor modulo for targets with or without a precise native remainder.
+pub fn expand_float_mod_floor(scope: &Scope, lhs: Value, rhs: Value, native_rem: bool) -> Value {
+    define_scalar!(F);
+    define_size!(N);
+    scope.register_value_type::<F, N>(lhs);
+    float_mod_floor_impl::expand::<F, N>(scope, lhs.into(), rhs.into(), native_rem)
+        .read_value(scope)
+}
+
+/// Floor modulo on shader targets where division can round across an integer.
+#[cube]
+pub fn float_mod_floor<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
+    float_mod_floor_impl(lhs, rhs, false)
+}
+
+#[cube]
+fn float_mod_floor_impl<F: Float, N: Size>(
+    lhs: Vector<F, N>,
+    rhs: Vector<F, N>,
+    #[comptime] native_rem: bool,
+) -> Vector<F, N> {
+    if F::size_bits().comptime() != 32 {
+        return lhs - rhs * (lhs / rhs).floor();
+    }
+    // The lowering pass need not revisit a remainder it emits here.
+    let r = if native_rem {
+        lhs % rhs
+    } else {
+        f32_remainder(lhs, rhs)
+    };
+    // Only a nonzero remainder with the wrong sign needs one divisor added.
+    let zero = Vector::new(F::new(0.0));
+    let opposite_signs = r.less_than(&zero).not_equal(&rhs.less_than(&zero));
+    select_many(r.not_equal(&zero).vec_and(opposite_signs), r + rhs, r)
+}
+
 /// Lower NaN-preserving clamp to the corresponding binary operations.
 pub fn expand_clamp_nan(scope: &Scope, input: Value, min: Value, max: Value) -> Value {
     use cubecl_ir::dialect::cmp::{FMaxNanOp, FMinNanOp};
@@ -319,7 +422,8 @@ fn simple_pow<T: Float, N: Size>(base: Vector<T, N>, exp: Vector<T, N>) -> Vecto
 
 #[cube]
 pub fn powf<T: Float, N: Size>(base: Vector<T, N>, exp: Vector<T, N>) -> Vector<T, N> {
-    let modulo = exp.mod_floor(Vector::new(T::new(2.0)));
+    // Halving and doubling are exact for integer exponents. Avoid a general remainder for parity.
+    let modulo = exp - (exp * Vector::new(T::new(0.5))).floor() * Vector::new(T::new(2.0));
     let is_even = modulo.equal(&Vector::zero());
     let is_odd = modulo.equal(&Vector::one());
     let is_neg_base = base.less_than(&Vector::zero());

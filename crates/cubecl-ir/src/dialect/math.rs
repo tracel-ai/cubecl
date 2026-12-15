@@ -727,7 +727,11 @@ impl ConditionallySpeculatable for SModFloorOp {
 pure_binop!("math.f_mod_floor", FModFloorOp);
 const_eval!(FModFloorOp, {
     // As for `FRemOp`: a zero dividend does not decide the result.
-    FloatAttr(f16, bf16, f32, f64): |lhs, rhs| lhs - (lhs / rhs).floor() * rhs,
+    FloatAttr(f32): |lhs, rhs| {
+        let r = lhs % rhs;
+        if r != 0.0 && (r < 0.0) != (rhs < 0.0) { r + rhs } else { r }
+    },
+    FloatAttr(f16, bf16, f64): |lhs, rhs| lhs - (lhs / rhs).floor() * rhs,
 });
 
 pure_binop!("math.s_mul_hi", SMulHiOp);

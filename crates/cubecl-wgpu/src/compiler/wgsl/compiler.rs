@@ -157,6 +157,9 @@ impl WgslCompiler {
         )));
 
         func_passes.add_pass(LowerOpsWgslPass::default());
+        // Loop-based polyfills can introduce local variables in new blocks. Lower their
+        // declarations before promoting locals to registers.
+        func_passes.add_pass(LowerOpsWgslPass::default());
         func_passes.add_pass(LowerSaturatingArithmeticPass::default());
         func_passes.add_pass(LowerBuiltinsPass);
 
