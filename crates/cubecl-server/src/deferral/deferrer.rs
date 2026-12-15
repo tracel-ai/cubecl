@@ -1,20 +1,24 @@
 //! Crate-private state machine and batch coordinator for cross-stream deferred JIT compilation.
 
 use alloc::{boxed::Box, format, vec::Vec};
+use core::cmp::Reverse;
 use core::time::Duration;
-use std::collections::HashSet;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::collections::BinaryHeap;
+use std::sync::OnceLock;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Instant;
 
 use cubecl_common::bytes::Bytes;
 use cubecl_common::device::DeviceId;
-use cubecl_common::device_handle::{CallError, DeviceHandle};
+use cubecl_common::device_handle::DeviceHandle;
 use cubecl_environment::backtrace::BackTrace;
+use cubecl_environment::collections::HashSet;
+use cubecl_environment::future::channel::{self, Receiver, Sender};
 use cubecl_environment::{future::DynFut, stream::StreamId};
 
 use super::{
     Backlog, DeferredRunner, MAX_PENDING_LAUNCH_COUNT, PARK_DELAY, ParkedWait, ParkedWaiter,
-    PendingLaunch, Resolution, SharedKernel,
+    PendingLaunch, SharedKernel,
 };
 use crate::compiler::ArtifactId;
 use crate::execution::{IssuedLaunch, LaunchPurpose, StatisticsRecorder};
@@ -37,9 +41,9 @@ use crate::server::{BufferBinding, CopyDescriptor, CubeCount, KernelArguments, S
 /// - [`binds`](Self::binds) is true for every allocation bound by a waiting launch (local buffers,
 ///   tensor maps, and dynamic cube count buffers) or by a parked waiter, regardless of slice
 ///   offset.
-/// - [`due`](Self::due) answers [`Resolution::Expected`] once every stream the last resolution
-///   answered and every stream that launched since has a parked waiter, or [`Resolution::Delayed`]
-///   after [`PARK_DELAY`].
+/// - [`due`](Self::due) is true once every stream the last resolution parked and every stream that
+///   deferred a launch since has a parked waiter, or once [`PARK_DELAY`] has elapsed since the
+///   first waiter parked.
 #[derive(Debug)]
 pub struct LaunchDeferrer<V> {
     /// Device id for parked-waiter timeout wakeups.
@@ -56,10 +60,11 @@ pub struct LaunchDeferrer<V> {
     bound: HashSet<ManagedMemoryId>,
     /// When the first waiter parked, while one is parked.
     first_parked: Option<Instant>,
-    /// The streams the last resolution answered, which this batch waits for. Membership Usage.
+    /// The streams that parked in the last resolution, which this batch waits for. Membership
+    /// Usage.
     expected: HashSet<StreamId>,
-    /// The streams that launched since the last resolution, which this batch also waits for.
-    /// Membership Usage.
+    /// The streams that deferred a launch since the last resolution, which this batch also waits
+    /// for. Membership Usage.
     launched: HashSet<StreamId>,
     /// The streams with a parked waiter. Membership Usage.
     parked_streams: HashSet<StreamId>,
@@ -87,13 +92,25 @@ impl<V> LaunchDeferrer<V> {
         }
     }
 
-    /// Whether any deferred launches are currently waiting.
-    pub fn has_pending(&self) -> bool {
-        self.backlog() != Backlog::Empty
+    /// Drops every waiting launch and parked waiter immediately, releasing all held bindings.
+    pub fn clear(&mut self) {
+        self.launches.clear();
+        self.waiters.clear();
+        self.bound.clear();
+        self.expected.clear();
+        self.launched.clear();
+        self.parked_streams.clear();
+        self.first_parked = None;
     }
 
-    /// Runs `kernel` now when non-deferrable or already loaded with an empty backlog, or queues
-    /// and defers it for batch compilation.
+    /// Whether any deferred launches are currently waiting.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        !self.launches.is_empty()
+    }
+
+    /// Runs `kernel` now on the warm empty-backlog fast path, or falls into the cold deferral path.
+    #[inline]
     pub fn defer_or_run<S: DeferredRunner<Variant = V>>(
         server: &mut S,
         kernel: Box<dyn CubeKernel>,
@@ -104,14 +121,15 @@ impl<V> LaunchDeferrer<V> {
     ) where
         V: Clone,
     {
-        if !can_defer_launch::<S>(server.can_defer(stream_id), &bindings) {
-            return Self::run_eagerly(server, kernel.as_ref(), id, count, bindings, stream_id);
+        if server.deferred_launches().deferrer().launches.is_empty() {
+            let mut pending = Some((id, count, bindings));
+            if server.try_run_loaded(kernel.as_ref(), &mut pending, stream_id) {
+                return;
+            }
+            let (id, count, bindings) = pending.expect("cache miss should leave launch intact");
+            return Self::defer_or_run_cold(server, kernel, id, count, bindings, stream_id);
         }
-        server
-            .deferred_launches_mut()
-            .deferrer_mut()
-            .note_launch(stream_id);
-        Self::run_or_defer(server, kernel, id, count, bindings, stream_id);
+        Self::defer_or_run_cold(server, kernel, id, count, bindings, stream_id);
     }
 
     /// Runs a read immediately when parking is disallowed or no launch waits, otherwise parks it
@@ -122,7 +140,10 @@ impl<V> LaunchDeferrer<V> {
         stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
         if can_park::<S>(server.deferred_launches().deferrer().backlog()) {
-            Self::park_read(server, descriptors, stream_id)
+            Self::park_for(server, stream_id, |answer| ParkedWait::Read {
+                descriptors,
+                answer,
+            })
         } else {
             server.run_read(descriptors, stream_id)
         }
@@ -136,7 +157,10 @@ impl<V> LaunchDeferrer<V> {
         stream_id: StreamId,
     ) -> DynFut<Result<(), ServerError>> {
         if can_park::<S>(server.deferred_launches().deferrer().backlog()) {
-            Self::park_sync(server, handles, stream_id)
+            Self::park_for(server, stream_id, |answer| ParkedWait::Sync {
+                handles,
+                answer,
+            })
         } else {
             server.run_sync(handles, stream_id)
         }
@@ -144,34 +168,34 @@ impl<V> LaunchDeferrer<V> {
 
     /// Compiles every waiting launch's kernel in one batch and runs all waiting launches and
     /// parked waiters in arrival order.
+    #[inline]
     pub fn resolve_pending<S: DeferredRunner<Variant = V>>(server: &mut S) {
-        Self::resolve(server, Resolution::Forced);
+        if !server.deferred_launches().deferrer().launches.is_empty() {
+            Self::resolve(server);
+        }
     }
 
     /// Resolves pending launches when `binding` names an allocation bound by a waiting launch or
     /// parked waiter.
+    #[inline]
     pub fn resolve_for_write<S: DeferredRunner<Variant = V>>(
         server: &mut S,
         binding: &BufferBinding,
     ) {
         if server.deferred_launches().deferrer().binds(binding) {
-            Self::resolve_pending(server);
+            Self::resolve(server);
         }
     }
 
     /// Resolves waiting launches when parked waiters are due at the current instant.
     pub fn resolve_when_parked_due<S: DeferredRunner<Variant = V>>(server: &mut S) {
-        if let Some(resolution) = server.deferred_launches().deferrer().due(Instant::now()) {
-            Self::resolve(server, resolution);
+        if server.deferred_launches().deferrer().due(Instant::now()) {
+            Self::resolve(server);
         }
     }
 }
 
 impl<V> LaunchDeferrer<V> {
-    fn note_launch(&mut self, stream: StreamId) {
-        self.launched.insert(stream);
-    }
-
     fn defer(&mut self, launch: PendingLaunch<V>) {
         self.launched.insert(launch.stream);
         self.bound.extend(
@@ -186,26 +210,27 @@ impl<V> LaunchDeferrer<V> {
         self.launches.push(launch);
     }
 
-    fn park(&mut self, waiter: ParkedWaiter, now: Instant) {
+    /// Records `waiter`, returning `Some(now + PARK_DELAY)` when it is the first waiter of a batch.
+    fn park(&mut self, waiter: ParkedWaiter, now: Instant) -> Option<Instant> {
         self.bound
             .extend(waiter.bindings().map(|binding| binding.memory.id()));
-        self.first_parked.get_or_insert(now);
+        let first = self.first_parked.is_none().then(|| {
+            self.first_parked = Some(now);
+            now + PARK_DELAY
+        });
         self.parked_streams.insert(waiter.stream);
         self.waiters.push((self.launches.len(), waiter));
+        first
     }
 
-    fn due(&self, now: Instant) -> Option<Resolution> {
+    fn due(&self, now: Instant) -> bool {
         if self.parked_streams.is_empty() {
-            return None;
+            return false;
         }
-        if self
-            .expected
+        self.expected
             .union(&self.launched)
             .all(|stream| self.parked_streams.contains(stream))
-        {
-            return Some(Resolution::Expected);
-        }
-        (self.parked_for(now) >= PARK_DELAY).then_some(Resolution::Delayed)
+            || self.parked_for(now) >= PARK_DELAY
     }
 
     fn parked_for(&self, now: Instant) -> Duration {
@@ -213,6 +238,7 @@ impl<V> LaunchDeferrer<V> {
             .map_or(Duration::ZERO, |first| now.saturating_duration_since(first))
     }
 
+    #[inline]
     fn backlog(&self) -> Backlog {
         match self.launches.len() {
             0 => Backlog::Empty,
@@ -221,37 +247,44 @@ impl<V> LaunchDeferrer<V> {
         }
     }
 
+    #[inline]
     fn binds(&self, binding: &BufferBinding) -> bool {
-        self.bound.contains(&binding.memory.id())
+        !self.bound.is_empty() && self.bound.contains(&binding.memory.id())
     }
 
     fn launch_bound(&self) -> usize {
         MAX_PENDING_LAUNCH_COUNT.max(2 * self.expected.len())
     }
 
-    fn ids(&self) -> impl Iterator<Item = &ArtifactId<V>> {
-        self.launches.iter().map(|launch| &launch.id)
-    }
-
     fn drain_into(
         &mut self,
         resolving: &mut Vec<PendingLaunch<V>>,
         answering: &mut Vec<(usize, ParkedWaiter)>,
-        resolution: Resolution,
     ) {
         self.expected.clear();
         self.expected.extend(self.parked_streams.drain());
-        self.expected.extend(
-            self.launches
-                .iter()
-                .map(|launch| launch.stream)
-                .filter(|_| resolution != Resolution::Delayed),
-        );
         resolving.append(&mut self.launches);
         answering.append(&mut self.waiters);
         self.bound.clear();
         self.launched.clear();
         self.first_parked = None;
+    }
+
+    #[cold]
+    fn defer_or_run_cold<S: DeferredRunner<Variant = V>>(
+        server: &mut S,
+        kernel: Box<dyn CubeKernel>,
+        id: ArtifactId<V>,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) where
+        V: Clone,
+    {
+        if !can_defer_launch::<S>(server.can_defer(stream_id), &bindings) {
+            return Self::run_eagerly(server, kernel.as_ref(), id, count, bindings, stream_id);
+        }
+        Self::defer_launch(server, kernel, id, count, bindings, stream_id);
     }
 
     fn run_eagerly<S: DeferredRunner<Variant = V>>(
@@ -266,36 +299,6 @@ impl<V> LaunchDeferrer<V> {
         server.run_launch(kernel, id, count, bindings, stream_id);
     }
 
-    fn run_or_defer<S: DeferredRunner<Variant = V>>(
-        server: &mut S,
-        kernel: Box<dyn CubeKernel>,
-        id: ArtifactId<V>,
-        count: CubeCount,
-        bindings: KernelArguments,
-        stream_id: StreamId,
-    ) where
-        V: Clone,
-    {
-        if Self::runs_now(server, &id) {
-            server.run_launch(kernel.as_ref(), id, count, bindings, stream_id)
-        } else {
-            Self::defer_launch(server, kernel, id, count, bindings, stream_id)
-        }
-    }
-
-    fn runs_now<S: DeferredRunner<Variant = V>>(server: &S, id: &ArtifactId<V>) -> bool {
-        server.deferred_launches().deferrer().backlog() == Backlog::Empty
-            && server.is_kernel_loaded(id)
-    }
-
-    fn has_unloaded_kernel<S: DeferredRunner<Variant = V>>(server: &S) -> bool {
-        server
-            .deferred_launches()
-            .deferrer()
-            .ids()
-            .any(|id| !server.is_kernel_loaded(id))
-    }
-
     fn defer_launch<S: DeferredRunner<Variant = V>>(
         server: &mut S,
         kernel: Box<dyn CubeKernel>,
@@ -307,7 +310,7 @@ impl<V> LaunchDeferrer<V> {
         V: Clone,
     {
         let kernel = SharedKernel::from(kernel);
-        server.enqueue_kernel(kernel.to_boxed(), id.variant.clone());
+        server.enqueue_kernel(kernel.to_boxed(), id.clone());
         server
             .deferred_launches_mut()
             .deferrer_mut()
@@ -324,33 +327,26 @@ impl<V> LaunchDeferrer<V> {
 
     fn resolve_when_full<S: DeferredRunner<Variant = V>>(server: &mut S) {
         if server.deferred_launches().deferrer().backlog() == Backlog::Full {
-            Self::resolve_pending(server);
+            Self::resolve(server);
         }
     }
 
-    fn resolve<S: DeferredRunner<Variant = V>>(server: &mut S, resolution: Resolution) {
-        if server.deferred_launches().deferrer().backlog() == Backlog::Empty {
+    #[cold]
+    fn resolve<S: DeferredRunner<Variant = V>>(server: &mut S) {
+        if server.deferred_launches().deferrer().launches.is_empty() {
             return;
         }
-        let unloaded = Self::has_unloaded_kernel(server);
-        // Drain before compilation so an unwind in `prepare_compile` or `compile_queued` leaves
-        // no stale backlog to re-panic on the next wakeup and disconnects waiting channels cleanly.
+        // Drain before compilation so an unwind in `compile_queued` or `dispatch_batch` leaves no
+        // stale backlog to re-panic on the next wakeup and disconnects waiting channels cleanly.
         let deferrer = server.deferred_launches_mut().deferrer_mut();
         let mut resolving = core::mem::take(&mut deferrer.resolving);
         let mut answering = core::mem::take(&mut deferrer.answering);
-        deferrer.drain_into(&mut resolving, &mut answering, resolution);
-        Self::compile_batch(server, unloaded);
+        deferrer.drain_into(&mut resolving, &mut answering);
+        server.compile_queued();
         Self::dispatch_batch(server, &mut resolving, &mut answering);
         let deferrer = server.deferred_launches_mut().deferrer_mut();
         deferrer.resolving = resolving;
         deferrer.answering = answering;
-    }
-
-    fn compile_batch<S: DeferredRunner<Variant = V>>(server: &mut S, unloaded: bool) {
-        if unloaded {
-            server.prepare_compile();
-        }
-        server.compile_queued();
     }
 
     fn dispatch_batch<S: DeferredRunner<Variant = V>>(
@@ -378,55 +374,30 @@ impl<V> LaunchDeferrer<V> {
         waiters.for_each(|(_, waiter)| Self::answer(server, waiter));
     }
 
-    fn park_read<S: DeferredRunner<Variant = V>>(
+    fn park_for<S: DeferredRunner<Variant = V>, T: Send + 'static>(
         server: &mut S,
-        descriptors: Vec<CopyDescriptor>,
         stream_id: StreamId,
-    ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
-        let (answer, waiting) = mpsc::channel();
+        build: impl FnOnce(Sender<DynFut<Result<T, ServerError>>>) -> ParkedWait,
+    ) -> DynFut<Result<T, ServerError>> {
+        let (answer, waiting) = channel::bounded(1);
         let (device_id, backend) = {
             let deferrer = server.deferred_launches().deferrer();
             (deferrer.device_id, deferrer.backend)
         };
-        Self::park_waiter(
-            server,
+        let deadline = server.deferred_launches_mut().deferrer_mut().park(
             ParkedWaiter {
                 stream: stream_id,
-                wait: ParkedWait::Read {
-                    descriptors,
-                    answer,
-                },
+                wait: build(answer),
             },
+            Instant::now(),
         );
-        Box::pin(parked_answer::<S, _>(waiting, device_id, backend))
-    }
-
-    fn park_sync<S: DeferredRunner<Variant = V>>(
-        server: &mut S,
-        handles: Vec<BufferBinding>,
-        stream_id: StreamId,
-    ) -> DynFut<Result<(), ServerError>> {
-        let (answer, waiting) = mpsc::channel();
-        let (device_id, backend) = {
-            let deferrer = server.deferred_launches().deferrer();
-            (deferrer.device_id, deferrer.backend)
-        };
-        Self::park_waiter(
-            server,
-            ParkedWaiter {
-                stream: stream_id,
-                wait: ParkedWait::Sync { handles, answer },
-            },
-        );
-        Box::pin(parked_answer::<S, _>(waiting, device_id, backend))
-    }
-
-    fn park_waiter<S: DeferredRunner<Variant = V>>(server: &mut S, waiter: ParkedWaiter) {
-        server
-            .deferred_launches_mut()
-            .deferrer_mut()
-            .park(waiter, Instant::now());
         Self::resolve_when_parked_due(server);
+        if let Some(deadline) = deadline
+            && server.deferred_launches().deferrer().has_pending()
+        {
+            schedule_wakeup::<S>(deadline, device_id);
+        }
+        Box::pin(parked_answer::<S, _>(waiting, device_id, backend))
     }
 
     fn answer<S: DeferredRunner<Variant = V>>(server: &mut S, waiter: ParkedWaiter) {
@@ -435,10 +406,32 @@ impl<V> LaunchDeferrer<V> {
             ParkedWait::Read {
                 descriptors,
                 answer,
-            } => drop(answer.send(server.run_read(descriptors, stream))),
+            } => Self::answer_read(server, descriptors, stream, answer),
             ParkedWait::Sync { handles, answer } => {
-                drop(answer.send(server.run_sync(handles, stream)))
+                Self::answer_sync(server, handles, stream, answer)
             }
+        }
+    }
+
+    fn answer_read<S: DeferredRunner<Variant = V>>(
+        server: &mut S,
+        descriptors: Vec<CopyDescriptor>,
+        stream: StreamId,
+        answer: Sender<DynFut<Result<Vec<Bytes>, ServerError>>>,
+    ) {
+        if !answer.is_closed() {
+            drop(answer.try_send(server.run_read(descriptors, stream)));
+        }
+    }
+
+    fn answer_sync<S: DeferredRunner<Variant = V>>(
+        server: &mut S,
+        handles: Vec<BufferBinding>,
+        stream: StreamId,
+        answer: Sender<DynFut<Result<(), ServerError>>>,
+    ) {
+        if !answer.is_closed() {
+            drop(answer.try_send(server.run_sync(handles, stream)));
         }
     }
 }
@@ -449,7 +442,7 @@ fn can_defer_launch<S: DeferredRunner>(server_can_defer: bool, bindings: &Kernel
         DeviceHandle::<S>::is_blocking(),
         server_can_defer,
         LaunchPurpose::running(),
-        StatisticsRecorder::current().is_some(),
+        StatisticsRecorder::is_current(),
         bindings.peers().next().is_some(),
     )
 }
@@ -470,6 +463,7 @@ fn allows_deferral(
 }
 
 /// Whether a read or sync may park behind waiting launches.
+#[inline]
 fn can_park<S: DeferredRunner>(backlog: Backlog) -> bool {
     !DeviceHandle::<S>::is_blocking() && backlog != Backlog::Empty
 }
@@ -482,62 +476,120 @@ fn dynamic_count(count: &CubeCount) -> Option<&BufferBinding> {
     }
 }
 
-/// The answer of a parked call: whatever the server sends, asking the existing device runner to
-/// resolve each time [`PARK_DELAY`] passes without one, so a waiter is never left parked.
+/// A scheduled wakeup for one device runner once [`PARK_DELAY`] elapses.
+#[derive(Clone, Copy)]
+struct ScheduledWakeup {
+    deadline: Instant,
+    device_id: DeviceId,
+    wake: fn(DeviceId),
+}
+
+impl PartialEq for ScheduledWakeup {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline
+    }
+}
+
+impl Eq for ScheduledWakeup {}
+
+impl PartialOrd for ScheduledWakeup {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScheduledWakeup {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.deadline.cmp(&other.deadline)
+    }
+}
+
+/// Submits one delayed resolution check to `device_id` on its existing runner, without spawning a
+/// new runner if the device already shut down or was released.
+fn wake_runner<S: DeferredRunner>(device_id: DeviceId) {
+    let Some(handle) = DeviceHandle::<S>::try_get(device_id) else {
+        return;
+    };
+    handle.submit(|server: &mut S| LaunchDeferrer::resolve_when_parked_due(server));
+    handle.flush_queue();
+}
+
+/// Schedules `wake_runner::<S>(device_id)` at `deadline` on the shared wakeup timer thread.
+fn schedule_wakeup<S: DeferredRunner>(deadline: Instant, device_id: DeviceId) {
+    static TIMER: OnceLock<mpsc::Sender<ScheduledWakeup>> = OnceLock::new();
+    let sender = TIMER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        drop(
+            std::thread::Builder::new()
+                .name("cubecl-deferral-timer".into())
+                .spawn(move || run_wakeup_timer(rx)),
+        );
+        tx
+    });
+    let _ = sender.send(ScheduledWakeup {
+        deadline,
+        device_id,
+        wake: wake_runner::<S>,
+    });
+}
+
+/// Sleeps until the next scheduled wakeup deadline and fires every due wakeup.
+fn run_wakeup_timer(rx: mpsc::Receiver<ScheduledWakeup>) {
+    let mut pending: BinaryHeap<Reverse<ScheduledWakeup>> = BinaryHeap::new();
+    loop {
+        let next = match pending.peek() {
+            None => match rx.recv() {
+                Ok(wakeup) => Some(wakeup),
+                Err(_) => return,
+            },
+            Some(Reverse(earliest)) => {
+                let wait = earliest.deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(wakeup) => Some(wakeup),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        };
+        if let Some(wakeup) = next {
+            pending.push(Reverse(wakeup));
+        }
+        let now = Instant::now();
+        while let Some(Reverse(earliest)) = pending.peek() {
+            if earliest.deadline > now {
+                break;
+            }
+            let Reverse(due) = pending.pop().expect("peeked entry should pop");
+            (due.wake)(due.device_id);
+        }
+    }
+}
+
+/// The answer of a parked call: awaits the async channel without blocking the polling thread, and
+/// surfaces a device-thread panic or server-dropped error if the channel closes unanswered.
 async fn parked_answer<S: DeferredRunner, T: Send + 'static>(
     waiting: Receiver<DynFut<Result<T, ServerError>>>,
     device_id: DeviceId,
     backend: &'static str,
 ) -> Result<T, ServerError> {
-    loop {
-        match waiting.recv_timeout(PARK_DELAY) {
-            Ok(answer) => return answer.await,
-            Err(RecvTimeoutError::Timeout) => {
-                if let Some(answer) = wake_parked_runner::<S, T>(&waiting, device_id, backend)? {
-                    return answer.await;
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => return Err(server_dropped(backend)),
-        }
+    match waiting.recv().await {
+        Ok(answer) => answer.await,
+        Err(_) => Err(dropped_or_panicked::<S>(device_id, backend)),
     }
 }
 
-/// Nudges an already-registered runner to resolve due parked waiters, returning any answer that
-/// arrived before the runner closed or failing when the runner is gone.
-fn wake_parked_runner<S: DeferredRunner, T: Send + 'static>(
-    waiting: &Receiver<DynFut<Result<T, ServerError>>>,
+/// Resumes a device-thread panic held on an existing runner, or reports that the server dropped.
+fn dropped_or_panicked<S: DeferredRunner>(
     device_id: DeviceId,
     backend: &'static str,
-) -> Result<Option<DynFut<Result<T, ServerError>>>, ServerError> {
-    let Some(handle) = DeviceHandle::<S>::try_get(device_id) else {
-        return match waiting.try_recv() {
-            Ok(answer) => Ok(Some(answer)),
-            Err(_) => Err(server_dropped(backend)),
-        };
-    };
-    match handle
-        .spawn(|server: &mut S| LaunchDeferrer::resolve_when_parked_due(server))
-        .join()
+) -> ServerError {
+    if let Some(handle) = DeviceHandle::<S>::try_get(device_id)
+        && let Err(err) = handle.spawn(|_| ()).join()
+        && let Some(payload) = err.into_panic()
     {
-        Ok(()) => Ok(None),
-        Err(err) => handle_wakeup_error(err, waiting, backend),
-    }
-}
-
-/// Resumes a runner panic raised during timeout resolution, or maps a closed/disconnected runner
-/// to either an already-sent answer or a drop error.
-fn handle_wakeup_error<T: Send + 'static>(
-    err: CallError,
-    waiting: &Receiver<DynFut<Result<T, ServerError>>>,
-    backend: &'static str,
-) -> Result<Option<DynFut<Result<T, ServerError>>>, ServerError> {
-    if let Some(payload) = err.into_panic() {
         std::panic::resume_unwind(payload);
     }
-    match waiting.try_recv() {
-        Ok(answer) => Ok(Some(answer)),
-        Err(_) => Err(server_dropped(backend)),
-    }
+    server_dropped(backend)
 }
 
 /// What a parked call answers once its server is gone without answering it.
@@ -590,20 +642,20 @@ mod tests {
         can_defer: bool,
         loaded: HashSet<ArtifactId<u32>>,
         queued: Vec<ArtifactId<u32>>,
-        prepare_compile_count: usize,
         compile_queued_count: usize,
+        can_defer_calls: core::cell::Cell<usize>,
         events: Vec<Event>,
     }
 
     impl FakeRunner {
         fn new() -> Self {
             Self {
-                deferred: DeferredLaunches::new(DeviceId::new(0, 0), "fake"),
+                deferred: DeferredLaunches::new(DeviceId::new(u16::MAX, u16::MAX), "fake"),
                 can_defer: true,
                 loaded: HashSet::new(),
                 queued: Vec::new(),
-                prepare_compile_count: 0,
                 compile_queued_count: 0,
+                can_defer_calls: core::cell::Cell::new(0),
                 events: Vec::new(),
             }
         }
@@ -631,25 +683,37 @@ mod tests {
         }
 
         fn can_defer(&self, _stream_id: StreamId) -> bool {
+            self.can_defer_calls.set(self.can_defer_calls.get() + 1);
             self.can_defer
         }
 
-        fn is_kernel_loaded(&self, id: &ArtifactId<u32>) -> bool {
-            self.loaded.contains(id)
+        fn try_run_loaded(
+            &mut self,
+            _kernel: &dyn CubeKernel,
+            launch: &mut Option<(ArtifactId<u32>, CubeCount, KernelArguments)>,
+            _stream_id: StreamId,
+        ) -> bool {
+            let id = &launch.as_ref().expect("launch should be present").0;
+            if !self.queued.is_empty() || !self.loaded.contains(id) {
+                return false;
+            }
+            let (_, count, _) = launch.take().expect("launch should be present");
+            let tag = match count {
+                CubeCount::Static(tag, _, _) => tag,
+                CubeCount::Dynamic(_) => u32::MAX,
+            };
+            self.events.push(Event::Launch(
+                tag,
+                LaunchPurpose::running(),
+                StatisticsRecorder::is_current(),
+            ));
+            true
         }
 
-        fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, variant: u32) {
-            let id = ArtifactId {
-                kernel: kernel.id(),
-                variant,
-            };
+        fn enqueue_kernel(&mut self, _kernel: Box<dyn CubeKernel>, id: ArtifactId<u32>) {
             if !self.loaded.contains(&id) {
                 self.queued.push(id);
             }
-        }
-
-        fn prepare_compile(&mut self) {
-            self.prepare_compile_count += 1;
         }
 
         fn compile_queued(&mut self) {
@@ -673,7 +737,7 @@ mod tests {
             self.events.push(Event::Launch(
                 tag,
                 LaunchPurpose::running(),
-                StatisticsRecorder::current().is_some(),
+                StatisticsRecorder::is_current(),
             ));
         }
 
@@ -734,7 +798,7 @@ mod tests {
     }
 
     fn parked_read(handle: &Handle) -> ParkedWaiter {
-        let (answer, _) = mpsc::channel();
+        let (answer, _) = channel::bounded(1);
         ParkedWaiter {
             stream: StreamId::current(),
             wait: ParkedWait::Read {
@@ -750,7 +814,7 @@ mod tests {
     }
 
     fn parked_sync(handle: &Handle) -> ParkedWaiter {
-        let (answer, _) = mpsc::channel();
+        let (answer, _) = channel::bounded(1);
         ParkedWaiter {
             stream: StreamId::current(),
             wait: ParkedWait::Sync {
@@ -767,12 +831,12 @@ mod tests {
     }
 
     fn expecting(streams: &[StreamId]) -> LaunchDeferrer<u32> {
-        let mut deferrer = LaunchDeferrer::new(DeviceId::new(0, 0), "test");
+        let mut deferrer = LaunchDeferrer::new(DeviceId::new(u16::MAX, u16::MAX), "test");
         let now = Instant::now();
         for stream in streams {
             deferrer.park(parked_on(*stream), now);
         }
-        deferrer.drain_into(&mut Vec::new(), &mut Vec::new(), Resolution::Expected);
+        deferrer.drain_into(&mut Vec::new(), &mut Vec::new());
         deferrer
     }
 
@@ -792,9 +856,21 @@ mod tests {
         let mut deferrer = LaunchDeferrer::new(DeviceId::new(0, 0), "test");
         deferrer.defer(launch(0, &[&buffer]));
 
-        deferrer.drain_into(&mut Vec::new(), &mut Vec::new(), Resolution::Forced);
+        deferrer.drain_into(&mut Vec::new(), &mut Vec::new());
 
         assert_eq!(deferrer.backlog(), Backlog::Empty);
+        assert!(!deferrer.binds(&buffer.to_binding()));
+    }
+
+    #[test]
+    fn clear_releases_pending_launches_and_bindings() {
+        let buffer = handle();
+        let mut deferrer = LaunchDeferrer::new(DeviceId::new(0, 0), "test");
+        deferrer.defer(launch(0, &[&buffer]));
+
+        deferrer.clear();
+
+        assert!(!deferrer.has_pending());
         assert!(!deferrer.binds(&buffer.to_binding()));
     }
 
@@ -816,7 +892,7 @@ mod tests {
         deferrer.park(parked_on(stream(1)), now);
         deferrer.park(parked_on(stream(2)), now);
 
-        assert_eq!(deferrer.due(now), Some(Resolution::Expected));
+        assert!(deferrer.due(now));
     }
 
     #[test]
@@ -825,7 +901,7 @@ mod tests {
         let now = Instant::now();
         deferrer.park(parked_on(stream(1)), now);
 
-        assert_eq!(deferrer.due(now), None);
+        assert!(!deferrer.due(now));
     }
 
     #[test]
@@ -833,25 +909,41 @@ mod tests {
         let mut deferrer = expecting(&[stream(1), stream(2)]);
         let now = Instant::now();
         deferrer.park(parked_on(stream(1)), now);
-        assert_eq!(deferrer.due(now + PARK_DELAY), Some(Resolution::Delayed));
+        assert!(deferrer.due(now + PARK_DELAY));
 
-        deferrer.drain_into(&mut Vec::new(), &mut Vec::new(), Resolution::Delayed);
+        deferrer.drain_into(&mut Vec::new(), &mut Vec::new());
         deferrer.park(parked_on(stream(1)), now);
 
-        assert_eq!(deferrer.due(now), Some(Resolution::Expected));
+        assert!(deferrer.due(now));
+    }
+
+    #[test]
+    fn forced_resolution_without_parked_waiters_does_not_add_expected_streams() {
+        let mut deferrer = LaunchDeferrer::new(DeviceId::new(0, 0), "test");
+        let mut pending = launch(1, &[]);
+        pending.stream = stream(1);
+        deferrer.defer(pending);
+
+        deferrer.drain_into(&mut Vec::new(), &mut Vec::new());
+
+        let now = Instant::now();
+        deferrer.park(parked_on(stream(2)), now);
+        assert!(deferrer.due(now));
     }
 
     #[test]
     fn a_new_stream_joins_the_batch() {
         let mut deferrer = expecting(&[stream(1)]);
         let now = Instant::now();
-        deferrer.note_launch(stream(3));
+        let mut pending = launch(1, &[]);
+        pending.stream = stream(3);
+        deferrer.defer(pending);
         deferrer.park(parked_on(stream(1)), now);
-        assert_eq!(deferrer.due(now), None);
+        assert!(!deferrer.due(now));
 
         deferrer.park(parked_on(stream(3)), now);
 
-        assert_eq!(deferrer.due(now), Some(Resolution::Expected));
+        assert!(deferrer.due(now));
     }
 
     #[test]
@@ -873,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn loaded_kernel_with_empty_backlog_runs_immediately() {
+    fn loaded_kernel_with_empty_backlog_runs_immediately_without_tracking_stream() {
         let mut runner = FakeRunner::new();
         let (kernel, id) = artifact_id(1);
         runner.loaded.insert(id.clone());
@@ -894,6 +986,8 @@ mod tests {
             [Event::Launch(1, LaunchPurpose::Work, false)]
         );
         assert_eq!(runner.compile_queued_count, 0);
+        assert_eq!(runner.can_defer_calls.get(), 0);
+        assert!(runner.deferred_launches().deferrer().launched.is_empty());
     }
 
     #[test]
@@ -925,7 +1019,6 @@ mod tests {
 
         LaunchDeferrer::resolve_pending(&mut runner);
 
-        assert_eq!(runner.prepare_compile_count, 1);
         assert_eq!(runner.compile_queued_count, 1);
         assert_eq!(
             runner.events,
@@ -942,7 +1035,6 @@ mod tests {
 
         LaunchDeferrer::resolve_pending(&mut runner);
 
-        assert_eq!(runner.prepare_compile_count, 0);
         assert_eq!(runner.compile_queued_count, 0);
         assert!(runner.events.is_empty());
     }
@@ -1015,45 +1107,6 @@ mod tests {
     }
 
     #[test]
-    fn non_deferrable_launch_on_empty_backlog_does_not_join_launched_streams() {
-        let mut runner = FakeRunner::new();
-        let (race_kernel, race_id) = artifact_id(1);
-        IssuedLaunch::unrecorded(LaunchPurpose::Race).run(|| {
-            LaunchDeferrer::defer_or_run(
-                &mut runner,
-                race_kernel,
-                race_id,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
-        });
-
-        let (work_kernel, work_id) = artifact_id(2);
-        let read_s2 = as_work(|| {
-            LaunchDeferrer::defer_or_run(
-                &mut runner,
-                work_kernel,
-                work_id,
-                CubeCount::Static(2, 1, 1),
-                KernelArguments::default(),
-                stream(2),
-            );
-            LaunchDeferrer::read(&mut runner, Vec::new(), stream(2))
-        });
-
-        assert_eq!(
-            runner.events,
-            [
-                Event::Launch(1, LaunchPurpose::Race, false),
-                Event::Launch(2, LaunchPurpose::Work, false),
-                Event::Read(stream(2)),
-            ]
-        );
-        block_on(read_s2).expect("stream 2 should resolve without waiting on stream 1");
-    }
-
-    #[test]
     fn race_launch_resolves_pending_with_unrecorded_work_purpose() {
         let mut runner = FakeRunner::new();
         let (k1, id1) = artifact_id(1);
@@ -1090,11 +1143,11 @@ mod tests {
     }
 
     #[test]
-    fn allows_deferral_accepts_plain_work_launch() {
-        assert!(allows_deferral(
+    fn allows_deferral_rejects_provisional_purpose() {
+        assert!(!allows_deferral(
             false,
             true,
-            LaunchPurpose::Work,
+            LaunchPurpose::Provisional,
             false,
             false
         ));
@@ -1230,6 +1283,36 @@ mod tests {
     }
 
     #[test]
+    fn dropped_parked_read_skips_device_read_on_resolve() {
+        let mut runner = FakeRunner::new();
+        let (k1, id1) = artifact_id(1);
+        as_work(|| {
+            LaunchDeferrer::defer_or_run(
+                &mut runner,
+                k1,
+                id1,
+                CubeCount::Static(1, 1, 1),
+                KernelArguments::default(),
+                stream(1),
+            );
+            runner
+                .deferred_launches_mut()
+                .deferrer_mut()
+                .expected
+                .insert(stream(2));
+            let dropped_read = LaunchDeferrer::read(&mut runner, Vec::new(), stream(1));
+            drop(dropped_read);
+        });
+
+        LaunchDeferrer::resolve_pending(&mut runner);
+
+        assert_eq!(
+            runner.events,
+            [Event::Launch(1, LaunchPurpose::Work, false)]
+        );
+    }
+
+    #[test]
     fn parked_waiter_between_launches_answers_before_later_launch() {
         let mut runner = FakeRunner::new();
         let (k1, id1) = artifact_id(1);
@@ -1247,7 +1330,8 @@ mod tests {
             runner
                 .deferred_launches_mut()
                 .deferrer_mut()
-                .note_launch(stream(2));
+                .expected
+                .insert(stream(2));
             let read_s1 = LaunchDeferrer::read(&mut runner, Vec::new(), stream(1));
             assert!(runner.events.is_empty());
 
@@ -1292,7 +1376,8 @@ mod tests {
             runner
                 .deferred_launches_mut()
                 .deferrer_mut()
-                .note_launch(stream(2));
+                .expected
+                .insert(stream(2));
             LaunchDeferrer::read(&mut runner, Vec::new(), stream(1))
         });
 
@@ -1315,33 +1400,17 @@ mod tests {
 
     #[test]
     fn dropping_server_fails_parked_waiter_with_backend_name() {
-        let (sender, receiver) = mpsc::channel::<DynFut<Result<(), ServerError>>>();
+        let (sender, receiver) = channel::bounded::<DynFut<Result<(), ServerError>>>(1);
         drop(sender);
         let err = block_on(parked_answer::<FakeRunner, ()>(
             receiver,
-            DeviceId::new(0, 0),
+            DeviceId::new(u16::MAX, u16::MAX),
             "cuda",
         ))
         .expect_err("a dropped server should fail parked waiters");
 
         assert!(
             err.to_string().contains("cuda"),
-            "error should name the backend: {err}"
-        );
-    }
-
-    #[test]
-    fn unregistered_runner_fails_parked_waiter_without_initializing() {
-        let (_sender, receiver) = mpsc::channel::<DynFut<Result<(), ServerError>>>();
-        let err = block_on(parked_answer::<FakeRunner, ()>(
-            receiver,
-            DeviceId::new(u16::MAX, u16::MAX),
-            "hip",
-        ))
-        .expect_err("an unregistered runner should fail after timeout");
-
-        assert!(
-            err.to_string().contains("hip"),
             "error should name the backend: {err}"
         );
     }

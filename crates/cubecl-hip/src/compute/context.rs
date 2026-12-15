@@ -68,9 +68,19 @@ impl HipContext {
         }
     }
 
-    /// Whether `id` is already loaded on the device under the active environment.
-    pub fn is_kernel_loaded(&self, id: &ArtifactId<()>) -> bool {
-        self.kernels.is_loaded(id)
+    /// Returns the already-loaded kernel for `id` when nothing is queued, or `None` when the
+    /// kernel must compile or queued kernels must compile first.
+    ///
+    /// # Guarantees
+    ///
+    /// Performs at most one cache lookup and never compiles or calls HIP driver APIs.
+    #[inline]
+    pub fn try_load_loaded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<()>,
+    ) -> Option<Result<HipCompiledKernel, LaunchError>> {
+        self.kernels.try_load_loaded(kernel, id)
     }
 
     /// Loads `kernel`, whose id is `id`, on the device, compiling it first
@@ -93,6 +103,15 @@ impl HipContext {
     /// loaded for a launch.
     pub fn queue_kernel(&mut self, kernel: Box<dyn CubeKernel>) {
         self.kernels.enqueue(kernel, ());
+    }
+
+    /// Queues `kernel` under an already-built `id`.
+    ///
+    /// # Assumptions
+    ///
+    /// `id.kernel` equals `kernel.id()`.
+    pub fn queue_kernel_with_id(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<()>) {
+        self.kernels.enqueue_with_id(kernel, id);
     }
 
     /// Executes a task on the given stream.

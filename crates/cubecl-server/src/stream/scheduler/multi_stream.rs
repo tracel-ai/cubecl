@@ -90,15 +90,6 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
         Some(self.tainter.parts().pool.get(stream_id)?.stream())
     }
 
-    /// Every created backend stream.
-    pub fn streams(&self) -> impl Iterator<Item = &B::Stream> {
-        self.tainter
-            .parts()
-            .pool
-            .streams()
-            .map(|slot| slot.stream())
-    }
-
     /// The backend stream on `stream_id`'s slot, created if it does not exist yet.
     pub fn get_or_insert(&mut self, stream_id: &StreamId) -> &mut B::Stream {
         self.get_or_insert_and_failures(stream_id).0

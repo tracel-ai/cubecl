@@ -69,6 +69,7 @@ impl Drop for HipServer {
     /// Waits for the device, frees what every stream's pools hold and destroys every graph:
     /// nothing resets the device after, so nothing else would.
     fn drop(&mut self) {
+        self.deferred.clear();
         let own = AmdDevice::from_id(self.device_id).index as i32;
         // SAFETY: selecting the device and waiting on it touch no memory of the server's.
         let idle = unsafe {
@@ -185,18 +186,23 @@ impl Server for HipServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
+        if launch_mode == LaunchMode::Queue {
+            DeferredLaunches::resolve_pending(self);
+            self.ctx.queue_kernel(kernel);
+            return;
+        }
         let id = ArtifactId {
             kernel: kernel.id(),
             variant: (),
         };
         match launch_mode {
-            LaunchMode::Queue => self.ctx.queue_kernel(kernel),
             LaunchMode::Execute => {
                 DeferredLaunches::launch(self, kernel, id, count, bindings, stream_id)
             }
             LaunchMode::Compile | LaunchMode::Resolve => {
                 self.launch_discarded(kernel.as_ref(), &id, bindings, stream_id, launch_mode)
             }
+            LaunchMode::Queue => unreachable!("handled above"),
         }
     }
 
@@ -210,6 +216,7 @@ impl Server for HipServer {
     }
 
     fn compile_queued(&mut self) {
+        DeferredLaunches::resolve_pending(self);
         self.ctx.compile_queued(self.streams.logger());
     }
 
@@ -401,6 +408,7 @@ impl Server for HipServer {
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
+        DeferredLaunches::resolve_pending(self);
         // A failed stream creation is reported by the next command on it.
         if let Ok(mut command) = self.command_no_inputs(stream_id) {
             command.allocation_mode(mode);
@@ -618,19 +626,34 @@ impl DeferredRunner for HipServer {
 
     fn can_defer(&self, stream_id: StreamId) -> bool {
         !self.utilities.captures.any_recording()
-            && !self
-                .streams
-                .get(&stream_id)
-                .is_some_and(|stream| stream.capturing.is_active())
             && self.ctx.profiler.is_empty()
+            && (!self.utilities.captures.any_active()
+                || !self
+                    .streams
+                    .get(&stream_id)
+                    .is_some_and(|stream| stream.capturing.is_active()))
     }
 
-    fn is_kernel_loaded(&self, id: &ArtifactId<()>) -> bool {
-        self.ctx.is_kernel_loaded(id)
+    fn try_run_loaded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        launch: &mut Option<(ArtifactId<()>, CubeCount, KernelArguments)>,
+        stream_id: StreamId,
+    ) -> bool {
+        let id = &launch.as_ref().expect("launch should be present").0;
+        let Some(loaded) = self.ctx.try_load_loaded(kernel, id) else {
+            return false;
+        };
+        let (id, count, bindings) = launch.take().expect("launch should be present");
+        match loaded {
+            Ok(loaded) => self.dispatch_loaded(loaded, id.kernel, count, bindings, stream_id),
+            Err(err) => self.fail_load(err, &bindings, stream_id, LaunchMode::Execute),
+        }
+        true
     }
 
-    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, _variant: ()) {
-        self.ctx.queue_kernel(kernel);
+    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<()>) {
+        self.ctx.queue_kernel_with_id(kernel, id);
     }
 
     fn compile_queued(&mut self) {
@@ -729,18 +752,18 @@ impl HipServer {
         let attempt = self
             .command_no_inputs(stream_id)?
             .initialize_memory(memory, size);
-        match attempt {
-            Ok(()) => Ok(()),
-            Err((memory, err))
-                if err.may_succeed_after_reclaim() && DeferredLaunches::has_pending(self) =>
-            {
-                DeferredLaunches::resolve_pending(self);
-                self.command_no_inputs(stream_id)?
-                    .initialize_memory(memory, size)
+        DeferredLaunches::retry_on_reclaimable_oom(
+            self,
+            attempt,
+            |(_, _, err)| err.may_succeed_after_reclaim(),
+            |server, (memory, placement, _)| {
+                server
+                    .command_no_inputs(stream_id)?
+                    .initialize_memory_at(memory, size, placement)
                     .map_err(|(_, err)| ServerError::from(err))
-            }
-            Err((_, err)) => Err(ServerError::from(err)),
-        }
+            },
+            |(_, _, err)| ServerError::from(err),
+        )
     }
 
     fn read_now(
@@ -826,7 +849,17 @@ impl HipServer {
         else {
             return;
         };
-        let kernel_id = id.kernel;
+        self.dispatch_loaded(loaded, id.kernel, count, bindings, stream_id);
+    }
+
+    fn dispatch_loaded(
+        &mut self,
+        loaded: HipCompiledKernel,
+        kernel_id: KernelId,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
         let io = loaded.io.as_deref();
         // What the launch does with memory of other devices, settled with
         // their owners however the launch ends.
@@ -839,16 +872,7 @@ impl HipServer {
         // them.
         let count = match self.resolve_cube_count(count, stream_id) {
             Ok(count) => count,
-            Err(err) => {
-                // The launch cannot run, so its outputs take the failure
-                // exactly as a failed launch's would: a tainted or unreadable
-                // count buffer travels to everything downstream of it.
-                let mut written = self.write_set();
-                written.extend(bindings.buffers_written(io).cloned());
-                peers.failed(&err);
-                self.fail_writing(stream_id, written, err);
-                return;
-            }
+            Err(err) => return self.fail_cube_count(err, &bindings, io, peers, stream_id),
         };
         // Zero threads: the driver rejects a zero grid dim, and a launch of
         // zero threads writes nothing — no scope opens, so a claim an earlier
@@ -926,6 +950,23 @@ impl HipServer {
     /// A discarded launch claims none. It was never going to write, so a failure in it
     /// leaves nothing stale, and tainting its buffers would fail unrelated
     /// reads of memory the run deliberately left alone.
+    fn fail_cube_count(
+        &mut self,
+        err: ServerError,
+        bindings: &KernelArguments,
+        io: Option<&[cubecl_server::kernel::BufferIOAttr]>,
+        peers: PeerLaunch,
+        stream_id: StreamId,
+    ) {
+        // The launch cannot run, so its outputs take the failure
+        // exactly as a failed launch's would: a tainted or unreadable
+        // count buffer travels to everything downstream of it.
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(io).cloned());
+        peers.failed(&err);
+        self.fail_writing(stream_id, written, err);
+    }
+
     fn load_or_fail(
         &mut self,
         kernel: &dyn CubeKernel,
@@ -934,10 +975,22 @@ impl HipServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) -> Option<HipCompiledKernel> {
-        let err = match self.ctx.load_kernel(kernel, id, self.streams.logger()) {
-            Ok(loaded) => return Some(loaded),
-            Err(err) => err,
-        };
+        match self.ctx.load_kernel(kernel, id, self.streams.logger()) {
+            Ok(loaded) => Some(loaded),
+            Err(err) => {
+                self.fail_load(err, bindings, stream_id, launch_mode);
+                None
+            }
+        }
+    }
+
+    fn fail_load(
+        &mut self,
+        err: cubecl_core::server::LaunchError,
+        bindings: &KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) {
         if !launch_mode.discards_launch() {
             // No compiled answer exists for a kernel that never compiled, so
             // the caller's declared IO decides what the failure claims: only
@@ -952,7 +1005,6 @@ impl HipServer {
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }
-        None
     }
 
     /// The stream a profiling window records its events into.

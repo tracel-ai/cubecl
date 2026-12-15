@@ -2,9 +2,9 @@
 
 use alloc::vec::Vec;
 use core::time::Duration;
-use std::sync::mpsc::Sender;
 
 use cubecl_common::bytes::Bytes;
+use cubecl_environment::future::channel::Sender;
 use cubecl_environment::{future::DynFut, stream::StreamId};
 
 use super::SharedKernel;
@@ -17,19 +17,6 @@ pub const MAX_PENDING_LAUNCH_COUNT: usize = 16;
 /// How long a waiter stays parked before the launches resolve without the streams still expected.
 pub const PARK_DELAY: Duration = Duration::from_millis(5);
 
-/// Why waiting launches resolve, which decides the streams the next batch expects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Resolution {
-    /// Every expected stream parked: the next batch expects every stream this one answered.
-    Expected,
-    /// The first waiter waited [`PARK_DELAY`]: the next batch expects only the streams that
-    /// parked, so a stream that went quiet is not waited for again.
-    Delayed,
-    /// A call that observes work, or the bound on held launches: the next batch expects every
-    /// stream this one answered.
-    Forced,
-}
-
 /// A read or a sync waiting for launches to resolve, and where its answer goes.
 #[derive(Debug)]
 pub struct ParkedWaiter {
@@ -39,7 +26,7 @@ pub struct ParkedWaiter {
     pub wait: ParkedWait,
 }
 
-/// What a parked waiter asked for, with the channel its answer goes through.
+/// What a parked waiter asked for, with the async channel its answer goes through.
 #[derive(Debug)]
 pub enum ParkedWait {
     /// A read of `descriptors`.
@@ -99,7 +86,7 @@ mod tests {
     use crate::server::Handle;
     use alloc::vec;
     use cubecl_common::device::{DeviceId, ServiceId};
-    use std::sync::mpsc;
+    use cubecl_environment::future::channel;
 
     fn handle() -> Handle {
         Handle::new(
@@ -113,7 +100,7 @@ mod tests {
     fn parked_read_bindings_yields_descriptor_handles() {
         let first = handle();
         let second = handle();
-        let (answer, _) = mpsc::channel();
+        let (answer, _) = channel::bounded(1);
         let waiter = ParkedWaiter {
             stream: StreamId::current(),
             wait: ParkedWait::Read {
@@ -142,7 +129,7 @@ mod tests {
     fn parked_sync_bindings_yields_checked_handles() {
         let first = handle();
         let second = handle();
-        let (answer, _) = mpsc::channel();
+        let (answer, _) = channel::bounded(1);
         let waiter = ParkedWaiter {
             stream: StreamId::current(),
             wait: ParkedWait::Sync {

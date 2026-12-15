@@ -10,6 +10,7 @@ use crate::compute::{
     },
     kernel_compiler::{BufferAlignment, CpuKernelCompiler},
     schedule::{BindingsResource, CpuTaskEnqueuer, ScheduleTask},
+    stream::CpuStream,
 };
 use cubecl_common::device::DeviceId;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
@@ -24,6 +25,7 @@ use cubecl_core::{
     zspace::{Shape, Strides, strides},
 };
 use cubecl_environment::backtrace::BackTrace;
+use cubecl_environment::collections::HashSet;
 use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_server::{
@@ -80,6 +82,8 @@ pub struct CpuServer {
     kernels: KernelLoader<CpuKernelCompiler>,
     /// Launches waiting for deferred batch compilation and parked reads or syncs.
     deferred: DeferredLaunches<BufferAlignment>,
+    /// Membership Usage: tokens of open profiling windows on this server.
+    open_profiles: HashSet<ProfilingToken>,
     /// Captured software graphs owned by this server.
     graphs: GraphKeeper,
     /// Scratch Usage, Membership Usage: stream ids collected for alignment or pause without
@@ -100,6 +104,7 @@ pub struct CpuServer {
 
 impl Drop for CpuServer {
     fn drop(&mut self) {
+        self.deferred.clear();
         // Wait for every stream's in-flight threadpool work before dropping graphs (guards and
         // scratch) and streams (`BytesStorage`).
         self.pause_execution();
@@ -168,6 +173,7 @@ impl CpuServer {
                 store,
             )),
             deferred: DeferredLaunches::new(device_id, "CPU"),
+            open_profiles: HashSet::new(),
             graphs: GraphKeeper::new(),
             streams_pool: Vec::new(),
             written_pool: Vec::new(),
@@ -311,7 +317,7 @@ impl CpuServer {
             .get_or_insert(&stream_id)
             .reject_neighbour_while_recording("launch", stream_id)?;
         bindings.check_arguments()?;
-        if self.scheduler.get_or_insert(&stream_id).status().recording {
+        if self.scheduler.get_or_insert(&stream_id).is_recording() {
             return self.record_launch(loaded, count, bindings, stream_id);
         }
         let io = loaded.mlir.io.as_deref();
@@ -840,30 +846,41 @@ impl DeferredRunner for CpuServer {
 
     fn can_defer(&self, stream_id: StreamId) -> bool {
         !self.utilities.captures.any_recording()
-            && !self
-                .scheduler
-                .get(&stream_id)
-                .is_some_and(|stream| stream.status().capturing)
-            && !self
-                .scheduler
-                .streams()
-                .any(|stream| stream.status().profiling)
+            && self.open_profiles.is_empty()
+            && (!self.utilities.captures.any_active()
+                || !self
+                    .scheduler
+                    .get(&stream_id)
+                    .is_some_and(CpuStream::is_capturing))
     }
 
-    fn is_kernel_loaded(&self, id: &ArtifactId<BufferAlignment>) -> bool {
-        self.kernels.is_loaded(id)
+    fn try_run_loaded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        launch: &mut Option<(ArtifactId<BufferAlignment>, CubeCount, KernelArguments)>,
+        stream_id: StreamId,
+    ) -> bool {
+        let id = &launch.as_ref().expect("launch should be present").0;
+        let Some(loaded) = self.kernels.try_load_loaded(kernel, id) else {
+            return false;
+        };
+        let (id, count, bindings) = launch.take().expect("launch should be present");
+        match loaded {
+            Ok(loaded) => self.dispatch(&loaded, id.kernel, count, bindings, stream_id),
+            Err(err) => self.fail_launch(err, &bindings, stream_id),
+        }
+        true
     }
 
-    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, variant: BufferAlignment) {
-        self.kernels.enqueue(kernel, variant);
-    }
-
-    fn prepare_compile(&mut self) {
-        self.pause_execution();
+    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<BufferAlignment>) {
+        self.kernels.enqueue_with_id(kernel, id);
     }
 
     fn compile_queued(&mut self) {
-        self.kernels.compile_queued(self.scheduler.logger());
+        if self.kernels.has_queued() {
+            self.pause_execution();
+            self.kernels.compile_queued(self.scheduler.logger());
+        }
     }
 
     fn run_launch(
@@ -975,7 +992,7 @@ impl Server for CpuServer {
                 .taint(err, descriptors.iter().map(|(desc, _)| &desc.handle));
             return;
         }
-        let recording = self.scheduler.get_or_insert(&stream_id).status().recording;
+        let recording = self.scheduler.get_or_insert(&stream_id).is_recording();
         // No health gate, as on every other backend: a failure is the
         // caller's to surface at its next flush, and refusing the write here
         // would leave the buffer unwritten for a caller whose flush has already
@@ -1039,18 +1056,23 @@ impl Server for CpuServer {
         // Storage bases and pool offsets are 64-byte aligned. A view can weaken that
         // guarantee, so a separate specialization is cached for its common alignment.
         let alignment = BufferAlignment::from_arguments(&bindings);
+        if launch_mode == LaunchMode::Queue {
+            DeferredLaunches::resolve_pending(self);
+            self.kernels.enqueue(kernel, alignment);
+            return;
+        }
         let id = ArtifactId {
             kernel: kernel.id(),
             variant: alignment,
         };
         match launch_mode {
-            LaunchMode::Queue => self.kernels.enqueue(kernel, alignment),
             LaunchMode::Execute => {
                 DeferredLaunches::launch(self, kernel, id, count, bindings, stream_id)
             }
             LaunchMode::Compile | LaunchMode::Resolve => {
                 self.compile_discarded(kernel.as_ref(), &id, stream_id)
             }
+            LaunchMode::Queue => unreachable!("handled above"),
         }
     }
 
@@ -1064,7 +1086,11 @@ impl Server for CpuServer {
     }
 
     fn compile_queued(&mut self) {
-        self.kernels.compile_queued(self.scheduler.logger());
+        DeferredLaunches::resolve_pending(self);
+        if self.kernels.has_queued() {
+            self.pause_execution();
+            self.kernels.compile_queued(self.scheduler.logger());
+        }
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -1097,8 +1123,12 @@ impl Server for CpuServer {
             .reject_while_recording("start_profile")?;
         DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
-        let stream = self.scheduler.get_or_insert(&stream_id);
-        stream.start_profile(stream_id)
+        let token = self
+            .scheduler
+            .get_or_insert(&stream_id)
+            .start_profile(stream_id)?;
+        self.open_profiles.insert(token);
+        Ok(token)
     }
 
     fn end_profile(
@@ -1106,6 +1136,7 @@ impl Server for CpuServer {
         stream_id: StreamId,
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
+        self.open_profiles.remove(&token);
         if let Err(err) = self
             .scheduler
             .get_or_insert(&stream_id)
@@ -1123,6 +1154,7 @@ impl Server for CpuServer {
     }
 
     fn abandon_profile(&mut self, stream_id: StreamId, token: ProfilingToken) {
+        self.open_profiles.remove(&token);
         // No `execute_streams`: an abandon measures nothing, so it leaves the
         // stream's queued work where it found it.
         self.scheduler
@@ -1131,6 +1163,7 @@ impl Server for CpuServer {
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
+        DeferredLaunches::resolve_pending(self);
         let stream = self.scheduler.get_or_insert(&stream_id);
         stream.allocation_mode(mode);
     }
@@ -1272,7 +1305,7 @@ impl Server for CpuServer {
             ));
         };
         DeferredLaunches::resolve_pending(self);
-        if !self.scheduler.get_or_insert(&stream_id).status().recording {
+        if !self.scheduler.get_or_insert(&stream_id).is_recording() {
             // Flush earlier queued work before `ExecuteScope::over` puts a provisional taint on
             // the graph's outputs, so an earlier launch that reads those outputs runs untainted.
             self.scheduler.execute_streams(&[stream_id]);

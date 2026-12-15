@@ -23,5 +23,4 @@ use shared_kernel::SharedKernel;
 #[cfg(multi_threading)]
 use types::{
     Backlog, MAX_PENDING_LAUNCH_COUNT, PARK_DELAY, ParkedWait, ParkedWaiter, PendingLaunch,
-    Resolution,
 };

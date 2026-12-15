@@ -48,29 +48,44 @@ pub trait DeferredRunner: DeviceService + 'static {
     /// on the device.
     fn can_defer(&self, stream_id: StreamId) -> bool;
 
-    /// Whether `id` is already loaded in memory under the active environment.
+    /// Dispatches one launch immediately when `launch`'s artifact is already loaded in memory with
+    /// nothing queued, returning `true` after taking `launch`, or returning `false` with `launch`
+    /// untouched when compilation or deferral is needed.
+    ///
+    /// # Assumptions
+    ///
+    /// `launch` is `Some((id, count, bindings))` on entry.
     ///
     /// # Guarantees
     ///
-    /// Side-effect-free: returns `true` only when `id` is loaded for the active environment
-    /// generation.
-    fn is_kernel_loaded(&self, id: &ArtifactId<Self::Variant>) -> bool;
+    /// - Performs at most one kernel-cache lookup and never compiles or re-defers.
+    /// - On a cache hit (including a register-spill refusal), takes `launch`, produces the exact
+    ///   same observable effect as [`run_launch`](Self::run_launch), and returns `true`.
+    /// - On a cache miss or non-empty loader queue, mutates nothing and returns `false` leaving
+    ///   `launch` intact.
+    fn try_run_loaded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        launch: &mut Option<(ArtifactId<Self::Variant>, CubeCount, KernelArguments)>,
+        stream_id: StreamId,
+    ) -> bool;
 
-    /// Queues `kernel` under `variant` in the server's kernel loader for batch compilation.
-    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, variant: Self::Variant);
-
-    /// Prepares the device before a batch compiles at least one unloaded kernel.
+    /// Queues `kernel` under `id` in the server's kernel loader for batch compilation.
     ///
-    /// A no-op by default; overridden by runtimes whose kernel execution competes with compilation
-    /// threads for CPU cores.
-    fn prepare_compile(&mut self) {}
+    /// # Guarantees
+    ///
+    /// Deduplicates already-loaded and already-queued artifacts so the next
+    /// [`compile_queued`](Self::compile_queued) compiles every missing queued artifact once.
+    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<Self::Variant>);
 
     /// Compiles every kernel currently queued in the server's kernel loader.
     ///
     /// # Guarantees
     ///
-    /// Ensures any required driver context is current on the calling thread before loading
-    /// compiled modules.
+    /// - Ensures any required driver context is current on the calling thread before loading
+    ///   compiled modules.
+    /// - On runtimes whose kernel execution competes with compilation threads for CPU cores,
+    ///   pauses execution whenever the loader queue is non-empty.
     fn compile_queued(&mut self);
 
     /// Loads `kernel` and dispatches one launch immediately, or claims its declared outputs on
@@ -78,8 +93,10 @@ pub trait DeferredRunner: DeviceService + 'static {
     ///
     /// # Guarantees
     ///
-    /// Runs every unit of device work inside an `ExecuteScope` and claims only declared outputs on
-    /// compilation failure.
+    /// - Never re-defers into [`DeferredLaunches`].
+    /// - Ensures any required driver context is current before driver calls.
+    /// - Runs every unit of device work inside an `ExecuteScope` and claims only declared outputs
+    ///   on compilation failure.
     fn run_launch(
         &mut self,
         kernel: &dyn CubeKernel,

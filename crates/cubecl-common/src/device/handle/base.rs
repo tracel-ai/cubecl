@@ -218,7 +218,11 @@ pub trait DeviceHandleSpec: Sized + Clone {
     fn new<S: DeviceService>(device_id: DeviceId) -> Self;
 
     /// Returns a transport for an already-initialized service on `device_id`, or `None` when none
-    /// is registered. Never initializes `S` or spawns a runner.
+    /// is registered.
+    ///
+    /// # Guarantees
+    ///
+    /// Never initializes `S`, spawns a runner, or panics when the service is closed or exiting.
     fn try_get<S: DeviceService>(device_id: DeviceId) -> Option<Self>;
 
     /// Retrieves the device ID for this handle.

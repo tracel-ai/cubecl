@@ -92,26 +92,29 @@ impl<T: CompilationTarget> KernelLoader<T> {
             },
         }
     }
-}
 
-impl<T: CompilationTarget> KernelLoader<T> {
-    /// Whether `id` is currently loaded in memory under the active environment.
+    /// Whether any kernels are queued waiting for compilation.
+    #[inline]
+    pub fn has_queued(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    /// Returns the already-loaded kernel for `id` when nothing is queued, or `None` when the
+    /// kernel must compile or queued kernels must compile first.
     ///
     /// # Guarantees
     ///
-    /// Side-effect-free: returns `true` only if `id` is loaded for the active environment
-    /// generation, returning `false` after an environment switch even before the next mutable call
-    /// clears stale entries.
-    pub fn is_loaded(&self, id: &ArtifactId<VariantOf<T>>) -> bool {
-        self.loaded.has(id)
-    }
-}
-
-impl<T: CompilationTarget> KernelLoader<T> {
-    /// The kernel loaded for `id`, if it is.
-    #[cfg(test)]
-    fn get(&mut self, id: &ArtifactId<VariantOf<T>>) -> Option<&T::Loaded> {
-        self.loaded.get(id).map(|loaded| &loaded.kernel)
+    /// Performs at most one cache lookup and never compiles or triggers driver module loads.
+    #[inline]
+    pub fn try_load_loaded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<VariantOf<T>>,
+    ) -> Option<Result<T::Loaded, LaunchError>> {
+        self.queue
+            .is_empty()
+            .then(|| self.launch_loaded(kernel, id))
+            .flatten()
     }
 
     /// The kernel loaded for `kernel`, under `id`, loading it first if it is
@@ -142,12 +145,68 @@ impl<T: CompilationTarget> KernelLoader<T> {
         id: &ArtifactId<VariantOf<T>>,
         logger: &ServerLogger,
     ) -> Result<T::Loaded, LaunchError> {
-        if self.queue.is_empty()
-            && let Some(loaded) = self.launch_loaded(kernel, id)
-        {
+        if let Some(loaded) = self.try_load_loaded(kernel, id) {
             return loaded;
         }
         self.load_missing(kernel, id, logger)
+    }
+
+    /// Compiles every queued kernel now, rather than inside the next
+    /// [`load`](Self::load), so the launch that follows pays for its own
+    /// kernel only. A queued kernel that fails reports it when it is launched.
+    pub fn compile_queued(&mut self, logger: &ServerLogger) {
+        self.compile_queue(None, logger);
+    }
+
+    /// Queues `kernel` under `variant`, to be compiled with the others when the
+    /// next kernel is [loaded](Self::load) for a launch, and only then. One
+    /// already loaded or queued is left alone; one that failed is tried again,
+    /// its failure dropped.
+    ///
+    /// The queue does not compile on its own when it grows: one phase over
+    /// everything queued lasts about as long as its slowest kernel, where
+    /// two phases would each wait on theirs.
+    pub fn enqueue(&mut self, kernel: Box<dyn CubeKernel>, variant: VariantOf<T>) {
+        let id = ArtifactId {
+            kernel: kernel.id(),
+            variant,
+        };
+        self.enqueue_with_id(kernel, id);
+    }
+
+    /// Queues `kernel` under an already-built `id`, avoiding recomputing [`KernelMetadata::id`].
+    ///
+    /// # Assumptions
+    ///
+    /// `id.kernel` equals `kernel.id()`.
+    pub fn enqueue_with_id(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<VariantOf<T>>) {
+        let purpose = LaunchPurpose::running();
+        // Before anything that leaves the kernel alone: a work's launch queued
+        // in a compile-only pass is the work's, whoever queued it first.
+        if purpose.is_works()
+            && let Some(work) = self.work.as_mut()
+        {
+            work.record(&id.kernel.stable_hash());
+        }
+        if self.loaded.contains(&id) {
+            return;
+        }
+        // Queued by a race first, a kernel the work queues too is the
+        // work's: its failure is then the work's to hear.
+        if self.queue.join(&id, purpose) {
+            return;
+        }
+        self.failed.remove(&id);
+        self.queue
+            .push(id, kernel, KernelRegistration::register(), purpose);
+    }
+}
+
+impl<T: CompilationTarget> KernelLoader<T> {
+    /// The kernel loaded for `id`, if it is.
+    #[cfg(test)]
+    fn get(&mut self, id: &ArtifactId<VariantOf<T>>) -> Option<&T::Loaded> {
+        self.loaded.get(id).map(|loaded| &loaded.kernel)
     }
 
     /// The kernel loaded for `id`, for the launch loading it on this thread,
@@ -226,13 +285,6 @@ impl<T: CompilationTarget> KernelLoader<T> {
         }
     }
 
-    /// Compiles every queued kernel now, rather than inside the next
-    /// [`load`](Self::load), so the launch that follows pays for its own
-    /// kernel only. A queued kernel that fails reports it when it is launched.
-    pub fn compile_queued(&mut self, logger: &ServerLogger) {
-        self.compile_queue(None, logger);
-    }
-
     /// Compiles the queue and `asked` together, keeping each kernel or why it
     /// failed.
     fn compile_queue(&mut self, asked: Option<Request<'_, VariantOf<T>>>, logger: &ServerLogger) {
@@ -265,40 +317,6 @@ impl<T: CompilationTarget> KernelLoader<T> {
         for outcome in self.compile(requests, logger) {
             self.keep(outcome);
         }
-    }
-
-    /// Queues `kernel` under `variant`, to be compiled with the others when the
-    /// next kernel is [loaded](Self::load) for a launch, and only then. One
-    /// already loaded or queued is left alone; one that failed is tried again,
-    /// its failure dropped.
-    ///
-    /// The queue does not compile on its own when it grows: one phase over
-    /// everything queued lasts about as long as its slowest kernel, where
-    /// two phases would each wait on theirs.
-    pub fn enqueue(&mut self, kernel: Box<dyn CubeKernel>, variant: VariantOf<T>) {
-        let id = ArtifactId {
-            kernel: kernel.id(),
-            variant,
-        };
-        let purpose = LaunchPurpose::running();
-        // Before anything that leaves the kernel alone: a work's launch queued
-        // in a compile-only pass is the work's, whoever queued it first.
-        if purpose.is_works()
-            && let Some(work) = self.work.as_mut()
-        {
-            work.record(&id.kernel.stable_hash());
-        }
-        if self.loaded.contains(&id) {
-            return;
-        }
-        // Queued by a race first, a kernel the work queues too is the
-        // work's: its failure is then the work's to hear.
-        if self.queue.join(&id, purpose) {
-            return;
-        }
-        self.failed.remove(&id);
-        self.queue
-            .push(id, kernel, KernelRegistration::register(), purpose);
     }
 
     /// Keeps a loaded kernel, or the reason it failed.
@@ -534,17 +552,6 @@ impl<K: Eq + core::hash::Hash, V> CompilationCache<K, V> {
     fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         self.reset_if_switched();
         self.entries.get_mut(key)
-    }
-
-    /// Whether `key` is loaded and still valid under the active environment, without mutating.
-    fn has(&self, key: &K) -> bool {
-        self.is_current() && self.entries.contains_key(key)
-    }
-
-    /// Whether the cache's generation still matches the active environment.
-    fn is_current(&self) -> bool {
-        self.generation
-            .is_none_or(|generation| generation == cubecl_environment::environment::generation())
     }
 
     /// Whether a kernel is loaded for `key` and still valid.
@@ -1092,44 +1099,48 @@ mod tests {
         );
 
         assert_eq!(loader.load(&Numbered(3), &id(3), &logger).unwrap(), 3);
-        assert!(loader.is_loaded(&id(3)));
         assert_eq!(
             loader.target.compiler.lowered(),
             4,
             "the queue compiled with it"
         );
         for number in 0..3 {
-            assert!(loader.is_loaded(&id(number)));
             assert_eq!(loader.get(&id(number)), Some(&number));
         }
     }
 
     #[test]
-    fn is_loaded_is_false_before_load() {
-        let loader = loader(2);
-        assert!(!loader.is_loaded(&id(1)));
+    fn try_load_loaded_returns_none_when_missing() {
+        let mut loader = loader(2);
+        assert!(loader.try_load_loaded(&Numbered(1), &id(1)).is_none());
     }
 
     #[test]
-    #[serial_test::serial(records)]
-    fn is_loaded_is_false_after_failed_load() {
+    fn try_load_loaded_returns_loaded_kernel_when_queue_empty() {
         let mut loader = loader(2);
         let logger = ServerLogger::default();
-
-        loader.target.compiler.failing = Some(1);
-        assert!(loader.load(&Numbered(1), &id(1), &logger).is_err());
-        assert!(!loader.is_loaded(&id(1)));
+        IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
+            assert_eq!(loader.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
+            assert_eq!(
+                loader
+                    .try_load_loaded(&Numbered(1), &id(1))
+                    .expect("loaded kernel should hit cache")
+                    .expect("loaded kernel should succeed"),
+                1
+            );
+        });
     }
 
     #[test]
-    fn compilation_cache_has_is_false_after_generation_mismatch() {
-        let mut cache = CompilationCache {
-            entries: HashMap::new(),
-            generation: Some(cubecl_environment::environment::generation().wrapping_add(1)),
-        };
-        cache.entries.insert(1u32, 42u32);
-
-        assert!(!cache.has(&1));
+    fn try_load_loaded_returns_none_when_queue_non_empty() {
+        let mut loader = loader(2);
+        let logger = ServerLogger::default();
+        IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
+            assert_eq!(loader.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
+            loader.enqueue(Box::new(Numbered(2)), ());
+            assert!(loader.has_queued());
+            assert!(loader.try_load_loaded(&Numbered(1), &id(1)).is_none());
+        });
     }
 
     /// A collector registers each kernel as it is queued under one of its

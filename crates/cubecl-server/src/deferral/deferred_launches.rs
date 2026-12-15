@@ -30,25 +30,30 @@ use crate::server::{BufferBinding, CopyDescriptor, CubeCount, KernelArguments, S
 ///   instance.
 /// - Every server entry point that observes or mutates work affected by pending launches (`write`
 ///   into bound memory, `flush`, `check`, `get_resource`, `memory_cleanup`, `memory_report`,
-///   profiling, graph capture/replay/destroy, discarded launches, collectives, and reclaimable OOM
-///   recovery in `initialize_memory`) resolves pending launches first via
+///   `allocation_mode`, `compile_queued`, `LaunchMode::Queue`, profiling, graph
+///   capture/replay/destroy, discarded launches, collectives, and reclaimable OOM recovery in
+///   `initialize_memory`) resolves pending launches first via
 ///   [`resolve_pending`](Self::resolve_pending) or [`resolve_for_write`](Self::resolve_for_write).
 /// - Internal server waits running on the device thread call [`DeferredRunner::run_sync`] directly
 ///   after [`resolve_pending`](Self::resolve_pending) rather than re-entering [`sync`](Self::sync).
+/// - Servers whose `Drop` frees memory pools before dropping fields call [`clear`](Self::clear)
+///   first so pending launches release their buffer bindings before cleanup runs.
 ///
 /// # Guarantees
 ///
 /// - Every deferred launch has the observable effect of one compiled and dispatched on arrival:
 ///   the same outputs, the same failure claims, and the same ordering against reads, syncs, and
 ///   host writes to shared allocations (including dynamic cube count buffers).
-/// - A launch of an already-loaded kernel issued while no launch waits runs immediately.
+/// - A launch of an already-loaded kernel issued while no launch waits runs immediately in one
+///   cache lookup with no deferral overhead.
 /// - A launch issued while any stream records a graph capture, while its own stream prepares a
 ///   capture, while any profiling window is open, while holding peer bindings, during a race or
 ///   provisional run, or under an open statistics override resolves pending launches and runs
 ///   eagerly.
-/// - A parked read or sync is answered in arrival order once its batch resolves, resumes any
-///   device-thread panic raised during timeout resolution, and returns a [`ServerError`] if the
-///   server drops or closes while it remains parked.
+/// - A parked read or sync awaits asynchronously without blocking executor threads, skips work if
+///   its future is dropped before resolution, resumes any device-thread panic raised during
+///   resolution, and returns a [`ServerError`] if the server drops or closes while it remains
+///   parked.
 #[derive(Debug)]
 pub struct DeferredLaunches<V = ()> {
     #[cfg(multi_threading)]
@@ -75,7 +80,15 @@ impl<V> DeferredLaunches<V> {
         }
     }
 
+    /// Drops any waiting launches and parked waiters without running them, releasing all buffer
+    /// bindings they hold before server teardown cleans up pools.
+    pub fn clear(&mut self) {
+        #[cfg(multi_threading)]
+        self.deferrer.clear();
+    }
+
     /// Whether any deferred launches are currently waiting to compile and run.
+    #[inline]
     pub fn has_pending<S: DeferredRunner<Variant = V>>(server: &S) -> bool {
         #[cfg(multi_threading)]
         {
@@ -89,6 +102,7 @@ impl<V> DeferredLaunches<V> {
     }
 
     /// Runs `kernel` now or defers it behind pending launches for parallel batch compilation.
+    #[inline]
     pub fn launch<S: DeferredRunner<Variant = V>>(
         server: &mut S,
         kernel: Box<dyn CubeKernel>,
@@ -139,6 +153,7 @@ impl<V> DeferredLaunches<V> {
 
     /// Compiles every waiting launch's kernel in one batch and runs all waiting launches and
     /// parked waiters in arrival order.
+    #[inline]
     pub fn resolve_pending<S: DeferredRunner<Variant = V>>(server: &mut S) {
         #[cfg(multi_threading)]
         LaunchDeferrer::resolve_pending(server);
@@ -148,6 +163,7 @@ impl<V> DeferredLaunches<V> {
 
     /// Resolves pending launches when `binding` names an allocation bound by a waiting launch or
     /// parked waiter.
+    #[inline]
     pub fn resolve_for_write<S: DeferredRunner<Variant = V>>(
         server: &mut S,
         binding: &BufferBinding,
@@ -157,14 +173,36 @@ impl<V> DeferredLaunches<V> {
         #[cfg(not(multi_threading))]
         let _ = (server, binding);
     }
+
+    /// Resolves pending launches and retries `attempt` once when it fails with a reclaimable error
+    /// while pending launches hold buffer bindings.
+    #[inline]
+    pub fn retry_on_reclaimable_oom<S: DeferredRunner<Variant = V>, T, E>(
+        server: &mut S,
+        attempt: Result<T, E>,
+        is_reclaimable: impl FnOnce(&E) -> bool,
+        retry: impl FnOnce(&mut S, E) -> Result<T, ServerError>,
+        into_err: impl FnOnce(E) -> ServerError,
+    ) -> Result<T, ServerError> {
+        match attempt {
+            Ok(value) => Ok(value),
+            Err(err) if is_reclaimable(&err) && Self::has_pending(server) => {
+                Self::resolve_pending(server);
+                retry(server, err)
+            }
+            Err(err) => Err(into_err(err)),
+        }
+    }
 }
 
 #[cfg(multi_threading)]
 impl<V> DeferredLaunches<V> {
+    #[inline]
     pub(crate) fn deferrer(&self) -> &LaunchDeferrer<V> {
         &self.deferrer
     }
 
+    #[inline]
     pub(crate) fn deferrer_mut(&mut self) -> &mut LaunchDeferrer<V> {
         &mut self.deferrer
     }

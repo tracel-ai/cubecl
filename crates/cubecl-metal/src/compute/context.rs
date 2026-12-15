@@ -29,9 +29,19 @@ impl MetalContext {
         }
     }
 
-    /// Whether `id` is already loaded on the device under the active environment.
-    pub fn is_loaded(&self, id: &ArtifactId<()>) -> bool {
-        self.kernels.is_loaded(id)
+    /// Returns the already-loaded pipeline for `id` when nothing is queued, or `None` when the
+    /// pipeline must compile or queued pipelines must compile first.
+    ///
+    /// # Guarantees
+    ///
+    /// Performs at most one cache lookup and never compiles or calls Metal APIs.
+    #[inline]
+    pub fn try_load_loaded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<()>,
+    ) -> Option<Result<MetalCompiledKernel, LaunchError>> {
+        self.kernels.try_load_loaded(kernel, id)
     }
 
     /// The pipeline for `kernel`, whose id is `id`, compiling it first when
@@ -54,5 +64,14 @@ impl MetalContext {
     /// loaded for a launch.
     pub fn queue(&mut self, kernel: Box<dyn CubeKernel>) {
         self.kernels.enqueue(kernel, ());
+    }
+
+    /// Queues `kernel` under an already-built `id`.
+    ///
+    /// # Assumptions
+    ///
+    /// `id.kernel` equals `kernel.id()`.
+    pub fn queue_with_id(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<()>) {
+        self.kernels.enqueue_with_id(kernel, id);
     }
 }

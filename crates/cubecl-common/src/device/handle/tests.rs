@@ -98,10 +98,13 @@ fn test_a_service_failing_to_start_leaves_the_other_services_of_its_device_servi
 }
 
 #[test]
-fn test_try_get_returns_none_before_registration_and_some_after() {
+fn try_get_returns_none_when_unregistered() {
     let unused = next_test_device_id();
     assert!(DeviceHandle::<UnavailableService>::try_get(unused).is_none());
+}
 
+#[test]
+fn try_get_returns_initialized_service() {
     let context = DeviceFixture::new(
         DeviceHandle::<TestDeviceState<1>>::new,
         DeviceHandle::<TestDeviceState<1>>::shutdown,

@@ -112,18 +112,18 @@ impl MetalServer {
         let attempt = self
             .command_no_inputs(stream_id)?
             .initialize_memory(memory, size);
-        match attempt {
-            Ok(()) => Ok(()),
-            Err((memory, err))
-                if err.may_succeed_after_reclaim() && DeferredLaunches::has_pending(self) =>
-            {
-                DeferredLaunches::resolve_pending(self);
-                self.command_no_inputs(stream_id)?
-                    .initialize_memory(memory, size)
+        DeferredLaunches::retry_on_reclaimable_oom(
+            self,
+            attempt,
+            |(_, _, err)| err.may_succeed_after_reclaim(),
+            |server, (memory, placement, _)| {
+                server
+                    .command_no_inputs(stream_id)?
+                    .initialize_memory_at(memory, size, placement)
                     .map_err(|(_, err)| ServerError::from(err))
-            }
-            Err((_, err)) => Err(ServerError::from(err)),
-        }
+            },
+            |(_, _, err)| ServerError::from(err),
+        )
     }
 
     fn compile_discarded(
@@ -184,10 +184,22 @@ impl MetalServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) -> Option<MetalCompiledKernel> {
-        let err = match self.context.load(kernel, id, &self.utilities.logger) {
-            Ok(compiled) => return Some(compiled),
-            Err(err) => err,
-        };
+        match self.context.load(kernel, id, &self.utilities.logger) {
+            Ok(compiled) => Some(compiled),
+            Err(err) => {
+                self.fail_load(err, bindings, stream_id, launch_mode);
+                None
+            }
+        }
+    }
+
+    fn fail_load(
+        &mut self,
+        err: cubecl_core::server::LaunchError,
+        bindings: &KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) {
         if !launch_mode.discards_launch() {
             let mut written = self.write_set();
             written.extend(bindings.buffers_written(None).cloned());
@@ -195,7 +207,21 @@ impl MetalServer {
         } else {
             self.profile_failure(&ServerError::Launch(err));
         }
-        None
+    }
+
+    fn fail_cube_count(
+        &mut self,
+        err: ServerError,
+        bindings: &KernelArguments,
+        io: Option<&[cubecl_server::kernel::BufferIOAttr]>,
+        stream_id: StreamId,
+    ) {
+        // The launch cannot run, so its outputs take the failure
+        // exactly as a failed launch's would: a tainted or unreadable
+        // count buffer travels to everything downstream of it.
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(io).cloned());
+        self.fail_writing(stream_id, written, err);
     }
 
     /// The grid dimensions this launch runs with, host-read from the count
@@ -329,7 +355,17 @@ impl MetalServer {
         else {
             return;
         };
-        let kernel_id = id.kernel;
+        self.dispatch_loaded(compiled, id.kernel, count, bindings, stream_id);
+    }
+
+    fn dispatch_loaded(
+        &mut self,
+        compiled: MetalCompiledKernel,
+        kernel_id: KernelId,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
         let io = compiled.io.clone();
 
         // The count resolves before the scope opens, because entering the
@@ -339,15 +375,7 @@ impl MetalServer {
         // them.
         let count = match self.resolve_cube_count(count, stream_id) {
             Ok(count) => count,
-            Err(err) => {
-                // The launch cannot run, so its outputs take the failure
-                // exactly as a failed launch's would: a tainted or unreadable
-                // count buffer travels to everything downstream of it.
-                let mut written = self.write_set();
-                written.extend(bindings.buffers_written(io.as_deref()).cloned());
-                self.fail_writing(stream_id, written, err);
-                return;
-            }
+            Err(err) => return self.fail_cube_count(err, &bindings, io.as_deref(), stream_id),
         };
         // Zero threadgroups writes nothing — no scope opens, so a claim an
         // earlier failure holds on the outputs stays exactly where it was.
@@ -395,19 +423,34 @@ impl DeferredRunner for MetalServer {
 
     fn can_defer(&self, stream_id: StreamId) -> bool {
         !self.utilities.captures.any_recording()
-            && !self
-                .streams
-                .get(&stream_id)
-                .is_some_and(|stream| stream.capturing.is_active())
             && self.timestamps.is_empty()
+            && (!self.utilities.captures.any_active()
+                || !self
+                    .streams
+                    .get(&stream_id)
+                    .is_some_and(|stream| stream.capturing.is_active()))
     }
 
-    fn is_kernel_loaded(&self, id: &ArtifactId<()>) -> bool {
-        self.context.is_loaded(id)
+    fn try_run_loaded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        launch: &mut Option<(ArtifactId<()>, CubeCount, KernelArguments)>,
+        stream_id: StreamId,
+    ) -> bool {
+        let id = &launch.as_ref().expect("launch should be present").0;
+        let Some(loaded) = self.context.try_load_loaded(kernel, id) else {
+            return false;
+        };
+        let (id, count, bindings) = launch.take().expect("launch should be present");
+        match loaded {
+            Ok(compiled) => self.dispatch_loaded(compiled, id.kernel, count, bindings, stream_id),
+            Err(err) => self.fail_load(err, &bindings, stream_id, LaunchMode::Execute),
+        }
+        true
     }
 
-    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, _variant: ()) {
-        self.context.queue(kernel);
+    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<()>) {
+        self.context.queue_with_id(kernel, id);
     }
 
     fn compile_queued(&mut self) {
@@ -557,18 +600,23 @@ impl Server for MetalServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
+        if launch_mode == LaunchMode::Queue {
+            DeferredLaunches::resolve_pending(self);
+            self.context.queue(kernel);
+            return;
+        }
         let id = ArtifactId {
             kernel: kernel.id(),
             variant: (),
         };
         match launch_mode {
-            LaunchMode::Queue => self.context.queue(kernel),
             LaunchMode::Execute => {
                 DeferredLaunches::launch(self, kernel, id, count, bindings, stream_id)
             }
             LaunchMode::Compile | LaunchMode::Resolve => {
                 self.compile_discarded(kernel.as_ref(), &id, &bindings, stream_id, launch_mode)
             }
+            LaunchMode::Queue => unreachable!("handled above"),
         }
     }
 
@@ -590,6 +638,7 @@ impl Server for MetalServer {
     }
 
     fn compile_queued(&mut self) {
+        DeferredLaunches::resolve_pending(self);
         self.context.compile_queued(&self.utilities.logger);
     }
 
@@ -794,6 +843,7 @@ impl Server for MetalServer {
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
+        DeferredLaunches::resolve_pending(self);
         if let Ok(mut command) = self.command_no_inputs(stream_id) {
             command.stream().device_memory_mut().mode(mode);
         }

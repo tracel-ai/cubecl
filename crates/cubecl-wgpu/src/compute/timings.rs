@@ -304,24 +304,7 @@ fn get_cur_timestamp(queue: &wgpu::Queue, device: &wgpu::Device, poison: &Poison
     u64::from_le_bytes((*view).try_into().unwrap())
 }
 
-/// Sampling mode and open-window state of a [`QueryProfiler`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QueryProfilerState {
-    /// Where this profiler's timestamps are sampled.
-    pub sampling: TimestampSampling,
-    /// Whether no profiling window is currently open.
-    pub is_empty: bool,
-}
-
 impl QueryProfiler {
-    /// Current sampling mode and open-window state of this profiler.
-    pub fn state(&self) -> QueryProfilerState {
-        QueryProfilerState {
-            sampling: self.sampling,
-            is_empty: self.timestamps.is_empty(),
-        }
-    }
-
     /// Creates a profiler drawing query sets from a shared device `budget`. The caller must
     /// have reserved one slot (via [`TimestampQuerySetBudget::try_acquire`]) beforehand; the
     /// profiler owns that slot and releases all it holds on drop.
@@ -407,10 +390,17 @@ impl QueryProfiler {
         }
     }
 
+    /// Where this profiler's timestamps are sampled, which says when the readback
+    /// [`stop_profile_setup`](Self::stop_profile_setup) returns may run, and what has to be
+    /// drained before a window opens.
+    pub fn sampling(&self) -> TimestampSampling {
+        self.sampling
+    }
+
     /// Stop the profiling on a device.
     ///
     /// Returns the readback of the window's timestamps, which the caller submits after the
-    /// command buffer holding the window's passes, once [`state`](Self::state)'s sampling mode
+    /// command buffer holding the window's passes, once [`sampling`](Self::sampling)
     /// allows.
     pub fn stop_profile_setup(
         &mut self,

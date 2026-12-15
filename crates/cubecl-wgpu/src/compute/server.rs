@@ -5,7 +5,6 @@ use std::marker::PhantomData;
 
 use super::graph::WgpuGraph;
 use super::storage::{WgpuResource, WgpuStorage};
-use super::stream::WgpuStream;
 use crate::WgpuCompiler;
 use crate::compute::artifact::WgpuArtifactCompiler;
 use crate::compute::pipelines::{MetadataLayout, WgpuPipelines};
@@ -28,6 +27,7 @@ use cubecl_core::{
     zspace::{Strides, strides},
 };
 use cubecl_environment::backtrace::BackTrace;
+use cubecl_environment::collections::HashSet;
 use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::MemoryDeviceProperties;
@@ -100,6 +100,8 @@ pub struct WgpuServer<C: WgpuCompiler> {
     graphs: HashMap<GraphId, WgpuGraph>,
     /// Launches waiting for deferred batch compilation and parked reads or syncs.
     deferred: DeferredLaunches<MetadataLayout>,
+    /// Membership Usage: tokens of open profiling windows on this server.
+    open_profiles: HashSet<ProfilingToken>,
     _compiler: PhantomData<C>,
 }
 
@@ -202,6 +204,7 @@ impl<C: WgpuCompiler> WgpuServer<C> {
             shared_bindings_pool: LeasePool::with_capacity(tasks_max * max_stream_count as usize),
             graphs: HashMap::new(),
             deferred: DeferredLaunches::new(device_id, "wgpu"),
+            open_profiles: HashSet::new(),
             _compiler: PhantomData,
         }
     }
@@ -217,21 +220,30 @@ impl<C: WgpuCompiler> WgpuServer<C> {
         relocating.relocate_when_wanted();
         let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         let update = stream.capturing.page_update();
-        match stream.memory.reserve(size, update, failures) {
+        let attempt = stream.memory.reserve(size, update, failures);
+        match attempt {
             Ok(reserved) => Ok(reserved),
             Err(err)
                 if update == PageUpdate::Allow
                     && err.may_succeed_after_reclaim()
                     && DeferredLaunches::has_pending(self) =>
             {
-                DeferredLaunches::resolve_pending(self);
-                let mut relocating = self.scheduler.relocating(stream_id);
-                relocating.relocate_when_wanted();
-                let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
-                stream.memory.reserve(size, update, failures)
+                self.reclaim_and_retry_reserve(size, update, stream_id)
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn reclaim_and_retry_reserve(
+        &mut self,
+        size: u64,
+        update: PageUpdate,
+        stream_id: StreamId,
+    ) -> Result<ManagedMemoryHandle, IoError> {
+        DeferredLaunches::resolve_pending(self);
+        drop(self.scheduler.relocating(stream_id).reclaim());
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
+        stream.memory.reserve(size, update, failures)
     }
 
     fn prepare_bindings(
@@ -339,11 +351,25 @@ impl<C: WgpuCompiler> WgpuServer<C> {
     ) {
         DeferredLaunches::resolve_pending(self);
         if let Err(err) = self.pipelines.load(kernel, id, self.scheduler.logger()) {
-            let error = ServerError::Launch(err);
             self.scheduler
                 .get_or_insert(&stream_id)
-                .profile_failure(&error);
+                .profile_failure(&ServerError::Launch(err));
         }
+    }
+
+    fn fail_launch(
+        &mut self,
+        err: cubecl_core::server::LaunchError,
+        args: &KernelArguments,
+        stream_id: StreamId,
+    ) {
+        let error = ServerError::Launch(err);
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .profile_failure(&error);
+        let mut written = self.write_set();
+        written.extend(args.buffers_written(None).cloned());
+        self.fail_writing(stream_id, written, error);
     }
 
     fn run_launch(
@@ -354,25 +380,25 @@ impl<C: WgpuCompiler> WgpuServer<C> {
         args: KernelArguments,
         stream_id: StreamId,
     ) {
-        let loaded = self.pipelines.load(kernel, &id, self.scheduler.logger());
+        match self.pipelines.load(kernel, &id, self.scheduler.logger()) {
+            Ok(loaded) => self.dispatch_loaded(loaded, id.kernel, count, args, stream_id),
+            Err(err) => self.fail_launch(err, &args, stream_id),
+        }
+    }
+
+    fn dispatch_loaded(
+        &mut self,
+        loaded: WgpuCompiledKernel,
+        kernel_id: cubecl_server::id::KernelId,
+        count: CubeCount,
+        args: KernelArguments,
+        stream_id: StreamId,
+    ) {
         let WgpuCompiledKernel {
             pipeline,
             compiler_info,
             io,
-        } = match loaded {
-            Ok(entry) => entry,
-            Err(err) => {
-                let error = ServerError::Launch(err);
-                self.scheduler
-                    .get_or_insert(&stream_id)
-                    .profile_failure(&error);
-                let mut written = self.write_set();
-                written.extend(args.buffers_written(None).cloned());
-                self.fail_writing(stream_id, written, error);
-                return;
-            }
-        };
-        let kernel_id = id.kernel;
+        } = loaded;
 
         // Skip, do not taint: a launch whose input cannot be trusted does not
         // run. Running it is not merely wasted device time — a buffer holding
@@ -484,19 +510,34 @@ impl<C: WgpuCompiler> DeferredRunner for WgpuServer<C> {
 
     fn can_defer(&self, stream_id: StreamId) -> bool {
         !self.utilities.captures.any_recording()
-            && !self
-                .scheduler
-                .get(&stream_id)
-                .is_some_and(|stream| stream.capturing.is_active())
-            && !self.scheduler.streams().any(WgpuStream::is_profiling)
+            && self.open_profiles.is_empty()
+            && (!self.utilities.captures.any_active()
+                || !self
+                    .scheduler
+                    .get(&stream_id)
+                    .is_some_and(|stream| stream.capturing.is_active()))
     }
 
-    fn is_kernel_loaded(&self, id: &ArtifactId<MetadataLayout>) -> bool {
-        self.pipelines.is_loaded(id)
+    fn try_run_loaded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        launch: &mut Option<(ArtifactId<MetadataLayout>, CubeCount, KernelArguments)>,
+        stream_id: StreamId,
+    ) -> bool {
+        let id = &launch.as_ref().expect("launch should be present").0;
+        let Some(loaded) = self.pipelines.try_load_loaded(kernel, id) else {
+            return false;
+        };
+        let (id, count, bindings) = launch.take().expect("launch should be present");
+        match loaded {
+            Ok(loaded) => self.dispatch_loaded(loaded, id.kernel, count, bindings, stream_id),
+            Err(err) => self.fail_launch(err, &bindings, stream_id),
+        }
+        true
     }
 
-    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, variant: MetadataLayout) {
-        self.pipelines.enqueue(kernel, variant);
+    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<MetadataLayout>) {
+        self.pipelines.enqueue_with_id(kernel, id);
     }
 
     fn compile_queued(&mut self) {
@@ -737,22 +778,28 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         launch_mode: LaunchMode,
     ) {
         let layout = MetadataLayout::from(&args.info);
+        if launch_mode == LaunchMode::Queue {
+            DeferredLaunches::resolve_pending(self);
+            self.pipelines.enqueue(kernel, layout);
+            return;
+        }
         let id = ArtifactId {
             kernel: kernel.id(),
             variant: layout,
         };
         match launch_mode {
-            LaunchMode::Queue => self.pipelines.enqueue(kernel, layout),
             LaunchMode::Execute => {
                 DeferredLaunches::launch(self, kernel, id, count, args, stream_id)
             }
             LaunchMode::Compile | LaunchMode::Resolve => {
                 self.compile_discarded(kernel.as_ref(), &id, stream_id)
             }
+            LaunchMode::Queue => unreachable!("handled above"),
         }
     }
 
     fn compile_queued(&mut self) {
+        DeferredLaunches::resolve_pending(self);
         self.pipelines.compile_queued(self.scheduler.logger());
     }
 
@@ -789,8 +836,12 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
             .reject_while_recording("start_profile")?;
         DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
-        let stream = self.scheduler.get_or_insert(&stream_id);
-        stream.start_profile(stream_id)
+        let token = self
+            .scheduler
+            .get_or_insert(&stream_id)
+            .start_profile(stream_id)?;
+        self.open_profiles.insert(token);
+        Ok(token)
     }
 
     fn end_profile(
@@ -798,6 +849,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
         stream_id: StreamId,
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
+        self.open_profiles.remove(&token);
         DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.get_or_insert(&stream_id);
@@ -806,6 +858,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     }
 
     fn abandon_profile(&mut self, stream_id: StreamId, token: ProfilingToken) {
+        self.open_profiles.remove(&token);
         // No `execute_streams`: the default reaches this through `end_profile`,
         // which has to flush what it is about to measure. An abandon measures
         // nothing, so it leaves the stream's queued work where it found it.
@@ -855,6 +908,7 @@ impl<C: WgpuCompiler> Server for WgpuServer<C> {
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
+        DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.get_or_insert(&stream_id);
         stream.memory.mode(mode);

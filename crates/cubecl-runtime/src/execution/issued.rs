@@ -62,6 +62,11 @@ impl IssuedLaunch {
     pub fn running_recorder() -> Option<Option<StatisticsRecorder>> {
         running::recorder()
     }
+
+    /// Whether the launch running on this thread carries a recorder, without cloning it.
+    pub fn is_recorded() -> Option<bool> {
+        running::is_recorded()
+    }
 }
 
 /// The launch running on this thread.
@@ -90,6 +95,15 @@ mod running {
                 .map(|launch| launch.recorder.clone())
         })
     }
+
+    pub fn is_recorded() -> Option<bool> {
+        RUNNING.with(|running| {
+            running
+                .borrow()
+                .as_ref()
+                .map(|launch| launch.recorder.is_some())
+        })
+    }
 }
 
 /// The launch running: with no threads to be local to, one for the process.
@@ -113,6 +127,13 @@ mod running {
             .lock()
             .as_ref()
             .map(|launch| launch.recorder.clone())
+    }
+
+    pub fn is_recorded() -> Option<bool> {
+        RUNNING
+            .lock()
+            .as_ref()
+            .map(|launch| launch.recorder.is_some())
     }
 }
 

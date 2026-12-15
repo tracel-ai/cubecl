@@ -295,20 +295,37 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// # Errors
     ///
-    /// Returns `(memory, err)` when the memory cannot be reserved or bound, e.g. when the device
-    /// is out of memory, giving `memory` back so the caller may resolve deferred work and retry or
-    /// record the failure on its [binding](ManagedMemoryHandle::to_binding).
+    /// Returns `(memory, placement, err)` when the memory cannot be reserved or bound, e.g. when
+    /// the device is out of memory, giving `memory` and its planned [`Placement`] back so the
+    /// caller may resolve deferred work and retry via
+    /// [`initialize_memory_at`](Self::initialize_memory_at) without re-running capture placement.
     pub fn initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
         size: u64,
-    ) -> Result<(), (ManagedMemoryHandle, IoError)> {
+    ) -> Result<(), (ManagedMemoryHandle, Placement, IoError)> {
         let current = self.streams.current_id();
         let placement = self
             .streams
             .current_mut()
             .capturing_mut()
             .place(current, size);
+        self.initialize_memory_at(memory, size, placement)
+            .map_err(|(memory, err)| (memory, placement, err))
+    }
+
+    /// Completes a previously planned [`initialize_memory`](Self::initialize_memory) attempt at
+    /// `placement` without advancing the stream capture's allocation planner a second time.
+    ///
+    /// # Errors
+    ///
+    /// Returns `(memory, err)` if reservation or binding still fails.
+    pub fn initialize_memory_at(
+        &mut self,
+        memory: ManagedMemoryHandle,
+        size: u64,
+        placement: Placement,
+    ) -> Result<(), (ManagedMemoryHandle, IoError)> {
         match self.try_allocate_at(size, memory, placement) {
             Ok(()) => Ok(()),
             // The recording already failed on it, and `stop_capture` reports
@@ -336,32 +353,6 @@ impl<'a, D: Driver> Command<'a, D> {
             .place(current, size);
         self.try_allocate_at(size, memory, placement)
             .map_err(|(_, err)| err)
-    }
-
-    fn try_allocate_at(
-        &mut self,
-        size: u64,
-        memory: ManagedMemoryHandle,
-        placement: Placement,
-    ) -> Result<(), (ManagedMemoryHandle, IoError)> {
-        let reserved = match placement {
-            Placement::Output => self.reserve_as(size, AllocationKind::GraphOutput),
-            Placement::Pools => self.reserve(size),
-        };
-        let reserved = match reserved {
-            Ok(reserved) => reserved,
-            Err(err) => return Err((memory, err)),
-        };
-        // Taken before the handle moves into the pool. A recorded output's binding outlives this
-        // command: the graph it seals into writes the buffer on every replay, in stream order.
-        let binding = memory.to_binding();
-        self.bind(reserved, memory);
-        let current = self.streams.current_id();
-        self.streams
-            .current_mut()
-            .capturing_mut()
-            .allocated(current, size, binding, placement);
-        Ok(())
     }
 
     /// Release what the current stream's storage deferred.
@@ -959,6 +950,32 @@ impl<D: Driver> Command<'_, D> {
                 backtrace: BackTrace::capture(),
                 reason: "the binding's stream was never created on this device".into(),
             })
+    }
+
+    fn try_allocate_at(
+        &mut self,
+        size: u64,
+        memory: ManagedMemoryHandle,
+        placement: Placement,
+    ) -> Result<(), (ManagedMemoryHandle, IoError)> {
+        let reserved = match placement {
+            Placement::Output => self.reserve_as(size, AllocationKind::GraphOutput),
+            Placement::Pools => self.reserve(size),
+        };
+        let reserved = match reserved {
+            Ok(reserved) => reserved,
+            Err(err) => return Err((memory, err)),
+        };
+        // Taken before the handle moves into the pool. A recorded output's binding outlives this
+        // command: the graph it seals into writes the buffer on every replay, in stream order.
+        let binding = memory.to_binding();
+        self.bind(reserved, memory);
+        let current = self.streams.current_id();
+        self.streams
+            .current_mut()
+            .capturing_mut()
+            .allocated(current, size, binding, placement);
+        Ok(())
     }
 }
 
