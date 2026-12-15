@@ -201,7 +201,7 @@ impl TileMatrix {
 
         #[unroll]
         for p in 0..upto {
-            if comptime!(window_sizes_dimensions) {
+            if window_sizes_dimensions {
                 out.push(bound.at(p));
             } else {
                 out.push(comptime!(space.extent_at(p) as u32));
