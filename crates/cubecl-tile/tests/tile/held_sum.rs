@@ -4,7 +4,7 @@
 //! other order, a one-wide one between them, against the host.
 //!
 //! Also a register sum over a gathered or a computed operand, contracted a tap step at a time and
-//! drained as it is or mapped by a [`CellMapper`], against the host.
+//! drained, against the host.
 //!
 //! [`Tile::scratch_in_lines`]: cubecl_tile::Tile::scratch_in_lines
 //! [`DimensionSlices::scale_add`]: cubecl_tile::DimensionSlices::scale_add
@@ -12,14 +12,12 @@
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{client::Client, prelude::*, std::tensor::TensorHandle, zspace::Shape};
 use cubecl_tile::{
-    CellMapper, CellMapperExpand, Dimension, Launcher, Levels, Partitioning, Projection, Region,
-    Scratch, Semiring, SoftwareMatmul, Space, StageStorage, Tile, TileSpec, TileTensor,
-    TileTensorLaunch,
+    Dimension, Launcher, Levels, Partitioning, Projection, Region, Scratch, Semiring,
+    SoftwareMatmul, Space, StageStorage, Tile, TileSpec, TileTensor, TileTensorLaunch,
     kind::Boundary,
     launch::BoundaryPolicy,
     layout::PhysicalAxisMap,
     procedural::{MemoryValues, Procedural, Reads, Recipe, RecipeCoords, RecipeExpand, Sum},
-    space::Coords,
 };
 
 use super::{Form, implied};
@@ -233,32 +231,9 @@ const CHANNELS: usize = 6;
 const CHANNEL_LINE: usize = 2;
 const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(64);
 
-/// What the launch does to a finished sum before draining it.
-#[cube]
-trait SumFinisher: 'static + Send + Sync {
-    fn finish(sum: &mut Tile);
-}
-
-struct PlainSumFinisher;
-
-#[cube]
-impl SumFinisher for PlainSumFinisher {
-    fn finish(_sum: &mut Tile) {}
-}
-
-/// Maps the sum through [`Ramp`].
-struct RampSumFinisher;
-
-#[cube]
-impl SumFinisher for RampSumFinisher {
-    fn finish(sum: &mut Tile) {
-        sum.along(N).map::<f32, Ramp>(&Ramp {});
-    }
-}
-
-/// `out = lhs · rhs`, each tile's sum held in registers over the tap steps and finished by `F`.
+/// `out = lhs · rhs`, each tile's sum held in registers over the tap steps.
 #[cube(launch)]
-fn held_over_steps<F: SumFinisher>(
+fn held_over_steps(
     lhs: &TileTensor<'_>,
     rhs: &TileTensor<'_>,
     out: &mut TileTensor<'_>,
@@ -267,7 +242,7 @@ fn held_over_steps<F: SumFinisher>(
     let (lhs, rhs, out) = (lhs.tile(&space), rhs.tile(&space), out.tile_mut(&space));
     for tile in space {
         let out_tile = out.at(&tile);
-        let mut sum = out_tile.register_accumulator::<f32>(
+        let sum = out_tile.register_accumulator::<f32>(
             &lhs.at(&tile),
             &rhs.at(&tile),
             comptime!(BLOCK),
@@ -277,7 +252,6 @@ fn held_over_steps<F: SumFinisher>(
             let mut held = sum.at(&step);
             held.mma(&lhs.at(&step), &rhs.at(&step));
         }
-        F::finish(&mut sum);
         sum.drained_into(&out_tile);
     }
 }
@@ -313,130 +287,11 @@ fn held_over_summed_weights(
     }
 }
 
-/// Four times the sum, plus where its line starts, counted from the tile's origin.
-#[derive(CubeType, Clone)]
-struct Ramp;
-
-#[cube]
-impl CellMapper for Ramp {
-    fn map<W: Size>(&self, at: &Coords<u32>, sum: Vector<f32, W>) -> Vector<f32, W> {
-        let offset = at.at(0usize) * 100 + at.at(1usize);
-        sum * Vector::new(4.0) + Vector::<f32, W>::cast_from(f32::cast_from(offset))
-    }
-}
-
-/// What [`Ramp`] makes of the sum at `[m, n]`, the first cell of its line.
-fn ramped(sum: f32, m: usize, n: usize) -> i32 {
-    (4. * sum) as i32 + (100 * (m % TILE_ROWS) + n % TILE_COLUMNS) as i32
-}
-
-/// Half-integers, exact in `f32`, whose products sum to quarters: [`Ramp`]'s `4 ×` makes a sum an
-/// integer.
+/// Half-integers, exact in `f32`, whose products sum to quarters.
 fn halves(len: usize, salt: usize) -> Vec<f32> {
     (0..len)
         .map(|i| ((i * 7 + salt) % 9) as f32 - 3.5)
         .collect()
-}
-
-/// [`RampSumFinisher`] into an `i32` output `[ROWS, COLUMNS]` whose rows lie `stride` apart in a
-/// buffer filled with `fill`: the whole buffer, and the operands on the host.
-fn run_mapped(stride: usize, fill: f32) -> (HostData, Vec<f32>, Vec<f32>) {
-    let client: Client = cubecl::test_device().client();
-    let launcher = tap_launcher(&client, COLUMNS);
-    let x = halves(ROWS + TAPS - 1, 1);
-    let w = halves(TAPS * COLUMNS, 3);
-    let lhs = tensor(&client, &[x.len()], x.clone());
-    let rhs = tensor(&client, &[TAPS, COLUMNS], w.clone());
-    let out = TestInput::builder(client.clone(), Shape::new([ROWS, stride]))
-        .dtype(i32::elem_type_native())
-        .custom(vec![fill; ROWS * stride])
-        .generate_without_host_data();
-    let mut window = out.clone().binding();
-    window.shape = [ROWS, COLUMNS].into();
-    window.strides = [stride, 1].into();
-
-    held_over_steps::launch::<RampSumFinisher>(
-        &client,
-        launcher.cube_count(),
-        launcher.cube_dim(),
-        operand(&lhs, windowed_rows()),
-        operand(&rhs, TileSpec::direct(&[K, N])),
-        TileTensorLaunch::new(
-            window.into_tensor_arg(),
-            i32::elem_type_native(),
-            1,
-            TileSpec::direct(&[M, N]).boundary(BoundaryPolicy::Every(Boundary::Zero)),
-        ),
-        launcher.partitioning_arg(),
-    );
-
-    let out = HostData::from_tensor_handle(&client, out, HostDataType::I32);
-    (out, x, w)
-}
-
-#[test]
-fn a_mapped_sum_drains_only_its_window_cells() {
-    const FILL: i32 = -999_999;
-    let stride = COLUMNS + TILE_COLUMNS;
-    let (out, x, w) = run_mapped(stride, FILL as f32);
-    for m in 0..ROWS {
-        for n in 0..stride {
-            let want = if n < COLUMNS {
-                ramped(window_sum(&x, &w, m, n), m, n)
-            } else {
-                FILL
-            };
-            assert_eq!(out.get_i32(&[m, n]), want, "[{m}, {n}]");
-        }
-    }
-}
-
-/// Columns in whole lines of [`LINE`], the last tile half past them.
-const LINED_COLUMNS: usize = 36;
-
-#[test]
-fn a_sum_mapped_in_lines_stores_at_f16() {
-    let client: Client = cubecl::test_device().client();
-    let (f16_ty, f32_ty) = (half::f16::elem_type_native(), f32::elem_type_native());
-    if !client.properties().supports_type(f16_ty) {
-        ValidationResult::Skipped("device stores no f16".to_string()).enforce();
-        return;
-    }
-    let launcher = tap_launcher(&client, LINED_COLUMNS);
-    let x = halves(ROWS + TAPS - 1, 1);
-    let w = halves(TAPS * LINED_COLUMNS, 3);
-    let lhs = tensor(&client, &[x.len()], x.clone());
-    let rhs = tensor(&client, &[TAPS, LINED_COLUMNS], w.clone());
-    let out = TestInput::builder(client.clone(), Shape::new([ROWS, LINED_COLUMNS]))
-        .dtype(f16_ty)
-        .zeros()
-        .generate_without_host_data();
-    let lined = |handle: &TensorHandle, dtype, dimensions: &[Dimension]| {
-        TileTensorLaunch::new(
-            handle.clone().binding().into_tensor_arg(),
-            dtype,
-            LINE,
-            TileSpec::direct(dimensions).boundary(BoundaryPolicy::Every(Boundary::Zero)),
-        )
-    };
-
-    held_over_steps::launch::<RampSumFinisher>(
-        &client,
-        launcher.cube_count(),
-        launcher.cube_dim(),
-        operand(&lhs, windowed_rows()),
-        lined(&rhs, f32_ty, &[K, N]),
-        lined(&out, f16_ty, &[M, N]),
-        launcher.partitioning_arg(),
-    );
-
-    let out = HostData::from_tensor_handle(&client, out, HostDataType::F32);
-    for m in 0..ROWS {
-        for n in 0..LINED_COLUMNS {
-            let want = ramped(window_sum(&x, &w, m, n), m, n - n % LINE);
-            assert_eq!(out.get_f32(&[m, n]), want as f32, "[{m}, {n}]");
-        }
-    }
 }
 
 /// One tile of the output a turn, its taps walked in steps.
@@ -500,7 +355,7 @@ fn held_sum_over_a_gathered_lhs_matches_the_host() {
     let rhs = tensor(&client, &[TAPS, COLUMNS], w.clone());
     let out = tensor(&client, &[ROWS, COLUMNS], vec![0.; ROWS * COLUMNS]);
 
-    held_over_steps::launch::<PlainSumFinisher>(
+    held_over_steps::launch(
         &client,
         launcher.cube_count(),
         launcher.cube_dim(),
@@ -554,7 +409,7 @@ fn held_partials_over_a_gathered_lhs_match_the_host() {
         ],
     ));
 
-    held_over_steps::launch::<PlainSumFinisher>(
+    held_over_steps::launch(
         &client,
         launcher.cube_count(),
         launcher.cube_dim(),

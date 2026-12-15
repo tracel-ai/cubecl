@@ -12,10 +12,9 @@ use crate::space::base::Space;
 use crate::space::matrix::MatrixDimensions;
 use crate::tile::accumulator::drain::Drain;
 use crate::tile::base::Tile;
-use crate::tile::cell_mapper::{CellMapper, CellMapperExpand};
 use crate::tile::cell_scales::{CellScales, HeldCell};
 use crate::tile::kind::memory::base::Memory;
-use crate::tile::kind::memory::view::matrix::{MatrixViewMut, TileMatrix};
+use crate::tile::kind::memory::view::matrix::MatrixViewMut;
 use crate::tile::kind::procedural::kind::Procedural;
 use crate::tile::kind::raw::{Raw, Registers};
 use crate::tile::slices::{Broadcast, DimensionSlices};
@@ -367,30 +366,6 @@ impl RegisterData {
                     line.insert(j, DimensionSlices::mul_exp_cell::<E>(line.extract(j), cell));
                 }
                 data[at] = line;
-            }
-        }
-    }
-
-    /// `self[c] = mapper(c, self[c])`, a line at a time, at its coordinates over `space`, the
-    /// space of a tile the block holds whole.
-    pub fn map_along<E: Float, M: CellMapper>(&mut self, mapper: &M, #[comptime] space: &Space) {
-        register_line_width(self.vector_size);
-        let data = self.data.at_mut::<E>();
-        #[unroll]
-        for r in 0..self.mr {
-            #[unroll]
-            for n in 0..self.nr {
-                let at = self.line_index(r, n);
-                let coords = TileMatrix::value_coords(
-                    (r as u32).runtime(),
-                    (n as u32).runtime(),
-                    0usize,
-                    space,
-                    comptime!(self.dimensions),
-                    comptime!(self.vector_size),
-                );
-                let sum = Vector::<f32, RA>::cast_from(data[at]);
-                data[at] = Vector::<E, RA>::cast_from(mapper.map::<RA>(&coords, sum));
             }
         }
     }

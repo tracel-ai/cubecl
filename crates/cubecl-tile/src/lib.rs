@@ -29,8 +29,8 @@
 //! or [`Decoded`](kind::Decoded), served from a [`GlobalOperand`](kind::GlobalOperand), computed by
 //! a [`Procedural`](procedural::Procedural) recipe from its
 //! [`RecipeCoords`](procedural::RecipeCoords) or read as [`MemoryValues`](procedural::MemoryValues),
-//! cut into [`DimensionSlices`] that a [`CellMapper`] maps, summed into a
-//! [`PlanesOutput`](kind::PlanesOutput), [`SmemAccumulation`](kind::SmemAccumulation) or
+//! cut into [`DimensionSlices`], summed into a [`PlanesOutput`](kind::PlanesOutput),
+//! [`SmemAccumulation`](kind::SmemAccumulation) or
 //! [`SmemSlotsAccumulation`](kind::SmemSlotsAccumulation), its lanes placed by a [`LaneMap`]; the
 //! [`Stages`] and [`Slot`](stage::Slot)s a walk fills; an
 //! [`OnlineSoftmax`](ops::softmax::OnlineSoftmax) and its
@@ -141,7 +141,6 @@ pub use stage::base::{FactorStage, StageSource, StageStorage};
 pub use stage::pipeline::base::Stages;
 pub use tile::accumulator::base::Scratch;
 pub use tile::base::{Tile, TileExpand};
-pub use tile::cell_mapper::{CellMapper, CellMapperExpand};
 pub use tile::kind::memory::access::{Widening, WideningRefusal};
 pub use tile::kind::plane::mma::lane_runs::LaneMap;
 pub use tile::slices::{DimensionSlices, DimensionSlicesExpand};

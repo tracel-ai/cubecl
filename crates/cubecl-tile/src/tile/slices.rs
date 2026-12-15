@@ -7,15 +7,12 @@ use cubecl::prelude::*;
 use crate::space::base::Space;
 use crate::space::dimension::Dimension;
 use crate::space::partition::compute_scope::ComputeScope;
-use crate::space::share::{SplitShare, unit_share};
 use crate::tile::base::Tile;
-use crate::tile::cell_mapper::CellMapper;
 use crate::tile::kind::base::TileKind;
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
 use crate::tile::kind::plane::mma::base::MmaData;
 use crate::tile::kind::plane::registers::RegisterData;
-use crate::tile::placement::Placement;
 
 /// Who keeps a tile's slices, and so how a slice is read whole.
 #[allow(clippy::large_enum_variant)]
@@ -53,12 +50,6 @@ pub struct DimensionSlices {
     space: Space,
     #[cube(comptime)]
     dimension: Dimension,
-    /// Whether the holder of the slices has every cell of the tile, each summed whole.
-    #[cube(comptime)]
-    whole: bool,
-    /// Whether the tile carries scales its drain applies.
-    #[cube(comptime)]
-    scaled: bool,
 }
 
 #[cube]
@@ -79,26 +70,11 @@ pub fn along(this: &Tile, #[comptime] dimension: Dimension) -> DimensionSlices {
              slices"
         ),
     };
-    let whole = comptime!(holds_whole_cells(&this.placement()));
-    let scaled = this.carried_scales().scaled();
     DimensionSlices {
         kind,
         space,
         dimension,
-        whole,
-        scaled,
     }
-}
-
-/// Whether the holder of a tile at `place` has all of its cells, no level splitting what a sum of
-/// them contracts.
-fn holds_whole_cells(place: &Placement) -> bool {
-    let space = &place.space;
-    space.leaf(place.below()) == *space
-        && place.levels.iter().all(|level| {
-            !unit_share(level, space).reduces()
-                && SplitShare::new(level, space, space) == SplitShare::Whole
-        })
 }
 
 /// [`along`] of a window, which the plane that holds it reads slice by slice.
@@ -152,51 +128,6 @@ fn fragments_slices_per_unit<Served: Numeric>(
 
 #[cube]
 impl DimensionSlices {
-    /// `self[c] = mapper(c, self[c])` on a register sum, in place, so
-    /// [`drained_into`](Tile::drained_into) stores the mapped values. `c` counts from the tile's
-    /// origin in the order of the sum's space: a mapper that needs a cell's place in the launch
-    /// adds the region's origin itself.
-    ///
-    /// # Assumptions
-    ///
-    /// - The slices are a unit's register block holding every cell of the tile.
-    /// - No level splits among units, planes or cubes a dimension the tile's space lacks. Such a
-    ///   split is taken to be of the sum's contraction, whether or not an operand holds the
-    ///   dimension.
-    /// - The sum carries no scales, which its drain would apply after the map.
-    /// - `E` is the element the sum holds.
-    ///
-    /// # Guarantees
-    ///
-    /// - Every cell of the tile is mapped, those the drain's window masks among them.
-    /// - Each line is mapped in `f32` and kept at `E`: an `f64` sum comes out rounded to `f32`.
-    ///
-    /// # Panics
-    ///
-    /// Expansion panics where an Assumption is broken.
-    pub fn map<E: Float, M: CellMapper>(&mut self, mapper: &M) {
-        let whole = self.whole;
-        comptime!(assert!(
-            whole,
-            "DimensionSlices::map: each unit should hold every cell of {:?}, summed whole; a \
-             level cuts it into blocks or splits its contraction",
-            self.space
-        ));
-        let scaled = self.scaled;
-        comptime!(assert!(
-            !scaled,
-            "DimensionSlices::map: the sum carries scales its drain applies, after the map"
-        ));
-        match &mut self.kind {
-            DimensionSlicesKind::Registers(block) => block.map_along::<E, M>(mapper, &self.space),
-            DimensionSlicesKind::Window(_)
-            | DimensionSlicesKind::Fragments(_)
-            | DimensionSlicesKind::Fragment(_) => {
-                panic!("DimensionSlices::map: only a register block is mapped in place")
-            }
-        }
-    }
-
     /// `self[i, s] = self[i, s] · scale + bias[i, s]`, the procedural `bias` read at each cell's
     /// coordinates, windowed to the same region as the tile. A cmma fragment is drained first
     /// into a window of shared memory the calling plane holds.
@@ -585,146 +516,9 @@ fn broadcast_stride(broadcast: &Space, dimension: Dimension) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::algebra::semiring::Semiring;
-    use crate::ops::matmul::software_matmul::SoftwareMatmul;
-    use crate::space::coords::Coords;
-    use crate::space::matrix::MatrixDimensions;
-    use crate::space::partition::level::Level;
-    use crate::space::partition::levels::Levels;
-    use crate::stage::base::StageStorage;
-    use crate::test_scope::test_scope;
-    use crate::tile::base::TileExpand;
-    use crate::tile::cell_mapper::CellMapperExpand;
-    use crate::tile::kind::plane::registers::Accumulation;
-    use cubecl::ir::Scope;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
-    const K: Dimension = Dimension(2);
-
-    /// The extents of the small sums a map is refused on.
-    const ROWS: usize = 2;
-    const COLS: usize = 4;
-    /// A line of one value, and a step contracting one.
-    const SCALAR: usize = 1;
-    /// A line of one cell's partials, one for each value a step contracts.
-    const PARTIALS: usize = 4;
-
-    #[derive(CubeType, Clone)]
-    struct Negation;
-
-    #[cube]
-    impl CellMapper for Negation {
-        fn map<W: Size>(&self, _at: &Coords<u32>, sum: Vector<f32, W>) -> Vector<f32, W> {
-            -sum
-        }
-    }
-
-    /// A `ROWS × COLS` register sum over `[M, N]` with `levels` below it, contracting `step`
-    /// values a step, its lines as wide.
-    #[cube]
-    fn register_sum(#[comptime] levels: Vec<Level>, #[comptime] step: usize) -> Tile {
-        let space = comptime!(Space::new(&[(M, ROWS), (N, COLS)]));
-        let block = RegisterData::alloc::<f32>(
-            ROWS,
-            COLS,
-            comptime!(MatrixDimensions::trailing(&space)),
-            step,
-            step,
-            comptime!(SoftwareMatmul::with_register_budget(16)),
-            comptime!(Accumulation::Contraction(Semiring::SumProd)),
-        );
-        Tile::new::<f32>(
-            TileKind::new_PlaneTile(PlaneTile::new_Registers(block)),
-            comptime!(Placement::new(space, 0, levels)),
-        )
-    }
-
-    /// A `ROWS × COLS` window of shared memory a plane holds.
-    #[cube]
-    fn plane_window() -> Tile {
-        let space = comptime!(Space::new(&[(M, ROWS), (N, COLS)]));
-        let window =
-            Tile::shared::<f32>(comptime!(space.clone()), comptime!(StageStorage::STRIDED));
-        let levels = comptime!(
-            Levels::leaf(&[(M, ROWS), (N, COLS)])
-                .planes(&[(M, 1)])
-                .build()
-        );
-        Tile::new::<f32>(
-            window.kind().clone(),
-            comptime!(Placement::new(space, 1, levels)),
-        )
-    }
-
-    fn map_negated(scope: &Scope, tile: &TileExpand) {
-        along::expand(scope, tile, N)
-            .__expand_map_method::<f32, Negation>(scope, &NegationExpand {});
-    }
-
-    #[test]
-    #[should_panic(expected = "a level cuts it into blocks")]
-    fn a_sum_cut_into_blocks_is_not_mapped() {
-        let scope = test_scope();
-        let levels = Levels::leaf(&[(M, 1), (N, 4)]).walk_every(&[M]).build();
-
-        map_negated(&scope, &register_sum::expand(&scope, levels, SCALAR));
-    }
-
-    #[test]
-    #[should_panic(expected = "splits its contraction")]
-    fn a_sum_split_across_units_is_not_mapped() {
-        let scope = test_scope();
-        let levels = Levels::leaf(&[(K, 4)]).units(&[(K, 2)]).build();
-
-        map_negated(&scope, &register_sum::expand(&scope, levels, SCALAR));
-    }
-
-    #[test]
-    #[should_panic(expected = "splits its contraction")]
-    fn a_sum_split_across_planes_is_not_mapped() {
-        let scope = test_scope();
-        let levels = Levels::leaf(&[(K, 4)]).planes(&[(K, 2)]).build();
-
-        map_negated(&scope, &register_sum::expand(&scope, levels, SCALAR));
-    }
-
-    #[test]
-    #[should_panic(expected = "splits its contraction")]
-    fn a_sum_split_across_cubes_is_not_mapped() {
-        let scope = test_scope();
-        let levels = Levels::leaf(&[(K, 4)]).cubes(&[K]).build();
-
-        map_negated(&scope, &register_sum::expand(&scope, levels, SCALAR));
-    }
-
-    /// What a gathered `lhs` against an rhs vectorized along `K` leaves in a block.
-    #[test]
-    #[should_panic(expected = "partials, summed only at its drain")]
-    fn a_line_of_partials_is_not_mapped() {
-        let scope = test_scope();
-
-        map_negated(&scope, &register_sum::expand(&scope, Vec::new(), PARTIALS));
-    }
-
-    #[test]
-    #[should_panic(expected = "carries scales its drain applies")]
-    fn a_scaled_sum_is_not_mapped() {
-        let scope = test_scope();
-        let sum = register_sum::expand(&scope, Vec::new(), SCALAR);
-        let space = Space::new(&[(M, ROWS), (N, COLS)]);
-        let scale = Tile::__expand_shared::<f32>(&scope, space, StageStorage::STRIDED);
-
-        map_negated(&scope, &sum.__expand_mul_method(&scope, &scale));
-    }
-
-    #[test]
-    #[should_panic(expected = "only a register block is mapped")]
-    fn a_window_is_not_mapped() {
-        let scope = test_scope();
-
-        map_negated(&scope, &plane_window::expand(&scope));
-    }
 
     /// A tile over a dimension the space spans at another extent is no broadcast of it.
     #[test]
