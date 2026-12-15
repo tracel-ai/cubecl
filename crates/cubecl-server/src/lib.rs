@@ -40,9 +40,9 @@
 //!
 //! # Deferred compilation
 //!
-//! [`deferral::DeferredLaunches`] holds work launches waiting for unloaded kernels and parks
-//! reads and syncs behind them so kernels from concurrent streams compile together in one
-//! parallel batch through [`deferral::DeferredRunner`].
+//! [`deferral::DeferredServer`] wraps an eager [`deferral::DeferredRunner`] so work launches
+//! waiting for unloaded kernels compile together in one parallel batch across streams while reads
+//! and syncs park behind them.
 //!
 //! # Host memory
 //!

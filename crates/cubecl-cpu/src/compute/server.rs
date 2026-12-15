@@ -1,6 +1,6 @@
 use cubecl_llvm::PlironOptions;
 use cubecl_server::compiler::{ArtifactId, KernelLoader};
-use cubecl_server::deferral::{DeferredLaunches, DeferredRunner};
+use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::memory_management::relocation::{DeviceRelocator, RelocationReason};
 
 use crate::compute::{
@@ -10,9 +10,8 @@ use crate::compute::{
     },
     kernel_compiler::{BufferAlignment, CpuKernelCompiler},
     schedule::{BindingsResource, CpuTaskEnqueuer, ScheduleTask},
-    stream::CpuStream,
 };
-use cubecl_common::device::DeviceId;
+use cubecl_common::device::{DeviceId, ServiceId};
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::{DeviceCaptures, ServerStorage};
 use cubecl_core::{
@@ -25,7 +24,6 @@ use cubecl_core::{
     zspace::{Shape, Strides, strides},
 };
 use cubecl_environment::backtrace::BackTrace;
-use cubecl_environment::collections::HashSet;
 use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_server::{
@@ -74,16 +72,15 @@ use std::sync::Arc;
 /// - While a stream prepares or records a graph capture, its launches bypass deferral, its
 ///   allocations follow the capture's placement plan so graphs on the stream share pinned pages,
 ///   and `graph_destroy` and drop wait for in-flight threadpool work before releasing graph pins.
+pub type CpuServer = DeferredServer<CpuComputeServer>;
+
+/// The CPU device's eager compute server, wrapped by [`DeferredServer`] as [`CpuServer`].
 #[derive(Debug)]
-pub struct CpuServer {
+pub struct CpuComputeServer {
     scheduler: SchedulerMultiStream<CpuTaskEnqueuer>,
     utilities: Arc<ServerUtilities>,
     /// The kernels compiled so far, and how to compile another.
     kernels: KernelLoader<CpuKernelCompiler>,
-    /// Launches waiting for deferred batch compilation and parked reads or syncs.
-    deferred: DeferredLaunches<BufferAlignment>,
-    /// Membership Usage: tokens of open profiling windows on this server.
-    open_profiles: HashSet<ProfilingToken>,
     /// Captured software graphs owned by this server.
     graphs: GraphKeeper,
     /// Scratch Usage, Membership Usage: stream ids collected for alignment or pause without
@@ -102,9 +99,8 @@ pub struct CpuServer {
     reserved_pool: Vec<ManagedMemoryHandle>,
 }
 
-impl Drop for CpuServer {
+impl Drop for CpuComputeServer {
     fn drop(&mut self) {
-        self.deferred.clear();
         // Wait for every stream's in-flight threadpool work before dropping graphs (guards and
         // scratch) and streams (`BytesStorage`).
         self.pause_execution();
@@ -112,7 +108,7 @@ impl Drop for CpuServer {
     }
 }
 
-impl ScopedWriter for CpuServer {
+impl ScopedWriter for CpuComputeServer {
     type Streams = SchedulerMultiStream<CpuTaskEnqueuer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
@@ -130,9 +126,8 @@ impl ScopedWriter for CpuServer {
     }
 }
 
-impl CpuServer {
+impl CpuComputeServer {
     pub fn new(
-        device_id: DeviceId,
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
         f16_evaluation: F16Evaluation,
@@ -172,8 +167,6 @@ impl CpuServer {
                 #[cfg(compilation_cache)]
                 store,
             )),
-            deferred: DeferredLaunches::new(device_id, "CPU"),
-            open_profiles: HashSet::new(),
             graphs: GraphKeeper::new(),
             streams_pool: Vec::new(),
             written_pool: Vec::new(),
@@ -185,7 +178,7 @@ impl CpuServer {
     }
 }
 
-impl CpuServer {
+impl CpuComputeServer {
     fn prepare_bindings(&mut self, bindings: KernelArguments) -> Result<BindingsResource, IoError> {
         let mut resources = Vec::with_capacity(bindings.resources.len());
         for binding in bindings.resources {
@@ -264,7 +257,6 @@ impl CpuServer {
         id: &ArtifactId<BufferAlignment>,
         stream_id: StreamId,
     ) {
-        DeferredLaunches::resolve_pending(self);
         if let Err(err) = self.load_for_launch(kernel, id) {
             self.scheduler
                 .get_or_insert(&stream_id)
@@ -530,6 +522,7 @@ impl CpuServer {
         stream_id: StreamId,
         size: u64,
         kind: AllocationKind,
+        resolve: Option<&mut dyn FnMut(&mut Self)>,
     ) -> Result<ManagedMemoryHandle, IoError> {
         let update = self
             .scheduler
@@ -546,7 +539,7 @@ impl CpuServer {
                 self.fail_capture_page_update(stream_id, err)
             }
             Err(err) if update != PageUpdate::Allow || !err.may_succeed_after_reclaim() => Err(err),
-            Err(err) => self.reclaim_and_retry(stream_id, size, kind, err),
+            Err(err) => self.reclaim_and_retry(stream_id, size, kind, err, resolve),
         }
     }
 
@@ -568,12 +561,52 @@ impl CpuServer {
         size: u64,
         kind: AllocationKind,
         err: IoError,
+        resolve: Option<&mut dyn FnMut(&mut Self)>,
     ) -> Result<ManagedMemoryHandle, IoError> {
         log::warn!("CPU allocation of {size} B failed ({err}); reclaiming and retrying");
-        DeferredLaunches::resolve_pending(self);
+        if let Some(resolve) = resolve {
+            resolve(self);
+        }
         self.make_room(stream_id, &err, kind);
         let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         stream.reserve_as(size, PageUpdate::Allow, kind, failures)
+    }
+
+    fn initialize_memory_inner(
+        &mut self,
+        memory: ManagedMemoryHandle,
+        size: u64,
+        stream_id: StreamId,
+        resolve: Option<&mut dyn FnMut(&mut Self)>,
+    ) -> Result<(), ServerError> {
+        let stream = self.scheduler.get_or_insert(&stream_id);
+        let placement = stream.capturing().place(stream_id, size);
+        let kind = match placement {
+            Placement::Output => AllocationKind::GraphOutput,
+            Placement::Pools => stream.capturing().allocation_kind(stream_id),
+        };
+        let reserved = match self.reserve_with_retry(stream_id, size, kind, resolve) {
+            Ok(reserved) => reserved,
+            Err(IoError::PageUpdateForbidden { .. })
+                if self
+                    .scheduler
+                    .get_or_insert(&stream_id)
+                    .capturing()
+                    .is_owned_by(stream_id) =>
+            {
+                // The recording already failed on it, and `end_capture` reports that: the handle
+                // stays unbound, and whatever uses it belongs to a recording that will not seal.
+                return Ok(());
+            }
+            Err(err) => return Err(self.fail_initialize_memory(stream_id, &memory, err)),
+        };
+        let binding = memory.to_binding();
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
+        stream.bind(reserved, memory, failures);
+        stream
+            .capturing()
+            .allocated(stream_id, size, binding, placement);
+        Ok(())
     }
 
     fn make_room(&mut self, stream_id: StreamId, err: &IoError, kind: AllocationKind) {
@@ -595,7 +628,8 @@ impl CpuServer {
     fn reserve_room_apart(&mut self, stream_id: StreamId, sizes: &[u64]) -> Result<(), IoError> {
         let mut reserved = core::mem::take(&mut self.reserved_pool);
         let result = sizes.iter().try_for_each(|&size| {
-            let handle = self.reserve_with_retry(stream_id, size, AllocationKind::GraphOutput)?;
+            let handle =
+                self.reserve_with_retry(stream_id, size, AllocationKind::GraphOutput, None)?;
             reserved.push(handle);
             Ok(())
         });
@@ -833,85 +867,67 @@ impl CpuServer {
     }
 }
 
-impl DeferredRunner for CpuServer {
+impl DeferredRunner for CpuComputeServer {
     type Variant = BufferAlignment;
+    type Loaded = CpuCompiledKernel;
 
-    fn deferred_launches(&self) -> &DeferredLaunches<BufferAlignment> {
-        &self.deferred
+    fn init_for_service(device_id: DeviceId, service: ServiceId) -> Self {
+        crate::runtime::init_compute_server(device_id, service)
     }
 
-    fn deferred_launches_mut(&mut self) -> &mut DeferredLaunches<BufferAlignment> {
-        &mut self.deferred
+    #[inline]
+    fn variant_for(&self, bindings: &KernelArguments) -> BufferAlignment {
+        BufferAlignment::from_arguments(bindings)
     }
 
-    fn can_defer(&self, stream_id: StreamId) -> bool {
-        !self.utilities.captures.any_recording()
-            && self.open_profiles.is_empty()
-            && (!self.utilities.captures.any_active()
-                || !self
-                    .scheduler
-                    .get(&stream_id)
-                    .is_some_and(CpuStream::is_capturing))
-    }
-
-    fn try_run_loaded(
+    #[inline]
+    fn try_load_loaded(
         &mut self,
         kernel: &dyn CubeKernel,
-        launch: &mut Option<(ArtifactId<BufferAlignment>, CubeCount, KernelArguments)>,
+        id: &ArtifactId<BufferAlignment>,
+    ) -> Option<Result<CpuCompiledKernel, LaunchError>> {
+        self.kernels.try_load_loaded(kernel, id)
+    }
+
+    fn load_kernel(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<BufferAlignment>,
+    ) -> Result<CpuCompiledKernel, LaunchError> {
+        self.load_for_launch(kernel, id)
+    }
+
+    #[inline]
+    fn run_loaded(
+        &mut self,
+        loaded: Result<CpuCompiledKernel, LaunchError>,
+        kernel_id: KernelId,
+        count: CubeCount,
+        bindings: KernelArguments,
         stream_id: StreamId,
-    ) -> bool {
-        let id = &launch.as_ref().expect("launch should be present").0;
-        let Some(loaded) = self.kernels.try_load_loaded(kernel, id) else {
-            return false;
-        };
-        let (id, count, bindings) = launch.take().expect("launch should be present");
+    ) {
         match loaded {
-            Ok(loaded) => self.dispatch(&loaded, id.kernel, count, bindings, stream_id),
+            Ok(loaded) => self.dispatch(&loaded, kernel_id, count, bindings, stream_id),
             Err(err) => self.fail_launch(err, &bindings, stream_id),
         }
-        true
     }
 
     fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<BufferAlignment>) {
         self.kernels.enqueue_with_id(kernel, id);
     }
 
-    fn compile_queued(&mut self) {
-        if self.kernels.has_queued() {
-            self.pause_execution();
-            self.kernels.compile_queued(self.scheduler.logger());
-        }
-    }
-
-    fn run_launch(
+    fn initialize_memory_with_reclaim(
         &mut self,
-        kernel: &dyn CubeKernel,
-        id: ArtifactId<BufferAlignment>,
-        count: CubeCount,
-        bindings: KernelArguments,
+        memory: ManagedMemoryHandle,
+        size: u64,
         stream_id: StreamId,
-    ) {
-        CpuServer::run_launch(self, kernel, id, count, bindings, stream_id);
-    }
-
-    fn run_read(
-        &mut self,
-        descriptors: Vec<CopyDescriptor>,
-        stream_id: StreamId,
-    ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
-        self.read_now(descriptors, stream_id)
-    }
-
-    fn run_sync(
-        &mut self,
-        handles: Vec<BufferBinding>,
-        stream_id: StreamId,
-    ) -> DynFut<Result<(), ServerError>> {
-        self.sync_now(handles, stream_id)
+        resolve: &mut dyn FnMut(&mut Self),
+    ) -> Result<(), ServerError> {
+        self.initialize_memory_inner(memory, size, stream_id, Some(resolve))
     }
 }
 
-impl Server for CpuServer {
+impl Server for CpuComputeServer {
     fn logger(&self) -> Arc<ServerLogger> {
         self.scheduler.logger().clone()
     }
@@ -937,34 +953,7 @@ impl Server for CpuServer {
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        let stream = self.scheduler.get_or_insert(&stream_id);
-        let placement = stream.capturing().place(stream_id, size);
-        let kind = match placement {
-            Placement::Output => AllocationKind::GraphOutput,
-            Placement::Pools => stream.capturing().allocation_kind(stream_id),
-        };
-        let reserved = match self.reserve_with_retry(stream_id, size, kind) {
-            Ok(reserved) => reserved,
-            Err(IoError::PageUpdateForbidden { .. })
-                if self
-                    .scheduler
-                    .get_or_insert(&stream_id)
-                    .capturing()
-                    .is_owned_by(stream_id) =>
-            {
-                // The recording already failed on it, and `end_capture` reports that: the handle
-                // stays unbound, and whatever uses it belongs to a recording that will not seal.
-                return Ok(());
-            }
-            Err(err) => return Err(self.fail_initialize_memory(stream_id, &memory, err)),
-        };
-        let binding = memory.to_binding();
-        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
-        stream.bind(reserved, memory, failures);
-        stream
-            .capturing()
-            .allocated(stream_id, size, binding, placement);
-        Ok(())
+        self.initialize_memory_inner(memory, size, stream_id, None)
     }
 
     fn read(
@@ -979,7 +968,7 @@ impl Server for CpuServer {
         {
             return Box::pin(async move { Err(err) });
         }
-        DeferredLaunches::read(self, descriptors, stream_id)
+        self.read_now(descriptors, stream_id)
     }
 
     fn write(&mut self, descriptors: Vec<(CopyDescriptor, Bytes)>, stream_id: StreamId) {
@@ -998,7 +987,6 @@ impl Server for CpuServer {
         // would leave the buffer unwritten for a caller whose flush has already
         // reported and cleared that error.
         for (desc, data) in descriptors {
-            DeferredLaunches::resolve_for_write(self, &desc.handle);
             // Each copy runs in its own scope over its destination: the write
             // that lands fills it, which is what releases an earlier
             // failure's hold on it — a caller recovers by writing from the
@@ -1020,7 +1008,6 @@ impl Server for CpuServer {
         &mut self,
         stream_id: StreamId,
     ) -> Option<cubecl_server::memory_management::StreamMemoryReport> {
-        DeferredLaunches::resolve_pending(self);
         Some(cubecl_server::memory_management::StreamMemoryReport {
             stream: stream_id,
             pools: self
@@ -1040,7 +1027,6 @@ impl Server for CpuServer {
         self.scheduler
             .relocating(stream_id)
             .refuse_while_recording()?;
-        DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
         self.scheduler.relocating(stream_id).reclaim()
     }
@@ -1057,7 +1043,6 @@ impl Server for CpuServer {
         // guarantee, so a separate specialization is cached for its common alignment.
         let alignment = BufferAlignment::from_arguments(&bindings);
         if launch_mode == LaunchMode::Queue {
-            DeferredLaunches::resolve_pending(self);
             self.kernels.enqueue(kernel, alignment);
             return;
         }
@@ -1066,9 +1051,7 @@ impl Server for CpuServer {
             variant: alignment,
         };
         match launch_mode {
-            LaunchMode::Execute => {
-                DeferredLaunches::launch(self, kernel, id, count, bindings, stream_id)
-            }
+            LaunchMode::Execute => self.run_launch(kernel.as_ref(), id, count, bindings, stream_id),
             LaunchMode::Compile | LaunchMode::Resolve => {
                 self.compile_discarded(kernel.as_ref(), &id, stream_id)
             }
@@ -1081,12 +1064,10 @@ impl Server for CpuServer {
         handles: Vec<BufferBinding>,
         _stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        DeferredLaunches::resolve_pending(self);
         self.scheduler.ensure_written(handles.iter())
     }
 
     fn compile_queued(&mut self) {
-        DeferredLaunches::resolve_pending(self);
         if self.kernels.has_queued() {
             self.pause_execution();
             self.kernels.compile_queued(self.scheduler.logger());
@@ -1094,7 +1075,6 @@ impl Server for CpuServer {
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.get_or_insert(&stream_id);
         // Nothing beyond that is the flush's to report: a launch failure
@@ -1114,21 +1094,17 @@ impl Server for CpuServer {
         {
             return Box::pin(async move { Err(err) });
         }
-        DeferredLaunches::sync(self, handles, stream_id)
+        self.sync_now(handles, stream_id)
     }
 
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
         self.scheduler
             .get_or_insert(&stream_id)
             .reject_while_recording("start_profile")?;
-        DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
-        let token = self
-            .scheduler
+        self.scheduler
             .get_or_insert(&stream_id)
-            .start_profile(stream_id)?;
-        self.open_profiles.insert(token);
-        Ok(token)
+            .start_profile(stream_id)
     }
 
     fn end_profile(
@@ -1136,7 +1112,6 @@ impl Server for CpuServer {
         stream_id: StreamId,
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
-        self.open_profiles.remove(&token);
         if let Err(err) = self
             .scheduler
             .get_or_insert(&stream_id)
@@ -1147,14 +1122,12 @@ impl Server for CpuServer {
                 .abandon_profile(token);
             return Err(ProfileError::Server(Box::new(err)));
         }
-        DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.get_or_insert(&stream_id);
         stream.end_profile(token, stream_id)
     }
 
     fn abandon_profile(&mut self, stream_id: StreamId, token: ProfilingToken) {
-        self.open_profiles.remove(&token);
         // No `execute_streams`: an abandon measures nothing, so it leaves the
         // stream's queued work where it found it.
         self.scheduler
@@ -1163,13 +1136,11 @@ impl Server for CpuServer {
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
-        DeferredLaunches::resolve_pending(self);
         let stream = self.scheduler.get_or_insert(&stream_id);
         stream.allocation_mode(mode);
     }
 
     fn graph_prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.get_or_insert(&stream_id);
         stream.capturing().prepare(stream_id)?;
@@ -1181,7 +1152,6 @@ impl Server for CpuServer {
     }
 
     fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
-        DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.get_or_insert(&stream_id);
         if !stream.capturing().prepare_retry(stream_id)? {
@@ -1200,7 +1170,6 @@ impl Server for CpuServer {
             .get_or_insert(&stream_id)
             .capturing()
             .ensure_run_ends_by(stream_id)?;
-        DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
         let stream = self.scheduler.get_or_insert(&stream_id);
         // Wait for any threadpool work so keepalive bindings drop before checking live outputs.
@@ -1209,7 +1178,6 @@ impl Server for CpuServer {
     }
 
     fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        DeferredLaunches::resolve_pending(self);
         self.scheduler
             .get_or_insert(&stream_id)
             .capturing()
@@ -1234,7 +1202,6 @@ impl Server for CpuServer {
                  after `graph_prepare`, each run ended by `graph_end_run`",
             ));
         }
-        DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
         self.prepare_capture_room(stream_id)?;
         let stream = self.scheduler.get_or_insert(&stream_id);
@@ -1245,7 +1212,6 @@ impl Server for CpuServer {
     }
 
     fn end_capture(&mut self, stream_id: StreamId) -> Result<GraphId, ServerError> {
-        DeferredLaunches::resolve_pending(self);
         self.shared_pool.clear();
         self.scheduler.execute_streams(&[stream_id]);
         let outcome = match self
@@ -1304,7 +1270,6 @@ impl Server for CpuServer {
                 "replay was given an unknown or already-destroyed graph",
             ));
         };
-        DeferredLaunches::resolve_pending(self);
         if !self.scheduler.get_or_insert(&stream_id).is_recording() {
             // Flush earlier queued work before `ExecuteScope::over` puts a provisional taint on
             // the graph's outputs, so an earlier launch that reads those outputs runs untainted.
@@ -1338,7 +1303,6 @@ impl Server for CpuServer {
         let Some((cpu_graph, last_stream)) = self.graphs.take(graph) else {
             return;
         };
-        DeferredLaunches::resolve_pending(self);
         self.scheduler.execute_streams(&[stream_id]);
         self.scheduler.get_or_insert(&stream_id).submit();
         self.wait_previous_replay(last_stream, stream_id);
@@ -1346,7 +1310,7 @@ impl Server for CpuServer {
     }
 }
 
-impl ServerCommunication for CpuServer {}
+impl ServerCommunication for CpuComputeServer {}
 
 /// Validates that a host write has contiguous strides and fits within its binding.
 fn validate_write(desc: &CopyDescriptor, data: &Bytes) -> Result<(), ServerError> {
@@ -1380,7 +1344,7 @@ pub(crate) fn contiguous_strides(shape: &Shape) -> Strides {
     strides
 }
 
-impl ServerStorage for CpuServer {
+impl ServerStorage for CpuComputeServer {
     type Storage = BytesStorage;
 
     fn get_resource(
@@ -1388,7 +1352,6 @@ impl ServerStorage for CpuServer {
         binding: BufferBinding,
         stream_id: StreamId,
     ) -> Result<ManagedResource<<Self::Storage as StorageAllocator>::Resource>, ServerError> {
-        DeferredLaunches::resolve_pending(self);
         // The same claim check a read makes: a buffer a failed launch never
         // filled reports the failure rather than handing back a pointer to
         // whatever was there before.

@@ -1,10 +1,10 @@
 //! Cross-stream deferred batch JIT compilation for compute servers.
 //!
-//! Launches issued for the work whose kernels are not loaded wait together across streams so
-//! their kernels compile in one parallel batch before the launches run and parked reads or syncs
-//! are answered in arrival order.
+//! [`DeferredServer`] wraps an eager [`DeferredRunner`] so launches issued for work whose kernels
+//! are not loaded wait together across streams and compile in one parallel batch before launches
+//! run and parked reads or syncs are answered in arrival order.
 
-mod deferred_launches;
+mod deferred_server;
 #[cfg(multi_threading)]
 mod deferrer;
 mod runner;
@@ -13,7 +13,7 @@ mod shared_kernel;
 #[cfg(multi_threading)]
 mod types;
 
-pub use deferred_launches::DeferredLaunches;
+pub use deferred_server::DeferredServer;
 pub use runner::DeferredRunner;
 
 #[cfg(multi_threading)]

@@ -1,5 +1,8 @@
-use crate::{MetalDevice, compute::MetalServer};
-use cubecl_common::device::{Device, DeviceService};
+use crate::{
+    MetalDevice,
+    compute::{MetalServer, server::MetalComputeServer},
+};
+use cubecl_common::device::{Device, DeviceService, ServiceId};
 use cubecl_core::{
     device::{DeviceId, ServerUtilitiesHandle},
     ir::{
@@ -22,98 +25,102 @@ use objc2_metal::{MTLDevice, MTLGPUFamily};
 #[derive(Debug, Clone)]
 pub struct MetalRuntime;
 
-impl DeviceService for MetalServer {
+pub(crate) fn init_compute_server(device_id: DeviceId, service: ServiceId) -> MetalComputeServer {
+    let device = MetalDevice::from_id(device_id);
+    let metal_device = resolve(&device).unwrap_or_else(|missing| panic!("{missing}"));
+
+    ensure_metal3(&metal_device);
+
+    use cubecl_common::profile::TimingMethod;
+
+    // Metal states no total, only the working set it recommends a device
+    // stay under before it starts paging, around two thirds of unified
+    // memory on Apple silicon. That is the budget `max_memory` asks for.
+    let mem_props = MemoryDeviceProperties::new((*metal_device).maxBufferLength() as u64, 256)
+        .with_max_memory((*metal_device).recommendedMaxWorkingSetSize());
+
+    let hardware_props = HardwareProperties {
+        load_width: 128,
+        vector_register_count: None,
+        max_unit_register_count: metal_device
+            .supportsFamily(MTLGPUFamily::Apple7)
+            .then_some(128),
+        plane_size_min: 32,
+        plane_size_max: 32,
+        // Metal allows 31 buffer bindings; one is reserved for the per-kernel info buffer.
+        max_bindings: 30,
+        max_shared_memory_size: (*metal_device).maxThreadgroupMemoryLength(),
+        max_cube_count: (u32::MAX, u32::MAX, u32::MAX),
+        max_units_per_cube: (*metal_device).maxThreadsPerThreadgroup().width as u32,
+        max_cube_dim: {
+            let size = (*metal_device).maxThreadsPerThreadgroup();
+            (size.width as u32, size.height as u32, size.depth as u32)
+        },
+        // Metal reports no core count; the GPU's driver states it in the I/O Registry.
+        #[cfg(target_os = "macos")]
+        num_streaming_multiprocessors: cubecl_monitoring::gpu_utilization::gpu_core_count(
+            RegistryEntryId::new(metal_device.registryID()),
+        ),
+        #[cfg(not(target_os = "macos"))]
+        num_streaming_multiprocessors: None,
+        num_tensor_cores: None,
+        min_tensor_cores_dim: None,
+        num_cpu_cores: None,
+        num_cpu_physical_cores: None,
+        last_level_cache_size: None,
+        max_vector_size: 4,
+        cube_mma_reserved_shared_memory: 0,
+    };
+
+    // Metal is the one backend where the display name *is* the fingerprint:
+    // the MSL is emitted from device-derived compilation options, so the
+    // device's own name is what keeps sources built for another GPU out.
+    // `MetalPipelines` builds the same `msl_{name}` namespace from the same
+    // string.
+    let device_name = metal_device.name().to_string();
+    let physical = physical_device(&metal_device);
+
+    let mut device_props = DeviceProperties::new(
+        Default::default(),
+        mem_props.clone(),
+        hardware_props,
+        TimingMethod::Device,
+        DeviceIdentity {
+            fingerprint: format!("msl_{device_name}"),
+            name: device_name,
+            physical: Some(physical),
+        },
+    );
+
+    cubecl_cpp::metal::register_metal_features(&mut device_props);
+    device_props.features.host_memory_import = true;
+
+    let logger = std::sync::Arc::new(cubecl_server::logging::ServerLogger::default());
+    let allocator = ContiguousMemoryLayoutPolicy::new(mem_props.alignment as usize);
+    let (utilities, captures) = cubecl_core::server::ServerUtilities::init(
+        service,
+        "metal",
+        device_props.clone(),
+        MetalRuntime::target_properties(),
+        logger,
+        allocator,
+    );
+    let utilities = std::sync::Arc::new(utilities);
+
+    let mem_config = cubecl_core::MemoryConfiguration::default();
+
+    MetalComputeServer::new(
+        metal_device,
+        mem_props.clone(),
+        mem_config,
+        utilities,
+        captures,
+    )
+}
+
+impl DeviceService for MetalComputeServer {
     fn init(device_id: DeviceId) -> Self {
-        let device = MetalDevice::from_id(device_id);
-        let metal_device = resolve(&device).unwrap_or_else(|missing| panic!("{missing}"));
-
-        ensure_metal3(&metal_device);
-
-        use cubecl_common::profile::TimingMethod;
-
-        // Metal states no total, only the working set it recommends a device
-        // stay under before it starts paging, around two thirds of unified
-        // memory on Apple silicon. That is the budget `max_memory` asks for.
-        let mem_props = MemoryDeviceProperties::new((*metal_device).maxBufferLength() as u64, 256)
-            .with_max_memory((*metal_device).recommendedMaxWorkingSetSize());
-
-        let hardware_props = HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            max_unit_register_count: metal_device
-                .supportsFamily(MTLGPUFamily::Apple7)
-                .then_some(128),
-            plane_size_min: 32,
-            plane_size_max: 32,
-            // Metal allows 31 buffer bindings; one is reserved for the per-kernel info buffer.
-            max_bindings: 30,
-            max_shared_memory_size: (*metal_device).maxThreadgroupMemoryLength(),
-            max_cube_count: (u32::MAX, u32::MAX, u32::MAX),
-            max_units_per_cube: (*metal_device).maxThreadsPerThreadgroup().width as u32,
-            max_cube_dim: {
-                let size = (*metal_device).maxThreadsPerThreadgroup();
-                (size.width as u32, size.height as u32, size.depth as u32)
-            },
-            // Metal reports no core count; the GPU's driver states it in the I/O Registry.
-            #[cfg(target_os = "macos")]
-            num_streaming_multiprocessors: cubecl_monitoring::gpu_utilization::gpu_core_count(
-                RegistryEntryId::new(metal_device.registryID()),
-            ),
-            #[cfg(not(target_os = "macos"))]
-            num_streaming_multiprocessors: None,
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size: None,
-            max_vector_size: 4,
-            cube_mma_reserved_shared_memory: 0,
-        };
-
-        // Metal is the one backend where the display name *is* the fingerprint:
-        // the MSL is emitted from device-derived compilation options, so the
-        // device's own name is what keeps sources built for another GPU out.
-        // `MetalPipelines` builds the same `msl_{name}` namespace from the same
-        // string.
-        let device_name = metal_device.name().to_string();
-        let physical = physical_device(&metal_device);
-
-        let mut device_props = DeviceProperties::new(
-            Default::default(),
-            mem_props.clone(),
-            hardware_props,
-            TimingMethod::Device,
-            DeviceIdentity {
-                fingerprint: format!("msl_{device_name}"),
-                name: device_name,
-                physical: Some(physical),
-            },
-        );
-
-        cubecl_cpp::metal::register_metal_features(&mut device_props);
-        device_props.features.host_memory_import = true;
-
-        let logger = std::sync::Arc::new(cubecl_server::logging::ServerLogger::default());
-        let allocator = ContiguousMemoryLayoutPolicy::new(mem_props.alignment as usize);
-        let (utilities, captures) = cubecl_core::server::ServerUtilities::init(
-            cubecl_common::device::ServiceId::of::<Self>(device_id),
-            "metal",
-            device_props.clone(),
-            MetalRuntime::target_properties(),
-            logger,
-            allocator,
-        );
-        let utilities = std::sync::Arc::new(utilities);
-
-        let mem_config = cubecl_core::MemoryConfiguration::default();
-
-        MetalServer::new(
-            metal_device,
-            mem_props.clone(),
-            mem_config,
-            utilities,
-            captures,
-        )
+        init_compute_server(device_id, ServiceId::of::<Self>(device_id))
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {

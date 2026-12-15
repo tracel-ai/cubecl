@@ -67,18 +67,8 @@ impl<B: EventStreamSyncer> MultiStream<B> {
         self.tainter.parts().pool.stream_ids()
     }
 
-    /// The backend stream on `stream_id`'s slot, when it was created.
-    ///
-    /// # Guarantees
-    ///
-    /// Side-effect-free: never creates a stream slot (on CUDA and HIP creating a stream binds to
-    /// whichever context is current).
-    pub fn get(&self, stream_id: &StreamId) -> Option<&B::Stream> {
-        Some(self.tainter.parts().pool.get(stream_id)?.stream())
-    }
-
-    /// The backend stream on `stream_id`'s slot, mutably, when it was created. Never creates one:
-    /// on CUDA and HIP a stream binds to whichever context is current.
+    /// The backend stream on `stream_id`'s slot, when it was created. Never creates one: on
+    /// CUDA and HIP a stream binds to whichever context is current.
     pub fn get_mut(&mut self, stream_id: &StreamId) -> Option<&mut B::Stream> {
         Some(self.tainter.pool_mut().get_mut(stream_id)?.stream_mut())
     }

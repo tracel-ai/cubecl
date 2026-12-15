@@ -3,7 +3,8 @@ use std::marker::PhantomData;
 use crate::WgpuCompiler;
 use crate::{
     AutoCompiler, AutoGraphicsApi, GraphicsApi, WgpuBackend, WgpuDevice, WgpuDeviceKind, backend,
-    compute::WgpuServer, contiguous_strides,
+    compute::{WgpuComputeServer, WgpuServer},
+    contiguous_strides,
 };
 use cubecl_common::device::{Device, DeviceService, ServiceId};
 use cubecl_common::profile::TimingMethod;
@@ -45,13 +46,19 @@ impl<C> Clone for WgpuRuntime<C> {
     }
 }
 
-impl<C: WgpuCompiler> DeviceService for WgpuServer<C> {
+pub(crate) fn init_compute_server<C: WgpuCompiler>(
+    device_id: cubecl_common::device::DeviceId,
+    service: ServiceId,
+) -> WgpuComputeServer<C> {
+    let device = WgpuDevice::from_id(device_id);
+    let setup = future::block_on(try_create_setup(&device)).expect("Unable to acquire wgpu device");
+    try_create_compute_server(setup, RuntimeOptions::default(), service, device.backend)
+        .expect("Unable to initialize wgpu runtime")
+}
+
+impl<C: WgpuCompiler> DeviceService for WgpuComputeServer<C> {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
-        let device = WgpuDevice::from_id(device_id);
-        let setup =
-            future::block_on(try_create_setup(&device)).expect("Unable to acquire wgpu device");
-        try_create_server(setup, RuntimeOptions::default(), device_id, device.backend)
-            .expect("Unable to initialize wgpu runtime")
+        init_compute_server(device_id, ServiceId::of::<Self>(device_id))
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {
@@ -705,6 +712,23 @@ fn try_create_server<C: WgpuCompiler>(
     device_id: DeviceId,
     requested_backend: WgpuBackend,
 ) -> Result<WgpuServer<C>, WgpuInitError> {
+    let inner = try_create_compute_server(
+        setup,
+        options,
+        ServiceId::of::<WgpuServer<C>>(device_id),
+        requested_backend,
+    )?;
+    Ok(cubecl_server::deferral::DeferredServer::new(
+        device_id, inner,
+    ))
+}
+
+fn try_create_compute_server<C: WgpuCompiler>(
+    setup: WgpuSetup,
+    options: RuntimeOptions,
+    service: ServiceId,
+    requested_backend: WgpuBackend,
+) -> Result<WgpuComputeServer<C>, WgpuInitError> {
     let limits = setup.device.limits();
     let adapter_limits = setup.adapter.limits();
     let mut adapter_info = setup.adapter.get_info();
@@ -874,14 +898,14 @@ fn try_create_server<C: WgpuCompiler>(
     let allocator = ContiguousMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
     let memory_properties = device_props.memory.clone();
     let (utilities, captures) = ServerUtilities::init(
-        ServiceId::of::<WgpuServer<C>>(device_id),
+        service,
         name,
         device_props,
         compiler.target_properties(),
         logger,
         allocator,
     );
-    Ok(WgpuServer::new(
+    Ok(WgpuComputeServer::new(
         memory_properties,
         options.memory_config,
         compilation_options,
