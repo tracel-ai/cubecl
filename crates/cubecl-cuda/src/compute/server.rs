@@ -1,10 +1,10 @@
 use super::storage::gpu::{GpuResource, GpuStorage};
 use crate::compute::driver::Cuda;
-use crate::compute::modules::CudaCompiledKernel;
+use crate::compute::modules::{CudaCompiledKernel, CudaModules};
 use crate::compute::{
     Captures, Command, Window, context::CudaContext, stream::CudaEventStreamSyncer,
 };
-use cubecl_common::device::{Device, ServiceId};
+use cubecl_common::device::Device;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::{DeviceCaptures, ServerStorage};
 use cubecl_core::{
@@ -23,8 +23,8 @@ use cubecl_core::{
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::future::{self, DynFut};
 use cubecl_environment::stream::StreamId;
-use cubecl_server::command::{CollectiveServer, Collectives, PeerLaunch, Refused};
-use cubecl_server::compiler::ArtifactId;
+use cubecl_server::command::{CollectiveServer, Collectives, CommandIssuer, PeerLaunch, Refused};
+use cubecl_server::compiler::{ArtifactId, KernelLoader};
 use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::device::CudaDevice;
 use cubecl_server::{
@@ -33,7 +33,10 @@ use cubecl_server::{
     id::GraphId,
     kernel::CubeKernel,
     logging::ServerLogger,
-    memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
+    memory_management::{
+        AllocationFailure, AllocationRetry, ManagedMemoryHandle, MemoryAllocationMode,
+        StreamMemoryReport,
+    },
     server::Server,
     storage::{HostImport, ManagedResource},
     stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
@@ -73,7 +76,7 @@ impl Drop for CudaComputeServer {
         }
         let _ = cudarc::driver::result::ctx::synchronize();
         for stream_id in self.stream_ids() {
-            if let Ok(mut command) = self.command_no_inputs(stream_id) {
+            if let Ok(mut command) = self.issue_command(stream_id) {
                 let _ = command.memory_cleanup();
             }
         }
@@ -92,7 +95,7 @@ impl Server for CudaComputeServer {
     }
 
     fn staging(&mut self, sizes: &[usize], stream_id: StreamId) -> Result<Vec<Bytes>, ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
 
         Ok(sizes
             .iter()
@@ -129,9 +132,7 @@ impl Server for CudaComputeServer {
         host: HostImport,
         stream_id: StreamId,
     ) -> Result<Handle, ServerError> {
-        Ok(self
-            .command_no_inputs(stream_id)?
-            .import_host_memory(&host)?)
+        Ok(self.issue_command(stream_id)?.import_host_memory(&host)?)
     }
 
     fn initialize_memory(
@@ -140,21 +141,7 @@ impl Server for CudaComputeServer {
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        // Taken before the handle moves into the pool, for a failure to land on: a binding,
-        // which no `can_mut` counts, rather than a clone of the handle.
-        let binding = memory.to_binding();
-        let result = match self.command_no_inputs(stream_id) {
-            Ok(mut command) => command
-                .initialize_memory(memory, size)
-                .map_err(|(_, _, err)| ServerError::from(err)),
-            Err(error) => Err(error),
-        };
-        // No stream to allocate on, or no memory to allocate: the buffer carries the
-        // error instead.
-        if let Err(error) = &result {
-            self.streams.fail_unallocated(&binding, error.clone());
-        }
-        result
+        self.initialize_memory_eagerly(memory, size, stream_id)
     }
 
     fn write(&mut self, descriptors: Vec<(CopyDescriptor, Bytes)>, stream_id: StreamId) {
@@ -188,17 +175,19 @@ impl Server for CudaComputeServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
+        let id = self.artifact_id(kernel.as_ref(), &bindings);
         if launch_mode == LaunchMode::Queue {
-            self.ctx.queue_kernel(kernel);
+            self.kernels().enqueue_with_id(kernel, id);
             return;
         }
-        let id = ArtifactId {
-            kernel: kernel.id(),
-            variant: (),
-        };
-        let Some(loaded) =
-            self.load_or_fail(kernel.as_ref(), &id, &bindings, stream_id, launch_mode)
-        else {
+        if launch_mode == LaunchMode::Execute {
+            // Compilation comes first — memoized, so a launch after the first pays a map
+            // lookup — because the write scope stages what the compiled kernel says it writes.
+            // SAFETY: forwarded from the caller.
+            unsafe { self.load_and_run(kernel.as_ref(), id, count, bindings, stream_id) };
+            return;
+        }
+        let Some(loaded) = self.load_or_fail(kernel.as_ref(), &id) else {
             return;
         };
         // A discarded launch stops right here, after compilation and before anything
@@ -219,12 +208,7 @@ impl Server for CudaComputeServer {
                 stream_id,
                 launch_mode,
             );
-            return;
         }
-        if launch_mode.discards_launch() {
-            return;
-        }
-        self.dispatch_loaded(loaded, id.kernel, count, bindings, stream_id);
     }
 
     fn check(
@@ -243,7 +227,7 @@ impl Server for CudaComputeServer {
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         // A flush reports nothing: a failure lives on the buffers the work
         // left unwritten, and a read of one of them is what surfaces it.
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         command.flush_drops();
         command.flush_storage();
 
@@ -251,34 +235,34 @@ impl Server for CudaComputeServer {
     }
 
     fn graph_prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         Window::on(&mut command).prepare(stream_id)
     }
 
     fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         Window::on(&mut command).prepare_retry(stream_id)
     }
 
     fn graph_end_run(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         Window::on(&mut command).end_run(stream_id)
     }
 
     fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         Window::on(&mut command).start_run(stream_id)
     }
 
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         Window::on(&mut command).begin()
     }
 
     fn end_capture(&mut self, stream_id: StreamId) -> Result<GraphId, ServerError> {
         let id = GraphId::new();
         let instantiated = {
-            let mut command = self.command_no_inputs(stream_id)?;
+            let mut command = self.issue_command(stream_id)?;
             Window::on(&mut command).instantiate(stream_id, id)
         };
         match instantiated {
@@ -358,7 +342,7 @@ impl Server for CudaComputeServer {
         if let Err(err) = self.streams.ensure_written(handles.iter()) {
             return Box::pin(async move { Err(err) });
         }
-        match self.command_no_inputs(stream_id) {
+        match self.issue_command(stream_id) {
             Ok(mut command) => command.sync(),
             Err(err) => Box::pin(async move { Err(err) }),
         }
@@ -409,7 +393,7 @@ impl Server for CudaComputeServer {
         // A stream that cannot be created has no memory to report.
         self.streams.get_mut(&stream_id)?;
         // The stream exists, so resolving it creates nothing and cannot fail.
-        self.command_no_inputs(stream_id)
+        self.issue_command(stream_id)
             .ok()
             .map(|mut command| command.memory_report())
     }
@@ -419,7 +403,7 @@ impl Server for CudaComputeServer {
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         command.memory_cleanup()
     }
 
@@ -432,7 +416,7 @@ impl Server for CudaComputeServer {
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
         // A failed stream creation is reported by the next command on it.
-        if let Ok(mut command) = self.command_no_inputs(stream_id) {
+        if let Ok(mut command) = self.issue_command(stream_id) {
             command.allocation_mode(mode);
         }
     }
@@ -717,10 +701,6 @@ impl CudaComputeServer {
         }
     }
 
-    fn command_no_inputs(&mut self, stream_id: StreamId) -> Result<Command<'_>, ServerError> {
-        self.command(stream_id, [].into_iter())
-    }
-
     fn unsafe_set_current(&self) {
         // TODO: Should check if on the same thread before calling it, since now we don't switch
         // thread except for device memory transfer.
@@ -738,138 +718,20 @@ impl CudaComputeServer {
     }
 
     /// Compile `kernel` if this is the first launch of it, and return it
-    /// loaded — or `None` when that failed, in which case the outputs the
-    /// launch was given now carry the compilation error.
+    /// loaded — or `None` when that failed, for a discarded launch.
     ///
-    /// Compilation comes first — memoized, so a launch after the first pays a
-    /// map lookup — because the write scope stages what the compiled kernel
-    /// says it writes. A kernel that fails to compile has no IR and no
-    /// compiled answer, so the caller's declared IO decides: only the
-    /// declared outputs are left carrying the failure, never the buffers the
-    /// kernel was only going to read — tainting those would refuse every
-    /// later launch that shares them, an autotune sweep above all.
-    ///
-    /// A discarded launch claims none. It was never going to write, so a failure in it
-    /// leaves nothing stale, and tainting its buffers would fail unrelated
-    /// reads of memory the run deliberately left alone.
-    fn dispatch_loaded(
-        &mut self,
-        loaded: CudaCompiledKernel,
-        kernel_id: KernelId,
-        count: CubeCount,
-        bindings: KernelArguments,
-        stream_id: StreamId,
-    ) {
-        let io = loaded.io.as_deref();
-        // What the launch does with memory of other devices, settled with
-        // their owners however the launch ends.
-        let peers = PeerLaunch::new(&bindings, io);
-
-        // The count resolves before the scope opens, because entering the
-        // scope replaces whatever claim the outputs carry — and a count that
-        // resolves to zero enqueues nothing, so those claims must be left
-        // exactly as they were, which no exit can restore once entry took
-        // them.
-        let count = match self.resolve_cube_count(count, stream_id) {
-            Ok(count) => count,
-            Err(err) => {
-                // The launch cannot run, so its outputs take the failure
-                // exactly as a failed launch's would: a tainted or unreadable
-                // count buffer travels to everything downstream of it.
-                let mut written = self.write_set();
-                written.extend(bindings.buffers_written(io).cloned());
-                peers.failed(&err);
-                self.fail_writing(stream_id, written, err);
-                return;
-            }
-        };
-        // Zero threads: the driver rejects a zero grid dim, and a launch of
-        // zero threads writes nothing — no scope opens, so a claim an earlier
-        // failure holds on the outputs stays exactly where it was.
-        if count.0 == 0 || count.1 == 0 || count.2 == 0 {
-            return;
-        }
-
-        // The scope claims what the launch writes until the body proves the
-        // work enqueued, so a failure — or a panic — anywhere in it leaves a
-        // read of those buffers failing on the error rather than copying
-        // bytes nothing wrote. An input that already carries a failure skips
-        // the launch instead, and the scope settles that too.
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(io).cloned());
-        let Some(written) = peers.refuse_forbidden_writes(self, stream_id, &bindings, io, written)
-        else {
-            return;
-        };
-        // A peer input that carries a failure stops the launch as a failed
-        // input of this device would: nothing runs on its stale bytes.
-        if let Some(error) = peers.input_failure() {
-            peers.failed(&error);
-            self.fail_writing(stream_id, written, error);
-            return;
-        }
-        let outcome = ExecuteScope::launching(
-            self,
-            kernel_id.clone(),
-            stream_id,
-            bindings.buffers_read(io),
-            written,
-        )
-        .execute(|server| {
-            server.launch_checked(
-                kernel_id,
-                &loaded,
-                count,
-                bindings,
-                stream_id,
-                LaunchMode::Execute,
-            )
-        });
-        match outcome {
-            ScopedOutcome::Executed(()) => peers.enqueued(),
-            ScopedOutcome::Failed(error) | ScopedOutcome::Skipped(error) => peers.failed(&error),
-        }
-    }
-
+    /// A discarded launch claims none of its buffers when its kernel fails: it was never going
+    /// to write, so a failure in it leaves nothing stale, and tainting its buffers would fail
+    /// unrelated reads of memory the run deliberately left alone. Its profiling window hears the
+    /// failure instead.
     fn load_or_fail(
         &mut self,
         kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
-        bindings: &KernelArguments,
-        stream_id: StreamId,
-        launch_mode: LaunchMode,
     ) -> Option<CudaCompiledKernel> {
-        self.unsafe_set_current();
-        match self.ctx.load_kernel(kernel, id, self.streams.logger()) {
-            Ok(loaded) => Some(loaded),
-            Err(err) => {
-                self.fail_load(err, bindings, stream_id, launch_mode);
-                None
-            }
-        }
-    }
-
-    fn fail_load(
-        &mut self,
-        err: LaunchError,
-        bindings: &KernelArguments,
-        stream_id: StreamId,
-        launch_mode: LaunchMode,
-    ) {
-        if !launch_mode.discards_launch() {
-            // No compiled answer exists for a kernel that never compiled, so
-            // the caller's declared IO decides what the failure claims: only
-            // the outputs, never the buffers the kernel was only going to
-            // read — tainting those would refuse every later launch that
-            // shares them, an autotune sweep above all.
-            let mut written = self.write_set();
-            written.extend(bindings.buffers_written(None).cloned());
-            let err = ServerError::Launch(err);
-            PeerLaunch::new(bindings, None).failed(&err);
-            self.fail_writing(stream_id, written, err);
-        } else {
-            self.profile_failure(&ServerError::Launch(err));
-        }
+        self.load_kernel(kernel, id)
+            .map_err(|err| self.profile_failure(&ServerError::Launch(err)))
+            .ok()
     }
 
     /// The stream a profiling window records its events into.
@@ -1464,25 +1326,23 @@ fn check_tma_im2col(
     Ok(())
 }
 
-impl DeferredRunner for CudaComputeServer {
-    type Variant = ();
-    type Loaded = CudaCompiledKernel;
+impl CommandIssuer for CudaComputeServer {
+    type Driver = crate::compute::driver::Cuda;
 
-    fn init_for_service(device_id: DeviceId, service: ServiceId) -> Self {
-        crate::runtime::init_compute_server(device_id, service)
+    fn issue_command(&mut self, stream_id: StreamId) -> Result<Command<'_>, ServerError> {
+        self.command(stream_id, [].into_iter())
+    }
+}
+
+impl DeferredRunner for CudaComputeServer {
+    type Target = CudaModules;
+
+    fn kernels(&mut self) -> &mut KernelLoader<CudaModules> {
+        self.ctx.kernels_mut()
     }
 
     #[inline]
     fn variant_for(&self, _bindings: &KernelArguments) {}
-
-    #[inline]
-    fn try_load_loaded(
-        &mut self,
-        kernel: &dyn CubeKernel,
-        id: &ArtifactId<()>,
-    ) -> Option<Result<CudaCompiledKernel, LaunchError>> {
-        self.ctx.try_load_loaded(kernel, id)
-    }
 
     fn load_kernel(
         &mut self,
@@ -1493,52 +1353,102 @@ impl DeferredRunner for CudaComputeServer {
         self.ctx.load_kernel(kernel, id, self.streams.logger())
     }
 
-    #[inline]
-    fn run_loaded(
+    unsafe fn dispatch_loaded(
         &mut self,
-        loaded: Result<CudaCompiledKernel, LaunchError>,
+        loaded: CudaCompiledKernel,
         kernel_id: KernelId,
         count: CubeCount,
         bindings: KernelArguments,
         stream_id: StreamId,
     ) {
-        match loaded {
-            Ok(loaded) => self.dispatch_loaded(loaded, kernel_id, count, bindings, stream_id),
-            Err(err) => self.fail_load(err, &bindings, stream_id, LaunchMode::Execute),
+        let io = loaded.io.as_deref();
+        // What the launch does with memory of other devices, settled with
+        // their owners however the launch ends.
+        let peers = PeerLaunch::new(&bindings, io);
+
+        // The count resolves before the scope opens, because entering the
+        // scope replaces whatever claim the outputs carry — and a count that
+        // resolves to zero enqueues nothing, so those claims must be left
+        // exactly as they were, which no exit can restore once entry took
+        // them.
+        let count = match self.resolve_cube_count(count, stream_id) {
+            Ok(count) => count,
+            Err(err) => {
+                // The launch cannot run, so its outputs take the failure
+                // exactly as a failed launch's would: a tainted or unreadable
+                // count buffer travels to everything downstream of it.
+                let mut written = self.write_set();
+                written.extend(bindings.buffers_written(io).cloned());
+                peers.failed(&err);
+                self.fail_writing(stream_id, written, err);
+                return;
+            }
+        };
+        // Zero threads: the driver rejects a zero grid dim, and a launch of
+        // zero threads writes nothing — no scope opens, so a claim an earlier
+        // failure holds on the outputs stays exactly where it was.
+        if count.0 == 0 || count.1 == 0 || count.2 == 0 {
+            return;
+        }
+
+        // The scope claims what the launch writes until the body proves the
+        // work enqueued, so a failure — or a panic — anywhere in it leaves a
+        // read of those buffers failing on the error rather than copying
+        // bytes nothing wrote. An input that already carries a failure skips
+        // the launch instead, and the scope settles that too.
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(io).cloned());
+        let Some(written) = peers.refuse_forbidden_writes(self, stream_id, &bindings, io, written)
+        else {
+            return;
+        };
+        // A peer input that carries a failure stops the launch as a failed
+        // input of this device would: nothing runs on its stale bytes.
+        if let Some(error) = peers.input_failure() {
+            peers.failed(&error);
+            self.fail_writing(stream_id, written, error);
+            return;
+        }
+        let outcome = ExecuteScope::launching(
+            self,
+            kernel_id.clone(),
+            stream_id,
+            bindings.buffers_read(io),
+            written,
+        )
+        .execute(|server| {
+            server.launch_checked(
+                kernel_id,
+                &loaded,
+                count,
+                bindings,
+                stream_id,
+                LaunchMode::Execute,
+            )
+        });
+        match outcome {
+            ScopedOutcome::Executed(()) => peers.enqueued(),
+            ScopedOutcome::Failed(error) | ScopedOutcome::Skipped(error) => peers.failed(&error),
         }
     }
 
-    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<()>) {
-        self.ctx.queue_kernel_with_id(kernel, id);
+    fn fail_launch(&mut self, error: LaunchError, bindings: &KernelArguments, stream_id: StreamId) {
+        let error = ServerError::Launch(error);
+        PeerLaunch::new(bindings, None).failed(&error);
+        self.fail_outputs(stream_id, bindings, error);
     }
 
-    fn initialize_memory_with_reclaim(
+    fn try_initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
         size: u64,
         stream_id: StreamId,
-        resolve: &mut dyn FnMut(&mut Self),
-    ) -> Result<(), ServerError> {
-        let binding = memory.to_binding();
-        let result = (|| -> Result<(), ServerError> {
-            let attempt = self
-                .command_no_inputs(stream_id)?
-                .initialize_memory(memory, size);
-            match attempt {
-                Ok(()) => Ok(()),
-                Err((memory, placement, err)) if err.may_succeed_after_reclaim() => {
-                    resolve(self);
-                    self.command_no_inputs(stream_id)?
-                        .initialize_memory_at(memory, size, placement)
-                        .map_err(|(_, err)| ServerError::from(err))
-                }
-                Err((_, _, err)) => Err(ServerError::from(err)),
-            }
-        })();
-        if let Err(error) = &result {
-            self.streams.fail_unallocated(&binding, error.clone());
-        }
-        result
+    ) -> Result<(), AllocationFailure> {
+        CommandIssuer::try_initialize_memory(self, memory, size, stream_id)
+    }
+
+    fn reclaim_and_initialize(&mut self, retry: AllocationRetry) -> Result<(), ServerError> {
+        CommandIssuer::reclaim_and_initialize(self, retry)
     }
 }
 

@@ -4,10 +4,7 @@ use crate::{
     compute::server::{CpuComputeServer, CpuServer},
     device::CpuDevice,
 };
-use cubecl_common::{
-    device::{DeviceService, ServiceId},
-    profile::TimingMethod,
-};
+use cubecl_common::{device::DeviceService, profile::TimingMethod};
 use cubecl_core::{
     MemoryConfiguration,
     device::{DeviceId, ServerUtilitiesHandle},
@@ -170,131 +167,127 @@ fn host_vector_registers() -> HostVectorRegisters {
     }
 }
 
-pub(crate) fn init_compute_server(_device_id: DeviceId, service: ServiceId) -> CpuComputeServer {
-    let options = RuntimeOptions::default();
-    let mut system = System::new();
-    system.refresh_memory();
-    system.refresh_cpu_list(CpuRefreshKind::nothing());
-    // The cgroup limit where one applies, else the host's RAM: the page size
-    // and the capacity both, and not a kernel's shared memory.
-    let total_memory = system
-        .cgroup_limits()
-        .map(|g| g.total_memory)
-        .unwrap_or(system.total_memory()) as usize;
-    let logger = cubecl_environment::sync::Arc::new(ServerLogger::default());
-
-    let available_parallelism = std::thread::available_parallelism()
-        .expect("Can't get available parallelism on this platform")
-        .get();
-    let available_parallelism = available_parallelism as u32;
-    let max_cube_dim = (
-        available_parallelism,
-        available_parallelism,
-        available_parallelism,
-    );
-    let max_cube_count = (u32::MAX, u32::MAX, u32::MAX);
-    // Kernels size their stages against shared memory ("as big as shared
-    // memory allows"), so reporting whole RAM lets one matmul launch
-    // reserve tens of GB and abort. GPU shared memory is carved from L1,
-    // so the L1d size is its honest CPU analogue — reporting the L2
-    // measured ~2.5x worse on decode gemv, stages outgrowing what stays
-    // resident. GPU-like floor when the topology cannot be read.
-    let max_shared_memory_size = affinity::l1d_cache_size().unwrap_or(64 * 1024);
-    let native_f16 = host_has_f16_arithmetic();
-    let f16_evaluation = CubeClRuntimeConfig::get()
-        .compilation
-        .f16_evaluation
-        .unwrap_or_else(|| F16Evaluation::for_native_f16(native_f16));
-    let vector_registers = host_vector_registers();
-    let load_width = vector_registers.width;
-    let topology = HardwareProperties {
-        load_width,
-        vector_register_count: vector_registers.count,
-        max_unit_register_count: None,
-        plane_size_min: 1,
-        plane_size_max: 1,
-        max_bindings: u32::MAX,
-        max_shared_memory_size,
-        max_cube_count,
-        num_cpu_cores: Some(available_parallelism as u32),
-        num_cpu_physical_cores: affinity::physical_core_count(available_parallelism as usize)
-            .map(|count| count as u32),
-        last_level_cache_size: affinity::llc_cache_size(),
-        max_units_per_cube: available_parallelism,
-        max_cube_dim,
-        num_streaming_multiprocessors: None,
-        num_tensor_cores: None,
-        min_tensor_cores_dim: None,
-        max_vector_size: VectorSize::MAX,
-        cube_mma_reserved_shared_memory: 0,
-    };
-
-    const ALIGNMENT: u64 = cubecl_server::storage::BytesStorage::ALIGNMENT as u64;
-
-    let mem_properties = MemoryDeviceProperties::new(total_memory as u64, ALIGNMENT)
-        .with_max_memory(total_memory as u64);
-
-    let fingerprint = host_device_fingerprint(f16_evaluation);
-
-    let mut device_props = DeviceProperties::new(
-        Features {
-            unaligned_io: true,
-            ..Default::default()
-        },
-        mem_properties.clone(),
-        topology.clone(),
-        TimingMethod::Device,
-        // The CPU backend JITs through LLVM for the host CPU microarchitecture.
-        // Its fingerprint identifies the target architecture, host CPU model,
-        // target feature set, and f16 evaluation mode for persistent compilation caches.
-        DeviceIdentity {
-            name: host_cpu_name(&system),
-            fingerprint: fingerprint.clone(),
-            physical: None,
-        },
-    );
-    // Past one register, a wider vector still amortizes each IO iteration's index math.
-    device_props.io_width_override = Some(512);
-    register_supported_types(&mut device_props);
-    // The CPU target lowers a byte permute to shifts and masks.
-    device_props.register_emulated_instruction(EmulatedInstruction::BytePermute);
-    // f16 runs everywhere, but without native instructions LLVM computes it in f32 and
-    // converts around each operation, so f32 is the faster choice for a caller that has one.
-    if !native_f16 {
-        device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::F16));
-    }
-    // CPUs have no general scalar or vector bf16 arithmetic instructions, so LLVM emulates
-    // bf16 arithmetic via f32 conversions.
-    device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::BF16));
-
-    let (utilities, captures) = ServerUtilities::init(
-        service,
-        "cpu",
-        device_props,
-        CpuRuntime::target_properties(),
-        logger,
-        ContiguousMemoryLayoutPolicy::new(ALIGNMENT as usize),
-    );
-    #[cfg(compilation_cache)]
-    let store = cubecl_server::compiler::ArtifactStore::new(
-        cubecl_server::compiler::ArtifactRoot::Cpu,
-        &fingerprint,
-    );
-
-    CpuComputeServer::new(
-        mem_properties,
-        options.memory_config,
-        f16_evaluation,
-        Arc::new(utilities),
-        captures,
-        #[cfg(compilation_cache)]
-        store,
-    )
-}
-
 impl DeviceService for CpuComputeServer {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
-        init_compute_server(device_id, ServiceId::of::<Self>(device_id))
+        let options = RuntimeOptions::default();
+        let mut system = System::new();
+        system.refresh_memory();
+        system.refresh_cpu_list(CpuRefreshKind::nothing());
+        // The cgroup limit where one applies, else the host's RAM: the page size
+        // and the capacity both, and not a kernel's shared memory.
+        let total_memory = system
+            .cgroup_limits()
+            .map(|g| g.total_memory)
+            .unwrap_or(system.total_memory()) as usize;
+        let logger = cubecl_environment::sync::Arc::new(ServerLogger::default());
+
+        let available_parallelism = std::thread::available_parallelism()
+            .expect("the platform should report its available parallelism")
+            .get();
+        let available_parallelism = available_parallelism as u32;
+        let max_cube_dim = (
+            available_parallelism,
+            available_parallelism,
+            available_parallelism,
+        );
+        let max_cube_count = (u32::MAX, u32::MAX, u32::MAX);
+        // Kernels size their stages against shared memory ("as big as shared
+        // memory allows"), so reporting whole RAM lets one matmul launch
+        // reserve tens of GB and abort. GPU shared memory is carved from L1,
+        // so the L1d size is its honest CPU analogue — reporting the L2
+        // measured ~2.5x worse on decode gemv, stages outgrowing what stays
+        // resident. GPU-like floor when the topology cannot be read.
+        let max_shared_memory_size = affinity::l1d_cache_size().unwrap_or(64 * 1024);
+        let native_f16 = host_has_f16_arithmetic();
+        let f16_evaluation = CubeClRuntimeConfig::get()
+            .compilation
+            .f16_evaluation
+            .unwrap_or_else(|| F16Evaluation::for_native_f16(native_f16));
+        let vector_registers = host_vector_registers();
+        let load_width = vector_registers.width;
+        let topology = HardwareProperties {
+            load_width,
+            vector_register_count: vector_registers.count,
+            max_unit_register_count: None,
+            plane_size_min: 1,
+            plane_size_max: 1,
+            max_bindings: u32::MAX,
+            max_shared_memory_size,
+            max_cube_count,
+            num_cpu_cores: Some(available_parallelism as u32),
+            num_cpu_physical_cores: affinity::physical_core_count(available_parallelism as usize)
+                .map(|count| count as u32),
+            last_level_cache_size: affinity::llc_cache_size(),
+            max_units_per_cube: available_parallelism,
+            max_cube_dim,
+            num_streaming_multiprocessors: None,
+            num_tensor_cores: None,
+            min_tensor_cores_dim: None,
+            max_vector_size: VectorSize::MAX,
+            cube_mma_reserved_shared_memory: 0,
+        };
+
+        const ALIGNMENT: u64 = cubecl_server::storage::BytesStorage::ALIGNMENT as u64;
+
+        let mem_properties = MemoryDeviceProperties::new(total_memory as u64, ALIGNMENT)
+            .with_max_memory(total_memory as u64);
+
+        let fingerprint = host_device_fingerprint(f16_evaluation);
+
+        let mut device_props = DeviceProperties::new(
+            Features {
+                unaligned_io: true,
+                ..Default::default()
+            },
+            mem_properties.clone(),
+            topology.clone(),
+            TimingMethod::Device,
+            // The CPU backend JITs through LLVM for the host CPU microarchitecture.
+            // Its fingerprint identifies the target architecture, host CPU model,
+            // target feature set, and f16 evaluation mode for persistent compilation caches.
+            DeviceIdentity {
+                name: host_cpu_name(&system),
+                fingerprint: fingerprint.clone(),
+                physical: None,
+            },
+        );
+        // Past one register, a wider vector still amortizes each IO iteration's index math.
+        device_props.io_width_override = Some(512);
+        register_supported_types(&mut device_props);
+        // The CPU target lowers a byte permute to shifts and masks.
+        device_props.register_emulated_instruction(EmulatedInstruction::BytePermute);
+        // f16 runs everywhere, but without native instructions LLVM computes it in f32 and
+        // converts around each operation, so f32 is the faster choice for a caller that has one.
+        if !native_f16 {
+            device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::F16));
+        }
+        // CPUs have no general scalar or vector bf16 arithmetic instructions, so LLVM emulates
+        // bf16 arithmetic via f32 conversions.
+        device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::BF16));
+
+        let (utilities, captures) = ServerUtilities::init(
+            cubecl_common::device::ServiceId::of::<CpuServer>(device_id),
+            "cpu",
+            device_props,
+            CpuRuntime::target_properties(),
+            logger,
+            ContiguousMemoryLayoutPolicy::new(ALIGNMENT as usize),
+        );
+        #[cfg(compilation_cache)]
+        let store = cubecl_server::compiler::ArtifactStore::new(
+            cubecl_server::compiler::ArtifactRoot::Cpu,
+            &fingerprint,
+        );
+
+        CpuComputeServer::new(
+            mem_properties,
+            options.memory_config,
+            f16_evaluation,
+            Arc::new(utilities),
+            captures,
+            #[cfg(compilation_cache)]
+            store,
+        )
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {

@@ -7,14 +7,20 @@
 mod deferred_server;
 #[cfg(multi_threading)]
 mod deferrer;
+#[cfg(test)]
+mod fake_runner;
 mod runner;
 #[cfg(multi_threading)]
 mod shared_kernel;
+#[cfg(all(test, multi_threading))]
+mod tests;
 #[cfg(multi_threading)]
 mod types;
+#[cfg(multi_threading)]
+mod waker;
 
 pub use deferred_server::DeferredServer;
-pub use runner::DeferredRunner;
+pub use runner::{DeferredRunner, LoadedOf};
 
 #[cfg(multi_threading)]
 use deferrer::LaunchDeferrer;
@@ -24,3 +30,5 @@ use shared_kernel::SharedKernel;
 use types::{
     Backlog, MAX_PENDING_LAUNCH_COUNT, PARK_DELAY, ParkedWait, ParkedWaiter, PendingLaunch,
 };
+#[cfg(multi_threading)]
+use waker::RunnerWaker;

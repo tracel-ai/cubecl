@@ -18,7 +18,7 @@ use std::sync::Arc;
 /// Loads CUDA modules for one device, from the PTX store when it holds the
 /// kernel and from [`CudaArtifactCompiler`] when it does not.
 #[derive(Debug)]
-pub(crate) struct CudaModules {
+pub struct CudaModules {
     compiler: CudaArtifactCompiler,
     /// PTX kept by kernel and by C++ source, so a kernel expanding to text
     /// already compiled skips NVRTC. The LLVM backend emits PTX directly, so

@@ -10,7 +10,6 @@ use crate::compute::artifact::WgpuArtifactCompiler;
 use crate::compute::pipelines::{MetadataLayout, WgpuPipelines};
 use crate::schedule::{BindingsResource, ScheduleTask, WgpuTaskEnqueuer};
 use alloc::sync::Arc;
-use cubecl_common::device::{DeviceId, ServiceId};
 use cubecl_common::pool::LeasePool;
 use cubecl_common::{
     bytes::Bytes,
@@ -37,7 +36,8 @@ use cubecl_server::compiler::{ArtifactId, KernelLoader};
 use cubecl_server::compiler::{ArtifactRoot, compilation_store};
 use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::memory_management::{
-    Cleanup, ManagedMemoryHandle, PageUpdate, SharedMemoryBindings, StreamMemoryReport,
+    AllocationFailure, AllocationRetry, Cleanup, ManagedMemoryHandle, PageUpdate,
+    SharedMemoryBindings, StreamMemoryReport,
     relocation::{DeviceRelocator, RelocationReason},
 };
 use cubecl_server::{
@@ -49,7 +49,7 @@ use cubecl_server::{
     memory_management::MemoryAllocationMode,
     server::Server,
     storage::{HostImport, ManagedResource, StorageAllocator},
-    stream::{ExecuteScope, ScopedWriter, StreamCapture},
+    stream::{ExecuteScope, Placement, ScopedWriter, StreamCapture},
     stream::{SchedulerMultiStream, SchedulerMultiStreamOptions, SchedulerStrategy},
 };
 use wgpu::ComputePipeline;
@@ -242,132 +242,48 @@ impl<C: WgpuCompiler> WgpuComputeServer<C> {
 }
 
 impl<C: WgpuCompiler> WgpuComputeServer<C> {
-    fn fail_load(
+    /// What a reservation for `memory` on `stream_id` refused with `error` answers: nothing when
+    /// a recording refused the page update, a retry when the stream's pages may update and making
+    /// room may fix it, else the failure `memory` now carries.
+    fn refused(
         &mut self,
-        err: LaunchError,
-        args: &KernelArguments,
+        memory: ManagedMemoryHandle,
+        size: u64,
         stream_id: StreamId,
-        launch_mode: LaunchMode,
-    ) {
-        let error = ServerError::Launch(err);
-        self.scheduler
-            .get_or_insert(&stream_id)
-            .profile_failure(&error);
-        if !launch_mode.discards_launch() {
-            let mut written = self.write_set();
-            written.extend(args.buffers_written(None).cloned());
-            self.fail_writing(stream_id, written, error);
+        update: PageUpdate,
+        error: IoError,
+    ) -> Result<(), AllocationFailure> {
+        match error {
+            err @ IoError::PageUpdateForbidden { .. } => self.doom_recording(stream_id, err),
+            err if update == PageUpdate::Allow && err.may_succeed_after_reclaim() => {
+                Err(AllocationFailure::Reclaimable(AllocationRetry {
+                    memory,
+                    size_bytes: size,
+                    placement: Placement::Pools,
+                    stream_id,
+                    error: err,
+                }))
+            }
+            // Nothing to allocate: the buffer carries the error instead.
+            err => Err(AllocationFailure::Failed(
+                self.fail_unallocated(&memory, err.into()),
+            )),
         }
     }
 
-    fn dispatch_loaded(
+    /// Dooms the recording of `stream_id` with `error`, the page update it refused. The
+    /// recording now misses whatever the memory was for, and `end_capture` reports that: the
+    /// handle stays unbound, and whatever uses it belongs to a recording that will not seal.
+    fn doom_recording(
         &mut self,
-        loaded: WgpuCompiledKernel,
-        kernel_id: KernelId,
-        count: CubeCount,
-        args: KernelArguments,
         stream_id: StreamId,
-    ) {
-        let WgpuCompiledKernel {
-            pipeline,
-            compiler_info,
-            io,
-        } = loaded;
-
-        // Skip, do not taint: a launch whose input cannot be trusted does not
-        // run. Running it is not merely wasted device time — a buffer holding
-        // garbage can be read as a dynamic cube count or as gather indices,
-        // scattering into memory that carried no failure at all. The outputs
-        // take the failure that stopped the launch, exactly as a failed
-        // launch's would, so a read downstream fails on the root cause.
-        //
-        // Except while this stream records a graph: skipping would seal a
-        // recording missing an operation, and the replay contract has the
-        // caller write fresh inputs before each replay — clearing the very
-        // claim that would explain the hole. A doomed capture is refused at
-        // `end_capture` instead.
-        //
-        // The scope claims what the launch writes until the body proves the
-        // work enqueued, so a failure — or a panic — anywhere in it leaves a
-        // read of those buffers failing on the error rather than copying
-        // bytes nothing wrote.
-        let mut written = self.write_set();
-        written.extend(args.buffers_written(io.as_deref()).cloned());
-        let Some(written) = PeerLaunch::default().refuse_forbidden_writes(
-            self,
-            stream_id,
-            &args,
-            io.as_deref(),
-            written,
-        ) else {
-            return;
-        };
-        // A dynamic count travels outside `resources`, so `buffers_read`
-        // never names it — yet the indirect dispatch reads it as its grid
-        // dimensions, which is exactly the garbage-as-cube-count read the
-        // skip exists to prevent.
-        let count_read = match &count {
-            CubeCount::Dynamic(binding) => Some(binding),
-            CubeCount::Static(..) => None,
-        };
-        ExecuteScope::launching(
-            self,
-            kernel_id,
-            stream_id,
-            args.buffers_read(io.as_deref()).chain(count_read),
-            written,
-        )
-        .execute(|server| {
-            // Arguments refused while they were registered never run: the scope
-            // leaves the outputs carrying why.
-            args.check_arguments()?;
-            server.streams_pool.clear();
-            // Reuse a pooled buffer to avoid allocating on every launch; it returns to the pool
-            // automatically when the guard drops.
-            let mut shared_inputs = server.shared_bindings_pool.acquire();
-            // Pin the memory of every input that lives on another stream (released in `WgpuStream::flush`).
-            args.resources.iter().for_each(|resource| match resource {
-                KernelResource::Buffer(b) => {
-                    server
-                        .streams_pool
-                        .extend(server.scheduler.streams_to_align(b));
-                    if b.stream != stream_id {
-                        shared_inputs.push(b.memory.clone());
-                    }
-                }
-                KernelResource::TensorMap(_) => {
-                    panic!("Tensor maps not supported in WGPU")
-                }
-                KernelResource::Peer(_) => {
-                    unreachable!("wgpu shares no memory between devices, so no binding is a peer")
-                }
-            });
-
-            let mut written = core::mem::take(&mut server.written_pool);
-            written.extend(
-                args.buffers_written(io.as_deref())
-                    .filter(|b| b.stream != stream_id)
-                    .cloned(),
-            );
-
-            let resources = server
-                .prepare_bindings(stream_id, args, compiler_info)
-                .map_err(ServerError::Io)?;
-
-            let task = ScheduleTask::Execute {
-                pipeline,
-                count,
-                resources,
-                shared_inputs,
-            };
-
-            server
-                .scheduler
-                .register(stream_id, task, &server.streams_pool, &written);
-            written.clear();
-            server.written_pool = written;
-            Ok(())
-        });
+        error: IoError,
+    ) -> Result<(), AllocationFailure> {
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .capturing
+            .fail(error.into());
+        Ok(())
     }
 }
 
@@ -429,30 +345,7 @@ impl<C: WgpuCompiler> Server for WgpuComputeServer<C> {
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        let mut relocating = self.scheduler.relocating(stream_id);
-        relocating.relocate_when_wanted();
-        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
-        let update = stream.capturing.page_update();
-        let reserved = match stream.memory.reserve(size, update, failures) {
-            Ok(reserved) => reserved,
-            // The recording now misses whatever this memory was for, and
-            // `end_capture` reports that: the handle stays unbound, and
-            // whatever uses it belongs to a recording that will not seal.
-            Err(err @ IoError::PageUpdateForbidden { .. }) => {
-                stream.capturing.fail(err.into());
-                return Ok(());
-            }
-            Err(err) => {
-                // Nothing to allocate: the buffer carries the error instead.
-                let err = ServerError::from(err);
-                failures.fail_unallocated(&memory.to_binding(), err.clone());
-                return Err(err);
-            }
-        };
-        // The handle moves into the pool rather than a clone of it: see
-        // `Command::initialize_memory`.
-        stream.memory.bind(reserved, memory, 0, failures);
-        Ok(())
+        self.initialize_memory_eagerly(memory, size, stream_id)
     }
 
     fn read(
@@ -622,26 +515,21 @@ impl<C: WgpuCompiler> Server for WgpuComputeServer<C> {
         // A discarded launch stages none either way. It was never going to write, so a
         // failure in it leaves nothing stale, and tainting its buffers would
         // fail unrelated reads of memory the run deliberately left alone.
-        let layout = MetadataLayout::from(&args.info);
+        let id = self.artifact_id(kernel.as_ref(), &args);
         if launch_mode == LaunchMode::Queue {
-            self.pipelines.enqueue(kernel, layout);
+            self.pipelines.enqueue_with_id(kernel, id);
             return;
         }
-        let id = ArtifactId {
-            kernel: kernel.id(),
-            variant: layout,
-        };
-        let loaded = match self.pipelines.load(&*kernel, &id, self.scheduler.logger()) {
-            Ok(entry) => entry,
-            Err(err) => {
-                self.fail_load(err, &args, stream_id, launch_mode);
-                return;
-            }
-        };
-        if launch_mode.discards_launch() {
+        if launch_mode == LaunchMode::Execute {
+            // SAFETY: forwarded from the caller.
+            unsafe { self.load_and_run(kernel.as_ref(), id, count, args, stream_id) };
             return;
         }
-        self.dispatch_loaded(loaded, id.kernel, count, args, stream_id);
+        if let Err(err) = self.load_kernel(kernel.as_ref(), &id) {
+            self.scheduler
+                .get_or_insert(&stream_id)
+                .profile_failure(&ServerError::Launch(err));
+        }
     }
 
     fn compile_queued(&mut self) {
@@ -980,25 +868,15 @@ pub(crate) fn contiguous_strides(shape: &Shape) -> Strides {
 }
 
 impl<C: WgpuCompiler> DeferredRunner for WgpuComputeServer<C> {
-    type Variant = MetadataLayout;
-    type Loaded = WgpuCompiledKernel;
+    type Target = WgpuPipelines<C>;
 
-    fn init_for_service(device_id: DeviceId, service: ServiceId) -> Self {
-        crate::runtime::init_compute_server(device_id, service)
+    fn kernels(&mut self) -> &mut KernelLoader<WgpuPipelines<C>> {
+        &mut self.pipelines
     }
 
     #[inline]
     fn variant_for(&self, bindings: &KernelArguments) -> MetadataLayout {
         MetadataLayout::from(&bindings.info)
-    }
-
-    #[inline]
-    fn try_load_loaded(
-        &mut self,
-        kernel: &dyn CubeKernel,
-        id: &ArtifactId<MetadataLayout>,
-    ) -> Option<Result<WgpuCompiledKernel, LaunchError>> {
-        self.pipelines.try_load_loaded(kernel, id)
     }
 
     fn load_kernel(
@@ -1009,61 +887,164 @@ impl<C: WgpuCompiler> DeferredRunner for WgpuComputeServer<C> {
         self.pipelines.load(kernel, id, self.scheduler.logger())
     }
 
-    #[inline]
-    fn run_loaded(
+    unsafe fn dispatch_loaded(
         &mut self,
-        loaded: Result<WgpuCompiledKernel, LaunchError>,
+        loaded: WgpuCompiledKernel,
         kernel_id: KernelId,
         count: CubeCount,
-        bindings: KernelArguments,
+        args: KernelArguments,
         stream_id: StreamId,
     ) {
-        match loaded {
-            Ok(loaded) => self.dispatch_loaded(loaded, kernel_id, count, bindings, stream_id),
-            Err(err) => self.fail_load(err, &bindings, stream_id, LaunchMode::Execute),
-        }
+        let WgpuCompiledKernel {
+            pipeline,
+            compiler_info,
+            io,
+        } = loaded;
+
+        // Skip, do not taint: a launch whose input cannot be trusted does not
+        // run. Running it is not merely wasted device time — a buffer holding
+        // garbage can be read as a dynamic cube count or as gather indices,
+        // scattering into memory that carried no failure at all. The outputs
+        // take the failure that stopped the launch, exactly as a failed
+        // launch's would, so a read downstream fails on the root cause.
+        //
+        // Except while this stream records a graph: skipping would seal a
+        // recording missing an operation, and the replay contract has the
+        // caller write fresh inputs before each replay — clearing the very
+        // claim that would explain the hole. A doomed capture is refused at
+        // `end_capture` instead.
+        //
+        // The scope claims what the launch writes until the body proves the
+        // work enqueued, so a failure — or a panic — anywhere in it leaves a
+        // read of those buffers failing on the error rather than copying
+        // bytes nothing wrote.
+        let mut written = self.write_set();
+        written.extend(args.buffers_written(io.as_deref()).cloned());
+        let Some(written) = PeerLaunch::default().refuse_forbidden_writes(
+            self,
+            stream_id,
+            &args,
+            io.as_deref(),
+            written,
+        ) else {
+            return;
+        };
+        // A dynamic count travels outside `resources`, so `buffers_read`
+        // never names it — yet the indirect dispatch reads it as its grid
+        // dimensions, which is exactly the garbage-as-cube-count read the
+        // skip exists to prevent.
+        let count_read = match &count {
+            CubeCount::Dynamic(binding) => Some(binding),
+            CubeCount::Static(..) => None,
+        };
+        ExecuteScope::launching(
+            self,
+            kernel_id,
+            stream_id,
+            args.buffers_read(io.as_deref()).chain(count_read),
+            written,
+        )
+        .execute(|server| {
+            // Arguments refused while they were registered never run: the scope
+            // leaves the outputs carrying why.
+            args.check_arguments()?;
+            server.streams_pool.clear();
+            // Reuse a pooled buffer to avoid allocating on every launch; it returns to the pool
+            // automatically when the guard drops.
+            let mut shared_inputs = server.shared_bindings_pool.acquire();
+            // Pin the memory of every input that lives on another stream (released in `WgpuStream::flush`).
+            args.resources.iter().for_each(|resource| match resource {
+                KernelResource::Buffer(b) => {
+                    server
+                        .streams_pool
+                        .extend(server.scheduler.streams_to_align(b));
+                    if b.stream != stream_id {
+                        shared_inputs.push(b.memory.clone());
+                    }
+                }
+                KernelResource::TensorMap(_) => {
+                    panic!("Tensor maps not supported in WGPU")
+                }
+                KernelResource::Peer(_) => {
+                    unreachable!("wgpu shares no memory between devices, so no binding is a peer")
+                }
+            });
+
+            let mut written = core::mem::take(&mut server.written_pool);
+            written.extend(
+                args.buffers_written(io.as_deref())
+                    .filter(|b| b.stream != stream_id)
+                    .cloned(),
+            );
+
+            let resources = server
+                .prepare_bindings(stream_id, args, compiler_info)
+                .map_err(ServerError::Io)?;
+
+            let task = ScheduleTask::Execute {
+                pipeline,
+                count,
+                resources,
+                shared_inputs,
+            };
+
+            server
+                .scheduler
+                .register(stream_id, task, &server.streams_pool, &written);
+            written.clear();
+            server.written_pool = written;
+            Ok(())
+        });
     }
 
-    fn enqueue_kernel(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<MetadataLayout>) {
-        self.pipelines.enqueue_with_id(kernel, id);
+    fn fail_launch(&mut self, error: LaunchError, args: &KernelArguments, stream_id: StreamId) {
+        let error = ServerError::Launch(error);
+        self.scheduler
+            .get_or_insert(&stream_id)
+            .profile_failure(&error);
+        self.fail_outputs(stream_id, args, error);
     }
 
-    fn initialize_memory_with_reclaim(
+    fn try_initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
         size: u64,
         stream_id: StreamId,
-        resolve: &mut dyn FnMut(&mut Self),
-    ) -> Result<(), ServerError> {
+    ) -> Result<(), AllocationFailure> {
         let mut relocating = self.scheduler.relocating(stream_id);
         relocating.relocate_when_wanted();
         let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         let update = stream.capturing.page_update();
-        let attempt = stream.memory.reserve(size, update, failures);
-        let reserved = match attempt {
+        let reserved = match stream.memory.reserve(size, update, failures) {
             Ok(reserved) => reserved,
-            Err(err) if update == PageUpdate::Allow && err.may_succeed_after_reclaim() => {
-                resolve(self);
-                drop(self.scheduler.relocating(stream_id).reclaim());
-                let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
-                match stream.memory.reserve(size, update, failures) {
-                    Ok(reserved) => reserved,
-                    Err(err) => {
-                        let err = ServerError::from(err);
-                        failures.fail_unallocated(&memory.to_binding(), err.clone());
-                        return Err(err);
-                    }
-                }
-            }
-            Err(err @ IoError::PageUpdateForbidden { .. }) => {
-                stream.capturing.fail(err.into());
-                return Ok(());
-            }
-            Err(err) => {
-                let err = ServerError::from(err);
-                failures.fail_unallocated(&memory.to_binding(), err.clone());
-                return Err(err);
-            }
+            Err(error) => return self.refused(memory, size, stream_id, update, error),
+        };
+        // The handle moves into the pool rather than a clone of it: see
+        // `Command::try_initialize_memory`.
+        stream.memory.bind(reserved, memory, 0, failures);
+        Ok(())
+    }
+
+    fn reclaim_and_initialize(&mut self, retry: AllocationRetry) -> Result<(), ServerError> {
+        let AllocationRetry {
+            memory,
+            size_bytes,
+            stream_id,
+            error,
+            ..
+        } = retry;
+        log::warn!("wgpu allocation of {size_bytes} B failed ({error}); reclaiming and retrying");
+        // The reclaim flushes the queued tasks only when a page is outdated, so they run first:
+        // the memory they were the last to use is freed only once they did.
+        self.scheduler.flush_all();
+        drop(self.scheduler.relocating(stream_id).reclaim());
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
+        let reserved = match stream
+            .memory
+            .reserve(size_bytes, PageUpdate::Allow, failures)
+        {
+            Ok(reserved) => reserved,
+            Err(error) => return Err(self.fail_unallocated(&memory, error.into())),
         };
         let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
         stream.memory.bind(reserved, memory, 0, failures);

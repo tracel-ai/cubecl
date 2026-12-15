@@ -1,8 +1,6 @@
 //! Public compute server wrapper for cross-stream deferred batch JIT compilation.
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-#[cfg(not(multi_threading))]
-use core::marker::PhantomData;
 
 use cubecl_common::bytes::Bytes;
 use cubecl_common::device::{
@@ -18,7 +16,10 @@ use crate::execution::LaunchMode;
 use crate::id::GraphId;
 use crate::kernel::CubeKernel;
 use crate::logging::ServerLogger;
-use crate::memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport};
+use crate::memory_management::{
+    AllocationFailure, AllocationRetry, ManagedMemoryHandle, MemoryAllocationMode,
+    StreamMemoryReport,
+};
 use crate::server::{
     BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, CubeCount, Handle,
     KernelArguments, PeerAccess, ProfileError, ProfilingToken, Reduction, SendOutcome, SendReport,
@@ -34,15 +35,15 @@ use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 /// the backlog fills, or an observing call arrives, all waiting kernels compile in one parallel
 /// batch and the launches and waiters execute in arrival order.
 ///
-/// On single-threaded or blocking-handle builds, every call forwards directly to the inner server
-/// with no deferral.
+/// On single-threaded builds, every call forwards directly to the inner server with no deferral.
 ///
 /// # Assumptions
 ///
 /// - `device_id` passed to [`new`](Self::new) names this server's registered `DeviceService`
 ///   instance.
-/// - [`Server::abandon_profile`] is called at most once per token returned by
-///   [`Server::start_profile`] or [`Server::start_profile_at_launch`].
+/// - Under multi-threading, its device handle runs its calls on a runner thread of its own.
+/// - A parked read or sync is never awaited inside a task its device's handle runs on this
+///   server: resolving there would borrow the server that task already holds.
 ///
 /// # Guarantees
 ///
@@ -50,42 +51,53 @@ use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 ///   the same outputs, the same failure claims, and the same ordering against reads, syncs, and
 ///   host writes to shared allocations (including dynamic cube count buffers).
 /// - When no launch is waiting, a warm `LaunchMode::Execute` hit runs in one cache lookup with no
-///   locks, no heap allocations, and no deferral bookkeeping; reads, syncs, writes, and memory
-///   initializations pay only an empty-backlog check before forwarding to the inner server.
+///   locks, no heap allocations, and no deferral bookkeeping; reads, syncs and writes pay only an
+///   empty-backlog check before forwarding to the inner server.
 /// - Launches issued while any graph capture is active, while any profiling window is open, while
 ///   holding peer bindings, during a race or provisional run, or under an open statistics override
 ///   resolve pending launches and run eagerly.
+/// - An allocation refused in a way making room may fix resolves the waiting launches, then makes
+///   room and retries once.
+/// - Every function of `Server`, `ServerCommunication`, `ServerStorage` and `DeviceService` is
+///   forwarded to the inner server by a function of its own, none left to a default body.
 /// - Pending launches and parked waiters drop before the inner server drops, releasing all held
 ///   buffer bindings prior to inner pool teardown.
 /// - A parked read or sync awaits asynchronously without blocking executor threads, skips device
-///   work if its future is dropped before resolution, resumes any device-thread panic raised
-///   during resolution, and returns a [`ServerError`] if the server drops while it remains parked.
+///   work if its future is dropped before resolution, and returns a [`ServerError`] if the server
+///   drops while it remains parked.
+/// - A parked read or sync polled on its device's own runner thread outside any task holding
+///   this server, as inside `Client::exclusive`, resolves the waiting launches there rather than
+///   wait for a wakeup that runner cannot run.
+/// - A panic while a batch runs propagates, held for the next waiting call as an eager launch's
+///   panic is: the launches after the one that panicked keep waiting, with their bindings, and run
+///   in order at the next resolution, and the waiters parked after it answer a [`ServerError`].
 #[derive(Debug)]
 pub struct DeferredServer<S: DeferredRunner> {
     // Declared before `inner` so pending launches and parked waiters drop first, releasing every
     // held buffer binding before `inner`'s `Drop` cleans up memory pools.
     #[cfg(multi_threading)]
-    deferrer: LaunchDeferrer<S::Variant>,
-    #[cfg(not(multi_threading))]
-    _variant: PhantomData<S::Variant>,
+    deferrer: LaunchDeferrer<S>,
     utilities: Arc<ServerUtilities>,
     inner: S,
 }
 
 impl<S: DeferredRunner> DeferredServer<S> {
     /// Wraps `inner` with deferred batch JIT compilation for `device_id`.
+    ///
+    /// # Panics
+    ///
+    /// When `inner` serves another service than this server on `device_id`, against the
+    /// Assumption that `device_id` names this server's registered service.
     pub fn new(device_id: DeviceId, inner: S) -> Self {
         let utilities = Server::utilities(&inner);
-        #[cfg(multi_threading)]
-        let deferrer = LaunchDeferrer::new(device_id, utilities.name);
-        #[cfg(not(multi_threading))]
-        let _ = device_id;
-
+        assert_eq!(
+            utilities.service,
+            ServiceId::of::<Self>(device_id),
+            "the inner server should serve the deferred server's service on {device_id}"
+        );
         Self {
             #[cfg(multi_threading)]
-            deferrer,
-            #[cfg(not(multi_threading))]
-            _variant: PhantomData,
+            deferrer: LaunchDeferrer::new(device_id, utilities.name),
             utilities,
             inner,
         }
@@ -93,8 +105,10 @@ impl<S: DeferredRunner> DeferredServer<S> {
 }
 
 impl<S: DeferredRunner> DeferredServer<S> {
+    /// Compiles every waiting launch's kernel in one batch and runs the waiting launches and
+    /// parked waiters in arrival order.
     #[inline]
-    fn resolve_pending(&mut self) {
+    pub(crate) fn resolve_pending(&mut self) {
         #[cfg(multi_threading)]
         self.deferrer.resolve_pending(&mut self.inner);
     }
@@ -103,14 +117,32 @@ impl<S: DeferredRunner> DeferredServer<S> {
     pub(crate) fn resolve_when_parked_due(&mut self) {
         self.deferrer.resolve_when_parked_due(&mut self.inner);
     }
+
+    /// The eager server this one wraps.
+    #[cfg(test)]
+    pub(crate) fn inner(&self) -> &S {
+        &self.inner
+    }
+
+    /// The eager server this one wraps, for a test to set up.
+    #[cfg(test)]
+    pub(crate) fn inner_mut(&mut self) -> &mut S {
+        &mut self.inner
+    }
+
+    /// Resolves the waiting launches, whose bindings may hold the room the refused allocation
+    /// needs, then makes room and retries it.
+    #[cold]
+    fn reclaim_and_initialize(&mut self, retry: AllocationRetry) -> Result<(), ServerError> {
+        self.resolve_pending();
+        self.inner.reclaim_and_initialize(retry)
+    }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<S: DeferredRunner> DeviceService for DeferredServer<S> {
     fn init(device_id: DeviceId) -> Self {
-        Self::new(
-            device_id,
-            S::init_for_service(device_id, ServiceId::of::<Self>(device_id)),
-        )
+        Self::new(device_id, S::init(device_id))
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {
@@ -122,6 +154,7 @@ impl<S: DeferredRunner> DeviceService for DeferredServer<S> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<S: DeferredRunner> Server for DeferredServer<S> {
     #[inline]
     fn initialize_memory(
@@ -130,14 +163,10 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        #[cfg(multi_threading)]
-        {
-            self.deferrer
-                .initialize_memory(&mut self.inner, memory, size, stream_id)
-        }
-        #[cfg(not(multi_threading))]
-        {
-            self.inner.initialize_memory(memory, size, stream_id)
+        match self.inner.try_initialize_memory(memory, size, stream_id) {
+            Ok(()) => Ok(()),
+            Err(AllocationFailure::Reclaimable(retry)) => self.reclaim_and_initialize(retry),
+            Err(AllocationFailure::Failed(error)) => Err(error),
         }
     }
 
@@ -173,8 +202,7 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
         #[cfg(multi_threading)]
         {
-            self.deferrer
-                .read::<S>(&mut self.inner, descriptors, stream_id)
+            self.deferrer.read(&mut self.inner, descriptors, stream_id)
         }
         #[cfg(not(multi_threading))]
         {
@@ -198,7 +226,7 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     ) -> DynFut<Result<(), ServerError>> {
         #[cfg(multi_threading)]
         {
-            self.deferrer.sync::<S>(&mut self.inner, handles, stream_id)
+            self.deferrer.sync(&mut self.inner, handles, stream_id)
         }
         #[cfg(not(multi_threading))]
         {
@@ -228,7 +256,7 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
         #[cfg(multi_threading)]
         // SAFETY: caller upholds `Server::launch`'s safety contract.
         unsafe {
-            self.deferrer.launch::<S>(
+            self.deferrer.launch(
                 &mut self.inner,
                 &self.utilities,
                 kernel,
@@ -356,16 +384,15 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
         token: ProfilingToken,
     ) -> Result<ProfileDuration, ProfileError> {
         self.resolve_pending();
-        let result = self.inner.end_profile(stream_id, token);
         #[cfg(multi_threading)]
-        self.deferrer.record_profile_close(&result);
-        result
+        self.deferrer.record_profile_close(token);
+        self.inner.end_profile(stream_id, token)
     }
 
     #[inline]
     fn abandon_profile(&mut self, stream_id: StreamId, token: ProfilingToken) {
         #[cfg(multi_threading)]
-        self.deferrer.record_profile_abandon();
+        self.deferrer.record_profile_close(token);
         self.inner.abandon_profile(stream_id, token);
     }
 
@@ -376,6 +403,7 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<S: DeferredRunner> ServerCommunication for DeferredServer<S> {
     #[inline]
     fn sync_collective(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -502,6 +530,7 @@ impl<S: DeferredRunner> ServerCommunication for DeferredServer<S> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<S: DeferredRunner> ServerStorage for DeferredServer<S> {
     type Storage = S::Storage;
 
@@ -513,5 +542,88 @@ impl<S: DeferredRunner> ServerStorage for DeferredServer<S> {
     ) -> Result<ManagedResource<<Self::Storage as StorageAllocator>::Resource>, ServerError> {
         self.resolve_pending();
         self.inner.get_resource(binding, stream_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deferral::fake_runner::{AllocationRefusal, Event, FakeServer};
+    use crate::server::KernelArguments;
+    use cubecl_common::device::DeviceService;
+
+    fn device_id() -> DeviceId {
+        DeviceId::new(u16::MAX - 2, 0)
+    }
+
+    fn server() -> DeferredServer<FakeServer> {
+        DeferredServer::init(device_id())
+    }
+
+    fn allocation() -> ManagedMemoryHandle {
+        Handle::new(ServiceId::of::<()>(device_id()), StreamId { value: 1 }, 64).memory
+    }
+
+    #[test]
+    #[should_panic(expected = "should serve")]
+    fn a_new_server_refuses_an_inner_of_another_service() {
+        let inner = FakeServer::new(ServiceId::of::<FakeServer>(device_id()));
+
+        let _ = DeferredServer::new(device_id(), inner);
+    }
+
+    #[cfg(multi_threading)]
+    #[test]
+    fn a_reclaimable_allocation_resolves_the_backlog_before_reclaiming() {
+        use crate::deferral::fake_runner::kernel;
+        use crate::execution::{IssuedLaunch, LaunchPurpose};
+
+        let mut server = server();
+        IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
+            // SAFETY: the fake server dispatches nothing to a device.
+            unsafe {
+                server.launch(
+                    kernel(1),
+                    CubeCount::Static(1, 1, 1),
+                    KernelArguments::default(),
+                    StreamId { value: 1 },
+                    LaunchMode::Execute,
+                );
+            }
+        });
+        server.inner.refusal = Some(AllocationRefusal::Reclaimable);
+
+        server
+            .initialize_memory(allocation(), 64, StreamId { value: 1 })
+            .expect("the retry after the reclaim should succeed");
+
+        assert_eq!(
+            server.inner().events,
+            [Event::Launch(1, LaunchPurpose::Work, false), Event::Reclaim]
+        );
+    }
+
+    #[test]
+    fn a_reclaimable_allocation_with_nothing_waiting_reclaims_once() {
+        let mut server = server();
+        server.inner.refusal = Some(AllocationRefusal::Reclaimable);
+
+        server
+            .initialize_memory(allocation(), 64, StreamId { value: 1 })
+            .expect("the retry after the reclaim should succeed");
+
+        assert_eq!(server.inner().events, [Event::Reclaim]);
+    }
+
+    #[test]
+    fn an_allocation_failed_for_good_reports_without_reclaiming() {
+        let mut server = server();
+        server.inner.refusal = Some(AllocationRefusal::Final);
+
+        server
+            .initialize_memory(allocation(), 64, StreamId { value: 1 })
+            .expect_err("a refusal no room fixes should be reported");
+
+        assert!(server.inner().events.is_empty());
     }
 }

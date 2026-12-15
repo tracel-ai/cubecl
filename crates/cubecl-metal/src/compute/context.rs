@@ -29,19 +29,9 @@ impl MetalContext {
         }
     }
 
-    /// Returns the already-loaded pipeline for `id` when nothing is queued, or `None` when the
-    /// pipeline must compile or queued pipelines must compile first.
-    ///
-    /// # Guarantees
-    ///
-    /// Performs at most one cache lookup and never compiles or calls Metal APIs.
-    #[inline]
-    pub fn try_load_loaded(
-        &mut self,
-        kernel: &dyn CubeKernel,
-        id: &ArtifactId<()>,
-    ) -> Option<Result<MetalCompiledKernel, LaunchError>> {
-        self.kernels.try_load_loaded(kernel, id)
+    /// The loader every pipeline of the device loads through.
+    pub fn kernels_mut(&mut self) -> &mut KernelLoader<MetalPipelines> {
+        &mut self.kernels
     }
 
     /// The pipeline for `kernel`, whose id is `id`, compiling it first when
@@ -58,20 +48,5 @@ impl MetalContext {
     /// Compiles every queued kernel now, rather than inside the next launch.
     pub fn compile_queued(&mut self, logger: &ServerLogger) {
         self.kernels.compile_queued(logger);
-    }
-
-    /// Queues `kernel` to be compiled with others, by the next pipeline
-    /// loaded for a launch.
-    pub fn queue(&mut self, kernel: Box<dyn CubeKernel>) {
-        self.kernels.enqueue(kernel, ());
-    }
-
-    /// Queues `kernel` under an already-built `id`.
-    ///
-    /// # Assumptions
-    ///
-    /// `id.kernel` equals `kernel.id()`.
-    pub fn queue_with_id(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<()>) {
-        self.kernels.enqueue_with_id(kernel, id);
     }
 }

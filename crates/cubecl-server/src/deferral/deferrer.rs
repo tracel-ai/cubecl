@@ -1,17 +1,13 @@
 //! Crate-private state machine and batch coordinator for cross-stream deferred JIT compilation.
 
-use alloc::{boxed::Box, format, vec::Vec};
-use core::cmp::Reverse;
+use alloc::{boxed::Box, collections::VecDeque, format, vec::Vec};
 use core::time::Duration;
-use std::collections::BinaryHeap;
-use std::sync::OnceLock;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread::ThreadId;
 use std::time::Instant;
 
 use cubecl_common::bytes::Bytes;
 use cubecl_common::device::DeviceId;
 use cubecl_common::device_handle::DeviceHandle;
-use cubecl_common::profile::ProfileDuration;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::collections::HashSet;
 use cubecl_environment::future::channel::{self, Receiver, Sender};
@@ -19,48 +15,57 @@ use cubecl_environment::{future::DynFut, stream::StreamId};
 
 use super::{
     Backlog, DeferredRunner, DeferredServer, MAX_PENDING_LAUNCH_COUNT, PARK_DELAY, ParkedWait,
-    ParkedWaiter, PendingLaunch, SharedKernel,
+    ParkedWaiter, PendingLaunch, RunnerWaker, SharedKernel,
 };
-use crate::compiler::ArtifactId;
+use crate::compiler::{ArtifactId, VariantOf};
 use crate::execution::{IssuedLaunch, LaunchMode, LaunchPurpose, StatisticsRecorder};
 use crate::kernel::CubeKernel;
-use crate::memory_management::{ManagedMemoryHandle, ManagedMemoryId};
+use crate::memory_management::ManagedMemoryId;
 use crate::server::{
-    BufferBinding, CopyDescriptor, CubeCount, KernelArguments, ProfileError, ProfilingToken,
-    ServerError, ServerUtilities,
+    BufferBinding, CopyDescriptor, CubeCount, KernelArguments, ProfilingToken, ServerError,
+    ServerUtilities,
 };
+
+/// A launch waiting in the deferrer of a server running `S`.
+type PendingLaunchOf<S> = PendingLaunch<VariantOf<<S as DeferredRunner>::Target>>;
 
 /// Keeps launches waiting for their kernels, and reads and syncs parked behind them, in arrival
 /// order, and coordinates parallel batch compilation across streams.
 ///
 /// # Assumptions
 ///
-/// Accessed exclusively on the server's serialized runner thread; `device_id` names the owning
-/// [`DeferredServer`]'s registered `DeviceService`.
+/// Reached only on the runner thread of the server it serves, whose registered service
+/// `device_id` names.
 ///
 /// # Guarantees
 ///
 /// - Waiting launches run in arrival order with unrecorded [`LaunchPurpose::Work`], and each
 ///   parked waiter is answered before every launch that arrived after it.
-/// - [`binds`](Self::binds) is true for every allocation bound by a waiting launch (local buffers,
-///   tensor maps, and dynamic cube count buffers) or by a parked waiter, regardless of slice
-///   offset.
-/// - [`due`](Self::due) is true once every stream the last resolution parked and every stream that
-///   deferred a launch since has a parked waiter, or once [`PARK_DELAY`] has elapsed since the
-///   first waiter parked.
+/// - A launch leaves the backlog only as it starts to run: a panic while a batch runs leaves
+///   every later launch waiting, bound, for the next resolution, and answers every waiter not
+///   yet answered a [`ServerError`].
+/// - [`binds`](Self::binds) is true for every allocation bound by an unrun launch (local
+///   buffers, tensor maps, and dynamic cube count buffers) or by a parked waiter, regardless of
+///   slice offset.
+/// - [`due`](Self::due) is true once every stream the last resolution parked and every stream
+///   that deferred a launch since has a parked waiter, or once [`PARK_DELAY`] has elapsed since
+///   the first waiter parked.
+/// - Its device's wakeups come from a [`RunnerWaker`] of its own. A park whose wakeup cannot be
+///   armed resolves at once, and the next park starts a new waker.
 #[derive(Debug)]
-pub struct LaunchDeferrer<V> {
+pub struct LaunchDeferrer<S: DeferredRunner> {
     /// Device id for parked-waiter timeout wakeups.
     device_id: DeviceId,
-    /// Backend label included in drop diagnostics.
+    /// Backend label included in the errors parked waiters answer.
     backend: &'static str,
-    /// Number of currently open profiling windows on the owning server.
-    open_profile_count: usize,
-    /// The waiting launches. Arrival Usage: drained in the order they arrived.
-    launches: Vec<PendingLaunch<V>>,
-    /// The parked waiters, each with how many launches arrived before it. Arrival Usage: drained
-    /// in the order they parked.
-    waiters: Vec<(usize, ParkedWaiter)>,
+    /// The profiling windows open on the owning server. Membership Usage: asked whether any is
+    /// open, and a token removed once however many times its window closes.
+    open_profiles: HashSet<ProfilingToken>,
+    /// The waiting launches. Arrival Usage: each leaves from the front as it starts to run.
+    launches: VecDeque<PendingLaunchOf<S>>,
+    /// The parked waiters, each with how many launches arrived before it. Arrival Usage: each
+    /// leaves from the front as it is answered.
+    waiters: VecDeque<(usize, ParkedWaiter)>,
     /// The allocations the waiting launches and waiters bind. Membership Usage: asked whether a
     /// binding's allocation is among them.
     bound: HashSet<ManagedMemoryId>,
@@ -74,61 +79,51 @@ pub struct LaunchDeferrer<V> {
     launched: HashSet<StreamId>,
     /// The streams with a parked waiter. Membership Usage.
     parked_streams: HashSet<StreamId>,
-    /// Scratch Usage: the launches one resolution runs, kept for its capacity.
-    resolving: Vec<PendingLaunch<V>>,
-    /// Scratch Usage: the waiters one resolution answers, kept for its capacity.
-    answering: Vec<(usize, ParkedWaiter)>,
+    /// The thread that wakes the runner at a park's deadline, from the first park that needed
+    /// one.
+    waker: Option<RunnerWaker>,
 }
 
-impl<V> LaunchDeferrer<V> {
+impl<S: DeferredRunner> LaunchDeferrer<S> {
     /// An empty deferrer bound to `device_id` and `backend`.
     pub fn new(device_id: DeviceId, backend: &'static str) -> Self {
         Self {
             device_id,
             backend,
-            open_profile_count: 0,
-            launches: Vec::new(),
-            waiters: Vec::new(),
+            open_profiles: HashSet::new(),
+            launches: VecDeque::new(),
+            waiters: VecDeque::new(),
             bound: HashSet::new(),
             first_parked: None,
             expected: HashSet::new(),
             launched: HashSet::new(),
             parked_streams: HashSet::new(),
-            resolving: Vec::new(),
-            answering: Vec::new(),
+            waker: None,
         }
     }
 
-    /// Records the outcome of `start_profile` or `start_profile_at_launch`.
+    /// Records the window `start_profile` or `start_profile_at_launch` opened, when it did.
     #[inline]
-    pub fn record_profile_open(&mut self, result: &Result<ProfilingToken, ServerError>) {
-        if result.is_ok() {
-            self.open_profile_count += 1;
+    pub fn record_profile_open(&mut self, opened: &Result<ProfilingToken, ServerError>) {
+        if let Ok(token) = opened {
+            self.open_profiles.insert(*token);
         }
     }
 
-    /// Records the outcome of `end_profile`.
+    /// Records that `end_profile` or `abandon_profile` closed the window `token`.
     #[inline]
-    pub fn record_profile_close(&mut self, result: &Result<ProfileDuration, ProfileError>) {
-        if !matches!(result, Err(ProfileError::NotRegistered { .. })) {
-            self.open_profile_count = self.open_profile_count.saturating_sub(1);
-        }
-    }
-
-    /// Records `abandon_profile`.
-    #[inline]
-    pub fn record_profile_abandon(&mut self) {
-        self.open_profile_count = self.open_profile_count.saturating_sub(1);
+    pub fn record_profile_close(&mut self, token: ProfilingToken) {
+        self.open_profiles.remove(&token);
     }
 
     /// Runs `kernel` on the warm empty-backlog fast path, or routes non-execute and cold launches.
     ///
     /// # Safety
     ///
-    /// Caller upholds [`Server::launch`](crate::server::Server::launch)'s safety contract.
+    /// As [`Server::launch`](crate::server::Server::launch).
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn launch<S: DeferredRunner<Variant = V>>(
+    pub unsafe fn launch(
         &mut self,
         inner: &mut S,
         utilities: &ServerUtilities,
@@ -137,48 +132,35 @@ impl<V> LaunchDeferrer<V> {
         bindings: KernelArguments,
         stream_id: StreamId,
         launch_mode: LaunchMode,
-    ) where
-        V: Clone,
-    {
-        if DeviceHandle::<DeferredServer<S>>::is_blocking() {
-            // SAFETY: forwarded from `Server::launch`.
-            unsafe {
-                inner.launch(kernel, count, bindings, stream_id, launch_mode);
-            }
-            return;
-        }
+    ) {
         if launch_mode != LaunchMode::Execute {
-            self.launch_non_execute(inner, kernel, count, bindings, stream_id, launch_mode);
-            return;
-        }
-        if self.launches.is_empty() {
-            let id = ArtifactId {
-                kernel: kernel.id(),
-                variant: inner.variant_for(&bindings),
+            // SAFETY: forwarded from the caller.
+            unsafe {
+                self.launch_non_execute(inner, kernel, count, bindings, stream_id, launch_mode)
             };
-            if let Some(loaded) = inner.try_load_loaded(kernel.as_ref(), &id) {
-                inner.run_loaded(loaded, id.kernel, count, bindings, stream_id);
-                return;
-            }
-            self.defer_or_run_cold(inner, utilities, kernel, id, count, bindings, stream_id);
             return;
         }
-        let id = ArtifactId {
-            kernel: kernel.id(),
-            variant: inner.variant_for(&bindings),
-        };
-        self.defer_or_run_cold(inner, utilities, kernel, id, count, bindings, stream_id);
+        let id = inner.artifact_id(kernel.as_ref(), &bindings);
+        if self.launches.is_empty()
+            && let Some(loaded) = inner.kernels().try_load_loaded(kernel.as_ref(), &id)
+        {
+            // SAFETY: forwarded from the caller.
+            unsafe { inner.run_loaded(loaded, id.kernel, count, bindings, stream_id) };
+            return;
+        }
+        // SAFETY: forwarded from the caller.
+        unsafe { self.defer_or_run_cold(inner, utilities, kernel, id, count, bindings, stream_id) };
     }
 
     /// Runs a read immediately when no launch waits, otherwise parks it behind pending launches.
     #[inline]
-    pub fn read<S: DeferredRunner<Variant = V>>(
+    pub fn read(
         &mut self,
         inner: &mut S,
         descriptors: Vec<CopyDescriptor>,
         stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
-        if DeviceHandle::<DeferredServer<S>>::is_blocking() || self.launches.is_empty() {
+        if self.launches.is_empty() {
             return inner.read(descriptors, stream_id);
         }
         self.park_read(inner, descriptors, stream_id)
@@ -186,38 +168,22 @@ impl<V> LaunchDeferrer<V> {
 
     /// Runs a sync immediately when no launch waits, otherwise parks it behind pending launches.
     #[inline]
-    pub fn sync<S: DeferredRunner<Variant = V>>(
+    pub fn sync(
         &mut self,
         inner: &mut S,
         handles: Vec<BufferBinding>,
         stream_id: StreamId,
     ) -> DynFut<Result<(), ServerError>> {
-        if DeviceHandle::<DeferredServer<S>>::is_blocking() || self.launches.is_empty() {
+        if self.launches.is_empty() {
             return inner.sync(handles, stream_id);
         }
         self.park_sync(inner, handles, stream_id)
     }
 
-    /// Initializes `memory`, forwarding directly when no launch waits and enabling reclaimable OOM
-    /// resolution while launches are pending.
-    #[inline]
-    pub fn initialize_memory<S: DeferredRunner<Variant = V>>(
-        &mut self,
-        inner: &mut S,
-        memory: ManagedMemoryHandle,
-        size: u64,
-        stream_id: StreamId,
-    ) -> Result<(), ServerError> {
-        if self.launches.is_empty() {
-            return inner.initialize_memory(memory, size, stream_id);
-        }
-        self.initialize_memory_with_pending(inner, memory, size, stream_id)
-    }
-
     /// Compiles every waiting launch's kernel in one batch and runs all waiting launches and
     /// parked waiters in arrival order.
     #[inline]
-    pub fn resolve_pending<S: DeferredRunner<Variant = V>>(&mut self, inner: &mut S) {
+    pub fn resolve_pending(&mut self, inner: &mut S) {
         if !self.launches.is_empty() {
             self.resolve(inner);
         }
@@ -226,26 +192,22 @@ impl<V> LaunchDeferrer<V> {
     /// Resolves pending launches when any write destination names an allocation bound by a waiting
     /// launch or parked waiter.
     #[inline]
-    pub fn resolve_for_write<S: DeferredRunner<Variant = V>>(
-        &mut self,
-        inner: &mut S,
-        descriptors: &[(CopyDescriptor, Bytes)],
-    ) {
+    pub fn resolve_for_write(&mut self, inner: &mut S, descriptors: &[(CopyDescriptor, Bytes)]) {
         if !self.launches.is_empty() {
             self.resolve_for_write_cold(inner, descriptors);
         }
     }
 
     /// Resolves waiting launches when parked waiters are due at the current instant.
-    pub fn resolve_when_parked_due<S: DeferredRunner<Variant = V>>(&mut self, inner: &mut S) {
+    pub fn resolve_when_parked_due(&mut self, inner: &mut S) {
         if self.due(Instant::now()) {
             self.resolve(inner);
         }
     }
 }
 
-impl<V> LaunchDeferrer<V> {
-    fn defer(&mut self, launch: PendingLaunch<V>) {
+impl<S: DeferredRunner> LaunchDeferrer<S> {
+    fn defer(&mut self, launch: PendingLaunchOf<S>) {
         self.launched.insert(launch.stream);
         self.bound.extend(
             launch
@@ -256,7 +218,7 @@ impl<V> LaunchDeferrer<V> {
                 .chain(dynamic_count(&launch.count))
                 .map(|binding| binding.memory.id()),
         );
-        self.launches.push(launch);
+        self.launches.push_back(launch);
     }
 
     /// Records `waiter`, returning `Some(now + PARK_DELAY)` when it is the first waiter of a batch.
@@ -268,7 +230,7 @@ impl<V> LaunchDeferrer<V> {
             now + PARK_DELAY
         });
         self.parked_streams.insert(waiter.stream);
-        self.waiters.push((self.launches.len(), waiter));
+        self.waiters.push_back((self.launches.len(), waiter));
         first
     }
 
@@ -305,26 +267,39 @@ impl<V> LaunchDeferrer<V> {
         MAX_PENDING_LAUNCH_COUNT.max(2 * self.expected.len())
     }
 
-    fn can_defer(&self, utilities: &ServerUtilities) -> bool {
-        self.open_profile_count == 0 && !utilities.captures.any_active()
+    /// Whether a launch with `bindings` may wait for its kernel: nothing observes the work while
+    /// it waits, and it is the work's, under no override.
+    fn may_defer(&self, utilities: &ServerUtilities, bindings: &KernelArguments) -> bool {
+        allows_deferral(
+            self.open_profiles.is_empty() && !utilities.captures.any_active(),
+            LaunchPurpose::running(),
+            StatisticsRecorder::is_current(),
+            bindings.peers().next().is_some(),
+        )
     }
 
-    fn drain_into(
-        &mut self,
-        resolving: &mut Vec<PendingLaunch<V>>,
-        answering: &mut Vec<(usize, ParkedWaiter)>,
-    ) {
+    /// Opens a batch: the streams parked now are the ones the next batch waits for, and no
+    /// waiter waits for the park delay any more.
+    fn start_batch(&mut self) {
         self.expected.clear();
         self.expected.extend(self.parked_streams.drain());
-        resolving.append(&mut self.launches);
-        answering.append(&mut self.waiters);
-        self.bound.clear();
-        self.launched.clear();
         self.first_parked = None;
     }
 
+    /// Closes a batch every launch of which ran: nothing it bound stays bound, and no stream
+    /// deferred a launch since.
+    fn finish_batch(&mut self) {
+        self.bound.clear();
+        self.launched.clear();
+    }
+
+    /// Resolves every waiting launch, then forwards the launch of `launch_mode`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Server::launch`](crate::server::Server::launch).
     #[cold]
-    fn launch_non_execute<S: DeferredRunner<Variant = V>>(
+    unsafe fn launch_non_execute(
         &mut self,
         inner: &mut S,
         kernel: Box<dyn CubeKernel>,
@@ -332,63 +307,54 @@ impl<V> LaunchDeferrer<V> {
         bindings: KernelArguments,
         stream_id: StreamId,
         launch_mode: LaunchMode,
-    ) where
-        V: Clone,
-    {
+    ) {
         self.resolve_pending(inner);
-        // SAFETY: forwarded from `Server::launch`.
+        // SAFETY: forwarded from the caller.
         unsafe {
             inner.launch(kernel, count, bindings, stream_id, launch_mode);
         }
     }
 
+    /// Keeps the launch waiting for its kernel, or resolves every waiting launch and runs it now
+    /// when it may not wait.
+    ///
+    /// # Safety
+    ///
+    /// As [`Server::launch`](crate::server::Server::launch).
     #[cold]
     #[allow(clippy::too_many_arguments)]
-    fn defer_or_run_cold<S: DeferredRunner<Variant = V>>(
+    unsafe fn defer_or_run_cold(
         &mut self,
         inner: &mut S,
         utilities: &ServerUtilities,
         kernel: Box<dyn CubeKernel>,
-        id: ArtifactId<V>,
+        id: ArtifactId<VariantOf<S::Target>>,
         count: CubeCount,
         bindings: KernelArguments,
         stream_id: StreamId,
-    ) where
-        V: Clone,
-    {
-        if !can_defer_launch::<S>(self.can_defer(utilities), &bindings) {
-            self.run_eagerly(inner, kernel.as_ref(), id, count, bindings, stream_id);
+    ) {
+        if !self.may_defer(utilities, &bindings) {
+            self.resolve_pending(inner);
+            // SAFETY: forwarded from the caller.
+            unsafe { inner.load_and_run(kernel.as_ref(), id, count, bindings, stream_id) };
             return;
         }
         self.defer_launch(inner, kernel, id, count, bindings, stream_id);
     }
 
-    fn run_eagerly<S: DeferredRunner<Variant = V>>(
+    fn defer_launch(
         &mut self,
         inner: &mut S,
-        kernel: &dyn CubeKernel,
-        id: ArtifactId<V>,
+        kernel: Box<dyn CubeKernel>,
+        id: ArtifactId<VariantOf<S::Target>>,
         count: CubeCount,
         bindings: KernelArguments,
         stream_id: StreamId,
     ) {
-        self.resolve_pending(inner);
-        run_one_launch(inner, kernel, id, count, bindings, stream_id);
-    }
-
-    fn defer_launch<S: DeferredRunner<Variant = V>>(
-        &mut self,
-        inner: &mut S,
-        kernel: Box<dyn CubeKernel>,
-        id: ArtifactId<V>,
-        count: CubeCount,
-        bindings: KernelArguments,
-        stream_id: StreamId,
-    ) where
-        V: Clone,
-    {
         let kernel = SharedKernel::from(kernel);
-        inner.enqueue_kernel(kernel.to_boxed(), id.clone());
+        inner
+            .kernels()
+            .enqueue_with_id(kernel.to_boxed(), id.clone());
         self.defer(PendingLaunch {
             kernel,
             id,
@@ -404,31 +370,14 @@ impl<V> LaunchDeferrer<V> {
     }
 
     #[cold]
-    fn resolve_for_write_cold<S: DeferredRunner<Variant = V>>(
-        &mut self,
-        inner: &mut S,
-        descriptors: &[(CopyDescriptor, Bytes)],
-    ) {
+    fn resolve_for_write_cold(&mut self, inner: &mut S, descriptors: &[(CopyDescriptor, Bytes)]) {
         if descriptors.iter().any(|(desc, _)| self.binds(&desc.handle)) {
             self.resolve(inner);
         }
     }
 
     #[cold]
-    fn initialize_memory_with_pending<S: DeferredRunner<Variant = V>>(
-        &mut self,
-        inner: &mut S,
-        memory: ManagedMemoryHandle,
-        size: u64,
-        stream_id: StreamId,
-    ) -> Result<(), ServerError> {
-        inner.initialize_memory_with_reclaim(memory, size, stream_id, &mut |server| {
-            self.resolve(server);
-        })
-    }
-
-    #[cold]
-    fn park_read<S: DeferredRunner<Variant = V>>(
+    fn park_read(
         &mut self,
         inner: &mut S,
         descriptors: Vec<CopyDescriptor>,
@@ -441,7 +390,7 @@ impl<V> LaunchDeferrer<V> {
     }
 
     #[cold]
-    fn park_sync<S: DeferredRunner<Variant = V>>(
+    fn park_sync(
         &mut self,
         inner: &mut S,
         handles: Vec<BufferBinding>,
@@ -454,34 +403,42 @@ impl<V> LaunchDeferrer<V> {
     }
 
     #[cold]
-    fn resolve<S: DeferredRunner<Variant = V>>(&mut self, inner: &mut S) {
+    fn resolve(&mut self, inner: &mut S) {
         if self.launches.is_empty() {
             return;
         }
-        // Drain before compilation so an unwind in `compile_queued` or `dispatch_batch` leaves no
-        // stale backlog to re-panic on the next wakeup and disconnects waiting channels cleanly.
-        let mut resolving = core::mem::take(&mut self.resolving);
-        let mut answering = core::mem::take(&mut self.answering);
-        self.drain_into(&mut resolving, &mut answering);
+        self.start_batch();
+        // Answers the waiters in their turn, and fails those still parked should a compilation,
+        // a launch or an answer panic: none waits for a batch that already ran.
+        let mut waiters = WaiterAnswerer {
+            waiters: &mut self.waiters,
+            backend: self.backend,
+        };
         inner.compile_queued();
-        Self::dispatch_batch(inner, &mut resolving, &mut answering);
-        self.resolving = resolving;
-        self.answering = answering;
+        Self::dispatch_batch(inner, &mut self.launches, &mut waiters);
+        drop(waiters);
+        self.finish_batch();
     }
 
-    fn dispatch_batch<S: DeferredRunner<Variant = V>>(
+    /// Runs every waiting launch in arrival order, answering each waiter before the launches
+    /// that arrived after it.
+    fn dispatch_batch(
         inner: &mut S,
-        resolving: &mut Vec<PendingLaunch<V>>,
-        answering: &mut Vec<(usize, ParkedWaiter)>,
+        launches: &mut VecDeque<PendingLaunchOf<S>>,
+        waiters: &mut WaiterAnswerer<'_>,
     ) {
         // Only launches issued for the work under no override wait, so they run unrecorded as the
         // work's, whatever launch or override resolves them.
         let work = IssuedLaunch::unrecorded(LaunchPurpose::Work);
-        let mut waiters = answering.drain(..).peekable();
-        for (index, launch) in resolving.drain(..).enumerate() {
-            while let Some((_, waiter)) = waiters.next_if(|(before, _)| *before <= index) {
-                Self::answer(inner, waiter);
-            }
+        let mut ran = 0;
+        // A launch leaves the backlog only as it starts to run, after the waiters before it were
+        // answered, so a panic in one or in an answer leaves every later launch waiting, with
+        // its bindings, for the next resolution.
+        loop {
+            waiters.answer_before(inner, ran);
+            let Some(launch) = launches.pop_front() else {
+                break;
+            };
             let PendingLaunch {
                 kernel,
                 id,
@@ -489,19 +446,22 @@ impl<V> LaunchDeferrer<V> {
                 bindings,
                 stream,
             } = launch;
-            work.run(|| run_one_launch(inner, kernel.as_kernel(), id, count, bindings, stream));
+            // SAFETY: the launch was deferred by `Server::launch`, whose caller upheld its
+            // contract, and its bindings kept every buffer it names alive while it waited.
+            work.run(|| unsafe {
+                inner.load_and_run(kernel.as_kernel(), id, count, bindings, stream)
+            });
+            ran += 1;
         }
-        waiters.for_each(|(_, waiter)| Self::answer(inner, waiter));
     }
 
-    fn park_for<S: DeferredRunner<Variant = V>, T: Send + 'static>(
+    fn park_for<T: Send + 'static>(
         &mut self,
         inner: &mut S,
         stream_id: StreamId,
         build: impl FnOnce(Sender<DynFut<Result<T, ServerError>>>) -> ParkedWait,
     ) -> DynFut<Result<T, ServerError>> {
         let (answer, waiting) = channel::bounded(1);
-        let (device_id, backend) = (self.device_id, self.backend);
         let deadline = self.park(
             ParkedWaiter {
                 stream: stream_id,
@@ -512,13 +472,67 @@ impl<V> LaunchDeferrer<V> {
         self.resolve_when_parked_due(inner);
         if let Some(deadline) = deadline
             && !self.launches.is_empty()
+            && !self.schedule_wakeup(deadline)
         {
-            schedule_wakeup::<S>(deadline, device_id);
+            // No wake reaches the runner at the deadline to answer the waiter, so the batch
+            // resolves now.
+            self.resolve(inner);
         }
-        Box::pin(parked_answer::<S, _>(waiting, device_id, backend))
+        Box::pin(parked_answer::<S, T>(
+            waiting,
+            self.device_id,
+            std::thread::current().id(),
+            self.backend,
+        ))
     }
 
-    fn answer<S: DeferredRunner<Variant = V>>(inner: &mut S, waiter: ParkedWaiter) {
+    /// Arms a wake of the runner at `deadline`, starting the waker first when none runs.
+    ///
+    /// `false` when no wake was armed, because the waker did not start or its thread is gone:
+    /// the next park starts a new one.
+    fn schedule_wakeup(&mut self, deadline: Instant) -> bool {
+        let waker = self.waker.take().or_else(|| self.start_waker());
+        self.waker = waker.filter(|waker| waker.wake_at(deadline));
+        self.waker.is_some()
+    }
+
+    /// A waker for this deferrer's device, or `None` when its thread could not be spawned.
+    fn start_waker(&self) -> Option<RunnerWaker> {
+        RunnerWaker::start(self.device_id, wake_runner::<S>)
+            .inspect_err(|error| {
+                log::warn!(
+                    "the {} device's wakeup thread could not start ({error}); its parked calls \
+                     resolve at once",
+                    self.backend
+                );
+            })
+            .ok()
+    }
+}
+
+/// Answers a batch's parked waiters in their turn, and on drop fails every waiter it leaves
+/// unanswered, which only a panic in the batch leaves.
+struct WaiterAnswerer<'a> {
+    /// The parked waiters, each with how many launches arrived before it. Arrival Usage: each
+    /// leaves from the front as it is answered, or failed on drop.
+    waiters: &'a mut VecDeque<(usize, ParkedWaiter)>,
+    /// Backend label included in the error a failed waiter answers.
+    backend: &'static str,
+}
+
+impl WaiterAnswerer<'_> {
+    /// Answers every waiter that parked before launch `ran` of the batch arrived.
+    pub fn answer_before<S: DeferredRunner>(&mut self, inner: &mut S, ran: usize) {
+        while let Some((_, waiter)) = self.waiters.pop_front_if(|(before, _)| *before <= ran) {
+            Self::answer(inner, waiter);
+        }
+    }
+}
+
+impl WaiterAnswerer<'_> {
+    /// Answers `waiter` as its call would have answered had it not parked. A waiter that stopped
+    /// waiting needs no answer.
+    fn answer<S: DeferredRunner>(inner: &mut S, waiter: ParkedWaiter) {
         let stream = waiter.stream;
         match waiter.wait {
             ParkedWait::Read {
@@ -531,7 +545,7 @@ impl<V> LaunchDeferrer<V> {
         }
     }
 
-    fn answer_read<S: DeferredRunner<Variant = V>>(
+    fn answer_read<S: DeferredRunner>(
         inner: &mut S,
         descriptors: Vec<CopyDescriptor>,
         stream: StreamId,
@@ -542,7 +556,7 @@ impl<V> LaunchDeferrer<V> {
         }
     }
 
-    fn answer_sync<S: DeferredRunner<Variant = V>>(
+    fn answer_sync<S: DeferredRunner>(
         inner: &mut S,
         handles: Vec<BufferBinding>,
         stream: StreamId,
@@ -552,45 +566,36 @@ impl<V> LaunchDeferrer<V> {
             drop(answer.try_send(inner.sync(handles, stream)));
         }
     }
+
+    /// Answers `waiter` with `error` rather than what it asked for.
+    fn answer_failed(waiter: ParkedWaiter, error: ServerError) {
+        match waiter.wait {
+            ParkedWait::Read { answer, .. } => {
+                drop(answer.try_send(Box::pin(async { Err(error) })))
+            }
+            ParkedWait::Sync { answer, .. } => {
+                drop(answer.try_send(Box::pin(async { Err(error) })))
+            }
+        }
+    }
 }
 
-/// Loads `kernel` under `id` and dispatches one eager execute launch.
-fn run_one_launch<S: DeferredRunner>(
-    inner: &mut S,
-    kernel: &dyn CubeKernel,
-    id: ArtifactId<S::Variant>,
-    count: CubeCount,
-    bindings: KernelArguments,
-    stream_id: StreamId,
-) {
-    let loaded = inner.load_kernel(kernel, &id);
-    inner.run_loaded(loaded, id.kernel, count, bindings, stream_id);
+impl Drop for WaiterAnswerer<'_> {
+    fn drop(&mut self) {
+        for (_, waiter) in self.waiters.drain(..) {
+            Self::answer_failed(waiter, batch_panicked(self.backend));
+        }
+    }
 }
 
-/// Whether a launch may wait for its kernel.
-fn can_defer_launch<S: DeferredRunner>(server_can_defer: bool, bindings: &KernelArguments) -> bool {
-    allows_deferral(
-        DeviceHandle::<DeferredServer<S>>::is_blocking(),
-        server_can_defer,
-        LaunchPurpose::running(),
-        StatisticsRecorder::is_current(),
-        bindings.peers().next().is_some(),
-    )
-}
-
-/// Evaluates whether a launch may defer from its runtime, stream, purpose, override, and peer state.
+/// Evaluates whether a launch may defer from its server, purpose, override, and peer state.
 fn allows_deferral(
-    blocking_handle: bool,
     server_can_defer: bool,
     purpose: LaunchPurpose,
     override_open: bool,
     has_peer: bool,
 ) -> bool {
-    !blocking_handle
-        && server_can_defer
-        && purpose == LaunchPurpose::Work
-        && !override_open
-        && !has_peer
+    server_can_defer && purpose == LaunchPurpose::Work && !override_open && !has_peer
 }
 
 /// The dynamic cube count buffer binding, when `count` is dynamic.
@@ -598,34 +603,6 @@ fn dynamic_count(count: &CubeCount) -> Option<&BufferBinding> {
     match count {
         CubeCount::Dynamic(binding) => Some(binding),
         CubeCount::Static(..) => None,
-    }
-}
-
-/// A scheduled wakeup for one device runner once [`PARK_DELAY`] elapses.
-#[derive(Clone, Copy)]
-struct ScheduledWakeup {
-    deadline: Instant,
-    device_id: DeviceId,
-    wake: fn(DeviceId),
-}
-
-impl PartialEq for ScheduledWakeup {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline
-    }
-}
-
-impl Eq for ScheduledWakeup {}
-
-impl PartialOrd for ScheduledWakeup {
-    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ScheduledWakeup {
-    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.deadline.cmp(&other.deadline)
     }
 }
 
@@ -639,82 +616,45 @@ fn wake_runner<S: DeferredRunner>(device_id: DeviceId) {
     handle.flush_queue();
 }
 
-/// Schedules `wake_runner::<S>(device_id)` at `deadline` on the shared wakeup timer thread.
-fn schedule_wakeup<S: DeferredRunner>(deadline: Instant, device_id: DeviceId) {
-    static TIMER: OnceLock<mpsc::Sender<ScheduledWakeup>> = OnceLock::new();
-    let sender = TIMER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
-        drop(
-            std::thread::Builder::new()
-                .name("cubecl-deferral-timer".into())
-                .spawn(move || run_wakeup_timer(rx)),
-        );
-        tx
-    });
-    let _ = sender.send(ScheduledWakeup {
-        deadline,
-        device_id,
-        wake: wake_runner::<S>,
-    });
-}
-
-/// Sleeps until the next scheduled wakeup deadline and fires every due wakeup.
-fn run_wakeup_timer(rx: mpsc::Receiver<ScheduledWakeup>) {
-    let mut pending: BinaryHeap<Reverse<ScheduledWakeup>> = BinaryHeap::new();
-    loop {
-        let next = match pending.peek() {
-            None => match rx.recv() {
-                Ok(wakeup) => Some(wakeup),
-                Err(_) => return,
-            },
-            Some(Reverse(earliest)) => {
-                let wait = earliest.deadline.saturating_duration_since(Instant::now());
-                match rx.recv_timeout(wait) {
-                    Ok(wakeup) => Some(wakeup),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-            }
-        };
-        if let Some(wakeup) = next {
-            pending.push(Reverse(wakeup));
-        }
-        let now = Instant::now();
-        while let Some(Reverse(earliest)) = pending.peek() {
-            if earliest.deadline > now {
-                break;
-            }
-            let Reverse(due) = pending.pop().expect("peeked entry should pop");
-            (due.wake)(due.device_id);
-        }
+/// Resolves `device_id`'s waiting launches inline, on its runner thread, for a parked call that
+/// thread itself waits on: a runner that waits on a call runs no wakeup queued behind it.
+///
+/// Resumes the panic the resolution, or a task before it nobody waited on, raised.
+fn resolve_on_runner<S: DeferredRunner>(device_id: DeviceId) {
+    let Some(handle) = DeviceHandle::<DeferredServer<S>>::try_get(device_id) else {
+        return;
+    };
+    if let Err(error) = handle.submit_blocking(|server| server.resolve_pending())
+        && let Some(payload) = error.into_panic()
+    {
+        std::panic::resume_unwind(payload);
     }
 }
 
 /// The answer of a parked call: awaits the async channel without blocking the polling thread, and
-/// surfaces a device-thread panic or server-dropped error if the channel closes unanswered.
+/// answers a server-dropped error if the channel closes unanswered.
+///
+/// Polled on `runner`, the thread of the runner it parked on, with no answer yet, it resolves
+/// the waiting launches there first: that thread runs nothing else while it waits, the wakeup at
+/// the park delay included.
 async fn parked_answer<S: DeferredRunner, T: Send + 'static>(
     waiting: Receiver<DynFut<Result<T, ServerError>>>,
     device_id: DeviceId,
+    runner: ThreadId,
     backend: &'static str,
 ) -> Result<T, ServerError> {
-    match waiting.recv().await {
+    let mut answered = core::pin::pin!(waiting.recv());
+    let answer = core::future::poll_fn(|cx| {
+        if waiting.is_empty() && std::thread::current().id() == runner {
+            resolve_on_runner::<S>(device_id);
+        }
+        answered.as_mut().poll(cx)
+    })
+    .await;
+    match answer {
         Ok(answer) => answer.await,
-        Err(_) => Err(dropped_or_panicked::<S>(device_id, backend)),
+        Err(_) => Err(server_dropped(backend)),
     }
-}
-
-/// Resumes a device-thread panic held on an existing runner, or reports that the server dropped.
-fn dropped_or_panicked<S: DeferredRunner>(
-    device_id: DeviceId,
-    backend: &'static str,
-) -> ServerError {
-    if let Some(handle) = DeviceHandle::<DeferredServer<S>>::try_get(device_id)
-        && let Err(err) = handle.spawn(|_| ()).join()
-        && let Some(payload) = err.into_panic()
-    {
-        std::panic::resume_unwind(payload);
-    }
-    server_dropped(backend)
 }
 
 /// What a parked call answers once its server is gone without answering it.
@@ -725,313 +665,42 @@ fn server_dropped(backend: &'static str) -> ServerError {
     }
 }
 
+/// What a parked call answers when a launch of its batch panicked before its turn.
+fn batch_panicked(backend: &'static str) -> ServerError {
+    ServerError::Generic {
+        reason: format!(
+            "a launch this call waited for panicked on the {backend} device thread before the \
+             call's turn"
+        ),
+        backtrace: BackTrace::capture(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::allocator::ContiguousMemoryLayoutPolicy;
-    use crate::id::KernelId;
-    use crate::kernel::{KernelDefinition, KernelMetadata};
-    use crate::logging::ServerLogger;
-    use crate::memory_management::{MemoryAllocationMode, StreamMemoryReport};
-    use crate::server::{
-        DeviceCaptures, Handle, KernelResource, LaunchError, Server, ServerCommunication,
-        ServerStorage,
-    };
-    use crate::storage::{BytesStorage, ManagedResource};
+    use crate::deferral::fake_runner::{Event, FakeServer, Noop, VARIANT, kernel};
+    use crate::kernel::KernelMetadata;
+    use crate::server::{Handle, KernelResource, Server};
     use alloc::{string::ToString, sync::Arc, vec};
-    use cubecl_common::device::{DeviceId, DeviceService, ServerUtilitiesHandle, ServiceId};
-    use cubecl_common::profile::{Instant as ProfileInstant, TimingMethod};
+    use cubecl_common::device::ServiceId;
     use cubecl_environment::future::block_on;
-    use cubecl_ir::{
-        DeviceIdentity, DeviceProperties, ElemType, HardwareProperties, MemoryDeviceProperties,
-        TargetProperties, UIntKind, features::Features,
-    };
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
-    struct Noop(u32);
-
-    impl KernelMetadata for Noop {
-        fn id(&self) -> KernelId {
-            KernelId::new::<Self>().with_info(self.0)
-        }
-
-        fn address_type(&self) -> ElemType {
-            ElemType::UInt(UIntKind::U32)
-        }
+    /// A device no test registers a service on, so a wake of it reaches nothing.
+    fn device_id() -> DeviceId {
+        DeviceId::new(u16::MAX, u16::MAX)
     }
 
-    impl CubeKernel for Noop {
-        fn define(&self) -> KernelDefinition {
-            unreachable!("the test should never define the kernel")
-        }
-    }
-
-    #[derive(Debug, PartialEq, Eq)]
-    enum Event {
-        Launch(u32, LaunchPurpose, bool),
-        Read(StreamId),
-        Sync(StreamId),
-        Write(StreamId),
-        NonExecute(LaunchMode),
-        ReclaimInit,
-    }
-
-    #[derive(Debug)]
-    struct FakeServer {
-        utilities: Arc<ServerUtilities>,
-        captures: DeviceCaptures,
-        loaded: HashSet<ArtifactId<u32>>,
-        queued: Vec<ArtifactId<u32>>,
-        compile_queued_count: usize,
-        next_profile_id: u64,
-        events: Vec<Event>,
-        oom_once: bool,
-    }
-
-    impl FakeServer {
-        fn new(service: ServiceId) -> Self {
-            let mem_props = MemoryDeviceProperties::new(1024, 4);
-            let hardware_props = HardwareProperties {
-                load_width: 128,
-                vector_register_count: None,
-                max_unit_register_count: None,
-                plane_size_min: 1,
-                plane_size_max: 1,
-                max_bindings: 16,
-                max_shared_memory_size: 0,
-                max_cube_count: (1, 1, 1),
-                max_units_per_cube: 1,
-                max_cube_dim: (1, 1, 1),
-                num_streaming_multiprocessors: None,
-                num_tensor_cores: None,
-                min_tensor_cores_dim: None,
-                num_cpu_cores: None,
-                num_cpu_physical_cores: None,
-                last_level_cache_size: None,
-                max_vector_size: 4,
-                cube_mma_reserved_shared_memory: 0,
-            };
-            let device_props = DeviceProperties::new(
-                Features::default(),
-                mem_props,
-                hardware_props,
-                TimingMethod::System,
-                DeviceIdentity::default(),
-            );
-            let (utilities, captures) = ServerUtilities::init(
-                service,
-                "fake",
-                device_props,
-                TargetProperties::default(),
-                Arc::new(ServerLogger::default()),
-                ContiguousMemoryLayoutPolicy::new(4),
-            );
-            Self {
-                utilities: Arc::new(utilities),
-                captures,
-                loaded: HashSet::new(),
-                queued: Vec::new(),
-                compile_queued_count: 0,
-                next_profile_id: 1,
-                events: Vec::new(),
-                oom_once: false,
-            }
-        }
-    }
-
-    impl DeviceService for FakeServer {
-        fn init(device_id: DeviceId) -> Self {
-            Self::new(ServiceId::of::<Self>(device_id))
-        }
-
-        fn utilities(&self) -> ServerUtilitiesHandle {
-            self.utilities.clone() as ServerUtilitiesHandle
-        }
-    }
-
-    impl ServerCommunication for FakeServer {}
-
-    impl ServerStorage for FakeServer {
-        type Storage = BytesStorage;
-
-        fn get_resource(
-            &mut self,
-            _binding: BufferBinding,
-            _stream_id: StreamId,
-        ) -> Result<ManagedResource<crate::storage::BytesResource>, ServerError> {
-            unreachable!("unit tests never read storage resources")
-        }
-    }
-
-    impl Server for FakeServer {
-        fn initialize_memory(
-            &mut self,
-            _memory: ManagedMemoryHandle,
-            _size: u64,
-            _stream_id: StreamId,
-        ) -> Result<(), ServerError> {
-            Ok(())
-        }
-
-        fn logger(&self) -> Arc<ServerLogger> {
-            self.utilities.logger.clone()
-        }
-
-        fn utilities(&self) -> Arc<ServerUtilities> {
-            self.utilities.clone()
-        }
-
-        fn read(
-            &mut self,
-            _descriptors: Vec<CopyDescriptor>,
-            stream_id: StreamId,
-        ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
-            self.events.push(Event::Read(stream_id));
-            Box::pin(async { Ok(Vec::new()) })
-        }
-
-        fn write(&mut self, _descriptors: Vec<(CopyDescriptor, Bytes)>, stream_id: StreamId) {
-            self.events.push(Event::Write(stream_id));
-        }
-
-        fn sync(
-            &mut self,
-            _handles: Vec<BufferBinding>,
-            stream_id: StreamId,
-        ) -> DynFut<Result<(), ServerError>> {
-            self.events.push(Event::Sync(stream_id));
-            Box::pin(async { Ok(()) })
-        }
-
-        fn check(
-            &mut self,
-            _handles: Vec<BufferBinding>,
-            _stream_id: StreamId,
-        ) -> Result<(), ServerError> {
-            Ok(())
-        }
-
-        unsafe fn launch(
-            &mut self,
-            _kernel: Box<dyn CubeKernel>,
-            _count: CubeCount,
-            _bindings: KernelArguments,
-            _stream_id: StreamId,
-            launch_mode: LaunchMode,
-        ) {
-            self.events.push(Event::NonExecute(launch_mode));
-        }
-
-        fn flush(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
-            Ok(())
-        }
-
-        fn compile_queued(&mut self) {
-            self.compile_queued_count += 1;
-            self.loaded.extend(self.queued.drain(..));
-        }
-
-        fn memory_report(&mut self, _stream_id: StreamId) -> Option<StreamMemoryReport> {
-            None
-        }
-
-        fn memory_cleanup(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
-            Ok(())
-        }
-
-        fn start_profile(&mut self, _stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
-            let id = self.next_profile_id;
-            self.next_profile_id += 1;
-            Ok(ProfilingToken { id })
-        }
-
-        fn end_profile(
-            &mut self,
-            _stream_id: StreamId,
-            _token: ProfilingToken,
-        ) -> Result<ProfileDuration, ProfileError> {
-            let now = ProfileInstant::now();
-            Ok(ProfileDuration::new_system_time(now, now))
-        }
-
-        fn allocation_mode(&mut self, _mode: MemoryAllocationMode, _stream_id: StreamId) {}
-    }
-
-    impl DeferredRunner for FakeServer {
-        type Variant = u32;
-        type Loaded = ();
-
-        fn init_for_service(_device_id: DeviceId, service: ServiceId) -> Self {
-            Self::new(service)
-        }
-
-        fn variant_for(&self, _bindings: &KernelArguments) -> u32 {
-            64
-        }
-
-        fn try_load_loaded(
-            &mut self,
-            _kernel: &dyn CubeKernel,
-            id: &ArtifactId<u32>,
-        ) -> Option<Result<(), LaunchError>> {
-            (self.queued.is_empty() && self.loaded.contains(id)).then_some(Ok(()))
-        }
-
-        fn load_kernel(
-            &mut self,
-            _kernel: &dyn CubeKernel,
-            id: &ArtifactId<u32>,
-        ) -> Result<(), LaunchError> {
-            self.loaded.insert(id.clone());
-            Ok(())
-        }
-
-        fn run_loaded(
-            &mut self,
-            _loaded: Result<(), LaunchError>,
-            _kernel_id: KernelId,
-            count: CubeCount,
-            _bindings: KernelArguments,
-            _stream_id: StreamId,
-        ) {
-            let tag = match count {
-                CubeCount::Static(tag, _, _) => tag,
-                CubeCount::Dynamic(_) => u32::MAX,
-            };
-            self.events.push(Event::Launch(
-                tag,
-                LaunchPurpose::running(),
-                StatisticsRecorder::is_current(),
-            ));
-        }
-
-        fn enqueue_kernel(&mut self, _kernel: Box<dyn CubeKernel>, id: ArtifactId<u32>) {
-            if !self.loaded.contains(&id) {
-                self.queued.push(id);
-            }
-        }
-
-        fn initialize_memory_with_reclaim(
-            &mut self,
-            memory: ManagedMemoryHandle,
-            size: u64,
-            stream_id: StreamId,
-            resolve: &mut dyn FnMut(&mut Self),
-        ) -> Result<(), ServerError> {
-            if self.oom_once {
-                self.oom_once = false;
-                resolve(self);
-                self.events.push(Event::ReclaimInit);
-            }
-            self.initialize_memory(memory, size, stream_id)
-        }
-    }
-
-    fn fake_env() -> (LaunchDeferrer<u32>, FakeServer, Arc<ServerUtilities>) {
-        let device_id = DeviceId::new(u16::MAX, u16::MAX);
-        let server = FakeServer::new(ServiceId::of::<DeferredServer<FakeServer>>(device_id));
-        let utilities = server.utilities.clone();
-        let deferrer = LaunchDeferrer::new(device_id, "fake");
+    fn fake_env() -> (LaunchDeferrer<FakeServer>, FakeServer, Arc<ServerUtilities>) {
+        let server = FakeServer::new(ServiceId::of::<DeferredServer<FakeServer>>(device_id()));
+        let utilities = Server::utilities(&server);
+        let deferrer = LaunchDeferrer::new(device_id(), "fake");
         (deferrer, server, utilities)
+    }
+
+    fn deferrer() -> LaunchDeferrer<FakeServer> {
+        LaunchDeferrer::new(device_id(), "test")
     }
 
     fn handle() -> Handle {
@@ -1042,31 +711,29 @@ mod tests {
         )
     }
 
-    fn artifact_id(kernel_tag: u32) -> (Box<dyn CubeKernel>, ArtifactId<u32>) {
-        let kernel: Box<dyn CubeKernel> = Box::new(Noop(kernel_tag));
-        let id = ArtifactId {
-            kernel: kernel.id(),
-            variant: 64,
-        };
-        (kernel, id)
+    fn artifact_id(tag: u32) -> ArtifactId<u32> {
+        ArtifactId {
+            kernel: Noop(tag).id(),
+            variant: VARIANT,
+        }
     }
 
-    fn launch(tag: u32, buffers: &[&Handle]) -> PendingLaunch<u32> {
+    fn bindings_of(buffers: &[&Handle]) -> KernelArguments {
         let mut bindings = KernelArguments::default();
         bindings.resources.extend(
             buffers
                 .iter()
                 .map(|handle| KernelResource::Buffer(handle.to_binding())),
         );
-        let kernel = SharedKernel::from(Box::new(Noop(tag)) as Box<dyn CubeKernel>);
+        bindings
+    }
+
+    fn launch(tag: u32, buffers: &[&Handle]) -> PendingLaunch<u32> {
         PendingLaunch {
-            id: ArtifactId {
-                kernel: kernel.id(),
-                variant: 64,
-            },
-            kernel,
+            kernel: SharedKernel::from(kernel(tag)),
+            id: artifact_id(tag),
             count: CubeCount::Static(tag, 1, 1),
-            bindings,
+            bindings: bindings_of(buffers),
             stream: StreamId::current(),
         }
     }
@@ -1104,13 +771,16 @@ mod tests {
         waiter
     }
 
-    fn expecting(streams: &[StreamId]) -> LaunchDeferrer<u32> {
-        let mut deferrer = LaunchDeferrer::new(DeviceId::new(u16::MAX, u16::MAX), "test");
+    /// A deferrer whose last resolution parked `streams`.
+    fn expecting(streams: &[StreamId]) -> LaunchDeferrer<FakeServer> {
+        let mut deferrer = deferrer();
         let now = Instant::now();
         for stream in streams {
             deferrer.park(parked_on(*stream), now);
         }
-        deferrer.drain_into(&mut Vec::new(), &mut Vec::new());
+        deferrer.start_batch();
+        deferrer.waiters.clear();
+        deferrer.finish_batch();
         deferrer
     }
 
@@ -1125,7 +795,7 @@ mod tests {
     }
 
     fn issue_execute(
-        deferrer: &mut LaunchDeferrer<u32>,
+        deferrer: &mut LaunchDeferrer<FakeServer>,
         server: &mut FakeServer,
         utilities: &ServerUtilities,
         tag: u32,
@@ -1133,13 +803,12 @@ mod tests {
         bindings: KernelArguments,
         stream_id: StreamId,
     ) {
-        let kernel: Box<dyn CubeKernel> = Box::new(Noop(tag));
-        // SAFETY: FakeServer::launch never touches real device memory.
+        // SAFETY: the fake server dispatches nothing to a device.
         unsafe {
             deferrer.launch(
                 server,
                 utilities,
-                kernel,
+                kernel(tag),
                 count,
                 bindings,
                 stream_id,
@@ -1148,13 +817,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn drain_leaves_it_empty() {
-        let buffer = handle();
-        let mut deferrer = LaunchDeferrer::new(DeviceId::new(0, 0), "test");
-        deferrer.defer(launch(0, &[&buffer]));
+    /// Issues launch `tag` over `CubeCount::Static(tag, 1, 1)` with no bindings on `stream_id`.
+    fn issue(
+        deferrer: &mut LaunchDeferrer<FakeServer>,
+        server: &mut FakeServer,
+        utilities: &ServerUtilities,
+        tag: u32,
+        stream_id: StreamId,
+    ) {
+        issue_execute(
+            deferrer,
+            server,
+            utilities,
+            tag,
+            CubeCount::Static(tag, 1, 1),
+            KernelArguments::default(),
+            stream_id,
+        );
+    }
 
-        deferrer.drain_into(&mut Vec::new(), &mut Vec::new());
+    fn work_launch(tag: u32) -> Event {
+        Event::Launch(tag, LaunchPurpose::Work, false)
+    }
+
+    #[test]
+    fn a_resolved_batch_leaves_it_empty() {
+        let (mut deferrer, mut server, _) = fake_env();
+        let buffer = handle();
+        deferrer.defer(launch(1, &[&buffer]));
+
+        deferrer.resolve_pending(&mut server);
 
         assert_eq!(deferrer.backlog(), Backlog::Empty);
         assert!(!deferrer.binds(&buffer.to_binding()));
@@ -1163,7 +855,7 @@ mod tests {
     #[test]
     fn binds_another_view_of_the_same_allocation() {
         let buffer = handle();
-        let mut deferrer = LaunchDeferrer::new(DeviceId::new(0, 0), "test");
+        let mut deferrer = deferrer();
         deferrer.defer(launch(0, &[&buffer]));
 
         let view = buffer.clone().offset_start(16).to_binding();
@@ -1197,7 +889,9 @@ mod tests {
         deferrer.park(parked_on(stream(1)), now);
         assert!(deferrer.due(now + PARK_DELAY));
 
-        deferrer.drain_into(&mut Vec::new(), &mut Vec::new());
+        deferrer.start_batch();
+        deferrer.waiters.clear();
+        deferrer.finish_batch();
         deferrer.park(parked_on(stream(1)), now);
 
         assert!(deferrer.due(now));
@@ -1205,12 +899,12 @@ mod tests {
 
     #[test]
     fn forced_resolution_without_parked_waiters_does_not_add_expected_streams() {
-        let mut deferrer = LaunchDeferrer::new(DeviceId::new(0, 0), "test");
+        let (mut deferrer, mut server, _) = fake_env();
         let mut pending = launch(1, &[]);
         pending.stream = stream(1);
         deferrer.defer(pending);
 
-        deferrer.drain_into(&mut Vec::new(), &mut Vec::new());
+        deferrer.resolve_pending(&mut server);
 
         let now = Instant::now();
         deferrer.park(parked_on(stream(2)), now);
@@ -1235,7 +929,7 @@ mod tests {
     #[test]
     fn a_parked_read_binds_its_buffer() {
         let buffer = handle();
-        let mut deferrer = LaunchDeferrer::<u32>::new(DeviceId::new(0, 0), "test");
+        let mut deferrer = deferrer();
         deferrer.park(parked_read(&buffer), Instant::now());
 
         assert!(deferrer.binds(&buffer.to_binding()));
@@ -1244,7 +938,7 @@ mod tests {
     #[test]
     fn a_parked_sync_binds_its_handles() {
         let buffer = handle();
-        let mut deferrer = LaunchDeferrer::<u32>::new(DeviceId::new(0, 0), "test");
+        let mut deferrer = deferrer();
         deferrer.park(parked_sync(&buffer), Instant::now());
 
         assert!(deferrer.binds(&buffer.to_binding()));
@@ -1253,25 +947,14 @@ mod tests {
     #[test]
     fn loaded_kernel_with_empty_backlog_runs_immediately_without_tracking_stream() {
         let (mut deferrer, mut server, utilities) = fake_env();
-        let (_, id) = artifact_id(1);
-        server.loaded.insert(id);
-
         as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                1,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
+            server
+                .load_kernel(&Noop(1), &artifact_id(1))
+                .expect("the fake kernel should load");
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
         });
 
-        assert_eq!(
-            server.events,
-            [Event::Launch(1, LaunchPurpose::Work, false)]
-        );
+        assert_eq!(server.events, [work_launch(1)]);
         assert_eq!(server.compile_queued_count, 0);
         assert!(deferrer.launched.is_empty());
     }
@@ -1279,41 +962,19 @@ mod tests {
     #[test]
     fn unloaded_kernel_defers_and_compiles_on_resolve() {
         let (mut deferrer, mut server, utilities) = fake_env();
-        let (_, id2) = artifact_id(2);
-        server.loaded.insert(id2);
-
         as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                1,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                2,
-                CubeCount::Static(2, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
+            server
+                .load_kernel(&Noop(2), &artifact_id(2))
+                .expect("the fake kernel should load");
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
         });
         assert!(server.events.is_empty());
 
         deferrer.resolve_pending(&mut server);
 
         assert_eq!(server.compile_queued_count, 1);
-        assert_eq!(
-            server.events,
-            [
-                Event::Launch(1, LaunchPurpose::Work, false),
-                Event::Launch(2, LaunchPurpose::Work, false),
-            ]
-        );
+        assert_eq!(server.events, [work_launch(1), work_launch(2)]);
     }
 
     #[test]
@@ -1330,28 +991,13 @@ mod tests {
     fn launch_resolves_when_backlog_reaches_bound() {
         let (mut deferrer, mut server, utilities) = fake_env();
         as_work(|| {
-            for index in 1..MAX_PENDING_LAUNCH_COUNT {
-                issue_execute(
-                    &mut deferrer,
-                    &mut server,
-                    &utilities,
-                    index as u32,
-                    CubeCount::Static(index as u32, 1, 1),
-                    KernelArguments::default(),
-                    stream(1),
-                );
+            for tag in 1..MAX_PENDING_LAUNCH_COUNT as u32 {
+                issue(&mut deferrer, &mut server, &utilities, tag, stream(1));
             }
             assert!(server.events.is_empty());
 
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                MAX_PENDING_LAUNCH_COUNT as u32,
-                CubeCount::Static(MAX_PENDING_LAUNCH_COUNT as u32, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
+            let last = MAX_PENDING_LAUNCH_COUNT as u32;
+            issue(&mut deferrer, &mut server, &utilities, last, stream(1));
         });
 
         assert_eq!(server.events.len(), MAX_PENDING_LAUNCH_COUNT);
@@ -1361,39 +1007,36 @@ mod tests {
     #[test]
     fn open_profile_window_prevents_deferral_until_closed() {
         let (mut deferrer, mut server, utilities) = fake_env();
-        let token = server.start_profile(stream(1)).unwrap();
-        deferrer.record_profile_open(&Ok(token));
+        let opened = server.start_profile(stream(1));
+        deferrer.record_profile_open(&opened);
+        let token = opened.unwrap();
 
-        as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                1,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
-        });
+        as_work(|| issue(&mut deferrer, &mut server, &utilities, 1, stream(1)));
+        assert_eq!(server.events, [work_launch(1)]);
+
+        deferrer.record_profile_close(token);
+        as_work(|| issue(&mut deferrer, &mut server, &utilities, 2, stream(1)));
+        assert_eq!(server.events.len(), 1);
+    }
+
+    #[test]
+    fn closing_a_profile_twice_closes_it_once() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let first = server.start_profile(stream(1));
+        let second = server.start_profile(stream(1));
+        deferrer.record_profile_open(&first);
+        deferrer.record_profile_open(&second);
+        let first = first.unwrap();
+
+        deferrer.record_profile_close(first);
+        deferrer.record_profile_close(first);
+        as_work(|| issue(&mut deferrer, &mut server, &utilities, 1, stream(1)));
+
         assert_eq!(
             server.events,
-            [Event::Launch(1, LaunchPurpose::Work, false)]
+            [work_launch(1)],
+            "the second window is still open, so the launch should run on arrival"
         );
-
-        let result = server.end_profile(stream(1), token);
-        deferrer.record_profile_close(&result);
-        as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                2,
-                CubeCount::Static(2, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
-        });
-        assert_eq!(server.events.len(), 1);
     }
 
     #[test]
@@ -1402,22 +1045,9 @@ mod tests {
         let mut capture = server.captures.stream();
         capture.prepare(stream(1)).expect("prepare should succeed");
 
-        as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                1,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(2),
-            );
-        });
+        as_work(|| issue(&mut deferrer, &mut server, &utilities, 1, stream(2)));
 
-        assert_eq!(
-            server.events,
-            [Event::Launch(1, LaunchPurpose::Work, false)]
-        );
+        assert_eq!(server.events, [work_launch(1)]);
         drop(capture);
     }
 
@@ -1425,21 +1055,13 @@ mod tests {
     fn non_execute_launch_mode_resolves_pending_before_forwarding() {
         let (mut deferrer, mut server, utilities) = fake_env();
         as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                1,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
-            // SAFETY: FakeServer::launch never touches real device memory.
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            // SAFETY: the fake server dispatches nothing to a device.
             unsafe {
                 deferrer.launch(
                     &mut server,
                     &utilities,
-                    Box::new(Noop(2)),
+                    kernel(2),
                     CubeCount::Static(2, 1, 1),
                     KernelArguments::default(),
                     stream(1),
@@ -1450,53 +1072,28 @@ mod tests {
 
         assert_eq!(
             server.events,
-            [
-                Event::Launch(1, LaunchPurpose::Work, false),
-                Event::NonExecute(LaunchMode::Queue),
-            ]
+            [work_launch(1), Event::NonExecute(LaunchMode::Queue)]
         );
     }
 
     #[test]
     fn race_launch_resolves_pending_with_unrecorded_work_purpose() {
         let (mut deferrer, mut server, utilities) = fake_env();
-        as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                1,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
-        });
+        as_work(|| issue(&mut deferrer, &mut server, &utilities, 1, stream(1)));
 
         IssuedLaunch::unrecorded(LaunchPurpose::Race).run(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                2,
-                CubeCount::Static(2, 1, 1),
-                KernelArguments::default(),
-                stream(2),
-            );
+            issue(&mut deferrer, &mut server, &utilities, 2, stream(2));
         });
 
         assert_eq!(
             server.events,
-            [
-                Event::Launch(1, LaunchPurpose::Work, false),
-                Event::Launch(2, LaunchPurpose::Race, false),
-            ]
+            [work_launch(1), Event::Launch(2, LaunchPurpose::Race, false),]
         );
     }
 
     #[test]
     fn allows_deferral_rejects_provisional_purpose() {
         assert!(!allows_deferral(
-            false,
             true,
             LaunchPurpose::Provisional,
             false,
@@ -1506,35 +1103,12 @@ mod tests {
 
     #[test]
     fn allows_deferral_rejects_open_override() {
-        assert!(!allows_deferral(
-            false,
-            true,
-            LaunchPurpose::Work,
-            true,
-            false
-        ));
-    }
-
-    #[test]
-    fn allows_deferral_rejects_blocking_handle() {
-        assert!(!allows_deferral(
-            true,
-            true,
-            LaunchPurpose::Work,
-            false,
-            false
-        ));
+        assert!(!allows_deferral(true, LaunchPurpose::Work, true, false));
     }
 
     #[test]
     fn allows_deferral_rejects_peer_bindings() {
-        assert!(!allows_deferral(
-            false,
-            true,
-            LaunchPurpose::Work,
-            false,
-            true
-        ));
+        assert!(!allows_deferral(true, LaunchPurpose::Work, false, true));
     }
 
     #[test]
@@ -1542,10 +1116,6 @@ mod tests {
         let (mut deferrer, mut server, utilities) = fake_env();
         let bound = handle();
         let unrelated = handle();
-        let mut bindings = KernelArguments::default();
-        bindings
-            .resources
-            .push(KernelResource::Buffer(bound.to_binding()));
 
         as_work(|| {
             issue_execute(
@@ -1554,7 +1124,7 @@ mod tests {
                 &utilities,
                 1,
                 CubeCount::Static(1, 1, 1),
-                bindings,
+                bindings_of(&[&bound]),
                 stream(1),
             );
         });
@@ -1568,10 +1138,6 @@ mod tests {
     fn resolve_for_write_resolves_bound_buffer() {
         let (mut deferrer, mut server, utilities) = fake_env();
         let bound = handle();
-        let mut bindings = KernelArguments::default();
-        bindings
-            .resources
-            .push(KernelResource::Buffer(bound.to_binding()));
 
         as_work(|| {
             issue_execute(
@@ -1580,17 +1146,14 @@ mod tests {
                 &utilities,
                 1,
                 CubeCount::Static(1, 1, 1),
-                bindings,
+                bindings_of(&[&bound]),
                 stream(1),
             );
         });
 
         let desc = CopyDescriptor::new(bound.to_binding(), [4].into(), [1].into(), 1);
         deferrer.resolve_for_write(&mut server, &[(desc, Bytes::from_bytes_vec(vec![0; 4]))]);
-        assert_eq!(
-            server.events,
-            [Event::Launch(1, LaunchPurpose::Work, false)]
-        );
+        assert_eq!(server.events, [work_launch(1)]);
     }
 
     #[test]
@@ -1612,40 +1175,7 @@ mod tests {
         let desc = CopyDescriptor::new(count_buffer.to_binding(), [4].into(), [1].into(), 1);
         deferrer.resolve_for_write(&mut server, &[(desc, Bytes::from_bytes_vec(vec![0; 4]))]);
 
-        assert_eq!(
-            server.events,
-            [Event::Launch(u32::MAX, LaunchPurpose::Work, false)]
-        );
-    }
-
-    #[test]
-    fn initialize_memory_resolves_pending_on_reclaimable_oom() {
-        let (mut deferrer, mut server, utilities) = fake_env();
-        server.oom_once = true;
-        as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                1,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
-        });
-
-        let mem = handle().memory;
-        deferrer
-            .initialize_memory(&mut server, mem, 64, stream(1))
-            .expect("reclaim retry should succeed");
-
-        assert_eq!(
-            server.events,
-            [
-                Event::Launch(1, LaunchPurpose::Work, false),
-                Event::ReclaimInit,
-            ]
-        );
+        assert_eq!(server.events, [work_launch(u32::MAX)]);
     }
 
     #[test]
@@ -1670,15 +1200,7 @@ mod tests {
     fn dropped_parked_read_skips_device_read_on_resolve() {
         let (mut deferrer, mut server, utilities) = fake_env();
         as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                1,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
             deferrer.expected.insert(stream(2));
             let dropped_read = deferrer.read(&mut server, Vec::new(), stream(1));
             drop(dropped_read);
@@ -1686,39 +1208,20 @@ mod tests {
 
         deferrer.resolve_pending(&mut server);
 
-        assert_eq!(
-            server.events,
-            [Event::Launch(1, LaunchPurpose::Work, false)]
-        );
+        assert_eq!(server.events, [work_launch(1)]);
     }
 
     #[test]
     fn parked_waiter_between_launches_answers_before_later_launch() {
         let (mut deferrer, mut server, utilities) = fake_env();
         let (read_s1, sync_s2) = as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                1,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
             // Make stream 2 expected so stream 1's read parks instead of resolving immediately.
             deferrer.expected.insert(stream(2));
             let read_s1 = deferrer.read(&mut server, Vec::new(), stream(1));
             assert!(server.events.is_empty());
 
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                2,
-                CubeCount::Static(2, 1, 1),
-                KernelArguments::default(),
-                stream(2),
-            );
+            issue(&mut deferrer, &mut server, &utilities, 2, stream(2));
             let sync_s2 = deferrer.sync(&mut server, Vec::new(), stream(2));
             (read_s1, sync_s2)
         });
@@ -1726,9 +1229,9 @@ mod tests {
         assert_eq!(
             server.events,
             [
-                Event::Launch(1, LaunchPurpose::Work, false),
+                work_launch(1),
                 Event::Read(stream(1)),
-                Event::Launch(2, LaunchPurpose::Work, false),
+                work_launch(2),
                 Event::Sync(stream(2)),
             ]
         );
@@ -1740,15 +1243,7 @@ mod tests {
     fn resolve_when_parked_due_waits_until_delay_then_resolves() {
         let (mut deferrer, mut server, utilities) = fake_env();
         let read_s1 = as_work(|| {
-            issue_execute(
-                &mut deferrer,
-                &mut server,
-                &utilities,
-                1,
-                CubeCount::Static(1, 1, 1),
-                KernelArguments::default(),
-                stream(1),
-            );
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
             deferrer.expected.insert(stream(2));
             deferrer.read(&mut server, Vec::new(), stream(1))
         });
@@ -1759,14 +1254,101 @@ mod tests {
         deferrer.first_parked = Some(Instant::now() - PARK_DELAY);
         deferrer.resolve_when_parked_due(&mut server);
 
-        assert_eq!(
-            server.events,
-            [
-                Event::Launch(1, LaunchPurpose::Work, false),
-                Event::Read(stream(1)),
-            ]
-        );
+        assert_eq!(server.events, [work_launch(1), Event::Read(stream(1))]);
         block_on(read_s1).expect("due parked read should succeed");
+    }
+
+    #[test]
+    fn a_park_with_no_waker_resolves_at_once() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        deferrer.waker = Some(RunnerWaker::stopped());
+        let read = as_work(|| {
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            deferrer.expected.insert(stream(2));
+            deferrer.read(&mut server, Vec::new(), stream(1))
+        });
+
+        assert_eq!(server.events, [work_launch(1), Event::Read(stream(1))]);
+        assert!(
+            deferrer.waker.is_none(),
+            "the next park should start a new waker"
+        );
+        block_on(read).expect("a read resolved at once should succeed");
+    }
+
+    #[test]
+    fn a_panicking_launch_leaves_the_later_launches_waiting() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let later = handle();
+        as_work(|| {
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
+            issue_execute(
+                &mut deferrer,
+                &mut server,
+                &utilities,
+                3,
+                CubeCount::Static(3, 1, 1),
+                bindings_of(&[&later]),
+                stream(1),
+            );
+        });
+        server.panicking = Some(2);
+
+        let resolved = catch_unwind(AssertUnwindSafe(|| deferrer.resolve_pending(&mut server)));
+
+        assert!(resolved.is_err(), "launch 2 should panic");
+        assert_eq!(server.events, [work_launch(1)]);
+        assert_eq!(deferrer.launches.len(), 1, "launch 3 should still wait");
+        assert!(deferrer.binds(&later.to_binding()));
+
+        server.panicking = None;
+        deferrer.resolve_pending(&mut server);
+        assert_eq!(server.events, [work_launch(1), work_launch(3)]);
+    }
+
+    #[test]
+    fn a_panicking_launch_fails_the_waiters_after_it() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let (before, after) = as_work(|| {
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            deferrer.expected.insert(stream(2));
+            let before = deferrer.read(&mut server, Vec::new(), stream(1));
+            issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
+            let after = deferrer.sync(&mut server, Vec::new(), stream(1));
+            (before, after)
+        });
+        server.panicking = Some(2);
+
+        let resolved = catch_unwind(AssertUnwindSafe(|| deferrer.resolve_pending(&mut server)));
+
+        assert!(resolved.is_err(), "launch 2 should panic");
+        block_on(before).expect("the read parked before the panic should be answered");
+        block_on(after).expect_err("the sync parked after the panic should answer an error");
+    }
+
+    #[test]
+    fn a_panicking_answer_leaves_the_next_launch_waiting() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let read = as_work(|| {
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            deferrer.expected.insert(stream(2));
+            let read = deferrer.read(&mut server, Vec::new(), stream(1));
+            issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
+            read
+        });
+        server.panicking_read = true;
+
+        let resolved = catch_unwind(AssertUnwindSafe(|| deferrer.resolve_pending(&mut server)));
+
+        assert!(resolved.is_err(), "the read should panic");
+        assert_eq!(server.events, [work_launch(1)]);
+        assert_eq!(deferrer.launches.len(), 1, "launch 2 should still wait");
+        drop(read);
+
+        server.panicking_read = false;
+        deferrer.resolve_pending(&mut server);
+        assert_eq!(server.events, [work_launch(1), work_launch(2)]);
     }
 
     #[test]
@@ -1775,7 +1357,8 @@ mod tests {
         drop(sender);
         let err = block_on(parked_answer::<FakeServer, ()>(
             receiver,
-            DeviceId::new(u16::MAX, u16::MAX),
+            device_id(),
+            std::thread::current().id(),
             "cuda",
         ))
         .expect_err("a dropped server should fail parked waiters");

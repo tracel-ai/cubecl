@@ -8,7 +8,7 @@ use crate::{
     device::CudaDevice,
 };
 use cubecl_common::{
-    device::{Device, DeviceService, ServiceId},
+    device::{Device, DeviceService},
     profile::TimingMethod,
 };
 #[cfg(windows)]
@@ -70,438 +70,442 @@ pub struct RuntimeOptions {
 #[derive(Debug, Clone)]
 pub struct CudaRuntime;
 
-pub(crate) fn init_compute_server(
-    device_id: cubecl_common::device::DeviceId,
-    service: ServiceId,
-) -> CudaComputeServer {
-    let options = RuntimeOptions::default();
-    let device = CudaDevice::from_id(device_id);
+impl DeviceService for CudaComputeServer {
+    fn init(device_id: cubecl_common::device::DeviceId) -> Self {
+        let options = RuntimeOptions::default();
+        let device = CudaDevice::from_id(device_id);
 
-    // To get the supported WMMA features, and memory properties, we have to initialize the server immediately.
-    cudarc::driver::result::init().unwrap();
-    let device_index = device.index as i32;
-    let device_ptr = cudarc::driver::result::device::get(device_index).unwrap();
-    let arch_major;
-    // SAFETY: Calling CUDA driver FFI to query compute capability attributes.
-    // `device_ptr` is a valid device handle obtained from `cudarc::driver::result::device::get`.
-    let arch_version = unsafe {
-        arch_major = cudarc::driver::result::device::get_attribute(
+        // To get the supported WMMA features, and memory properties, we have to initialize the server immediately.
+        cudarc::driver::result::init().unwrap();
+        let device_index = device.index as i32;
+        let device_ptr = cudarc::driver::result::device::get(device_index).unwrap();
+        let arch_major;
+        // SAFETY: Calling CUDA driver FFI to query compute capability attributes.
+        // `device_ptr` is a valid device handle obtained from `cudarc::driver::result::device::get`.
+        let arch_version = unsafe {
+            arch_major = cudarc::driver::result::device::get_attribute(
             device_ptr,
             cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
         )
         .unwrap();
-        let minor = cudarc::driver::result::device::get_attribute(
+            let minor = cudarc::driver::result::device::get_attribute(
             device_ptr,
             cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
         )
         .unwrap();
-        arch_major * 10 + minor
-    } as u32;
+            arch_major * 10 + minor
+        } as u32;
 
-    // SAFETY: `cuDriverGetVersion` writes the version into `version`, which outlives the call.
-    let driver_version = unsafe {
-        let mut version = 0;
-        cuDriverGetVersion(&mut version)
-            .result()
-            .expect("the PTX version is chosen from the driver's");
-        version
-    };
+        // SAFETY: `cuDriverGetVersion` writes the version into `version`, which outlives the call.
+        let driver_version = unsafe {
+            let mut version = 0;
+            cuDriverGetVersion(&mut version).result().expect(
+                "the driver should report its version, which the PTX version is chosen from",
+            );
+            version
+        };
 
-    // This is the alignment returned by `cuMallocPitched`, so it's the one considered optimal
-    // for row alignment by CUDA. This hasn't changed since at least the GTX 700 series.
-    // Querying texture row align is a heuristic, but also not guaranteed to be the same.
-    let mem_alignment = 512;
+        // This is the alignment returned by `cuMallocPitched`, so it's the one considered optimal
+        // for row alignment by CUDA. This hasn't changed since at least the GTX 700 series.
+        // Querying texture row align is a heuristic, but also not guaranteed to be the same.
+        let mem_alignment = 512;
 
-    let probe = DeviceProbe::of(device_ptr);
+        let probe = DeviceProbe::of(device_ptr);
 
-    // Ask the wmma compiler for its supported combinations
-    let arch = CudaArchitecture {
-        version: arch_version,
-        tensor_cores: CudaArchitecture::has_tensor_cores(arch_version, &probe.name),
-    };
-    let supported_cmma_combinations = CudaCmmaCompiler::Cpp.supported_cmma_combinations(&arch);
-    let supported_mma_combinations = cuda::supported_mma_combinations(&arch);
-    let supported_scaled_mma_combinations =
-        cuda::supported_scaled_mma_combinations(&arch, CudaToolkitVersion(CUDA_VERSION));
+        // Ask the wmma compiler for its supported combinations
+        let arch = CudaArchitecture {
+            version: arch_version,
+            tensor_cores: CudaArchitecture::has_tensor_cores(arch_version, &probe.name),
+        };
+        let supported_cmma_combinations = CudaCmmaCompiler::Cpp.supported_cmma_combinations(&arch);
+        let supported_mma_combinations = cuda::supported_mma_combinations(&arch);
+        let supported_scaled_mma_combinations =
+            cuda::supported_scaled_mma_combinations(&arch, CudaToolkitVersion(CUDA_VERSION));
 
-    let retained = Arc::new(
-        RetainedContext::retain(device_ptr).expect("the device's primary context should retain"),
-    );
-    // SAFETY: `retained` keeps the context alive for as long as it is current here.
-    unsafe { cudarc::driver::result::ctx::set_current(retained.context()) }
-        .expect("the primary context should become current");
-
-    // SAFETY: `device_ptr` is valid. `cuDeviceTotalMem_v2` writes the total device memory
-    // into the `MaybeUninit`, making `assume_init()` valid on the success asserted below.
-    let max_memory = unsafe {
-        let mut bytes = MaybeUninit::uninit();
-        let status = cuDeviceTotalMem_v2(bytes.as_mut_ptr(), device_ptr);
-        status
-            .result()
-            .expect("the memory pools are sized against the device's capacity");
-        bytes.assume_init() as u64
-    };
-    // Pages are a quarter of the device by policy; `cuMemAlloc` itself
-    // serves a single buffer up to the whole device.
-    let mem_properties = MemoryDeviceProperties::new(max_memory / 4, mem_alignment as u64)
-        .with_max_memory(max_memory)
-        .with_max_allocation_size(max_memory);
-
-    let mut comp_opts = CompilationOptions {
-        supports_features: CppSupportedFeatures {
-            info_by_value: true,
-            fast_math: true,
-            dp4a: arch_version >= 61,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    // SAFETY: `device_ptr` is a valid CUDA device. All `get_attribute` calls query
-    // read-only device properties via the CUDA driver API.
-    let hardware_props = unsafe {
-        use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};
-        let warp_size = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_WARP_SIZE).unwrap() as u32;
-        let max_shared = get_attribute(
-            device_ptr,
-            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
-        )
-        .unwrap() as usize;
-        let max_threads =
-            get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK).unwrap() as u32;
-        let block_dim_x = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X).unwrap();
-        let block_dim_y = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y).unwrap();
-        let block_dim_z = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z).unwrap();
-        let max_cube_dim = (block_dim_x as u32, block_dim_y as u32, block_dim_z as u32);
-
-        let grid_dim_x = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X).unwrap();
-        let grid_dim_y = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y).unwrap();
-        let grid_dim_z = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z).unwrap();
-        let max_cube_count = (grid_dim_x as u32, grid_dim_y as u32, grid_dim_z as u32);
-
-        let num_streaming_multiprocessors = Some(
-            get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).unwrap() as u32,
+        let retained = Arc::new(
+            RetainedContext::retain(device_ptr)
+                .expect("the device's primary context should retain"),
         );
-        let num_tensor_cores = tensor_cores_per_sm(&arch);
-        // `None` rather than `Some(0)` where the driver reports no L2, as the field asks.
-        let last_level_cache_size = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
-            .ok()
-            .and_then(|bytes| usize::try_from(bytes).ok())
-            .filter(|&bytes| bytes > 0);
+        // SAFETY: `retained` keeps the context alive for as long as it is current here.
+        unsafe { cudarc::driver::result::ctx::set_current(retained.context()) }
+            .expect("the primary context should become current");
 
-        comp_opts.warp_size = warp_size as usize;
+        // SAFETY: `device_ptr` is valid. `cuDeviceTotalMem_v2` writes the total device memory
+        // into the `MaybeUninit`, making `assume_init()` valid on the success asserted below.
+        let max_memory = unsafe {
+            let mut bytes = MaybeUninit::uninit();
+            let status = cuDeviceTotalMem_v2(bytes.as_mut_ptr(), device_ptr);
+            status
+                .result()
+                .expect("the device should report its total memory, which sizes the pools");
+            bytes.assume_init() as u64
+        };
+        // Pages are a quarter of the device by policy; `cuMemAlloc` itself
+        // serves a single buffer up to the whole device.
+        let mem_properties = MemoryDeviceProperties::new(max_memory / 4, mem_alignment as u64)
+            .with_max_memory(max_memory)
+            .with_max_allocation_size(max_memory);
 
-        HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            max_unit_register_count: Some(max_unit_register_count(arch_version)),
-            plane_size_min: warp_size,
-            plane_size_max: warp_size,
-            max_bindings: crate::device::CUDA_MAX_BINDINGS,
-            max_shared_memory_size: max_shared,
-            max_cube_count,
-            max_units_per_cube: max_threads,
-            max_cube_dim,
-            num_streaming_multiprocessors,
-            num_tensor_cores,
-            min_tensor_cores_dim: if supported_cmma_combinations.is_empty() {
-                None
-            } else {
-                Some(8)
+        let mut comp_opts = CompilationOptions {
+            supports_features: CppSupportedFeatures {
+                info_by_value: true,
+                fast_math: true,
+                dp4a: arch_version >= 61,
+                ..Default::default()
             },
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size,
-            max_vector_size: VectorSize::MAX,
-            cube_mma_reserved_shared_memory: 0,
+            ..Default::default()
+        };
+
+        // SAFETY: `device_ptr` is a valid CUDA device. All `get_attribute` calls query
+        // read-only device properties via the CUDA driver API.
+        let hardware_props = unsafe {
+            use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};
+            let warp_size =
+                get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_WARP_SIZE).unwrap() as u32;
+            let max_shared = get_attribute(
+                device_ptr,
+                CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
+            )
+            .unwrap() as usize;
+            let max_threads = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)
+                .unwrap() as u32;
+            let block_dim_x =
+                get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_X).unwrap();
+            let block_dim_y =
+                get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Y).unwrap();
+            let block_dim_z =
+                get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_BLOCK_DIM_Z).unwrap();
+            let max_cube_dim = (block_dim_x as u32, block_dim_y as u32, block_dim_z as u32);
+
+            let grid_dim_x = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_X).unwrap();
+            let grid_dim_y = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Y).unwrap();
+            let grid_dim_z = get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MAX_GRID_DIM_Z).unwrap();
+            let max_cube_count = (grid_dim_x as u32, grid_dim_y as u32, grid_dim_z as u32);
+
+            let num_streaming_multiprocessors = Some(
+                get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT).unwrap() as u32,
+            );
+            let num_tensor_cores = tensor_cores_per_sm(&arch);
+            // `None` rather than `Some(0)` where the driver reports no L2, as the field asks.
+            let last_level_cache_size =
+                get_attribute(device_ptr, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+                    .ok()
+                    .and_then(|bytes| usize::try_from(bytes).ok())
+                    .filter(|&bytes| bytes > 0);
+
+            comp_opts.warp_size = warp_size as usize;
+
+            HardwareProperties {
+                load_width: 128,
+                vector_register_count: None,
+                max_unit_register_count: Some(max_unit_register_count(arch_version)),
+                plane_size_min: warp_size,
+                plane_size_max: warp_size,
+                max_bindings: crate::device::CUDA_MAX_BINDINGS,
+                max_shared_memory_size: max_shared,
+                max_cube_count,
+                max_units_per_cube: max_threads,
+                max_cube_dim,
+                num_streaming_multiprocessors,
+                num_tensor_cores,
+                min_tensor_cores_dim: if supported_cmma_combinations.is_empty() {
+                    None
+                } else {
+                    Some(8)
+                },
+                num_cpu_cores: None,
+                num_cpu_physical_cores: None,
+                last_level_cache_size,
+                max_vector_size: VectorSize::MAX,
+                cube_mma_reserved_shared_memory: 0,
+            }
+        };
+
+        // The compute capability is what PTX is emitted against, so it is both
+        // the compilation namespace and the identity. Built once and shared
+        // with `CudaContext` below, so the two cannot disagree.
+        let fingerprint = format!("ptx_sm{arch_version}");
+
+        let mut device_props = DeviceProperties::new(
+            Default::default(),
+            mem_properties.clone(),
+            hardware_props,
+            TimingMethod::Device,
+            DeviceIdentity {
+                name: probe.name,
+                fingerprint: fingerprint.clone(),
+                physical: Some(probe.physical),
+            },
+        );
+        register_supported_types(&mut device_props);
+        // SAFETY: as above, read-only queries of a valid device.
+        device_props.features.host_memory_import = unsafe {
+            use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};
+            let supports = |attribute| get_attribute(device_ptr, attribute).is_ok_and(|on| on != 0);
+            supports(CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY)
+                && supports(CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED)
+        };
+        for kind in [ComplexKind::C32, ComplexKind::C64] {
+            let ty = ElemType::Complex(kind);
+            device_props.register_type_usage(ty, TypeUsage::Conversion | TypeUsage::Buffer);
+            device_props.register_complex_usage(
+                ty,
+                ComplexUsage::Core | ComplexUsage::Compare | ComplexUsage::Math,
+            );
         }
-    };
-
-    // The compute capability is what PTX is emitted against, so it is both
-    // the compilation namespace and the identity. Built once and shared
-    // with `CudaContext` below, so the two cannot disagree.
-    let fingerprint = format!("ptx_sm{arch_version}");
-
-    let mut device_props = DeviceProperties::new(
-        Default::default(),
-        mem_properties.clone(),
-        hardware_props,
-        TimingMethod::Device,
-        DeviceIdentity {
-            name: probe.name,
-            fingerprint: fingerprint.clone(),
-            physical: Some(probe.physical),
-        },
-    );
-    register_supported_types(&mut device_props);
-    // SAFETY: as above, read-only queries of a valid device.
-    device_props.features.host_memory_import = unsafe {
-        use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};
-        let supports = |attribute| get_attribute(device_ptr, attribute).is_ok_and(|on| on != 0);
-        supports(CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY)
-            && supports(CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED)
-    };
-    for kind in [ComplexKind::C32, ComplexKind::C64] {
-        let ty = ElemType::Complex(kind);
-        device_props.register_type_usage(ty, TypeUsage::Conversion | TypeUsage::Buffer);
-        device_props.register_complex_usage(
-            ty,
-            ComplexUsage::Core | ComplexUsage::Compare | ComplexUsage::Math,
-        );
-    }
-    // A 16-bit float's atomic load and store are plain volatile accesses, which every arch
-    // has; its exchange is not, since `atomicExch` has no 16-bit overload.
-    for kind in [FloatKind::F16, FloatKind::BF16] {
-        let ty = Type::atomic(ElemType::Float(kind));
-        device_props.register_atomic_type_usage(ty, AtomicUsage::LoadStore);
-        device_props.register_shared_atomic_type_usage(ty, AtomicUsage::LoadStore);
-    }
-    // Shared memory takes the scalar atomics: PTX's vector atomics (`.v2`, `.v4`, `.v8`)
-    // address global memory only.
-    if arch_version >= 60 {
-        device_props.register_atomic_type_usage(
-            Type::atomic(ElemType::Float(FloatKind::F64)),
-            AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
-        );
-        device_props.register_shared_atomic_type_usage(
-            Type::atomic(ElemType::Float(FloatKind::F64)),
-            AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
-        );
-    }
-    if arch_version >= 70 {
-        device_props.register_atomic_type_usage(
-            Type::atomic(ElemType::Float(FloatKind::F16)),
-            AtomicUsage::Add,
-        );
-        device_props.register_shared_atomic_type_usage(
-            Type::atomic(ElemType::Float(FloatKind::F16)),
-            AtomicUsage::Add,
-        );
-        device_props.register_atomic_type_usage(
-            Type::atomic(Type::new(ElemType::Float(FloatKind::F16)).with_vector_size(2)),
-            AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
-        );
-        device_props.register_opaque_type(OpaqueType::Barrier);
-        device_props.features.plane.insert(Plane::Sync);
-        comp_opts.supports_features.grid_constants = true;
-    }
-
-    device_props.features.matmul.cmma_accumulator_cast = cmma_accumulator_cast(arch_version);
-    if arch_version >= 75 {
-        device_props
-            .features
-            .matmul
-            .ldmatrix
-            .insert(ElemType::Float(FloatKind::F16));
-        device_props
-            .features
-            .matmul
-            .ldmatrix
-            .insert(ElemType::Float(FloatKind::BF16));
-        device_props
-            .features
-            .matmul
-            .ldmatrix_forms
-            .insert(LdMatrixForm::M8N8B16);
-        comp_opts.supports_features.fast_tanh = CUDA_VERSION >= 12080;
-    }
-
-    if arch_version >= 80 {
-        device_props.register_type_usage(ElemType::Float(FloatKind::TF32), TypeUsage::Conversion);
-        device_props.features.copy_async = true;
-    }
-
-    if arch_version >= 90 {
-        device_props.features.tma.insert(Tma::Base);
-        device_props.register_opaque_type(OpaqueType::TensorMap);
-        device_props.features.cube_cluster = true;
-        comp_opts.supports_features.clusters = true;
-        comp_opts.supports_features.elect_sync = true;
-        device_props
-            .features
-            .matmul
-            .stmatrix
-            .insert(ElemType::Float(FloatKind::F16));
-        device_props
-            .features
-            .matmul
-            .stmatrix
-            .insert(ElemType::Float(FloatKind::BF16));
-        device_props
-            .features
-            .matmul
-            .stmatrix_forms
-            .insert(StMatrixForm::M8N8B16);
-
-        // bf16 add is only properly supported in sm_90+, even though most bf16 ops are supported
-        // earlier. It's technically supported earlier but is missing the now-required `.noftz`
-        // modifier, so the behavior is broken.
-        for vec in [2, 4, 8] {
+        // A 16-bit float's atomic load and store are plain volatile accesses, which every arch
+        // has; its exchange is not, since `atomicExch` has no 16-bit overload.
+        for kind in [FloatKind::F16, FloatKind::BF16] {
+            let ty = Type::atomic(ElemType::Float(kind));
+            device_props.register_atomic_type_usage(ty, AtomicUsage::LoadStore);
+            device_props.register_shared_atomic_type_usage(ty, AtomicUsage::LoadStore);
+        }
+        // Shared memory takes the scalar atomics: PTX's vector atomics (`.v2`, `.v4`, `.v8`)
+        // address global memory only.
+        if arch_version >= 60 {
             device_props.register_atomic_type_usage(
-                Type::atomic(Type::new(FloatKind::BF16).with_vector_size(vec)),
+                Type::atomic(ElemType::Float(FloatKind::F64)),
                 AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
             );
-            device_props.register_atomic_type_usage(
-                Type::atomic(Type::new(FloatKind::F16).with_vector_size(vec)),
+            device_props.register_shared_atomic_type_usage(
+                Type::atomic(ElemType::Float(FloatKind::F64)),
                 AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
             );
         }
-        // PTX docs say min/max is only supported for vectorized f16/bf16, not sure why it's
-        // not supported for `f16x2` when it's supported for a vector of `f16` and a vector of
-        // `f16x2`. Don't add vectorization of 2 to prevent accidents with optimization code.
-        for vec in [4, 8] {
+        if arch_version >= 70 {
             device_props.register_atomic_type_usage(
-                Type::atomic(Type::new(FloatKind::BF16).with_vector_size(vec)),
-                AtomicUsage::MinMax,
+                Type::atomic(ElemType::Float(FloatKind::F16)),
+                AtomicUsage::Add,
+            );
+            device_props.register_shared_atomic_type_usage(
+                Type::atomic(ElemType::Float(FloatKind::F16)),
+                AtomicUsage::Add,
             );
             device_props.register_atomic_type_usage(
-                Type::atomic(Type::new(FloatKind::F16).with_vector_size(vec)),
-                AtomicUsage::MinMax,
+                Type::atomic(Type::new(ElemType::Float(FloatKind::F16)).with_vector_size(2)),
+                AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
             );
+            device_props.register_opaque_type(OpaqueType::Barrier);
+            device_props.features.plane.insert(Plane::Sync);
+            comp_opts.supports_features.grid_constants = true;
         }
 
-        if CUDA_VERSION > 12080 {
-            device_props.register_atomic_type_usage(
-                Type::atomic(Type::new(ElemType::Float(FloatKind::F32)).with_vector_size(2)),
-                AtomicUsage::LoadStore | AtomicUsage::Exchange | AtomicUsage::Add,
-            );
-            device_props.register_atomic_type_usage(
-                Type::atomic(Type::new(ElemType::Float(FloatKind::F32)).with_vector_size(4)),
-                AtomicUsage::LoadStore | AtomicUsage::Exchange | AtomicUsage::Add,
-            );
+        device_props.features.matmul.cmma_accumulator_cast = cmma_accumulator_cast(arch_version);
+        if arch_version >= 75 {
+            device_props
+                .features
+                .matmul
+                .ldmatrix
+                .insert(ElemType::Float(FloatKind::F16));
+            device_props
+                .features
+                .matmul
+                .ldmatrix
+                .insert(ElemType::Float(FloatKind::BF16));
+            device_props
+                .features
+                .matmul
+                .ldmatrix_forms
+                .insert(LdMatrixForm::M8N8B16);
+            comp_opts.supports_features.fast_tanh = CUDA_VERSION >= 12080;
         }
-    }
 
-    // The PTX ISA also gives these forms to the `sm_100f` and `sm_110f` families; only the
-    // `sm_120f` family, where they were checked, is offered them.
-    if (120..130).contains(&arch_version) {
-        device_props.features.matmul.ldmatrix_forms.extend([
-            LdMatrixForm::M8N16B4x16P64,
-            LdMatrixForm::M8N16B6x16P32,
-            LdMatrixForm::M16N16B8,
-            LdMatrixForm::M16N16B4x16P64,
-            LdMatrixForm::M16N16B6x16P32,
-        ]);
+        if arch_version >= 80 {
+            device_props
+                .register_type_usage(ElemType::Float(FloatKind::TF32), TypeUsage::Conversion);
+            device_props.features.copy_async = true;
+        }
+
+        if arch_version >= 90 {
+            device_props.features.tma.insert(Tma::Base);
+            device_props.register_opaque_type(OpaqueType::TensorMap);
+            device_props.features.cube_cluster = true;
+            comp_opts.supports_features.clusters = true;
+            comp_opts.supports_features.elect_sync = true;
+            device_props
+                .features
+                .matmul
+                .stmatrix
+                .insert(ElemType::Float(FloatKind::F16));
+            device_props
+                .features
+                .matmul
+                .stmatrix
+                .insert(ElemType::Float(FloatKind::BF16));
+            device_props
+                .features
+                .matmul
+                .stmatrix_forms
+                .insert(StMatrixForm::M8N8B16);
+
+            // bf16 add is only properly supported in sm_90+, even though most bf16 ops are supported
+            // earlier. It's technically supported earlier but is missing the now-required `.noftz`
+            // modifier, so the behavior is broken.
+            for vec in [2, 4, 8] {
+                device_props.register_atomic_type_usage(
+                    Type::atomic(Type::new(FloatKind::BF16).with_vector_size(vec)),
+                    AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
+                );
+                device_props.register_atomic_type_usage(
+                    Type::atomic(Type::new(FloatKind::F16).with_vector_size(vec)),
+                    AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
+                );
+            }
+            // PTX docs say min/max is only supported for vectorized f16/bf16, not sure why it's
+            // not supported for `f16x2` when it's supported for a vector of `f16` and a vector of
+            // `f16x2`. Don't add vectorization of 2 to prevent accidents with optimization code.
+            for vec in [4, 8] {
+                device_props.register_atomic_type_usage(
+                    Type::atomic(Type::new(FloatKind::BF16).with_vector_size(vec)),
+                    AtomicUsage::MinMax,
+                );
+                device_props.register_atomic_type_usage(
+                    Type::atomic(Type::new(FloatKind::F16).with_vector_size(vec)),
+                    AtomicUsage::MinMax,
+                );
+            }
+
+            if CUDA_VERSION > 12080 {
+                device_props.register_atomic_type_usage(
+                    Type::atomic(Type::new(ElemType::Float(FloatKind::F32)).with_vector_size(2)),
+                    AtomicUsage::LoadStore | AtomicUsage::Exchange | AtomicUsage::Add,
+                );
+                device_props.register_atomic_type_usage(
+                    Type::atomic(Type::new(ElemType::Float(FloatKind::F32)).with_vector_size(4)),
+                    AtomicUsage::LoadStore | AtomicUsage::Exchange | AtomicUsage::Add,
+                );
+            }
+        }
+
+        // The PTX ISA also gives these forms to the `sm_100f` and `sm_110f` families; only the
+        // `sm_120f` family, where they were checked, is offered them.
+        if (120..130).contains(&arch_version) {
+            device_props.features.matmul.ldmatrix_forms.extend([
+                LdMatrixForm::M8N16B4x16P64,
+                LdMatrixForm::M8N16B6x16P32,
+                LdMatrixForm::M16N16B8,
+                LdMatrixForm::M16N16B4x16P64,
+                LdMatrixForm::M16N16B6x16P32,
+            ]);
+            device_props
+                .features
+                .matmul
+                .stmatrix_forms
+                .insert(StMatrixForm::M16N8B8);
+        }
+
+        if arch_version >= 100 {
+            device_props.features.tma.insert(Tma::Im2colWide);
+            // Breaks swizzle so disable for now and fix in a PR specifically for this
+            // if CUDA_VERSION >= 12090 {
+            //     device_props.hardware.load_width = 256;
+            // }
+        }
+
+        // NOTE: FP6/FP4 is explicitly not marked as forward compatible, but is compatible within a
+        // major version. Try to keep this up to date with new arch major revisions if they also
+        // implement it.
+        if arch_major == 10 || arch_major == 11 || arch_major == 12 {
+            comp_opts.supports_features.byte_pair_conversion = true;
+            device_props
+                .register_type_usage(ElemType::Float(FloatKind::E2M1), TypeUsage::Conversion);
+            device_props.register_type_usage(
+                ElemType::Float(FloatKind::E2M1x2),
+                TypeUsage::Conversion | TypeUsage::Buffer,
+            );
+            device_props.register_type_usage(
+                ElemType::Float(FloatKind::E2M3),
+                TypeUsage::Conversion | TypeUsage::Buffer,
+            );
+            device_props.register_type_usage(
+                ElemType::Float(FloatKind::E3M2),
+                TypeUsage::Conversion | TypeUsage::Buffer,
+            );
+
+            if CUDA_VERSION >= 12080 {
+                device_props.features.tma.insert(Tma::SwizzleAtomicity);
+            }
+        } else {
+            // Before sm_100 the part converts no fp4 itself, and both compilers decode it in
+            // software: cuda_fp4.h's own path, cubecl-llvm's codec. Emulated, a packed reader
+            // decodes the word's bits as `f16` pairs rather than code by code.
+            device_props.register_type_usage(
+                ElemType::Float(FloatKind::E2M1x2),
+                TypeUsage::Conversion | TypeUsage::Buffer,
+            );
+            device_props.register_emulated_conversion(ElemType::Float(FloatKind::E2M1x2));
+        }
+
+        device_props.features.memory_reinterpret = true;
+        device_props.features.alignment = true;
+        // `__threadfence` carries a block's writes to device scope.
+        device_props.features.device_memory_scope = true;
+        device_props.features.plane.insert(Plane::Ops);
         device_props
             .features
-            .matmul
-            .stmatrix_forms
-            .insert(StMatrixForm::M16N8B8);
-    }
+            .plane
+            .insert(Plane::NonUniformControlFlow);
 
-    if arch_version >= 100 {
-        device_props.features.tma.insert(Tma::Im2colWide);
-        // Breaks swizzle so disable for now and fix in a PR specifically for this
-        // if CUDA_VERSION >= 12090 {
-        //     device_props.hardware.load_width = 256;
-        // }
-    }
+        register_wmma_features(supported_cmma_combinations, &mut device_props);
+        register_mma_features(supported_mma_combinations, &mut device_props);
+        register_scaled_mma_features(supported_scaled_mma_combinations, &mut device_props);
 
-    // NOTE: FP6/FP4 is explicitly not marked as forward compatible, but is compatible within a
-    // major version. Try to keep this up to date with new arch major revisions if they also
-    // implement it.
-    if arch_major == 10 || arch_major == 11 || arch_major == 12 {
-        comp_opts.supports_features.byte_pair_conversion = true;
-        device_props.register_type_usage(ElemType::Float(FloatKind::E2M1), TypeUsage::Conversion);
-        device_props.register_type_usage(
-            ElemType::Float(FloatKind::E2M1x2),
-            TypeUsage::Conversion | TypeUsage::Buffer,
-        );
-        device_props.register_type_usage(
-            ElemType::Float(FloatKind::E2M3),
-            TypeUsage::Conversion | TypeUsage::Buffer,
-        );
-        device_props.register_type_usage(
-            ElemType::Float(FloatKind::E3M2),
-            TypeUsage::Conversion | TypeUsage::Buffer,
-        );
-
-        if CUDA_VERSION >= 12080 {
-            device_props.features.tma.insert(Tma::SwizzleAtomicity);
+        // Which backend compiles here decides what may be advertised: the two are not at the
+        // same point, and a feature the selected one cannot honour is a kernel that fails to
+        // compile rather than a slower one.
+        let backend = CudaBackend::default();
+        if backend == CudaBackend::Llvm {
+            let sm_arch = SmArch::new(arch_version, arch.tensor_cores);
+            restrict_features(&mut device_props, GpuTarget::Nvptx { arch: sm_arch });
         }
-    } else {
-        // Before sm_100 the part converts no fp4 itself, and both compilers decode it in
-        // software: cuda_fp4.h's own path, cubecl-llvm's codec. Emulated, a packed reader
-        // decodes the word's bits as `f16` pairs rather than code by code.
-        device_props.register_type_usage(
-            ElemType::Float(FloatKind::E2M1x2),
-            TypeUsage::Conversion | TypeUsage::Buffer,
+
+        let comp_opts = CudaCompilationOptions {
+            cpp: comp_opts,
+            arch: Some(SmArch::new(arch_version, arch.tensor_cores)),
+            ptx_version: PtxVersion::for_driver(driver_version),
+        };
+        // The context is current (set above), so the stream lands on it.
+        let comm_stream = crate::compute::stream::create_cuda_stream(
+            CubeClRuntimeConfig::get().streaming.priority,
+        )
+        .expect("the communication stream should be created");
+        let transfer_stream = crate::compute::stream::create_cuda_stream(
+            CubeClRuntimeConfig::get().streaming.priority,
+        )
+        .expect("the transfer stream should be created");
+        let cuda_ctx = CudaContext::new(
+            comp_opts,
+            device_props.clone(),
+            retained,
+            arch,
+            backend,
+            comm_stream,
+            transfer_stream,
         );
-        device_props.register_emulated_conversion(ElemType::Float(FloatKind::E2M1x2));
-    }
+        let logger = Arc::new(ServerLogger::default());
+        let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
+        let (mut utilities, captures) = ServerUtilities::init(
+            cubecl_common::device::ServiceId::of::<CudaServer>(device_id),
+            "cuda",
+            device_props,
+            CudaRuntime::target_properties(),
+            logger,
+            policy,
+        );
+        utilities.device_transport = DeviceTransport::configured(|| {
+            Nccl::new(arch_version).map(|nccl| {
+                nccl.transport(utilities.properties.features.types.elem.keys().copied())
+            })
+        });
 
-    device_props.features.memory_reinterpret = true;
-    device_props.features.alignment = true;
-    // `__threadfence` carries a block's writes to device scope.
-    device_props.features.device_memory_scope = true;
-    device_props.features.plane.insert(Plane::Ops);
-    device_props
-        .features
-        .plane
-        .insert(Plane::NonUniformControlFlow);
-
-    register_wmma_features(supported_cmma_combinations, &mut device_props);
-    register_mma_features(supported_mma_combinations, &mut device_props);
-    register_scaled_mma_features(supported_scaled_mma_combinations, &mut device_props);
-
-    // Which backend compiles here decides what may be advertised: the two are not at the
-    // same point, and a feature the selected one cannot honour is a kernel that fails to
-    // compile rather than a slower one.
-    let backend = CudaBackend::default();
-    if backend == CudaBackend::Llvm {
-        let sm_arch = SmArch::new(arch_version, arch.tensor_cores);
-        restrict_features(&mut device_props, GpuTarget::Nvptx { arch: sm_arch });
-    }
-
-    let comp_opts = CudaCompilationOptions {
-        cpp: comp_opts,
-        arch: Some(SmArch::new(arch_version, arch.tensor_cores)),
-        ptx_version: PtxVersion::for_driver(driver_version),
-    };
-    // The context is current (set above), so the stream lands on it.
-    let comm_stream =
-        crate::compute::stream::create_cuda_stream(CubeClRuntimeConfig::get().streaming.priority)
-            .expect("Can create the communication stream.");
-    let transfer_stream =
-        crate::compute::stream::create_cuda_stream(CubeClRuntimeConfig::get().streaming.priority)
-            .expect("Can create the transfer stream.");
-    let cuda_ctx = CudaContext::new(
-        comp_opts,
-        device_props.clone(),
-        retained,
-        arch,
-        backend,
-        comm_stream,
-        transfer_stream,
-    );
-    let logger = Arc::new(ServerLogger::default());
-    let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
-    let (mut utilities, captures) = ServerUtilities::init(
-        service,
-        "cuda",
-        device_props,
-        CudaRuntime::target_properties(),
-        logger,
-        policy,
-    );
-    utilities.device_transport = DeviceTransport::configured(|| {
-        Nccl::new(arch_version)
-            .map(|nccl| nccl.transport(utilities.properties.features.types.elem.keys().copied()))
-    });
-
-    CudaComputeServer::new(
-        cuda_ctx,
-        mem_properties,
-        options.memory_config,
-        device_id,
-        utilities,
-        captures,
-    )
-}
-
-impl DeviceService for CudaComputeServer {
-    fn init(device_id: cubecl_common::device::DeviceId) -> Self {
-        init_compute_server(device_id, ServiceId::of::<Self>(device_id))
+        CudaComputeServer::new(
+            cuda_ctx,
+            mem_properties,
+            options.memory_config,
+            device_id,
+            utilities,
+            captures,
+        )
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {

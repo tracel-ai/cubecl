@@ -24,7 +24,7 @@ use objc2_metal::{
 /// The device is shared by every thread compiling at once: Metal's device
 /// and the pipeline states it creates are thread-safe.
 #[derive(Debug)]
-pub(crate) struct MetalArtifactCompiler {
+pub struct MetalArtifactCompiler {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     properties: DeviceProperties,
     options: cubecl_cpp::shared::CompilationOptions,

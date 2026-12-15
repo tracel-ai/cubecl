@@ -6,7 +6,7 @@ use crate::{
 use core::ffi::c_int;
 
 use cubecl_common::{
-    device::{Device, DeviceService, ServiceId},
+    device::{Device, DeviceService},
     profile::TimingMethod,
 };
 #[cfg(windows)]
@@ -63,210 +63,204 @@ pub struct RuntimeOptions {
 #[derive(Debug, Clone)]
 pub struct HipRuntime;
 
-pub(crate) fn init_compute_server(
-    device_id: cubecl_common::device::DeviceId,
-    service: ServiceId,
-) -> HipComputeServer {
-    assert!(
-        cubecl_hip_sys::is_available(),
-        "HIP runtime is unavailable; install ROCm or set ROCM_PATH/HIP_PATH"
-    );
+impl DeviceService for HipComputeServer {
+    fn init(device_id: cubecl_common::device::DeviceId) -> Self {
+        assert!(
+            cubecl_hip_sys::is_available(),
+            "HIP runtime is unavailable; install ROCm or set ROCM_PATH/HIP_PATH"
+        );
 
-    let device = AmdDevice::from_id(device_id);
-    let probe = DeviceProbe::of(device.index as i32);
+        let device = AmdDevice::from_id(device_id);
+        let probe = DeviceProbe::of(device.index as i32);
 
-    // Parsed once, here, and handed to whichever backend compiles: the target feature
-    // suffix (`xnack`, `sramecc`) is not part of the name the tables are keyed by.
-    let gfx = GfxArch::parse(&probe.arch_name);
-    let arch = gfx.family();
-    // Each device's kernels read its own target properties, handed to its utilities below.
-    // `Runtime::target_properties` is static, so it answers for whichever device came up
-    // first, for a caller holding no device.
-    let matrix_core = gfx.matrix_core();
-    let _ = AMD_MATRIX_CORE.set(matrix_core);
-    // The architecture table decides the plane size the compiler emits for, so a driver
-    // reporting a different one, or a name the table has never seen, would mean every
-    // kernel is generated for the wrong wavefront width.
-    assert_eq!(
-        Some(probe.warp_size),
-        gfx.plane_dim(),
-        "the driver reports a wavefront of {} for {:?} (reported as {:?}), but the \
+        // Parsed once, here, and handed to whichever backend compiles: the target feature
+        // suffix (`xnack`, `sramecc`) is not part of the name the tables are keyed by.
+        let gfx = GfxArch::parse(&probe.arch_name);
+        let arch = gfx.family();
+        // Each device's kernels read its own target properties, handed to its utilities below.
+        // `Runtime::target_properties` is static, so it answers for whichever device came up
+        // first, for a caller holding no device.
+        let matrix_core = gfx.matrix_core();
+        let _ = AMD_MATRIX_CORE.set(matrix_core);
+        // The architecture table decides the plane size the compiler emits for, so a driver
+        // reporting a different one, or a name the table has never seen, would mean every
+        // kernel is generated for the wrong wavefront width.
+        assert_eq!(
+            Some(probe.warp_size),
+            gfx.plane_dim(),
+            "the driver reports a wavefront of {} for {:?} (reported as {:?}), but the \
              architecture table generates code for {:?}",
-        probe.warp_size,
-        gfx.name(),
-        probe.arch_name,
-        gfx.plane_dim(),
-    );
+            probe.warp_size,
+            gfx.name(),
+            probe.arch_name,
+            gfx.plane_dim(),
+        );
 
-    // SAFETY: Calling HIP FFI to set the active device and configure spin-wait scheduling
-    // for the current thread. The device index has been validated above by a successful
-    // `hipGetDevicePropertiesR0600` call.
-    unsafe {
-        let status = cubecl_hip_sys::hipSetDevice(device.index as cubecl_hip_sys::hipDevice_t);
-        hipSetDeviceFlags(hipDeviceScheduleSpin);
-        checked("hipSetDevice", status)
-            .expect("the current thread needs its device set before anything is issued");
-    }
+        // SAFETY: Calling HIP FFI to set the active device and configure spin-wait scheduling
+        // for the current thread. The device index has been validated above by a successful
+        // `hipGetDevicePropertiesR0600` call.
+        unsafe {
+            let status = cubecl_hip_sys::hipSetDevice(device.index as cubecl_hip_sys::hipDevice_t);
+            hipSetDeviceFlags(hipDeviceScheduleSpin);
+            checked("hipSetDevice", status)
+                .expect("the current thread should have its device set before anything is issued");
+        }
 
-    // SAFETY: Calling HIP FFI to query device memory info. `free` and `total` are valid
-    // stack variables borrowed mutably; HIP writes the values through them on success
-    // (asserted below).
-    let max_memory = unsafe {
-        let mut free: usize = 0;
-        let mut total: usize = 0;
-        let status = cubecl_hip_sys::hipMemGetInfo(&mut free, &mut total);
-        checked("hipMemGetInfo", status)
-            .expect("the memory pools are sized against the device's capacity");
-        total
-    };
-    let mem_properties =
+        // SAFETY: Calling HIP FFI to query device memory info. `free` and `total` are valid
+        // stack variables borrowed mutably; HIP writes the values through them on success
+        // (asserted below).
+        let max_memory = unsafe {
+            let mut free: usize = 0;
+            let mut total: usize = 0;
+            let status = cubecl_hip_sys::hipMemGetInfo(&mut free, &mut total);
+            checked("hipMemGetInfo", status)
+                .expect("the device should report its memory, which sizes the pools");
+            total
+        };
+        let mem_properties =
             // Pages are a quarter of the device by policy; `hipMalloc` itself
             // serves a single buffer up to the whole device.
             MemoryDeviceProperties::new(max_memory as u64 / 4, probe.alignment as u64)
                 .with_max_memory(max_memory as u64)
                 .with_max_allocation_size(max_memory as u64);
 
-    let supported_wmma_combinations = HipCmmaCompiler::RocWmma.supported_cmma_combinations(&arch);
-    let supported_mma_combinations = hip::supported_mma_combinations(&arch);
-    let supported_scaled_mma_combinations = hip::supported_scaled_mma_combinations(&arch);
+        let supported_wmma_combinations =
+            HipCmmaCompiler::RocWmma.supported_cmma_combinations(&arch);
+        let supported_mma_combinations = hip::supported_mma_combinations(&arch);
+        let supported_scaled_mma_combinations = hip::supported_scaled_mma_combinations(&arch);
 
-    let topology = HardwareProperties {
-        load_width: 128,
-        vector_register_count: None,
-        max_unit_register_count: Some(256),
-        plane_size_min: probe.warp_size,
-        plane_size_max: probe.warp_size,
-        max_bindings: crate::device::AMD_MAX_BINDINGS,
-        max_shared_memory_size: probe.max_shared_memory,
-        max_cube_count: probe.max_cube_count,
-        max_units_per_cube: probe.max_units_per_cube,
-        max_cube_dim: probe.max_cube_dim,
-        // Consumers that size a grid against the machine need this: without
-        // it cubek's matmul selectors fall back to `CubeCountStrategy::FromProblem`
-        // and the cube count bears no relation to the device it runs on.
-        num_streaming_multiprocessors: probe.num_sms,
-        num_tensor_cores: None,
-        min_tensor_cores_dim: if supported_wmma_combinations.is_empty() {
-            None
-        } else {
-            Some(16)
-        },
-        num_cpu_cores: None,
-        num_cpu_physical_cores: None,
-        last_level_cache_size: None,
-        max_vector_size: VectorSize::MAX,
-        cube_mma_reserved_shared_memory: 0,
-    };
-
-    // The full `gcnArchName`, target-feature suffix included: HIP RTC
-    // compiles for it as its `--offload-arch`, so the code object it emits
-    // carries this exact string and a loader rejects it on a device that
-    // differs by so much as `xnack`. Built once here and handed to both the
-    // identity and the compilation cache, so the two can never disagree
-    // about what a kernel was built for.
-    let fingerprint = format!("hip-kernel_{}", probe.arch_name);
-
-    let mut device_props = DeviceProperties::new(
-        Default::default(),
-        mem_properties.clone(),
-        topology,
-        TimingMethod::Device,
-        DeviceIdentity {
-            name: probe.name.clone(),
-            fingerprint: fingerprint.clone(),
-            physical: Some(probe.physical.clone()),
-        },
-    );
-    register_supported_types(&mut device_props);
-    // No currently supported AMD architecture (up to RDNA4 gfx120x and CDNA3 gfx94x) has
-    // hardware `f32 -> bf16` (`v_cvt_pk_bf16_f32`); both LLVM and HIP C++ lower it in software.
-    // Revisit once `gfx950` / `gfx1250` are added to `AMDArchitecture`.
-    device_props.register_emulated_conversion(cubecl_core::ir::ElemType::Float(
-        cubecl_core::ir::FloatKind::BF16,
-    ));
-    // No AMD part converts fp4 itself; cubecl-llvm decodes it in software. Emulated, a packed
-    // reader decodes the word's bits as `f16` pairs rather than code by code.
-    #[cfg(not(feature = "cpp"))]
-    {
-        use cubecl_core::ir::{ElemType, FloatKind, features::TypeUsage};
-        device_props.register_type_usage(
-            ElemType::Float(FloatKind::E2M1x2),
-            TypeUsage::Conversion | TypeUsage::Buffer,
-        );
-        device_props.register_emulated_conversion(ElemType::Float(FloatKind::E2M1x2));
-    }
-
-    // TODO look into unsafeAtomicAdd (https://github.com/ROCm/HIP/issues/3573120)
-    // device_props.register_feature(Feature::Type(Elem::AtomicFloat(FloatKind::F16)));
-    // device_props.register_feature(Feature::Type(Elem::AtomicFloat(FloatKind::BF16)));
-
-    device_props.features.memory_reinterpret = true;
-    device_props.features.alignment = true;
-    // `__threadfence` carries a block's writes to device scope.
-    device_props.features.device_memory_scope = true;
-    device_props.features.plane.insert(Plane::Ops);
-    device_props
-        .features
-        .plane
-        .insert(Plane::NonUniformControlFlow);
-    device_props.features.host_memory_import = probe.host_memory_import;
-
-    register_wmma_features(supported_wmma_combinations, &mut device_props);
-    register_mma_features(supported_mma_combinations, &mut device_props);
-    register_scaled_mma_features(supported_scaled_mma_combinations, &mut device_props);
-
-    // Which backend compiles here decides what may be advertised: a feature the selected
-    // one cannot honour is a kernel that fails to compile rather than a slower one.
-    let backend = HipBackend::default();
-    if backend == HipBackend::Llvm {
-        let matrix = gfx.matrix_core();
-        restrict_features(&mut device_props, GpuTarget::AmdGpu { matrix });
-    }
-
-    let comp_opts = HipCompilationOptions {
-        cpp: CompilationOptions {
-            warp_size: arch.warp_size() as usize,
-            supports_features: CppSupportedFeatures {
-                fast_math: true,
-                ..Default::default()
+        let topology = HardwareProperties {
+            load_width: 128,
+            vector_register_count: None,
+            max_unit_register_count: Some(256),
+            plane_size_min: probe.warp_size,
+            plane_size_max: probe.warp_size,
+            max_bindings: crate::device::AMD_MAX_BINDINGS,
+            max_shared_memory_size: probe.max_shared_memory,
+            max_cube_count: probe.max_cube_count,
+            max_units_per_cube: probe.max_units_per_cube,
+            max_cube_dim: probe.max_cube_dim,
+            // Consumers that size a grid against the machine need this: without
+            // it cubek's matmul selectors fall back to `CubeCountStrategy::FromProblem`
+            // and the cube count bears no relation to the device it runs on.
+            num_streaming_multiprocessors: probe.num_sms,
+            num_tensor_cores: None,
+            min_tensor_cores_dim: if supported_wmma_combinations.is_empty() {
+                None
+            } else {
+                Some(16)
             },
-            amd_wmma: gfx.wmma(),
-        },
-        arch: Some(gfx),
-        target: probe.arch_name.clone(),
-    };
-    let hip_ctx = HipContext::new(comp_opts, device_props.clone(), fingerprint, backend);
-    let logger = Arc::new(ServerLogger::default());
-    let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
-    let (mut utilities, captures) = ServerUtilities::init(
-        service,
-        "hip",
-        device_props,
-        target_properties_for(matrix_core, backend),
-        logger,
-        policy,
-    );
-    // Loading RCCL takes most of a second, and a lone device has no peer to use it with.
-    if HipRuntime::enumerate_devices(0).len() > 1 {
-        utilities.device_transport = DeviceTransport::configured(|| {
-            communication::transport(utilities.properties.features.types.elem.keys().copied())
-        });
-    }
-    let options = RuntimeOptions::default();
+            num_cpu_cores: None,
+            num_cpu_physical_cores: None,
+            last_level_cache_size: None,
+            max_vector_size: VectorSize::MAX,
+            cube_mma_reserved_shared_memory: 0,
+        };
 
-    HipComputeServer::new(
-        hip_ctx,
-        mem_properties,
-        options.memory_config,
-        probe.integrated,
-        utilities,
-        captures,
-    )
-}
+        // The full `gcnArchName`, target-feature suffix included: HIP RTC
+        // compiles for it as its `--offload-arch`, so the code object it emits
+        // carries this exact string and a loader rejects it on a device that
+        // differs by so much as `xnack`. Built once here and handed to both the
+        // identity and the compilation cache, so the two can never disagree
+        // about what a kernel was built for.
+        let fingerprint = format!("hip-kernel_{}", probe.arch_name);
 
-impl DeviceService for HipComputeServer {
-    fn init(device_id: cubecl_common::device::DeviceId) -> Self {
-        init_compute_server(device_id, ServiceId::of::<Self>(device_id))
+        let mut device_props = DeviceProperties::new(
+            Default::default(),
+            mem_properties.clone(),
+            topology,
+            TimingMethod::Device,
+            DeviceIdentity {
+                name: probe.name.clone(),
+                fingerprint: fingerprint.clone(),
+                physical: Some(probe.physical.clone()),
+            },
+        );
+        register_supported_types(&mut device_props);
+        // No currently supported AMD architecture (up to RDNA4 gfx120x and CDNA3 gfx94x) has
+        // hardware `f32 -> bf16` (`v_cvt_pk_bf16_f32`); both LLVM and HIP C++ lower it in software.
+        // Revisit once `gfx950` / `gfx1250` are added to `AMDArchitecture`.
+        device_props.register_emulated_conversion(cubecl_core::ir::ElemType::Float(
+            cubecl_core::ir::FloatKind::BF16,
+        ));
+        // No AMD part converts fp4 itself; cubecl-llvm decodes it in software. Emulated, a packed
+        // reader decodes the word's bits as `f16` pairs rather than code by code.
+        #[cfg(not(feature = "cpp"))]
+        {
+            use cubecl_core::ir::{ElemType, FloatKind, features::TypeUsage};
+            device_props.register_type_usage(
+                ElemType::Float(FloatKind::E2M1x2),
+                TypeUsage::Conversion | TypeUsage::Buffer,
+            );
+            device_props.register_emulated_conversion(ElemType::Float(FloatKind::E2M1x2));
+        }
+
+        // TODO look into unsafeAtomicAdd (https://github.com/ROCm/HIP/issues/3573120)
+        // device_props.register_feature(Feature::Type(Elem::AtomicFloat(FloatKind::F16)));
+        // device_props.register_feature(Feature::Type(Elem::AtomicFloat(FloatKind::BF16)));
+
+        device_props.features.memory_reinterpret = true;
+        device_props.features.alignment = true;
+        // `__threadfence` carries a block's writes to device scope.
+        device_props.features.device_memory_scope = true;
+        device_props.features.plane.insert(Plane::Ops);
+        device_props
+            .features
+            .plane
+            .insert(Plane::NonUniformControlFlow);
+        device_props.features.host_memory_import = probe.host_memory_import;
+
+        register_wmma_features(supported_wmma_combinations, &mut device_props);
+        register_mma_features(supported_mma_combinations, &mut device_props);
+        register_scaled_mma_features(supported_scaled_mma_combinations, &mut device_props);
+
+        // Which backend compiles here decides what may be advertised: a feature the selected
+        // one cannot honour is a kernel that fails to compile rather than a slower one.
+        let backend = HipBackend::default();
+        if backend == HipBackend::Llvm {
+            let matrix = gfx.matrix_core();
+            restrict_features(&mut device_props, GpuTarget::AmdGpu { matrix });
+        }
+
+        let comp_opts = HipCompilationOptions {
+            cpp: CompilationOptions {
+                warp_size: arch.warp_size() as usize,
+                supports_features: CppSupportedFeatures {
+                    fast_math: true,
+                    ..Default::default()
+                },
+                amd_wmma: gfx.wmma(),
+            },
+            arch: Some(gfx),
+            target: probe.arch_name.clone(),
+        };
+        let hip_ctx = HipContext::new(comp_opts, device_props.clone(), fingerprint, backend);
+        let logger = Arc::new(ServerLogger::default());
+        let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
+        let (mut utilities, captures) = ServerUtilities::init(
+            cubecl_common::device::ServiceId::of::<HipServer>(device_id),
+            "hip",
+            device_props,
+            target_properties_for(matrix_core, backend),
+            logger,
+            policy,
+        );
+        // Loading RCCL takes most of a second, and a lone device has no peer to use it with.
+        if HipRuntime::enumerate_devices(0).len() > 1 {
+            utilities.device_transport = DeviceTransport::configured(|| {
+                communication::transport(utilities.properties.features.types.elem.keys().copied())
+            });
+        }
+        let options = RuntimeOptions::default();
+
+        HipComputeServer::new(
+            hip_ctx,
+            mem_properties,
+            options.memory_config,
+            probe.integrated,
+            utilities,
+            captures,
+        )
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {

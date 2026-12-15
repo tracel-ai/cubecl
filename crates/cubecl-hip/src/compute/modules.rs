@@ -15,7 +15,7 @@ use std::sync::Arc;
 /// Loads HIP modules for one device, from the compilation store when it holds
 /// the kernel and from [`HipArtifactCompiler`] when it does not.
 #[derive(Debug)]
-pub(crate) struct HipModules {
+pub struct HipModules {
     compiler: HipArtifactCompiler,
     /// Code objects kept by kernel and by C++ source, so a kernel expanding
     /// to text already compiled skips HIP RTC. The LLVM backend emits a code
