@@ -2,7 +2,7 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::command::CopyLayout;
 use cubecl_server::server::IoError;
 use cubecl_server::storage::{
-    HostRange, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
+    HostImport, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -149,7 +149,13 @@ impl StorageAllocator for MetalStorage {
         ))
     }
 
-    fn import_host_memory(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
+    fn import_host_memory(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
+        let HostImport::Range(host) = host else {
+            return Err(IoError::HostMemoryRefused {
+                reason: "a Metal device imports no atomic range".into(),
+                backtrace: BackTrace::capture(),
+            });
+        };
         let memory = host.memory().clone();
         let start = memory.as_ptr().wrapping_add(host.offset() as usize);
         let length = host.len() as usize;
