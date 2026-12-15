@@ -102,6 +102,10 @@ impl InserterHandle {
         Self::Owned(Box::new(UnsafeCell::new(inserter)))
     }
 
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
+    }
+
     #[allow(clippy::mut_from_ref)]
     pub fn borrow_mut(&self) -> &mut dyn Inserter {
         match self {
@@ -613,8 +617,10 @@ impl Scope {
     /// Register an [`Instruction`] into the scope.
     pub fn register(&self, op: &dyn Op) {
         let ctx = self.ctx();
+        let is_owned = self.inserter.is_owned();
         let inserter = self.inserter();
-        if let OpInsertionPoint::AtBlockStart(block) = inserter.get_insertion_point()
+        if is_owned
+            && let OpInsertionPoint::AtBlockStart(block) = inserter.get_insertion_point()
             && let Some(flag_op) = ctx
                 .try_aux_ty::<GlobalState>()
                 .and_then(|state| state.last_control_flag.get(&block).copied())
@@ -1164,6 +1170,7 @@ impl Scope {
             self.inserter().set_insertion_point_to_block_end(entry);
             self.register(&ReturnOp::new(self.ctx_mut()));
         }
+        self.state_mut().last_control_flag.clear();
         match self.ctx {
             CtxHandle::Rc(ctx) => Some(Rc::into_inner(ctx)?.into_inner()),
             CtxHandle::Ref(_) => None,
@@ -1296,5 +1303,46 @@ mod tests {
         drop(scope);
 
         assert_eq!(alloc::rc::Rc::strong_count(&value), 1);
+    }
+
+    #[test]
+    fn rewrite_scope_at_block_start_ignores_erased_and_live_control_flags() {
+        use pliron::irbuild::{listener::DummyListener, rewriter::IRRewriter};
+
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let entry = scope.state().entry_func.get_entry_block(scope.ctx());
+        let _flag = scope
+            .terminate_flag()
+            .expect("root scope should have terminate flag");
+        let flag_op = entry
+            .deref(scope.ctx())
+            .get_head()
+            .expect("terminate flag should be inserted at entry start");
+
+        // Before `into_context`, a rewrite scope parked at `AtBlockStart` inserts before the flag.
+        {
+            let mut rewriter = IRRewriter::<DummyListener>::default();
+            rewriter.set_insertion_point_to_block_start(entry);
+            let rewrite_scope = Scope::from_context_and_inserter(scope.ctx_mut(), &mut rewriter);
+            let _val = rewrite_scope.const_bool(false);
+        }
+        assert_ne!(
+            entry.deref(scope.ctx()).get_head(),
+            Some(flag_op),
+            "rewrite scope should insert at block start rather than after expansion control flags"
+        );
+
+        // After `into_context` and erasing the flag (as mem2reg/DCE do), inserting at block start
+        // must not dereference a stale `last_control_flag` pointer.
+        let mut ctx = scope
+            .into_context()
+            .expect("root scope should convert into context");
+        Operation::erase(flag_op, &mut ctx);
+        let mut rewriter = IRRewriter::<DummyListener>::default();
+        rewriter.set_insertion_point_to_block_start(entry);
+        let rewrite_scope = Scope::from_context_and_inserter(&mut ctx, &mut rewriter);
+        let _val = rewrite_scope.const_bool(true);
     }
 }
