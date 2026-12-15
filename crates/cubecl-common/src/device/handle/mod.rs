@@ -182,8 +182,8 @@ impl<S: ?Sized + 'static, I: DeviceHandleSpec> DeviceHandle<S, I> {
     /// exit. Queued tasks run before the threads stop. Live handles keep their
     /// runner alive, so all handles for the device should be dropped first.
     ///
-    /// Only meaningful for handle implementations with background threads; a
-    /// no-op otherwise.
+    /// Releases cached device values before waiting for the runners. Transports
+    /// without background threads only release the cached values.
     ///
     /// # Scope
     ///
@@ -197,7 +197,7 @@ impl<S: ?Sized + 'static, I: DeviceHandleSpec> DeviceHandle<S, I> {
     /// device from one runtime can therefore tear down another runtime's services
     /// on the colliding id, and block while that runtime's handles are still live.
     pub fn shutdown(device_id: DeviceId) {
-        I::shutdown(device_id)
+        super::cache::during_shutdown(device_id, || I::shutdown(device_id))
     }
 }
 

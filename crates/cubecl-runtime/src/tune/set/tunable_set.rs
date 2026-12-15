@@ -2,7 +2,8 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use cubecl_common::hash::StableHash;
+use cubecl_common::{device::DeviceId, hash::StableHash};
+use cubecl_environment::sync::Once;
 
 use crate::tune::hook::clone_input_generator::CloneInputGenerator;
 use crate::tune::hook::hook_binder::HookBinder;
@@ -27,6 +28,8 @@ use crate::tune::{
 ///   [checksum](Self::compute_checksum) alone, so a kernel changed behind an unchanged name keeps
 ///   the tunes made before the change.
 pub struct TunableSet<K: AutotuneKey, F: TuneInputs, Output: 'static, Id = ()> {
+    /// Set by the first execute of a cached set, regardless of the caller's tuner key type.
+    pub(crate) cache_device: Option<Arc<Once<DeviceId>>>,
     candidates: CandidateOrderer<K, F, Output, Id>,
     /// The hash of the candidates' names, kept in step with them: every launch looks its tuner up
     /// by it.
@@ -43,6 +46,7 @@ impl<K: AutotuneKey, F: TuneInputs, Output: 'static, Id> TunableSet<K, F, Output
     /// reference inputs.
     pub fn new(key_gen: impl KeyGenerator<K, F>, input_gen: impl InputGenerator<K, F>) -> Self {
         Self {
+            cache_device: None,
             candidates: CandidateOrderer::new(),
             checksum: names_hash::<K, F, Output, Id>(&[]),
             input_gen: Arc::new(input_gen),

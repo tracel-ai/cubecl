@@ -41,7 +41,11 @@ impl<AK: AutotuneKey, ID: Hash + Eq + Clone> TuneExecutor<AK, ID> {
         if let Some(set) = self.sets.read().cached(&key) {
             return set;
         }
-        self.sets.write().initialize(key, init_set)
+        self.sets.write().initialize(key, |device| {
+            let mut set = init_set();
+            set.cache_device = Some(device);
+            set
+        })
     }
 
     /// [`LocalTuner::winner_identity`](crate::tune::LocalTuner::winner_identity).
@@ -89,6 +93,9 @@ impl<AK: AutotuneKey, ID: Hash + Eq + Clone> TuneExecutor<AK, ID> {
         Out: AutotuneOutput,
         Id: Send + Sync,
     {
+        if let Some(device) = &operations.cache_device {
+            device.call_once(|| client.service_id().device);
+        }
         let key = operations.generate_key(&inputs);
         let tuner = self.tuners.lock().open(id, self.name, client, &operations);
 
