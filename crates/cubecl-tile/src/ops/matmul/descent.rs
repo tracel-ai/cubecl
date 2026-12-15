@@ -6,7 +6,7 @@ use cubecl::prelude::*;
 
 use super::base::plane_tile_mma;
 use super::leaf::{Side, deep_load, memory};
-use crate::ops::matmul::instruction::Instruction;
+use crate::ops::matmul::instruction::{FragmentSource, Instruction};
 use crate::space::base::Space;
 use crate::space::partition::level::Level;
 use crate::space::region::Region;
@@ -146,12 +146,17 @@ fn walks_contraction(level: &Level, acc: &Placement, operands: &Space) -> bool {
 fn fragment_loads_deep(
     #[comptime] fragment: Instruction,
     #[comptime] element: ElemType,
+    #[comptime] lhs: FragmentSource,
 ) -> comptime_type!(bool) {
     let target = comptime::target_properties().comptime();
     comptime!(match fragment {
         Instruction::Cmma => false,
         Instruction::Mma { .. } => {
-            LaneMap::try_from(&target).is_ok() && element.size_bits() == 16
+            // A held score keeps its accumulator layout. Only a load can rearrange
+            // the contraction into lane runs spanning several instructions.
+            !matches!(lhs, FragmentSource::Fragments { .. })
+                && LaneMap::try_from(&target).is_ok()
+                && element.size_bits() == 16
         }
         Instruction::Registers { .. } | Instruction::Wgmma => true,
     })
@@ -195,7 +200,7 @@ impl Descent {
         let rhs_source = rhs.fragment_source();
         let raw = lhs.element();
         let element = comptime!(lhs_source.element(rhs_source).unwrap_or(raw));
-        let loads_deep = fragment_loads_deep(fragment, element);
+        let loads_deep = fragment_loads_deep(fragment, element, lhs_source);
         comptime!(Descent::of(
             grid,
             fragment,

@@ -313,6 +313,7 @@ fn register_plane_attention<E: Float>(
     #[comptime] unbiased: bool,
     #[comptime] probability_scale_exponent: u32,
     #[comptime] held: bool,
+    #[comptime] single_value: bool,
     #[comptime] sunk: bool,
     #[define(E)] _dtype: ElemType,
 ) {
@@ -332,6 +333,15 @@ fn register_plane_attention<E: Float>(
     // What an unbiased case's blocks are taken in with: no bias.
     let none =
         Procedural::zero::<f32>(comptime!(space.space().subspace(&[Q, S]))).tile_in::<f32>(&space);
+    // The innermost walk splits a run into score cells. The value instruction
+    // reads the entire run, including all four cells of an FP8 operand.
+    let value_out = out.with_levels(
+        0usize,
+        comptime!({
+            let levels = space.levels();
+            levels[..levels.len() - 1].to_vec()
+        }),
+    );
     for cube in space {
         let mut out_cube = out.at(&cube).planes_output::<f32>(&cube);
         for plane in cube {
@@ -366,7 +376,7 @@ fn register_plane_attention<E: Float>(
             };
             // The value's sum is opened against what it contracts: the score's own fragments,
             // whose instruction it keeps.
-            let acc = out
+            let acc = value_out
                 .at(&plane)
                 .accumulator::<f32>(&logits, &v_p, Semiring::SumProd);
             let mut softmax = OnlineSoftmax::<f32>::along(&logits, S)
@@ -394,9 +404,14 @@ fn register_plane_attention<E: Float>(
                     };
                     let p = logits.cast::<E>();
                     acc.along(V).mul(&correction);
-                    for fragment in stage.walk().routed(D, 0).unrolled() {
-                        let mut cell = acc.at(&fragment);
-                        cell.mma(&p.at(&fragment), &v_s.at(&fragment));
+                    if single_value {
+                        let mut cell = acc.at(stage);
+                        cell.mma(&p, &v_s);
+                    } else {
+                        for fragment in stage.walk().routed(D, 0).unrolled() {
+                            let mut cell = acc.at(&fragment);
+                            cell.mma(&p.at(&fragment), &v_s.at(&fragment));
+                        }
                     }
                 });
             });
@@ -1033,10 +1048,12 @@ fn run_registers_at(e_ty: ElemType, case: Case, ending: Ending, run: usize) {
         )
         .is_some_and(|pick| matches!(pick.instruction, Instruction::Mma { .. }))
     };
-    let Some(n) = [8u32, 16]
-        .into_iter()
-        .find(|&n| offered(n, depth as u32) && offered(n, n * run as u32) && kept_in_mma(n))
-    else {
+    let Some(n) = [8u32, 16].into_iter().find(|&n| {
+        n as usize <= case.value
+            && offered(n, depth as u32)
+            && offered(n, n * run as u32)
+            && kept_in_mma(n)
+    }) else {
         ValidationResult::Skipped(format!(
             "no m16n8 or m16n16 {e_ty:?} instructions summing in f32, {depth} deep for a score \
              kept in the manual mma and a run of {run} leaves deep for the value"
@@ -1142,6 +1159,7 @@ fn run_registers_at(e_ty: ElemType, case: Case, ending: Ending, run: usize) {
         case.unbiased(),
         case.probability_scale_exponent,
         case.held,
+        rows == 1 && value == n,
         case.sink.sunk(),
         e_ty,
     );
@@ -2343,4 +2361,20 @@ fn a_plane_stating_its_tile_holds_a_score_the_tile_cuts() {
         causal: true,
         ..case
     });
+}
+
+/// One output fragment reads a block of 64 scores in runs of two m16n8 accumulators.
+#[test]
+fn single_value_fragment_steps_over_held_scores() {
+    run_registers::<half::f16>(
+        Case {
+            rows: 1,
+            block: 8,
+            value: 8,
+            held: true,
+            ..REGISTER_PREFILL
+        },
+        Ending::Normalized,
+        2,
+    );
 }
