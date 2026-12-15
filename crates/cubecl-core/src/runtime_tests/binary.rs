@@ -654,16 +654,49 @@ pub fn test_powi_constants<R: Runtime, F: Float + num_traits::Float + CubeElemen
     }
 }
 
+/// Reads matching `lhs` and `rhs` slices and writes their truncating `remainder` and
+/// floor `modulo` to equally sized output slices.
 #[cube(launch_unchecked)]
-fn remainder_kernel<I: Numeric, N: Size>(
-    lhs: &[Vector<I, N>],
-    rhs: &[Vector<I, N>],
-    remainder: &mut [Vector<I, N>],
-    modulo: &mut [Vector<I, N>],
+fn remainder_kernel<T: Numeric, N: Size>(
+    lhs: &[Vector<T, N>],
+    rhs: &[Vector<T, N>],
+    remainder: &mut [Vector<T, N>],
+    modulo: &mut [Vector<T, N>],
 ) {
     if ABSOLUTE_POS < lhs.len() {
         remainder[ABSOLUTE_POS] = lhs[ABSOLUTE_POS] % rhs[ABSOLUTE_POS];
         modulo[ABSOLUTE_POS] = Vector::mod_floor(lhs[ABSOLUTE_POS], rhs[ABSOLUTE_POS]);
+    }
+}
+
+fn check_remainders<T: Numeric + CubeElement + Display, const K: usize>(
+    client: &Client,
+    cases: [(T, T, T, T); K],
+) {
+    use cubecl_ir::features::TypeUsage;
+    let uses = T::supported_uses(client);
+    if !uses.contains(TypeUsage::Arithmetic) || !uses.contains(TypeUsage::Buffer) {
+        return;
+    }
+    for vector_size in [1, 4] {
+        let [lhs, rhs] = [cases.map(|c| c.0), cases.map(|c| c.1)]
+            .map(|values| client.create_from_slice(T::as_bytes(&values)));
+        let remainder = client.empty(K * size_of::<T>());
+        let modulo = client.empty(K * size_of::<T>());
+        unsafe {
+            remainder_kernel::launch_unchecked::<T>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(32),
+                vector_size,
+                BufferArg::from_raw_parts(lhs, K),
+                BufferArg::from_raw_parts(rhs, K),
+                BufferArg::from_raw_parts(remainder.clone(), K),
+                BufferArg::from_raw_parts(modulo.clone(), K),
+            );
+        }
+        assert_equals_exact(client, remainder, &cases.map(|c| c.2));
+        assert_equals_exact(client, modulo, &cases.map(|c| c.3));
     }
 }
 
@@ -678,51 +711,43 @@ pub fn test_float_remainder<R: Runtime>(client: Client) {
         (7.0, -3.0),
         (-7.0, -3.0),
         (-1e-20, 1.0),
-        (7.0, 7.0),
+        (-f32::from_bits(1), 1.0),
         (7.0f32.next_down(), 7.0),
         (7.0f32.next_up(), 7.0),
         (f32::MAX, 7.0),
     ];
-    let expected = cases.map(|(x, y)| x % y);
-    let floor = cases.map(|(x, y)| {
-        let r = x % y;
-        if r != 0.0 && r.is_sign_negative() != y.is_sign_negative() {
-            r + y
-        } else {
-            r
-        }
-    });
-    for vector_size in [1, 4] {
-        let [lhs, rhs] = [cases.map(|c| c.0), cases.map(|c| c.1)]
-            .map(|values| client.create_from_slice(f32::as_bytes(&values)));
-        let remainder = client.empty(core::mem::size_of_val(&expected));
-        let modulo = client.empty(core::mem::size_of_val(&expected));
-        unsafe {
-            remainder_kernel::launch_unchecked::<f32>(
-                &client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(32),
-                vector_size,
-                BufferArg::from_raw_parts(lhs, cases.len()),
-                BufferArg::from_raw_parts(rhs, cases.len()),
-                BufferArg::from_raw_parts(remainder.clone(), cases.len()),
-                BufferArg::from_raw_parts(modulo.clone(), cases.len()),
-            );
-        }
-        assert_equals_exact(&client, remainder, &expected);
-        assert_equals_exact(&client, modulo, &floor);
-    }
+    check_remainders(
+        &client,
+        cases.map(|(x, y)| {
+            let floor = if y > 0.0 {
+                x.rem_euclid(y)
+            } else {
+                -(-x).rem_euclid(-y)
+            };
+            (x, y, x % y, floor)
+        }),
+    );
+    // flex32 shares f32's width but must not enter its LLVM polyfill.
+    check_remainders::<flex32, _>(
+        &client,
+        [
+            (7.0, 2.0, 1.0, 1.0),
+            (-7.0, 2.0, -1.0, 1.0),
+            (7.0, -2.0, 1.0, -1.0),
+            (-7.0, -2.0, -1.0, -1.0),
+        ]
+        .map(|(x, y, r, m)| (x.into(), y.into(), r.into(), m.into())),
+    );
 }
 
 /// Signed remainder and floor modulo retain integer precision and their distinct sign rules.
 pub fn test_signed_remainder<R: Runtime>(client: Client) {
     macro_rules! check {
         ($ty:ty) => {{
-            use cubecl_ir::features::TypeUsage;
-            let uses = <$ty>::supported_uses(&client);
-            if uses.contains(TypeUsage::Arithmetic) && uses.contains(TypeUsage::Buffer) {
-                // MIN / -1 and division by zero have no portable result.
-                let cases: [($ty, $ty, $ty, $ty); 8] = [
+            // MIN / -1 and division by zero have no portable result.
+            check_remainders::<$ty, _>(
+                &client,
+                [
                     (-7, 3, -1, 2),
                     (7, -3, 1, -2),
                     (-7, -3, -1, -1),
@@ -731,28 +756,8 @@ pub fn test_signed_remainder<R: Runtime>(client: Client) {
                     (<$ty>::MIN, 3, -2, 1),
                     (<$ty>::MAX - 1, <$ty>::MAX, <$ty>::MAX - 1, <$ty>::MAX - 1),
                     (<$ty>::MIN + 1, -1, 0, 0),
-                ];
-                for vector_size in [1, 4] {
-                    let [lhs, rhs] = [cases.map(|c| c.0), cases.map(|c| c.1)]
-                        .map(|values| client.create_from_slice(<$ty>::as_bytes(&values)));
-                    let remainder = client.empty(cases.len() * core::mem::size_of::<$ty>());
-                    let modulo = client.empty(cases.len() * core::mem::size_of::<$ty>());
-                    unsafe {
-                        remainder_kernel::launch_unchecked::<$ty>(
-                            &client,
-                            CubeCount::Static(1, 1, 1),
-                            CubeDim::new_1d(32),
-                            vector_size,
-                            BufferArg::from_raw_parts(lhs, cases.len()),
-                            BufferArg::from_raw_parts(rhs, cases.len()),
-                            BufferArg::from_raw_parts(remainder.clone(), cases.len()),
-                            BufferArg::from_raw_parts(modulo.clone(), cases.len()),
-                        );
-                    }
-                    assert_equals_exact::<$ty>(&client, remainder, &cases.map(|c| c.2));
-                    assert_equals_exact::<$ty>(&client, modulo, &cases.map(|c| c.3));
-                }
-            }
+                ],
+            );
         }};
     }
     check!(i32);

@@ -16,8 +16,8 @@ use cubecl_core::{
     },
     prelude::{
         polyfills::{
-            cbrt, erf, expand_byte_permute_polyfill, expand_dp4a_polyfill, expand_float_mod_floor,
-            expand_himul_sim, expand_s_himul_64, expand_u_himul_64, expm1, f32_remainder,
+            cbrt, erf, expand_byte_permute_polyfill, expand_dp4a_polyfill, expand_himul_sim,
+            expand_s_himul_64, expand_u_himul_64, expm1, f32_remainder, float_mod_floor,
             inverse_cbrt, log1p, powi_int, recip, to_degrees, to_radians,
         },
         *,
@@ -143,19 +143,7 @@ fn is_gpu_f32(input: Value, ctx: &Context) -> bool {
 }
 
 lower_binary_math_arith!(FRemOp => f32_remainder, is_gpu_f32);
-
-#[op_interface_impl]
-impl LowerOp for FModFloorOp {
-    fn lower(&self, scope: &Scope) -> Vec<Value> {
-        let ctx = scope.ctx();
-        vec![expand_float_mod_floor(
-            scope,
-            self.lhs(ctx),
-            self.rhs(ctx),
-            ctx.target() == LlvmTarget::Cpu,
-        )]
-    }
-}
+lower_binary_math_arith!(FModFloorOp => float_mod_floor);
 
 #[cube]
 fn s_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Vector<I, N> {

@@ -1,7 +1,7 @@
 use alloc::vec;
 use core::f64::consts::PI;
 
-use cubecl_ir::{Type, cube_op, interfaces::TypedExt, prelude::*};
+use cubecl_ir::{FloatKind, Type, cube_op, interfaces::TypedExt, prelude::*};
 use num_traits::One;
 
 use crate::prelude::*;
@@ -48,9 +48,15 @@ fn signed_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Ve
     remainder + select_many(adjust, rhs, zero)
 }
 
-/// Compute the truncating remainder of binary32 lanes without rounding a quotient.
-/// The caller selects this lowering only for f32. Exact multiples, large quotients
-/// and quotients just below an integer can all fail with x - trunc(x / y) * y.
+/// Truncating remainder on targets where division may round across an integer.
+///
+/// # Assumptions
+///
+/// Both operands have IEEE binary32 lanes.
+///
+/// # Guarantees
+///
+/// Reduces the significands exactly and preserves the dividend's sign, including for zero.
 #[cube]
 pub fn f32_remainder<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
     let sign = Vector::new(0x8000_0000u32);
@@ -58,26 +64,18 @@ pub fn f32_remainder<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) ->
     let bits = Vector::<u32, N>::reinterpret(lhs);
     let x = bits & !sign;
     let y = Vector::<u32, N>::reinterpret(rhs) & !sign;
-    let zero = Vector::new(0u32);
-    let one = Vector::new(1u32);
 
-    // Subnormals have the scale of exponent 1 but no implicit leading bit.
-    let ex = (x >> Vector::new(23u32)).max(one);
-    let ey = (y >> Vector::new(23u32)).max(one);
-    let gap = ex.max(ey) - ey;
-    // Never issue an integer remainder by zero, even in a discarded lane.
-    let r = reduce_significand(significand(x), significand(y).max(one), gap);
+    let (mx, ex) = f32_parts(x);
+    let (my, ey) = f32_parts(y);
+    // All lanes execute the reduction, including those discarded below.
+    let divisor = my.max(Vector::one());
+    let residue = reduce_significand(mx, divisor, ex.max(ey) - ey);
+    let magnitude = select_many(x.less_than(&y), x, f32_magnitude(residue, ey));
 
-    // Normalize at the divisor's scale, stopping at the subnormal boundary.
-    // The leading bit of a normal significand supplies the last exponent unit.
-    let shift = (r.leading_zeros() - Vector::new(8u32)).min(ey - one);
-    let magnitude = (r << shift) + ((ey - one - shift) << Vector::new(23u32));
-    let magnitude = select_many(r.equal(&zero), zero, magnitude);
-    let magnitude = select_many(x.less_than(&y), x, magnitude);
     let invalid = x
         .greater_equal(&inf)
         .or(y.greater_than(&inf))
-        .or(y.equal(&zero));
+        .or(y.equal(&Vector::zero()));
     let result = select_many(
         invalid,
         Vector::new(0x7fc0_0000u32),
@@ -86,11 +84,24 @@ pub fn f32_remainder<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) ->
     Vector::reinterpret(result)
 }
 
+/// Subnormals have the scale of exponent 1 but no implicit leading bit.
 #[cube]
-fn significand<N: Size>(bits: Vector<u32, N>) -> Vector<u32, N> {
-    let hidden = Vector::new(0x0080_0000u32);
+fn f32_parts<N: Size>(bits: Vector<u32, N>) -> (Vector<u32, N>, Vector<u32, N>) {
+    let exponent = bits >> Vector::new(23u32);
     let fraction = bits & Vector::new(0x007f_ffffu32);
-    select_many(bits.less_than(&hidden), fraction, fraction | hidden)
+    let hidden = Vector::new(0x0080_0000u32);
+    let significand = select_many(bits.less_than(&hidden), bits, fraction | hidden);
+    (significand, exponent.max(Vector::one()))
+}
+
+/// Normalize at the divisor's scale, stopping at the subnormal boundary.
+#[cube]
+fn f32_magnitude<N: Size>(residue: Vector<u32, N>, exponent: Vector<u32, N>) -> Vector<u32, N> {
+    // The leading bit of a normal significand supplies the last exponent unit.
+    let scale = exponent - Vector::one();
+    let shift = (residue.leading_zeros() - Vector::new(8u32)).min(scale);
+    let bits = (residue << shift) + ((scale - shift) << Vector::new(23u32));
+    select_many(residue.equal(&Vector::zero()), Vector::zero(), bits)
 }
 
 /// Reduce (value * 2^gap) modulo a nonzero divisor. Each residue fits in
@@ -115,40 +126,26 @@ fn reduce_significand<N: Size>(
     (value << gap) % divisor
 }
 
-/// Expand floor modulo for targets with or without a precise native remainder.
-pub fn expand_float_mod_floor(scope: &Scope, lhs: Value, rhs: Value, native_rem: bool) -> Value {
-    define_scalar!(F);
-    define_size!(N);
-    scope.register_value_type::<F, N>(lhs);
-    float_mod_floor_impl::expand::<F, N>(scope, lhs.into(), rhs.into(), native_rem)
-        .read_value(scope)
-}
-
-/// Floor modulo on shader targets where division can round across an integer.
+/// Floor modulo using the target's truncating remainder for `f32`.
+///
+/// # Guarantees
+///
+/// For `f32`, add the divisor only when a nonzero remainder has the opposite sign.
+/// This addition follows the target's subnormal handling. Other types use a floored quotient.
 #[cube]
 pub fn float_mod_floor<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
-    float_mod_floor_impl(lhs, rhs, false)
-}
-
-#[cube]
-fn float_mod_floor_impl<F: Float, N: Size>(
-    lhs: Vector<F, N>,
-    rhs: Vector<F, N>,
-    #[comptime] native_rem: bool,
-) -> Vector<F, N> {
-    if F::size_bits().comptime() != 32 {
-        return lhs - rhs * (lhs / rhs).floor();
-    }
-    // The lowering pass need not revisit a remainder it emits here.
-    let r = if native_rem {
-        lhs % rhs
+    let dtype = elem_type_of::<F>().comptime();
+    if comptime!(dtype == ElemType::Float(FloatKind::F32)) {
+        let r = lhs % rhs;
+        // Float comparisons can flush a subnormal remainder to zero on GPUs.
+        let bits = Vector::<u32, N>::reinterpret(r);
+        let sign = Vector::new(0x8000_0000u32);
+        let nonzero = (bits & !sign).not_equal(&Vector::zero());
+        let signs_differ = (bits ^ Vector::<u32, N>::reinterpret(rhs)).greater_equal(&sign);
+        select_many(nonzero.vec_and(signs_differ), r + rhs, r)
     } else {
-        f32_remainder(lhs, rhs)
-    };
-    // Only a nonzero remainder with the wrong sign needs one divisor added.
-    let zero = Vector::new(F::new(0.0));
-    let opposite_signs = r.less_than(&zero).not_equal(&rhs.less_than(&zero));
-    select_many(r.not_equal(&zero).vec_and(opposite_signs), r + rhs, r)
+        lhs - rhs * (lhs / rhs).floor()
+    }
 }
 
 /// Lower NaN-preserving clamp to the corresponding binary operations.

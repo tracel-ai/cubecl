@@ -94,6 +94,8 @@ lower_target_binop!(FRemOp, f32_remainder, Metal, |op, ctx| op
     .lhs(ctx)
     .scalar_ty(ctx)
     .is_float32(ctx));
+
+// Expand floor modulo before the shared pass so it sees the remainder loop's locals.
 lower_target_binop!(FModFloorOp, float_mod_floor, Metal, |op, ctx| op
     .lhs(ctx)
     .scalar_ty(ctx)

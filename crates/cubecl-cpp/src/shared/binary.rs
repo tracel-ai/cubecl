@@ -1,7 +1,7 @@
 use cubecl_core::{
     self as cubecl, define_scalar, define_size,
     frontend::polyfills::{
-        expand_byte_permute_polyfill, expand_dp4a_polyfill, expand_float_mod_floor, powi_int,
+        expand_byte_permute_polyfill, expand_dp4a_polyfill, float_mod_floor, powi_int,
     },
     ir::{
         dialect::{
@@ -144,22 +144,10 @@ impl LowerOp for SModFloorOp {
     }
 }
 
-#[op_interface_impl]
-impl LowerOp for FModFloorOp {
-    fn should_lower(&self, ctx: &Context) -> bool {
-        self.lhs(ctx).scalar_ty(ctx).is_float32(ctx)
-    }
-
-    fn lower(&self, scope: &Scope) -> Vec<Value> {
-        let ctx = scope.ctx();
-        vec![expand_float_mod_floor(
-            scope,
-            self.lhs(ctx),
-            self.rhs(ctx),
-            true,
-        )]
-    }
-}
+self::lower_binop!(FModFloorOp, float_mod_floor, |op, ctx| op
+    .lhs(ctx)
+    .scalar_ty(ctx)
+    .is_float32(ctx));
 
 shared_op_with_out!(FModFloorOp, |op, ctx| {
     let lhs = op.lhs(ctx).name(ctx);
