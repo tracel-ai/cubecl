@@ -199,6 +199,10 @@ impl Tile {
     /// - An operand packed under scales is the one this sum was opened over, a window of it, a
     ///   stage of it filled for this sum, or fragments [`factor_fragments`](Tile::factor_fragments)
     ///   loaded of it for this sum.
+    /// - Into a [register sum](Tile::register_accumulator), a gathered or computed operand is
+    ///   unscaled, such an `lhs` is a buffer or a recipe evaluated whole at each coordinate, and
+    ///   the walk fills the block the sum was opened with: the same rows, columns, line width and
+    ///   contracted values a step, and one matrix.
     ///
     /// # Guarantees
     ///
@@ -210,6 +214,9 @@ impl Tile {
     ///
     /// - Expansion panics when an operand is decoded under another split than the one this sum
     ///   decided for it, which breaks the Assumption.
+    /// - Expansion panics where a register sum is handed a gathered or computed operand that is
+    ///   scaled, a factorized `lhs`, or operands whose walk does not fill its block: its rows,
+    ///   columns, line width, contracted values a step and one matrix.
     pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
         matmul::mma(self, lhs, rhs, FragmentLoads::Whole)
     }
@@ -345,7 +352,14 @@ impl Tile {
 
     /// What this output sums `lhs · rhs` into under `semiring`, at the element `EA`, opened at
     /// the semiring's identity: a register block run under `config`, each unit holding its own
-    /// cells. Asks nothing of the hardware.
+    /// cells. Asks nothing of the hardware. An operand gathered through its projection or computed
+    /// from its coordinates is read a cell at a time. A sum opened against one, whose step
+    /// contracts more than one value, holds partials of each cell, so it can only be drained.
+    ///
+    /// # Guarantees
+    ///
+    /// - The block holds the sum, at `EA`, of every [`mma`](Tile::mma) since it was opened, and
+    ///   nothing is written before it drains.
     pub fn register_accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,

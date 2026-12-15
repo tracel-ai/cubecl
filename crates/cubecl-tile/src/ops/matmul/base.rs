@@ -13,6 +13,7 @@ use crate::algebra::semiring::Semiring;
 use crate::dialect::MmaOp;
 use crate::ops::matmul::descent::Descent;
 use crate::ops::matmul::instruction::{BlockScaledOperands, Instruction, MmaShape};
+use crate::ops::matmul::leaf::memory::gather;
 use crate::ops::matmul::leaf::scale::Side;
 use crate::ops::matmul::leaf::{FragmentRead, window_layouts};
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
@@ -622,6 +623,22 @@ fn registers_mma_from_memory<E: Numeric, EL: Numeric, ER: Numeric>(
     rhs: &Tile,
     #[comptime] out: &Space,
 ) {
+    let gathers = gather::needs_gather(lhs, rhs);
+    if comptime!(gathers) {
+        gather::contract_held::<E, EL, ER>(d, lhs, rhs, out)
+    } else {
+        registers_mma_from_matrices::<E, EL, ER>(d, lhs, rhs, out)
+    }
+}
+
+/// [`registers_mma_from_memory`] of factors each read as one matrix.
+#[cube]
+fn registers_mma_from_matrices<E: Numeric, EL: Numeric, ER: Numeric>(
+    d: &mut RegisterData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] out: &Space,
+) {
     let rhs_along_k = comptime!(
         lhs.placement().space.contains(
             rhs.placement()
@@ -658,9 +675,9 @@ fn strided_2d(
     comptime!(assert!(
         !lhs_gathered && !rhs_gathered && flat,
         "mma: a cmma or plane-register fragment reads one `k` edge off a directly addressed \
-         operand; a gather, or a contraction these dimensions give no edge for, needs the manual-mma \
-         leaf, or an unpromoted Gmem/Smem accumulator, whose software instruction is the \
-         `memory` arm of `Descent::contract`: {:?} · {:?} into {out:?}",
+         operand; a gather into a cmma fragment, or a contraction these dimensions give no edge \
+         for, needs the manual-mma leaf, or an unpromoted Gmem/Smem accumulator, whose software \
+         instruction is the `memory` arm of `Descent::contract`: {:?} · {:?} into {out:?}",
         lhs.placement().space,
         rhs.placement().space
     ));

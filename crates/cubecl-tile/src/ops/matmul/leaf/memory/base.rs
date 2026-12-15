@@ -26,10 +26,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     let rhs_scaled = rhs.quantized();
     let scaled = comptime!(lhs_scaled || rhs_scaled);
 
-    let lhs_gathered = lhs.gathered();
-    let rhs_gathered = rhs.gathered();
-    let lhs_procedural = lhs.is_procedural();
-    let rhs_procedural = rhs.is_procedural();
+    let gathers = gather::needs_gather(lhs, rhs);
     let lw = lhs.vector_size();
     // One column's run of a rhs load: the whole load unless it is stored across columns.
     let rhs_load = rhs.vector_tile();
@@ -70,10 +67,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     );
     let nd = comptime!(
         !flat
-            || lhs_gathered
-            || rhs_gathered
-            || lhs_procedural
-            || rhs_procedural
+            || gathers
             || (contracted_per_step == 1 && rw != aw)
             || (contracted_per_step == 1 && rhs_along_k)
     );
