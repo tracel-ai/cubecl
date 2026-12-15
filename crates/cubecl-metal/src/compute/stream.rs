@@ -439,12 +439,16 @@ impl MetalQueue {
         self.submitted_ops += ops_in_batch;
 
         if self.submitted_ops >= self.max_submitted_ops {
-            if let Some(cmd_buf) = self.last_command_buffer.take() {
-                (*cmd_buf).waitUntilCompleted();
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-            }
-            self.submitted_ops = 0;
+            self.wait_for_completion();
         }
+    }
+
+    fn wait_for_completion(&mut self) {
+        if let Some(cmd_buf) = self.last_command_buffer.take() {
+            (*cmd_buf).waitUntilCompleted();
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        }
+        self.submitted_ops = 0;
     }
 }
 
@@ -518,6 +522,19 @@ impl Tainter for MetalStream {
 }
 
 impl MetalStream {
+    /// A shared event can signal before the command buffer releases its resources.
+    /// Finish the batch and wait for completion before handing imported memory back.
+    pub(crate) fn complete_import_releases(&mut self) -> Result<(), ServerError> {
+        self.memory_management
+            .storage()
+            .complete_import_releases(|| {
+                let mut queue = self.queue.borrow_mut();
+                queue.drain()?;
+                queue.wait_for_completion();
+                Ok(())
+            })
+    }
+
     /// The stream's queue, borrowed for one call.
     pub fn queue(&self) -> RefMut<'_, MetalQueue> {
         self.queue.borrow_mut()
