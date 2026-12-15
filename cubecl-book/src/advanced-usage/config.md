@@ -68,6 +68,11 @@ logger = { level = "minimal", stdout = true }
 
 The `[compilation]` section manages logging and caching for kernel compilation.
 
+**Persistent compilation cache** (`cache`, off by default). Set `cache = true` to reuse
+compiled artifacts across runs on supported native backends. Enable the `persistence`
+feature on `cubecl` when building your application. If the runtime accepts the setting
+but the server lacks persistence, the server warns once and keeps the cache in memory.
+
 **Log Levels:**
 
 - `disabled`: No logs.
