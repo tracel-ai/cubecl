@@ -349,10 +349,16 @@ pub fn with_scales_staged(this: &Tile, operand: &Tile, #[comptime] spec: StageSp
 
 /// [`Tile::with_operand_scales`].
 #[cube]
-pub fn with_operand_scales(sum: &Tile, lhs: &Tile, rhs: &Tile) -> Tile {
+pub fn with_operand_scales(
+    sum: &Tile,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] lhs_source: FragmentSource,
+    #[comptime] rhs_source: FragmentSource,
+) -> Tile {
     intrinsic!(|scope| {
-        let lhs_split = opened_split(scope, sum, lhs, rhs);
-        let rhs_split = opened_split(scope, sum, rhs, lhs);
+        let lhs_split = opened_split(scope, sum, lhs, lhs_source, rhs_source);
+        let rhs_split = opened_split(scope, sum, rhs, rhs_source, lhs_source);
         let lift_log2 = lhs_split.sum.and(rhs_split.sum).lift_log2;
         let levels =
             [(lhs, lhs_split), (rhs, rhs_split)]
@@ -384,14 +390,14 @@ fn opened_split(
     scope: &Scope,
     sum: &TileExpand,
     operand: &TileExpand,
-    other: &TileExpand,
+    source: FragmentSource,
+    other: FragmentSource,
 ) -> ScaleSplit {
-    let source = fragment_source::expand(scope, operand);
     let takes = decodes_codes_as_loaded::expand(scope, sum) && source.decodes_as_loaded();
     ScaleSplit::of(
         operand.clone().__expand_packing_method(scope),
         &operand.carried_scales().scale_levels(scope),
-        source.element(fragment_source::expand(scope, other)),
+        source.element(other),
         takes.then(|| sum.element()),
         DecodeFacts::of_scope(scope),
     )
@@ -833,6 +839,79 @@ mod tests {
 
     fn shared(scope: &Scope, space: &[(Dimension, usize)]) -> TileExpand {
         Tile::__expand_shared::<f32>(scope, Space::new(space), StageStorage::STRIDED)
+    }
+
+    fn packed(scope: &Scope, space: &[(Dimension, usize)], field: Field) -> TileExpand {
+        Tile::__expand_smem::<u32>(
+            scope,
+            Space::new(space),
+            field.per_word(),
+            StageStorage::STRIDED,
+            0,
+        )
+        .__expand_served_as_method(scope, Packing::Packed { field })
+    }
+
+    #[test]
+    fn two_decoded_inputs_select_a_tf32_instruction() {
+        use crate::ops::matmul::instruction::{
+            Instruction,
+            tests::{plain, shape},
+        };
+        use cubecl::ir::{ElemType, FloatKind};
+
+        let scope = test_scope();
+        let tf32 = ElemType::Float(FloatKind::TF32);
+        let mut device = plain();
+        let mut call = shape(16, 16, 8);
+        call.a_type = tf32;
+        call.b_type = tf32;
+        device.features.matmul.cmma.insert(call);
+        scope.device_properties(std::sync::Arc::new(device));
+
+        let out = shared(&scope, &[(M, 16), (N, 16)]);
+        let words = Field::Float(FloatKind::F32);
+        let lhs = packed(&scope, &[(M, 16), (K, 8)], words);
+        let rhs = packed(&scope, &[(N, 16), (K, 8)], words);
+        let sum = out.__expand_accumulator_with_decoded_method::<f32>(
+            &scope,
+            &lhs,
+            &rhs,
+            crate::Semiring::SumProd,
+            Some(tf32),
+        );
+        assert_eq!(
+            sum.__expand_sum_instruction_method(&scope),
+            Instruction::Cmma
+        );
+    }
+
+    #[test]
+    fn a_decoded_partner_leaves_the_outer_scale_on_the_sum() {
+        use crate::ops::matmul::instruction::tests::{F16, rdna};
+        use cubecl::ir::FloatKind;
+        use cubecl::quant::scheme::QuantValue;
+
+        let scope = test_scope();
+        scope.device_properties(std::sync::Arc::new(rdna()));
+        let out = shared(&scope, &[(M, 16), (N, 16)]);
+        let blocks = packed(&scope, &[(M, 16)], Field::Fp8(Fp8Format::E4M3));
+        let global = Procedural::__expand_constant_tile::<f32>(&scope, 0.5);
+        let codes = packed(&scope, &[(M, 16), (K, 16)], Field::Quant(QuantValue::E2M1))
+            .__expand_mul_method(&scope, &blocks)
+            .__expand_mul_method(&scope, &global)
+            .__expand_scales_kept_beside_method(&scope);
+        let rhs = packed(&scope, &[(N, 16), (K, 16)], Field::Float(FloatKind::F32));
+
+        let sum = out.__expand_accumulator_with_decoded_method::<f32>(
+            &scope,
+            &codes,
+            &rhs,
+            crate::Semiring::SumProd,
+            Some(F16),
+        );
+        let split = sum.carried_scales().taken_on(Side::Lhs);
+        assert_eq!(split.sum.outer_level_count, 1);
     }
 
     /// A `4 × 8` sum over `M × N` that decided `TAKEN` for its `lhs` over `M × K`.

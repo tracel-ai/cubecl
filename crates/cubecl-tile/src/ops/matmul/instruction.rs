@@ -218,7 +218,7 @@ pub enum FragmentSource {
 impl FragmentSource {
     /// Resolve a fill-decoded operand at the element held by its stage. Without a
     /// declared element it must still infer one from the other operand.
-    pub fn with_decoded_element(self, decoded: Option<ElemType>) -> Self {
+    pub(crate) fn with_decoded_element(self, decoded: Option<ElemType>) -> Self {
         match (self, decoded) {
             (Self::Decoded, Some(element)) => Self::Values(element),
             _ => self,
@@ -1778,24 +1778,5 @@ pub(crate) mod tests {
             [16, 16, 16],
         );
         assert_eq!(none_named, None);
-    }
-
-    #[test]
-    fn two_decoded_inputs_use_the_declared_stage_element() {
-        let decoded = FragmentSource::Decoded.with_decoded_element(Some(F16));
-        let call = Instruction::for_accumulator(
-            &cuda(),
-            &sum_is_next_a(),
-            ComputeScope::Plane,
-            decoded,
-            decoded,
-            F32,
-            [16, 16, 16],
-        );
-        assert_eq!(call.unwrap().instruction, Instruction::Cmma);
-        assert_eq!(
-            FragmentSource::Landed(F32).with_decoded_element(Some(F16)),
-            FragmentSource::Landed(F32)
-        );
     }
 }

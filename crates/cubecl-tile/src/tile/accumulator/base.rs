@@ -986,7 +986,17 @@ fn opened_accumulator<EA: Numeric>(
         &lhs.placement().space,
         &rhs.placement().space
     ));
-    let call = plane_call::<EA>(&place, lhs, rhs, opened_by, decoded);
+    let lhs_source = lhs.fragment_source();
+    let rhs_source = rhs.fragment_source();
+    let lhs_source = comptime!(lhs_source.with_decoded_element(decoded));
+    let rhs_source = comptime!(rhs_source.with_decoded_element(decoded));
+    let call = plane_call_on::<EA>(
+        &place,
+        &lhs.placement().space,
+        lhs_source,
+        rhs_source,
+        opened_by,
+    );
     let place = comptime!(walk_contraction(
         &place,
         &lhs.placement().space,
@@ -1003,34 +1013,13 @@ fn opened_accumulator<EA: Numeric>(
         accumulation: Accumulation::Contraction(semiring),
     });
     // The sum decides what it takes of its operands' scales.
-    accumulator_in::<EA>(&place, lhs, spec).with_operand_scales(lhs, rhs)
+    accumulator_in::<EA>(&place, lhs, spec).with_operand_scales(lhs, rhs, lhs_source, rhs_source)
 }
 
 /// The instruction a plane-held sum at `out` of `lhs · rhs`, summed in `EA`, contracts
 /// through on the device the kernel compiles for, at the shape of one of its calls, read off the
 /// device and its target as the kernel expands ([`Instruction::for_accumulator`],
 /// [`Instruction::for_stage_accumulator`], [`Instruction::for_rescaled_accumulator`]).
-#[cube]
-fn plane_call<EA: Numeric>(
-    #[comptime] out: &Placement,
-    lhs: &Tile,
-    rhs: &Tile,
-    #[comptime] opened_by: OpenedBy,
-    #[comptime] decoded: Option<ElemType>,
-) -> comptime_type!(ShapedInstruction) {
-    let lhs_source = lhs.fragment_source();
-    let rhs_source = rhs.fragment_source();
-    plane_call_on::<EA>(
-        out,
-        &lhs.placement().space,
-        comptime!(lhs_source.with_decoded_element(decoded)),
-        comptime!(rhs_source.with_decoded_element(decoded)),
-        opened_by,
-    )
-}
-
-/// [`plane_call`] of factors stated: the first's space, and the source each one's fragments load
-/// from.
 #[cube]
 fn plane_call_on<EA: Numeric>(
     #[comptime] out: &Placement,

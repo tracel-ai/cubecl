@@ -314,9 +314,23 @@ impl Tile {
         self.accumulator_with_decoded::<EA>(lhs, rhs, semiring, comptime!(None))
     }
 
-    /// Like [`accumulator`](Self::accumulator), with the element a stage fill decodes into.
-    /// Specify it when both factors are decoded and neither names the contraction type.
-    /// This must match the element used to fill the stages. Other sources retain their types.
+    /// Open an [`accumulator`](Self::accumulator) before staging when neither operand
+    /// names the element its stage fill decodes into.
+    ///
+    /// # Assumptions
+    ///
+    /// - The assumptions of [`accumulator`](Self::accumulator) apply. Each decoded stage
+    ///   holds the declared element. The device supports the product under [`Semiring::SumProd`].
+    ///
+    /// # Guarantees
+    ///
+    /// - Instruction selection and scale splitting use `decoded` only for operands decoded
+    ///   by the fill. With `None`, this is equivalent to [`accumulator`](Self::accumulator).
+    ///
+    /// # Panics
+    ///
+    /// - In addition to [`accumulator`](Self::accumulator)'s panics, expansion panics if no
+    ///   instruction matches or the semiring differs from [`Semiring::SumProd`].
     pub fn accumulator_with_decoded<EA: Numeric>(
         &self,
         lhs: &Tile,
@@ -1806,8 +1820,14 @@ impl Tile {
     /// Split of each operand, decided here and recorded on the sum, which every read of the
     /// operand into it and its drain follow ([`ScaleSplit`]). The drain applies what it takes
     /// once a cell.
-    pub(crate) fn with_operand_scales(&self, lhs: &Tile, rhs: &Tile) -> Tile {
-        scales::with_operand_scales(self, lhs, rhs)
+    pub(crate) fn with_operand_scales(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] lhs_source: FragmentSource,
+        #[comptime] rhs_source: FragmentSource,
+    ) -> Tile {
+        scales::with_operand_scales(self, lhs, rhs, lhs_source, rhs_source)
     }
 
     /// `operand` as a contraction into this sum reads it, marked with the split its decode
