@@ -4,6 +4,7 @@
 //! All targets optimize with a target machine; GPU targets also finalize entry points
 //! and emit object code here.
 
+use cubecl_runtime::config::compilation::OptimizationLevel;
 #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
 use llvm_sys::{
     LLVMAttributeFunctionIndex, LLVMTypeKind,
@@ -17,8 +18,8 @@ use llvm_sys::{
     core::{
         LLVMContextCreate, LLVMContextDispose, LLVMCreateMemoryBufferWithMemoryRangeCopy,
         LLVMDisposeMemoryBuffer, LLVMDisposeMessage, LLVMDisposeModule, LLVMGetBufferSize,
-        LLVMGetBufferStart, LLVMGetFirstFunction, LLVMGetNextFunction, LLVMPrintModuleToString,
-        LLVMSetTarget,
+        LLVMGetBufferStart, LLVMGetFirstFunction, LLVMGetGlobalParent, LLVMGetNextFunction,
+        LLVMPrintModuleToString, LLVMSetTarget,
     },
     error::{LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage},
     ir_reader::LLVMParseIRInContext2,
@@ -38,10 +39,41 @@ use std::ffi::{CStr, CString};
 #[cfg(feature = "amdgpu")]
 use std::marker::PhantomData;
 
-/// An LLVM module parsed from textual IR into a context of its own.
-pub(crate) struct LlvmModule {
-    ctx: LLVMContextRef,
+/// Raw LLVM module and context handles owned directly by [`LlvmModule`].
+struct RawLlvmHandles {
     module: LLVMModuleRef,
+    ctx: LLVMContextRef,
+}
+
+impl Drop for RawLlvmHandles {
+    fn drop(&mut self) {
+        // SAFETY: both handles are owned by `self`, the module before its context.
+        unsafe {
+            LLVMDisposeModule(self.module);
+            LLVMContextDispose(self.ctx);
+        }
+    }
+}
+
+/// Ownership backing for an [`LlvmModule`].
+///
+/// Fields drop in declaration order, so in `Pliron` the module is always disposed before its
+/// context.
+enum ModuleOwner {
+    Raw {
+        _handles: RawLlvmHandles,
+    },
+    Pliron {
+        _module: pliron_llvm::llvm_sys::core::LLVMModule,
+        _ctx: pliron_llvm::llvm_sys::core::LLVMContext,
+    },
+}
+
+/// An LLVM module in a context of its own, either parsed from textual IR or adopted directly from
+/// `pliron_llvm`.
+pub(crate) struct LlvmModule {
+    module: LLVMModuleRef,
+    _owner: ModuleOwner,
 }
 
 impl LlvmModule {
@@ -67,8 +99,55 @@ impl LlvmModule {
                 LLVMContextDispose(ctx);
                 return Err(take_message(error));
             }
-            Ok(Self { ctx, module })
+            Ok(Self {
+                module,
+                _owner: ModuleOwner::Raw {
+                    _handles: RawLlvmHandles { module, ctx },
+                },
+            })
         }
+    }
+
+    /// Adopts a `pliron_llvm` module and its context directly without printing and re-parsing
+    /// textual IR.
+    ///
+    /// Falls back to textual parsing only for an empty module that defines neither a function nor
+    /// a global from which its raw handles can be recovered through `pliron_llvm`'s public API.
+    ///
+    /// # Errors
+    /// The message LLVM's parser gives when the empty-module fallback parses invalid IR.
+    pub(crate) fn from_pliron(
+        ctx: pliron_llvm::llvm_sys::core::LLVMContext,
+        module: pliron_llvm::llvm_sys::core::LLVMModule,
+    ) -> Result<Self, String> {
+        let anchor = pliron_llvm::llvm_sys::core::llvm_get_first_function(&module)
+            .or_else(|| pliron_llvm::llvm_sys::core::llvm_get_first_global(&module));
+        let Some(anchor) = anchor else {
+            return Self::new(&module.to_string());
+        };
+        let anchor_ref: LLVMValueRef = anchor.into();
+        // SAFETY: `anchor` is a function or global owned by `module`, which lives in `ctx`.
+        // `ModuleOwner::Pliron` keeps both alive at the same underlying C++ addresses and drops
+        // `_module` before `_ctx`.
+        let module_ref = unsafe { LLVMGetGlobalParent(anchor_ref) };
+        Ok(Self {
+            module: module_ref,
+            _owner: ModuleOwner::Pliron {
+                _module: module,
+                _ctx: ctx,
+            },
+        })
+    }
+
+    #[cfg(any(
+        feature = "amdgpu",
+        feature = "nvptx",
+        cubecl_frame_pointers,
+        feature = "jitdump"
+    ))]
+    fn ctx(&self) -> LLVMContextRef {
+        // SAFETY: the module is live for `self`'s lifetime.
+        unsafe { llvm_sys::core::LLVMGetModuleContext(self.module) }
     }
 
     #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
@@ -83,7 +162,7 @@ impl LlvmModule {
         // for the lengths given.
         unsafe {
             self.add_to_defined_functions(llvm_sys::core::LLVMCreateStringAttribute(
-                self.ctx,
+                self.ctx(),
                 key.as_ptr().cast(),
                 u32::try_from(key.len()).expect("the attribute key fits in u32"),
                 value.as_ptr().cast(),
@@ -101,7 +180,7 @@ impl LlvmModule {
         // length given.
         unsafe {
             let kind = LLVMGetEnumAttributeKindForName(name.as_ptr().cast(), name.len());
-            self.add_to_defined_functions(LLVMCreateEnumAttribute(self.ctx, kind, value));
+            self.add_to_defined_functions(LLVMCreateEnumAttribute(self.ctx(), kind, value));
         }
     }
 
@@ -177,7 +256,7 @@ impl LlvmModule {
 
         // SAFETY: the module and its context are live, and `key` is read for the length given.
         unsafe {
-            let value = LLVMConstInt(LLVMInt32TypeInContext(self.ctx), value as u64, 0);
+            let value = LLVMConstInt(LLVMInt32TypeInContext(self.ctx()), value as u64, 0);
             LLVMAddModuleFlag(
                 self.module,
                 LLVMModuleFlagBehavior::LLVMModuleFlagBehaviorError,
@@ -194,7 +273,9 @@ impl LlvmModule {
         use llvm_sys::core::LLVMGetMDKindIDInContext;
 
         // SAFETY: the context is live and `name` is read for the length given.
-        unsafe { LLVMGetMDKindIDInContext(self.ctx, name.as_ptr() as *const _, name.len() as u32) }
+        unsafe {
+            LLVMGetMDKindIDInContext(self.ctx(), name.as_ptr() as *const _, name.len() as u32)
+        }
     }
 
     /// Runs the pass pipeline `pipeline`, with `machine`'s cost model when there is one.
@@ -221,14 +302,38 @@ impl LlvmModule {
     }
 }
 
-impl Drop for LlvmModule {
-    fn drop(&mut self) {
-        // SAFETY: both handles are owned by `self`, the module before its context.
-        unsafe {
-            LLVMDisposeModule(self.module);
-            LLVMContextDispose(self.ctx);
-        }
+/// The LLVM pass pipeline for `level`.
+pub(crate) fn pass_pipeline(level: OptimizationLevel) -> &'static CStr {
+    match level {
+        OptimizationLevel::O0 => c"default<O0>",
+        OptimizationLevel::O1 => c"default<O1>",
+        OptimizationLevel::O2 => c"default<O2>",
+        OptimizationLevel::O3 => c"default<O3>",
     }
+}
+
+/// The LLVM backend codegen optimization level for `level`.
+fn codegen_opt_level(level: OptimizationLevel) -> LLVMCodeGenOptLevel {
+    match level {
+        OptimizationLevel::O0 => LLVMCodeGenOptLevel::LLVMCodeGenLevelNone,
+        OptimizationLevel::O1 => LLVMCodeGenOptLevel::LLVMCodeGenLevelLess,
+        OptimizationLevel::O2 => LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault,
+        OptimizationLevel::O3 => LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive,
+    }
+}
+
+/// Whether compilation logging or environment recording asks for each kernel's textual LLVM IR.
+#[cfg(any(feature = "amdgpu", feature = "nvptx"))]
+pub(crate) fn needs_ir_text() -> bool {
+    use cubecl_environment::records::{self, RecordLevel};
+    use cubecl_runtime::config::{
+        CubeClRuntimeConfig, RuntimeConfig, compilation::CompilationLogLevel,
+    };
+
+    matches!(
+        CubeClRuntimeConfig::get().compilation.logger.level,
+        CompilationLogLevel::Full
+    ) || records::level() == RecordLevel::Full
 }
 
 /// A kernel's entry point in an [`LlvmModule`], and what finalizing a kernel does to it.
@@ -252,7 +357,7 @@ impl<'m> EntryFunction<'m> {
             // for the lengths given.
             unsafe {
                 let attribute = LLVMCreateStringAttribute(
-                    self.module.ctx,
+                    self.module.ctx(),
                     key.as_ptr() as *const _,
                     key.len() as u32,
                     value.as_ptr() as *const _,
@@ -303,7 +408,7 @@ impl<'m> EntryFunction<'m> {
         // parameters, and both strings are read for the lengths given.
         unsafe {
             let attribute = LLVMCreateStringAttribute(
-                self.module.ctx,
+                self.module.ctx(),
                 key.as_ptr() as *const _,
                 key.len() as u32,
                 value.as_ptr() as *const _,
@@ -337,7 +442,7 @@ impl<'m> EntryFunction<'m> {
         // SAFETY: the function belongs to the module's context, and a `Param` names one of its
         // parameters.
         unsafe {
-            let attribute = LLVMCreateEnumAttribute(self.module.ctx, kind, value);
+            let attribute = LLVMCreateEnumAttribute(self.module.ctx(), kind, value);
             LLVMAddAttributeAtIndex(self.func, param.attribute_index(), attribute);
         }
         true
@@ -355,8 +460,8 @@ impl<'m> EntryFunction<'m> {
         };
         // SAFETY: as for `add_param_attribute`; the block type lives in the module's context.
         unsafe {
-            let block = LLVMArrayType2(LLVMInt8TypeInContext(self.module.ctx), bytes);
-            let attribute = LLVMCreateTypeAttribute(self.module.ctx, byval, block);
+            let block = LLVMArrayType2(LLVMInt8TypeInContext(self.module.ctx()), bytes);
+            let attribute = LLVMCreateTypeAttribute(self.module.ctx(), byval, block);
             LLVMAddAttributeAtIndex(self.func, param.attribute_index(), attribute);
         }
         true
@@ -374,12 +479,13 @@ impl<'m> EntryFunction<'m> {
         // SAFETY: the constants and the node live in the module's context, and the function is
         // live.
         unsafe {
-            let i32_ty = LLVMInt32TypeInContext(self.module.ctx);
+            let i32_ty = LLVMInt32TypeInContext(self.module.ctx());
             let mut operands: Vec<_> = values
                 .iter()
                 .map(|value| LLVMValueAsMetadata(LLVMConstInt(i32_ty, *value as u64, 0)))
                 .collect();
-            let node = LLVMMDNodeInContext2(self.module.ctx, operands.as_mut_ptr(), operands.len());
+            let node =
+                LLVMMDNodeInContext2(self.module.ctx(), operands.as_mut_ptr(), operands.len());
             LLVMGlobalSetMetadata(self.func, kind, node);
         }
     }
@@ -393,8 +499,12 @@ impl<'m> EntryFunction<'m> {
         let kind = self.module.metadata_kind(kind);
         // SAFETY: the node lives in the module's context, and the instruction is live.
         unsafe {
-            let empty = LLVMMDNodeInContext2(self.module.ctx, std::ptr::null_mut(), 0);
-            LLVMSetMetadata(inst.inst, kind, LLVMMetadataAsValue(self.module.ctx, empty));
+            let empty = LLVMMDNodeInContext2(self.module.ctx(), std::ptr::null_mut(), 0);
+            LLVMSetMetadata(
+                inst.inst,
+                kind,
+                LLVMMetadataAsValue(self.module.ctx(), empty),
+            );
         }
     }
 
@@ -507,15 +617,21 @@ pub(crate) struct TargetSpec<'a> {
     pub features: &'a CStr,
     pub reloc: LLVMRelocMode,
     pub code_model: LLVMCodeModel,
+    pub opt_level: OptimizationLevel,
 }
 
-/// An LLVM target machine at the aggressive optimization level.
+/// An LLVM target machine.
 pub(crate) struct TargetMachine(LLVMTargetMachineRef);
 
 impl TargetMachine {
-    /// Builds a machine for the host CPU and all its detected features, with `code_model`, and
-    /// sets the module's target triple and data layout. The native target must be initialized.
-    pub(crate) fn native(module: &LlvmModule, code_model: LLVMCodeModel) -> Result<Self, String> {
+    /// Builds a machine for the host CPU and all its detected features, with `code_model` and
+    /// `opt_level`, and sets the module's target triple and data layout. The native target must
+    /// be initialized.
+    pub(crate) fn native(
+        module: &LlvmModule,
+        code_model: LLVMCodeModel,
+        opt_level: OptimizationLevel,
+    ) -> Result<Self, String> {
         // SAFETY: host queries return owned LLVM messages, consumed exactly once.
         let (triple, cpu, features) = unsafe {
             (
@@ -532,6 +648,7 @@ impl TargetMachine {
             features: &features,
             reloc: LLVMRelocMode::LLVMRelocPIC,
             code_model,
+            opt_level,
         })?;
         module.set_triple(&triple);
         machine.set_data_layout(module);
@@ -559,7 +676,7 @@ impl TargetMachine {
                 spec.triple.as_ptr(),
                 cpu.as_ptr(),
                 spec.features.as_ptr(),
-                LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive,
+                codegen_opt_level(spec.opt_level),
                 spec.reloc,
                 spec.code_model,
             );
@@ -655,5 +772,66 @@ unsafe fn take_message(message: *mut std::ffi::c_char) -> String {
         let owned = CStr::from_ptr(message).to_string_lossy().into_owned();
         LLVMDisposeMessage(message);
         owned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_pliron_adopts_live_module_without_round_trip() {
+        let ir = r#"
+define void @k(ptr addrspace(1) %out) {
+entry:
+  store i32 42, ptr addrspace(1) %out, align 4
+  ret void
+}
+"#;
+        let ctx = pliron_llvm::llvm_sys::core::LLVMContext::default();
+        let pliron_mod =
+            pliron_llvm::llvm_sys::core::LLVMModule::from_ir_in_str(&ctx, ir, Some("adopted"))
+                .unwrap();
+
+        let adopted = LlvmModule::from_pliron(ctx, pliron_mod).unwrap();
+        assert!(matches!(adopted._owner, ModuleOwner::Pliron { .. }));
+        adopted.verify().unwrap();
+        let printed = adopted.print();
+        assert!(printed.contains("define void @k"), "{printed}");
+        assert!(printed.contains("store i32 42"), "{printed}");
+    }
+
+    #[test]
+    fn from_pliron_handles_empty_module() {
+        let ctx = pliron_llvm::llvm_sys::core::LLVMContext::default();
+        let pliron_mod = pliron_llvm::llvm_sys::core::LLVMModule::new("empty", &ctx);
+
+        let adopted = LlvmModule::from_pliron(ctx, pliron_mod).unwrap();
+        adopted.verify().unwrap();
+    }
+
+    #[test]
+    fn optimization_levels_map_to_pipelines_and_codegen_levels() {
+        assert_eq!(pass_pipeline(OptimizationLevel::O0), c"default<O0>");
+        assert_eq!(pass_pipeline(OptimizationLevel::O1), c"default<O1>");
+        assert_eq!(pass_pipeline(OptimizationLevel::O2), c"default<O2>");
+        assert_eq!(pass_pipeline(OptimizationLevel::O3), c"default<O3>");
+
+        assert_eq!(
+            codegen_opt_level(OptimizationLevel::O0),
+            LLVMCodeGenOptLevel::LLVMCodeGenLevelNone
+        );
+        assert_eq!(
+            codegen_opt_level(OptimizationLevel::O1),
+            LLVMCodeGenOptLevel::LLVMCodeGenLevelLess
+        );
+        assert_eq!(
+            codegen_opt_level(OptimizationLevel::O2),
+            LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault
+        );
+        assert_eq!(
+            codegen_opt_level(OptimizationLevel::O3),
+            LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive
+        );
     }
 }

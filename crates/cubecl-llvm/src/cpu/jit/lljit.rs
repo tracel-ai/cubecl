@@ -262,7 +262,12 @@ mod tests {
     /// The object code of the LLVM IR `ir` for the host, as the engine emits it for `jit`.
     fn object(jit: &Jit, ir: &str) -> Vec<u8> {
         let module = LlvmModule::new(ir).unwrap();
-        let machine = TargetMachine::native(&module, jit.code_model()).unwrap();
+        let machine = TargetMachine::native(
+            &module,
+            jit.code_model(),
+            cubecl_runtime::config::compilation::OptimizationLevel::O3,
+        )
+        .unwrap();
         machine
             .emit(module, LLVMCodeGenFileType::LLVMObjectFile)
             .unwrap()

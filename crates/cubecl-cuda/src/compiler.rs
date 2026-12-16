@@ -6,6 +6,7 @@ use cubecl_cpp::shared::CompilationOptions;
 use cubecl_cpp::{ComputeKernel, shared::CppCompiler, target::Cuda};
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_server::compiler::{CompilationError, Compiler};
+use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
 
 /// Which backend turns a `KernelDefinition` into something the CUDA driver can load.
@@ -63,6 +64,8 @@ pub struct CudaCompilationOptions {
     pub arch: Option<SmArch>,
     /// The newest PTX version the driver loads, which the LLVM backend emits.
     pub ptx_version: Option<PtxVersion>,
+    /// LLVM JIT optimization level (`O0` through `O3`).
+    pub opt_level: OptimizationLevel,
 }
 
 pub enum CudaRepresentation {
@@ -99,7 +102,7 @@ impl core::fmt::Display for CudaRepresentation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             CudaRepresentation::Cpp(kernel) => write!(f, "{kernel}"),
-            CudaRepresentation::Llvm(module) => write!(f, "{}", module.ir),
+            CudaRepresentation::Llvm(module) => f.write_str(module.ir.as_deref().unwrap_or("")),
         }
     }
 }
@@ -136,6 +139,7 @@ impl Compiler for CudaCompiler {
                     // Same flag the C++ backend reads, and it has to be: the server pushes the
                     // launch parameters from it, so both halves have to agree on the shape.
                     grid_constants: options.cpp.supports_features.info_by_value,
+                    opt_level: options.opt_level,
                     ..Default::default()
                 };
                 match compiler.compile(kernel, &pliron_options)? {

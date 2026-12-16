@@ -8,6 +8,8 @@ use cubecl_environment::persistence::{Namespace, NamespaceRoot};
 use serde::{Deserialize, Serialize};
 
 #[cfg(persistence)]
+use crate::config::compilation::OptimizationLevel;
+#[cfg(persistence)]
 use crate::namespace_version::NamespaceVersion;
 #[cfg(persistence)]
 use crate::tune::AutotuneResult;
@@ -89,6 +91,9 @@ pub struct TuneTableName<'a> {
     /// [to a race's warmups alone](crate::config::compilation::CompilationConfig::refuse_register_spills_in_races)
     /// does not key it.
     pub refuses_register_spills: bool,
+    /// The LLVM JIT optimization level the kernels were compiled at. Non-default levels get their
+    /// own table so tunes measured at lower optimization never serve default `O3` runs.
+    pub opt_level: OptimizationLevel,
 }
 
 #[cfg(persistence)]
@@ -99,20 +104,29 @@ impl TuneTableName<'_> {
     ///
     /// - It reads `autotune/<version>/layout-v<layout>/<hardware>/<tuner>`, the layout a reader
     ///   of the environment parses.
-    /// - With spills refused, the tuner segment ends in `@no-spills`: an answer a spilling
+    /// - With spills refused, the tuner segment carries `@no-spills`: an answer a spilling
     ///   candidate won is never served to a process that refuses it.
+    /// - With a non-default optimization level, the tuner segment ends in `@O0`, `@O1`, or `@O2`:
+    ///   a tune measured at lower optimization is never served to a default `O3` run.
     pub fn namespace(&self) -> Namespace {
         let Self {
             hardware,
             tuner,
             refuses_register_spills,
+            opt_level,
         } = self;
         let policy = if *refuses_register_spills {
             NO_SPILLS_SUFFIX
         } else {
             ""
         };
-        TABLE_LAYOUT_VERSION.namespace(&alloc::format!("{hardware}/{tuner}{policy}"))
+        let opt = match opt_level {
+            OptimizationLevel::O3 => "",
+            OptimizationLevel::O0 => "@O0",
+            OptimizationLevel::O1 => "@O1",
+            OptimizationLevel::O2 => "@O2",
+        };
+        TABLE_LAYOUT_VERSION.namespace(&alloc::format!("{hardware}/{tuner}{policy}{opt}"))
     }
 }
 
@@ -131,6 +145,7 @@ mod tests {
                 hardware: "gfx1151",
                 tuner: "matmul",
                 refuses_register_spills,
+                opt_level: OptimizationLevel::O3,
             }
             .namespace()
         };
@@ -140,6 +155,37 @@ mod tests {
             name(false).as_str(),
             TABLE_LAYOUT_VERSION.namespace("gfx1151/matmul").as_str(),
             "the table of answers with spills accepted keeps its name"
+        );
+    }
+
+    #[test]
+    fn non_default_opt_levels_name_a_table_of_their_own() {
+        let name = |opt_level| {
+            TuneTableName {
+                hardware: "gfx1151",
+                tuner: "matmul",
+                refuses_register_spills: false,
+                opt_level,
+            }
+            .namespace()
+        };
+
+        assert_eq!(
+            name(OptimizationLevel::O3).as_str(),
+            TABLE_LAYOUT_VERSION.namespace("gfx1151/matmul").as_str(),
+            "default O3 keeps the existing table name"
+        );
+        assert_ne!(
+            name(OptimizationLevel::O3).as_str(),
+            name(OptimizationLevel::O1).as_str()
+        );
+        assert_ne!(
+            name(OptimizationLevel::O0).as_str(),
+            name(OptimizationLevel::O1).as_str()
+        );
+        assert_ne!(
+            name(OptimizationLevel::O1).as_str(),
+            name(OptimizationLevel::O2).as_str()
         );
     }
 

@@ -1,5 +1,5 @@
 use super::autotune::{AutotuneConfig, AutotuneLevel, AutotuneLogLevel};
-use super::compilation::{CompilationConfig, CompilationLogLevel};
+use super::compilation::{CompilationConfig, CompilationLogLevel, OptimizationLevel};
 use super::{CubeClRuntimeConfig, LogLevel, LoggerConfig};
 use cubecl_environment::records::RecordLevel;
 use std::path::PathBuf;
@@ -48,6 +48,8 @@ pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
     config.compilation.refuse_register_spills_in_races =
         env_bool("CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES")
             .unwrap_or(config.compilation.refuse_register_spills_in_races);
+    config.compilation.opt_level = env_parsed("CUBECL_JIT_OPT_LEVEL", optimization_level)
+        .unwrap_or(config.compilation.opt_level);
 
     config.throughput.disable_cache = disabled_by(
         env_bool("CUBECL_THROUGHPUT_CACHE"),
@@ -130,6 +132,17 @@ fn record_level(value: &str) -> Option<RecordLevel> {
         "off" | "0" => Some(RecordLevel::Off),
         "basic" | "1" => Some(RecordLevel::Basic),
         "full" | "2" => Some(RecordLevel::Full),
+        _ => None,
+    }
+}
+
+/// The LLVM JIT optimization level `CUBECL_JIT_OPT_LEVEL` names, by name or by number.
+fn optimization_level(value: &str) -> Option<OptimizationLevel> {
+    match value {
+        "0" | "O0" | "o0" | "none" => Some(OptimizationLevel::O0),
+        "1" | "O1" | "o1" | "less" => Some(OptimizationLevel::O1),
+        "2" | "O2" | "o2" | "default" => Some(OptimizationLevel::O2),
+        "3" | "O3" | "o3" | "aggressive" => Some(OptimizationLevel::O3),
         _ => None,
     }
 }
@@ -310,6 +323,26 @@ mod tests {
     #[test]
     fn a_record_level_is_named_by_number() {
         assert_eq!(record_level("2"), Some(RecordLevel::Full));
+    }
+
+    #[test]
+    fn an_optimization_level_is_named_by_name() {
+        assert_eq!(optimization_level("O1"), Some(OptimizationLevel::O1));
+        assert_eq!(optimization_level("o2"), Some(OptimizationLevel::O2));
+        assert_eq!(optimization_level("none"), Some(OptimizationLevel::O0));
+    }
+
+    #[test]
+    fn an_optimization_level_is_named_by_number() {
+        assert_eq!(optimization_level("0"), Some(OptimizationLevel::O0));
+        assert_eq!(optimization_level("1"), Some(OptimizationLevel::O1));
+        assert_eq!(optimization_level("2"), Some(OptimizationLevel::O2));
+        assert_eq!(optimization_level("3"), Some(OptimizationLevel::O3));
+    }
+
+    #[test]
+    fn an_unknown_optimization_level_is_none() {
+        assert_eq!(optimization_level("O4"), None);
     }
 
     #[test]

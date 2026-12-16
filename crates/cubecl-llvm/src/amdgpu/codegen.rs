@@ -12,7 +12,9 @@ use crate::{
         AmdGpuModule,
         buffer_params::{AtomicReads, annotate_buffer_params},
         debug_info::{check_debug_info, convert_module},
-        llvm_module::{EntryFunction, LlvmModule, TargetMachine, TargetSpec},
+        llvm_module::{
+            EntryFunction, LlvmModule, TargetMachine, TargetSpec, needs_ir_text, pass_pipeline,
+        },
         math_library::redirect_intrinsics,
     },
 };
@@ -24,6 +26,7 @@ use cubecl_core::{
     },
 };
 use cubecl_environment::bytes::Bytes;
+use cubecl_runtime::config::compilation::OptimizationLevel;
 use llvm_sys::{
     LLVMAtomicRMWBinOp,
     target_machine::{LLVMCodeGenFileType, LLVMCodeModel, LLVMRelocMode},
@@ -45,8 +48,6 @@ const AMDGPU_KERNEL_CC: u32 = 91;
 
 /// Wave32 feature for RDNA devices.
 const WAVE32: &str = "+wavefrontsize32";
-
-const PASS_PIPELINE: &CStr = c"default<O3>";
 
 static INIT_AMDGPU: Once = Once::new();
 
@@ -81,6 +82,7 @@ pub struct AmdGpuEntry {
     pub peers: Vec<usize>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_code_object(
     ctx: &Context,
     module: ModuleOp,
@@ -88,6 +90,8 @@ pub fn emit_code_object(
     arch: &GfxArch,
     entry: AmdGpuEntry,
     debug_info: DebugInfo,
+    opt_level: OptimizationLevel,
+    keep_ir: bool,
 ) -> Result<AmdGpuModule, String> {
     let llvm_ctx = LLVMContext::default();
 
@@ -95,14 +99,16 @@ pub fn emit_code_object(
     let converted =
         convert_module(ctx, &llvm_ctx, module, debug_info, true).map_err(|err| err.to_string())?;
 
-    let module = LlvmModule::new(&converted.to_string())?;
+    let module = LlvmModule::from_pliron(llvm_ctx, converted)?;
     check_debug_info(&module, entrypoint, debug_info);
     finalize(&module, entrypoint, arch, &entry)?;
-    let ir = module.print();
     let dump = KernelDump::new(entrypoint);
-    let (object, asm) = compile(module, arch, Assembly::wanted(&dump))?;
+    let ir = (keep_ir || dump.is_enabled() || needs_ir_text()).then(|| module.print());
+    let (object, asm) = compile(module, arch, opt_level, Assembly::wanted(&dump))?;
 
-    dump.write("amdgpu.ll", || &ir);
+    if let Some(ir) = &ir {
+        dump.write("amdgpu.ll", || ir);
+    }
     if let Some(asm) = &asm {
         dump.write("amdgpu.s", || asm);
     }
@@ -228,11 +234,13 @@ fn mark_atomics_device_local(entry: &EntryFunction<'_>) {
 fn compile(
     module: LlvmModule,
     arch: &GfxArch,
+    opt_level: OptimizationLevel,
     assembly: Assembly,
 ) -> Result<(Vec<u8>, Option<String>), String> {
     init_amdgpu();
 
-    let features = CString::new(features_for(arch)).expect("static feature string");
+    let features =
+        CString::new(features_for(arch)).expect("static feature string should have no NUL");
     // AMD code objects require position-independent code.
     let machine = TargetMachine::new(&TargetSpec {
         triple: TRIPLE,
@@ -240,12 +248,13 @@ fn compile(
         features: &features,
         reloc: LLVMRelocMode::LLVMRelocPIC,
         code_model: LLVMCodeModel::LLVMCodeModelDefault,
+        opt_level,
     })?;
     machine.set_data_layout(&module);
 
     // SAFETY: the module is live, stamped with the AMDGPU triple and layout.
     unsafe { lower_to_device_libs(module.raw(), arch)? };
-    module.run_passes(PASS_PIPELINE, &machine)?;
+    module.run_passes(pass_pipeline(opt_level), &machine)?;
 
     // Emission consumes a module, so the assembly comes from a copy.
     let asm = if assembly == Assembly::Keep {
@@ -267,7 +276,17 @@ pub(crate) fn compile_to_object(
     arch: &GfxArch,
     assembly: Assembly,
 ) -> Result<(Vec<u8>, Option<String>), String> {
-    compile(LlvmModule::new(ir)?, arch, assembly)
+    compile(LlvmModule::new(ir)?, arch, OptimizationLevel::O3, assembly)
+}
+
+#[cfg(test)]
+pub(crate) fn compile_to_object_at(
+    ir: &str,
+    arch: &GfxArch,
+    opt_level: OptimizationLevel,
+    assembly: Assembly,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    compile(LlvmModule::new(ir)?, arch, opt_level, assembly)
 }
 
 /// # Safety
@@ -667,6 +686,38 @@ entry:
             3,
             "lld must give ET_DYN"
         );
+    }
+
+    #[test]
+    fn emits_a_linked_shared_object_at_every_opt_level() {
+        let ir = r#"
+define void @k(ptr addrspace(1) %out, float %a, float %b) {
+entry:
+  %sum = fadd float %a, %b
+  store float %sum, ptr addrspace(1) %out, align 4
+  ret void
+}
+"#;
+        let arch = GfxArch::parse("gfx1201");
+        let finalized =
+            finalize_ir(ir, "k", &arch, Dim3::new_1d(64), &[], AtomicReads::None).unwrap();
+        for level in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+            OptimizationLevel::O3,
+        ] {
+            let (object, _) =
+                compile_to_object_at(&finalized, &arch, level, Assembly::Skip).unwrap();
+            assert_eq!(&object[..4], b"\x7fELF", "{level}");
+            let code = crate::amdgpu::lld::link_relocatable(&object, "k").unwrap();
+            assert_eq!(&code[..4], b"\x7fELF", "{level}");
+            assert_eq!(
+                u16::from_le_bytes([code[16], code[17]]),
+                3,
+                "{level}: lld should give ET_DYN"
+            );
+        }
     }
 
     fn finalize_ir(

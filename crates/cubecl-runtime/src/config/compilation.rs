@@ -86,6 +86,11 @@ pub struct CompilationConfig {
     /// tunes apart: a winner that spills is measured like any other.
     #[serde(default = "refuse_register_spills_in_races_by_default")]
     pub refuse_register_spills_in_races: bool,
+    /// LLVM JIT optimization level (`O0` through `O3`). Non-default levels use separate persistent
+    /// compilation and autotune cache namespaces so lower-optimization builds never serve default
+    /// `O3` runs. Set by `CUBECL_JIT_OPT_LEVEL`.
+    #[serde(default)]
+    pub opt_level: OptimizationLevel,
 }
 
 /// Races refuse a spilling candidate's warmup unless told otherwise: enough to measure the
@@ -111,6 +116,7 @@ impl Default for CompilationConfig {
             parallelism: Default::default(),
             refuse_register_spills: Default::default(),
             refuse_register_spills_in_races: refuse_register_spills_in_races_by_default(),
+            opt_level: Default::default(),
         }
     }
 }
@@ -174,6 +180,40 @@ impl core::fmt::Display for F16Evaluation {
             Self::PerOperation => "per-operation",
             Self::Chain => "chain",
             Self::Accumulators => "accumulators",
+        })
+    }
+}
+
+/// Optimization level for LLVM JIT compilation (`default<O0>` through `default<O3>`).
+///
+/// Defaults to [`O3`](Self::O3) for full optimization. Lower levels trade runtime kernel
+/// throughput for faster compilation, such as in test suites.
+#[derive(
+    Default, Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum OptimizationLevel {
+    /// No IR optimization (`default<O0>`, `LLVMCodeGenLevelNone`).
+    #[serde(rename = "O0")]
+    O0,
+    /// Fast optimization (`default<O1>`, `LLVMCodeGenLevelLess`).
+    #[serde(rename = "O1")]
+    O1,
+    /// Balanced optimization (`default<O2>`, `LLVMCodeGenLevelDefault`).
+    #[serde(rename = "O2")]
+    O2,
+    /// Full optimization (`default<O3>`, `LLVMCodeGenLevelAggressive`).
+    #[default]
+    #[serde(rename = "O3")]
+    O3,
+}
+
+impl core::fmt::Display for OptimizationLevel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::O0 => "O0",
+            Self::O1 => "O1",
+            Self::O2 => "O2",
+            Self::O3 => "O3",
         })
     }
 }
@@ -319,6 +359,39 @@ mod tests {
             assert_eq!(
                 serde_json::to_string(&mode).unwrap(),
                 alloc::format!("\"{mode}\"")
+            );
+        }
+    }
+
+    #[test]
+    fn opt_level_defaults_to_o3() {
+        assert_eq!(
+            CompilationConfig::default().opt_level,
+            OptimizationLevel::O3
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn opt_level_deserializes_from_toml() {
+        let config: crate::config::CubeClRuntimeConfig =
+            toml::from_str("[compilation]\nopt_level = \"O1\"").unwrap();
+
+        assert_eq!(config.compilation.opt_level, OptimizationLevel::O1);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn opt_level_display_writes_the_config_name() {
+        for level in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+            OptimizationLevel::O3,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&level).unwrap(),
+                alloc::format!("\"{level}\"")
             );
         }
     }

@@ -132,6 +132,7 @@ fn opening_a_table_drops_the_earlier_layouts_only() {
         hardware: "cuda_l4",
         tuner: "matmul",
         refuses_register_spills: false,
+        opt_level: crate::config::compilation::OptimizationLevel::O3,
     });
 
     let mut left = persistence::Database::open_active()

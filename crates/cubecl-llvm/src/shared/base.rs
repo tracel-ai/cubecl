@@ -57,7 +57,9 @@ use cubecl_opt::passes::{
     simple_cse::SimpleCSEPass, sroa::SROAPass, stack_move::RemoveStackMoves,
 };
 use cubecl_runtime::{
-    compiler::CompilationError, config::compilation::F16Evaluation, kernel::BufferIOAttr,
+    compiler::CompilationError,
+    config::compilation::{F16Evaluation, OptimizationLevel},
+    kernel::BufferIOAttr,
 };
 use pliron::{
     operation::verify_operation,
@@ -91,6 +93,11 @@ pub struct PlironOptions {
     pub grid_constants: bool,
     /// Whether to retain compiled object bytes in the resulting engine for caching.
     pub keep_object: bool,
+    /// LLVM JIT optimization level (`O0` through `O3`). Defaults to `O3`.
+    pub opt_level: OptimizationLevel,
+    /// Whether to retain textual LLVM IR on compiled GPU modules even when dumps and full
+    /// compilation logging are off.
+    pub keep_ir: bool,
 }
 
 #[cfg(feature = "amdgpu")]
@@ -101,8 +108,8 @@ pub struct AmdGpuModule {
     pub code_object: Bytes,
     /// Kernel entry point symbol.
     pub entrypoint: String,
-    /// IR for logging and cache keys.
-    pub ir: String,
+    /// Textual LLVM IR, populated only when requested via `keep_ir`, dumps, or full logging.
+    pub ir: Option<String>,
     /// Assembly available when `CUBECL_DEBUG_PLIRON` is set.
     pub asm: Option<String>,
     /// Shared memory required per launch, in bytes.
@@ -119,8 +126,8 @@ pub struct NvptxModule {
     pub ptx: Vec<core::ffi::c_char>,
     /// Kernel entry point symbol.
     pub entrypoint: String,
-    /// IR for logging and cache keys.
-    pub ir: String,
+    /// Textual LLVM IR, populated only when requested via `keep_ir`, dumps, or full logging.
+    pub ir: Option<String>,
     /// Shared memory required per launch, in bytes.
     pub shared_memory_size: usize,
     /// Buffer access modes in binding order.
@@ -156,9 +163,9 @@ impl core::fmt::Display for PlironArtifact {
         match self {
             PlironArtifact::Jit(engine) => write!(f, "{engine}"),
             #[cfg(feature = "amdgpu")]
-            PlironArtifact::AmdGpuCode(module) => write!(f, "{}", module.ir),
+            PlironArtifact::AmdGpuCode(module) => f.write_str(module.ir.as_deref().unwrap_or("")),
             #[cfg(feature = "nvptx")]
-            PlironArtifact::NvptxCode(module) => write!(f, "{}", module.ir),
+            PlironArtifact::NvptxCode(module) => f.write_str(module.ir.as_deref().unwrap_or("")),
         }
     }
 }
@@ -234,9 +241,12 @@ impl PlironCompiler {
                 let arch = options.arch.as_ref().ok_or_else(|| {
                     generic("the AMDGPU target needs the device it compiles for".to_string())
                 })?;
-                Ok(PlironArtifact::AmdGpuCode(
-                    self.compile_amdgpu(kernel, arch)?,
-                ))
+                Ok(PlironArtifact::AmdGpuCode(self.compile_amdgpu(
+                    kernel,
+                    arch,
+                    options.opt_level,
+                    options.keep_ir,
+                )?))
             }
             #[cfg(feature = "nvptx")]
             LlvmTarget::Nvptx => {
@@ -248,6 +258,8 @@ impl PlironCompiler {
                     arch,
                     options.ptx_version,
                     options.grid_constants,
+                    options.opt_level,
+                    options.keep_ir,
                 )?))
             }
         }
@@ -267,6 +279,7 @@ impl PlironCompiler {
             lowered.io,
             lowered.debug_info,
             options.keep_object,
+            options.opt_level,
         )
         .map_err(|err| generic(format!("converting to LLVM IR: {err}")))
     }
@@ -276,6 +289,8 @@ impl PlironCompiler {
         self,
         kernel: KernelDefinition,
         arch: &GfxArch,
+        opt_level: OptimizationLevel,
+        keep_ir: bool,
     ) -> Result<AmdGpuModule, CompilationError> {
         let module = kernel.body.state().module;
         let ir = KernelIr::of(&kernel);
@@ -316,6 +331,8 @@ impl PlironCompiler {
                 peers,
             },
             kernel.settings.debug_info,
+            opt_level,
+            keep_ir,
         )
         .map_err(|err| {
             generic(format!(
@@ -333,6 +350,8 @@ impl PlironCompiler {
         arch: SmArch,
         ptx_version: Option<PtxVersion>,
         grid_constants: bool,
+        opt_level: OptimizationLevel,
+        keep_ir: bool,
     ) -> Result<NvptxModule, CompilationError> {
         let module = kernel.body.state().module;
         let ir = KernelIr::of(&kernel);
@@ -378,6 +397,8 @@ impl PlironCompiler {
                 tensor_maps,
             },
             kernel.settings.debug_info,
+            opt_level,
+            keep_ir,
         )
         .map_err(|err| {
             generic(format!(

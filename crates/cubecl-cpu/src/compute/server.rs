@@ -140,6 +140,7 @@ impl CpuComputeServer {
             kernels: KernelLoader::new(CpuKernelCompiler::new(
                 PlironOptions {
                     f16_evaluation,
+                    opt_level: config.compilation.opt_level,
                     ..Default::default()
                 },
                 #[cfg(compilation_cache)]

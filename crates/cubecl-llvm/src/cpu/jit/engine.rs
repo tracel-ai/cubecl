@@ -8,16 +8,18 @@ use crate::{
     prelude::{Context, ModuleOp},
     shared::{
         debug_info::{check_debug_info, convert_module},
-        llvm_module::{LlvmModule, TargetMachine},
+        llvm_module::{LlvmModule, TargetMachine, pass_pipeline},
     },
 };
 use cubecl_core::{codegen::KernelDump, ir::settings::DebugInfo};
 use cubecl_environment::{backtrace::BackTrace, bytes::Bytes};
-use cubecl_runtime::{compiler::CompilationError, kernel::BufferIOAttr};
+use cubecl_runtime::{
+    compiler::CompilationError, config::compilation::OptimizationLevel, kernel::BufferIOAttr,
+};
 use llvm_sys::target_machine::LLVMCodeGenFileType;
 use pliron_llvm::llvm_sys::core::LLVMContext;
 use std::{
-    ffi::{CStr, c_void},
+    ffi::c_void,
     fmt::Display,
     sync::{Arc, Mutex, Once},
 };
@@ -79,6 +81,7 @@ impl PlironEngine {
             io,
             DebugInfo::None,
             keep_object,
+            OptimizationLevel::O3,
         )
     }
 
@@ -92,6 +95,7 @@ impl PlironEngine {
     /// # Panics
     /// When LLVM cannot create the JIT or the target machine, or cannot optimize, emit or link
     /// the kernel.
+    #[allow(clippy::too_many_arguments)]
     pub fn compile_with_debug_info(
         ctx: &Context,
         module: ModuleOp,
@@ -100,6 +104,7 @@ impl PlironEngine {
         io: Vec<BufferIOAttr>,
         debug_info: DebugInfo,
         keep_object: bool,
+        opt_level: OptimizationLevel,
     ) -> pliron::result::Result<Self> {
         init_native();
 
@@ -121,10 +126,10 @@ impl PlironEngine {
             llvm_module.add_function_enum_attribute("uwtable", 2);
         }
         let jit = Jit::new(symbols, debug_info != DebugInfo::None).expect("failed to create LLJIT");
-        let machine = TargetMachine::native(&llvm_module, jit.code_model())
+        let machine = TargetMachine::native(&llvm_module, jit.code_model(), opt_level)
             .unwrap_or_else(|err| panic!("failed to create native target machine: {err}"));
         llvm_module
-            .run_passes(PASS_PIPELINE, &machine)
+            .run_passes(pass_pipeline(opt_level), &machine)
             .unwrap_or_else(|err| panic!("LLVM optimization failed for '{kernel_name}': {err}"));
         dump.write("llvm.opt.ll", || llvm_module.print());
 
@@ -240,11 +245,8 @@ pub(crate) fn to_llvm_module(
 ) -> pliron::result::Result<LlvmModule> {
     let llvm_ctx = LLVMContext::default();
     let llvm_module = convert_module(ctx, &llvm_ctx, module, debug_info, true)?;
-    let llvm_module = LlvmModule::new(&llvm_module.to_string())
-        .unwrap_or_else(|err| panic!("LLVM IR does not parse for '{kernel_name}': {err}"));
+    let llvm_module = LlvmModule::from_pliron(llvm_ctx, llvm_module)
+        .unwrap_or_else(|err| panic!("LLVM IR does not convert for '{kernel_name}': {err}"));
     check_debug_info(&llvm_module, kernel_name, debug_info);
     Ok(llvm_module)
 }
-
-/// Optimization pipeline for JIT compilation.
-const PASS_PIPELINE: &CStr = c"default<O3>";

@@ -17,6 +17,8 @@ use cubecl_core::{
     zspace::{Shape, Strides},
 };
 use cubecl_llvm::PlironCompiler;
+#[cfg(compilation_cache)]
+use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::{
     allocator::ContiguousMemoryLayoutPolicy,
     config::{CubeClRuntimeConfig, RuntimeConfig, compilation::F16Evaluation},
@@ -276,7 +278,10 @@ impl DeviceService for CpuComputeServer {
         #[cfg(compilation_cache)]
         let store = cubecl_server::compiler::ArtifactStore::new(
             cubecl_server::compiler::ArtifactRoot::Cpu,
-            &fingerprint,
+            cache_namespace(
+                &fingerprint,
+                CubeClRuntimeConfig::get().compilation.opt_level,
+            ),
         );
 
         CpuComputeServer::new(
@@ -334,6 +339,16 @@ impl Runtime for CpuRuntime {
     }
 }
 
+/// The persistent cache namespace for CPU compiled objects. Non-default LLVM optimization levels
+/// get their own namespace so lower-optimization binaries never serve default `O3` runs.
+#[cfg(compilation_cache)]
+fn cache_namespace(fingerprint: &str, opt_level: OptimizationLevel) -> String {
+    match opt_level {
+        OptimizationLevel::O3 => fingerprint.to_string(),
+        level => format!("{fingerprint}-{level}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +387,19 @@ mod tests {
         assert_eq!(
             description.name,
             CpuRuntime::client(&CpuDevice).properties().identity.name
+        );
+    }
+
+    #[cfg(compilation_cache)]
+    #[test]
+    fn cache_namespace_separates_opt_levels() {
+        assert_eq!(
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O3),
+            "cpu-x86_64"
+        );
+        assert_ne!(
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O3),
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O1),
         );
     }
 }

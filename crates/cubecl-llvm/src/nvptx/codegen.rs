@@ -12,7 +12,9 @@ use crate::{
         NvptxModule,
         buffer_params::{AtomicReads, annotate_buffer_params},
         debug_info::{check_debug_info, convert_module},
-        llvm_module::{EntryFunction, LlvmModule, TargetMachine, TargetSpec},
+        llvm_module::{
+            EntryFunction, LlvmModule, TargetMachine, TargetSpec, needs_ir_text, pass_pipeline,
+        },
         llvm_options::{read_llvm_options, set_llvm_option},
         math_library::redirect_intrinsics,
     },
@@ -24,6 +26,7 @@ use cubecl_core::{
         settings::{DebugInfo, Dim3},
     },
 };
+use cubecl_runtime::config::compilation::OptimizationLevel;
 use llvm_sys::target_machine::{LLVMCodeGenFileType, LLVMCodeModel, LLVMRelocMode};
 use pliron_llvm::llvm_sys::core::LLVMContext;
 use std::{ffi::CStr, fmt::Write, sync::Once};
@@ -32,8 +35,6 @@ const TRIPLE: &CStr = c"nvptx64-nvidia-cuda";
 
 /// LLVM calling convention for PTX kernel entry points.
 const PTX_KERNEL_CC: u32 = 71;
-
-const PASS_PIPELINE: &CStr = c"default<O3>";
 
 static INIT_NVPTX: Once = Once::new();
 
@@ -104,6 +105,7 @@ pub struct NvptxEntry {
     pub tensor_maps: TensorMapParams,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn emit_ptx(
     ctx: &Context,
     module: ModuleOp,
@@ -112,21 +114,24 @@ pub fn emit_ptx(
     ptx_version: Option<PtxVersion>,
     entry: NvptxEntry,
     debug_info: DebugInfo,
+    opt_level: OptimizationLevel,
+    keep_ir: bool,
 ) -> Result<NvptxModule, String> {
     let eff_arch = effective_arch(arch, ptx_version);
     let llvm_ctx = LLVMContext::default();
     let converted =
         convert_module(ctx, &llvm_ctx, module, debug_info, false).map_err(|err| err.to_string())?;
 
-    let ir = name_inlined_functions(directives_only(converted.to_string(), debug_info));
-    let module = LlvmModule::new(&ir)?;
+    let module = adopt_module(llvm_ctx, converted, debug_info)?;
     check_debug_info(&module, entrypoint, debug_info);
     finalize(&module, entrypoint, &eff_arch, &entry)?;
-    let ir = module.print();
     // Written before the compile, so a kernel LLVM aborts on leaves its module behind.
     let dump = KernelDump::new(entrypoint);
-    dump.write("nvptx.ll", || &ir);
-    let ptx = compile(module, &eff_arch, ptx_version)?;
+    let ir = (keep_ir || dump.is_enabled() || needs_ir_text()).then(|| module.print());
+    if let Some(ir) = &ir {
+        dump.write("nvptx.ll", || ir);
+    }
+    let ptx = compile(module, &eff_arch, ptx_version, opt_level)?;
     dump.write("nvptx.ptx", || &ptx);
 
     Ok(NvptxModule {
@@ -136,6 +141,21 @@ pub fn emit_ptx(
         shared_memory_size: entry.shared_memory_size,
         io: entry.io,
     })
+}
+
+/// Adopts `converted` directly when no debug-info text rewrites are needed, otherwise rewrites
+/// the textual IR and parses it into a fresh module.
+fn adopt_module(
+    llvm_ctx: LLVMContext,
+    converted: pliron_llvm::llvm_sys::core::LLVMModule,
+    debug_info: DebugInfo,
+) -> Result<LlvmModule, String> {
+    match debug_info {
+        DebugInfo::None => LlvmModule::from_pliron(llvm_ctx, converted),
+        DebugInfo::LineTables | DebugInfo::Full => LlvmModule::new(&name_inlined_functions(
+            directives_only(converted.to_string(), debug_info),
+        )),
+    }
 }
 
 /// `ir` with the debug data of each compile unit as `DebugDirectivesOnly`: only the `.file` and
@@ -265,6 +285,7 @@ fn compile(
     module: LlvmModule,
     arch: &SmArch,
     ptx_version: Option<PtxVersion>,
+    opt_level: OptimizationLevel,
 ) -> Result<String, String> {
     init_nvptx();
     // Instruction selection reads `ALLOW_FTZ_ATOMICS`.
@@ -280,12 +301,13 @@ fn compile(
         features: &features,
         reloc: LLVMRelocMode::LLVMRelocDefault,
         code_model: LLVMCodeModel::LLVMCodeModelDefault,
+        opt_level,
     })?;
     machine.set_data_layout(&module);
 
     // SAFETY: the module is live for the call.
     unsafe { lower_to_device_libs(module.raw())? };
-    module.run_passes(PASS_PIPELINE, &machine)?;
+    module.run_passes(pass_pipeline(opt_level), &machine)?;
     let bytes = machine.emit(module, LLVMCodeGenFileType::LLVMAssemblyFile)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -430,6 +452,11 @@ entry:
         arch: &SmArch,
         ptx_version: Option<PtxVersion>,
     ) -> Result<String, String> {
-        compile(LlvmModule::new(ir)?, arch, ptx_version)
+        compile(
+            LlvmModule::new(ir)?,
+            arch,
+            ptx_version,
+            OptimizationLevel::O3,
+        )
     }
 }

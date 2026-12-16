@@ -35,6 +35,11 @@ impl HipArtifactCompiler {
             options,
         }
     }
+
+    /// The options kernels are compiled with.
+    pub(crate) fn options(&self) -> &HipCompilationOptions {
+        &self.options
+    }
 }
 
 /// A code object ready for `hipModuleLoadData`, with what launching it needs:

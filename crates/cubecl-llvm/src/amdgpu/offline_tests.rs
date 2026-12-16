@@ -68,10 +68,10 @@ fn a_narrow_binding_loads_from_a_scalar_base() {
 fn an_unmarked_binding_keeps_its_element_index() {
     let arch = GfxArch::parse("gfx1201");
     let module = module_of(scale_kernel(AddressType::U32), &arch);
+    let ir = module.ir.as_deref().expect("module_of should retain IR");
     assert!(
-        !module.ir.contains("getelementptr inbounds nuw i8"),
-        "no byte offset:\n{}",
-        module.ir
+        !ir.contains("getelementptr inbounds nuw i8"),
+        "no byte offset:\n{ir}"
     );
     let asm = asm_of(scale_kernel(AddressType::U32), "gfx1201");
     let load = asm
@@ -642,8 +642,8 @@ fn a_peer_buffer_is_promised_nothing() {
         "the output is written, so it is promised nothing:\n{params:#?}"
     );
     let module = module_of(peer_tally_kernel(), &GfxArch::parse("gfx1151"));
-    let add = module
-        .ir
+    let ir = module.ir.as_deref().expect("module_of should retain IR");
+    let add = ir
         .lines()
         .find(|line| line.contains("atomicrmw add"))
         .expect("the kernel counts into the tally");
@@ -652,9 +652,8 @@ fn a_peer_buffer_is_promised_nothing() {
         "an atomic on a peer buffer synchronizes at system scope: {add}"
     );
     assert!(
-        !module.ir.contains("amdgpu.no.remote.memory"),
-        "an atomic of a peer kernel may touch remote memory:\n{}",
-        module.ir
+        !ir.contains("amdgpu.no.remote.memory"),
+        "an atomic of a peer kernel may touch remote memory:\n{ir}"
     );
 }
 
@@ -724,19 +723,18 @@ fn a_unit_fence_lowers_to_the_syncscope_of_its_scope() {
     ];
     fn check(kernel: impl CubeKernel, sync: SyncScope, name: Option<&str>, order: &str) {
         let module = module_of(kernel, &GfxArch::parse("gfx1201"));
-        let fenced = module
-            .ir
+        let ir = module.ir.as_deref().expect("module_of should retain IR");
+        let fenced = ir
             .lines()
             .any(|line| line.trim_start().starts_with("fence "));
         match name {
             Some(name) => assert!(
-                module.ir.contains(&format!("fence {name}{order}")),
-                "{sync:?} {order}:\n{}",
-                module.ir
+                ir.contains(&format!("fence {name}{order}")),
+                "{sync:?} {order}:\n{ir}"
             ),
-            None => assert!(!fenced, "{sync:?} {order}:\n{}", module.ir),
+            None => assert!(!fenced, "{sync:?} {order}:\n{ir}"),
         }
-        assert!(!module.ir.contains("s.barrier"), "{}", module.ir);
+        assert!(!ir.contains("s.barrier"), "{ir}");
     }
     for (sync, name) in table {
         check(
@@ -792,11 +790,69 @@ fn fp4_casts_compile_to_the_software_codec() {
     );
 }
 
+/// Without `keep_ir`, dumps, or full logging, compiling an AMDGPU kernel skips printing textual IR.
+#[test]
+fn default_compile_omits_textual_ir() {
+    let arch = GfxArch::parse("gfx1201");
+    let mut compiler = PlironCompiler {
+        target: LlvmTarget::AmdGpu,
+    };
+    let options = PlironOptions {
+        arch: Some(arch),
+        ..Default::default()
+    };
+    let PlironArtifact::AmdGpuCode(module) = compiler
+        .compile(scale_kernel(AddressType::U32).define(), &options)
+        .unwrap()
+    else {
+        unreachable!("the AMDGPU target produces a code object");
+    };
+    assert!(module.ir.is_none());
+    assert_eq!(&module.code_object[..4], b"\x7fELF");
+}
+
+/// Lower LLVM optimization levels (`O0`, `O1`, `O2`) compile real `CubeCL` kernels to linked code
+/// objects.
+#[test]
+fn real_kernels_compile_at_lower_opt_levels() {
+    use cubecl_runtime::config::compilation::OptimizationLevel;
+    use half::f16;
+
+    let arch = GfxArch::parse("gfx1201");
+    for level in [
+        OptimizationLevel::O0,
+        OptimizationLevel::O1,
+        OptimizationLevel::O2,
+    ] {
+        let mut compiler = PlironCompiler {
+            target: LlvmTarget::AmdGpu,
+        };
+        let options = PlironOptions {
+            arch: Some(arch.clone()),
+            opt_level: level,
+            ..Default::default()
+        };
+        for kernel in [
+            scale_kernel(AddressType::U32).define(),
+            cube_meeting_kernel().define(),
+            bf16_math_kernel().define(),
+            tile_product_kernel::<f16, f16, f16>((16, 16, 16)).define(),
+        ] {
+            let PlironArtifact::AmdGpuCode(module) = compiler.compile(kernel, &options).unwrap()
+            else {
+                unreachable!("the AMDGPU target produces a code object");
+            };
+            assert_eq!(&module.code_object[..4], b"\x7fELF", "{level}");
+        }
+    }
+}
+
 /// The assembly `kernel` compiles to for `arch`.
 fn asm_of(kernel: impl CubeKernel, arch: &str) -> String {
     let arch = GfxArch::parse(arch);
     let module = module_of(kernel, &arch);
-    compile_to_object(&module.ir, &arch, Assembly::Keep)
+    let ir = module.ir.as_deref().expect("module_of should retain IR");
+    compile_to_object(ir, &arch, Assembly::Keep)
         .unwrap()
         .1
         .unwrap()
@@ -805,8 +861,8 @@ fn asm_of(kernel: impl CubeKernel, arch: &str) -> String {
 /// The attributes on each parameter of the entry point `kernel` finalizes to for `arch`.
 fn entry_params(kernel: impl CubeKernel, arch: &str) -> Vec<String> {
     let module = module_of(kernel, &GfxArch::parse(arch));
-    let signature = module
-        .ir
+    let ir = module.ir.as_deref().expect("module_of should retain IR");
+    let signature = ir
         .lines()
         .find(|line| line.starts_with("define"))
         .expect("the module defines its entry point");
@@ -825,6 +881,7 @@ fn module_of(kernel: impl CubeKernel, arch: &GfxArch) -> AmdGpuModule {
     };
     let options = PlironOptions {
         arch: Some(arch.clone()),
+        keep_ir: true,
         ..Default::default()
     };
     let PlironArtifact::AmdGpuCode(module) = compiler.compile(kernel.define(), &options).unwrap()

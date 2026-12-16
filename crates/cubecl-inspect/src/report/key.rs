@@ -201,6 +201,7 @@ mod tests {
             hardware: "cuda_ptx-sm89_NVIDIA-L4_par58",
             tuner: "matmul-tune-gemm",
             refuses_register_spills: false,
+            opt_level: cubecl_runtime::config::compilation::OptimizationLevel::O3,
         }
         .namespace();
         let table = AutotuneTable::new(namespace.as_str()).expect("parses");
