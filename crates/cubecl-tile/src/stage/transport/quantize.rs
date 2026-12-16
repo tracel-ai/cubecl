@@ -289,6 +289,112 @@ pub fn calibrate<F: Float>(
     let from = comptime!(src.placement().space.clone());
     let read = src.nd_packed::<F, LW>(comptime!(Guard::Checked));
     let holder = comptime!(this.placement().holder());
+    let blocks = comptime!((load.as_stated().counts(&space).iter().product::<usize>() * n) as u32);
+    let block_lines = comptime!(block_line_count(&space, &from, &line));
+    if comptime!(
+        n == 1
+            && holder == ComputeScope::Plane
+            && (blocks == 1 || block_lines > UNROLLED_BLOCK_LINES)
+    ) {
+        calibrate_plane_cooperative::<F, LW>(this, &read, coarse, &from, line, value, two_levels);
+    } else {
+        calibrate_per_unit::<F, N, LW>(this, &read, coarse, &from, line, value, two_levels);
+    }
+}
+
+/// Calibrate each scale of `this` cooperatively across the plane: every lane scans strided lines
+/// of the block (`Monoid::Max` over magnitudes via `plane_max`), and lane 0 writes the scale.
+#[cube]
+fn calibrate_plane_cooperative<F: Float, LW: Size>(
+    this: &mut Tile,
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    coarse: f32,
+    #[comptime] from: &Space,
+    #[comptime] line: VectorTile,
+    #[comptime] value: QuantValue,
+    #[comptime] two_levels: bool,
+) {
+    let load = this.vector_tile();
+    let packing = this.packing();
+    let dtype = comptime!(packing.scale_dtype(this.element()));
+    let space = comptime!(this.placement().space.clone());
+    let (along, _) = comptime!(load.as_stated().along_one_dimension("Tile::quantize_from"));
+    let block =
+        comptime!(from.subspace(&from.shape().difference(space.shape()).collect::<Vec<_>>()));
+    let lines = comptime!(block_line_count(&space, from, &line));
+    let blocks = comptime!(ScaleBlocks {
+        along,
+        space: space.clone(),
+        from: from.clone(),
+        block: block.clone(),
+        line: line.clone(),
+    });
+    let count = comptime!(load.as_stated().counts(&space).iter().product::<usize>() as u32);
+    let unit = UNIT_POS_PLANE;
+    let width = PLANE_DIM;
+    for b in 0..count {
+        let start = load.start(b, &space);
+        let most = plane_block_largest::<F, LW>(read, &start, unit, width, &blocks, lines);
+        write_plane_scale::<F>(this, &start, unit, most, coarse, value, dtype, two_levels);
+    }
+}
+
+/// Largest magnitude of the block at `start`, reduced cooperatively across the plane.
+#[cube]
+fn plane_block_largest<F: Float, LW: Size>(
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    start: &Coords<u32>,
+    unit: u32,
+    width: u32,
+    #[comptime] blocks: &ScaleBlocks,
+    #[comptime] lines: usize,
+) -> F {
+    let mut most = F::new(0.0);
+    let mut l = unit;
+    while l < comptime!(lines as u32) {
+        let at = block_line_at(start, 0u32, comptime!(None), l, blocks);
+        most = max(
+            most,
+            line_largest::<F, LW>(read, &at, &blocks.from, blocks.line.clone()),
+        );
+        l += width;
+    }
+    plane_max(most)
+}
+
+/// Write a plane-reduced block scale from lane 0 into `this` at `start`.
+#[cube]
+fn write_plane_scale<F: Float>(
+    this: &mut Tile,
+    start: &Coords<u32>,
+    unit: u32,
+    most: F,
+    coarse: f32,
+    #[comptime] value: QuantValue,
+    #[comptime] dtype: ScaleDtype,
+    #[comptime] two_levels: bool,
+) {
+    let scale = f32::cast_from(block_scale::<F>(most, coarse, value, dtype, two_levels));
+    if unit == 0 {
+        this.write_scales::<Const<1>>(start, Vector::new(scale));
+    }
+}
+
+/// Calibrate `this`'s scales one unit (or lane-shared word) per block.
+#[cube]
+fn calibrate_per_unit<F: Float, N: Size, LW: Size>(
+    this: &mut Tile,
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    coarse: f32,
+    #[comptime] from: &Space,
+    #[comptime] line: VectorTile,
+    #[comptime] value: QuantValue,
+    #[comptime] two_levels: bool,
+) {
+    let load = this.vector_tile();
+    let n = comptime!(load.values());
+    let space = comptime!(this.placement().space.clone());
+    let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
     let blocks = comptime!((load.as_stated().counts(&space).iter().product::<usize>() * n) as u32);
@@ -322,14 +428,14 @@ pub fn calibrate<F: Float>(
         calibrate_word::<F, N, LW>(
             &mut scales,
             &*this,
-            &read,
+            read,
             &start,
             in_load,
             per,
             coarse,
             member,
             team,
-            &from,
+            from,
             line.clone(),
             value,
             two_levels,
@@ -812,6 +918,12 @@ fn scaled_in_source<F: Float, N: Size>(line: Vector<F, N>, scale: f32) -> (Vecto
         Vector::<f32, N>::cast_from(line / Vector::new(scale)),
         scale == F::new(0.0),
     )
+}
+
+/// Lines of `line` that cover one block of `from` outside `space`.
+fn block_line_count(space: &Space, from: &Space, line: &VectorTile) -> usize {
+    let block = from.subspace(&from.shape().difference(space.shape()).collect::<Vec<_>>());
+    block.tiles(&line.space())
 }
 
 /// Whether each `load` of values spanning `values` is one block alone under its scale, the
