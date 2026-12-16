@@ -1355,8 +1355,8 @@ pub fn test_ieee_constant_folds<R: Runtime>(client: Client) {
                 // `v % 1.0` is the remainder, not `v`.
                 assert!((at(0, 0) - 0.5 as $ty).abs() <= <$ty>::EPSILON * 4.0);
                 assert_eq!(at(1, 0), 0.0 as $ty);
-                // `fmod(inf, 1)` and `fmod(NaN, 1)` are NaN.
                 if strict_ieee {
+                    assert_eq!(at(2, 0).to_bits(), (-0.0 as $ty).to_bits(), "-4 % 1");
                     assert!(at(4, 0).is_nan(), "fmod(NaN, 1)");
                     assert!(at(5, 0).is_nan(), "fmod(inf, 1)");
                 }

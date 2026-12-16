@@ -60,10 +60,9 @@ const F32_HEADROOM: u32 = u32::BITS - f32::MANTISSA_DIGITS;
 /// For finite `|x| >= |y| > 0`, express both magnitudes at the divisor's scale.
 /// The remainder in those units is `(x_sig * 2^gap) % y_sig`. Reducing after
 /// each shift gives the same result without forming the full product.
-/// See the algorithm notes in [LLVM libc] and [glibc].
+/// See [LLVM libc's fmod algorithm] for the significand reduction.
 ///
-/// [LLVM libc]: https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/libc/src/__support/FPUtil/generic/FMod.h#L60-L78
-/// [glibc]: https://github.com/bminor/glibc/blob/glibc-2.41/sysdeps/ieee754/flt-32/e_fmodf.c#L23-L57
+/// [LLVM libc's fmod algorithm]: https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/libc/src/__support/FPUtil/generic/FMod.h#L60-L78
 ///
 /// # Assumptions
 ///
@@ -71,7 +70,8 @@ const F32_HEADROOM: u32 = u32::BITS - f32::MANTISSA_DIGITS;
 ///
 /// # Guarantees
 ///
-/// Reduces the significands exactly and preserves the dividend's sign, including for zero.
+/// Returns NaN if either operand is NaN, the dividend is infinite, or the divisor is zero.
+/// Otherwise, the remainder is exact and has the dividend's sign, even when it is zero.
 #[cube]
 pub fn f32_remainder<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
     let sign = Vector::new(0x8000_0000u32);
