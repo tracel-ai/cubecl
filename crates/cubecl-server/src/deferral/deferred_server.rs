@@ -16,10 +16,7 @@ use crate::execution::LaunchMode;
 use crate::id::GraphId;
 use crate::kernel::CubeKernel;
 use crate::logging::ServerLogger;
-use crate::memory_management::{
-    AllocationFailure, AllocationRetry, ManagedMemoryHandle, MemoryAllocationMode,
-    StreamMemoryReport,
-};
+use crate::memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport};
 use crate::server::{
     BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, CubeCount, Handle,
     KernelArguments, PeerAccess, ProfileError, ProfilingToken, Reduction, SendOutcome, SendReport,
@@ -129,14 +126,6 @@ impl<S: DeferredRunner> DeferredServer<S> {
     pub(crate) fn inner_mut(&mut self) -> &mut S {
         &mut self.inner
     }
-
-    /// Resolves the waiting launches, whose bindings may hold the room the refused allocation
-    /// needs, then makes room and retries it.
-    #[cold]
-    fn reclaim_and_initialize(&mut self, retry: AllocationRetry) -> Result<(), ServerError> {
-        self.resolve_pending();
-        self.inner.reclaim_and_initialize(retry)
-    }
 }
 
 #[deny(clippy::missing_trait_methods)]
@@ -163,11 +152,14 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        match self.inner.try_initialize_memory(memory, size, stream_id) {
-            Ok(()) => Ok(()),
-            Err(AllocationFailure::Reclaimable(retry)) => self.reclaim_and_initialize(retry),
-            Err(AllocationFailure::Failed(error)) => Err(error),
-        }
+        #[cfg(multi_threading)]
+        let deferrer = &mut self.deferrer;
+        self.inner
+            .initialize_memory_with(memory, size, stream_id, |inner, retry| {
+                #[cfg(multi_threading)]
+                deferrer.resolve_pending(inner);
+                inner.reclaim_and_initialize(retry)
+            })
     }
 
     #[inline]
@@ -256,7 +248,7 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
         #[cfg(multi_threading)]
         // SAFETY: caller upholds `Server::launch`'s safety contract.
         unsafe {
-            self.deferrer.launch(
+            self.deferrer.defer_or_launch(
                 &mut self.inner,
                 &self.utilities,
                 kernel,

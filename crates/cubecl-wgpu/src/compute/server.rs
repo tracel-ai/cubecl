@@ -515,21 +515,8 @@ impl<C: WgpuCompiler> Server for WgpuComputeServer<C> {
         // A discarded launch stages none either way. It was never going to write, so a
         // failure in it leaves nothing stale, and tainting its buffers would
         // fail unrelated reads of memory the run deliberately left alone.
-        let id = self.artifact_id(kernel.as_ref(), &args);
-        if launch_mode == LaunchMode::Queue {
-            self.pipelines.enqueue_with_id(kernel, id);
-            return;
-        }
-        if launch_mode == LaunchMode::Execute {
-            // SAFETY: forwarded from the caller.
-            unsafe { self.load_and_run(kernel.as_ref(), id, count, args, stream_id) };
-            return;
-        }
-        if let Err(err) = self.load_kernel(kernel.as_ref(), &id) {
-            self.scheduler
-                .get_or_insert(&stream_id)
-                .profile_failure(&ServerError::Launch(err));
-        }
+        // SAFETY: forwarded from the caller.
+        unsafe { self.launch_eager(kernel, count, args, stream_id, launch_mode) }
     }
 
     fn compile_queued(&mut self) {
@@ -918,8 +905,7 @@ impl<C: WgpuCompiler> DeferredRunner for WgpuComputeServer<C> {
         // work enqueued, so a failure — or a panic — anywhere in it leaves a
         // read of those buffers failing on the error rather than copying
         // bytes nothing wrote.
-        let mut written = self.write_set();
-        written.extend(args.buffers_written(io.as_deref()).cloned());
+        let written = self.written_buffers(&args, io.as_deref());
         let Some(written) = PeerLaunch::default().refuse_forbidden_writes(
             self,
             stream_id,
@@ -1005,6 +991,10 @@ impl<C: WgpuCompiler> DeferredRunner for WgpuComputeServer<C> {
         self.fail_outputs(stream_id, args, error);
     }
 
+    fn on_compile_failure(&mut self, stream_id: StreamId, error: &ServerError) {
+        self.on_failure(stream_id, error);
+    }
+
     fn try_initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
@@ -1039,14 +1029,10 @@ impl<C: WgpuCompiler> DeferredRunner for WgpuComputeServer<C> {
         self.scheduler.flush_all();
         drop(self.scheduler.relocating(stream_id).reclaim());
         let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
-        let reserved = match stream
+        let reserved = stream
             .memory
             .reserve(size_bytes, PageUpdate::Allow, failures)
-        {
-            Ok(reserved) => reserved,
-            Err(error) => return Err(self.fail_unallocated(&memory, error.into())),
-        };
-        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
+            .map_err(|error| failures.fail_handle_unallocated(&memory, error.into()))?;
         stream.memory.bind(reserved, memory, 0, failures);
         Ok(())
     }

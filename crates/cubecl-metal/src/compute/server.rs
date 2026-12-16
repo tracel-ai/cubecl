@@ -127,16 +127,6 @@ impl MetalComputeServer {
         self.timestamps.failure(error);
     }
 
-    /// Compiles the kernel of a discarded launch. It claims none of its buffers when the kernel
-    /// fails: it was never going to write, so a failure in it leaves nothing stale, and tainting
-    /// its buffers would fail unrelated reads of memory the run deliberately left alone. Its
-    /// profiling window hears the failure instead.
-    fn compile_discarded(&mut self, kernel: &dyn CubeKernel, id: &ArtifactId<()>) {
-        if let Err(err) = self.load_kernel(kernel, id) {
-            self.profile_failure(&ServerError::Launch(err));
-        }
-    }
-
     /// The grid dimensions this launch runs with, host-read from the count
     /// buffer when the count is dynamic.
     ///
@@ -334,21 +324,8 @@ impl Server for MetalComputeServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
-        let id = self.artifact_id(kernel.as_ref(), &bindings);
-        if launch_mode == LaunchMode::Queue {
-            self.kernels().enqueue_with_id(kernel, id);
-            return;
-        }
-        if launch_mode == LaunchMode::Execute {
-            // Compilation comes first — memoized, so a launch after the first pays a map
-            // lookup — because the write scope stages what the compiled kernel says it writes.
-            // SAFETY: forwarded from the caller.
-            unsafe { self.load_and_run(kernel.as_ref(), id, count, bindings, stream_id) };
-            return;
-        }
-        // A discarded launch stops right here, after compilation and before
-        // anything that touches a buffer.
-        self.compile_discarded(kernel.as_ref(), &id);
+        // SAFETY: forwarded from the caller.
+        unsafe { self.launch_eager(kernel, count, bindings, stream_id, launch_mode) }
     }
 
     fn sync(
@@ -622,8 +599,7 @@ impl DeferredRunner for MetalComputeServer {
                 // The launch cannot run, so its outputs take the failure
                 // exactly as a failed launch's would: a tainted or unreadable
                 // count buffer travels to everything downstream of it.
-                let mut written = self.write_set();
-                written.extend(bindings.buffers_written(io.as_deref()).cloned());
+                let written = self.written_buffers(&bindings, io.as_deref());
                 self.fail_writing(stream_id, written, err);
                 return;
             }
@@ -639,8 +615,7 @@ impl DeferredRunner for MetalComputeServer {
         // read of those buffers failing on the error rather than copying
         // bytes nothing wrote. An input that already carries a failure skips
         // the launch instead, and the scope settles that too.
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(io.as_deref()).cloned());
+        let written = self.written_buffers(&bindings, io.as_deref());
         let Some(written) = PeerLaunch::default().refuse_forbidden_writes(
             self,
             stream_id,
@@ -662,6 +637,10 @@ impl DeferredRunner for MetalComputeServer {
 
     fn fail_launch(&mut self, error: LaunchError, bindings: &KernelArguments, stream_id: StreamId) {
         self.fail_outputs(stream_id, bindings, ServerError::Launch(error));
+    }
+
+    fn on_compile_failure(&mut self, stream_id: StreamId, error: &ServerError) {
+        self.on_failure(stream_id, error);
     }
 
     fn try_initialize_memory(

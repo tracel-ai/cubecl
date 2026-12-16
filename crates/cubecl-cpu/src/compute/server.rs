@@ -189,22 +189,6 @@ impl CpuComputeServer {
         }
     }
 
-    /// Compiles the kernel of a discarded launch. It stages nothing: it was never going to
-    /// write, so a failure leaves nothing stale. It touches no buffer either, since resolving a
-    /// resource or a dynamic count would materialize memory a discarded launch leaves unmapped.
-    fn compile_discarded(
-        &mut self,
-        kernel: &dyn CubeKernel,
-        id: &ArtifactId<BufferAlignment>,
-        stream_id: StreamId,
-    ) {
-        if let Err(err) = self.load_kernel(kernel, id) {
-            self.scheduler
-                .get_or_insert(&stream_id)
-                .profile_failure(&ServerError::Launch(err))
-        }
-    }
-
     /// Runs the launch in its write scope. The scope claims what the launch writes until the
     /// body proves the work enqueued, so a failure, or a panic, anywhere in it leaves a read of
     /// those buffers failing on the error rather than copying bytes nothing wrote. An input that
@@ -218,8 +202,7 @@ impl CpuComputeServer {
         stream_id: StreamId,
     ) {
         let io = loaded.mlir.io.as_deref();
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(io).cloned());
+        let written = self.written_buffers(&bindings, io);
         // A dynamic count travels outside `resources`, so `buffers_read` never names it, yet
         // the dispatch reads it as its grid dimensions: the read the skip exists to prevent.
         let count_read = match &count {
@@ -878,6 +861,10 @@ impl DeferredRunner for CpuComputeServer {
         self.fail_outputs(stream_id, bindings, error);
     }
 
+    fn on_compile_failure(&mut self, stream_id: StreamId, error: &ServerError) {
+        self.on_failure(stream_id, error);
+    }
+
     fn try_initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
@@ -905,10 +892,9 @@ impl DeferredRunner for CpuComputeServer {
         } = retry;
         let capture = self.scheduler.get_or_insert(&stream_id).capturing();
         let kind = kind_at(capture, stream_id, placement);
-        let reserved = match self.reclaim_and_retry(stream_id, size_bytes, kind, error) {
-            Ok(reserved) => reserved,
-            Err(err) => return Err(self.fail_unallocated(&memory, err.into())),
-        };
+        let reserved = self
+            .reclaim_and_retry(stream_id, size_bytes, kind, error)
+            .map_err(|err| self.fail_unallocated(&memory, err.into()))?;
         self.bind_placed(stream_id, reserved, memory, size_bytes, placement);
         Ok(())
     }
@@ -1026,19 +1012,8 @@ impl Server for CpuComputeServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
-        // Storage bases and pool offsets are 64-byte aligned. A view can weaken that
-        // guarantee, so a separate specialization is cached for its common alignment.
-        let id = self.artifact_id(kernel.as_ref(), &bindings);
-        match launch_mode {
-            LaunchMode::Queue => self.kernels.enqueue_with_id(kernel, id),
-            // SAFETY: forwarded from the caller.
-            LaunchMode::Execute => unsafe {
-                self.load_and_run(kernel.as_ref(), id, count, bindings, stream_id)
-            },
-            LaunchMode::Compile | LaunchMode::Resolve => {
-                self.compile_discarded(kernel.as_ref(), &id, stream_id)
-            }
-        }
+        // SAFETY: forwarded from the caller.
+        unsafe { self.launch_eager(kernel, count, bindings, stream_id, launch_mode) }
     }
 
     fn check(

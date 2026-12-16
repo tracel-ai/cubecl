@@ -1,8 +1,10 @@
 //! The inner compute server interface driven by [`DeferredServer`](super::DeferredServer).
 
+use alloc::boxed::Box;
 use cubecl_environment::stream::StreamId;
 
 use crate::compiler::{ArtifactId, CompilationTarget, KernelLoader, VariantOf};
+use crate::execution::LaunchMode;
 use crate::id::KernelId;
 use crate::kernel::CubeKernel;
 use crate::memory_management::{AllocationFailure, AllocationRetry, ManagedMemoryHandle};
@@ -82,6 +84,85 @@ pub trait DeferredRunner: ServerStorage + 'static {
     /// Claims only the declared outputs, never the buffers the kernel only reads.
     fn fail_launch(&mut self, error: LaunchError, bindings: &KernelArguments, stream_id: StreamId);
 
+    /// Reports a compilation failure for a discarded launch on `stream_id` to any active
+    /// measurement without claiming any buffer. Defaults to doing nothing.
+    ///
+    /// # Guarantees
+    ///
+    /// Claims no buffers.
+    #[allow(unused_variables)]
+    fn on_compile_failure(&mut self, stream_id: StreamId, error: &ServerError) {}
+
+    /// Loads `kernel` under `id` for a discarded launch, reporting any compilation failure on
+    /// `stream_id` without claiming any buffer.
+    ///
+    /// # Guarantees
+    ///
+    /// Claims no buffers on failure, and reports any load error through
+    /// [`on_compile_failure`](Self::on_compile_failure) before returning `None`.
+    fn compile_discarded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<VariantOf<Self::Target>>,
+        stream_id: StreamId,
+    ) -> Option<LoadedOf<Self>> {
+        self.load_kernel(kernel, id)
+            .map_err(|error| self.on_compile_failure(stream_id, &ServerError::Launch(error)))
+            .ok()
+    }
+
+    /// Handles a [`LaunchMode::Resolve`] launch, defaulting to compiling `kernel` without touching
+    /// buffers via [`compile_discarded`](Self::compile_discarded).
+    ///
+    /// # Guarantees
+    ///
+    /// Dispatches no device kernel and claims no buffers on compilation failure.
+    #[allow(unused_variables)]
+    fn resolve_launch(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: ArtifactId<VariantOf<Self::Target>>,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        drop(self.compile_discarded(kernel, &id, stream_id));
+    }
+
+    /// Handles a launch whose `launch_mode` does not execute on the device.
+    ///
+    /// # Assumptions
+    ///
+    /// `launch_mode` is [`LaunchMode::Queue`], [`LaunchMode::Compile`], or
+    /// [`LaunchMode::Resolve`].
+    ///
+    /// # Guarantees
+    ///
+    /// Dispatches no device kernel: enqueues `kernel` under `id` for [`LaunchMode::Queue`],
+    /// compiles it via [`compile_discarded`](Self::compile_discarded) for [`LaunchMode::Compile`],
+    /// and resolves it via [`resolve_launch`](Self::resolve_launch) for [`LaunchMode::Resolve`].
+    ///
+    /// # Panics
+    ///
+    /// When `launch_mode` is [`LaunchMode::Execute`], violating the Assumption that it is a
+    /// non-execute mode.
+    fn run_non_execute(
+        &mut self,
+        kernel: Box<dyn CubeKernel>,
+        id: ArtifactId<VariantOf<Self::Target>>,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) {
+        match launch_mode {
+            LaunchMode::Queue => self.kernels().enqueue_with_id(kernel, id),
+            LaunchMode::Compile => drop(self.compile_discarded(kernel.as_ref(), &id, stream_id)),
+            LaunchMode::Resolve => self.resolve_launch(kernel.as_ref(), id, bindings, stream_id),
+            LaunchMode::Execute => {
+                unreachable!("execute launches should run via dispatch_loaded")
+            }
+        }
+    }
+
     /// Gives `memory` `size` bytes of device memory on `stream_id`, never making room when the
     /// reservation is refused.
     ///
@@ -133,47 +214,70 @@ pub trait DeferredRunner: ServerStorage + 'static {
         }
     }
 
-    /// Dispatches `loaded` when it loaded, or leaves the outputs `bindings` declare carrying why
-    /// it did not.
+    /// Executes an eager launch of `kernel` over `count` with `bindings` on `stream_id`.
+    ///
+    /// # Guarantees
+    ///
+    /// Never defers the launch: non-execute modes forward to
+    /// [`run_non_execute`](Self::run_non_execute), while [`LaunchMode::Execute`] loads `kernel`
+    /// and either dispatches it via [`dispatch_loaded`](Self::dispatch_loaded) or leaves its
+    /// declared outputs carrying the load error via [`fail_launch`](Self::fail_launch).
     ///
     /// # Safety
     ///
     /// As [`Server::launch`](crate::server::Server::launch).
-    #[inline]
-    unsafe fn run_loaded(
+    unsafe fn launch_eager(
         &mut self,
-        loaded: Result<LoadedOf<Self>, LaunchError>,
-        kernel_id: KernelId,
+        kernel: Box<dyn CubeKernel>,
         count: CubeCount,
         bindings: KernelArguments,
         stream_id: StreamId,
+        launch_mode: LaunchMode,
     ) {
-        match loaded {
-            // SAFETY: forwarded from the caller.
-            Ok(loaded) => unsafe {
-                self.dispatch_loaded(loaded, kernel_id, count, bindings, stream_id)
-            },
-            Err(error) => self.fail_launch(error, &bindings, stream_id),
+        let id = self.artifact_id(kernel.as_ref(), &bindings);
+        if launch_mode != LaunchMode::Execute {
+            self.run_non_execute(kernel, id, bindings, stream_id, launch_mode);
+            return;
         }
+        let loaded = match self.load_kernel(kernel.as_ref(), &id) {
+            Ok(loaded) => loaded,
+            Err(error) => return self.fail_launch(error, &bindings, stream_id),
+        };
+        // SAFETY: forwarded from the caller.
+        unsafe { self.dispatch_loaded(loaded, id.kernel, count, bindings, stream_id) }
     }
 
-    /// Loads `kernel` under `id`, then [runs](Self::run_loaded) the launch: a launch executed on
-    /// arrival.
+    /// Gives `memory` `size` bytes of device memory on `stream_id`, handing a reclaimable refusal
+    /// to `reclaim`.
     ///
-    /// # Safety
+    /// # Assumptions
     ///
-    /// As [`Server::launch`](crate::server::Server::launch).
-    unsafe fn load_and_run(
+    /// `reclaim` consumes `retry` by binding `retry.memory` when it returns `Ok` and recording
+    /// the returned error on `retry.memory` when it returns `Err`, as
+    /// [`reclaim_and_initialize`](Self::reclaim_and_initialize) does.
+    ///
+    /// # Guarantees
+    ///
+    /// Invokes `reclaim` only when [`try_initialize_memory`](Self::try_initialize_memory) returns
+    /// [`AllocationFailure::Reclaimable`], never on `Ok` or [`AllocationFailure::Failed`].
+    ///
+    /// # Errors
+    ///
+    /// Why the reservation was refused, after `reclaim` when it ran, which the handle then
+    /// carries.
+    #[inline]
+    fn initialize_memory_with(
         &mut self,
-        kernel: &dyn CubeKernel,
-        id: ArtifactId<VariantOf<Self::Target>>,
-        count: CubeCount,
-        bindings: KernelArguments,
+        memory: ManagedMemoryHandle,
+        size: u64,
         stream_id: StreamId,
-    ) {
-        let loaded = self.load_kernel(kernel, &id);
-        // SAFETY: forwarded from the caller.
-        unsafe { self.run_loaded(loaded, id.kernel, count, bindings, stream_id) }
+        reclaim: impl FnOnce(&mut Self, AllocationRetry) -> Result<(), ServerError>,
+    ) -> Result<(), ServerError> {
+        match self.try_initialize_memory(memory, size, stream_id) {
+            Ok(()) => Ok(()),
+            Err(AllocationFailure::Reclaimable(retry)) => reclaim(self, retry),
+            Err(AllocationFailure::Failed(error)) => Err(error),
+        }
     }
 
     /// Gives `memory` `size` bytes of device memory on `stream_id`, making room and retrying
@@ -183,17 +287,14 @@ pub trait DeferredRunner: ServerStorage + 'static {
     ///
     /// Why the reservation was refused, after the retry when there was one, which the handle
     /// then carries.
+    #[inline]
     fn initialize_memory_eagerly(
         &mut self,
         memory: ManagedMemoryHandle,
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        match self.try_initialize_memory(memory, size, stream_id) {
-            Ok(()) => Ok(()),
-            Err(AllocationFailure::Reclaimable(retry)) => self.reclaim_and_initialize(retry),
-            Err(AllocationFailure::Failed(error)) => Err(error),
-        }
+        self.initialize_memory_with(memory, size, stream_id, Self::reclaim_and_initialize)
     }
 }
 
@@ -213,33 +314,31 @@ mod tests {
 
     /// Runs the launch in `server` as an unrecorded launch of the work, as one a client issued
     /// would, so no override open in another test counts it.
-    fn run(server: &mut FakeServer, kernel: &dyn CubeKernel, tag: u32, bindings: KernelArguments) {
-        let id = server.artifact_id(kernel, &bindings);
+    fn run(
+        server: &mut FakeServer,
+        kernel: Box<dyn CubeKernel>,
+        tag: u32,
+        bindings: KernelArguments,
+    ) {
         IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
-            let loaded = server.load_kernel(kernel, &id);
             // SAFETY: the fake server dispatches nothing to a device.
             unsafe {
-                server.run_loaded(
-                    loaded,
-                    id.kernel,
+                server.launch_eager(
+                    kernel,
                     CubeCount::Static(tag, 1, 1),
                     bindings,
                     StreamId { value: 1 },
+                    LaunchMode::Execute,
                 );
             }
         });
     }
 
     #[test]
-    fn run_loaded_dispatches_a_loaded_kernel() {
+    fn launch_eager_dispatches_a_loaded_kernel() {
         let mut server = server();
 
-        run(
-            &mut server,
-            kernel(1).as_ref(),
-            1,
-            KernelArguments::default(),
-        );
+        run(&mut server, kernel(1), 1, KernelArguments::default());
 
         assert_eq!(
             server.events,
@@ -248,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn run_loaded_fails_the_outputs_of_a_kernel_that_failed() {
+    fn launch_eager_fails_the_outputs_of_a_kernel_that_failed() {
         let mut server = server();
         let output = Handle::new(server.service(), StreamId { value: 1 }, 64);
         let mut bindings = KernelArguments::default();
@@ -256,12 +355,30 @@ mod tests {
             .resources
             .push(KernelResource::Buffer(output.to_binding()));
 
-        run(&mut server, failing_kernel().as_ref(), 2, bindings);
+        run(&mut server, failing_kernel(), 2, bindings);
 
         assert_eq!(
             server.events,
             [Event::Failed(alloc::vec![output.to_binding().memory.id()])]
         );
+    }
+
+    #[test]
+    fn launch_eager_forwards_non_execute_mode() {
+        let mut server = server();
+
+        // SAFETY: the fake server dispatches nothing to a device.
+        unsafe {
+            server.launch_eager(
+                kernel(1),
+                CubeCount::Static(1, 1, 1),
+                KernelArguments::default(),
+                StreamId { value: 1 },
+                LaunchMode::Queue,
+            );
+        }
+
+        assert_eq!(server.events, [Event::NonExecute(LaunchMode::Queue)]);
     }
 
     fn allocation(server: &FakeServer) -> ManagedMemoryHandle {
