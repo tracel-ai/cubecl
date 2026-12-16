@@ -309,7 +309,7 @@ impl DimensionSlices {
 #[cube]
 impl DimensionSlices {
     /// Each slice's max, starting from `seed`'s.
-    pub(crate) fn maxima<E: Float>(&self, seed: &Array<E>) -> Array<E> {
+    pub fn maxima<E: Float>(&self, seed: &Array<E>) -> Array<E> {
         match &self.kind {
             DimensionSlicesKind::Registers(block) => block.maxima_along::<E>(seed),
             DimensionSlicesKind::Window(window) => {
@@ -341,7 +341,7 @@ impl DimensionSlices {
     }
 
     /// Each slice's sum.
-    pub(crate) fn sums<E: Float>(&self) -> Array<E> {
+    pub fn sums<E: Float>(&self) -> Array<E> {
         match &self.kind {
             DimensionSlicesKind::Registers(block) => block.sums_along::<E>(),
             DimensionSlicesKind::Window(window) => {

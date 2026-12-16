@@ -19,6 +19,7 @@ use cubecl_std::tensor::{
     view::launch::{VirtualViewLayoutCompilationArg, VirtualViewLayoutLaunch},
 };
 
+use crate::algebra::monoid::Monoid;
 use crate::launch::arg::last_arrival;
 use crate::launch::arg::last_arrival::LastArrival;
 use crate::launch::arg::relay;
@@ -131,6 +132,18 @@ impl<'a> TileTensor<'a> {
         arrivals: &'t [Atomic<u32>],
     ) -> LastArrival<'t> {
         last_arrival::last_arrival::<V>(self, partitioning, portion, i, arrivals)
+    }
+
+    /// [`last_arrival`](Self::last_arrival) merging partial boxes under `monoid`.
+    pub fn last_arrival_monoid<'t, V: Size>(
+        &mut self,
+        partitioning: &Partitioning,
+        portion: &Portion,
+        i: usize,
+        arrivals: &'t [Atomic<u32>],
+        #[comptime] monoid: Monoid,
+    ) -> LastArrival<'t> {
+        last_arrival::last_arrival_monoid::<V>(self, partitioning, portion, i, arrivals, monoid)
     }
 
     /// This operand as the carry of a [`Relay`]: the box the cubes splitting the contraction along

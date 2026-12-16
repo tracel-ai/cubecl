@@ -177,6 +177,9 @@ pub mod shared {
             if live_slices.is_empty() {
                 return 0;
             }
+            if live_slices[0].offset >= size {
+                return 0;
+            }
 
             for i in 0..live_slices.len() - 1 {
                 let slice_0 = &live_slices[i];
@@ -1494,6 +1497,56 @@ mod tests {
         assert!(!liveness.is_live_after(ctx, load_c, a));
         assert!(!liveness.is_live_after(ctx, load_c, b));
         assert!(liveness.is_live_after(ctx, load_c, c));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_liveness_reuses_leading_gap_before_first_live_slice() -> Result<()> {
+        use cubecl_ir::{
+            AddressType,
+            dialect::{
+                general::FreeOp,
+                synchronization::{SyncOp, SyncScope},
+            },
+            prelude::{ContextExt, Op},
+        };
+        use pliron::linked_list::ContainsLinkedList;
+
+        let input = r#"
+          builtin.func @f: builtin.function <(cube.index) -> (cube.index)> [] {
+            ^entry(x: cube.index):
+              s0 = memory.declare_variable cube.index Shared, align = 4, init = ;
+              s1 = memory.declare_variable cube.index Shared, align = 4, init = ;
+              s2 = memory.declare_variable cube.index Shared, align = 4, init = ;
+              memory.store (s0, x) [] []: <(cube.ptr <cube.index, Shared>, cube.index) -> ()>;
+              memory.store (s1, x) [] []: <(cube.ptr <cube.index, Shared>, cube.index) -> ()>;
+              memory.store (s2, x) [] []: <(cube.ptr <cube.index, Shared>, cube.index) -> ()>;
+              memory.store (s1, x) [] []: <(cube.ptr <cube.index, Shared>, cube.index) -> ()>;
+              branch.return x
+          }
+        "#;
+
+        let ctx = &mut Context::new();
+        ctx.set_address_type(AddressType::U32);
+        let root = parse_func(ctx, input)?;
+        let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
+        let ops: Vec<Ptr<Operation>> = entry.deref(ctx).iter(ctx).collect();
+        let s0 = ops[0].deref(ctx).get_result(0);
+        let s1 = ops[1].deref(ctx).get_result(0);
+        let s2 = ops[2].deref(ctx).get_result(0);
+        let store_s1_first = ops[4];
+
+        // s0 and s1 are live together (s0 at 0, s1 at >= 4). Release s0 and sync before s2
+        // while s1 stays live through the final store; s2 must reuse the leading gap at 0.
+        let free_s0 = FreeOp::new(ctx, s0).get_operation();
+        let sync = SyncOp::new(ctx, SyncScope::Cube).get_operation();
+        free_s0.insert_after(ctx, store_s1_first);
+        sync.insert_after(ctx, free_s0);
+
+        let liveness = crate::SharedLiveness::compute(root, ctx, &mut AnalysisManager::default())?;
+        assert_eq!(liveness.allocations[&s0].offset, 0);
+        assert!(liveness.allocations[&s1].offset >= 4);
+        assert_eq!(liveness.allocations[&s2].offset, 0);
         Ok(())
     }
 }

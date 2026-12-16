@@ -11,6 +11,7 @@ use cubecl_std::tensor::{
     ErasedTensor, ErasedTensorExpand, ErasedTensorOperationsExpand, WriteOnly, WritesLines,
 };
 
+use crate::algebra::monoid::Monoid;
 use crate::kind::Write;
 use crate::launch::arg::tensor::TileTensor;
 use crate::layout::storage::runtime_geometry::RuntimeGeometry;
@@ -18,6 +19,32 @@ use crate::operand::storage::Schedule;
 use crate::space::partition::base::Partitioning;
 use crate::tile::base::Tile;
 use crate::tile::kind::memory::global::GlobalOperand;
+
+/// `arg` under `partitioning` as a tile whose writes replace each line where `first` and combine
+/// into it under `monoid` otherwise.
+#[cube]
+pub fn combining_tile<E: Numeric, V: Size>(
+    arg: &mut TileTensor<'_>,
+    partitioning: &Partitioning,
+    first: bool,
+    #[comptime] monoid: Monoid,
+) -> Tile {
+    let space = comptime!(partitioning.clone());
+    let lines = arg.lines::<E, V>();
+    let geometry = RuntimeGeometry::of_tensor::<Vector<E, V>>(
+        lines,
+        comptime!(arg.spec().projection().physical_rank()),
+    );
+    GlobalOperand::sink(
+        combining_sink::<E, V>(lines, first, monoid),
+        geometry,
+        V::value(),
+        space.space().clone(),
+        comptime!(arg.spec().clone()),
+        comptime!(Write::Exclusive(Schedule::Sequential)),
+    )
+    .tile::<E>(space.levels().to_vec())
+}
 
 /// `arg` under `partitioning` as a tile whose writes replace each line where `first` and add into
 /// it otherwise: a relay's carry, which its first turn replaces and every later one adds into, and
@@ -29,63 +56,52 @@ pub fn adding_tile<E: Numeric, V: Size>(
     partitioning: &Partitioning,
     first: bool,
 ) -> Tile {
-    let space = comptime!(partitioning.clone());
-    let lines = arg.lines::<E, V>();
-    let geometry = RuntimeGeometry::of_tensor::<Vector<E, V>>(
-        lines,
-        comptime!(arg.spec().projection().physical_rank()),
-    );
-    GlobalOperand::sink(
-        adding_sink::<E, V>(lines, first),
-        geometry,
-        V::value(),
-        space.space().clone(),
-        comptime!(arg.spec().clone()),
-        comptime!(Write::Exclusive(Schedule::Sequential)),
-    )
-    .tile::<E>(space.levels().to_vec())
+    combining_tile::<E, V>(arg, partitioning, first, Monoid::Sum)
 }
 
-/// The erased tensor over the carry that replaces each line written on the `first` turn and adds
-/// into it on every other.
+/// The erased tensor over the carry that replaces each line written on the `first` turn and
+/// combines into it under `monoid` on every other.
 ///
 /// A constructor here rather than beside cubecl-std's erased tensors, as the atomic sink's is:
 /// what a write *means* is the tile's statement, and cubecl-std's own backings all replace.
 // `N` is read by the expansion, which is where a `Size` has a value.
 #[allow(clippy::extra_unused_type_parameters)]
-fn adding_sink<E: Numeric, N: Size>(
+fn combining_sink<E: Numeric, N: Size>(
     _values: &Tensor<Vector<E, N>>,
     _first: bool,
+    _monoid: Monoid,
 ) -> ErasedTensor<E, WriteOnly> {
     unexpanded!()
 }
 
-mod adding_sink {
+mod combining_sink {
     use super::*;
 
     pub fn expand<E: Numeric, N: Size>(
         _scope: &Scope,
         values: &<Tensor<Vector<E, N>> as CubeType>::ExpandType,
         first: NativeExpand<bool>,
+        monoid: Monoid,
     ) -> ErasedTensorExpand<E, WriteOnly> {
-        ErasedTensorExpand::new(AddingSink::<E, N> {
+        ErasedTensorExpand::new(CombiningSink::<E, N> {
             values: ExpandTypeClone::clone_unchecked(values),
             first,
+            monoid,
             _n: PhantomData,
         })
     }
 }
 
-/// A backing that writes each line on the first turn and adds into it on the rest: a read and a
-/// write, not an atomic, so it declares [`WritesLines`] alone. The read is the write's own, never
-/// the drain's, and the turns keep one cube at the box at a time.
-struct AddingSink<E: Numeric, N: Size> {
+/// A backing that writes each line on the first turn and combines into it under `monoid` on the
+/// rest: a read and a write, not an atomic, so it declares [`WritesLines`] alone.
+struct CombiningSink<E: Numeric, N: Size> {
     values: <Tensor<Vector<E, N>> as CubeType>::ExpandType,
     first: NativeExpand<bool>,
+    monoid: Monoid,
     _n: PhantomData<N>,
 }
 
-impl<E: Numeric, N: Size> ErasedTensorOperationsExpand<E> for AddingSink<E, N> {
+impl<E: Numeric, N: Size> ErasedTensorOperationsExpand<E> for CombiningSink<E, N> {
     fn __expand_vector_size_method(&self, scope: &Scope) -> VectorSize {
         <N as Size>::__expand_value(scope)
     }
@@ -102,23 +118,32 @@ impl<E: Numeric, N: Size> ErasedTensorOperationsExpand<E> for AddingSink<E, N> {
         index: NativeExpand<usize>,
         value: ExpandValue,
     ) {
-        adding_line::expand::<E, N>(scope, &mut self.values, index, value.into(), self.first);
+        combining_line::expand::<E, N>(
+            scope,
+            &mut self.values,
+            index,
+            value.into(),
+            self.first,
+            self.monoid,
+        );
     }
 }
 
-impl<E: Numeric, N: Size> WritesLines<E> for AddingSink<E, N> {}
+impl<E: Numeric, N: Size> WritesLines<E> for CombiningSink<E, N> {}
 
-/// One line of the carry: `value` on the first turn, the line there plus `value` after.
+/// One line of the carry: `value` on the first turn, combined under `monoid` after.
 #[cube]
-fn adding_line<E: Numeric, N: Size>(
+fn combining_line<E: Numeric, N: Size>(
     values: &mut Tensor<Vector<E, N>>,
     index: usize,
     value: Vector<E, N>,
     first: bool,
+    #[comptime] monoid: Monoid,
 ) {
     if first {
         values[index] = value;
     } else {
-        values[index] += value;
+        let existing = values[index];
+        values[index] = monoid.combine::<Vector<E, N>>(existing, value);
     }
 }

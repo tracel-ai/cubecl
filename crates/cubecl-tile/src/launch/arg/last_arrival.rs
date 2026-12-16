@@ -2,7 +2,8 @@
 
 use cubecl::prelude::*;
 
-use crate::launch::arg::adding::adding_tile;
+use crate::algebra::monoid::Monoid;
+use crate::launch::arg::adding::combining_tile;
 use crate::launch::arg::destination::{ServedDestination, ServedDestinationExpand};
 use crate::launch::arg::tensor::TileTensor;
 use crate::space::base::Space;
@@ -57,6 +58,19 @@ pub fn last_arrival<'a, 't, V: Size>(
     i: usize,
     arrivals: &'t [Atomic<u32>],
 ) -> LastArrival<'t> {
+    last_arrival_monoid::<V>(this, partitioning, portion, i, arrivals, Monoid::Sum)
+}
+
+/// [`last_arrival`] combining parked partial boxes under `monoid` (`Sum`, `Prod`, `Max`, `Min`).
+#[cube]
+pub fn last_arrival_monoid<'a, 't, V: Size>(
+    this: &mut TileTensor<'a>,
+    partitioning: &Partitioning,
+    portion: &Portion,
+    i: usize,
+    arrivals: &'t [Atomic<u32>],
+    #[comptime] monoid: Monoid,
+) -> LastArrival<'t> {
     let boxes_space = comptime!(
         partitioning
             .clone()
@@ -75,12 +89,12 @@ pub fn last_arrival<'a, 't, V: Size>(
     let walk = boxes.walk();
     let own_box = walk.region(2 * run + select(portion.starts_in(i, run), 0usize, 1usize));
     let own = slots.at(&own_box);
-    // The merge adds every later run's part into the first run's slot, which already holds
+    // The merge combines every later run's part into the first run's slot, which already holds
     // that run's part: no write replaces.
     let first_turn = false;
     LastArrival::<'t> {
         slots,
-        adding: adding_tile::<Served, V>(this, &boxes, first_turn),
+        adding: combining_tile::<Served, V>(this, &boxes, first_turn, monoid),
         boxes: walk,
         own,
         arrivals,
