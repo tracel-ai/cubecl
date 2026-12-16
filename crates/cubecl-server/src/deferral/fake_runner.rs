@@ -334,14 +334,8 @@ impl Server for FakeServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
-        match launch_mode {
-            LaunchMode::Execute => {
-                let id = self.artifact_id(kernel.as_ref(), &bindings);
-                // SAFETY: the fake server dispatches nothing to a device.
-                unsafe { self.load_and_run(kernel.as_ref(), id, count, bindings, stream_id) }
-            }
-            mode => self.events.push(Event::NonExecute(mode)),
-        }
+        // SAFETY: the fake server dispatches nothing to a device.
+        unsafe { self.launch_eager(kernel, count, bindings, stream_id, launch_mode) }
     }
 
     fn flush(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
@@ -435,6 +429,17 @@ impl DeferredRunner for FakeServer {
             .map(|binding| binding.memory.id())
             .collect();
         self.events.push(Event::Failed(outputs));
+    }
+
+    fn run_non_execute(
+        &mut self,
+        _kernel: Box<dyn CubeKernel>,
+        _id: ArtifactId<u32>,
+        _bindings: KernelArguments,
+        _stream_id: StreamId,
+        launch_mode: LaunchMode,
+    ) {
+        self.events.push(Event::NonExecute(launch_mode));
     }
 
     fn try_initialize_memory(

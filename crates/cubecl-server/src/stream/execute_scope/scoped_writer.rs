@@ -1,4 +1,5 @@
 use super::ExecuteScope;
+use crate::kernel::BufferIOAttr;
 use crate::memory_management::ManagedMemoryHandle;
 use crate::server::{BufferBinding, KernelArguments, ServerError};
 use crate::stream::{StreamCapture, TainterLender};
@@ -74,13 +75,29 @@ pub trait ScopedWriter: Sized {
         let _ = ExecuteScope::over(self, stream, written).execute(|_| Err::<(), _>(error));
     }
 
+    /// Collects the local buffers `bindings` writes into a pooled write set.
+    ///
+    /// # Guarantees
+    ///
+    /// Uses `io` when provided and falls back to the caller-declared IO otherwise, returning a
+    /// vector lent from [`write_set`](Self::write_set) that contains only those written local
+    /// buffers.
+    fn written_buffers(
+        &mut self,
+        bindings: &KernelArguments,
+        io: Option<&[BufferIOAttr]>,
+    ) -> Vec<BufferBinding> {
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(io).cloned());
+        written
+    }
+
     /// [`fail_writing`](Self::fail_writing) the outputs `bindings` declares: a launch on `stream`
     /// whose kernel never loaded, which has no compiled IO, so the caller's declared IO decides.
     /// Only the declared outputs carry the failure, never the buffers the kernel was only going
     /// to read, which would refuse every later launch sharing them, an autotune sweep above all.
     fn fail_outputs(&mut self, stream: StreamId, bindings: &KernelArguments, error: ServerError) {
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(None).cloned());
+        let written = self.written_buffers(bindings, None);
         self.fail_writing(stream, written, error);
     }
 

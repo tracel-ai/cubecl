@@ -175,40 +175,8 @@ impl Server for CudaComputeServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
-        let id = self.artifact_id(kernel.as_ref(), &bindings);
-        if launch_mode == LaunchMode::Queue {
-            self.kernels().enqueue_with_id(kernel, id);
-            return;
-        }
-        if launch_mode == LaunchMode::Execute {
-            // Compilation comes first — memoized, so a launch after the first pays a map
-            // lookup — because the write scope stages what the compiled kernel says it writes.
-            // SAFETY: forwarded from the caller.
-            unsafe { self.load_and_run(kernel.as_ref(), id, count, bindings, stream_id) };
-            return;
-        }
-        let Some(loaded) = self.load_or_fail(kernel.as_ref(), &id) else {
-            return;
-        };
-        // A discarded launch stops right here, after compilation and before anything
-        // that touches a buffer: resolving resources, building tensor maps,
-        // uploading metadata or reading a dynamic cube count would materialize
-        // memory the run exists to leave unmapped.
-        // A planning run's launch builds what the launch path allocates — its
-        // metadata buffer, the staging that uploads it — and stops before the
-        // dispatch, so the recorded run allocates none of it.
-        if launch_mode == LaunchMode::Resolve {
-            // A failure here is the recorded run's to report: it repeats this
-            // launch and needs what failed to build.
-            let _ = self.launch_checked(
-                id.kernel,
-                &loaded,
-                (1, 1, 1),
-                bindings,
-                stream_id,
-                launch_mode,
-            );
-        }
+        // SAFETY: forwarded from the caller.
+        unsafe { self.launch_eager(kernel, count, bindings, stream_id, launch_mode) }
     }
 
     fn check(
@@ -715,23 +683,6 @@ impl CudaComputeServer {
         self.unsafe_set_current();
         let streams = self.streams.resolve(stream_id, handles)?;
         Ok(Command::new(&mut self.ctx, streams, self.utilities.service))
-    }
-
-    /// Compile `kernel` if this is the first launch of it, and return it
-    /// loaded — or `None` when that failed, for a discarded launch.
-    ///
-    /// A discarded launch claims none of its buffers when its kernel fails: it was never going
-    /// to write, so a failure in it leaves nothing stale, and tainting its buffers would fail
-    /// unrelated reads of memory the run deliberately left alone. Its profiling window hears the
-    /// failure instead.
-    fn load_or_fail(
-        &mut self,
-        kernel: &dyn CubeKernel,
-        id: &ArtifactId<()>,
-    ) -> Option<CudaCompiledKernel> {
-        self.load_kernel(kernel, id)
-            .map_err(|err| self.profile_failure(&ServerError::Launch(err)))
-            .ok()
     }
 
     /// The stream a profiling window records its events into.
@@ -1377,8 +1328,7 @@ impl DeferredRunner for CudaComputeServer {
                 // The launch cannot run, so its outputs take the failure
                 // exactly as a failed launch's would: a tainted or unreadable
                 // count buffer travels to everything downstream of it.
-                let mut written = self.write_set();
-                written.extend(bindings.buffers_written(io).cloned());
+                let written = self.written_buffers(&bindings, io);
                 peers.failed(&err);
                 self.fail_writing(stream_id, written, err);
                 return;
@@ -1396,8 +1346,7 @@ impl DeferredRunner for CudaComputeServer {
         // read of those buffers failing on the error rather than copying
         // bytes nothing wrote. An input that already carries a failure skips
         // the launch instead, and the scope settles that too.
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(io).cloned());
+        let written = self.written_buffers(&bindings, io);
         let Some(written) = peers.refuse_forbidden_writes(self, stream_id, &bindings, io, written)
         else {
             return;
@@ -1436,6 +1385,32 @@ impl DeferredRunner for CudaComputeServer {
         let error = ServerError::Launch(error);
         PeerLaunch::new(bindings, None).failed(&error);
         self.fail_outputs(stream_id, bindings, error);
+    }
+
+    fn on_compile_failure(&mut self, stream_id: StreamId, error: &ServerError) {
+        self.on_failure(stream_id, error);
+    }
+
+    fn resolve_launch(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: ArtifactId<()>,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        let Some(loaded) = self.compile_discarded(kernel, &id, stream_id) else {
+            return;
+        };
+        // A failure here is the recorded run's to report: it repeats this launch and needs what
+        // failed to build.
+        let _ = self.launch_checked(
+            id.kernel,
+            &loaded,
+            (1, 1, 1),
+            bindings,
+            stream_id,
+            LaunchMode::Resolve,
+        );
     }
 
     fn try_initialize_memory(

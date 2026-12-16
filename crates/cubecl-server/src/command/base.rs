@@ -379,10 +379,7 @@ impl<'a, D: Driver> Command<'a, D> {
         let kind = self.kind_at(placement);
         let reserved = self
             .reclaim_and_reserve_as(size_bytes, kind, &error)
-            .map_err(|error| {
-                let (_, failures) = self.streams.current_and_failures();
-                failures.fail_handle_unallocated(&memory, error.into())
-            })?;
+            .map_err(|error| self.fail_unallocated(&memory, error))?;
         self.bind_placed(reserved, memory, size_bytes, placement);
         Ok(())
     }
@@ -960,7 +957,9 @@ impl<D: Driver> Command<'_, D> {
             .device_memory_mut()
             .move_apart(kept, &mut copier, failures)
     }
+}
 
+impl<D: Driver> Command<'_, D> {
     /// The current stream's need, resolved against the bytes every stream's
     /// memory holds.
     fn stream_need(&mut self) -> RelocationNeed {
@@ -1058,13 +1057,15 @@ impl<D: Driver> Command<'_, D> {
                 stream_id: self.streams.current_id(),
                 error,
             }),
-            false => AllocationFailure::Failed(
-                self.streams
-                    .current_and_failures()
-                    .1
-                    .fail_handle_unallocated(&memory, error.into()),
-            ),
+            false => AllocationFailure::Failed(self.fail_unallocated(&memory, error)),
         }
+    }
+
+    /// Records `error` as the reason `memory` was never allocated and returns it as a
+    /// [`ServerError`].
+    fn fail_unallocated(&mut self, memory: &ManagedMemoryHandle, error: IoError) -> ServerError {
+        let (_, failures) = self.streams.current_and_failures();
+        failures.fail_handle_unallocated(memory, error.into())
     }
 }
 
