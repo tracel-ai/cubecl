@@ -51,16 +51,10 @@ fn signed_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Ve
 const F32_FRACTION_BITS: u32 = f32::MANTISSA_DIGITS - 1;
 const F32_HEADROOM: u32 = u32::BITS - f32::MANTISSA_DIGITS;
 
-/// Truncating `f32` remainder without rounding the quotient.
+/// Truncating `f32` remainder using integer significand reduction.
 ///
-/// Some GPU targets compute `x % y` as `x - trunc(x / y) * y`. For example,
-/// `2.0f32 / 0.4f32` rounds up to `5.0`, so this formula subtracts five copies
-/// of the divisor instead of four. The correct remainder is `0.39999998`.
-///
-/// For finite `|x| >= |y| > 0`, express both magnitudes at the divisor's scale.
-/// The remainder in those units is `(x_sig * 2^gap) % y_sig`. Reducing after
-/// each shift gives the same result without forming the full product.
-/// See [LLVM libc's fmod algorithm] for the significand reduction.
+/// Avoids rounding errors in `x - trunc(x / y) * y` when the quotient
+/// is large or close to an integer. See [LLVM libc's fmod algorithm].
 ///
 /// [LLVM libc's fmod algorithm]: https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/libc/src/__support/FPUtil/generic/FMod.h#L60-L78
 ///
