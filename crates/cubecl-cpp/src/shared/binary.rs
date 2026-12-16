@@ -1,6 +1,8 @@
 use cubecl_core::{
     self as cubecl, define_scalar, define_size,
-    frontend::polyfills::{expand_byte_permute_polyfill, expand_dp4a_polyfill, powi_int},
+    frontend::polyfills::{
+        expand_byte_permute_polyfill, expand_dp4a_polyfill, float_mod_floor, powi_int,
+    },
     ir::{
         dialect::{
             bitwise::*,
@@ -141,6 +143,11 @@ impl LowerOp for SModFloorOp {
         )]
     }
 }
+
+self::lower_binop!(FModFloorOp, float_mod_floor, |op, ctx| op
+    .lhs(ctx)
+    .scalar_ty(ctx)
+    .is_float32(ctx));
 
 shared_op_with_out!(FModFloorOp, |op, ctx| {
     let lhs = op.lhs(ctx).name(ctx);
