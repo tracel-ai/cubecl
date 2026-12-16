@@ -311,7 +311,20 @@ impl Tile {
         rhs: &Tile,
         #[comptime] semiring: Semiring,
     ) -> Tile {
-        accumulator::accumulator::<EA>(self, lhs, rhs, semiring)
+        self.accumulator_with_decoded::<EA>(lhs, rhs, semiring, comptime!(None))
+    }
+
+    /// Like [`accumulator`](Self::accumulator), with the element a stage fill decodes into.
+    /// Specify it when both factors are decoded and neither names the contraction type.
+    /// This must match the element used to fill the stages. Other sources retain their types.
+    pub fn accumulator_with_decoded<EA: Numeric>(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] semiring: Semiring,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Tile {
+        accumulator::accumulator::<EA>(self, lhs, rhs, semiring, decoded)
     }
 
     /// [`accumulator`](Tile::accumulator) for a sum whose rows are scaled between its products, as

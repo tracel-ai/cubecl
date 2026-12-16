@@ -213,6 +213,7 @@ pub fn rescaled_accumulator<EA: Numeric>(
         rhs,
         semiring,
         comptime!(OpenedBy::RescaledAccumulator),
+        comptime!(None),
     );
     let instruction = sum.sum_instruction();
     let bounced = comptime!(instruction.takes_scratch());
@@ -405,8 +406,16 @@ pub fn accumulator<EA: Numeric>(
     lhs: &Tile,
     rhs: &Tile,
     #[comptime] semiring: Semiring,
+    #[comptime] decoded: Option<ElemType>,
 ) -> Tile {
-    opened_accumulator::<EA>(this, lhs, rhs, semiring, comptime!(OpenedBy::Accumulator))
+    opened_accumulator::<EA>(
+        this,
+        lhs,
+        rhs,
+        semiring,
+        comptime!(OpenedBy::Accumulator),
+        decoded,
+    )
 }
 
 #[cube]
@@ -970,13 +979,14 @@ fn opened_accumulator<EA: Numeric>(
     rhs: &Tile,
     #[comptime] semiring: Semiring,
     #[comptime] opened_by: OpenedBy,
+    #[comptime] decoded: Option<ElemType>,
 ) -> Tile {
     let place = comptime!(rows_along(
         &this.placement(),
         &lhs.placement().space,
         &rhs.placement().space
     ));
-    let call = plane_call::<EA>(&place, lhs, rhs, opened_by);
+    let call = plane_call::<EA>(&place, lhs, rhs, opened_by, decoded);
     let place = comptime!(walk_contraction(
         &place,
         &lhs.placement().space,
@@ -1006,14 +1016,15 @@ fn plane_call<EA: Numeric>(
     lhs: &Tile,
     rhs: &Tile,
     #[comptime] opened_by: OpenedBy,
+    #[comptime] decoded: Option<ElemType>,
 ) -> comptime_type!(ShapedInstruction) {
     let lhs_source = lhs.fragment_source();
     let rhs_source = rhs.fragment_source();
     plane_call_on::<EA>(
         out,
         &lhs.placement().space,
-        lhs_source,
-        rhs_source,
+        comptime!(lhs_source.with_decoded_element(decoded)),
+        comptime!(rhs_source.with_decoded_element(decoded)),
         opened_by,
     )
 }
