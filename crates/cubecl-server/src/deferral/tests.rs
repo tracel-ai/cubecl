@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 use core::time::Duration;
-use std::sync::mpsc;
+use std::sync::{Barrier, mpsc};
 
 use cubecl_common::bytes::Bytes;
 use cubecl_common::device::DeviceId;
@@ -74,6 +74,12 @@ fn defer_launch(handle: &DeviceHandle<FakeDeferred>, tag: u32) {
 
 fn read(server: &mut FakeDeferred) -> DynFut<Result<Vec<Bytes>, ServerError>> {
     server.read(Vec::new(), READING)
+}
+
+fn check_async(
+    server: &mut FakeDeferred,
+) -> Result<Option<DynFut<Result<(), ServerError>>>, ServerError> {
+    server.check_async(Vec::new(), READING)
 }
 
 /// What `handle`'s fake server was asked, in order.
@@ -166,5 +172,109 @@ fn a_parked_read_is_answered_after_the_park_delay() {
             Event::Launch(3, LaunchPurpose::Work, false),
             Event::Read(READING)
         ]
+    );
+}
+
+#[test]
+fn a_check_async_inside_exclusive_is_answered_while_another_stream_waits() {
+    let device = Device::new(4);
+    let handle = device.handle();
+    defer_launch(&handle, 4);
+
+    let checking = handle.clone();
+    let answer = within_watchdog(move || {
+        checking.exclusive(|| {
+            let pending = checking
+                .submit_blocking(check_async)
+                .expect("the device should serve")
+                .expect("parking check should succeed")
+                .expect("check should park behind the pending launch");
+            block_on(pending)
+        })
+    });
+
+    answer
+        .expect("exclusive should run")
+        .expect("the check should succeed");
+    assert_eq!(
+        events(&handle),
+        [
+            Event::Launch(4, LaunchPurpose::Work, false),
+            Event::Check(READING)
+        ]
+    );
+}
+
+#[test]
+fn a_parked_check_async_is_answered_after_the_park_delay() {
+    let device = Device::new(5);
+    let handle = device.handle();
+    defer_launch(&handle, 5);
+    let pending = handle
+        .submit_blocking(check_async)
+        .expect("the device should serve")
+        .expect("parking check should succeed")
+        .expect("check should park behind the pending launch");
+
+    let answer = within_watchdog(move || block_on(pending));
+
+    answer.expect("the check should succeed");
+    assert_eq!(
+        events(&handle),
+        [
+            Event::Launch(5, LaunchPurpose::Work, false),
+            Event::Check(READING)
+        ]
+    );
+}
+
+#[test]
+fn concurrent_streams_launching_and_checking_async_compile_in_one_batch() {
+    let device = Device::new(6);
+    let handle = device.handle();
+    let launched_together = Barrier::new(2);
+
+    std::thread::scope(|scope| {
+        for tag in [10u32, 11] {
+            let handle = handle.clone();
+            let launched_together = &launched_together;
+            let stream = StreamId { value: tag as u64 };
+            scope.spawn(move || {
+                handle
+                    .submit_blocking(move |server| {
+                        IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
+                            // SAFETY: the fake server dispatches nothing to a device.
+                            unsafe {
+                                server.launch(
+                                    kernel(tag),
+                                    CubeCount::Static(tag, 1, 1),
+                                    KernelArguments::default(),
+                                    stream,
+                                    LaunchMode::Execute,
+                                );
+                            }
+                        });
+                    })
+                    .expect("the device should serve");
+                launched_together.wait();
+
+                let checked = handle
+                    .submit_blocking(move |server| server.check_async(Vec::new(), stream))
+                    .expect("the device should serve")
+                    .expect("check_async should succeed");
+                if let Some(pending) = checked {
+                    within_watchdog(move || block_on(pending))
+                        .expect("parked check_async should succeed");
+                }
+            });
+        }
+    });
+
+    let compile_count = handle
+        .submit_blocking(|server| server.inner().compile_queued_count)
+        .expect("the device should serve");
+    assert_eq!(
+        compile_count, 1,
+        "both concurrent streams should compile in one batch"
     );
 }

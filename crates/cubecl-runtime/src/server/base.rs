@@ -944,6 +944,30 @@ pub trait Server:
         stream_id: StreamId,
     ) -> Result<(), ServerError>;
 
+    /// Like [`check`](Self::check), parking behind deferred launches when the server batches
+    /// compilation instead of resolving them on arrival.
+    ///
+    /// Returns `Ok(None)` when the check completed immediately with no failures,
+    /// `Ok(Some(future))` when it parked behind pending launches and will answer through `future`,
+    /// or `Err` when an immediate check found failures.
+    ///
+    /// # Guarantees
+    ///
+    /// Performs no device barrier; defaults to running [`check`](Self::check) immediately and
+    /// returning `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::Several`] when an immediate check finds failures on `handles`; failures
+    /// discovered after parking surface when awaiting the returned future.
+    fn check_async(
+        &mut self,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> Result<Option<DynFut<Result<(), ServerError>>>, ServerError> {
+        self.check(handles, stream_id).map(|()| None)
+    }
+
     /// Executes the `kernel` over the given memory `handles`.
     ///
     /// Kernels have mutable access to every resource they are given

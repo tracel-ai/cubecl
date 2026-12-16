@@ -27,10 +27,10 @@ use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 /// Compute server wrapper that coordinates cross-stream deferred batch JIT compilation around an
 /// eager [`DeferredRunner`].
 ///
-/// Launches issued for work whose kernels are not loaded wait together across streams while reads
-/// and syncs park behind them. Once every expected stream parks, a waiter reaches the park delay,
-/// the backlog fills, or an observing call arrives, all waiting kernels compile in one parallel
-/// batch and the launches and waiters execute in arrival order.
+/// Launches issued for work whose kernels are not loaded wait together across streams while reads,
+/// syncs, and async checks park behind them. Once every expected stream parks, a waiter reaches
+/// the park delay, the backlog fills, or an observing call arrives, all waiting kernels compile in
+/// one parallel batch and the launches and waiters execute in arrival order.
 ///
 /// On single-threaded builds, every call forwards directly to the inner server with no deferral.
 ///
@@ -39,17 +39,17 @@ use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 /// - `device_id` passed to [`new`](Self::new) names this server's registered `DeviceService`
 ///   instance.
 /// - Under multi-threading, its device handle runs its calls on a runner thread of its own.
-/// - A parked read or sync is never awaited inside a task its device's handle runs on this
-///   server: resolving there would borrow the server that task already holds.
+/// - A parked read, sync, or async check is never awaited inside a task its device's handle runs
+///   on this server: resolving there would borrow the server that task already holds.
 ///
 /// # Guarantees
 ///
 /// - Every deferred launch has the observable effect of one compiled and dispatched on arrival:
-///   the same outputs, the same failure claims, and the same ordering against reads, syncs, and
-///   host writes to shared allocations (including dynamic cube count buffers).
+///   the same outputs, the same failure claims, and the same ordering against reads, syncs, async
+///   checks, and host writes to shared allocations (including dynamic cube count buffers).
 /// - When no launch is waiting, a warm `LaunchMode::Execute` hit runs in one cache lookup with no
-///   locks, no heap allocations, and no deferral bookkeeping; reads, syncs and writes pay only an
-///   empty-backlog check before forwarding to the inner server.
+///   locks, no heap allocations, and no deferral bookkeeping; reads, syncs, async checks, and
+///   writes pay only an empty-backlog check before forwarding to the inner server.
 /// - Launches issued while any graph capture is active, while any profiling window is open, while
 ///   holding peer bindings, during a race or provisional run, or under an open statistics override
 ///   resolve pending launches and run eagerly.
@@ -59,12 +59,12 @@ use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 ///   forwarded to the inner server by a function of its own, none left to a default body.
 /// - Pending launches and parked waiters drop before the inner server drops, releasing all held
 ///   buffer bindings prior to inner pool teardown.
-/// - A parked read or sync awaits asynchronously without blocking executor threads, skips device
-///   work if its future is dropped before resolution, and returns a [`ServerError`] if the server
-///   drops while it remains parked.
-/// - A parked read or sync polled on its device's own runner thread outside any task holding
-///   this server, as inside `Client::exclusive`, resolves the waiting launches there rather than
-///   wait for a wakeup that runner cannot run.
+/// - A parked read, sync, or async check awaits asynchronously without blocking executor threads,
+///   skips device work if its future is dropped before resolution, and returns a [`ServerError`]
+///   if the server drops while it remains parked.
+/// - A parked read, sync, or async check polled on its device's own runner thread outside any task
+///   holding this server, as inside `Client::exclusive`, resolves the waiting launches there
+///   rather than wait for a wakeup that runner cannot run.
 /// - A panic while a batch runs propagates, held for the next waiting call as an eager launch's
 ///   panic is: the launches after the one that panicked keep waiting, with their bindings, and run
 ///   in order at the next resolution, and the waiters parked after it answer a [`ServerError`].
@@ -234,6 +234,23 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     ) -> Result<(), ServerError> {
         self.resolve_pending();
         self.inner.check(handles, stream_id)
+    }
+
+    #[inline]
+    fn check_async(
+        &mut self,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> Result<Option<DynFut<Result<(), ServerError>>>, ServerError> {
+        #[cfg(multi_threading)]
+        {
+            self.deferrer
+                .check_async(&mut self.inner, handles, stream_id)
+        }
+        #[cfg(not(multi_threading))]
+        {
+            self.inner.check_async(handles, stream_id)
+        }
     }
 
     #[inline]

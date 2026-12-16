@@ -299,15 +299,17 @@ impl Client {
 
     /// Reads the buffer `source` describes lazily, async variant.
     ///
-    /// On native targets the returned future is immediately ready and yields a lazy [`Bytes`]
-    /// whose device-to-host copy is deferred to first access (see [`read_lazy`](Self::read_lazy)).
+    /// On native targets, awaits any deferred launches queued ahead of `source` (ready
+    /// immediately when none wait), checks that `source` carries no failure, and yields a lazy
+    /// [`Bytes`] whose device-to-host copy is deferred to first access (see
+    /// [`read_lazy`](Self::read_lazy)).
     ///
     /// # Errors
     ///
-    /// [`ServerError::ForeignHandle`] for a source of another device, and the failure the
-    /// source carries when queued. A device fault is not
-    /// detected here: the copy is deferred, so it surfaces as an error on first access to the
-    /// returned [`Bytes`].
+    /// [`ServerError::ForeignHandle`] for a source of another device, the failure the source
+    /// carries once preceding launches have been checked, or a [`ServerError`] if the server drops
+    /// or a preceding batch panics while waiting. A device fault is not detected here: the copy is
+    /// deferred, so it surfaces as an error on first access to the returned [`Bytes`].
     #[cfg(not(target_family = "wasm"))]
     pub fn read_lazy_async(
         &self,

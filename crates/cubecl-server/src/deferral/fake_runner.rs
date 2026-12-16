@@ -7,6 +7,7 @@ use cubecl_common::bytes::Bytes;
 use cubecl_common::device::{DeviceId, DeviceService, ServerUtilitiesHandle, ServiceId};
 use cubecl_common::profile::{Instant as ProfileInstant, ProfileDuration, TimingMethod};
 use cubecl_environment::backtrace::BackTrace;
+use cubecl_environment::collections::HashSet;
 use cubecl_environment::{future::DynFut, stream::StreamId};
 use cubecl_ir::{
     DeviceIdentity, DeviceProperties, ElemType, HardwareProperties, MemoryDeviceProperties,
@@ -157,6 +158,8 @@ pub enum Event {
     Read(StreamId),
     /// A sync on the stream.
     Sync(StreamId),
+    /// A check on the stream.
+    Check(StreamId),
     /// A host write on the stream.
     Write(StreamId),
     /// A launch forwarded with a mode other than `Execute`.
@@ -184,6 +187,8 @@ pub struct FakeServer {
     pub panicking: Option<u32>,
     /// Whether a read panics.
     pub panicking_read: bool,
+    /// Allocations left unwritten by a failed launch. Membership Usage: checked by `check`.
+    pub failed_buffers: HashSet<ManagedMemoryId>,
 }
 
 /// How the fake server refuses its next allocation.
@@ -244,6 +249,7 @@ impl FakeServer {
             refusal: None,
             panicking: None,
             panicking_read: false,
+            failed_buffers: HashSet::new(),
         }
     }
 
@@ -320,9 +326,19 @@ impl Server for FakeServer {
 
     fn check(
         &mut self,
-        _handles: Vec<BufferBinding>,
-        _stream_id: StreamId,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
     ) -> Result<(), ServerError> {
+        self.events.push(Event::Check(stream_id));
+        if handles
+            .iter()
+            .any(|binding| self.failed_buffers.contains(&binding.memory.id()))
+        {
+            return Err(ServerError::Generic {
+                reason: "a launch writing this buffer failed in this test".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
         Ok(())
     }
 
@@ -424,10 +440,11 @@ impl DeferredRunner for FakeServer {
         bindings: &KernelArguments,
         _stream_id: StreamId,
     ) {
-        let outputs = bindings
+        let outputs: Vec<ManagedMemoryId> = bindings
             .buffers_written(None)
             .map(|binding| binding.memory.id())
             .collect();
+        self.failed_buffers.extend(outputs.iter().copied());
         self.events.push(Event::Failed(outputs));
     }
 
