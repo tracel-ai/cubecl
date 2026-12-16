@@ -13,7 +13,7 @@ use cubecl_environment::stream::StreamId;
 
 use super::DeferredServer;
 use super::fake_runner::{Event, FakeServer, kernel};
-use crate::execution::{LaunchMode, LaunchPurpose};
+use crate::execution::{IssuedLaunch, LaunchMode, LaunchPurpose};
 use crate::server::{CubeCount, KernelArguments, Server, ServerError};
 
 type FakeDeferred = DeferredServer<FakeServer>;
@@ -56,16 +56,19 @@ impl Drop for Device {
 /// Defers a launch of a kernel not loaded yet on [`LAUNCHING`].
 fn defer_launch(handle: &DeviceHandle<FakeDeferred>, tag: u32) {
     handle.submit(move |server| {
-        // SAFETY: the fake server dispatches nothing to a device.
-        unsafe {
-            server.launch(
-                kernel(tag),
-                CubeCount::Static(tag, 1, 1),
-                KernelArguments::default(),
-                LAUNCHING,
-                LaunchMode::Execute,
-            );
-        }
+        // Isolate from parallel unit tests that open a process-wide `ProcessModeOverride`.
+        IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
+            // SAFETY: the fake server dispatches nothing to a device.
+            unsafe {
+                server.launch(
+                    kernel(tag),
+                    CubeCount::Static(tag, 1, 1),
+                    KernelArguments::default(),
+                    LAUNCHING,
+                    LaunchMode::Execute,
+                );
+            }
+        });
     });
 }
 
