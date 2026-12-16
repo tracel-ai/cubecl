@@ -18,7 +18,6 @@ pub struct CompilationConfig {
     pub logger: LoggerConfig<CompilationLogLevel>,
     /// Request caching compiled kernels between runs. Requires server persistence.
     #[serde(default)]
-    #[cfg(persistence)]
     pub cache: bool,
     /// Controls whether kernel launches enforce bounds checks.
     #[serde(default)]
@@ -99,7 +98,6 @@ impl Default for CompilationConfig {
     fn default() -> Self {
         Self {
             logger: Default::default(),
-            #[cfg(persistence)]
             cache: Default::default(),
             check_mode: Default::default(),
             f16_evaluation: Default::default(),
@@ -118,23 +116,6 @@ impl Default for CompilationConfig {
 }
 
 impl CompilationConfig {
-    /// Whether the configuration requests a persistent compilation cache.
-    ///
-    /// # Guarantees
-    ///
-    /// Returns false when this runtime was built without the cache setting.
-    /// The server decides separately whether it can provide the store.
-    pub fn cache_requested(&self) -> bool {
-        #[cfg(persistence)]
-        {
-            self.cache
-        }
-        #[cfg(not(persistence))]
-        {
-            false
-        }
-    }
-
     /// The debug data of a kernel that asks for `requested`: at least [`PROFILE_DEBUG_INFO`], at
     /// most [`debug_info`](Self::debug_info).
     #[must_use]

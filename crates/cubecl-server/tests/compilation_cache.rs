@@ -23,8 +23,7 @@ impl log::Log for CacheWarnings {
     fn flush(&self) {}
 }
 
-// Run with --no-default-features --features std,cubecl-runtime/persistence
-// to exercise a runtime that accepts the setting and a server without a store.
+// Run with --no-default-features --features std to exercise the warning.
 #[test]
 fn a_cache_request_the_server_cannot_honor_warns_once() {
     static WARNINGS: CacheWarnings = CacheWarnings(AtomicUsize::new(0));
@@ -34,13 +33,12 @@ fn a_cache_request_the_server_cannot_honor_warns_once() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "[compilation]\ncache = true").unwrap();
     let config = CubeClRuntimeConfig::from_file_path(file.path()).unwrap();
-    let requested = config.compilation.cache_requested();
     CubeClRuntimeConfig::set(config);
 
     for device in ["first", "second"] {
         let store = compilation_store::<u32, u32>(ArtifactRoot::Metal, device);
         assert_eq!(store.is_some(), cfg!(compilation_cache));
     }
-    let expected = usize::from(requested && !cfg!(compilation_cache));
+    let expected = usize::from(!cfg!(compilation_cache));
     assert_eq!(WARNINGS.0.load(Ordering::Relaxed), expected);
 }

@@ -33,7 +33,7 @@ pub(crate) fn persistent_store<K: StoreKey, V: StoreValue>(
     namespace: Namespace,
 ) -> Option<Store<K, V>> {
     #[cfg(std_io)]
-    if !CubeClRuntimeConfig::get().compilation.cache_requested() {
+    if !CubeClRuntimeConfig::get().compilation.cache {
         return None;
     }
 
