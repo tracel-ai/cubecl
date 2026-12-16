@@ -52,6 +52,48 @@ pub trait StorageAllocator: Send {
         })
     }
 
+    /// Hold `resource`, allocated outside this storage, as an allocation of its own, and a handle
+    /// to it.
+    ///
+    /// # Guarantees
+    ///
+    /// Every implementation holds `resource` until it is
+    /// [unregistered](Self::unregister_external) or its id is [deallocated](Self::deallocate),
+    /// either of which hands it back to its owner, and never counts it in
+    /// [`bytes_allocated`](Self::bytes_allocated): the memory stays its owner's.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::ExternalResourceRefused`] when this storage registers no external storage,
+    /// which is the default, or refuses `resource`.
+    fn register_external(&mut self, resource: Self::Resource) -> Result<StorageHandle, IoError> {
+        let _ = resource;
+        Err(IoError::ExternalResourceRefused {
+            reason: "this storage registers no external storage".into(),
+            backtrace: BackTrace::capture(),
+        })
+    }
+
+    /// Stop holding the [registered](Self::register_external) storage `handle` names, and hand
+    /// back the resource it was registered with.
+    ///
+    /// # Assumptions
+    ///
+    /// `handle` came from a registration of this storage that was neither unregistered nor
+    /// deallocated since.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::ExternalResourceRefused`] when this storage registers no external storage,
+    /// which is the default, or `handle` names no registration.
+    fn unregister_external(&mut self, handle: StorageHandle) -> Result<Self::Resource, IoError> {
+        let _ = handle;
+        Err(IoError::ExternalResourceRefused {
+            reason: "this storage registers no external storage".into(),
+            backtrace: BackTrace::capture(),
+        })
+    }
+
     /// Gives the allocation `id` back. An implementation may defer the
     /// release to the next [`flush`](Self::flush), but never reuses `id`.
     fn deallocate(&mut self, id: StorageId);

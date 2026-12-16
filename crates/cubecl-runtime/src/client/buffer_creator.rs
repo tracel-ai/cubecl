@@ -1,15 +1,15 @@
 use super::{
     Client,
-    call::{answer_or_closed, on_stream, only, submit_quietly},
-    locality::{contiguous_bytes, expect_local, flat_bytes},
+    call::{answer_or_closed, on_stream, on_stream_as, only, submit_quietly},
+    locality::{contiguous_bytes, expect_local, flat_bytes, local},
 };
 use crate::{
     memory_management::MemoryAllocationMode,
     server::{
         CopyDescriptor, Handle, IoError, MemoryLayout, MemoryLayoutDescriptor,
-        MemoryLayoutStrategy, Server, ServerError,
+        MemoryLayoutStrategy, Server, ServerError, ServerStorage,
     },
-    storage::HostImport,
+    storage::{HostImport, StorageAllocator},
 };
 use alloc::{format, vec, vec::Vec};
 use cubecl_common::{
@@ -184,6 +184,28 @@ impl<'a> BufferCreator<'a> {
         self.require_host_memory_import()?;
         on_stream(self.client, move |server, stream_id| {
             server.import_host_memory(host, stream_id)
+        })
+    }
+
+    /// A handle to `resource`, allocated outside the runtime, on a server of type `S`.
+    pub fn register_external<S: ServerStorage>(
+        &self,
+        resource: <S::Storage as StorageAllocator>::Resource,
+    ) -> Result<Handle, ServerError> {
+        on_stream_as::<S, _>(self.client, move |server, stream_id| {
+            server.register_external(resource, stream_id)
+        })
+    }
+
+    /// The resource `handle`, registered from outside the runtime, was registered with, on a
+    /// server of type `S`.
+    pub fn unregister_external<S: ServerStorage>(
+        &self,
+        handle: Handle,
+    ) -> Result<<S::Storage as StorageAllocator>::Resource, ServerError> {
+        local(self.client.service_id(), &handle.to_binding())?;
+        on_stream_as::<S, _>(self.client, move |server, stream_id| {
+            server.unregister_external(handle, stream_id)
         })
     }
 

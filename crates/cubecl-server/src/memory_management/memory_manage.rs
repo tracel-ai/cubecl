@@ -1,8 +1,8 @@
 use super::{
-    AdaptiveReserver, BucketReserver, DEDICATED_POOL_POS, IMPORTED_POOL_POS, ManagedMemoryBinding,
-    ManagedMemoryDescriptor, ManagedMemoryHandle, MemoryAllocationMode, MemoryAllocationOption,
-    MemoryConfiguration, MemoryLocation, MemoryManagementOptions, MemoryPoolReport,
-    MemoryPoolsReport, PERSISTENT_POOL_POS, PageGuard,
+    AdaptiveReserver, BucketReserver, DEDICATED_POOL_POS, EXTERNAL_POOL_POS, IMPORTED_POOL_POS,
+    ManagedMemoryBinding, ManagedMemoryDescriptor, ManagedMemoryHandle, MemoryAllocationMode,
+    MemoryAllocationOption, MemoryConfiguration, MemoryLocation, MemoryManagementOptions,
+    MemoryPoolReport, MemoryPoolsReport, PERSISTENT_POOL_POS, PageGuard,
     memory_pool::{
         DirectSliceReserver, PageMapping, PersistentSliceReserver, Slice, SliceReserver,
     },
@@ -398,6 +398,46 @@ impl<Storage: StorageAllocator> MemoryManagement<Storage> {
         self.reserver.imported.adopt(storage)
     }
 
+    /// Hold `storage`, allocated outside the runtime and
+    /// [registered](StorageAllocator::register_external) with the storage, as an allocation of
+    /// its own, and the handle a [bind](Self::bind) assigns it from.
+    ///
+    /// # Assumptions
+    ///
+    /// `storage` came from a registration of this memory's storage, and no slice holds it yet.
+    ///
+    /// # Guarantees
+    ///
+    /// The allocation resolves like a reserved one, but no reservation is ever served from it
+    /// and no relocation moves it. It goes back to its owner through
+    /// [`unregister_external`](Self::unregister_external) or, once nothing holds it, on the next
+    /// explicit [cleanup](Self::cleanup), which [deallocates](StorageAllocator::deallocate) it; a
+    /// periodic one leaves it alone.
+    pub fn adopt_external(&mut self, storage: StorageHandle) -> ManagedMemoryHandle {
+        self.reserver.external.adopt(storage)
+    }
+
+    /// Stop holding the [adopted](Self::adopt_external) external storage `handle` reaches, and
+    /// hand back the resource the storage registered it from
+    /// ([`StorageAllocator::unregister_external`]).
+    ///
+    /// # Guarantees
+    ///
+    /// The storage is unregistered, never deallocated, and no cleanup releases it again.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::ExternalResourceRefused`] when `handle` reaches no external storage, or another
+    /// handle or binding still holds it, which leaves it in place; `handle` is dropped either way.
+    /// Whatever the storage answers otherwise.
+    pub fn unregister_external(
+        &mut self,
+        handle: ManagedMemoryHandle,
+        failures: &mut ErrorGraph,
+    ) -> Result<Storage::Resource, IoError> {
+        self.reserver.unregister_external(handle, failures)
+    }
+
     /// Log the current memory usage.
     pub fn print_memory_usage(&self) {
         self.reserver.print_memory_usage();
@@ -522,6 +562,11 @@ struct MemoryReserver<Storage> {
     /// [`adopt_import`](MemoryManagement::adopt_import): never handed out by a reservation, released
     /// to the storage on the tick after it is freed.
     imported: DirectSliceReserver,
+    /// Storage allocated outside the runtime, placed here by
+    /// [`adopt_external`](MemoryManagement::adopt_external): never handed out by a reservation,
+    /// and released to the storage, and so to its owner, by an unregistration, or by an explicit
+    /// cleanup once it is freed.
+    external: DirectSliceReserver,
     dynamic: MemoryReserverDispatch,
     storage: Storage,
     /// The reservations made so far, which the pools' deallocation periods
@@ -549,13 +594,14 @@ enum MemoryReserverDispatch {
     Adaptive(Box<AdaptiveReserver>),
 }
 
-/// Which pool a slice's location routes to: the two fixed sentinels, or a
+/// Which pool a slice's location routes to: the fixed sentinels, or a
 /// dynamic pool by index.
 #[derive(Clone, Copy)]
 enum PoolPosition {
     Persistent,
     Dedicated,
     Imported,
+    External,
     Dynamic(u8),
 }
 
@@ -566,6 +612,7 @@ impl PoolPosition {
             PERSISTENT_POOL_POS => PoolPosition::Persistent,
             DEDICATED_POOL_POS => PoolPosition::Dedicated,
             IMPORTED_POOL_POS => PoolPosition::Imported,
+            EXTERNAL_POOL_POS => PoolPosition::External,
             index => PoolPosition::Dynamic(index),
         }
     }
@@ -608,6 +655,14 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
                 properties.alignment,
                 IMPORTED_POOL_POS,
                 Some(0),
+            ),
+            // No watermark: the owner's memory goes back when it is unregistered or an explicit
+            // cleanup asks, never on a periodic tick.
+            external: DirectSliceReserver::new(
+                properties.max_allocation_size(),
+                properties.alignment,
+                EXTERNAL_POOL_POS,
+                None,
             ),
             dynamic,
             storage,
@@ -664,6 +719,8 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
         // Dedicated buffers never wait for an explicit cleanup: freed is done.
         let reclaimed = self.dedicated.reclaim(&mut self.storage, failures)
             | self.imported.reclaim(&mut self.storage, failures);
+        self.external
+            .cleanup(&mut self.storage, self.reservation_count, cleanup, failures);
         self.cleanup_dynamic(cleanup, failures);
 
         // The pools only queue their page deallocations in the storage; a
@@ -677,6 +734,28 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
 
     fn get_cursor(&self, binding: &ManagedMemoryBinding) -> Result<u64, IoError> {
         Ok(self.find(binding)?.cursor)
+    }
+
+    fn unregister_external(
+        &mut self,
+        handle: ManagedMemoryHandle,
+        failures: &mut ErrorGraph,
+    ) -> Result<Storage::Resource, IoError> {
+        let descriptor = handle.descriptor();
+        if !descriptor.is_allocated()
+            || !matches!(
+                PoolPosition::from_pool_index(descriptor.location().pool),
+                PoolPosition::External
+            )
+        {
+            return Err(external_refused(
+                "the handle was not registered from outside",
+            ));
+        }
+        let storage = self.external.take(handle, failures).ok_or_else(|| {
+            external_refused("another handle or binding still holds the external storage")
+        })?;
+        self.storage.unregister_external(storage)
     }
 
     /// The allocation behind `binding`.
@@ -710,6 +789,7 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
             PoolPosition::Persistent => &self.persistent,
             PoolPosition::Dedicated => &self.dedicated,
             PoolPosition::Imported => &self.imported,
+            PoolPosition::External => &self.external,
             PoolPosition::Dynamic(index) => self
                 .dynamic_pool_by_index(index)
                 .expect("a location should name a pool of the memory that placed it"),
@@ -732,6 +812,7 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
             PoolPosition::Persistent => Some(&mut self.persistent),
             PoolPosition::Dedicated => Some(&mut self.dedicated),
             PoolPosition::Imported => Some(&mut self.imported),
+            PoolPosition::External => Some(&mut self.external),
             PoolPosition::Dynamic(index) => self.dynamic_pool_by_index_mut(index),
         }
     }
@@ -796,6 +877,7 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
             PoolPosition::Persistent => self.persistent.materialize(&mut self.storage, binding),
             PoolPosition::Dedicated => self.dedicated.materialize(&mut self.storage, binding),
             PoolPosition::Imported => self.imported.materialize(&mut self.storage, binding),
+            PoolPosition::External => self.external.materialize(&mut self.storage, binding),
             PoolPosition::Dynamic(_) => self.materialize_dynamic(binding),
         }
     }
@@ -978,6 +1060,7 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
             persistent: self.persistent.report(),
             dedicated: self.dedicated.report(),
             imported: self.imported.report(),
+            external: self.external.report(),
         }
     }
 
@@ -1162,6 +1245,14 @@ fn page_update_forbidden(size: u64) -> IoError {
     }
 }
 
+/// The refusal of an unregistration, for `reason`.
+fn external_refused(reason: &'static str) -> IoError {
+    IoError::ExternalResourceRefused {
+        reason: reason.into(),
+        backtrace: BackTrace::capture(),
+    }
+}
+
 /// Where the allocation `descriptor` names sits, once a reservation gave it
 /// a place.
 fn allocated(descriptor: &ManagedMemoryDescriptor) -> Result<MemoryLocation, IoError> {
@@ -1239,6 +1330,21 @@ mod tests {
             .expect("the memory should serve the size")
     }
 
+    /// Host storage adopted as external storage, bound to the handle returned.
+    fn adopted_external(
+        memory: &mut MemoryManagement<BytesStorage>,
+        failures: &mut ErrorGraph,
+    ) -> ManagedMemoryHandle {
+        let storage = memory
+            .storage()
+            .allocate_bytes(64)
+            .expect("the host storage should allocate");
+        let reserved = memory.adopt_external(storage);
+        let handle = ManagedMemoryHandle::new();
+        memory.bind(reserved, handle.clone(), 0, failures);
+        handle
+    }
+
     fn launch_failure(failures: &mut ErrorGraph) -> FailureId {
         failures.insert(ServerError::Generic {
             reason: "launch".into(),
@@ -1246,6 +1352,51 @@ mod tests {
         })
     }
 
+    /// External storage resolves like a reservation, serves no reservation once it is free, and
+    /// goes back only on an explicit cleanup.
+    #[test_log::test]
+    fn external_storage_goes_back_only_on_an_explicit_cleanup() {
+        let mut memory = memory(MemoryConfiguration::ExclusivePages);
+        let mut failures = ErrorGraph::default();
+        let handle = adopted_external(&mut memory, &mut failures);
+
+        let resource = memory
+            .get_resource(handle.to_binding(), Some(16), None)
+            .expect("the external allocation should resolve");
+        assert_eq!(resource.read().len(), 48);
+        core::mem::drop(handle);
+
+        let _reserved = reserve(&mut memory, 64);
+        let external = memory.memory_report().external;
+        assert_eq!(external.usage.allocation_count, 0, "served elsewhere");
+        assert_eq!(external.page_count, 1, "a periodic cleanup keeps it");
+
+        memory.cleanup(Cleanup::Explicit, &mut failures);
+        assert_eq!(memory.memory_report().external.page_count, 0);
+    }
+
+    /// Only external storage nothing else holds is unregistered: a reservation, and storage a
+    /// clone still holds, are refused and stay where they are.
+    #[test_log::test]
+    fn only_external_storage_held_by_its_handle_alone_is_unregistered() {
+        let mut memory = memory(MemoryConfiguration::ExclusivePages);
+        let mut failures = ErrorGraph::default();
+        let reserved = reserve(&mut memory, 64);
+        let handle = adopted_external(&mut memory, &mut failures);
+        let clone = handle.clone();
+
+        for (case, handle) in [("a reservation", reserved), ("a held handle", handle)] {
+            let refused = memory.unregister_external(handle, &mut failures);
+            assert!(
+                matches!(refused, Err(IoError::ExternalResourceRefused { .. })),
+                "{case}: {refused:?}"
+            );
+        }
+        assert_eq!(memory.memory_report().external.page_count, 1);
+        memory
+            .get_resource(clone.to_binding(), None, None)
+            .expect("the clone should still resolve");
+    }
     /// The adaptive preset's small pool is for metadata: an allocation close
     /// to its page size still goes to the adaptive pool, which sizes pages to
     /// what it serves, rather than onto the metadata pages.

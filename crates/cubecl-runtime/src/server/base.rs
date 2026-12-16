@@ -1231,6 +1231,64 @@ pub trait ServerStorage: Server {
         binding: BufferBinding,
         stream_id: StreamId,
     ) -> Result<ManagedResource<<Self::Storage as StorageAllocator>::Resource>, ServerError>;
+
+    /// A handle to `resource`, allocated outside the server, on the given [stream](StreamId).
+    ///
+    /// # Guarantees
+    ///
+    /// - The handle is used like any other: bound to kernels, read, written and sliced. Only its
+    ///   memory stays its owner's: the server never moves it and never hands it to another
+    ///   allocation.
+    /// - The server holds `resource` until [`unregister_external`](Self::unregister_external)
+    ///   hands it back or, once the handle and every binding of it are dropped, an explicit
+    ///   cleanup releases it, which [`memory_cleanup`](Server::memory_cleanup) and an
+    ///   out-of-memory retry both run. A periodic cleanup leaves it alone.
+    /// - Every implementation refuses the registration while a stream records a graph.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::ExternalResourceRefused`] when the server registers no external storage, which
+    /// is the default, a stream records a graph, or the storage refuses `resource`.
+    fn register_external(
+        &mut self,
+        resource: <Self::Storage as StorageAllocator>::Resource,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        let _ = (resource, stream_id);
+        Err(IoError::ExternalResourceRefused {
+            reason: "this runtime registers no external storage".into(),
+            backtrace: BackTrace::capture(),
+        }
+        .into())
+    }
+
+    /// Stop holding `handle`, [registered](Self::register_external) from outside the server, and
+    /// hand back the resource it was registered with.
+    ///
+    /// # Guarantees
+    ///
+    /// - Every implementation submits the work queued on `handle`, on any stream, before it hands
+    ///   the resource back, and refuses while a stream records a graph.
+    /// - `handle` is dropped either way: refused, its memory goes back on an explicit cleanup
+    ///   once nothing holds it, as for any registered handle.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::ExternalResourceRefused`] when the server registers no external storage, which
+    /// is the default, `handle` was not registered from outside, another handle or binding still
+    /// holds its memory, or a stream records a graph.
+    fn unregister_external(
+        &mut self,
+        handle: Handle,
+        stream_id: StreamId,
+    ) -> Result<<Self::Storage as StorageAllocator>::Resource, ServerError> {
+        let _ = (handle, stream_id);
+        Err(IoError::ExternalResourceRefused {
+            reason: "this runtime registers no external storage".into(),
+            backtrace: BackTrace::capture(),
+        }
+        .into())
+    }
 }
 
 /// An ID unique to any unordered combination of devices.
@@ -1957,6 +2015,20 @@ pub enum IoError {
     /// ([`Features::host_memory_import`](cubecl_ir::features::Features::host_memory_import)).
     #[error("host memory refused: {reason}\n{backtrace}")]
     HostMemoryRefused {
+        /// What was asked, and what refused it.
+        reason: Reason,
+        /// The backtrace.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
+
+    /// Storage registered from outside the runtime was refused: by a runtime that registers
+    /// none, for a resource that does not meet the storage's requirements, or for a handle
+    /// that cannot be unregistered
+    /// ([`Client::register_external`](crate::client::Client::register_external),
+    /// [`Client::unregister_external`](crate::client::Client::unregister_external)).
+    #[error("external resource refused: {reason}\n{backtrace}")]
+    ExternalResourceRefused {
         /// What was asked, and what refused it.
         reason: Reason,
         /// The backtrace.

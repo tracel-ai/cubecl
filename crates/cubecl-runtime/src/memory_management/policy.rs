@@ -74,3 +74,9 @@ pub const DEDICATED_POOL_POS: u8 = u8::MAX - 1;
 /// [`PERSISTENT_POOL_POS`].
 #[doc(hidden)]
 pub const IMPORTED_POOL_POS: u8 = u8::MAX - 2;
+
+/// The pool position stamped on storage registered from outside the runtime
+/// ([`Client::register_external`](crate::client::Client::register_external)), a fixed sentinel for
+/// the same reason as [`PERSISTENT_POOL_POS`].
+#[doc(hidden)]
+pub const EXTERNAL_POOL_POS: u8 = u8::MAX - 3;
