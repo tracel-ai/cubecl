@@ -1033,7 +1033,7 @@ impl Tile {
     }
 
     /// The element this tile stores.
-    pub(crate) fn element(&self) -> comptime_type!(ElemType) {
+    pub fn element(&self) -> comptime_type!(ElemType) {
         comptime!(self.element)
     }
 
