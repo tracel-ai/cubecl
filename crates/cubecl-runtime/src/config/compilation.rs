@@ -16,9 +16,8 @@ pub struct CompilationConfig {
     /// Where the compilation log goes, and how much it says.
     #[serde(default)]
     pub logger: LoggerConfig<CompilationLogLevel>,
-    /// Whether compiled kernels are cached in the active environment.
+    /// Request caching compiled kernels between runs. Requires server persistence.
     #[serde(default)]
-    #[cfg(persistence)]
     pub cache: bool,
     /// Controls whether kernel launches enforce bounds checks.
     #[serde(default)]
@@ -99,7 +98,6 @@ impl Default for CompilationConfig {
     fn default() -> Self {
         Self {
             logger: Default::default(),
-            #[cfg(persistence)]
             cache: Default::default(),
             check_mode: Default::default(),
             f16_evaluation: Default::default(),
