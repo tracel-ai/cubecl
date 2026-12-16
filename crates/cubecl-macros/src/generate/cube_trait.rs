@@ -50,7 +50,7 @@ impl CubeTrait {
         });
         // Methods need an expand, and a trait with all default fns must be implementable by an
         // empty block which requires assuming an expand exists. This still breaks for default methods
-        // mixed with overriden associated fns but it's the best possible with the current model.
+        // mixed with overridden associated fns but it's the best possible with the current model.
         let has_expand = has_method || all_default;
 
         if has_expand {
