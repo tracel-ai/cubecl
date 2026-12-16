@@ -281,9 +281,8 @@ pub(crate) fn create_storage_buffer(
     let buffer = unsafe { wgpu_device.create_buffer_from_hal::<hal::api::Vulkan>(buffer, desc) };
 
     Ok(WgpuMemory {
-        buffer,
-        address: NonZeroU64::new(device_address),
         host_ptr,
+        ..WgpuMemory::new(buffer, NonZeroU64::new(device_address))
     })
 }
 

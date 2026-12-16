@@ -1060,6 +1060,66 @@ impl<C: WgpuCompiler> ServerStorage for WgpuComputeServer<C> {
             binding.offset_end,
         )?)
     }
+
+    fn register_external(
+        &mut self,
+        resource: WgpuResource,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        self.refuse_external_while_recording(
+            stream_id,
+            "a stream is recording a graph: register before recording",
+        )?;
+        let handle = Handle::new(self.utilities.service, stream_id, resource.size);
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&stream_id);
+        let storage = stream.memory.storage().register_external(resource)?;
+        let reserved = stream.memory.adopt_external(storage);
+        stream
+            .memory
+            .bind(reserved, handle.memory.clone(), 0, failures);
+        Ok(handle)
+    }
+
+    fn unregister_external(
+        &mut self,
+        handle: Handle,
+        stream_id: StreamId,
+    ) -> Result<WgpuResource, ServerError> {
+        self.refuse_external_while_recording(
+            stream_id,
+            "a stream is recording a graph: unregister after recording",
+        )?;
+        // Any stream's queued tasks may hold the buffer. Run and submit them all, so none still
+        // holds it and its work reaches the queue before the owner gets the buffer back.
+        self.scheduler.flush_all();
+        let (stream, failures) = self.scheduler.get_or_insert_and_failures(&handle.stream);
+        Ok(stream.memory.unregister_external(handle.memory, failures)?)
+    }
+}
+
+impl<C: WgpuCompiler> WgpuComputeServer<C> {
+    /// Refuse a registration from outside, or its release, for `reason` while a stream of the
+    /// device records a graph, as a host memory import is.
+    fn refuse_external_while_recording(
+        &mut self,
+        stream_id: StreamId,
+        reason: &'static str,
+    ) -> Result<(), ServerError> {
+        if self
+            .scheduler
+            .get_or_insert(&stream_id)
+            .capturing
+            .device()
+            .any_recording()
+        {
+            return Err(IoError::ExternalResourceRefused {
+                reason: reason.into(),
+                backtrace: BackTrace::capture(),
+            }
+            .into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
