@@ -4,7 +4,6 @@ pub mod server;
 pub mod threadpool;
 
 pub(crate) mod cpu_kernel;
-mod deferral;
 mod graph;
 #[cfg(test)]
 mod graph_tests;
@@ -14,5 +13,4 @@ mod relocation_copier;
 pub(crate) mod schedule;
 #[cfg(test)]
 mod server_tests;
-mod shared_kernel;
 pub(crate) mod stream;

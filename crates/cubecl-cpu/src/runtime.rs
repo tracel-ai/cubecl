@@ -1,5 +1,9 @@
 use crate::processor_times::ProcessorTimes;
-use crate::{compute::affinity, compute::server::CpuServer, device::CpuDevice};
+use crate::{
+    compute::affinity,
+    compute::server::{CpuComputeServer, CpuServer},
+    device::CpuDevice,
+};
 use cubecl_common::{device::DeviceService, profile::TimingMethod};
 use cubecl_core::{
     MemoryConfiguration,
@@ -163,7 +167,7 @@ fn host_vector_registers() -> HostVectorRegisters {
     }
 }
 
-impl DeviceService for CpuServer {
+impl DeviceService for CpuComputeServer {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
         let options = RuntimeOptions::default();
         let mut system = System::new();
@@ -178,7 +182,7 @@ impl DeviceService for CpuServer {
         let logger = cubecl_environment::sync::Arc::new(ServerLogger::default());
 
         let available_parallelism = std::thread::available_parallelism()
-            .expect("Can't get available parallelism on this platform")
+            .expect("the platform should report its available parallelism")
             .get();
         let available_parallelism = available_parallelism as u32;
         let max_cube_dim = (
@@ -262,7 +266,7 @@ impl DeviceService for CpuServer {
         device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::BF16));
 
         let (utilities, captures) = ServerUtilities::init(
-            cubecl_common::device::ServiceId::of::<Self>(device_id),
+            cubecl_common::device::ServiceId::of::<CpuServer>(device_id),
             "cpu",
             device_props,
             CpuRuntime::target_properties(),
@@ -275,8 +279,7 @@ impl DeviceService for CpuServer {
             &fingerprint,
         );
 
-        CpuServer::new(
-            device_id,
+        CpuComputeServer::new(
             mem_properties,
             options.memory_config,
             f16_evaluation,

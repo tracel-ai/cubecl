@@ -9,8 +9,10 @@
 use crate::compute::driver::MetalBindings;
 use crate::compute::{Captures, Command, Window};
 use crate::{
-    compute::context::MetalContext, compute::pipelines::MetalCompiledKernel,
-    compute::stream::MetalEventStreamSyncer, memory::MetalStorage,
+    compute::context::MetalContext,
+    compute::pipelines::{MetalCompiledKernel, MetalPipelines},
+    compute::stream::MetalEventStreamSyncer,
+    memory::MetalStorage,
 };
 use cubecl_common::{
     bytes::Bytes,
@@ -22,21 +24,26 @@ use cubecl_core::{
     prelude::*,
     server::{
         BufferBinding, CopyDescriptor, Handle, IoError, KernelArguments, KernelResource,
-        ProfileError, ProfilingToken, ServerCommunication, ServerError, ServerUtilities,
+        LaunchError, ProfileError, ProfilingToken, ServerCommunication, ServerError,
+        ServerUtilities,
     },
 };
 use cubecl_environment::future::{self, DynFut};
 use cubecl_environment::stream::StreamId;
-use cubecl_server::command::{DeviceStream, PeerLaunch, Refused};
-use cubecl_server::compiler::ArtifactId;
+use cubecl_server::command::{CommandIssuer, DeviceStream, PeerLaunch, Refused};
+use cubecl_server::compiler::{ArtifactId, KernelLoader};
+use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::{
     execution::LaunchMode,
-    id::GraphId,
+    id::{GraphId, KernelId},
     kernel::CubeKernel,
     logging::ServerLogger,
-    memory_management::{ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport},
+    memory_management::{
+        AllocationFailure, AllocationRetry, ManagedMemoryHandle, MemoryAllocationMode,
+        StreamMemoryReport,
+    },
     server::Server,
-    storage::{HostRange, ManagedResource, StorageAllocator},
+    storage::{HostImport, ManagedResource, StorageAllocator},
     stream::{ExecuteScope, MultiStream, ScopedWriter, StreamCapture},
     timestamp_profiler::TimestampProfiler,
 };
@@ -45,9 +52,12 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLCommandBuffer, MTLDevice};
 use std::sync::Arc;
 
-/// Metal compute server.
+/// Metal compute server with cross-stream deferred batch JIT compilation.
+pub type MetalServer = DeferredServer<MetalComputeServer>;
+
+/// Eager Metal compute server wrapped by [`DeferredServer`] as [`MetalServer`].
 #[derive(Debug)]
-pub struct MetalServer {
+pub struct MetalComputeServer {
     context: MetalContext,
     streams: MultiStream<MetalEventStreamSyncer>,
     pub(crate) utilities: Arc<ServerUtilities>,
@@ -56,7 +66,7 @@ pub struct MetalServer {
     graphs: Captures,
 }
 
-impl MetalServer {
+impl MetalComputeServer {
     pub fn new(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         mem_props: cubecl_ir::MemoryDeviceProperties,
@@ -95,13 +105,9 @@ impl MetalServer {
 }
 
 // SAFETY: Only accessed from the server thread. GPU work is serialized through command queue ordering.
-unsafe impl Send for MetalServer {}
+unsafe impl Send for MetalComputeServer {}
 
-impl MetalServer {
-    fn command_no_inputs(&mut self, stream_id: StreamId) -> Result<Command<'_>, ServerError> {
-        self.command(stream_id, [].into_iter())
-    }
-
+impl MetalComputeServer {
     fn command<'a>(
         &mut self,
         stream_id: StreamId,
@@ -119,43 +125,6 @@ impl MetalServer {
     /// window invalidates the measurement. A no-op with no profile open.
     fn profile_failure(&mut self, error: &ServerError) {
         self.timestamps.failure(error);
-    }
-
-    /// Compile `kernel` if this is the first launch of it, and return its
-    /// pipeline — or `None` when that failed, in which case the outputs the
-    /// launch was given now carry the compilation error.
-    ///
-    /// Compilation comes first — memoized, so a launch after the first pays a
-    /// map lookup — because the write scope stages what the compiled kernel
-    /// says it writes. A kernel that fails to compile has no IR and no
-    /// compiled answer, so the caller's declared IO decides: only the
-    /// declared outputs are left carrying the failure, never the buffers the
-    /// kernel was only going to read — tainting those would refuse every
-    /// later launch that shares them, an autotune sweep above all.
-    ///
-    /// A discarded launch claims none. It was never going to write, so a
-    /// failure in it leaves nothing stale, and tainting its buffers would fail
-    /// unrelated reads of memory the run deliberately left alone.
-    fn load_or_fail(
-        &mut self,
-        kernel: Box<dyn CubeKernel>,
-        id: &ArtifactId<()>,
-        bindings: &KernelArguments,
-        stream_id: StreamId,
-        launch_mode: LaunchMode,
-    ) -> Option<MetalCompiledKernel> {
-        let err = match self.context.load(&*kernel, id, &self.utilities.logger) {
-            Ok(compiled) => return Some(compiled),
-            Err(err) => err,
-        };
-        if !launch_mode.discards_launch() {
-            let mut written = self.write_set();
-            written.extend(bindings.buffers_written(None).cloned());
-            self.fail_writing(stream_id, written, ServerError::Launch(err));
-        } else {
-            self.profile_failure(&ServerError::Launch(err));
-        }
-        None
     }
 
     /// The grid dimensions this launch runs with, host-read from the count
@@ -240,7 +209,7 @@ impl MetalServer {
     }
 }
 
-impl ServerCommunication for MetalServer {
+impl ServerCommunication for MetalComputeServer {
     fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {
         let Some(stream) = written.first().map(|binding| binding.stream) else {
             return;
@@ -252,7 +221,7 @@ impl ServerCommunication for MetalServer {
     }
 }
 
-impl ScopedWriter for MetalServer {
+impl ScopedWriter for MetalComputeServer {
     type Streams = MultiStream<MetalEventStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
@@ -272,7 +241,7 @@ impl ScopedWriter for MetalServer {
     }
 }
 
-impl Server for MetalServer {
+impl Server for MetalComputeServer {
     fn logger(&self) -> Arc<ServerLogger> {
         self.utilities.logger.clone()
     }
@@ -295,12 +264,10 @@ impl Server for MetalServer {
 
     fn import_host_memory(
         &mut self,
-        host: HostRange,
+        host: HostImport,
         stream_id: StreamId,
     ) -> Result<Handle, ServerError> {
-        Ok(self
-            .command_no_inputs(stream_id)?
-            .import_host_memory(&host)?)
+        Ok(self.issue_command(stream_id)?.import_host_memory(&host)?)
     }
 
     fn initialize_memory(
@@ -309,20 +276,7 @@ impl Server for MetalServer {
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        // Taken before the handle moves into the pool, for a failure to land on: a binding,
-        // which no `can_mut` counts, rather than a clone of the handle.
-        let binding = memory.to_binding();
-        let result = self.command_no_inputs(stream_id).and_then(|mut command| {
-            command
-                .initialize_memory(memory, size)
-                .map_err(ServerError::from)
-        });
-        // No stream to allocate on, or no memory to allocate: the buffer carries the
-        // error instead.
-        if let Err(error) = &result {
-            self.streams.fail_unallocated(&binding, error.clone());
-        }
-        result
+        self.initialize_memory_eagerly(memory, size, stream_id)
     }
 
     fn read(
@@ -370,73 +324,8 @@ impl Server for MetalServer {
         stream_id: StreamId,
         launch_mode: LaunchMode,
     ) {
-        if launch_mode == LaunchMode::Queue {
-            self.context.queue(kernel);
-            return;
-        }
-        let id = ArtifactId {
-            kernel: kernel.id(),
-            variant: (),
-        };
-        let Some(compiled) = self.load_or_fail(kernel, &id, &bindings, stream_id, launch_mode)
-        else {
-            return;
-        };
-        // A discarded launch stops right here, after compilation and before
-        // anything that touches a buffer.
-        if launch_mode.discards_launch() {
-            return;
-        }
-        let kernel_id = id.kernel;
-        let io = compiled.io.clone();
-
-        // The count resolves before the scope opens, because entering the
-        // scope replaces whatever claim the outputs carry — and a count that
-        // resolves to zero dispatches nothing, so those claims must be left
-        // exactly as they were, which no exit can restore once entry took
-        // them.
-        let count = match self.resolve_cube_count(count, stream_id) {
-            Ok(count) => count,
-            Err(err) => {
-                // The launch cannot run, so its outputs take the failure
-                // exactly as a failed launch's would: a tainted or unreadable
-                // count buffer travels to everything downstream of it.
-                let mut written = self.write_set();
-                written.extend(bindings.buffers_written(io.as_deref()).cloned());
-                self.fail_writing(stream_id, written, err);
-                return;
-            }
-        };
-        // Zero threadgroups writes nothing — no scope opens, so a claim an
-        // earlier failure holds on the outputs stays exactly where it was.
-        if count.0 == 0 || count.1 == 0 || count.2 == 0 {
-            return;
-        }
-
-        // The scope claims what the launch writes until the body proves the
-        // work enqueued, so a failure — or a panic — anywhere in it leaves a
-        // read of those buffers failing on the error rather than copying
-        // bytes nothing wrote. An input that already carries a failure skips
-        // the launch instead, and the scope settles that too.
-        let mut written = self.write_set();
-        written.extend(bindings.buffers_written(io.as_deref()).cloned());
-        let Some(written) = PeerLaunch::default().refuse_forbidden_writes(
-            self,
-            stream_id,
-            &bindings,
-            io.as_deref(),
-            written,
-        ) else {
-            return;
-        };
-        ExecuteScope::launching(
-            self,
-            kernel_id.clone(),
-            stream_id,
-            bindings.buffers_read(io.as_deref()),
-            written,
-        )
-        .execute(|server| server.launch_checked(kernel_id, &compiled, count, bindings, stream_id));
+        // SAFETY: forwarded from the caller.
+        unsafe { self.launch_eager(kernel, count, bindings, stream_id, launch_mode) }
     }
 
     fn sync(
@@ -449,7 +338,7 @@ impl Server for MetalServer {
         if let Err(err) = self.streams.ensure_written(handles.iter()) {
             return Box::pin(async move { Err(err) });
         }
-        match self.command_no_inputs(stream_id) {
+        match self.issue_command(stream_id) {
             Ok(mut command) => command.sync(),
             Err(err) => Box::pin(async move { Err(err) }),
         }
@@ -470,40 +359,40 @@ impl Server for MetalServer {
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         // A flush reports nothing: a failure lives on the buffers the work
         // left unwritten, and a read of one of them is what surfaces it.
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         command.stream().queue().flush();
         Ok(())
     }
 
     fn graph_prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         Window::on(&mut command).prepare(stream_id)
     }
 
     fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         Window::on(&mut command).prepare_retry(stream_id)
     }
 
     fn graph_end_run(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         Window::on(&mut command).end_run(stream_id)
     }
 
     fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         Window::on(&mut command).start_run(stream_id)
     }
 
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.command_no_inputs(stream_id)?;
+        let mut command = self.issue_command(stream_id)?;
         Window::on(&mut command).begin()
     }
 
     fn end_capture(&mut self, stream_id: StreamId) -> Result<GraphId, ServerError> {
         let id = GraphId::new();
         let instantiated = {
-            let mut command = self.command_no_inputs(stream_id)?;
+            let mut command = self.issue_command(stream_id)?;
             Window::on(&mut command).instantiate(stream_id, id)
         };
         match instantiated {
@@ -645,23 +534,130 @@ impl Server for MetalServer {
     }
 
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
-        self.command_no_inputs(stream_id)
+        self.issue_command(stream_id)
             .ok()
             .map(|mut command| command.memory_report())
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        self.command_no_inputs(stream_id)?.memory_cleanup()
+        let mut command = self.issue_command(stream_id)?;
+        command.memory_cleanup()?;
+        command.stream().complete_import_releases()
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
-        if let Ok(mut command) = self.command_no_inputs(stream_id) {
+        if let Ok(mut command) = self.issue_command(stream_id) {
             command.stream().device_memory_mut().mode(mode);
         }
     }
 }
 
-impl ServerStorage for MetalServer {
+impl CommandIssuer for MetalComputeServer {
+    type Driver = crate::compute::driver::Metal;
+
+    fn issue_command(&mut self, stream_id: StreamId) -> Result<Command<'_>, ServerError> {
+        self.command(stream_id, [].into_iter())
+    }
+}
+
+impl DeferredRunner for MetalComputeServer {
+    type Target = MetalPipelines;
+
+    fn kernels(&mut self) -> &mut KernelLoader<MetalPipelines> {
+        self.context.kernels_mut()
+    }
+
+    #[inline]
+    fn variant_for(&self, _bindings: &KernelArguments) {}
+
+    fn load_kernel(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<()>,
+    ) -> Result<MetalCompiledKernel, LaunchError> {
+        self.context.load(kernel, id, &self.utilities.logger)
+    }
+
+    unsafe fn dispatch_loaded(
+        &mut self,
+        compiled: MetalCompiledKernel,
+        kernel_id: KernelId,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        let io = compiled.io.clone();
+
+        // The count resolves before the scope opens, because entering the
+        // scope replaces whatever claim the outputs carry — and a count that
+        // resolves to zero dispatches nothing, so those claims must be left
+        // exactly as they were, which no exit can restore once entry took
+        // them.
+        let count = match self.resolve_cube_count(count, stream_id) {
+            Ok(count) => count,
+            Err(err) => {
+                // The launch cannot run, so its outputs take the failure
+                // exactly as a failed launch's would: a tainted or unreadable
+                // count buffer travels to everything downstream of it.
+                let written = self.written_buffers(&bindings, io.as_deref());
+                self.fail_writing(stream_id, written, err);
+                return;
+            }
+        };
+        // Zero threadgroups writes nothing — no scope opens, so a claim an
+        // earlier failure holds on the outputs stays exactly where it was.
+        if count.0 == 0 || count.1 == 0 || count.2 == 0 {
+            return;
+        }
+
+        // The scope claims what the launch writes until the body proves the
+        // work enqueued, so a failure — or a panic — anywhere in it leaves a
+        // read of those buffers failing on the error rather than copying
+        // bytes nothing wrote. An input that already carries a failure skips
+        // the launch instead, and the scope settles that too.
+        let written = self.written_buffers(&bindings, io.as_deref());
+        let Some(written) = PeerLaunch::default().refuse_forbidden_writes(
+            self,
+            stream_id,
+            &bindings,
+            io.as_deref(),
+            written,
+        ) else {
+            return;
+        };
+        ExecuteScope::launching(
+            self,
+            kernel_id.clone(),
+            stream_id,
+            bindings.buffers_read(io.as_deref()),
+            written,
+        )
+        .execute(|server| server.launch_checked(kernel_id, &compiled, count, bindings, stream_id));
+    }
+
+    fn fail_launch(&mut self, error: LaunchError, bindings: &KernelArguments, stream_id: StreamId) {
+        self.fail_outputs(stream_id, bindings, ServerError::Launch(error));
+    }
+
+    fn on_compile_failure(&mut self, stream_id: StreamId, error: &ServerError) {
+        self.on_failure(stream_id, error);
+    }
+
+    fn try_initialize_memory(
+        &mut self,
+        memory: ManagedMemoryHandle,
+        size: u64,
+        stream_id: StreamId,
+    ) -> Result<(), AllocationFailure> {
+        CommandIssuer::try_initialize_memory(self, memory, size, stream_id)
+    }
+
+    fn reclaim_and_initialize(&mut self, retry: AllocationRetry) -> Result<(), ServerError> {
+        CommandIssuer::reclaim_and_initialize(self, retry)
+    }
+}
+
+impl ServerStorage for MetalComputeServer {
     type Storage = MetalStorage;
 
     fn get_resource(

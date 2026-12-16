@@ -38,6 +38,12 @@
 //! `memory_management::drop_queue::PendingDropQueue` until the device is done
 //! with it.
 //!
+//! # Deferred compilation
+//!
+//! [`deferral::DeferredServer`] wraps an eager [`deferral::DeferredRunner`] so work launches
+//! waiting for unloaded kernels compile together in one parallel batch across streams while reads
+//! and syncs park behind them.
+//!
 //! # Host memory
 //!
 //! A runtime imports host memory through its [`storage::HostMemoryApi`], the driver's pinning
@@ -89,6 +95,9 @@ pub mod device_events;
 
 /// Compiler trait, and the compilation caches in front of one.
 pub mod compiler;
+
+/// Cross-stream deferred batch JIT compilation for compute servers.
+pub mod deferral;
 
 pub mod prune;
 

@@ -1,8 +1,8 @@
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::command::CopyLayout;
-use cubecl_server::server::IoError;
+use cubecl_server::server::{IoError, ServerError};
 use cubecl_server::storage::{
-    HostRange, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
+    HostImport, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -88,6 +88,8 @@ pub struct MetalStorage {
     allocated: u64,
     /// Host memory wrapped in place, which the device does not hold.
     imports: HashMap<StorageId, Retained<ProtocolObject<dyn MTLBuffer>>>,
+    /// A command buffer may still retain an import removed from `imports`.
+    import_release_pending: bool,
     device: Retained<ProtocolObject<dyn MTLDevice>>,
 }
 
@@ -100,8 +102,24 @@ impl MetalStorage {
             buffers: HashMap::new(),
             allocated: 0,
             imports: HashMap::new(),
+            import_release_pending: false,
             device,
         }
+    }
+}
+
+impl MetalStorage {
+    /// Wait only for outstanding releases. A failed wait leaves them pending.
+    pub(crate) fn complete_import_releases(
+        &mut self,
+        wait: impl FnOnce() -> Result<(), ServerError>,
+    ) -> Result<(), ServerError> {
+        if !self.import_release_pending {
+            return Ok(());
+        }
+        wait()?;
+        self.import_release_pending = false;
+        Ok(())
     }
 }
 
@@ -149,9 +167,15 @@ impl StorageAllocator for MetalStorage {
         ))
     }
 
-    fn import_host_memory(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
+    fn import_host_memory(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
+        let HostImport::Range(host) = host else {
+            return Err(IoError::HostMemoryRefused {
+                reason: "Metal does not support importing host atomic ranges".into(),
+                backtrace: BackTrace::capture(),
+            });
+        };
         let memory = host.memory().clone();
-        let start = memory.as_ptr().wrapping_add(host.offset() as usize);
+        let start = host.as_ptr();
         let length = host.len() as usize;
         // Metal releases the block once it frees the buffer, and a command buffer that binds the
         // buffer keeps it until that work completes, so the memory outlives every read of it.
@@ -189,7 +213,7 @@ impl StorageAllocator for MetalStorage {
         if let Some(buffer) = self.buffers.remove(&id) {
             self.allocated -= buffer.length() as u64;
         }
-        self.imports.remove(&id);
+        self.import_release_pending |= self.imports.remove(&id).is_some();
     }
 
     fn flush(&mut self) {
@@ -198,5 +222,58 @@ impl StorageAllocator for MetalStorage {
 
     fn bytes_allocated(&self) -> u64 {
         self.allocated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MetalStorage;
+    use crate::MetalRuntime;
+    use crate::device::default_device;
+    use cubecl_common::bytes::Bytes;
+    use cubecl_environment::backtrace::BackTrace;
+    use cubecl_server::runtime::Runtime;
+    use cubecl_server::server::{IoError, ServerError};
+    use cubecl_server::storage::{
+        HOST_MEMORY_ALIGNMENT_BYTES, HostAtomicRange, HostRange, StorageAllocator,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn metal_refuses_atomic_host_memory() {
+        let client = MetalRuntime::client(&Default::default());
+        let result = client.import_host_memory(HostAtomicRange::zeroed(1));
+        assert!(matches!(
+            result,
+            Err(ServerError::Io(IoError::HostMemoryRefused { .. }))
+        ));
+    }
+
+    #[test]
+    fn a_failed_import_wait_is_retried_until_it_succeeds() {
+        let mut storage = MetalStorage::new(default_device().unwrap());
+        let size = HOST_MEMORY_ALIGNMENT_BYTES;
+        let bytes = Bytes::zeroed_aligned(size, size).unwrap();
+        let range = HostRange::new(Arc::new(bytes), 0..size as u64).unwrap();
+        let import = storage.import_host_memory(&range.into()).unwrap();
+        storage.deallocate(import.id);
+
+        let failed = storage.complete_import_releases(|| {
+            Err(ServerError::Generic {
+                reason: "wait timed out".into(),
+                backtrace: BackTrace::capture(),
+            })
+        });
+        assert!(failed.is_err());
+        let mut waits = 0;
+        for _ in 0..2 {
+            storage
+                .complete_import_releases(|| {
+                    waits += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(waits, 1);
     }
 }

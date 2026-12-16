@@ -1,7 +1,7 @@
 use crate::{
     compiler::{CudaBackend, CudaCompilationOptions},
     compute::{
-        CudaServer,
+        CudaComputeServer, CudaServer,
         communication::Nccl,
         context::{CudaContext, RetainedContext},
     },
@@ -70,7 +70,7 @@ pub struct RuntimeOptions {
 #[derive(Debug, Clone)]
 pub struct CudaRuntime;
 
-impl DeviceService for CudaServer {
+impl DeviceService for CudaComputeServer {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
         let options = RuntimeOptions::default();
         let device = CudaDevice::from_id(device_id);
@@ -99,9 +99,9 @@ impl DeviceService for CudaServer {
         // SAFETY: `cuDriverGetVersion` writes the version into `version`, which outlives the call.
         let driver_version = unsafe {
             let mut version = 0;
-            cuDriverGetVersion(&mut version)
-                .result()
-                .expect("the PTX version is chosen from the driver's");
+            cuDriverGetVersion(&mut version).result().expect(
+                "the driver should report its version, which the PTX version is chosen from",
+            );
             version
         };
 
@@ -137,7 +137,7 @@ impl DeviceService for CudaServer {
             let status = cuDeviceTotalMem_v2(bytes.as_mut_ptr(), device_ptr);
             status
                 .result()
-                .expect("the memory pools are sized against the device's capacity");
+                .expect("the device should report its total memory, which sizes the pools");
             bytes.assume_init() as u64
         };
         // Pages are a quarter of the device by policy; `cuMemAlloc` itself
@@ -468,11 +468,11 @@ impl DeviceService for CudaServer {
         let comm_stream = crate::compute::stream::create_cuda_stream(
             CubeClRuntimeConfig::get().streaming.priority,
         )
-        .expect("Can create the communication stream.");
+        .expect("the communication stream should be created");
         let transfer_stream = crate::compute::stream::create_cuda_stream(
             CubeClRuntimeConfig::get().streaming.priority,
         )
-        .expect("Can create the transfer stream.");
+        .expect("the transfer stream should be created");
         let cuda_ctx = CudaContext::new(
             comp_opts,
             device_props.clone(),
@@ -485,7 +485,7 @@ impl DeviceService for CudaServer {
         let logger = Arc::new(ServerLogger::default());
         let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
         let (mut utilities, captures) = ServerUtilities::init(
-            cubecl_common::device::ServiceId::of::<Self>(device_id),
+            cubecl_common::device::ServiceId::of::<CudaServer>(device_id),
             "cuda",
             device_props,
             CudaRuntime::target_properties(),
@@ -498,7 +498,7 @@ impl DeviceService for CudaServer {
             })
         });
 
-        CudaServer::new(
+        CudaComputeServer::new(
             cuda_ctx,
             mem_properties,
             options.memory_config,

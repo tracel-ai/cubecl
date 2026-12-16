@@ -98,6 +98,11 @@ impl CudaContext {
         unsafe { cudarc::driver::result::ctx::set_current(self.retained.context()) }
     }
 
+    /// The loader every kernel of the device loads through.
+    pub fn kernels_mut(&mut self) -> &mut KernelLoader<CudaModules> {
+        &mut self.kernels
+    }
+
     /// Loads `kernel`, whose id is `id`, on the device, compiling it first
     /// when no store holds it. A kernel already loaded costs a map lookup.
     pub fn load_kernel(
@@ -112,12 +117,6 @@ impl CudaContext {
     /// Compiles every queued kernel now, rather than inside the next launch.
     pub fn compile_queued(&mut self, logger: &ServerLogger) {
         self.kernels.compile_queued(logger);
-    }
-
-    /// Queues `kernel` to be compiled with others, by the next kernel
-    /// loaded for a launch.
-    pub fn queue_kernel(&mut self, kernel: Box<dyn CubeKernel>) {
-        self.kernels.enqueue(kernel, ());
     }
 
     pub fn execute_task(

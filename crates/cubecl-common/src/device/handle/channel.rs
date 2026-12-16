@@ -58,6 +58,22 @@ impl DeviceHandleSpec for ChannelDeviceHandle {
         Self { state }
     }
 
+    fn try_get<S: DeviceService>(device_id: DeviceId) -> Option<Self> {
+        let key = (
+            RunnerId {
+                device: device_id,
+                stage: S::stage(),
+            },
+            TypeId::of::<S>(),
+        );
+        let guard = CHANNELS.lock();
+        guard
+            .as_ref()
+            .and_then(|registry| registry.channels.get(&key))
+            .cloned()
+            .map(|state| Self { state })
+    }
+
     fn device_id(&self) -> DeviceId {
         self.state.client.runner_id().device
     }

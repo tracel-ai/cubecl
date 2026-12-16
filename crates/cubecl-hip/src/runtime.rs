@@ -1,6 +1,6 @@
 use crate::{
     compiler::{HipBackend, HipCompilationOptions},
-    compute::{HipServer, communication, context::HipContext},
+    compute::{HipComputeServer, HipServer, communication, context::HipContext},
     device::AmdDevice,
 };
 use core::ffi::c_int;
@@ -63,7 +63,7 @@ pub struct RuntimeOptions {
 #[derive(Debug, Clone)]
 pub struct HipRuntime;
 
-impl DeviceService for HipServer {
+impl DeviceService for HipComputeServer {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
         assert!(
             cubecl_hip_sys::is_available(),
@@ -103,7 +103,7 @@ impl DeviceService for HipServer {
             let status = cubecl_hip_sys::hipSetDevice(device.index as cubecl_hip_sys::hipDevice_t);
             hipSetDeviceFlags(hipDeviceScheduleSpin);
             checked("hipSetDevice", status)
-                .expect("the current thread needs its device set before anything is issued");
+                .expect("the current thread should have its device set before anything is issued");
         }
 
         // SAFETY: Calling HIP FFI to query device memory info. `free` and `total` are valid
@@ -114,7 +114,7 @@ impl DeviceService for HipServer {
             let mut total: usize = 0;
             let status = cubecl_hip_sys::hipMemGetInfo(&mut free, &mut total);
             checked("hipMemGetInfo", status)
-                .expect("the memory pools are sized against the device's capacity");
+                .expect("the device should report its memory, which sizes the pools");
             total
         };
         let mem_properties =
@@ -238,7 +238,7 @@ impl DeviceService for HipServer {
         let logger = Arc::new(ServerLogger::default());
         let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
         let (mut utilities, captures) = ServerUtilities::init(
-            cubecl_common::device::ServiceId::of::<Self>(device_id),
+            cubecl_common::device::ServiceId::of::<HipServer>(device_id),
             "hip",
             device_props,
             target_properties_for(matrix_core, backend),
@@ -253,7 +253,7 @@ impl DeviceService for HipServer {
         }
         let options = RuntimeOptions::default();
 
-        HipServer::new(
+        HipComputeServer::new(
             hip_ctx,
             mem_properties,
             options.memory_config,

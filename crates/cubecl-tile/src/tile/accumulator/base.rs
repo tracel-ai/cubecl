@@ -13,6 +13,7 @@ use crate::algebra::semiring::Semiring;
 use crate::dialect::DrainOp;
 use crate::ops::matmul::instruction::{FragmentSource, Instruction, MmaShape};
 use crate::ops::matmul::instruction::{OpenedBy, ShapedInstruction};
+use crate::ops::matmul::leaf::memory::shape::ContractShape;
 use crate::ops::matmul::leaf::{Side, memory};
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
 use crate::space::base::Space;
@@ -552,13 +553,13 @@ pub fn register_accumulator<EA: Numeric>(
          {aw}-wide cells; a stage served wider than its sink is the memory-backed leaf's \
          (Tile::accumulating)"
     ));
-    // A block contracting runs along the contraction sums each into its cell, one value wide, or,
-    // asked for partials, keeps a run's products a lane each in a cell as wide as the run.
-    let width = comptime!(if contracted_per_step > 1 {
-        contracting_width(config.partials, contracted_per_step)
-    } else {
+    let gathers = memory::gather::needs_gather(lhs, rhs);
+    // The gathered walk always keeps a run's products a lane each.
+    let width = comptime!(block_line_width(
+        config.partials || gathers,
+        contracted_per_step,
         rw
-    });
+    ));
     let place = comptime!(out.placement().clone());
     let spec = comptime!(AccumulatorSpec {
         form: Instruction::Registers { config },
@@ -571,10 +572,14 @@ pub fn register_accumulator<EA: Numeric>(
     accumulator_in::<EA>(&place, lhs, spec)
 }
 
-/// The width of a cell of a block contracting runs of `contracted_per_step` values: the run's
-/// where it keeps `partials`, one value otherwise.
-fn contracting_width(partials: bool, contracted_per_step: usize) -> usize {
-    if partials { contracted_per_step } else { 1 }
+/// The width of a block's lines over an rhs `rw` wide: the walk's, or one value where a run of
+/// `contracted_per_step` values is summed into its cell, its partials not kept.
+fn block_line_width(keeps_partials: bool, contracted_per_step: usize, rw: usize) -> usize {
+    if contracted_per_step > 1 && !keeps_partials {
+        1
+    } else {
+        ContractShape::line_width_of(contracted_per_step, rw)
+    }
 }
 
 /// `place`, the output's, as an accumulator of `rows · cols` lays it: its rows along the free
@@ -1318,6 +1323,8 @@ mod tests {
     use crate::space::partition::base::Partitioning;
     extern crate cubecl as cubecl_runtime;
     use crate::space::{CubeOrder, PlaneOrder};
+    use crate::test_scope::test_scope;
+    use crate::tile::kind::procedural::kind::Procedural;
     use cubecl_runtime::TestRuntime;
 
     const M: Dimension = Dimension(0);
@@ -1371,5 +1378,40 @@ mod tests {
     #[test]
     fn a_lane_lies_after_the_lines_before_it() {
         assert_eq!(line_cell::harness::<TestRuntime>(3, 4, 1), 13);
+    }
+
+    #[test]
+    fn held_block_takes_the_gather_contract_shape() {
+        let scope = test_scope();
+        let computed = |dimensions: &[(Dimension, usize)]| {
+            Procedural::__expand_zero::<f32>(&scope, Space::new(dimensions))
+                .__expand_tile_method::<f32>(&scope)
+        };
+        let out = computed(&[(M, 4), (N, 6)]);
+        let lhs = computed(&[(M, 4), (K, 8)]);
+        let rhs = computed(&[(K, 8), (N, 6)]);
+
+        let sum = register_accumulator::expand::<f32>(
+            &scope,
+            &out,
+            &lhs,
+            &rhs,
+            SoftwareMatmul::with_register_budget(64),
+            Semiring::SumProd,
+        );
+
+        let TileKindExpand::PlanePartition(partition) = sum.kind().clone() else {
+            panic!("register_accumulator should open a partition");
+        };
+        let PlaneTileExpand::Registers(block) = partition.__expand_at_method(&scope, 0, 0) else {
+            panic!("register_accumulator should hold a register block");
+        };
+        let shape = (
+            block.mr(),
+            block.nr(),
+            block.vector_size(),
+            block.contracted_per_step(),
+        );
+        assert_eq!(shape, (4, 6, 1, 1));
     }
 }

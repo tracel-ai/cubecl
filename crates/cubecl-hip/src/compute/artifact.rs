@@ -23,7 +23,7 @@ use std::ffi::{CStr, CString};
 /// Compiles kernels for one HIP device, through whichever backend the build
 /// selected: C++ through HIP RTC, or LLVM straight to a linked code object.
 #[derive(Debug)]
-pub(crate) struct HipArtifactCompiler {
+pub struct HipArtifactCompiler {
     properties: DeviceProperties,
     options: HipCompilationOptions,
 }

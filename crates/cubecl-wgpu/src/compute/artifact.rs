@@ -36,7 +36,7 @@ use super::pipelines::MetadataLayout;
 /// `Sync`, and the error scopes [`validated`](Self::validated) reads a
 /// creation's refusal from are per thread.
 #[derive(Debug)]
-pub(crate) struct WgpuArtifactCompiler<C> {
+pub struct WgpuArtifactCompiler<C> {
     device: wgpu::Device,
     properties: DeviceProperties,
     options: WgpuCompilationOptions,
