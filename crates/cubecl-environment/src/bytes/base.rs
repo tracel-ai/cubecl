@@ -1,13 +1,16 @@
 use super::{
-    AccessError, AccessPolicy, AllocationError, MemoryFacts, MemoryProvider, Reader, Writer,
+    AccessError, AccessPolicy, AllocationError, BufferAllocator, MemoryFacts, MemoryProvider,
+    Reader, Writer,
     aligned::AlignedMemoryProvider,
+    allocator::AllocatorMemoryProvider,
     initialized, initialized_mut,
+    memory::Memory,
     native::{MAX_ALIGN_BYTES, NativeMemoryProvider},
     shared::{SharedMemoryProvider, SharedWindow},
 };
 use alloc::{boxed::Box, vec::Vec};
 use core::{
-    alloc::{Layout, LayoutError},
+    alloc::Layout,
     mem::MaybeUninit,
     ops::{Deref, DerefMut},
 };
@@ -265,12 +268,17 @@ impl Bytes {
     ///   hands over is that memory, which the provider neither serves nor frees after:
     ///   [`try_into_vec`](Self::try_into_vec) has a `Vec` take it over and free it.
     /// - Every provider [`split_at`](MemoryProvider::split_at),
-    ///   [`view`](MemoryProvider::view) and [`duplicate`](MemoryProvider::duplicate) return
-    ///   meets this section for the length the bytes it serves take: `offset` and the rest
-    ///   for a split, `end - start` for a view, `len` for a duplicate.
+    ///   [`view`](MemoryProvider::view), [`duplicate`](MemoryProvider::duplicate) and
+    ///   [`alloc_like`](MemoryProvider::alloc_like) return meets this section for the length
+    ///   the bytes it serves take: `offset` and the rest for a split, `end - start` for a view,
+    ///   `len` for a duplicate, and every length up to its capacity for an allocation, which
+    ///   also meets the Guarantees of [`alloc_like`](MemoryProvider::alloc_like).
     pub unsafe fn from_provider(provider: Box<dyn MemoryProvider>, len: usize) -> Self {
         Self {
-            accessor: Accessor { provider, len },
+            accessor: Accessor {
+                provider: provider.into(),
+                len,
+            },
         }
     }
 
@@ -377,6 +385,288 @@ impl Bytes {
 }
 
 impl Bytes {
+    /// The bytes of a [`bytes::Bytes`], read where they lie until written, as
+    /// [`from_shared`](Self::from_shared) makes them; the first write copies them into memory
+    /// from `allocator` rather than the global allocator's.
+    ///
+    /// # Guarantees
+    ///
+    /// - [`try_into_vec`](Self::try_into_vec) never succeeds on the result, and never copies.
+    #[cfg(feature = "shared-bytes")]
+    pub fn from_shared_in(
+        bytes: bytes::Bytes,
+        property: AllocationProperty,
+        allocator: &'static dyn BufferAllocator,
+    ) -> Self {
+        let provider =
+            super::shared_bytes::SharedBytesMemoryProvider::new_in(bytes, property, allocator);
+        Self {
+            accessor: Accessor::from_whole_provider(Box::new(provider)),
+        }
+    }
+
+    /// No bytes, with room for `capacity` bytes from `allocator` rounded up to a multiple of
+    /// `align`, the first aligned to `align`.
+    ///
+    /// Clones, splits and growth of the result get their memory from `allocator` too: any
+    /// alignment it gives, unlike the global allocator's 16-byte limit, though a large one may
+    /// cost an arena padding.
+    ///
+    /// # Guarantees
+    ///
+    /// - [`try_into_vec`](Self::try_into_vec) never succeeds on the result: a `Vec` frees its
+    ///   memory with the global allocator.
+    /// - A capacity of zero allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocationError::OutOfMemory`] when `allocator` has no memory for `capacity` bytes at
+    /// `align`, or `align` is not a power of two.
+    pub fn with_capacity_in(
+        allocator: &'static dyn BufferAllocator,
+        capacity: usize,
+        align: usize,
+    ) -> Result<Self, AllocationError> {
+        let capacity = capacity.next_multiple_of(align.max(1));
+        let provider = AllocatorMemoryProvider::with_capacity(allocator, capacity, align)?;
+        Ok(Self {
+            accessor: Accessor {
+                provider: Memory::Allocator(provider),
+                len: 0,
+            },
+        })
+    }
+
+    /// `len` zeroed bytes from `allocator`, as [`with_capacity_in`](Self::with_capacity_in).
+    ///
+    /// # Errors
+    ///
+    /// As [`with_capacity_in`](Self::with_capacity_in).
+    pub fn zeroed_in(
+        allocator: &'static dyn BufferAllocator,
+        len: usize,
+        align: usize,
+    ) -> Result<Self, AllocationError> {
+        let mut bytes = Self::with_capacity_in(allocator, len, align)?;
+        bytes.spare_capacity_mut()[..len].fill(MaybeUninit::new(0));
+        // SAFETY: the first `len` bytes were zeroed.
+        unsafe { bytes.set_len(len) };
+        Ok(bytes)
+    }
+
+    /// A copy of `data` in memory from `allocator`, as
+    /// [`with_capacity_in`](Self::with_capacity_in).
+    ///
+    /// # Errors
+    ///
+    /// As [`with_capacity_in`](Self::with_capacity_in).
+    pub fn from_slice_in(
+        allocator: &'static dyn BufferAllocator,
+        data: &[u8],
+        align: usize,
+    ) -> Result<Self, AllocationError> {
+        let mut bytes = Self::with_capacity_in(allocator, data.len(), align)?;
+        bytes.spare_capacity_mut()[..data.len()].write_copy_of_slice(data);
+        // SAFETY: the first `data.len()` bytes were copied from `data`.
+        unsafe { bytes.set_len(data.len()) };
+        Ok(bytes)
+    }
+
+    /// No bytes, with room for `capacity` bytes from the global allocator rounded up to a
+    /// multiple of `align`, the first aligned to `align`.
+    ///
+    /// Write the data into [`spare_capacity_mut`](Self::spare_capacity_mut), then call
+    /// [`set_len`](Self::set_len). Unlike [`with_capacity_in`](Self::with_capacity_in), the
+    /// memory is handed over to a `Vec` of elements at `align` by
+    /// [`try_into_vec`](Self::try_into_vec), without a copy.
+    ///
+    /// # Errors
+    ///
+    /// - [`AllocationError::UnsupportedOperation`] when `align` is above 16 bytes, `u128`'s
+    ///   alignment.
+    /// - [`AllocationError::OutOfMemory`] when `align` is not a power of two, or `capacity` is
+    ///   too large for a layout.
+    ///
+    /// The process aborts, as with `Vec`, when the global allocator has no memory.
+    pub fn with_capacity(capacity: usize, align: usize) -> Result<Self, AllocationError> {
+        if align > MAX_ALIGN_BYTES {
+            return Err(AllocationError::UnsupportedOperation);
+        }
+        Ok(Self {
+            accessor: Accessor {
+                provider: Memory::global(capacity, align)?,
+                len: 0,
+            },
+        })
+    }
+
+    /// The bytes of `f(0)`, `f(1)`, ..., `f(n - 1)`, in memory from `allocator` at `E`'s
+    /// alignment, as [`with_capacity_in`](Self::with_capacity_in), each written once without
+    /// zeroing the memory first.
+    ///
+    /// # Errors
+    ///
+    /// As [`with_capacity_in`](Self::with_capacity_in); a size that overflows a `usize` is
+    /// [`AllocationError::OutOfMemory`].
+    pub fn from_fn_in<E, F>(
+        allocator: &'static dyn BufferAllocator,
+        n: usize,
+        f: F,
+    ) -> Result<Self, AllocationError>
+    where
+        E: bytemuck::NoUninit,
+        F: FnMut(usize) -> E,
+    {
+        let size = n
+            .checked_mul(size_of::<E>())
+            .ok_or(AllocationError::OutOfMemory)?;
+        let mut bytes = Self::with_capacity_in(allocator, size, align_of::<E>())?;
+        bytes.write_from_fn(n, f);
+        Ok(bytes)
+    }
+
+    /// The bytes of `f(0)`, `f(1)`, ..., `f(n - 1)`, in memory from the global allocator: the
+    /// bytes [`from_elems`](Self::from_elems) makes of the collected elements, without the
+    /// intermediate `Vec`.
+    ///
+    /// # Panics
+    ///
+    /// When the size overflows a `usize`, or `E`'s alignment is above 16 bytes.
+    pub fn from_fn<E, F>(n: usize, f: F) -> Self
+    where
+        E: bytemuck::NoUninit,
+        F: FnMut(usize) -> E,
+    {
+        let size = n.checked_mul(size_of::<E>()).expect("size overflows usize");
+        let mut bytes = Self::with_capacity(size, align_of::<E>())
+            .unwrap_or_else(|err| panic!("failed to allocate {size} bytes: {err}"));
+        bytes.write_from_fn(n, f);
+        bytes
+    }
+
+    /// No bytes, with room for `capacity` bytes in the same memory as these: the same
+    /// allocator, or the global allocator when this memory has none of its own to allocate
+    /// from, a file's or a device's for instance, as [`with_capacity`](Self::with_capacity).
+    ///
+    /// Use it for the output of an operation, so that it stays in the memory of its input.
+    ///
+    /// # Errors
+    ///
+    /// [`AllocationError::OutOfMemory`] when the memory has no room for `capacity` bytes, or
+    /// `align` is not a power of two. Global memory aligned above 16 bytes is zeroed memory of
+    /// its own alignment.
+    pub fn with_capacity_like(
+        &self,
+        capacity: usize,
+        align: usize,
+    ) -> Result<Self, AllocationError> {
+        Ok(Self {
+            accessor: Accessor {
+                provider: self.accessor.provider.allocate_like(capacity, align)?,
+                len: 0,
+            },
+        })
+    }
+
+    /// The bytes of `f(0)`, `f(1)`, ..., `f(n - 1)`, at `E`'s alignment in the same memory as
+    /// these, as [`with_capacity_like`](Self::with_capacity_like). Global memory is handed
+    /// over to a `Vec` without a copy, as [`from_fn`](Self::from_fn)'s is.
+    ///
+    /// # Errors
+    ///
+    /// As [`with_capacity_like`](Self::with_capacity_like); a size that overflows a `usize` is
+    /// [`AllocationError::OutOfMemory`].
+    pub fn from_fn_like<E, F>(&self, n: usize, f: F) -> Result<Self, AllocationError>
+    where
+        E: bytemuck::NoUninit,
+        F: FnMut(usize) -> E,
+    {
+        let size = n
+            .checked_mul(size_of::<E>())
+            .ok_or(AllocationError::OutOfMemory)?;
+        let mut bytes = self.with_capacity_like(size, align_of::<E>())?;
+        bytes.write_from_fn(n, f);
+        Ok(bytes)
+    }
+
+    /// The memory past the bytes, from [`len`](Self::len) to the
+    /// [`capacity`](Self::capacity), none of it initialized as far as the bytes know.
+    ///
+    /// Write data here, then call [`set_len`](Self::set_len) to make it part of the bytes.
+    /// Shared memory is copied first, lazy memory materialized.
+    ///
+    /// # Panics
+    ///
+    /// When the memory can't be written on the host.
+    pub fn spare_capacity_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+        let len = self.accessor.len;
+        // SAFETY: the bytes past `len` are not part of the initialized bytes, so writing
+        // uninitialized values there breaks nothing.
+        let memory = unsafe { writable(&mut *self.accessor.provider) };
+        &mut memory[len..]
+    }
+
+    /// Sets how many bytes there are.
+    ///
+    /// # Safety
+    ///
+    /// - `len` is at most [`capacity`](Self::capacity).
+    /// - The first `len` bytes are initialized, by writes to
+    ///   [`spare_capacity_mut`](Self::spare_capacity_mut) for instance.
+    pub unsafe fn set_len(&mut self, len: usize) {
+        debug_assert!(
+            len <= self.capacity(),
+            "the length should be at most the capacity"
+        );
+        self.accessor.len = len;
+    }
+
+    /// Writes `f(0)`, ..., `f(n - 1)` into the spare capacity, and adds them to the length.
+    ///
+    /// # Assumptions
+    ///
+    /// - The bytes are empty, so the elements start aligned, and their spare capacity holds `n`
+    ///   elements.
+    ///
+    /// # Panics
+    ///
+    /// When the spare capacity is too small, which breaks the Assumption above.
+    fn write_from_fn<E, F>(&mut self, n: usize, mut f: F)
+    where
+        E: bytemuck::NoUninit,
+        F: FnMut(usize) -> E,
+    {
+        debug_assert_eq!(
+            self.len(),
+            0,
+            "the elements should start at an aligned offset"
+        );
+        let spare = self.spare_capacity_mut();
+        assert!(
+            spare.len() >= n * size_of::<E>(),
+            "the spare capacity should hold the elements"
+        );
+        let ptr = spare.as_mut_ptr().cast::<E>();
+        debug_assert!(
+            ptr.is_aligned(),
+            "the memory should be aligned for the elements"
+        );
+        for i in 0..n {
+            // SAFETY: the spare capacity holds `n` elements, and the pointer is aligned to `E`.
+            // When `f` panics, the length is unchanged, and `E` is `Copy`, so nothing leaks.
+            unsafe { ptr.add(i).write(f(i)) };
+        }
+        // SAFETY: the first `n * size_of::<E>()` bytes are now initialized.
+        unsafe { self.set_len(n * size_of::<E>()) };
+    }
+}
+
+impl Bytes {
+    /// The memory the bytes lie in.
+    pub(crate) fn memory(&self) -> &Memory {
+        &self.accessor.provider
+    }
+
     /// What the memory is, without reading it.
     pub(crate) fn facts(&self) -> MemoryFacts {
         self.accessor.facts()
@@ -468,7 +758,7 @@ impl Eq for Bytes {}
 /// Reads and writes them as an [`AccessPolicy`] allows, and splits, grows and hands them
 /// over.
 struct Accessor {
-    provider: Box<dyn MemoryProvider>,
+    provider: Memory,
     /// How many bytes, from the first, are initialized.
     len: usize,
 }
@@ -478,7 +768,7 @@ impl Accessor {
     pub fn from_whole_provider(provider: Box<dyn MemoryProvider>) -> Self {
         Self {
             len: provider.facts().capacity_bytes,
-            provider,
+            provider: provider.into(),
         }
     }
 
@@ -486,7 +776,7 @@ impl Accessor {
     pub fn from_elems<E: bytemuck::NoUninit + Send + Sync>(elems: Vec<E>) -> Self {
         let len = core::mem::size_of_val(elems.as_slice());
         Self {
-            provider: Box::new(NativeMemoryProvider::from_elems(elems)),
+            provider: Memory::Native(NativeMemoryProvider::from_elems(elems)),
             len,
         }
     }
@@ -500,7 +790,7 @@ impl Accessor {
     }
 
     /// The same bytes, copied when the memory's first byte is aligned to less than `align`.
-    pub fn aligned_at_least(self, align: usize) -> Result<Self, LayoutError> {
+    pub fn aligned_at_least(self, align: usize) -> Result<Self, AllocationError> {
         if self.facts().align_bytes >= align {
             return Ok(self);
         }
@@ -553,7 +843,7 @@ impl Accessor {
             .view(start, end)
             .ok_or(ViewError::Unsupported)?;
         Ok(Self {
-            provider,
+            provider: provider.into(),
             len: end - start,
         }
         .into_bytes())
@@ -568,11 +858,13 @@ impl Accessor {
     pub fn duplicate(&self) -> Self {
         match self.provider.duplicate() {
             Some(provider) => Self {
-                provider,
+                provider: provider.into(),
                 len: self.len,
             },
-            None => Self::copy_of(self.read(), self.facts().align_bytes)
-                .expect("a copy at the bytes' own alignment should have a valid layout"),
+            // The copy stays in the same memory, the same arena for instance.
+            None => self
+                .copy_like(self.read())
+                .unwrap_or_else(|err| panic!("failed to clone {} bytes: {err}", self.len)),
         }
     }
 
@@ -592,7 +884,7 @@ impl Accessor {
         self.reserve(bytes.len(), align);
         let start = self.len;
         // SAFETY: only the initialized bytes of `bytes` are written.
-        let memory = unsafe { writable(self.provider.as_mut()) };
+        let memory = unsafe { writable(&mut *self.provider) };
         memory[start..start + bytes.len()].write_copy_of_slice(bytes);
         self.len = start + bytes.len();
     }
@@ -650,20 +942,24 @@ impl Accessor {
     /// [`Bytes::whole_file`].
     #[cfg(native_cache)]
     fn whole_file(&self) -> Option<&std::path::Path> {
-        let provider: &dyn core::any::Any = self.provider.as_ref();
+        let provider: &dyn core::any::Any = &*self.provider;
         provider
             .downcast_ref::<super::file::FileMemoryProvider>()?
             .whole_file()
     }
 
-    /// A copy of `data`, its first byte aligned to `align`.
-    fn copy_of(data: &[u8], align: usize) -> Result<Self, LayoutError> {
-        let provider: Box<dyn MemoryProvider> = match align > MAX_ALIGN_BYTES {
-            true => Box::new(AlignedMemoryProvider::with_data(data, align)?),
-            false => Box::new(NativeMemoryProvider::with_data(data, align)?),
-        };
+    /// A copy of `data` in the global allocator, its first byte aligned to `align`.
+    fn copy_of(data: &[u8], align: usize) -> Result<Self, AllocationError> {
         Ok(Self {
-            provider,
+            provider: Memory::copy_global(data, align)?,
+            len: data.len(),
+        })
+    }
+
+    /// A copy of `data` in the same memory as these bytes, at their alignment.
+    fn copy_like(&self, data: &[u8]) -> Result<Self, AllocationError> {
+        Ok(Self {
+            provider: self.provider.copy_like(data, self.facts().align_bytes)?,
             len: data.len(),
         })
     }
@@ -672,7 +968,7 @@ impl Accessor {
     fn shared(window: SharedWindow) -> Self {
         Self {
             len: window.len_bytes,
-            provider: Box::new(SharedMemoryProvider::new(window)),
+            provider: Memory::Other(Box::new(SharedMemoryProvider::new(window))),
         }
     }
 
@@ -688,12 +984,12 @@ impl Accessor {
         match self.provider.split_at(offset) {
             Ok((left, right)) => (
                 Self {
-                    provider: left,
+                    provider: left.into(),
                     len: offset,
                 }
                 .into_bytes(),
                 Self {
-                    provider: right,
+                    provider: right.into(),
                     len: right_len,
                 }
                 .into_bytes(),
@@ -722,26 +1018,25 @@ impl Accessor {
         )
     }
 
-    /// Each half copied into memory of its own, at the bytes' alignment.
+    /// Each half copied into memory of its own, at the bytes' alignment, in the same memory
+    /// as the bytes: the same arena for instance.
     fn copy_halves_at(self, offset: usize) -> Result<(Bytes, Bytes), (Bytes, SplitError)> {
-        let align = self.facts().align_bytes;
         let Ok(data) = self.access(AccessPolicy::allow_copy()) else {
             return Err((self.into_bytes(), SplitError::Unreadable));
         };
         match (
-            Self::copy_of(&data[..offset], align),
-            Self::copy_of(&data[offset..], align),
+            self.copy_like(&data[..offset]),
+            self.copy_like(&data[offset..]),
         ) {
             (Ok(left), Ok(right)) => Ok((left.into_bytes(), right.into_bytes())),
-            // The bytes already lie in memory at this alignment, so a layout error is
-            // practically unreachable.
+            // The memory has no room for the copies.
             _ => Err((self.into_bytes(), SplitError::Unsupported)),
         }
     }
 
     /// Makes room for `additional` bytes past the length, at `align` at least: growing the
-    /// memory to twice its capacity at least, or moving it into native memory when it can't
-    /// grow.
+    /// memory to twice its capacity at least, or moving it into new memory like it when it
+    /// can't grow.
     fn reserve(&mut self, additional: usize, align: usize) {
         let capacity = self.facts().capacity_bytes;
         if additional <= capacity - self.len {
@@ -760,14 +1055,27 @@ impl Accessor {
         }
     }
 
-    /// Moves the bytes into native memory of `capacity` bytes at `align`.
+    /// Moves the bytes into new memory like theirs, the same arena for instance, of `capacity`
+    /// bytes at `align`.
+    ///
+    /// # Panics
+    ///
+    /// When `align` is not a power of two, or the memory has no room for `capacity` bytes at
+    /// it.
     fn reallocate(&mut self, capacity: usize, align: usize) {
-        let mut provider = NativeMemoryProvider::with_capacity(capacity, align)
-            .expect("a grown allocation's layout should be valid");
+        let mut provider = self
+            .provider
+            .allocate_like(capacity, align)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "a grown allocation's layout should be valid, and its memory have room for \
+                     {capacity} bytes: {err}"
+                )
+            });
         // SAFETY: only the initialized bytes below `len` are written.
-        let memory = unsafe { writable(&mut provider) };
+        let memory = unsafe { writable(&mut *provider) };
         memory[..self.len].write_copy_of_slice(self.read());
-        self.provider = Box::new(provider);
+        self.provider = provider;
     }
 }
 

@@ -5,8 +5,8 @@
 //! [`Bytes::try_into_vec`](super::Bytes::try_into_vec) always fails on shared bytes.
 
 use super::{
-    AccessError, AccessPolicy, Bytes, MemoryFacts, MemoryProvider, Reader, SplitError, as_uninit,
-    copier::Copier,
+    AccessError, AccessPolicy, AllocationError, Bytes, MemoryFacts, MemoryProvider, Reader,
+    SplitError, as_uninit, copier::Copier, memory::Memory, native::MAX_ALIGN_BYTES,
 };
 use crate::sync::Arc;
 use alloc::boxed::Box;
@@ -50,6 +50,17 @@ impl SharedWindow {
     pub fn read(&self, policy: AccessPolicy) -> Result<&[u8], AccessError> {
         let shared = self.inner.read(Reader::from_policy(policy))?;
         Ok(&shared[self.offset_bytes..self.offset_bytes + self.len_bytes])
+    }
+
+    /// A copy of `data` in the same memory as the shared bytes, at their alignment and at
+    /// [`MAX_ALIGN_BYTES`] at least.
+    ///
+    /// # Errors
+    ///
+    /// When the memory of the shared bytes has no room for the copy.
+    pub fn copy_like(&self, data: &[u8]) -> Result<Memory, AllocationError> {
+        let align = self.inner.facts().align_bytes.max(MAX_ALIGN_BYTES);
+        self.inner.memory().copy_like(data, align)
     }
 
     /// What the window's memory is, read off the shared bytes' without materializing them.
@@ -105,9 +116,13 @@ impl MemoryProvider for SharedMemoryProvider {
         &mut self,
         policy: AccessPolicy,
     ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
-        let copy = self
-            .copier
-            .copy_for_write(policy, || self.window.read(policy))?;
+        // The copy stays in the memory of the shared bytes, the same arena for instance.
+        let window = &self.window;
+        let copy = self.copier.copy_for_write(
+            policy,
+            || window.read(policy),
+            |data| window.copy_like(data),
+        )?;
         // SAFETY: the caller writes only initialized bytes.
         unsafe { copy.provide_mut(policy) }
     }
@@ -139,6 +154,19 @@ impl MemoryProvider for SharedMemoryProvider {
             return None;
         }
         Some(Box::new(Self::new(self.window.clone())))
+    }
+    // Copies stay in the memory of the shared bytes.
+    fn alloc_like(
+        &self,
+        capacity: usize,
+        align: usize,
+    ) -> Option<Result<Box<dyn MemoryProvider>, AllocationError>> {
+        let memory = self.window.inner.memory();
+        Some(
+            memory
+                .allocate_like(capacity, align)
+                .map(Memory::into_boxed),
+        )
     }
 }
 

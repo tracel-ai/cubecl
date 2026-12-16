@@ -21,11 +21,23 @@ pub struct MemoryFacts {
     pub detach_align_bytes: Option<usize>,
 }
 
-/// Why the memory of a [`MemoryProvider`](super::MemoryProvider) did not grow.
+/// Why memory for a [`MemoryProvider`](super::MemoryProvider) was not allocated, or did
+/// not grow.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AllocationError {
     /// The memory can't grow.
     UnsupportedOperation,
-    /// The host could not allocate the memory.
+    /// The host, or the allocator asked, could not allocate the memory.
     OutOfMemory,
 }
+
+impl core::fmt::Display for AllocationError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnsupportedOperation => f.write_str("the memory does not support this operation"),
+            Self::OutOfMemory => f.write_str("the allocator has no memory for this allocation"),
+        }
+    }
+}
+
+impl core::error::Error for AllocationError {}
