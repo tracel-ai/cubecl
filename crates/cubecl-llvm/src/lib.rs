@@ -5,6 +5,7 @@ extern crate alloc;
 
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu;
+#[cfg(feature = "cpu")]
 pub mod cpu;
 #[cfg(feature = "nvptx")]
 pub mod nvptx;
@@ -12,9 +13,13 @@ pub(crate) mod prelude;
 pub mod shared;
 pub mod target;
 
+#[cfg(feature = "cpu")]
 pub use cpu::host_cpu_target;
+#[cfg(feature = "cpu")]
 pub use cpu::jit::data::{PlironData, SharedData};
+#[cfg(feature = "cpu")]
 pub use cpu::jit::engine::{KernelRequirements, PlironEngine};
+#[cfg(feature = "cpu")]
 pub use cpu::shared_memory::{SharedMemories, SharedMemoryBlock};
 #[cfg(feature = "amdgpu")]
 pub use shared::AmdGpuModule;

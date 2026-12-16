@@ -2,7 +2,7 @@ use crate::{
     expression::{Block, Expression},
     parse::signature::KernelSignature,
     paths::{frontend_type, prelude_type},
-    scope::Context,
+    scope::{Context, DebugCapture},
     statement::{DefineKind, Statement},
 };
 use core::hash::Hash;
@@ -69,10 +69,15 @@ impl KernelArgs {
         self.launch.is_present() || self.launch_unchecked.is_present()
     }
 
-    /// Whether the expansion records source locations. The kernel settings decide at run time
-    /// whether they are kept.
-    pub fn captures_locations(&self) -> bool {
-        self.debug_symbols.is_present() || !self.no_debug_symbols.is_present()
+    /// Whether and when the expansion records source locations and variable names.
+    pub fn debug_capture(&self) -> DebugCapture {
+        if self.forces_full_debug_info() {
+            DebugCapture::Always
+        } else if self.no_debug_symbols.is_present() {
+            DebugCapture::None
+        } else {
+            DebugCapture::Profile
+        }
     }
 
     /// Whether the kernel asks for full debug data, whatever the cargo profile.
@@ -374,7 +379,7 @@ impl KernelFn {
         full_name: String,
         args: &KernelArgs,
     ) -> syn::Result<Self> {
-        let debug_symbols = args.captures_locations();
+        let debug_capture = args.debug_capture();
 
         let span = Span::call_site();
         let sig = KernelSignature::from_signature(sig, args)?;
@@ -382,7 +387,7 @@ impl KernelFn {
         let analysis =
             GenericAnalysis::from_generics(&sig.generics, args.explicit_define.is_present());
 
-        let mut context = Context::new(sig.returns.ty(), debug_symbols, false);
+        let mut context = Context::new(sig.returns.ty(), debug_capture, false);
         context.extend(sig.parameters.clone());
 
         Desugar.visit_block_mut(&mut block);

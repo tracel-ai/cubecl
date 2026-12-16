@@ -18,12 +18,11 @@ use cubecl_core::{
 use itertools::Itertools;
 
 use crate::{
-    cuda::packed_ops::packable,
     shared::{
         CppValue,
         convert::{no_half, no_msl_bfloat, promotes_int},
         lowering::LowerOp,
-        shared_op, shared_op_with_out,
+        packable, shared_op, shared_op_with_out,
         ty::TypedExtCPP,
         unroll::unrolling,
     },

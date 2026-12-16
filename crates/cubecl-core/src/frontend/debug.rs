@@ -95,6 +95,79 @@ pub trait DebugVarUnnamed {
 
 impl<E> DebugVarUnnamed for &DebugVar<'_, E> {}
 
+/// Expands to a debug statement only when the build profile enables debug info.
+#[cfg(cubecl_debug_info)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __cube_debug_stmt {
+    ($($tt:tt)*) => {
+        $($tt)*
+    };
+}
+
+/// Omits the debug statement when the build profile disables debug info.
+#[cfg(not(cubecl_debug_info))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __cube_debug_stmt {
+    ($($tt:tt)*) => {};
+}
+
+/// Evaluates `$arg` then records `$pos` when the build profile enables debug info.
+#[cfg(cubecl_debug_info)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __cube_debug_then_pos {
+    ($arg:expr; $($pos:tt)*) => {
+        ($arg, $($pos)*).0
+    };
+}
+
+/// Evaluates `$arg` without recording a debug position when the build profile disables debug info.
+#[cfg(not(cubecl_debug_info))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __cube_debug_then_pos {
+    ($arg:expr; $($pos:tt)*) => {
+        $arg
+    };
+}
+
+/// Binds a local variable and records its debug name when the build profile enables debug info.
+#[cfg(cubecl_debug_info)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __cube_debug_local {
+    ($scope:expr, $name:literal, $init:expr) => {{
+        let __cube_var = $init;
+        {
+            use $crate::frontend::DebugVarNamed as _;
+            use $crate::frontend::DebugVarUnnamed as _;
+            (&$crate::frontend::DebugVar(&__cube_var)).debug_var($scope, $name);
+        }
+        __cube_var
+    }};
+    ($scope:expr, $name:literal, $init:expr => $($ty:tt)*) => {{
+        let __cube_var $($ty)* = $init;
+        {
+            use $crate::frontend::DebugVarNamed as _;
+            use $crate::frontend::DebugVarUnnamed as _;
+            (&$crate::frontend::DebugVar(&__cube_var)).debug_var($scope, $name);
+        }
+        __cube_var
+    }};
+}
+
+/// Evaluates `$init` directly when the build profile disables debug info.
+#[cfg(not(cubecl_debug_info))]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __cube_debug_local {
+    ($scope:expr, $name:literal, $init:expr $(=> $($ty:tt)*)?) => {
+        $init
+    };
+}
+
 /// Prints a formatted message using the print debug layer in Vulkan, or `printf` in CUDA.
 pub fn printf_expand(scope: &Scope, format_string: impl Into<String>, args: Vec<Value>) {
     scope.register(&PrintfOp::new(scope.ctx_mut(), format_string.into(), args));
@@ -151,30 +224,43 @@ mod tests {
     };
 
     /// The line where the frame of `double` opens, and the line of its statement.
+    #[cfg(cubecl_debug_info)]
     const DOUBLE_LINES: [u32; 2] = [line!() + 1, line!() + 3];
     #[cube]
     fn double(x: u32) -> u32 {
         x + x
     }
 
+    const FORCED_DOUBLE_LINES: [u32; 2] = [line!() + 1, line!() + 3];
+    #[cube(debug_symbols)]
+    fn forced_double(x: u32) -> u32 {
+        x + x
+    }
+
+    #[cfg(cubecl_debug_info)]
     #[cube]
     fn quadruple(x: u32) -> u32 {
         double(x) + double(x)
     }
 
+    #[cfg(cubecl_debug_info)]
     #[cube]
     fn add_double(x: u32) -> u32 {
         x + double(x)
     }
 
-    const TWO_SUMS_LINE: u32 = line!() + 3;
+    #[cfg(cubecl_debug_info)]
+    const TWO_SUMS_LINE: u32 = line!() + 4;
+    #[cfg(cubecl_debug_info)]
     #[cube]
     fn two_sums(x: u32) -> u32 {
         (x + 1) * (x + 2)
     }
 
     /// The line of the statement, and the line of the call that continues it.
-    const SPLIT_LINES: [u32; 2] = [line!() + 4, line!() + 5];
+    #[cfg(cubecl_debug_info)]
+    const SPLIT_LINES: [u32; 2] = [line!() + 5, line!() + 6];
+    #[cfg(cubecl_debug_info)]
     #[cube]
     #[rustfmt::skip]
     fn split_double(x: u32) -> u32 {
@@ -184,6 +270,7 @@ mod tests {
 
     /// A `#[cube]` function from a `macro_rules!` body: the operator comes from the invocation,
     /// so its tokens have another hygiene than the code of the macro.
+    #[cfg(cubecl_debug_info)]
     macro_rules! unary_cube_fn {
         ($name:ident, $op:tt) => {
             #[cube]
@@ -193,25 +280,32 @@ mod tests {
         };
     }
 
+    #[cfg(cubecl_debug_info)]
     unary_cube_fn!(not_after_one, !);
 
+    #[cfg(cubecl_debug_info)]
     #[cube(no_debug_symbols)]
     fn plain_double(x: u32) -> u32 {
         x + x
     }
 
-    const CALL_PLAIN_LINE: u32 = line!() + 3;
+    #[cfg(cubecl_debug_info)]
+    const CALL_PLAIN_LINE: u32 = line!() + 4;
+    #[cfg(cubecl_debug_info)]
     #[cube]
     fn call_plain(x: u32) -> u32 {
         plain_double(x)
     }
 
+    #[cfg(cubecl_debug_info)]
     #[derive(CubeType, Clone, Copy)]
     struct Pair {
         a: u32,
     }
 
-    const SUM_LINES: [u32; 2] = [line!() + 4, line!() + 5];
+    #[cfg(cubecl_debug_info)]
+    const SUM_LINES: [u32; 2] = [line!() + 5, line!() + 6];
+    #[cfg(cubecl_debug_info)]
     #[cube]
     impl Pair {
         fn sum(self, x: u32) -> u32 {
@@ -220,6 +314,7 @@ mod tests {
         }
     }
 
+    #[cfg(cubecl_debug_info)]
     #[cube]
     fn use_pair(x: u32) -> u32 {
         let pair = Pair { a: x };
@@ -227,17 +322,20 @@ mod tests {
     }
 
     /// A plain Rust type: it has no `CubeType` and no `CubeDebug`.
+    #[cfg(cubecl_debug_info)]
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Sign {
         Plus,
         Minus,
     }
 
+    #[cfg(cubecl_debug_info)]
     #[cube]
     fn pick(#[comptime] sign: Sign) -> comptime_type!(Sign) {
         sign
     }
 
+    #[cfg(cubecl_debug_info)]
     #[cube]
     fn signed(x: u32, #[comptime] sign: Sign) -> u32 {
         let sign = pick(sign);
@@ -286,6 +384,7 @@ mod tests {
     }
 
     /// The innermost frame and its caller, for each op that a call inserted.
+    #[cfg(cubecl_debug_info)]
     fn call_sites(locations: &[Location]) -> Vec<(Frame<'_>, Frame<'_>)> {
         locations
             .iter()
@@ -296,6 +395,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(cubecl_debug_info)]
     #[test]
     fn ops_get_the_line_of_their_expression() {
         let locations = locations(DebugInfo::LineTables, |scope, x| {
@@ -313,6 +413,34 @@ mod tests {
     }
 
     #[test]
+    fn explicit_debug_symbols_captures_locations_in_any_profile() {
+        let locations = locations(DebugInfo::LineTables, |scope, x| {
+            forced_double::expand(scope, x);
+        });
+        let frames = locations.iter().filter_map(frame).collect::<Vec<_>>();
+        assert!(
+            frames
+                .iter()
+                .any(|(_, line, _)| *line == FORCED_DOUBLE_LINES[1]),
+            "{frames:?}"
+        );
+        for (name, line, _) in frames {
+            assert_eq!(name, "forced_double");
+            assert!(FORCED_DOUBLE_LINES.contains(&line), "{line}");
+        }
+    }
+
+    #[cfg(not(cubecl_debug_info))]
+    #[test]
+    fn plain_cube_omits_locations_without_profile_debug_info() {
+        let locations = locations(DebugInfo::LineTables, |scope, x| {
+            double::expand(scope, x);
+        });
+        assert!(locations.iter().all(Location::is_unknown), "{locations:?}");
+    }
+
+    #[cfg(cubecl_debug_info)]
+    #[test]
     fn inlined_calls_keep_their_call_site() {
         let locations = locations(DebugInfo::LineTables, |scope, x| {
             quadruple::expand(scope, x);
@@ -328,6 +456,7 @@ mod tests {
     }
 
     /// The addition after `double(x)` is at the start of `x + double(x)`, not at the call.
+    #[cfg(cubecl_debug_info)]
     #[test]
     fn an_op_after_a_call_gets_the_position_of_its_expression() {
         let locations = locations(DebugInfo::LineTables, |scope, x| {
@@ -341,6 +470,7 @@ mod tests {
 
     /// Each op on one line gets the column of its own expression: `x + 1`, `x + 2`, and the
     /// product, which starts first.
+    #[cfg(cubecl_debug_info)]
     #[test]
     fn ops_on_one_line_get_the_column_of_their_expression() {
         let locations = locations(DebugInfo::LineTables, |scope, x| {
@@ -361,6 +491,7 @@ mod tests {
 
     /// A call on another line than its statement records that line as its call site. The op
     /// after the call gets the line of the statement back.
+    #[cfg(cubecl_debug_info)]
     #[test]
     fn a_call_on_a_continuation_line_keeps_its_line() {
         let locations = locations(DebugInfo::LineTables, |scope, x| {
@@ -377,6 +508,7 @@ mod tests {
 
     /// The debug code that the macro adds must resolve `scope` also for tokens from a
     /// `macro_rules!` invocation.
+    #[cfg(cubecl_debug_info)]
     #[test]
     fn a_function_from_macro_rules_gets_locations() {
         let locations = locations(DebugInfo::LineTables, |scope, x| {
@@ -392,6 +524,7 @@ mod tests {
     }
 
     /// A function with `no_debug_symbols` opens no frame. Its ops get the location of the call.
+    #[cfg(cubecl_debug_info)]
     #[test]
     fn a_function_without_debug_symbols_has_the_location_of_its_call() {
         let locations = locations(DebugInfo::LineTables, |scope, x| {
@@ -406,6 +539,7 @@ mod tests {
     }
 
     /// A method of a `#[cube] impl` is one frame, with the lines of its statements.
+    #[cfg(cubecl_debug_info)]
     #[test]
     fn a_method_is_one_frame() {
         let locations = locations(DebugInfo::LineTables, |scope, x| {
@@ -426,6 +560,7 @@ mod tests {
 
     /// A variable of a plain Rust type, such as a comptime enum, needs no `CubeDebug`. It gets no
     /// name, and the ops of the function still get their lines.
+    #[cfg(cubecl_debug_info)]
     #[test]
     fn a_plain_variable_needs_no_cube_debug() {
         for sign in [Sign::Plus, Sign::Minus] {

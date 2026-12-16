@@ -54,6 +54,23 @@ pub enum ClosureScope {
     NestedWithValue,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugCapture {
+    /// Emit no debug hooks (`#[cube(no_debug_symbols)]`).
+    None,
+    /// Emit debug hooks gated on the target profile's debug info (`#[cube]`).
+    Profile,
+    /// Emit debug hooks unconditionally, even in release builds (`#[cube(debug_symbols)]` or
+    /// `CUBECL_DEBUG=1`).
+    Always,
+}
+
+impl DebugCapture {
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Context {
     pub return_type: Type,
@@ -61,7 +78,7 @@ pub struct Context {
     closure_scopes: Vec<ClosureScope>,
     level: usize,
     mut_scope_idx: usize,
-    pub debug_symbols: bool,
+    pub debug_capture: DebugCapture,
     pub is_intrinsic: bool,
     /// The debug position (line and column) that the generated code has set at this point, in the
     /// order it runs. `None` when it is not known, for example after a branch or a closure.
@@ -82,7 +99,7 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn new(return_type: Type, debug_symbols: bool, is_intrinsic: bool) -> Self {
+    pub fn new(return_type: Type, debug_capture: DebugCapture, is_intrinsic: bool) -> Self {
         let mut root_scope = ManagedScope::default();
         root_scope.extend(KEYWORDS.iter().map(|it| {
             let name = format_ident!("{it}");
@@ -103,7 +120,7 @@ impl Context {
             closure_scopes: vec![ClosureScope::Function],
             level: 0,
             mut_scope_idx: 0,
-            debug_symbols,
+            debug_capture,
             is_intrinsic,
             debug_pos: None,
             debug_pos_count: 0,

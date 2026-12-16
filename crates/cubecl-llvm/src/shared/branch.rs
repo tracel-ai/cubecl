@@ -570,6 +570,7 @@ mod tests {
         // AMDGPU's own cost model already unrolls these, and the CPU has no such loop hint.
         #[cfg(feature = "amdgpu")]
         assert_eq!(asked(LlvmTarget::AmdGpu), None);
+        #[cfg(feature = "cpu")]
         assert_eq!(asked(LlvmTarget::Cpu), None);
     }
 
@@ -579,6 +580,7 @@ mod tests {
         assert_eq!(asked(LlvmTarget::Nvptx), Some(LoopHint::UnrollDisable));
         #[cfg(feature = "amdgpu")]
         assert_eq!(asked(LlvmTarget::AmdGpu), None);
+        #[cfg(feature = "cpu")]
         assert_eq!(asked(LlvmTarget::Cpu), None);
     }
 
@@ -588,6 +590,7 @@ mod tests {
             LlvmTarget::Nvptx,
             #[cfg(feature = "amdgpu")]
             LlvmTarget::AmdGpu,
+            #[cfg(feature = "cpu")]
             LlvmTarget::Cpu,
         ] {
             assert_eq!(LoopShape::Other.hint(target), None, "{target:?}");

@@ -781,12 +781,7 @@ impl CudaComputeServer {
         // leaves the outputs carrying why.
         bindings.check_arguments()?;
         let address_type = kernel_id.address_type();
-        let info_by_value = self
-            .ctx
-            .compilation_options()
-            .cpp
-            .supports_features
-            .info_by_value;
+        let info_by_value = self.ctx.compilation_options().info_by_value;
         for peer in bindings.peers() {
             self.enable_peer(peer.binding().service.device)?;
         }

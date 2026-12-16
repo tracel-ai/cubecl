@@ -27,18 +27,8 @@ use cubecl_core::{
     server::ServerUtilities,
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
 };
-use cubecl_cpp::{
-    cuda::{
-        self,
-        arch::{CudaArchitecture, CudaToolkitVersion},
-        mma::CudaCmmaCompiler,
-    },
-    register_supported_types,
-    shared::{
-        CompilationOptions, CppSupportedFeatures, register_mma_features,
-        register_scaled_mma_features, register_wmma_features,
-    },
-};
+#[cfg(feature = "cpp")]
+use cubecl_cpp::shared::{CompilationOptions, CppSupportedFeatures};
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_llvm::shared::lowered_features::{GpuTarget, restrict_features};
 use cubecl_monitoring::{
@@ -112,15 +102,15 @@ impl DeviceService for CudaComputeServer {
 
         let probe = DeviceProbe::of(device_ptr);
 
-        // Ask the wmma compiler for its supported combinations
-        let arch = CudaArchitecture {
-            version: arch_version,
-            tensor_cores: CudaArchitecture::has_tensor_cores(arch_version, &probe.name),
-        };
-        let supported_cmma_combinations = CudaCmmaCompiler::Cpp.supported_cmma_combinations(&arch);
-        let supported_mma_combinations = cuda::supported_mma_combinations(&arch);
+        // Determine supported tensor-core combinations for this architecture.
+        let arch = SmArch::new(
+            arch_version,
+            SmArch::has_tensor_cores(arch_version, &probe.name),
+        );
+        let supported_cmma_combinations = arch.supported_cmma_combinations();
+        let supported_mma_combinations = arch.supported_mma_combinations();
         let supported_scaled_mma_combinations =
-            cuda::supported_scaled_mma_combinations(&arch, CudaToolkitVersion(CUDA_VERSION));
+            arch.supported_scaled_mma_combinations(CUDA_VERSION);
 
         let retained = Arc::new(
             RetainedContext::retain(device_ptr)
@@ -146,6 +136,7 @@ impl DeviceService for CudaComputeServer {
             .with_max_memory(max_memory)
             .with_max_allocation_size(max_memory);
 
+        #[cfg(feature = "cpp")]
         let mut comp_opts = CompilationOptions {
             supports_features: CppSupportedFeatures {
                 info_by_value: true,
@@ -193,7 +184,10 @@ impl DeviceService for CudaComputeServer {
                     .and_then(|bytes| usize::try_from(bytes).ok())
                     .filter(|&bytes| bytes > 0);
 
-            comp_opts.warp_size = warp_size as usize;
+            #[cfg(feature = "cpp")]
+            {
+                comp_opts.warp_size = warp_size as usize;
+            }
 
             HardwareProperties {
                 load_width: 128,
@@ -237,7 +231,7 @@ impl DeviceService for CudaComputeServer {
                 physical: Some(probe.physical),
             },
         );
-        register_supported_types(&mut device_props);
+        device_props.register_supported_gpu_types();
         // SAFETY: as above, read-only queries of a valid device.
         device_props.features.host_memory_import = unsafe {
             use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};
@@ -287,7 +281,10 @@ impl DeviceService for CudaComputeServer {
             );
             device_props.register_opaque_type(OpaqueType::Barrier);
             device_props.features.plane.insert(Plane::Sync);
-            comp_opts.supports_features.grid_constants = true;
+            #[cfg(feature = "cpp")]
+            {
+                comp_opts.supports_features.grid_constants = true;
+            }
         }
 
         device_props.features.matmul.cmma_accumulator_cast = cmma_accumulator_cast(arch_version);
@@ -307,7 +304,10 @@ impl DeviceService for CudaComputeServer {
                 .matmul
                 .ldmatrix_forms
                 .insert(LdMatrixForm::M8N8B16);
-            comp_opts.supports_features.fast_tanh = CUDA_VERSION >= 12080;
+            #[cfg(feature = "cpp")]
+            {
+                comp_opts.supports_features.fast_tanh = CUDA_VERSION >= 12080;
+            }
         }
 
         if arch_version >= 80 {
@@ -320,8 +320,11 @@ impl DeviceService for CudaComputeServer {
             device_props.features.tma.insert(Tma::Base);
             device_props.register_opaque_type(OpaqueType::TensorMap);
             device_props.features.cube_cluster = true;
-            comp_opts.supports_features.clusters = true;
-            comp_opts.supports_features.elect_sync = true;
+            #[cfg(feature = "cpp")]
+            {
+                comp_opts.supports_features.clusters = true;
+                comp_opts.supports_features.elect_sync = true;
+            }
             device_props
                 .features
                 .matmul
@@ -406,7 +409,10 @@ impl DeviceService for CudaComputeServer {
         // major version. Try to keep this up to date with new arch major revisions if they also
         // implement it.
         if arch_major == 10 || arch_major == 11 || arch_major == 12 {
-            comp_opts.supports_features.byte_pair_conversion = true;
+            #[cfg(feature = "cpp")]
+            {
+                comp_opts.supports_features.byte_pair_conversion = true;
+            }
             device_props
                 .register_type_usage(ElemType::Float(FloatKind::E2M1), TypeUsage::Conversion);
             device_props.register_type_usage(
@@ -446,22 +452,35 @@ impl DeviceService for CudaComputeServer {
             .plane
             .insert(Plane::NonUniformControlFlow);
 
-        register_wmma_features(supported_cmma_combinations, &mut device_props);
-        register_mma_features(supported_mma_combinations, &mut device_props);
-        register_scaled_mma_features(supported_scaled_mma_combinations, &mut device_props);
+        device_props
+            .features
+            .matmul
+            .cmma
+            .extend(supported_cmma_combinations);
+        device_props
+            .features
+            .matmul
+            .mma
+            .extend(supported_mma_combinations);
+        device_props
+            .features
+            .matmul
+            .scaled_mma
+            .extend(supported_scaled_mma_combinations);
 
         // Which backend compiles here decides what may be advertised: the two are not at the
         // same point, and a feature the selected one cannot honour is a kernel that fails to
         // compile rather than a slower one.
         let backend = CudaBackend::default();
         if backend == CudaBackend::Llvm {
-            let sm_arch = SmArch::new(arch_version, arch.tensor_cores);
-            restrict_features(&mut device_props, GpuTarget::Nvptx { arch: sm_arch });
+            restrict_features(&mut device_props, GpuTarget::Nvptx { arch });
         }
 
         let comp_opts = CudaCompilationOptions {
+            #[cfg(feature = "cpp")]
             cpp: comp_opts,
-            arch: Some(SmArch::new(arch_version, arch.tensor_cores)),
+            info_by_value: true,
+            arch: Some(arch),
             ptx_version: PtxVersion::for_driver(driver_version),
         };
         // The context is current (set above), so the stream lands on it.
@@ -525,11 +544,11 @@ fn cmma_accumulator_cast(arch_version: u32) -> CmmaAccumulatorCast {
     }
 }
 
-fn tensor_cores_per_sm(arch: &CudaArchitecture) -> Option<u32> {
-    if !arch.tensor_cores {
+fn tensor_cores_per_sm(arch: &SmArch) -> Option<u32> {
+    if !arch.tensor_cores() {
         return None;
     }
-    match arch.version {
+    match arch.version() {
         70 | 75 => Some(8),  // Volta, Turing
         80..=130 => Some(4), // Ampere, Ada, Hopper, Blackwell (B200 sm_100, B300 sm_103, RTX 50 sm_120)
         _ => None,           // Unknown or unsupported architecture

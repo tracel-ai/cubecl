@@ -5,8 +5,8 @@ use syn::{Type, spanned::Spanned};
 use crate::{
     expression::Expression,
     parse::kernel::expand_kernel_ty,
-    paths::{frontend_type, prelude_type},
-    scope::Context,
+    paths::{core_type, frontend_type, prelude_type},
+    scope::{Context, DebugCapture},
     statement::{DefineKind, Statement},
 };
 
@@ -71,21 +71,29 @@ impl Statement {
                 if let Some(mut init) = init {
                     if is_mut || !is_const {
                         let name_str = name.to_string();
-                        let init_var = if context.debug_symbols {
-                            let var = quote![__cube_var];
-                            let name_var = name_debug_var(&name_str, &var);
-
-                            quote![
-                                let #var #ty = #init;
-                                #name_var
-                                #var
-                            ]
-                        } else {
-                            quote![#init]
+                        init = match context.debug_capture {
+                            DebugCapture::None => quote! {{ #init }},
+                            DebugCapture::Always => {
+                                let var = quote![__cube_var];
+                                let name_var = name_debug_var(&name_str, &var);
+                                quote! {{
+                                    let #var #ty = #init;
+                                    #name_var
+                                    #var
+                                }}
+                            }
+                            DebugCapture::Profile => {
+                                let private = core_type("__private");
+                                match &ty {
+                                    Some(ty) => {
+                                        quote![#private::__cube_debug_local!(scope, #name_str, #init => #ty)]
+                                    }
+                                    None => {
+                                        quote![#private::__cube_debug_local!(scope, #name_str, #init)]
+                                    }
+                                }
+                            }
                         };
-                        init = quote! {{
-                            #init_var
-                        }};
                     }
 
                     quote![let #mutable #name #ty = #init;]

@@ -6,8 +6,8 @@ use core::{
 };
 
 use crate::{
-    AddressType, ElemType, EnumSet, EnumSetType, OpaqueType, SemanticType, Type, TypeHash,
-    VectorSize,
+    AddressType, ElemType, EnumSet, EnumSetType, FloatKind, IntKind, OpaqueType, SemanticType,
+    Type, TypeHash, UIntKind, VectorSize,
     features::{AtomicUsage, ComplexUsage, EmulatedInstruction, Features, TypeUsage},
 };
 use cubecl_common::profile::TimingMethod;
@@ -625,6 +625,63 @@ impl DeviceProperties {
     /// Register an opaque type to the features
     pub fn register_opaque_type(&mut self, ty: OpaqueType) {
         self.features.types.opaque.insert(ty);
+    }
+
+    /// Registers the baseline scalar, minifloat, address, and atomic types supported by GPU
+    /// backends (CUDA, HIP, Metal).
+    pub fn register_supported_gpu_types(&mut self) {
+        self.register_address_type(AddressType::U32);
+        self.register_address_type(AddressType::U64);
+
+        let supported_types = [
+            ElemType::Index,
+            ElemType::UInt(UIntKind::U8),
+            ElemType::UInt(UIntKind::U16),
+            ElemType::UInt(UIntKind::U32),
+            ElemType::UInt(UIntKind::U64),
+            ElemType::Int(IntKind::I8),
+            ElemType::Int(IntKind::I16),
+            ElemType::Int(IntKind::I32),
+            ElemType::Int(IntKind::I64),
+            ElemType::Float(FloatKind::BF16),
+            ElemType::Float(FloatKind::F16),
+            ElemType::Float(FloatKind::F32),
+            ElemType::Float(FloatKind::Flex32),
+            ElemType::Float(FloatKind::F64),
+            ElemType::Bool,
+        ];
+
+        let supported_atomic_types = [
+            ElemType::Int(IntKind::I32),
+            ElemType::Int(IntKind::I64),
+            ElemType::UInt(UIntKind::U32),
+            ElemType::UInt(UIntKind::U64),
+            ElemType::Float(FloatKind::F32),
+        ];
+
+        for ty in supported_types {
+            self.register_type_usage(ty, TypeUsage::all());
+        }
+
+        // Every target converts these, in software where it has no instruction for them: `ue8m0` is
+        // the block scale of MXFP4 and MXFP8, so a device without it refuses both formats.
+        for ty in [FloatKind::E4M3, FloatKind::E5M2, FloatKind::UE8M0] {
+            self.register_type_usage(
+                ElemType::Float(ty),
+                TypeUsage::Conversion | TypeUsage::Buffer,
+            );
+        }
+
+        for ty in supported_atomic_types {
+            // Restricted to 32-bit integers because not every min/max/bitwise/CAS overload
+            // exists for 64-bit and float atomics across the C++ dialects (CUDA, HIP, Metal).
+            let usage = match ty {
+                ElemType::Int(IntKind::I32) | ElemType::UInt(UIntKind::U32) => AtomicUsage::all(),
+                _ => AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
+            };
+            self.register_atomic_type_usage(Type::atomic(ty), usage);
+            self.register_shared_atomic_type_usage(Type::atomic(ty), usage);
+        }
     }
 
     /// Create a stable hash of all device properties relevant to kernel compilation. Can be used

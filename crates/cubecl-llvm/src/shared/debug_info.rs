@@ -81,7 +81,7 @@ pub(crate) fn check_debug_info(module: &LlvmModule, kernel_name: &str, level: De
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 mod tests {
     use super::*;
     use crate::{

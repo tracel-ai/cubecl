@@ -19,6 +19,7 @@ use crate::{
         signature::KernelReturns,
     },
     paths::{core_type, frontend_type, prelude_type},
+    scope::DebugCapture,
     statement::Statement,
 };
 
@@ -91,7 +92,7 @@ impl KernelFn {
 
         let name = &self.full_name;
 
-        let (debug_source, debug_params) = if self.context.debug_symbols {
+        let (debug_source, debug_params) = if self.context.debug_capture.is_enabled() {
             let debug_source = frontend_type("debug_source_expand");
             // Only full debug data embeds the source, so other builds don't carry every file.
             let full = self.args.forces_full_debug_info();
@@ -114,13 +115,20 @@ impl KernelFn {
             } else {
                 quote_spanned! {self.span=> file!(), #source_text, line!(), column!()}
             };
-            let debug_source = quote_spanned! {self.span=>
+            let frame_stmt = quote_spanned! {self.span=>
                 let __cube_frame = #debug_source(scope, #name, #position);
             };
+            let private = core_type("__private");
+            let gate = |stmt: TokenStream| match self.context.debug_capture {
+                DebugCapture::Profile => quote![#private::__cube_debug_stmt! { #stmt }],
+                DebugCapture::Always => stmt,
+                DebugCapture::None => TokenStream::new(),
+            };
+            let debug_source = gate(frame_stmt);
             let debug_params = sig
                 .runtime_params()
                 .map(|it| &it.name)
-                .map(|name| name_debug_var(&name.to_string(), &quote![#name]))
+                .map(|name| gate(name_debug_var(&name.to_string(), &quote![#name])))
                 .collect();
             (debug_source, debug_params)
         } else {

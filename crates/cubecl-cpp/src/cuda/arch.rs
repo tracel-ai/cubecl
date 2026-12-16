@@ -1,6 +1,7 @@
 use std::fmt::Display;
 
 use crate::shared::Architecture;
+use cubecl_core::ir::nvidia::{FIRST_CUDA_TOOLKIT_WITH_PTX_ISA_9_1, SmArch};
 
 #[derive(Debug)]
 pub struct CudaArchitecture {
@@ -15,13 +16,7 @@ impl CudaArchitecture {
     /// Turing has tensor cores and every Turing that does shipped under another brand, so the
     /// two coincide exactly at 7.5. The professional TU117 parts (T400 to T1000) are not caught.
     pub fn has_tensor_cores(version: u32, name: &str) -> bool {
-        match version {
-            // Tensor cores arrive with Volta.
-            ..70 => false,
-            // The GTX-branded Turings are the only later dies without them.
-            75 => !name.to_uppercase().contains("GTX"),
-            _ => true,
-        }
+        SmArch::has_tensor_cores(version, name)
     }
 }
 
@@ -31,7 +26,8 @@ impl CudaArchitecture {
 pub struct CudaToolkitVersion(pub u32);
 
 impl CudaToolkitVersion {
-    pub const FIRST_WITH_PTX_ISA_9_1: CudaToolkitVersion = CudaToolkitVersion(13010);
+    pub const FIRST_WITH_PTX_ISA_9_1: CudaToolkitVersion =
+        CudaToolkitVersion(FIRST_CUDA_TOOLKIT_WITH_PTX_ISA_9_1);
 }
 
 impl Display for CudaArchitecture {

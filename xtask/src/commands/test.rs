@@ -45,6 +45,14 @@ pub(crate) fn handle_command(
             None,
             "std with exclusive_memory_only",
         )?;
+        // cubecl-cpp with its CUDA and HIP targets enabled alongside the default Metal one.
+        build_helpers::custom_crates_tests(
+            vec!["cubecl-cpp"],
+            vec!["--features", "cuda,hip,metal", "--lib"],
+            None,
+            None,
+            "CUDA, HIP and Metal targets",
+        )?;
         // cubecl-llvm with its GPU targets and the perf jitdump. Only the excluded runtimes turn
         // them on, and their offline tests need no device. LLVM writes the jitdump on Linux only.
         let llvm_features = if cfg!(target_os = "linux") {

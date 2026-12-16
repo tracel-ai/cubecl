@@ -6,13 +6,22 @@
 //! reports verbatim, NVIDIA a pair of integers.
 
 use crate::{
-    CoordinatePart, ElemType, ElementIndex, ElementPositions, VectorSize,
+    CoordinatePart, ElemType, ElementIndex, ElementPositions, FloatKind, IntKind, UIntKind,
+    VectorSize,
+    features::{MmaConfig, ScaledMmaConfig},
     types::matrix::MatrixIdent,
 };
-use alloc::{format, string::String, vec};
+use alloc::{format, string::String, vec, vec::Vec};
+use itertools::Itertools;
 
 /// The bits each register of an `mma.sync` fragment holds.
 const REGISTER_BITS: usize = 32;
+
+/// First compute capability with WMMA tensor-core instructions (Volta).
+const WMMA_MINIMUM_VERSION: u32 = 70;
+
+/// First CUDA toolkit version (`1000 * major + 10 * minor`) with PTX ISA 9.1.
+pub const FIRST_CUDA_TOOLKIT_WITH_PTX_ISA_9_1: u32 = 13010;
 
 /// A compute capability, as `cuDeviceGetAttribute` reports it.
 ///
@@ -39,6 +48,18 @@ impl SmArch {
             tensor_cores,
             // The same threshold the C++ backend's `--gpu-architecture` uses.
             arch_specific: version >= 90,
+        }
+    }
+
+    /// Whether the die has tensor cores, decided by marketing name where compute capability alone
+    /// cannot tell: GTX-branded Turings report 7.5 like every other Turing and have none.
+    pub fn has_tensor_cores(version: u32, name: &str) -> bool {
+        match version {
+            // Tensor cores arrive with Volta.
+            ..70 => false,
+            // The GTX-branded Turings are the only later dies without them.
+            75 => !name.to_uppercase().contains("GTX"),
+            _ => true,
         }
     }
 
@@ -119,6 +140,262 @@ impl SmArch {
             MatrixIdent::A | MatrixIdent::B => REGISTER_BITS / (elem.size() * 8),
             MatrixIdent::Accumulator => 2,
         }
+    }
+
+    /// Cooperative matrix-multiply (WMMA) configurations supported by this architecture.
+    pub fn supported_cmma_combinations(&self) -> Vec<MmaConfig> {
+        let mut result = Vec::new();
+        if self.version >= WMMA_MINIMUM_VERSION && self.tensor_cores {
+            let tdims = [(16, 16, 16), (32, 8, 16), (8, 32, 16)];
+            let types = [
+                (
+                    ElemType::Float(FloatKind::F16),
+                    ElemType::Float(FloatKind::F16),
+                    ElemType::Float(FloatKind::F16),
+                ),
+                (
+                    ElemType::Float(FloatKind::F16),
+                    ElemType::Float(FloatKind::F16),
+                    ElemType::Float(FloatKind::F32),
+                ),
+                (
+                    ElemType::Int(IntKind::I8),
+                    ElemType::Int(IntKind::I8),
+                    ElemType::Int(IntKind::I32),
+                ),
+                (
+                    ElemType::UInt(UIntKind::U8),
+                    ElemType::UInt(UIntKind::U8),
+                    ElemType::Int(IntKind::I32),
+                ),
+            ];
+            result.extend(types.into_iter().cartesian_product(tdims).map(
+                |((a, b, c), (m, n, k))| MmaConfig {
+                    a_type: a,
+                    b_type: b,
+                    cd_type: c,
+                    m,
+                    n,
+                    k,
+                },
+            ));
+            // `bf16` and TF32 WMMA arrive with Ampere.
+            if self.version >= 80 {
+                result.extend(tdims.iter().map(|&(m, n, k)| MmaConfig {
+                    a_type: ElemType::Float(FloatKind::BF16),
+                    b_type: ElemType::Float(FloatKind::BF16),
+                    cd_type: ElemType::Float(FloatKind::F32),
+                    m,
+                    n,
+                    k,
+                }));
+                result.push(MmaConfig {
+                    a_type: ElemType::Float(FloatKind::TF32),
+                    b_type: ElemType::Float(FloatKind::TF32),
+                    cd_type: ElemType::Float(FloatKind::F32),
+                    m: 16,
+                    n: 16,
+                    k: 8,
+                });
+            }
+        }
+        result
+    }
+
+    /// Manual `mma.sync` configurations supported by this architecture.
+    pub fn supported_mma_combinations(&self) -> Vec<MmaConfig> {
+        if !self.tensor_cores {
+            return Vec::new();
+        }
+        let mut result = Vec::new();
+        if self.version >= 80 {
+            result.extend([
+                MmaConfig {
+                    a_type: ElemType::Float(FloatKind::F16),
+                    b_type: ElemType::Float(FloatKind::F16),
+                    cd_type: ElemType::Float(FloatKind::F32),
+                    m: 16,
+                    n: 8,
+                    k: 16,
+                },
+                MmaConfig {
+                    a_type: ElemType::Float(FloatKind::BF16),
+                    b_type: ElemType::Float(FloatKind::BF16),
+                    cd_type: ElemType::Float(FloatKind::F32),
+                    m: 16,
+                    n: 8,
+                    k: 16,
+                },
+                MmaConfig {
+                    a_type: ElemType::Float(FloatKind::TF32),
+                    b_type: ElemType::Float(FloatKind::TF32),
+                    cd_type: ElemType::Float(FloatKind::F32),
+                    m: 16,
+                    n: 8,
+                    k: 8,
+                },
+                MmaConfig {
+                    a_type: ElemType::Int(IntKind::I8),
+                    b_type: ElemType::Int(IntKind::I8),
+                    cd_type: ElemType::Int(IntKind::I32),
+                    m: 16,
+                    n: 8,
+                    k: 32,
+                },
+                MmaConfig {
+                    a_type: ElemType::UInt(UIntKind::U8),
+                    b_type: ElemType::UInt(UIntKind::U8),
+                    cd_type: ElemType::Int(IntKind::I32),
+                    m: 16,
+                    n: 8,
+                    k: 32,
+                },
+                MmaConfig {
+                    a_type: ElemType::Int(IntKind::I8),
+                    b_type: ElemType::UInt(UIntKind::U8),
+                    cd_type: ElemType::Int(IntKind::I32),
+                    m: 16,
+                    n: 8,
+                    k: 32,
+                },
+                MmaConfig {
+                    a_type: ElemType::UInt(UIntKind::U8),
+                    b_type: ElemType::Int(IntKind::I8),
+                    cd_type: ElemType::Int(IntKind::I32),
+                    m: 16,
+                    n: 8,
+                    k: 32,
+                },
+            ]);
+        }
+        let fp8_types = [FloatKind::E4M3, FloatKind::E5M2];
+        let fp6_fp4_types = [FloatKind::E3M2, FloatKind::E2M3, FloatKind::E2M1];
+        if self.version >= 89 {
+            let fp8_pairs = fp8_types.iter().cartesian_product(fp8_types.iter());
+            result.extend(fp8_pairs.map(|(&a_type, &b_type)| {
+                minifloat_mma_m16n8k32_accumulating_in_f32(a_type, b_type)
+            }));
+        }
+        // sm_120f: ptxas refuses an FP6 or FP4 operand of `mma.sync` outside the sm_120 family,
+        // sm_100a included.
+        if (120..130).contains(&self.version) {
+            let f8f6f4_types = fp8_types.iter().chain(fp6_fp4_types.iter());
+            let pairs_with_an_fp6_or_fp4_operand = f8f6f4_types
+                .clone()
+                .cartesian_product(f8f6f4_types)
+                .filter(|(a_type, b_type)| {
+                    fp6_fp4_types.contains(a_type) || fp6_fp4_types.contains(b_type)
+                });
+            result.extend(pairs_with_an_fp6_or_fp4_operand.map(|(&a_type, &b_type)| {
+                minifloat_mma_m16n8k32_accumulating_in_f32(a_type, b_type)
+            }));
+        }
+        // Turing on, not Volta: ptxas refuses `.m16n8k8` below sm_75, and sm_70 has
+        // `m8n8k4` alone.
+        if self.version >= 75 {
+            result.push(MmaConfig {
+                a_type: ElemType::Float(FloatKind::F16),
+                b_type: ElemType::Float(FloatKind::F16),
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 8,
+                k: 8,
+            });
+        }
+        if self.version >= 80 {
+            result.push(MmaConfig {
+                a_type: ElemType::Float(FloatKind::BF16),
+                b_type: ElemType::Float(FloatKind::BF16),
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 8,
+                k: 8,
+            });
+        }
+        result
+    }
+
+    /// Block-scaled manual MMA configurations supported by this architecture and CUDA toolkit
+    /// version (`1000 * major + 10 * minor`).
+    pub fn supported_scaled_mma_combinations(&self, cuda_version: u32) -> Vec<ScaledMmaConfig> {
+        if !self.tensor_cores {
+            return Vec::new();
+        }
+        let mut result = Vec::new();
+        // sm_120f
+        if (120..130).contains(&self.version) {
+            let f8f6f4_types = [
+                FloatKind::E4M3,
+                FloatKind::E5M2,
+                FloatKind::E3M2,
+                FloatKind::E2M3,
+                FloatKind::E2M1,
+            ];
+            let combinations = f8f6f4_types
+                .iter()
+                .flat_map(|t1| f8f6f4_types.iter().map(move |t2| (*t1, *t2)));
+
+            result.extend(combinations.map(|(t1, t2)| ScaledMmaConfig {
+                a_type: ElemType::Float(t1),
+                b_type: ElemType::Float(t2),
+                cd_type: ElemType::Float(FloatKind::F32),
+                scales_type: ElemType::Float(FloatKind::UE8M0),
+                m: 16,
+                n: 8,
+                k: 32,
+                scales_factor: 1,
+            }));
+
+            result.extend([
+                ScaledMmaConfig {
+                    a_type: ElemType::Float(FloatKind::E2M1x2),
+                    b_type: ElemType::Float(FloatKind::E2M1x2),
+                    cd_type: ElemType::Float(FloatKind::F32),
+                    scales_type: ElemType::Float(FloatKind::UE8M0),
+                    m: 16,
+                    n: 8,
+                    k: 64,
+                    scales_factor: 2,
+                },
+                // Sign of scales is ignored
+                ScaledMmaConfig {
+                    a_type: ElemType::Float(FloatKind::E2M1x2),
+                    b_type: ElemType::Float(FloatKind::E2M1x2),
+                    cd_type: ElemType::Float(FloatKind::F32),
+                    scales_type: ElemType::Float(FloatKind::E4M3),
+                    m: 16,
+                    n: 8,
+                    k: 64,
+                    scales_factor: 4,
+                },
+            ]);
+
+            // ptxas refuses `scale_vec::4X` with `ue8m0` scales below PTX ISA 9.1.
+            if cuda_version >= FIRST_CUDA_TOOLKIT_WITH_PTX_ISA_9_1 {
+                result.push(ScaledMmaConfig {
+                    a_type: ElemType::Float(FloatKind::E2M1x2),
+                    b_type: ElemType::Float(FloatKind::E2M1x2),
+                    cd_type: ElemType::Float(FloatKind::F32),
+                    scales_type: ElemType::Float(FloatKind::UE8M0),
+                    m: 16,
+                    n: 8,
+                    k: 64,
+                    scales_factor: 4,
+                });
+            }
+        }
+        result
+    }
+}
+
+fn minifloat_mma_m16n8k32_accumulating_in_f32(a_type: FloatKind, b_type: FloatKind) -> MmaConfig {
+    MmaConfig {
+        a_type: ElemType::Float(a_type),
+        b_type: ElemType::Float(b_type),
+        cd_type: ElemType::Float(FloatKind::F32),
+        m: 16,
+        n: 8,
+        k: 32,
     }
 }
 
