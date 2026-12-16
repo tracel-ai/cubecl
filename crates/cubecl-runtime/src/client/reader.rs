@@ -1,6 +1,6 @@
 use super::{
     Client,
-    call::{future_on_stream, on_stream, only},
+    call::{future_on_stream, on_stream, on_stream_as, only},
     locality::{flat_bytes, local, local_bindings},
 };
 #[cfg(not(target_family = "wasm"))]
@@ -9,10 +9,9 @@ use crate::{
     server::{CopyDescriptor, Handle, ServerError, ServerStorage},
     storage::{ManagedResource, StorageAllocator},
 };
-use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
-use core::any::{Any, TypeId};
+use alloc::{boxed::Box, vec, vec::Vec};
 use cubecl_common::bytes::Bytes;
-use cubecl_environment::{backtrace::BackTrace, future::DynFut, future::reader::read_sync};
+use cubecl_environment::{future::DynFut, future::reader::read_sync};
 
 /// Reads a client's buffers back to the host, and checks or syncs what they carry without reading
 /// them.
@@ -115,17 +114,7 @@ impl<'a> Reader<'a> {
     ) -> Result<ManagedResource<<S::Storage as StorageAllocator>::Resource>, ServerError> {
         let binding = handle.binding();
         local(self.client.service_id(), &binding)?;
-        if !self.serves::<S>() {
-            return Err(ServerError::ServiceMismatch {
-                client: format!("{}", self.client.service_id()),
-                requested: String::from(core::any::type_name::<S>()),
-                backtrace: BackTrace::capture(),
-            });
-        }
-        on_stream(self.client, move |server, stream_id| {
-            let server = (server as &mut dyn Any)
-                .downcast_mut::<S>()
-                .expect("the server should be an `S`, as checked before submitting");
+        on_stream_as::<S, _>(self.client, move |server, stream_id| {
             server.get_resource(binding, stream_id)
         })
     }
@@ -157,13 +146,6 @@ impl<'a> Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Whether the server behind the client is an `S`. The client is erased over its server
-    /// type, so a caller naming one has to be checked here, before a downcast on the device
-    /// thread turns the mismatch into a panic.
-    fn serves<S: 'static>(&self) -> bool {
-        TypeId::of::<S>() == self.client.service_id().service
-    }
-
     /// The failures `source` carries when queued.
     #[cfg(not(target_family = "wasm"))]
     fn check_source(&self, source: &CopyDescriptor<Handle>) -> Result<(), ServerError> {

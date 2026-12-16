@@ -125,11 +125,7 @@ impl HostImporter {
         // SAFETY: the buffer is bound to memory allocated with a device address.
         let address = unsafe { self.device.get_buffer_device_address(&addr_info) };
         let buffer = self.register(buffer, memory, host, usage)?;
-        Ok(WgpuMemory {
-            buffer,
-            address: NonZeroU64::new(address),
-            host_ptr: None,
-        })
+        Ok(WgpuMemory::new(buffer, NonZeroU64::new(address)))
     }
 
     /// The extension's commands, when the device imports `size` bytes as a buffer of `usage`.

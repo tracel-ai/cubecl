@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use crate::WgpuCompiler;
 use crate::{
     AutoCompiler, AutoGraphicsApi, GraphicsApi, WgpuBackend, WgpuDevice, WgpuDeviceKind, backend,
-    compute::{WgpuComputeServer, WgpuServer},
+    compute::{WgpuComputeServer, WgpuServer, memory_alignment},
     contiguous_strides,
 };
 use cubecl_common::device::{Device, DeviceService, ServiceId};
@@ -739,9 +739,7 @@ fn try_create_compute_server<C: WgpuCompiler>(
         limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size),
-        limits
-            .min_uniform_buffer_offset_alignment
-            .max(limits.min_storage_buffer_offset_alignment) as u64,
+        memory_alignment(&limits),
     );
     let max_count = adapter_limits.max_compute_workgroups_per_dimension;
     let hardware_props = HardwareProperties {

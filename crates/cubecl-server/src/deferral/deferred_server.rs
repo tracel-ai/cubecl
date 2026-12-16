@@ -535,6 +535,25 @@ impl<S: DeferredRunner> ServerStorage for DeferredServer<S> {
         self.resolve_pending();
         self.inner.get_resource(binding, stream_id)
     }
+
+    #[inline]
+    fn register_external(
+        &mut self,
+        resource: <Self::Storage as StorageAllocator>::Resource,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        self.inner.register_external(resource, stream_id)
+    }
+
+    #[inline]
+    fn unregister_external(
+        &mut self,
+        handle: Handle,
+        stream_id: StreamId,
+    ) -> Result<<Self::Storage as StorageAllocator>::Resource, ServerError> {
+        self.resolve_pending();
+        self.inner.unregister_external(handle, stream_id)
+    }
 }
 
 #[cfg(test)]
