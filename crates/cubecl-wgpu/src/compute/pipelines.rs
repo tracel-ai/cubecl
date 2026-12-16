@@ -44,7 +44,7 @@ impl From<&MetadataBindingInfo> for MetadataLayout {
 /// Builds wgpu pipelines for one device, from the SPIR-V store when it holds
 /// the kernel and from [`WgpuArtifactCompiler`] when it does not.
 #[derive(Debug)]
-pub(crate) struct WgpuPipelines<C> {
+pub struct WgpuPipelines<C> {
     compiler: WgpuArtifactCompiler<C>,
     #[cfg(feature = "spirv")]
     spirv_store: Option<Store<KernelCacheKey, cubecl_spirv::SpirvCacheEntry>>,

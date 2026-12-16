@@ -1,7 +1,7 @@
 //! A buffer's handle count, which `can_mut` reads, is its users' handles plus one while the
 //! device thread sets the buffer up: the allocation task's handle moves into the pool, and no
 //! clone of it shows on the way. Every backend allocates through
-//! [`Command::initialize_memory`], so this checks them all on a fake driver.
+//! [`Command::try_initialize_memory`], so this checks them all on a fake driver.
 
 mod fake;
 
@@ -71,7 +71,7 @@ fn an_allocation_never_counts_a_handle_of_the_device_thread() {
             // The task's handle, which the command takes by value as every backend passes it.
             server
                 .command()
-                .initialize_memory(handle.memory.clone(), SIZE)
+                .try_initialize_memory(handle.memory.clone(), SIZE)
                 .unwrap();
         }
         done.store(true, Ordering::Release);

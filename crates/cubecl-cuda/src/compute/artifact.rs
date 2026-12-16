@@ -41,7 +41,7 @@ unsafe impl Sync for DriverContext {}
 /// Compiles kernels for one CUDA device, through whichever backend the build
 /// selected: C++ through NVRTC, or LLVM straight to PTX.
 #[derive(Debug)]
-pub(crate) struct CudaArtifactCompiler {
+pub struct CudaArtifactCompiler {
     properties: DeviceProperties,
     options: CudaCompilationOptions,
     arch: CudaArchitecture,

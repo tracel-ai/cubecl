@@ -1,4 +1,7 @@
-use crate::{MetalDevice, compute::MetalServer};
+use crate::{
+    MetalDevice,
+    compute::{MetalServer, server::MetalComputeServer},
+};
 use cubecl_common::device::{Device, DeviceService};
 use cubecl_core::{
     device::{DeviceId, ServerUtilitiesHandle},
@@ -22,7 +25,7 @@ use objc2_metal::{MTLDevice, MTLGPUFamily};
 #[derive(Debug, Clone)]
 pub struct MetalRuntime;
 
-impl DeviceService for MetalServer {
+impl DeviceService for MetalComputeServer {
     fn init(device_id: DeviceId) -> Self {
         let device = MetalDevice::from_id(device_id);
         let metal_device = resolve(&device).unwrap_or_else(|missing| panic!("{missing}"));
@@ -96,7 +99,7 @@ impl DeviceService for MetalServer {
         let logger = std::sync::Arc::new(cubecl_server::logging::ServerLogger::default());
         let allocator = ContiguousMemoryLayoutPolicy::new(mem_props.alignment as usize);
         let (utilities, captures) = cubecl_core::server::ServerUtilities::init(
-            cubecl_common::device::ServiceId::of::<Self>(device_id),
+            cubecl_common::device::ServiceId::of::<MetalServer>(device_id),
             "metal",
             device_props.clone(),
             MetalRuntime::target_properties(),
@@ -107,7 +110,7 @@ impl DeviceService for MetalServer {
 
         let mem_config = cubecl_core::MemoryConfiguration::default();
 
-        MetalServer::new(
+        MetalComputeServer::new(
             metal_device,
             mem_props.clone(),
             mem_config,

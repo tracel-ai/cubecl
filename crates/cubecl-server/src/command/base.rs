@@ -19,8 +19,8 @@ use crate::memory_management::relocation::{
     DeviceRelocator, RelocationNeed, RelocationReason, RelocationScope,
 };
 use crate::memory_management::{
-    AllocationKind, ManagedMemoryBinding, ManagedMemoryHandle, MemoryAllocationMode, PageGuard,
-    PageUpdate, StreamMemoryReport,
+    AllocationFailure, AllocationKind, AllocationRetry, ManagedMemoryBinding, ManagedMemoryHandle,
+    MemoryAllocationMode, PageGuard, PageUpdate, StreamMemoryReport,
 };
 use crate::memory_management::{Cleanup, release_or_leak};
 use crate::server::{
@@ -28,7 +28,7 @@ use crate::server::{
 };
 use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 use crate::stream::ResolvedStreams;
-use crate::stream::{Placement, TouchedPage};
+use crate::stream::{Placement, StreamCapture, TouchedPage};
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -205,24 +205,32 @@ impl<'a, D: Driver> Command<'a, D> {
         self.streams.current_mut().device_memory_mut().mode(mode)
     }
 
-    /// Allocate `size` bytes of device memory on the current stream.
+    /// Allocate `size` bytes of device memory of `kind` on the current stream.
     ///
     /// # Errors
     ///
     /// [`IoError::BufferTooBig`] when no device could ever fit it, and
     /// whatever the allocator reports when a reclaim-and-retry still cannot.
-    fn reserve(&mut self, size: u64) -> Result<ManagedMemoryHandle, IoError> {
-        let current = self.streams.current_id();
-        let kind = self.streams.current().capturing().allocation_kind(current);
-        self.reserve_as(size, kind)
+    fn reserve_as(
+        &mut self,
+        size: u64,
+        kind: AllocationKind,
+    ) -> Result<ManagedMemoryHandle, IoError> {
+        match self.try_reserve_as(size, kind) {
+            // Reclaim and retry once; only a failure after that is reported.
+            // Without the retry a transient peak becomes a never-initialized
+            // handle whose every downstream use fails.
+            Err(err) if self.reclaim_may_fix(&err) => self.reclaim_and_reserve_as(size, kind, &err),
+            reserved => reserved,
+        }
     }
 
-    /// [`reserve`](Self::reserve), for an allocation of `kind`.
+    /// [`reserve_as`](Self::reserve_as), without reclaiming when the reservation is refused.
     ///
     /// # Errors
     ///
-    /// As [`reserve`](Self::reserve).
-    fn reserve_as(
+    /// Whatever the allocator reports.
+    fn try_reserve_as(
         &mut self,
         size: u64,
         kind: AllocationKind,
@@ -237,28 +245,43 @@ impl<'a, D: Driver> Command<'a, D> {
             .device_memory_mut()
             .reserve_as(size, update, kind, failures)
         {
-            Ok(handle) => Ok(handle),
             // The recording now misses whatever this memory was for.
             Err(err @ IoError::PageUpdateForbidden { .. }) => {
-                stream.capturing_mut().fail(err.clone().into());
-                Err(err)
+                Err(doom_recording(stream.capturing_mut(), err))
             }
-            Err(err) if update != PageUpdate::Allow || !err.may_succeed_after_reclaim() => Err(err),
-            // Reclaim and retry once; only a failure after that is reported.
-            // Without the retry a transient peak becomes a never-initialized
-            // handle whose every downstream use fails.
-            // Retried where it was asked for: a capture's output landing on
-            // the shared room, or a temporary taking a fresh page, would be
-            // placed otherwise than the plan the recording follows.
-            Err(err) => {
-                log::warn!("device allocation of {size} B failed ({err}); reclaiming and retrying");
-                self.make_room(&err, kind);
-                let (stream, failures) = self.streams.current_and_failures();
-                stream
-                    .device_memory_mut()
-                    .reserve_as(size, PageUpdate::Allow, kind, failures)
-            }
+            reserved => reserved,
         }
+    }
+
+    /// Whether making room may let a reservation refused with `err` succeed: the current
+    /// stream's pages may update, and `err` is not one no room fixes.
+    fn reclaim_may_fix(&self, err: &IoError) -> bool {
+        self.streams.current().capturing().page_update() == PageUpdate::Allow
+            && err.may_succeed_after_reclaim()
+    }
+
+    /// Makes room for the reservation of `size` bytes of `kind` refused with `err`, then reserves
+    /// once more.
+    ///
+    /// Retried as it was asked for: a capture's output landing on the shared room, or a
+    /// temporary taking a fresh page, would be placed otherwise than the plan the recording
+    /// follows.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the allocator reports on the retry.
+    fn reclaim_and_reserve_as(
+        &mut self,
+        size: u64,
+        kind: AllocationKind,
+        err: &IoError,
+    ) -> Result<ManagedMemoryHandle, IoError> {
+        log::warn!("device allocation of {size} B failed ({err}); reclaiming and retrying");
+        self.make_room(err, kind);
+        let (stream, failures) = self.streams.current_and_failures();
+        stream
+            .device_memory_mut()
+            .reserve_as(size, PageUpdate::Allow, kind, failures)
     }
 
     /// Get back what the reservation that failed with `err` needs: a slot for
@@ -286,31 +309,79 @@ impl<'a, D: Driver> Command<'a, D> {
         }
     }
 
-    /// Give `memory` `size` bytes of device memory on the current stream.
+    /// Give `memory` `size` bytes of device memory on the current stream, where the capture under
+    /// way places it, without making room when the reservation is refused.
     ///
     /// `memory` is the handle the task that asked for it owns, and it ends in the pool, moved
     /// rather than cloned: from the ask to the pool, the buffer has exactly one handle besides
     /// its users', so what [`can_mut`](ManagedMemoryHandle::can_mut) answers them never depends
     /// on how far the device thread has got.
     ///
+    /// A recording that refused to update a page answers `Ok`: the recording already failed on
+    /// it, and `stop_capture` reports that, so the handle stays unbound, and whatever uses it
+    /// belongs to a recording that will not seal.
+    ///
     /// # Errors
     ///
-    /// Returns an [`IoError`] when the memory cannot be reserved or bound, e.g. when the device
-    /// is out of memory. The caller records it on `memory`, which has no binding to carry it:
-    /// it takes `memory`'s [binding](ManagedMemoryHandle::to_binding) before handing it over.
-    pub fn initialize_memory(
+    /// [`AllocationFailure::Reclaimable`] when making room may let the reservation succeed,
+    /// handing `memory` back neither bound nor failed, for
+    /// [`reclaim_and_initialize`](Self::reclaim_and_initialize).
+    /// [`AllocationFailure::Failed`] otherwise, with `memory` carrying the error.
+    ///
+    /// The caller hands a [`AllocationRetry`] back to
+    /// [`reclaim_and_initialize`](Self::reclaim_and_initialize) rather than drop it: dropped, the
+    /// handle is left neither bound nor failed.
+    pub fn try_initialize_memory(
         &mut self,
         memory: ManagedMemoryHandle,
         size: u64,
-    ) -> Result<(), IoError> {
-        match self.allocate(size, memory) {
-            Ok(()) => Ok(()),
-            // The recording already failed on it, and `stop_capture` reports
-            // that: the handle stays unbound, and whatever uses it belongs to
-            // a recording that will not seal.
-            Err(IoError::PageUpdateForbidden { .. }) => Ok(()),
-            Err(err) => Err(err),
-        }
+    ) -> Result<(), AllocationFailure> {
+        let placement = self.place(size);
+        let kind = self.kind_at(placement);
+        let reserved = match self.try_reserve_as(size, kind) {
+            Ok(reserved) => reserved,
+            Err(IoError::PageUpdateForbidden { .. }) => return Ok(()),
+            Err(error) => return Err(self.refused(memory, size, placement, error)),
+        };
+        self.bind_placed(reserved, memory, size, placement);
+        Ok(())
+    }
+
+    /// Make room for the reservation [`try_initialize_memory`](Self::try_initialize_memory)
+    /// refused, then reserve once more where that reservation was placed, and bind it.
+    ///
+    /// # Assumptions
+    ///
+    /// `retry` is the one a [`try_initialize_memory`](Self::try_initialize_memory) on this
+    /// command's stream returned.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the allocator reports on the retry, which `retry.memory` then carries.
+    ///
+    /// # Panics
+    ///
+    /// When `retry` was asked on another stream, against the Assumption: the retry would reserve
+    /// on a stream its handle does not belong to.
+    pub fn reclaim_and_initialize(&mut self, retry: AllocationRetry) -> Result<(), ServerError> {
+        let AllocationRetry {
+            memory,
+            size_bytes,
+            placement,
+            stream_id,
+            error,
+        } = retry;
+        assert_eq!(
+            stream_id,
+            self.streams.current_id(),
+            "the retry should be asked on the command's stream"
+        );
+        let kind = self.kind_at(placement);
+        let reserved = self
+            .reclaim_and_reserve_as(size_bytes, kind, &error)
+            .map_err(|error| self.fail_unallocated(&memory, error))?;
+        self.bind_placed(reserved, memory, size_bytes, placement);
+        Ok(())
     }
 
     /// Give `memory` `size` bytes, where the capture under way places it: what the planning run
@@ -322,34 +393,10 @@ impl<'a, D: Driver> Command<'a, D> {
     ///
     /// Whatever the reservation or the bind reports. `memory` is dropped then.
     pub fn allocate(&mut self, size: u64, memory: ManagedMemoryHandle) -> Result<(), IoError> {
-        let current = self.streams.current_id();
-        let placement = self
-            .streams
-            .current_mut()
-            .capturing_mut()
-            .place(current, size);
-        self.allocate_at(size, memory, placement)
-    }
-
-    fn allocate_at(
-        &mut self,
-        size: u64,
-        memory: ManagedMemoryHandle,
-        placement: Placement,
-    ) -> Result<(), IoError> {
-        let reserved = match placement {
-            Placement::Output => self.reserve_as(size, AllocationKind::GraphOutput)?,
-            Placement::Pools => self.reserve(size)?,
-        };
-        // Taken before the handle moves into the pool. A recorded output's binding outlives this
-        // command: the graph it seals into writes the buffer on every replay, in stream order.
-        let binding = memory.to_binding();
-        self.bind(reserved, memory);
-        let current = self.streams.current_id();
-        self.streams
-            .current_mut()
-            .capturing_mut()
-            .allocated(current, size, binding, placement);
+        let placement = self.place(size);
+        let kind = self.kind_at(placement);
+        let reserved = self.reserve_as(size, kind)?;
+        self.bind_placed(reserved, memory, size, placement);
         Ok(())
     }
 
@@ -910,7 +957,9 @@ impl<D: Driver> Command<'_, D> {
             .device_memory_mut()
             .move_apart(kept, &mut copier, failures)
     }
+}
 
+impl<D: Driver> Command<'_, D> {
     /// The current stream's need, resolved against the bytes every stream's
     /// memory holds.
     fn stream_need(&mut self) -> RelocationNeed {
@@ -949,6 +998,82 @@ impl<D: Driver> Command<'_, D> {
                 reason: "the binding's stream was never created on this device".into(),
             })
     }
+
+    /// Where the capture under way places the current stream's next allocation of `size` bytes.
+    fn place(&mut self, size: u64) -> Placement {
+        let current = self.streams.current_id();
+        self.streams
+            .current_mut()
+            .capturing_mut()
+            .place(current, size)
+    }
+
+    /// The kind of allocation a reservation placed at `placement` makes on the current stream.
+    fn kind_at(&self, placement: Placement) -> AllocationKind {
+        match placement {
+            Placement::Output => AllocationKind::GraphOutput,
+            Placement::Pools => self
+                .streams
+                .current()
+                .capturing()
+                .allocation_kind(self.streams.current_id()),
+        }
+    }
+
+    /// Give `reserved`'s storage to `memory`, and tell the capture under way that `size` bytes
+    /// were allocated at `placement`.
+    fn bind_placed(
+        &mut self,
+        reserved: ManagedMemoryHandle,
+        memory: ManagedMemoryHandle,
+        size: u64,
+        placement: Placement,
+    ) {
+        // Taken before the handle moves into the pool. A recorded output's binding outlives this
+        // command: the graph it seals into writes the buffer on every replay, in stream order.
+        let binding = memory.to_binding();
+        self.bind(reserved, memory);
+        let current = self.streams.current_id();
+        self.streams
+            .current_mut()
+            .capturing_mut()
+            .allocated(current, size, binding, placement);
+    }
+
+    /// What a reservation for `memory` refused with `error` answers: a retry when making room
+    /// may fix it, else the failure `memory` now carries.
+    fn refused(
+        &mut self,
+        memory: ManagedMemoryHandle,
+        size: u64,
+        placement: Placement,
+        error: IoError,
+    ) -> AllocationFailure {
+        match self.reclaim_may_fix(&error) {
+            true => AllocationFailure::Reclaimable(AllocationRetry {
+                memory,
+                size_bytes: size,
+                placement,
+                stream_id: self.streams.current_id(),
+                error,
+            }),
+            false => AllocationFailure::Failed(self.fail_unallocated(&memory, error)),
+        }
+    }
+
+    /// Records `error` as the reason `memory` was never allocated and returns it as a
+    /// [`ServerError`].
+    fn fail_unallocated(&mut self, memory: &ManagedMemoryHandle, error: IoError) -> ServerError {
+        let (_, failures) = self.streams.current_and_failures();
+        failures.fail_handle_unallocated(memory, error.into())
+    }
+}
+
+/// Dooms the recording `capture` is with `err`, the page update it refused, and hands `err`
+/// back: the recording now misses whatever the memory was for.
+fn doom_recording(capture: &mut StreamCapture, err: IoError) -> IoError {
+    capture.fail(err.clone().into());
+    err
 }
 
 /// How many bytes reading `descriptor` copies to the host.
