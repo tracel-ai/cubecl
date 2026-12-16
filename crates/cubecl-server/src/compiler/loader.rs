@@ -203,6 +203,24 @@ impl<T: CompilationTarget> KernelLoader<T> {
 }
 
 impl<T: CompilationTarget> KernelLoader<T> {
+    /// Number of unique kernels queued and waiting to compile.
+    #[inline]
+    pub(crate) fn queued_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// How many threads compile queued kernels concurrently.
+    #[inline]
+    pub(crate) fn parallelism(&self) -> usize {
+        self.parallelism
+    }
+
+    /// Overrides the compilation thread count in tests.
+    #[cfg(test)]
+    pub(crate) fn set_parallelism_count(&mut self, count: usize) {
+        self.parallelism = count.max(1);
+    }
+
     /// The kernel loaded for `id`, if it is.
     #[cfg(test)]
     fn get(&mut self, id: &ArtifactId<VariantOf<T>>) -> Option<&T::Loaded> {
@@ -1141,6 +1159,29 @@ mod tests {
             assert!(loader.has_queued());
             assert!(loader.try_load_loaded(&Numbered(1), &id(1)).is_none());
         });
+    }
+
+    #[test]
+    fn queued_len_counts_unique_unloaded_kernels() {
+        let mut loader = loader(2);
+        let logger = ServerLogger::default();
+        IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
+            assert_eq!(loader.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
+            loader.enqueue(Box::new(Numbered(1)), ());
+            loader.enqueue(Box::new(Numbered(2)), ());
+            loader.enqueue(Box::new(Numbered(2)), ());
+            loader.enqueue(Box::new(Numbered(3)), ());
+            assert_eq!(loader.queued_len(), 2);
+
+            loader.compile_queued(&logger);
+            assert_eq!(loader.queued_len(), 0);
+        });
+    }
+
+    #[test]
+    fn parallelism_reports_configured_thread_count() {
+        let loader = loader(7);
+        assert_eq!(loader.parallelism(), 7);
     }
 
     /// A collector registers each kernel as it is queued under one of its

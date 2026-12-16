@@ -24,8 +24,12 @@ use crate::server::{
     ServerError, ServerUtilities,
 };
 
-/// How many launches wait before they resolve without a call asking for their work.
-const MAX_PENDING_LAUNCH_COUNT: usize = 16;
+/// Minimum unique queued kernels that resolve the backlog without a parked waiter.
+const MIN_PENDING_COMPILE_COUNT: usize = 16;
+
+/// Maximum waiting launches before resolving the backlog even when fewer unique kernels are
+/// queued, bounding memory held by deferred buffer bindings.
+const MAX_PENDING_LAUNCH_COUNT: usize = 128;
 
 /// How long a waiter stays parked before the launches resolve without the streams still expected.
 const PARK_DELAY: Duration = Duration::from_millis(5);
@@ -98,9 +102,9 @@ enum ParkedWait {
 /// - [`binds`](Self::binds) is true for every allocation bound by an unrun launch (local
 ///   buffers, tensor maps, and dynamic cube count buffers) or by a parked waiter, regardless of
 ///   slice offset.
-/// - [`due`](Self::due) is true once every stream the last resolution parked and every stream
-///   that deferred a launch since has a parked waiter, or once [`PARK_DELAY`] has elapsed since
-///   the first waiter parked.
+/// - [`due`](Self::due) is true once [`PARK_DELAY`] has elapsed since the first waiter parked, or
+///   once more than one stream is expected and every expected stream and every stream that
+///   deferred a launch since the last resolution has a parked waiter.
 /// - Its device's wakeups come from a [`RunnerWaker`] of its own. A park whose wakeup cannot be
 ///   armed resolves at once, and the next park starts a new waker.
 #[derive(Debug)]
@@ -122,8 +126,8 @@ pub struct LaunchDeferrer<S: DeferredRunner> {
     bound: HashSet<ManagedMemoryId>,
     /// When the first waiter parked, while one is parked.
     first_parked: Option<Instant>,
-    /// The streams that parked in the last resolution, which this batch waits for. Membership
-    /// Usage.
+    /// The streams that parked in the last resolution with parked waiters, which this batch waits
+    /// for. Membership Usage.
     expected: HashSet<StreamId>,
     /// The streams that deferred a launch since the last resolution, which this batch also waits
     /// for. Membership Usage.
@@ -358,10 +362,11 @@ impl<S: DeferredRunner> LaunchDeferrer<S> {
             return false;
         };
         now.saturating_duration_since(first) >= PARK_DELAY
-            || self
-                .expected
-                .union(&self.launched)
-                .all(|stream| self.parked_streams.contains(stream))
+            || (self.expected.len() > 1
+                && self
+                    .expected
+                    .union(&self.launched)
+                    .all(|stream| self.parked_streams.contains(stream)))
     }
 
     #[inline]
@@ -380,12 +385,15 @@ impl<S: DeferredRunner> LaunchDeferrer<S> {
         )
     }
 
-    /// Opens a batch: the streams parked now are the ones the next batch waits for, and no
-    /// waiter waits for the park delay any more.
+    /// Opens a batch: when waiters parked, their streams become the ones the next batch waits for;
+    /// otherwise the expected streams carry over. No waiter waits for the park delay any more.
     fn start_batch(&mut self) {
+        self.first_parked = None;
+        if self.parked_streams.is_empty() {
+            return;
+        }
         self.expected.clear();
         self.expected.extend(self.parked_streams.drain());
-        self.first_parked = None;
     }
 
     /// Closes a batch every launch of which ran: nothing it bound stays bound, and no stream
@@ -443,10 +451,30 @@ impl<S: DeferredRunner> LaunchDeferrer<S> {
         }
     }
 
-    /// Resolves the backlog when it reached the pending bound or a parked waiter is due.
+    /// Unique queued kernels required to trigger batch compilation before any waiter parks.
+    fn compile_bound(&self, inner: &mut S) -> usize {
+        inner
+            .kernels()
+            .parallelism()
+            .max(MIN_PENDING_COMPILE_COUNT)
+            .max(self.expected.len())
+    }
+
+    /// Safety cap on waiting launches, bounding memory held by deferred buffer bindings.
+    fn launch_bound(&self, inner: &mut S) -> usize {
+        MAX_PENDING_LAUNCH_COUNT.max(2 * self.compile_bound(inner))
+    }
+
+    /// Whether queued compilations or waiting launches reached their resolution bound.
+    fn backlog_full(&self, inner: &mut S) -> bool {
+        inner.kernels().queued_len() >= self.compile_bound(inner)
+            || self.launches.len() >= self.launch_bound(inner)
+    }
+
+    /// Resolves the backlog when queued compilations or waiting launches reached their bound, or
+    /// when a parked waiter is due.
     fn resolve_if_needed(&mut self, inner: &mut S) {
-        let bound = MAX_PENDING_LAUNCH_COUNT.max(2 * self.expected.len());
-        if self.launches.len() >= bound {
+        if self.backlog_full(inner) {
             self.resolve(inner);
             return;
         }
@@ -1029,16 +1057,39 @@ mod tests {
     }
 
     #[test]
-    fn the_delay_drops_a_quiet_stream() {
-        let mut deferrer = expecting(&[stream(1), stream(2)]);
+    fn first_batch_with_no_expected_streams_waits_for_park_delay() {
+        let mut deferrer = deferrer();
         let now = Instant::now();
         deferrer.park(stream(1), empty_wait(), now);
+        deferrer.park(stream(2), empty_wait(), now);
+
+        assert!(!deferrer.due(now));
+        assert!(deferrer.due(now + PARK_DELAY));
+    }
+
+    #[test]
+    fn single_expected_stream_waits_for_park_delay() {
+        let mut deferrer = expecting(&[stream(1)]);
+        let now = Instant::now();
+        deferrer.park(stream(1), empty_wait(), now);
+
+        assert!(!deferrer.due(now));
+        assert!(deferrer.due(now + PARK_DELAY));
+    }
+
+    #[test]
+    fn the_delay_drops_a_quiet_stream() {
+        let mut deferrer = expecting(&[stream(1), stream(2), stream(3)]);
+        let now = Instant::now();
+        deferrer.park(stream(1), empty_wait(), now);
+        deferrer.park(stream(2), empty_wait(), now);
         assert!(deferrer.due(now + PARK_DELAY));
 
         deferrer.start_batch();
         deferrer.waiters.clear();
         deferrer.finish_batch();
         deferrer.park(stream(1), empty_wait(), now);
+        deferrer.park(stream(2), empty_wait(), now);
 
         assert!(deferrer.due(now));
     }
@@ -1046,30 +1097,81 @@ mod tests {
     #[test]
     fn forced_resolution_without_parked_waiters_does_not_add_expected_streams() {
         let (mut deferrer, mut server, _) = fake_env();
+        let now = Instant::now();
+        deferrer.expected.extend([stream(2), stream(3)]);
         let mut pending = launch(1, &[]);
         pending.stream = stream(1);
         push_launch(&mut deferrer, pending);
 
         deferrer.resolve_pending(&mut server);
 
-        let now = Instant::now();
         deferrer.park(stream(2), empty_wait(), now);
+        deferrer.park(stream(3), empty_wait(), now);
         assert!(deferrer.due(now));
     }
 
     #[test]
+    fn forced_resolution_without_parked_waiters_keeps_expected_streams() {
+        let (mut deferrer, mut server, _) = fake_env();
+        let now = Instant::now();
+        deferrer.expected.extend([stream(2), stream(3)]);
+        let mut pending = launch(1, &[]);
+        pending.stream = stream(1);
+        push_launch(&mut deferrer, pending);
+
+        deferrer.resolve_pending(&mut server);
+
+        deferrer.park(stream(2), empty_wait(), now);
+        assert!(!deferrer.due(now));
+    }
+
+    #[test]
     fn a_new_stream_joins_the_batch() {
-        let mut deferrer = expecting(&[stream(1)]);
+        let mut deferrer = expecting(&[stream(1), stream(2)]);
         let now = Instant::now();
         let mut pending = launch(1, &[]);
         pending.stream = stream(3);
         push_launch(&mut deferrer, pending);
         deferrer.park(stream(1), empty_wait(), now);
+        deferrer.park(stream(2), empty_wait(), now);
         assert!(!deferrer.due(now));
 
         deferrer.park(stream(3), empty_wait(), now);
 
         assert!(deferrer.due(now));
+    }
+
+    #[test]
+    fn concurrent_streams_join_the_first_batch_within_park_delay() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let (read_s1, read_s2) = as_work(|| {
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            let read_s1 = deferrer.read(&mut server, Vec::new(), stream(1));
+            assert!(server.events.is_empty());
+            assert_eq!(server.compile_queued_count, 0);
+
+            issue(&mut deferrer, &mut server, &utilities, 2, stream(2));
+            let read_s2 = deferrer.read(&mut server, Vec::new(), stream(2));
+            assert!(server.events.is_empty());
+            assert_eq!(server.compile_queued_count, 0);
+            (read_s1, read_s2)
+        });
+
+        deferrer.first_parked = Some(Instant::now() - PARK_DELAY);
+        deferrer.resolve_when_parked_due(&mut server);
+
+        assert_eq!(server.compile_queued_count, 1);
+        assert_eq!(
+            server.events,
+            [
+                work_launch(1),
+                Event::Read(stream(1)),
+                work_launch(2),
+                Event::Read(stream(2)),
+            ]
+        );
+        block_on(read_s1).expect("first stream read should succeed");
+        block_on(read_s2).expect("second stream read should succeed");
     }
 
     #[test]
@@ -1157,20 +1259,106 @@ mod tests {
     }
 
     #[test]
-    fn launch_resolves_when_backlog_reaches_bound() {
+    fn launch_resolves_when_queued_compilations_reach_bound() {
         let (mut deferrer, mut server, utilities) = fake_env();
+        let bound = deferrer.compile_bound(&mut server);
         as_work(|| {
-            for tag in 1..MAX_PENDING_LAUNCH_COUNT as u32 {
+            for tag in 1..bound as u32 {
                 issue(&mut deferrer, &mut server, &utilities, tag, stream(1));
             }
             assert!(server.events.is_empty());
 
-            let last = MAX_PENDING_LAUNCH_COUNT as u32;
-            issue(&mut deferrer, &mut server, &utilities, last, stream(1));
+            issue(
+                &mut deferrer,
+                &mut server,
+                &utilities,
+                bound as u32,
+                stream(1),
+            );
         });
 
-        assert_eq!(server.events.len(), MAX_PENDING_LAUNCH_COUNT);
+        assert_eq!(server.events.len(), bound);
+        assert_eq!(server.compile_queued_count, 1);
         assert!(deferrer.launches.is_empty());
+    }
+
+    #[test]
+    fn warm_launches_behind_one_cold_launch_do_not_compile_at_compile_bound() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let compile_bound = deferrer.compile_bound(&mut server);
+        as_work(|| {
+            server
+                .load_kernel(&Noop(2), &artifact_id(2))
+                .expect("the warm kernel should load");
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            for _ in 0..compile_bound {
+                issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
+            }
+        });
+
+        assert!(server.events.is_empty());
+        assert_eq!(server.compile_queued_count, 0);
+        assert_eq!(server.kernels().queued_len(), 1);
+        assert_eq!(deferrer.launches.len(), compile_bound + 1);
+    }
+
+    #[test]
+    fn duplicate_cold_launches_do_not_compile_at_compile_bound() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let compile_bound = deferrer.compile_bound(&mut server);
+        as_work(|| {
+            for _ in 0..=compile_bound {
+                issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            }
+        });
+
+        assert!(server.events.is_empty());
+        assert_eq!(server.compile_queued_count, 0);
+        assert_eq!(server.kernels().queued_len(), 1);
+        assert_eq!(deferrer.launches.len(), compile_bound + 1);
+    }
+
+    #[test]
+    fn waiting_launches_resolve_at_launch_safety_cap() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let launch_bound = deferrer.launch_bound(&mut server);
+        as_work(|| {
+            server
+                .load_kernel(&Noop(2), &artifact_id(2))
+                .expect("the warm kernel should load");
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            for _ in 1..launch_bound - 1 {
+                issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
+            }
+            assert!(server.events.is_empty());
+
+            issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
+        });
+
+        assert_eq!(server.events.len(), launch_bound);
+        assert_eq!(server.compile_queued_count, 1);
+        assert!(deferrer.launches.is_empty());
+    }
+
+    #[test]
+    fn compile_bound_scales_with_loader_parallelism() {
+        let (deferrer, mut server, _) = fake_env();
+        server.kernels().set_parallelism_count(32);
+        assert_eq!(deferrer.compile_bound(&mut server), 32);
+        assert_eq!(deferrer.launch_bound(&mut server), MAX_PENDING_LAUNCH_COUNT);
+
+        server.kernels().set_parallelism_count(96);
+        assert_eq!(deferrer.compile_bound(&mut server), 96);
+        assert_eq!(deferrer.launch_bound(&mut server), 192);
+    }
+
+    #[test]
+    fn compile_bound_scales_with_expected_streams() {
+        let (mut deferrer, mut server, _) = fake_env();
+        server.kernels().set_parallelism_count(4);
+        deferrer.expected.extend((1..=24).map(stream));
+
+        assert_eq!(deferrer.compile_bound(&mut server), 24);
     }
 
     #[test]
@@ -1383,8 +1571,8 @@ mod tests {
         let (mut deferrer, mut server, utilities) = fake_env();
         let (read_s1, sync_s2) = as_work(|| {
             issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
-            // Make stream 2 expected so stream 1's read parks instead of resolving immediately.
-            deferrer.expected.insert(stream(2));
+            // Make both streams expected so stream 1's read parks until stream 2 also parks.
+            deferrer.expected.extend([stream(1), stream(2)]);
             let read_s1 = deferrer.read(&mut server, Vec::new(), stream(1));
             assert!(server.events.is_empty());
 

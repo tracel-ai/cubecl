@@ -53,8 +53,8 @@ impl Drop for Device {
     }
 }
 
-/// Defers a launch of a kernel not loaded yet on [`LAUNCHING`].
-fn defer_launch(handle: &DeviceHandle<FakeDeferred>, tag: u32) {
+/// Defers a launch of a kernel not loaded yet on `stream`.
+fn defer_launch_on(handle: &DeviceHandle<FakeDeferred>, tag: u32, stream: StreamId) {
     handle.submit(move |server| {
         // Isolate from parallel unit tests that open a process-wide `ProcessModeOverride`.
         IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
@@ -64,12 +64,17 @@ fn defer_launch(handle: &DeviceHandle<FakeDeferred>, tag: u32) {
                     kernel(tag),
                     CubeCount::Static(tag, 1, 1),
                     KernelArguments::default(),
-                    LAUNCHING,
+                    stream,
                     LaunchMode::Execute,
                 );
             }
         });
     });
+}
+
+/// Defers a launch of a kernel not loaded yet on [`LAUNCHING`].
+fn defer_launch(handle: &DeviceHandle<FakeDeferred>, tag: u32) {
+    defer_launch_on(handle, tag, LAUNCHING);
 }
 
 fn read(server: &mut FakeDeferred) -> DynFut<Result<Vec<Bytes>, ServerError>> {
@@ -164,6 +169,27 @@ fn a_parked_read_is_answered_after_the_park_delay() {
         events(&handle),
         [
             Event::Launch(3, LaunchPurpose::Work, false),
+            Event::Read(READING)
+        ]
+    );
+}
+
+#[test]
+fn a_single_stream_first_read_is_answered_after_the_park_delay() {
+    let device = Device::new(4);
+    let handle = device.handle();
+    defer_launch_on(&handle, 4, READING);
+    let read = handle
+        .submit_blocking(read)
+        .expect("the device should serve");
+
+    let answer = within_watchdog(move || block_on(read));
+
+    answer.expect("the read should succeed");
+    assert_eq!(
+        events(&handle),
+        [
+            Event::Launch(4, LaunchPurpose::Work, false),
             Event::Read(READING)
         ]
     );
