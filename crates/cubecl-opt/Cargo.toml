@@ -24,7 +24,6 @@ std = ["cubecl-common/std"]
 
 [dependencies]
 cubecl-common = { workspace = true }
-cubecl-environment = { workspace = true }
 cubecl-ir = { workspace = true }
 
 pliron = { workspace = true }

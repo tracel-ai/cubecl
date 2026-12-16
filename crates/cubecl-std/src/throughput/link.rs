@@ -1,9 +1,9 @@
 use alloc::vec::Vec;
 use core::cell::OnceCell;
-use cubecl_environment::{config::RuntimeConfig, sync::Mutex};
+use cubecl_common::sync::Mutex;
 use cubecl_runtime::{
     client::{Client, ClientGroup},
-    config::CubeClRuntimeConfig,
+    config::{CubeClRuntimeConfig, RuntimeConfig},
     execution::{StreamMode, StreamModeOverride},
     logging::TransferRoute,
     throughput::{

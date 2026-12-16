@@ -2,7 +2,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::device::{Device, DeviceId, DeviceService};
-use cubecl_environment::sync::Arc;
+use crate::sync::Arc;
 
 #[test]
 fn test_concurrent_increment() {

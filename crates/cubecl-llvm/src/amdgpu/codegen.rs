@@ -16,6 +16,7 @@ use crate::{
         math_library::redirect_intrinsics,
     },
 };
+use cubecl_common::bytes::Bytes;
 use cubecl_core::{
     codegen::KernelDump,
     ir::{
@@ -23,7 +24,6 @@ use cubecl_core::{
         settings::{DebugInfo, Dim3},
     },
 };
-use cubecl_environment::bytes::Bytes;
 use llvm_sys::{
     LLVMAtomicRMWBinOp,
     target_machine::{LLVMCodeGenFileType, LLVMCodeModel, LLVMRelocMode},

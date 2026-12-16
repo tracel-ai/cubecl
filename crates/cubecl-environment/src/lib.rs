@@ -30,34 +30,34 @@ extern crate std;
 extern crate alloc;
 
 /// Synchronization primitives working across std, no-std and wasm environments.
-pub mod sync;
+pub use cubecl_common::sync;
 
 /// Byte buffers with allocation properties, zero-copy views and optional
-/// memory-mapped backing. The type to use for byte payloads, never `Vec<u8>`.
-pub mod bytes;
+/// file-backed lazy loading. The type to use for byte payloads, never `Vec<u8>`.
+pub use cubecl_common::bytes;
 
 /// Hash map and set types with the environment's default hasher.
-pub mod collections;
+pub use cubecl_common::collections;
 
 /// Time types working across std, wasm and embedded environments.
-pub mod time;
+pub use cubecl_common::time;
 
 /// Thread spawning, on the targets that have threads. Empty elsewhere: use
 /// [`future::spawn_detached`], which is portable.
-pub mod thread;
+pub use cubecl_common::thread;
 
 /// Future utils with a compatible API for native, non-std and wasm environments.
-pub mod future;
+pub use cubecl_common::future;
 
 /// Rand module contains types for random number generation for non-std environments and for
 /// std environments.
-pub mod rand;
+pub use cubecl_common::rand;
 
 /// Backtrace module to build error reports.
-pub mod backtrace;
+pub use cubecl_common::backtrace;
 
 /// Stream identity, policies and manual stream management.
-pub mod stream;
+pub use cubecl_common::stream;
 
 /// Named environments: the local store everything is warmed into, one active
 /// at a time.

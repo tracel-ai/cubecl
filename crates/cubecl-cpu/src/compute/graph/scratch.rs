@@ -2,7 +2,7 @@
 
 use alloc::alloc::{Layout, alloc_zeroed, dealloc};
 use core::ffi::c_void;
-use cubecl_environment::backtrace::BackTrace;
+use cubecl_common::backtrace::BackTrace;
 use cubecl_llvm::SharedMemoryBlock;
 use cubecl_server::{server::ServerError, storage::BytesStorage};
 

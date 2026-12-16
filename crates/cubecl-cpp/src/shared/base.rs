@@ -20,6 +20,7 @@ use cubecl_runtime::kernel::BufferIOAttr;
 
 use super::ComputeKernel;
 use core::marker::PhantomData;
+use cubecl_common::backtrace::BackTrace;
 use cubecl_core::{
     codegen::KernelDump,
     ir::{
@@ -43,7 +44,6 @@ use cubecl_core::{
     },
     prelude::KernelDefinition,
 };
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_opt::passes::{
     alloc_shared_memory::AllocateSharedMemoryBlockPass,
     annotate_buffer_visibility::AnnotateGlobalVisibilityPass, inst_combine::InstCombinePass,

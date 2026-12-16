@@ -24,7 +24,6 @@ std = [
 
 [dependencies]
 cubecl-common = { workspace = true }
-cubecl-environment = { workspace = true }
 cubecl-core = { workspace = true }
 cubecl-ir = { workspace = true }
 cubecl-monitoring = { workspace = true, features = [

@@ -40,7 +40,7 @@ use core::{
 /// # Examples
 ///
 /// ```
-/// use cubecl_environment::bytes::{Bytes, Reader};
+/// use cubecl_common::bytes::{Bytes, Reader};
 ///
 /// // Clones and views of shared bytes share their memory until one of them is written.
 /// let shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
@@ -374,19 +374,25 @@ impl Bytes {
     pub fn extend_from_byte_slice_aligned(&mut self, bytes: &[u8], align: usize) {
         self.accessor.extend(bytes, align);
     }
+
+    /// The file path to open in place while these bytes are still unread from it
+    /// and span the entire file currently at that path.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns `Some(path)` only without reading or materializing the bytes,
+    ///   and only when these bytes begin at offset `0` and match the whole file
+    ///   at `path` on platforms that can verify it; returns `None` otherwise.
+    #[cfg(feature = "std")]
+    pub fn whole_file(&self) -> Option<&std::path::Path> {
+        self.accessor.whole_file()
+    }
 }
 
 impl Bytes {
     /// What the memory is, without reading it.
     pub(crate) fn facts(&self) -> MemoryFacts {
         self.accessor.facts()
-    }
-
-    /// The file to open in place, while these bytes are still read from it and are the whole
-    /// of the one at its path; see [`FileMemoryProvider`](super::file::FileMemoryProvider).
-    #[cfg(native_cache)]
-    pub(crate) fn whole_file(&self) -> Option<&std::path::Path> {
-        self.accessor.whole_file()
     }
 }
 
@@ -648,7 +654,7 @@ impl Accessor {
     }
 
     /// [`Bytes::whole_file`].
-    #[cfg(native_cache)]
+    #[cfg(feature = "std")]
     fn whole_file(&self) -> Option<&std::path::Path> {
         let provider: &dyn core::any::Any = self.provider.as_ref();
         provider
@@ -879,12 +885,17 @@ mod tests {
             Bytes::from_elems::<i32>(vec![]),
             Bytes::from_elems(vec![0xdead, 0xbeaf]),
         ] {
-            let mut serialized = Vec::new();
-            ciborium::ser::into_writer(&bytes, &mut serialized).expect("bytes should serialize");
-            let deserialized: Bytes = ciborium::de::from_reader(&mut serialized.as_slice())
-                .expect("serialized bytes should deserialize");
+            let serialized = rmp_serde::to_vec(&bytes).expect("bytes should serialize");
+            let deserialized: Bytes =
+                rmp_serde::from_slice(&serialized).expect("serialized bytes should deserialize");
             assert_eq!(bytes, deserialized);
         }
+    }
+
+    #[test_log::test]
+    fn whole_file_returns_none_for_heap_bytes() {
+        let bytes = Bytes::from_elems(vec![1u8, 2, 3, 4]);
+        assert!(bytes.whole_file().is_none());
     }
 
     #[test_log::test]

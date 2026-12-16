@@ -19,9 +19,8 @@ pub mod io;
 
 pub mod post_processing;
 
-/// Some future utilities that work across environments.
+/// Environment compatibility, persistence and bundles.
 pub use cubecl_environment as environment;
-pub use cubecl_environment::future;
 
 use cubecl_ir::VectorSize;
 use cubecl_runtime::client::Client;

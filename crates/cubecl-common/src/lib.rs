@@ -3,10 +3,17 @@
 
 //! # `CubeCL` Common Library
 //!
-//! This library contains common types used by other crates that must be shared.
+//! Shared primitives, numeric formats, quantization types, device handles, and
+//! portable platform shims across std, no-std, wasm and tokio:
+//! - Compatibility shims mirroring `std` module names: [`sync`], [`collections`],
+//!   [`time`], [`thread`], [`future`], plus [`rand`] and [`backtrace`].
+//! - [`bytes`]: byte payloads ([`bytes::Bytes`]), read and written through a
+//!   [`Reader`](bytes::Reader) or [`Writer`](bytes::Writer) under an
+//!   [`AccessPolicy`](bytes::AccessPolicy).
+//! - [`stream`]: stream identity and policies, including tokio task-stable streams.
 //!
-//! Environment shims (sync primitives, futures, streams, config, persistence)
-//! live in the `cubecl-environment` crate.
+//! Environment configuration, persistence, bundles and records live in the
+//! `cubecl-environment` crate.
 
 #[cfg(feature = "std")]
 extern crate std;
@@ -15,6 +22,35 @@ extern crate std;
 extern crate derive_new;
 
 mod obfuscation;
+
+/// Synchronization primitives working across std, no-std and wasm environments.
+pub mod sync;
+
+/// Byte buffers with allocation properties, zero-copy views and optional
+/// file-backed lazy loading. The type to use for byte payloads, never `Vec<u8>`.
+pub mod bytes;
+
+/// Hash map and set types with the default hasher.
+pub mod collections;
+
+/// Time types working across std, wasm and embedded environments.
+pub mod time;
+
+/// Thread spawning, on the targets that have threads. Empty elsewhere: use
+/// [`future::spawn_detached`], which is portable.
+pub mod thread;
+
+/// Future utilities with a compatible API for native, non-std and wasm environments.
+pub mod future;
+
+/// Random number generation for std and no-std environments.
+pub mod rand;
+
+/// Backtrace capture for error reports.
+pub mod backtrace;
+
+/// Stream identity, policies and manual stream management.
+pub mod stream;
 
 /// A circular, allocation-free arena for reusable memory blocks.
 #[cfg(feature = "std")]
@@ -32,12 +68,6 @@ pub mod device_handle {
         SpawnedCall,
     };
 }
-
-/// Utilities module to manipulate bytes.
-///
-/// Re-exported from `cubecl-environment`, which owns the type: this crate
-/// depends on it, so the lower layers could not otherwise use `Bytes`.
-pub use cubecl_environment::bytes;
 
 /// Module for benchmark timings
 pub mod benchmark;

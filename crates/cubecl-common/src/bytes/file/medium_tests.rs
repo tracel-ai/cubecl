@@ -127,3 +127,29 @@ fn writing_a_clone_leaves_the_file_bytes_unchanged() {
     clone[0] = 5;
     assert_eq!((&bytes[..], clone[0]), (&content[..], 5));
 }
+
+#[test_log::test]
+fn whole_file_returns_path_for_unread_whole_file() {
+    let (_dir, path, _) = file_of_length(100);
+    let reads = FileReads::new(&path);
+    let bytes = Bytes::from_file(&path, 100, 0);
+    assert_eq!(bytes.whole_file(), Some(path.as_path()));
+    assert_eq!(reads.read_bytes(), 0);
+}
+
+#[test_log::test]
+fn whole_file_returns_none_for_partial_window() {
+    let (_dir, path, _) = file_of_length(100);
+    let shifted = Bytes::from_file(&path, 50, 10);
+    let prefix = Bytes::from_file(&path, 50, 0);
+    assert!(shifted.whole_file().is_none());
+    assert!(prefix.whole_file().is_none());
+}
+
+#[test_log::test]
+fn whole_file_returns_none_after_read() {
+    let (_dir, path, _) = file_of_length(100);
+    let bytes = Bytes::from_file(&path, 100, 0);
+    bytes.read(Reader::new()).unwrap();
+    assert!(bytes.whole_file().is_none());
+}

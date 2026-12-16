@@ -11,8 +11,8 @@ use crate::{
         llvm_module::{LlvmModule, TargetMachine},
     },
 };
+use cubecl_common::{backtrace::BackTrace, bytes::Bytes};
 use cubecl_core::{codegen::KernelDump, ir::settings::DebugInfo};
-use cubecl_environment::{backtrace::BackTrace, bytes::Bytes};
 use cubecl_runtime::{compiler::CompilationError, kernel::BufferIOAttr};
 use llvm_sys::target_machine::LLVMCodeGenFileType;
 use pliron_llvm::llvm_sys::core::LLVMContext;

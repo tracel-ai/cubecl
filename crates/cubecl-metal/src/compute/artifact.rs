@@ -3,8 +3,8 @@
 
 use crate::MetalCompiler;
 use crate::compute::pipelines::MetalCompiledKernel;
+use cubecl_common::backtrace::BackTrace;
 use cubecl_core::{ir::DeviceProperties, prelude::*};
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::compiler::CompilationError;
 use cubecl_server::compiler::{ArtifactCompiler, ArtifactId, CompilationRecording};
 use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInformation};
