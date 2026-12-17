@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 use core::hash::Hash;
-use cubecl_environment::collections::HashMap;
+use cubecl_common::collections::HashMap;
 use smallvec::SmallVec;
 
 /// The leader of each expression, by value number, at every program point a PRE pass reaches.

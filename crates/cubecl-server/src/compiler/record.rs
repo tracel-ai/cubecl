@@ -172,6 +172,12 @@ impl CompilationRecording {
         }
     }
 
+    /// Whether [`source`](Self::source) keeps what it is given: a backend that
+    /// renders its source only on demand renders it then.
+    pub fn keeps_source(&self) -> bool {
+        self.open.is_some() && keeps_code()
+    }
+
     /// The backend's compiler produced `source`: keep it, at
     /// [`RecordLevel::Full`] only.
     pub fn source(&mut self, source: &str) {

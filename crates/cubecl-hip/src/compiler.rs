@@ -7,6 +7,7 @@ use cubecl_cpp::shared::CompilationOptions;
 #[cfg(feature = "cpp")]
 use cubecl_cpp::{ComputeKernel, shared::CppCompiler, target::Hip};
 use cubecl_server::compiler::{CompilationError, Compiler};
+use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
 
 /// Which backend turns a `KernelDefinition` into something the HIP driver can load.
@@ -62,6 +63,10 @@ pub struct HipCompilationOptions {
     /// calling thread's current device, and kernels compile on threads that
     /// never selected the server's.
     pub target: String,
+    /// LLVM JIT optimization level (`O0` through `O3`).
+    pub opt_level: OptimizationLevel,
+    /// Whether to retain textual LLVM IR on compiled modules.
+    pub keep_ir: bool,
 }
 
 pub enum HipRepresentation {
@@ -102,7 +107,7 @@ impl core::fmt::Display for HipRepresentation {
         match self {
             #[cfg(feature = "cpp")]
             HipRepresentation::Cpp(kernel) => write!(f, "{kernel}"),
-            HipRepresentation::Llvm(module) => write!(f, "{}", module.ir),
+            HipRepresentation::Llvm(module) => write!(f, "{module}"),
         }
     }
 }
@@ -138,6 +143,8 @@ impl Compiler for HipCompiler {
                     // The HIP entry ABI has no parameter block to put them in.
                     grid_constants: false,
                     arch: options.arch.clone(),
+                    opt_level: options.opt_level,
+                    keep_ir: options.keep_ir,
                     ..Default::default()
                 };
                 match compiler.compile(kernel, &pliron_options)? {

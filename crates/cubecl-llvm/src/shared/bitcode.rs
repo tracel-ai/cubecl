@@ -52,3 +52,80 @@ unsafe extern "C" {
 
     fn cubecl_free_message(message: *mut c_char);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::llvm_module::LlvmModule;
+    use llvm_sys::{
+        bit_writer::LLVMWriteBitcodeToMemoryBuffer,
+        core::{LLVMDisposeMemoryBuffer, LLVMGetBufferSize, LLVMGetBufferStart},
+    };
+
+    fn bitcode_of(ir: &str) -> Vec<u8> {
+        let module = LlvmModule::new(ir).unwrap();
+        // SAFETY: `module` is live and the returned memory buffer is disposed after copying.
+        unsafe {
+            let buffer = LLVMWriteBitcodeToMemoryBuffer(module.raw());
+            let start = LLVMGetBufferStart(buffer).cast::<u8>();
+            let len = LLVMGetBufferSize(buffer);
+            let bytes = std::slice::from_raw_parts(start, len).to_vec();
+            LLVMDisposeMemoryBuffer(buffer);
+            bytes
+        }
+    }
+
+    #[test]
+    fn lazy_link_materializes_needed_definitions_and_skips_unused_ones() {
+        let lib_ir = r#"
+define internal float @helper_used(float %x) {
+entry:
+  %y = fmul float %x, 2.0
+  ret float %y
+}
+
+define float @__ocml_fake_op_f32(float %x) {
+entry:
+  %y = call float @helper_used(float %x)
+  %z = fadd float %y, 1.0
+  ret float %z
+}
+
+define float @unused_library_fn(float %x) {
+entry:
+  %y = fsub float %x, 3.0
+  ret float %y
+}
+"#;
+        let bitcode = bitcode_of(lib_ir);
+
+        let dest_ir = r#"
+declare float @__ocml_fake_op_f32(float)
+
+define void @k(ptr addrspace(1) %out, float %x) {
+entry:
+  %r = call float @__ocml_fake_op_f32(float %x)
+  store float %r, ptr addrspace(1) %out, align 4
+  ret void
+}
+"#;
+        let dest = LlvmModule::new(dest_ir).unwrap();
+        // SAFETY: `dest` is live for the call.
+        unsafe { link_bitcode(dest.raw(), &bitcode) }.unwrap();
+        dest.verify().unwrap();
+
+        let linked = dest.print();
+        assert!(
+            linked.contains("define float @__ocml_fake_op_f32"),
+            "needed definition should be materialized:\n{linked}"
+        );
+        assert!(
+            linked.contains("define internal float @helper_used"),
+            "transitive helper should be materialized:\n{linked}"
+        );
+        assert!(
+            !linked.contains("unused_library_fn"),
+            "unreferenced definition should not be linked:\n{linked}"
+        );
+    }
+}

@@ -39,7 +39,6 @@ std = [
 [dependencies]
 cubecl-common = { workspace = true }
 cubecl-core = { workspace = true }
-cubecl-environment = { workspace = true }
 # For shared allocation
 cubecl-opt = { workspace = true }
 cubecl-runtime = { workspace = true, features = [

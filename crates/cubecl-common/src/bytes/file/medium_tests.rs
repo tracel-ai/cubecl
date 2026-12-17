@@ -1,7 +1,8 @@
 use super::super::{
-    AccessError, Bytes, FileReads, Reader, SplitPolicy, ViewError, native::MAX_ALIGN_BYTES,
+    AccessError, Bytes, FileReads, OpenedFile, Reader, SplitPolicy, ViewError,
+    native::MAX_ALIGN_BYTES,
 };
-use std::{io::Write, path::PathBuf, vec::Vec};
+use std::{fs::File, io::Write, path::PathBuf, vec::Vec};
 use tempfile::TempDir;
 
 /// A file holding `len` bytes, each differing from its neighbors, in a fresh directory.
@@ -126,4 +127,73 @@ fn writing_a_clone_leaves_the_file_bytes_unchanged() {
     let mut clone = bytes.clone();
     clone[0] = 5;
     assert_eq!((&bytes[..], clone[0]), (&content[..], 5));
+}
+
+#[test_log::test]
+fn whole_file_returns_path_for_unread_whole_file() {
+    let (_dir, path, _) = file_of_length(100);
+    let reads = FileReads::new(&path);
+    let bytes = Bytes::from_file(&path, 100, 0);
+    assert_eq!(bytes.whole_file(), Some(path.as_path()));
+    assert_eq!(reads.read_bytes(), 0);
+}
+
+#[test_log::test]
+fn whole_file_returns_none_for_nonzero_offset() {
+    let (_dir, path, _) = file_of_length(100);
+    let shifted = Bytes::from_file(&path, 50, 10);
+    assert!(shifted.whole_file().is_none());
+}
+
+#[test_log::test]
+fn whole_file_returns_none_when_window_is_shorter_than_file() {
+    let (_dir, path, _) = file_of_length(100);
+    let prefix = Bytes::from_file(&path, 50, 0);
+    assert!(prefix.whole_file().is_none());
+}
+
+#[test_log::test]
+fn whole_file_returns_none_after_read() {
+    let (_dir, path, _) = file_of_length(100);
+    let bytes = Bytes::from_file(&path, 100, 0);
+    bytes.read(Reader::new()).unwrap();
+    assert!(bytes.whole_file().is_none());
+}
+
+#[test_log::test]
+fn whole_file_returns_none_when_file_is_missing() {
+    let (_dir, path, _) = file_of_length(100);
+    let bytes = Bytes::from_file(&path, 100, 0);
+    std::fs::remove_file(&path).unwrap();
+    assert!(bytes.whole_file().is_none());
+}
+
+#[test_log::test]
+fn whole_file_returns_none_for_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_len = std::fs::metadata(dir.path()).unwrap().len();
+    let bytes = Bytes::from_file(dir.path(), dir_len, 0);
+    assert!(bytes.whole_file().is_none());
+}
+
+#[cfg(unix)]
+#[test_log::test]
+fn whole_file_returns_path_for_unread_opened_file() {
+    let (_dir, path, _) = file_of_length(100);
+    let reads = FileReads::new(&path);
+    let opened = OpenedFile::new(File::open(&path).unwrap(), &path);
+    let bytes = Bytes::from_opened_file(&opened, 100, 0);
+    assert_eq!(bytes.whole_file(), Some(path.as_path()));
+    assert_eq!(reads.read_bytes(), 0);
+}
+
+#[test_log::test]
+fn whole_file_returns_none_when_opened_file_path_was_replaced() {
+    let (dir, path, _) = file_of_length(100);
+    let opened = OpenedFile::new(File::open(&path).unwrap(), &path);
+    let bytes = Bytes::from_opened_file(&opened, 100, 0);
+    let other = dir.path().join("other");
+    std::fs::write(&other, [0u8; 100]).unwrap();
+    std::fs::rename(&other, &path).unwrap();
+    assert!(bytes.whole_file().is_none());
 }

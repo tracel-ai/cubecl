@@ -1,7 +1,7 @@
 use core::{cell::RefCell, fmt::Display, hash::Hash};
 
 use alloc::string::ToString;
-use cubecl_environment::collections::HashMap;
+use cubecl_common::collections::HashMap;
 use cubecl_ir::{
     dialect::BlockPtrExt,
     interfaces::{

@@ -137,7 +137,7 @@ impl LowerOp for PowiOp {
 }
 
 fn is_gpu_f32(input: Value, ctx: &Context) -> bool {
-    ctx.target() != LlvmTarget::Cpu && input.scalar_ty(ctx).is_float32(ctx)
+    ctx.target().is_gpu() && input.scalar_ty(ctx).is_float32(ctx)
 }
 
 lower_binary_math_arith!(FRemOp => f32_remainder, is_gpu_f32);

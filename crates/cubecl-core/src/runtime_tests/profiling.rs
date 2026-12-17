@@ -11,7 +11,7 @@ use cubecl_runtime::runtime::Runtime;
 
 use cubecl::prelude::*;
 use cubecl_common::profile::{Duration, ProfileDuration, TimingMethod};
-use cubecl_environment::stream::StreamId;
+use cubecl_common::stream::StreamId;
 use cubecl_runtime::server::{Handle, ProfileError};
 
 /// Long enough that the window has something to measure on any device, short
@@ -78,7 +78,7 @@ fn resolve(profile: ProfileDuration) -> Duration {
 /// [`resolve`] for a window that is allowed to carry no measurement.
 fn maybe_resolve(profile: ProfileDuration) -> Option<Duration> {
     assert_eq!(profile.timing_method(), TimingMethod::Device);
-    cubecl_environment::future::block_on(profile.resolve()).map(|ticks| ticks.duration())
+    cubecl_common::future::block_on(profile.resolve()).map(|ticks| ticks.duration())
 }
 
 /// A window with no GPU work in it never reports the drain around it.
@@ -140,7 +140,7 @@ pub fn test_window_spans_every_pass_in_it<R: Runtime>(client: Client) {
 
     // Compiling the kernel would otherwise land inside the first window.
     touch(&client, &output);
-    cubecl_environment::future::block_on(client.sync()).unwrap();
+    cubecl_common::future::block_on(client.sync()).unwrap();
 
     let window = |launches: usize| {
         let (_, profile) = client
@@ -181,7 +181,7 @@ pub fn test_split_window_closes_on_its_own_stream<R: Runtime>(client: Client) {
 
     // Compiling the kernel would otherwise land inside the first window.
     touch(&client, &output);
-    cubecl_environment::future::block_on(client.sync()).unwrap();
+    cubecl_common::future::block_on(client.sync()).unwrap();
 
     let window = |launches: usize| {
         let window = client.profile_start().unwrap();

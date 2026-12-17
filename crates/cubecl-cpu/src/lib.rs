@@ -8,11 +8,10 @@ mod tests {
     pub use half::bf16;
     pub use half::f16;
 
+    use cubecl_common::stream::StreamId;
     use cubecl_core as cubecl;
     use cubecl_core::prelude::*;
-    use cubecl_environment::config::RuntimeConfig;
-    use cubecl_environment::stream::StreamId;
-    use cubecl_server::config::CubeClRuntimeConfig;
+    use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig};
 
     cubecl_core::testgen_all!(f32: [f16, bf16, f32, f64], i32: [i8, i16, i32, i64], u32: [u8, u16, u32, u64]);
     cubecl_core::testgen_stream_untyped!();
@@ -69,7 +68,7 @@ mod tests {
         let written = [1, 2, 3];
         let handle = client.create_from_slice(&[FILL; BINDING_BYTES]);
         client.write(&handle, Bytes::from_bytes_vec(written.to_vec()));
-        cubecl_environment::future::block_on(client.sync()).unwrap();
+        cubecl_common::future::block_on(client.sync()).unwrap();
 
         let mut expected = [FILL; BINDING_BYTES];
         expected[..written.len()].copy_from_slice(&written);
@@ -108,7 +107,7 @@ mod tests {
         );
         assert!(bytes.may_alias_mutable_storage());
         client.write(&handle, Bytes::from_bytes_vec(vec![5, 6, 7, 8]));
-        cubecl_environment::future::block_on(client.sync()).unwrap();
+        cubecl_common::future::block_on(client.sync()).unwrap();
         assert_eq!(&*bytes, &[5, 6, 7, 8], "eager reads remain live aliases");
 
         let mut shared = bytes.into_shared();

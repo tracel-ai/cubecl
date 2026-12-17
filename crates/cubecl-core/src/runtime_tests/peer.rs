@@ -4,7 +4,7 @@ use crate as cubecl;
 use crate::prelude::*;
 use alloc::{string::ToString, vec, vec::Vec};
 use cubecl_common::device::Device;
-use cubecl_environment::future::block_on;
+use cubecl_common::future::block_on;
 use cubecl_runtime::{
     client::Client,
     runtime::Runtime,

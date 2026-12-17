@@ -8,13 +8,13 @@ use std::sync::Mutex;
 
 use cubecl_common::bytes::Bytes;
 use cubecl_common::device::{Device, DeviceId};
+use cubecl_common::stream::StreamId;
 use cubecl_core as cubecl;
 use cubecl_core::ir::TargetProperties;
 use cubecl_core::prelude::*;
 use cubecl_core::runtime_tests::{capture_status, graph_sharing};
 use cubecl_core::server::Handle;
 use cubecl_core::zspace::{Shape, Strides};
-use cubecl_environment::stream::StreamId;
 use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig};
 use cubecl_server::runtime::Runtime;
 
@@ -288,7 +288,7 @@ fn read_is_refused_while_recording() {
 #[test]
 fn sync_is_refused_while_recording() {
     assert_refused_while_recording_without_dooming(
-        |client, _| cubecl_environment::future::block_on(client.sync()).is_err(),
+        |client, _| cubecl_common::future::block_on(client.sync()).is_err(),
         "sync inside a capture window should be refused",
     );
 }

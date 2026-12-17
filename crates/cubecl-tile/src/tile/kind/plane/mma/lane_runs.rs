@@ -148,9 +148,8 @@ impl TryFrom<&TargetProperties> for LaneMap {
 /// while kernel planning reads it for every candidate.
 fn cached_lane_map(target: &TargetProperties) -> Result<LaneMap, &'static str> {
     const MAX_CACHED_TARGET_COUNT: usize = 64;
-    static CACHE: cubecl::environment::sync::RwLock<
-        Vec<(TargetProperties, Result<LaneMap, &'static str>)>,
-    > = cubecl::environment::sync::RwLock::new(Vec::new());
+    static CACHE: cubecl::sync::RwLock<Vec<(TargetProperties, Result<LaneMap, &'static str>)>> =
+        cubecl::sync::RwLock::new(Vec::new());
 
     if let Some((_, map)) = CACHE.read().iter().find(|(kept, _)| kept == target) {
         return *map;

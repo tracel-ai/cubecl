@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
+use cubecl_common::backtrace::BackTrace;
 use cubecl_core::server::{KernelArguments, KernelResource, LaunchError};
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::{PlironCompiler, PlironOptions};
 #[cfg(compilation_cache)]
 use cubecl_server::compiler::ArtifactStore;
@@ -170,12 +170,16 @@ impl CompilationTarget for CpuKernelCompiler {
                 shared_memories: entry.shared_memories.clone().into(),
             };
 
-            match cubecl_llvm::PlironEngine::from_object(
-                &entry.object,
-                &entry.entrypoint_name,
-                requirements,
-                entry.io.clone().unwrap_or_default(),
-            ) {
+            // SAFETY: the store holds only objects this compiler emitted for the entry's
+            // requirements and io, under a namespace that names the LLVM build and opt level.
+            match unsafe {
+                cubecl_llvm::PlironEngine::from_object(
+                    &entry.object,
+                    &entry.entrypoint_name,
+                    requirements,
+                    entry.io.clone().unwrap_or_default(),
+                )
+            } {
                 Ok(engine) => {
                     log::trace!("Using the compilation store for CPU kernel {:?}", id.kernel);
                     let compiled = CompiledKernel {

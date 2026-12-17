@@ -1,4 +1,4 @@
-use cubecl_environment::backtrace::BackTrace;
+use cubecl_common::backtrace::BackTrace;
 use cubecl_server::command::CopyLayout;
 use cubecl_server::server::{IoError, ServerError};
 use cubecl_server::storage::{
@@ -151,7 +151,7 @@ impl StorageAllocator for MetalStorage {
             .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| cubecl_core::server::IoError::Unknown {
                 description: format!("Failed to allocate Metal buffer of size {}", size),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
             })?;
 
         // The device may round the length up; that is what it holds.
@@ -230,8 +230,8 @@ mod tests {
     use super::MetalStorage;
     use crate::MetalRuntime;
     use crate::device::default_device;
+    use cubecl_common::backtrace::BackTrace;
     use cubecl_common::bytes::Bytes;
-    use cubecl_environment::backtrace::BackTrace;
     use cubecl_server::runtime::Runtime;
     use cubecl_server::server::{IoError, ServerError};
     use cubecl_server::storage::{
