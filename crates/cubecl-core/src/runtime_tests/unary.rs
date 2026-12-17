@@ -1479,6 +1479,86 @@ pub fn test_non_finite_constants<
     }
 }
 
+#[cube(launch_unchecked)]
+fn asinh_kernel<F: Float, N: Size>(input: &[Vector<F, N>], output: &mut [Vector<F, N>]) {
+    if ABSOLUTE_POS < input.len() {
+        output[ABSOLUTE_POS] = input[ABSOLUTE_POS].asinh();
+    }
+}
+
+/// `asinh` stays within a few ulp over the whole range of `F`, including where
+/// `x + sqrt(x² + 1)` cancels (large negative `x`) and where `x²` overflows.
+pub fn test_asinh_full_range<R: Runtime, F: Float + num_traits::Float + CubeElement + Display>(
+    client: Client,
+) {
+    let candidates: [f64; 28] = [
+        -1e300, -1e200, -1e30, -1e20, -1e9, -1e8, -1e5, -1e4, -4096.0, -3000.0, -100.0, -1.0,
+        -1e-3, -1e-6, -1e-9, -0.0, 0.0, 1e-200, 1e-9, 1e-6, 1e-3, 0.5, 1e4, 1e20, 1e30, 3.0e38,
+        -3.0e38, 1e300,
+    ];
+    let mut input: alloc::vec::Vec<F> = candidates
+        .iter()
+        .map(|&x| F::from(x).unwrap())
+        .filter(|x| num_traits::Float::is_finite(*x))
+        .collect();
+    while !input.len().is_multiple_of(4) {
+        input.push(F::zero());
+    }
+    let expected: alloc::vec::Vec<F> = input
+        .iter()
+        .map(|x| F::from(x.to_f64().unwrap().asinh()).unwrap())
+        .collect();
+    let tolerance = <F as num_traits::Float>::epsilon() * F::from(4.0).unwrap();
+
+    for vector_size in [1usize, 4] {
+        let len = input.len();
+        let output = client.empty(len * core::mem::size_of::<F>());
+        unsafe {
+            asinh_kernel::launch_unchecked::<F>(
+                &client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d((len / vector_size) as u32),
+                vector_size,
+                BufferArg::from_raw_parts(client.create_from_slice(F::as_bytes(&input)), len),
+                BufferArg::from_raw_parts(output.clone(), len),
+            )
+        };
+        let actual = client.read_one_unchecked(output);
+        let actual = F::from_bytes(&actual);
+
+        for ((x, a), e) in input.iter().zip(actual).zip(&expected) {
+            let close = if *e == F::zero() {
+                *a == F::zero() && a.is_sign_negative() == e.is_sign_negative()
+            } else {
+                num_traits::Float::abs((*a - *e) / *e) <= tolerance
+            };
+            assert!(
+                close,
+                "asinh({x}) = {a}, expected {e} (vector size {vector_size})"
+            );
+        }
+    }
+}
+
+/// Generates [`test_asinh_full_range`] for each float type. Only for runtimes whose `asinh` is
+/// the `cubecl-llvm` polyfill: drivers' `asinh` (Mesa's, Intel's) computes `x²` directly.
+#[macro_export]
+macro_rules! testgen_asinh_full_range {
+    ([$($float:ident),*]) => {
+        ::paste::paste! {
+            $(
+                #[$crate::runtime_tests::test_log::test]
+                fn [<test_asinh_full_range_ $float>]() {
+                    let client = TestRuntime::client(&Default::default());
+                    cubecl_core::runtime_tests::unary::test_asinh_full_range::<TestRuntime, $float>(
+                        client,
+                    );
+                }
+            )*
+        }
+    };
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_unary {

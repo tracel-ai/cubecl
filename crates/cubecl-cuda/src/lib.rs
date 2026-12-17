@@ -79,6 +79,8 @@ mod tests {
     cubecl_core::testgen_host_atomic_memory!();
     // The launch counts shared memory as the allocator lays it out, freed bytes reused.
     cubecl_core::testgen_shared_freed_in_a_loop!();
+    // `asinh` is the LLVM backend's polyfill here (with `cpp`, it is CUDA's own).
+    cubecl_core::testgen_asinh_full_range!([f16, bf16, f32, f64]);
 
     cubecl_core::testgen_launch_dynamic_count!();
     cubecl_std::testgen!();
