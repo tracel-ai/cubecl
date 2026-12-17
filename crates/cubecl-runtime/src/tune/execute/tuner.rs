@@ -69,9 +69,19 @@ impl<K: AutotuneKey> Tuner<K> {
         self.tracker.lock().decided(key)
     }
 
-    /// Keep `winner_index` as the in-memory tune of `key`, without writing to the persistent store.
-    pub fn track_tune(&self, key: K, winner_index: usize) {
-        self.tracker.lock().track_tune(key, winner_index);
+    /// Keep `winner_index` as the in-memory tune of `key` when `key` is still untracked, without
+    /// writing to the persistent store.
+    ///
+    /// # Assumptions
+    ///
+    /// - `winner_index` is a valid index into the candidate list.
+    pub fn track_tune(&self, key: K, winner_index: usize, #[cfg(persistence)] generation: u32) {
+        self.tracker.lock().track_unmeasured_tune(
+            key,
+            winner_index,
+            #[cfg(persistence)]
+            generation,
+        );
     }
 
     /// Answer `key` on `client`'s device: from memory, from the store when memory holds no
@@ -161,14 +171,15 @@ impl<K: AutotuneKey> Tuner<K> {
         if let hit @ TuneAnswer::Hit { .. } = self.track_stored(&mut tracker, key, tunables) {
             return Err(hit);
         }
+        // With races disabled, leave the caller to elect a winner directly on the call's inputs
+        // without running a compile pass, marking pending, holding the device, or flushing
+        // deferred compilation.
+        if CubeClRuntimeConfig::get().autotune.disable_races {
+            return Err(TuneAnswer::Miss);
+        }
         // Tracked compiled once its candidates queued, by the compile pass.
         if compiling {
             return Ok(None);
-        }
-        // With races disabled, leave the caller to elect a winner directly on the call's inputs
-        // without marking pending, holding the device, or flushing deferred compilation.
-        if CubeClRuntimeConfig::get().autotune.disable_races {
-            return Err(TuneAnswer::Miss);
         }
         let gathered = tracker.track_pending(key.clone());
         // Made last under the lock: no gap follows the mark, and the unmarker, whose drop takes

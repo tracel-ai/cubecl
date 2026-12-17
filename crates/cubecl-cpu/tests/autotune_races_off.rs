@@ -1,7 +1,9 @@
 //! Alone in its binary: the configuration is loaded once per process.
 
 use cubecl_cpu::CpuRuntime;
-use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig, autotune::AutotuneConfig};
+use cubecl_server::config::{
+    CubeClRuntimeConfig, RuntimeConfig, autotune::AutotuneConfig, throughput::ThroughputConfig,
+};
 use cubecl_server::runtime::Runtime;
 use cubecl_server::throughput::{ThroughputKey, ThroughputMode, ThroughputValue};
 use cubecl_server::tune::{Bounds, LocalTuner, Tunable, TunableSet, TuneGroup};
@@ -16,6 +18,10 @@ fn init_races_off_config() {
             autotune: AutotuneConfig {
                 disable_cache: true,
                 disable_races: true,
+                ..Default::default()
+            },
+            throughput: ThroughputConfig {
+                disable_cache: true,
                 ..Default::default()
             },
             ..Default::default()

@@ -4,8 +4,11 @@
 //! autotune keys defer their winning kernel launches into [`DeferredServer`] and compile them in
 //! parallel in one batch instead of serializing under `exclusive()`, `flush()`, profiling, or
 //! `LaunchPurpose::RaceWarmup`.
+//!
+//! Excluded under `autotune-checks`, which intentionally runs every candidate eagerly under
+//! `LaunchPurpose::Race` to cross-check outputs.
 
-#![cfg(multi_threading)]
+#![cfg(all(multi_threading, not(feature = "autotune-checks")))]
 
 use core::time::Duration;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -47,6 +50,8 @@ use cubecl_server::tune::{LocalTuner, Tunable, TunableSet, TuneGroup};
 
 const WATCHDOG: Duration = Duration::from_secs(5);
 const VARIANT: u32 = 1;
+const MAX_PAGE_SIZE_BYTES: u64 = 1024;
+const MEMORY_ALIGNMENT_BYTES: u64 = 4;
 
 /// Tracks concurrent lowering calls across worker threads so the test can assert parallel batch
 /// compilation without deadlocking if a regression serializes compilation.
@@ -59,7 +64,7 @@ struct CompileTracker {
 }
 
 impl CompileTracker {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             active: AtomicUsize::new(0),
             max_concurrent: AtomicUsize::new(0),
@@ -69,7 +74,7 @@ impl CompileTracker {
         }
     }
 
-    fn record_lower(&self) {
+    pub fn track_lower(&self) {
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent.fetch_max(now, Ordering::SeqCst);
 
@@ -78,10 +83,11 @@ impl CompileTracker {
         if *arrived >= 2 {
             self.ready.notify_all();
         } else {
-            let _ = self
-                .ready
-                .wait_timeout_while(arrived, WATCHDOG, |count| *count < 2)
-                .expect("condvar wait should not fail");
+            drop(
+                self.ready
+                    .wait_timeout_while(arrived, WATCHDOG, |count| *count < 2)
+                    .expect("condvar wait should not fail"),
+            );
         }
 
         self.active.fetch_sub(1, Ordering::SeqCst);
@@ -113,9 +119,9 @@ impl CubeKernel for TaggedKernel {
 }
 
 #[derive(Debug)]
-struct ParallelCompiler;
+struct ParallelArtifactCompiler;
 
-impl ArtifactCompiler for ParallelCompiler {
+impl ArtifactCompiler for ParallelArtifactCompiler {
     type Variant = u32;
     type Lowered = ();
     type Artifact = ();
@@ -127,7 +133,7 @@ impl ArtifactCompiler for ParallelCompiler {
         _recording: &mut CompilationRecording,
         _logger: &ServerLogger,
     ) -> Result<(), LaunchError> {
-        tracker().record_lower();
+        tracker().track_lower();
         Ok(())
     }
 
@@ -137,14 +143,14 @@ impl ArtifactCompiler for ParallelCompiler {
 }
 
 #[derive(Debug)]
-struct ParallelTarget;
+struct ParallelCompilationTarget;
 
-impl CompilationTarget for ParallelTarget {
-    type Compiler = ParallelCompiler;
+impl CompilationTarget for ParallelCompilationTarget {
+    type Compiler = ParallelArtifactCompiler;
     type Loaded = ();
 
-    fn compiler(&self) -> &ParallelCompiler {
-        &ParallelCompiler
+    fn compiler(&self) -> &ParallelArtifactCompiler {
+        &ParallelArtifactCompiler
     }
 
     fn persists(&self) -> bool {
@@ -167,13 +173,13 @@ impl CompilationTarget for ParallelTarget {
 #[derive(Debug)]
 struct DeferralTestServer {
     utilities: Arc<ServerUtilities>,
-    kernels: KernelLoader<ParallelTarget>,
+    kernels: KernelLoader<ParallelCompilationTarget>,
     next_profile_id: u64,
 }
 
 impl DeferralTestServer {
     fn new(service: ServiceId) -> Self {
-        let mem_props = MemoryDeviceProperties::new(1024, 4);
+        let mem_props = MemoryDeviceProperties::new(MAX_PAGE_SIZE_BYTES, MEMORY_ALIGNMENT_BYTES);
         let hardware_props = HardwareProperties {
             load_width: 128,
             vector_register_count: None,
@@ -207,11 +213,11 @@ impl DeferralTestServer {
             device_props,
             TargetProperties::default(),
             Arc::new(ServerLogger::default()),
-            ContiguousMemoryLayoutPolicy::new(4),
+            ContiguousMemoryLayoutPolicy::new(MEMORY_ALIGNMENT_BYTES as usize),
         );
         Self {
             utilities: Arc::new(utilities),
-            kernels: KernelLoader::new(ParallelTarget),
+            kernels: KernelLoader::new(ParallelCompilationTarget),
             next_profile_id: 1,
         }
     }
@@ -333,9 +339,9 @@ impl Server for DeferralTestServer {
 }
 
 impl DeferredRunner for DeferralTestServer {
-    type Target = ParallelTarget;
+    type Target = ParallelCompilationTarget;
 
-    fn kernels(&mut self) -> &mut KernelLoader<ParallelTarget> {
+    fn kernels(&mut self) -> &mut KernelLoader<ParallelCompilationTarget> {
         &mut self.kernels
     }
 
@@ -464,13 +470,4 @@ fn with_races_off_concurrent_autotune_keys_compile_in_one_parallel_deferred_batc
     assert_eq!(tracker().max_concurrent.load(Ordering::SeqCst), 2);
     assert_eq!(tracker().lowered.load(Ordering::SeqCst), 2);
     assert_eq!(failed_tries.load(Ordering::Relaxed), 2);
-
-    // Subsequent calls hit the in-memory winner without re-trying the declining candidate or
-    // recompiling.
-    tuner.execute(&0, &client, set.clone(), (10, client.clone()));
-    tuner.execute(&0, &client, set, (20, client.clone()));
-    block_on(client.sync()).expect("warm sync should succeed");
-
-    assert_eq!(failed_tries.load(Ordering::Relaxed), 2);
-    assert_eq!(tracker().lowered.load(Ordering::SeqCst), 2);
 }

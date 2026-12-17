@@ -13,7 +13,7 @@ pub struct CachedThroughput<K = ThroughputKey> {
 
 impl CachedThroughput {
     /// Whether live throughput probes are disabled by configuration or suppressed on the calling
-    /// thread.
+    /// thread (process-wide without `std`).
     pub fn probes_disabled() -> bool {
         ProbeSuppression::probes_disabled()
     }
@@ -39,17 +39,21 @@ impl<K: ThroughputCacheKey + Copy> CachedThroughput<K> {
     /// # Errors
     ///
     /// Whatever `probe` reports, or [`Disabled`](ThroughputError::Disabled) where live probes are
-    /// disabled and the cache holds nothing for `key`. Only a measurement is cached.
+    /// disabled by configuration or suppressed on the calling thread and the cache holds nothing
+    /// for `key`. Only a measurement is cached.
     pub fn measure(
         &mut self,
         key: K,
         probe: impl FnOnce() -> Result<ThroughputValue, ThroughputError>,
     ) -> Result<ThroughputValue, ThroughputError> {
-        let probes_off = CachedThroughput::probes_disabled();
-        measure_into(&self.cache, key, || match probes_off {
-            true => Err(ThroughputError::Disabled),
-            false => probe(),
-        })
+        measure_into(
+            &self.cache,
+            key,
+            || match CachedThroughput::probes_disabled() {
+                true => Err(ThroughputError::Disabled),
+                false => probe(),
+            },
+        )
     }
 }
 
@@ -112,6 +116,7 @@ mod tests {
         assert_eq!(probes.get(), 2);
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn a_suppressed_probe_returns_disabled_without_running() {
         let mut throughputs = CachedThroughput::new(Arc::new(cache()));
@@ -127,6 +132,7 @@ mod tests {
         assert!(!probed.get());
     }
 
+    #[cfg(feature = "std")]
     #[test]
     fn a_cached_value_is_returned_while_probes_are_suppressed() {
         let mut throughputs = CachedThroughput::new(Arc::new(cache()));
