@@ -23,12 +23,15 @@ use pliron::{
 };
 
 use crate::{
-    cuda::{cuda_op_with_out, ptx::InlinePtxOp, ty::*},
+    cuda::{cuda_op_with_out, ptx::InlinePtxOp},
     ptx_block,
     shared::{
         CompilationOptions, CppValue,
         lowering::LowerOp,
-        ty::{TypeExt, TypeExtCPP, TypedExtCPP},
+        ty::{
+            BFloat16x2Type, Float6E2M3x2Type, Float6E3M2x2Type, Float8E4M3x2Type, Float8E5M2x2Type,
+            Float8E8M0x2Type, Float16x2Type, TypeExt, TypeExtCPP, TypedExtCPP,
+        },
     },
     target::Cuda,
 };

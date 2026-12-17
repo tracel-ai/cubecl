@@ -18,7 +18,10 @@ impl LowerOp for MemCopyAsyncOp {
         let nvptx = match ctx.target() {
             #[cfg(feature = "nvptx")]
             LlvmTarget::Nvptx => true,
-            _ => false,
+            #[cfg(feature = "cpu")]
+            LlvmTarget::Cpu => false,
+            #[cfg(feature = "amdgpu")]
+            LlvmTarget::AmdGpu => false,
         };
         nvptx && self.cooperative(ctx).0
     }

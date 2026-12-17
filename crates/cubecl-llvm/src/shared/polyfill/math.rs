@@ -40,7 +40,7 @@ impl LowerOp for Dp4aOp {
 #[op_interface_impl]
 impl LowerOp for BytePermuteOp {
     fn should_lower(&self, ctx: &Context) -> bool {
-        ctx.target() == LlvmTarget::Cpu
+        !ctx.target().is_gpu()
     }
 
     fn lower(&self, scope: &Scope) -> Vec<Value> {
@@ -74,9 +74,7 @@ macro_rules! lower_unary_math_arith {
 /// the same device-library call or hardware instruction a scalar does, faster than the
 /// polynomial and with the scalar's result.
 fn is_cpu_narrow_float_line(input: Value, ctx: &Context) -> bool {
-    ctx.target() == LlvmTarget::Cpu
-        && input.vector_size(ctx) > 1
-        && !input.scalar_ty(ctx).is_float64(ctx)
+    !ctx.target().is_gpu() && input.vector_size(ctx) > 1 && !input.scalar_ty(ctx).is_float64(ctx)
 }
 
 lower_unary_math_arith!(ExpOp => exp, is_cpu_narrow_float_line);

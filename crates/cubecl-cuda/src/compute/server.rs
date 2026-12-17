@@ -781,12 +781,7 @@ impl CudaComputeServer {
         // leaves the outputs carrying why.
         bindings.check_arguments()?;
         let address_type = kernel_id.address_type();
-        let info_by_value = self
-            .ctx
-            .compilation_options()
-            .cpp
-            .supports_features
-            .info_by_value;
+        let info_by_value = self.ctx.compilation_options().info_by_value;
         for peer in bindings.peers() {
             self.enable_peer(peer.binding().service.device)?;
         }
@@ -841,7 +836,9 @@ impl CudaComputeServer {
                     tensor_maps.push(tensor_map);
                 }
                 KernelResource::Peer(peer) => {
-                    let slot = peer_slots.next().expect("one slot per peer binding");
+                    let slot = peer_slots
+                        .next()
+                        .expect("each peer binding should have a slot");
                     resources.push(std::ptr::from_ref(slot) as *mut c_void);
                     peers.push(peer);
                 }

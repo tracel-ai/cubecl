@@ -140,6 +140,7 @@ fn lowering(ctx: &Context) -> Option<Box<dyn PlaneLowering>> {
         LlvmTarget::AmdGpu => Some(Box::new(crate::amdgpu::plane::AmdGpuPlane)),
         #[cfg(feature = "nvptx")]
         LlvmTarget::Nvptx => Some(Box::new(crate::nvptx::plane::NvptxPlane)),
+        #[cfg(feature = "cpu")]
         LlvmTarget::Cpu => None,
     }
 }

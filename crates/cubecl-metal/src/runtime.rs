@@ -37,8 +37,18 @@ impl DeviceService for MetalComputeServer {
         // Metal states no total, only the working set it recommends a device
         // stay under before it starts paging, around two thirds of unified
         // memory on Apple silicon. That is the budget `max_memory` asks for.
-        let mem_props = MemoryDeviceProperties::new((*metal_device).maxBufferLength() as u64, 256)
-            .with_max_memory((*metal_device).recommendedMaxWorkingSetSize());
+        // Apple silicon GPUs (`Apple7` and later) require only 4-byte buffer
+        // offset alignment, so 32 bytes covers the widest vectorized loads
+        // (`vec4<f64>`) while letting narrow tensor slices stay zero-copy;
+        // older Metal families keep the 256-byte constant-buffer alignment.
+        let alignment = if metal_device.supportsFamily(MTLGPUFamily::Apple7) {
+            32
+        } else {
+            256
+        };
+        let mem_props =
+            MemoryDeviceProperties::new((*metal_device).maxBufferLength() as u64, alignment)
+                .with_max_memory((*metal_device).recommendedMaxWorkingSetSize());
 
         let hardware_props = HardwareProperties {
             load_width: 128,

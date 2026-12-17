@@ -46,7 +46,6 @@ std = [
     "ciborium/std",
     "dep:futures-lite",
     "dep:parking_lot",
-    "dep:backtrace",
     # `CacheConfig` resolves a cache root whenever there is a file system,
     # independently of which persistence backend is compiled in.
     "dep:etcetera",
@@ -83,7 +82,6 @@ futures-lite = { workspace = true, features = [
     "std",
 ], default-features = false, optional = true }
 
-backtrace = { workspace = true, optional = true, features = ["std"] }
 parking_lot = { workspace = true, optional = true }
 
 [target.'cfg(target_has_atomic = "ptr")'.dependencies]
@@ -164,6 +162,7 @@ embassy-time = { workspace = true }
 cfg_aliases = { workspace = true }
 
 [dev-dependencies]
+backtrace = { workspace = true, features = ["std"] }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }

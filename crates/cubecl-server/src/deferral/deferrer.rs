@@ -54,7 +54,7 @@ struct PendingLaunch<V> {
     pub stream: StreamId,
 }
 
-/// A read or a sync waiting for launches to resolve, and where its answer goes.
+/// A read, sync, or async check waiting for launches to resolve, and where its answer goes.
 #[derive(Debug)]
 struct ParkedWaiter {
     /// How many launches arrived before this waiter parked.
@@ -78,10 +78,15 @@ enum ParkedWait {
         handles: Vec<BufferBinding>,
         answer: AnswerSender<()>,
     },
+    /// An async check of `handles`, with no device barrier.
+    Check {
+        handles: Vec<BufferBinding>,
+        answer: AnswerSender<()>,
+    },
 }
 
-/// Keeps launches waiting for their kernels, and reads and syncs parked behind them, in arrival
-/// order, and coordinates parallel batch compilation across streams.
+/// Keeps launches waiting for their kernels, and reads, syncs, and async checks parked behind
+/// them, in arrival order, and coordinates parallel batch compilation across streams.
 ///
 /// # Assumptions
 ///
@@ -245,6 +250,23 @@ impl<S: DeferredRunner> LaunchDeferrer<S> {
                 ParkedWait::Sync { handles, answer }
             },
         )
+    }
+
+    /// Runs a check immediately when no launch waits, otherwise parks it behind pending launches.
+    #[inline]
+    pub fn check_async(
+        &mut self,
+        inner: &mut S,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> Result<Option<DynFut<Result<(), ServerError>>>, ServerError> {
+        if self.launches.is_empty() {
+            return inner.check_async(handles, stream_id);
+        }
+        Ok(Some(self.park_for(inner, stream_id, |bound, answer| {
+            record_bound(bound, handles.iter());
+            ParkedWait::Check { handles, answer }
+        })))
     }
 
     /// Compiles every waiting launch's kernel in one batch and runs all waiting launches and
@@ -668,18 +690,20 @@ impl WaiterAnswerer<'_> {
             .waiters
             .pop_front_if(|waiter| waiter.prior_launch_count <= ran)
         {
-            Self::settle(waiter, &mut *inner, S::read, S::sync);
+            Self::settle(waiter, &mut *inner, S::read, S::sync, Self::check_now);
         }
     }
 }
 
 impl WaiterAnswerer<'_> {
-    /// Settles `waiter` by producing its read or sync answer only if the caller still awaits it.
+    /// Settles `waiter` by producing its read, sync, or check answer only if the caller still
+    /// awaits it.
     fn settle<C>(
         waiter: ParkedWaiter,
         ctx: C,
         read: impl FnOnce(C, Vec<CopyDescriptor>, StreamId) -> DynFut<Result<Vec<Bytes>, ServerError>>,
         sync: impl FnOnce(C, Vec<BufferBinding>, StreamId) -> DynFut<Result<(), ServerError>>,
+        check: impl FnOnce(C, Vec<BufferBinding>, StreamId) -> DynFut<Result<(), ServerError>>,
     ) {
         let stream = waiter.stream;
         match waiter.wait {
@@ -690,6 +714,22 @@ impl WaiterAnswerer<'_> {
             ParkedWait::Sync { handles, answer } => {
                 reply_if_open(answer, || sync(ctx, handles, stream))
             }
+            ParkedWait::Check { handles, answer } => {
+                reply_if_open(answer, || check(ctx, handles, stream))
+            }
+        }
+    }
+
+    /// Runs `inner`'s async check and wraps an immediate outcome into a ready future.
+    fn check_now<S: DeferredRunner>(
+        inner: &mut S,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> DynFut<Result<(), ServerError>> {
+        match inner.check_async(handles, stream_id) {
+            Ok(Some(pending)) => pending,
+            Ok(None) => Box::pin(core::future::ready(Ok(()))),
+            Err(err) => Box::pin(core::future::ready(Err(err))),
         }
     }
 }
@@ -697,7 +737,7 @@ impl WaiterAnswerer<'_> {
 impl Drop for WaiterAnswerer<'_> {
     fn drop(&mut self) {
         for waiter in self.waiters.drain(..) {
-            Self::settle(waiter, self.backend, fail_waiter, fail_waiter);
+            Self::settle(waiter, self.backend, fail_waiter, fail_waiter, fail_waiter);
         }
     }
 }
@@ -1625,5 +1665,144 @@ mod tests {
 
         assert_eq!(server.compile_queued_count, compiles_before);
         assert!(server.events.is_empty());
+    }
+
+    #[test]
+    fn check_async_runs_immediately_when_backlog_empty() {
+        let (mut deferrer, mut server, _) = fake_env();
+        let buffer = handle();
+
+        let pending = deferrer
+            .check_async(&mut server, vec![buffer.to_binding()], stream(1))
+            .expect("check on empty backlog should succeed");
+
+        assert!(pending.is_none());
+        assert_eq!(server.events, [Event::Check(stream(1))]);
+    }
+
+    #[test]
+    fn a_parked_check_binds_its_handles() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let first = handle();
+        let second = handle();
+        let _check = as_work(|| {
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            deferrer.expected.insert(stream(2));
+            deferrer
+                .check_async(
+                    &mut server,
+                    vec![first.to_binding(), second.to_binding()],
+                    stream(1),
+                )
+                .expect("parking check should succeed")
+        });
+
+        assert!(deferrer.binds(&first.to_binding()));
+        assert!(deferrer.binds(&second.to_binding()));
+    }
+
+    #[test]
+    fn dropped_parked_check_skips_device_check_on_resolve() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        as_work(|| {
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            deferrer.expected.insert(stream(2));
+            let dropped_check = deferrer
+                .check_async(&mut server, Vec::new(), stream(1))
+                .expect("parking check should succeed");
+            drop(dropped_check);
+        });
+
+        deferrer.resolve_pending(&mut server);
+
+        assert_eq!(server.events, [work_launch(1)]);
+    }
+
+    #[test]
+    fn parked_check_surfaces_deferred_compilation_failure() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let output = handle();
+        let checked = as_work(|| {
+            run_launch(
+                &mut deferrer,
+                &mut server,
+                &utilities,
+                failing_kernel(),
+                CubeCount::Static(1, 1, 1),
+                bindings_of(&[&output]),
+                stream(1),
+                LaunchMode::Execute,
+            );
+            deferrer.expected.insert(stream(2));
+            deferrer
+                .check_async(&mut server, vec![output.to_binding()], stream(1))
+                .expect("parking check should not fail before resolution")
+                .expect("check should park while stream 2 is expected")
+        });
+        assert!(server.events.is_empty());
+
+        deferrer.resolve_pending(&mut server);
+
+        assert_eq!(
+            server.events,
+            [
+                Event::Failed(vec![output.to_binding().memory.id()]),
+                Event::Check(stream(1)),
+            ]
+        );
+        block_on(checked).expect_err("parked check should report the failed launch on its output");
+    }
+
+    #[test]
+    fn parked_check_between_launches_batches_and_answers_in_order() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let (check_s1, check_s2) = as_work(|| {
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            deferrer.expected.insert(stream(2));
+            let check_s1 = deferrer
+                .check_async(&mut server, Vec::new(), stream(1))
+                .expect("parking check should succeed")
+                .expect("stream 1 check should park");
+            assert!(server.events.is_empty());
+
+            issue(&mut deferrer, &mut server, &utilities, 2, stream(2));
+            let check_s2 = deferrer
+                .check_async(&mut server, Vec::new(), stream(2))
+                .expect("check resolving batch should succeed")
+                .expect("stream 2 check should return parked future");
+            (check_s1, check_s2)
+        });
+
+        assert_eq!(server.compile_queued_count, 1);
+        assert_eq!(
+            server.events,
+            [
+                work_launch(1),
+                Event::Check(stream(1)),
+                work_launch(2),
+                Event::Check(stream(2)),
+            ]
+        );
+        block_on(check_s1).expect("stream 1 parked check should succeed");
+        block_on(check_s2).expect("stream 2 parked check should succeed");
+    }
+
+    #[test]
+    fn a_panicking_launch_fails_a_parked_check_after_it() {
+        let (mut deferrer, mut server, utilities) = fake_env();
+        let after = as_work(|| {
+            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
+            deferrer.expected.insert(stream(2));
+            deferrer
+                .check_async(&mut server, Vec::new(), stream(1))
+                .expect("parking check should succeed")
+                .expect("check should park")
+        });
+        server.panicking = Some(1);
+
+        let resolved = catch_unwind(AssertUnwindSafe(|| deferrer.resolve_pending(&mut server)));
+
+        assert!(resolved.is_err(), "launch 1 should panic");
+        block_on(after).expect_err("the check parked after the panic should answer an error");
     }
 }

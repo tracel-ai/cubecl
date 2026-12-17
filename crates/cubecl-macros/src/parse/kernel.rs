@@ -2,7 +2,7 @@ use crate::{
     expression::{Block, Expression},
     parse::signature::KernelSignature,
     paths::{frontend_type, prelude_type},
-    scope::Context,
+    scope::{Context, DebugCapture},
     statement::{DefineKind, Statement},
 };
 use core::hash::Hash;
@@ -69,10 +69,19 @@ impl KernelArgs {
         self.launch.is_present() || self.launch_unchecked.is_present()
     }
 
-    /// Whether the expansion records source locations. The kernel settings decide at run time
-    /// whether they are kept.
-    pub fn captures_locations(&self) -> bool {
-        self.debug_symbols.is_present() || !self.no_debug_symbols.is_present()
+    /// Whether and when the expansion records source locations and variable names.
+    ///
+    /// [`DebugCapture::Profile`] follows `cubecl-core`'s `DEBUG` profile flag, so plain `#[cube]`
+    /// helpers omit debug hooks when `cubecl-core` is built with `debug = false`, even when called
+    /// from a `#[cube(debug_symbols)]` kernel, unless `CUBECL_DEBUG=1` is set.
+    pub fn debug_capture(&self) -> DebugCapture {
+        if self.forces_full_debug_info() {
+            return DebugCapture::Always;
+        }
+        if self.no_debug_symbols.is_present() {
+            return DebugCapture::None;
+        }
+        DebugCapture::Profile
     }
 
     /// Whether the kernel asks for full debug data, whatever the cargo profile.
@@ -374,7 +383,7 @@ impl KernelFn {
         full_name: String,
         args: &KernelArgs,
     ) -> syn::Result<Self> {
-        let debug_symbols = args.captures_locations();
+        let debug_capture = args.debug_capture();
 
         let span = Span::call_site();
         let sig = KernelSignature::from_signature(sig, args)?;
@@ -382,7 +391,7 @@ impl KernelFn {
         let analysis =
             GenericAnalysis::from_generics(&sig.generics, args.explicit_define.is_present());
 
-        let mut context = Context::new(sig.returns.ty(), debug_symbols, false);
+        let mut context = Context::new(sig.returns.ty(), debug_capture, false);
         context.extend(sig.parameters.clone());
 
         Desugar.visit_block_mut(&mut block);
@@ -751,5 +760,34 @@ mod tests {
         for _ in 0..16 {
             assert_eq!(expand(), first);
         }
+    }
+
+    #[test]
+    fn debug_symbols_forces_always_capture() {
+        let args: KernelArgs = from_tokens(quote![debug_symbols]).unwrap();
+        assert_eq!(args.debug_capture(), DebugCapture::Always);
+    }
+
+    #[test]
+    fn debug_symbols_takes_precedence_over_no_debug_symbols() {
+        let args: KernelArgs = from_tokens(quote![debug_symbols, no_debug_symbols]).unwrap();
+        assert_eq!(args.debug_capture(), DebugCapture::Always);
+    }
+
+    #[test]
+    fn no_debug_symbols_disables_debug_capture() {
+        let args: KernelArgs = from_tokens(quote![no_debug_symbols]).unwrap();
+        assert_eq!(args.debug_capture(), DebugCapture::None);
+    }
+
+    #[test]
+    fn plain_kernel_args_follow_profile_debug_capture() {
+        let args: KernelArgs = from_tokens(quote![]).unwrap();
+        let expected = if cfg!(debug_symbols) {
+            DebugCapture::Always
+        } else {
+            DebugCapture::Profile
+        };
+        assert_eq!(args.debug_capture(), expected);
     }
 }

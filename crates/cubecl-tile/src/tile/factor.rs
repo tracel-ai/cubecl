@@ -414,7 +414,9 @@ impl FactorExpand {
                 storage: StageStorage::STRIDED,
                 width: None,
                 contracted: None,
-                decoded: spec.request.decoded,
+                // The declared element is for operand values. Fragment loads need the
+                // original format of the block scales staged beside them.
+                decoded: None,
             },
             ..spec.clone()
         };

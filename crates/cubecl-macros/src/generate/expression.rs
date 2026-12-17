@@ -9,8 +9,8 @@ use crate::{
     expression::{Block, Expression, MatchArm},
     operator::Operator,
     parse::kernel::is_closure_ty,
-    paths::{frontend_path, frontend_type, prelude_path, prelude_type},
-    scope::{ClosureScope, Context},
+    paths::{core_type, frontend_path, frontend_type, prelude_path, prelude_type},
+    scope::{ClosureScope, Context, DebugCapture},
 };
 
 macro_rules! error {
@@ -78,7 +78,11 @@ impl Expression {
                 context.debug_pos = None;
                 let right = into_expand(right.to_tokens(context));
                 operands.unknown_after = true;
-                let left = then_position(left, operands.position(context, *span));
+                let left = then_position(
+                    left,
+                    operands.position(context, *span),
+                    context.debug_capture,
+                );
                 let (then_block, else_block) = match op {
                     // `a || b`  =>  if a { true } else { b }
                     Operator::Or => (quote![#native::from_lit(scope, true)], right),
@@ -107,7 +111,11 @@ impl Expression {
                 let left = operands.track(context, |context| left.to_tokens(context));
                 let right =
                     operands.track(context, |context| into_expand(right.to_tokens(context)));
-                let right = then_position(right, operands.position(context, *span));
+                let right = then_position(
+                    right,
+                    operands.position(context, *span),
+                    context.debug_capture,
+                );
                 // The value first: it may read the target, which the call borrows mutably.
                 quote! {{
                     let _value = #right;
@@ -126,7 +134,11 @@ impl Expression {
                 let left = operands.track(context, |context| into_expand(left.to_tokens(context)));
                 let right =
                     operands.track(context, |context| into_expand(right.to_tokens(context)));
-                let right = then_position(right, operands.position(context, *span));
+                let right = then_position(
+                    right,
+                    operands.position(context, *span),
+                    context.debug_capture,
+                );
                 let rhs = match operator.is_cmp() {
                     true => quote![&#right],
                     false => quote![#right],
@@ -162,8 +174,13 @@ impl Expression {
                 let mut operands = Operands::new(context);
                 let input = operands.track(context, |context| input.to_tokens(context));
                 let op = format_ident!("__expand_{}_method", operator.op_name());
-                let args =
-                    args_with_position(&[], Vec::new(), operands.position(context, *span), false);
+                let args = args_with_position(
+                    &[],
+                    Vec::new(),
+                    operands.position(context, *span),
+                    false,
+                    context.debug_capture,
+                );
                 quote! {
                     #input.#op(#args)
                 }
@@ -217,7 +234,11 @@ impl Expression {
                 let expr = operands.track(context, |context| expr.to_tokens(context));
                 let index =
                     operands.track(context, |context| into_expand(index.to_tokens(context)));
-                let index = then_position(index, operands.position(context, *span));
+                let index = then_position(
+                    index,
+                    operands.position(context, *span),
+                    context.debug_capture,
+                );
                 quote! {
                     #expr.__expand_index_owned_method(scope, #index)
                 }
@@ -227,7 +248,11 @@ impl Expression {
                 let expr = operands.track(context, |context| expr.to_tokens(context));
                 let index =
                     operands.track(context, |context| into_expand(index.to_tokens(context)));
-                let index = then_position(index, operands.position(context, *span));
+                let index = then_position(
+                    index,
+                    operands.position(context, *span),
+                    context.debug_capture,
+                );
                 quote! {
                     #expr.__expand_index_method(scope, #index)
                 }
@@ -237,7 +262,11 @@ impl Expression {
                 let expr = operands.track(context, |context| expr.to_tokens(context));
                 let index =
                     operands.track(context, |context| into_expand(index.to_tokens(context)));
-                let index = then_position(index, operands.position(context, *span));
+                let index = then_position(
+                    index,
+                    operands.position(context, *span),
+                    context.debug_capture,
+                );
                 quote! {
                     #expr.__expand_index_mut_method(scope, #index)
                 }
@@ -254,8 +283,13 @@ impl Expression {
                     .expect("the match guard should have found a closure parameter");
                 let mut operands = Operands::new(context);
                 let arg_tokens = operands.track_args(context, args);
-                let args =
-                    args_with_position(args, arg_tokens, operands.position(context, *span), false);
+                let args = args_with_position(
+                    args,
+                    arg_tokens,
+                    operands.position(context, *span),
+                    false,
+                    context.debug_capture,
+                );
                 quote_spanned! {*span=>#name(#args)}
             }
             Expression::FunctionCall {
@@ -269,8 +303,13 @@ impl Expression {
                 let arg_tokens = operands.track_args(context, args);
                 let (generics, path) =
                     operands.track(context, |context| split_generics(func, context));
-                let args =
-                    args_with_position(args, arg_tokens, operands.position(context, *span), false);
+                let args = args_with_position(
+                    args,
+                    arg_tokens,
+                    operands.position(context, *span),
+                    false,
+                    context.debug_capture,
+                );
                 quote_spanned! {*span=>#path::expand #generics(#args)}
             }
             Expression::CompilerIntrinsic { func, args } => {
@@ -303,8 +342,13 @@ impl Expression {
                 let arg_tokens = operands.track_args(context, args);
                 let mut name = func.clone();
                 name.ident = format_ident!("__expand_{}", name.ident);
-                let args =
-                    args_with_position(args, arg_tokens, operands.position(context, span), true);
+                let args = args_with_position(
+                    args,
+                    arg_tokens,
+                    operands.position(context, span),
+                    true,
+                    context.debug_capture,
+                );
                 quote_spanned! {span=>{let _guard = #call::new(scope); #ty_path::#name(#args)}}
             }
             Expression::MethodCall {
@@ -325,8 +369,13 @@ impl Expression {
                         .as_const(context)
                         .unwrap_or_else(|| receiver.to_tokens(context))
                 });
-                let args =
-                    args_with_position(args, arg_tokens, operands.position(context, span), true);
+                let args = args_with_position(
+                    args,
+                    arg_tokens,
+                    operands.position(context, span),
+                    true,
+                    context.debug_capture,
+                );
                 quote_spanned! {span=>{let _guard = #call::new(scope); #receiver.#method #generics(#args)}}
             }
             Expression::Break {
@@ -1207,7 +1256,7 @@ fn span_pos(span: Span) -> Option<(usize, usize)> {
 /// A call that moves the debug position to `span`. `None` when debug symbols are off, or when
 /// the generated code is already at that position.
 fn debug_pos_call(context: &mut Context, span: Span) -> Option<TokenStream> {
-    if !context.debug_symbols {
+    if !context.debug_capture.is_enabled() {
         return None;
     }
     let pos = span_pos(span);
@@ -1232,8 +1281,9 @@ fn debug_pos_call(context: &mut Context, span: Span) -> Option<TokenStream> {
 /// Moves the debug position to the statement at `span`. Ops that no expression of the statement
 /// emits, for example the copy of a `let mut`, get this position.
 fn debug_position(context: &mut Context, span: Option<Span>) -> TokenStream {
+    let capture = context.debug_capture;
     span.and_then(|span| debug_pos_call(context, span))
-        .map(|call| quote![#call;])
+        .map(|call| capture.gate_stmt(quote![#call;]))
         .unwrap_or_default()
 }
 
@@ -1327,11 +1377,20 @@ impl Operands {
 }
 
 /// `arg`, an argument that runs last before the op, with the `position` call after it.
-fn then_position(arg: TokenStream, position: Option<TokenStream>) -> TokenStream {
-    match position {
-        // A tuple keeps the temporaries of `arg` until the end of the statement.
-        Some(position) => quote![(#arg, #position).0],
-        None => arg,
+fn then_position(
+    arg: TokenStream,
+    position: Option<TokenStream>,
+    capture: DebugCapture,
+) -> TokenStream {
+    let Some(position) = position else {
+        return arg;
+    };
+    let private = core_type("__private");
+    // A tuple keeps the temporaries of `arg` until the end of the statement.
+    match capture {
+        DebugCapture::Profile => quote![#private::__cube_debug_then_pos!(#arg; #position)],
+        DebugCapture::Always => quote![(#arg, #position).0],
+        DebugCapture::None => arg,
     }
 }
 
@@ -1342,6 +1401,7 @@ fn args_with_position(
     mut tokens: Vec<TokenStream>,
     position: Option<TokenStream>,
     with_call_start: bool,
+    capture: DebugCapture,
 ) -> TokenStream {
     let scope = match with_call_start {
         true => quote![{
@@ -1353,12 +1413,12 @@ fn args_with_position(
     let Some(position) = position else {
         return quote![#scope, #(#tokens),*];
     };
-    if let Some(last) = args.iter().rposition(|arg| !is_closure(arg)) {
-        tokens[last] = then_position(core::mem::take(&mut tokens[last]), Some(position));
-        quote![#scope, #(#tokens),*]
-    } else {
-        quote![{ #position; #scope }, #(#tokens),*]
-    }
+    let Some(last) = args.iter().rposition(|arg| !is_closure(arg)) else {
+        let pos_stmt = capture.gate_stmt(quote![#position;]);
+        return quote![{ #pos_stmt #scope }, #(#tokens),*];
+    };
+    tokens[last] = then_position(core::mem::take(&mut tokens[last]), Some(position), capture);
+    quote![#scope, #(#tokens),*]
 }
 
 fn variant_name(pat: &Pat) -> Option<String> {

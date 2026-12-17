@@ -165,8 +165,10 @@ fn working_set_cap(client: &Client, access: MemoryAccess) -> u64 {
 /// where it has no room for the probe's buffers, [`Launch`](ThroughputError::Launch)
 /// where a probe's kernel did not run, each the error of its last run where no
 /// run of the probe measured, and [`Disabled`](ThroughputError::Disabled) where
-/// the configuration turns probes off and nothing is cached for `key`. None of
-/// them is cached, so a device that was full is measured the next time it is asked.
+/// live probes are disabled by configuration or suppressed on the calling thread
+/// (as during candidate planning with `autotune.disable_races`) and nothing is
+/// cached for `key`. None of them is cached, so a device that was full is measured
+/// the next time it is asked.
 pub fn measure_peak_throughput(
     client: &Client,
     key: ThroughputKey,

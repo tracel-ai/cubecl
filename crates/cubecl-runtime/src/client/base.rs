@@ -299,15 +299,21 @@ impl Client {
 
     /// Reads the buffer `source` describes lazily, async variant.
     ///
-    /// On native targets the returned future is immediately ready and yields a lazy [`Bytes`]
-    /// whose device-to-host copy is deferred to first access (see [`read_lazy`](Self::read_lazy)).
+    /// # Guarantees
+    ///
+    /// - Submits the check when called with no device barrier (ordering against subsequent
+    ///   launches and writes) and awaits any deferred launches queued ahead of `source`.
+    /// - Dropping the returned future before resolution skips the check without cancelling
+    ///   preceding launches.
+    /// - Yields a lazy [`Bytes`] carrying [`read_lazy`](Self::read_lazy)'s deferred-copy and
+    ///   handle-retention guarantees.
     ///
     /// # Errors
     ///
-    /// [`ServerError::ForeignHandle`] for a source of another device, and the failure the
-    /// source carries when queued. A device fault is not
-    /// detected here: the copy is deferred, so it surfaces as an error on first access to the
-    /// returned [`Bytes`].
+    /// [`ServerError::ForeignHandle`] for a source of another device, the failure the source
+    /// carries once preceding launches have been checked, or a [`ServerError`] if the server drops
+    /// or a preceding batch panics while waiting. A device fault is not detected here: the copy is
+    /// deferred, so it surfaces as an error on first access to the returned [`Bytes`].
     #[cfg(not(target_family = "wasm"))]
     pub fn read_lazy_async(
         &self,
@@ -1195,11 +1201,11 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Whatever `probe` reports, [`Disabled`](ThroughputError::Disabled) where the configuration
-    /// turns probes off and nothing is cached for `key`, or [`Launch`](ThroughputError::Launch)
-    /// where the device could
-    /// not be taken, or, on a device handle that runs work on a thread of its own, where `probe`
-    /// panicked.
+    /// Whatever `probe` reports, [`Disabled`](ThroughputError::Disabled) where live probes are
+    /// disabled by configuration or suppressed on the calling thread (as during candidate planning
+    /// with `autotune.disable_races`) and nothing is cached for `key`, or
+    /// [`Launch`](ThroughputError::Launch) where the device could not be taken, or, on a device
+    /// handle that runs work on a thread of its own, where `probe` panicked.
     pub fn measure_throughput(
         &self,
         key: ThroughputKey,

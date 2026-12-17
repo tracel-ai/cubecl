@@ -46,7 +46,7 @@ cubecl-core = { workspace = true, features = [
     "std",
 ] }
 cubecl-environment = { workspace = true }
-cubecl-llvm = { workspace = true }
+cubecl-llvm = { workspace = true, features = ["cpu"] }
 cubecl-server = { workspace = true, features = [
     "std",
     "storage-bytes",

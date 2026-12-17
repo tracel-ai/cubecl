@@ -25,6 +25,7 @@ impl CubeToLLVMType for MatrixType {
             LlvmTarget::AmdGpu => crate::amdgpu::matrix::fragment_ty(ctx, self),
             #[cfg(feature = "nvptx")]
             LlvmTarget::Nvptx => crate::nvptx::matrix::fragment_ty(ctx, self),
+            #[cfg(feature = "cpu")]
             LlvmTarget::Cpu => {
                 unimplemented!("the CPU target has no matrix fragments")
             }
