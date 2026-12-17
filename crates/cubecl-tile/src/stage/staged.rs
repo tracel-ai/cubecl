@@ -5,7 +5,7 @@ use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
 use crate::layout::projection::base::Projection;
-use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::layout::row_arrangement::base::RowChunks;
 use crate::operand::copy_engine::CopyEngine;
 use crate::operand::packing::Packing;
 use crate::space::base::Space;
@@ -193,13 +193,15 @@ fn stage_values<S: Numeric>(
     let projection = operand.projection();
     let units = operand.units();
     let source_width = operand.vector_size();
+    let elem_bytes = stage_elem_bytes::<S>();
     let vector_size = comptime!(match width {
         Some(width) => padded_vector_size(source_width, width),
         None => unpadded_vector_size(
             &space,
             operand.placement().below_level(level),
             source_width,
-            storage.order(),
+            &storage,
+            elem_bytes,
             decodes,
         ),
     });
@@ -306,32 +308,69 @@ fn padded_vector_size(source_width: usize, width: usize) -> usize {
     width
 }
 
+/// The size in bytes of `S`.
+#[allow(clippy::extra_unused_type_parameters)] // Read by the expansion.
+#[cube]
+fn stage_elem_bytes<S: Numeric>() -> comptime_type!(usize) {
+    intrinsic!(|scope| S::elem_type(scope).size())
+}
+
 /// The line width of a stage over `space` at no width of its own, from `source_width`-wide
-/// source lines, laid in `order`, its fill decoding where `decodes`.
+/// source lines, laid in `storage`, holding `elem_bytes`-byte elements, its fill decoding where
+/// `decodes`.
 fn unpadded_vector_size(
     space: &Space,
     below: &[Level],
     source_width: usize,
-    order: StageOrder,
+    storage: &StageStorage,
+    elem_bytes: usize,
     decodes: bool,
 ) -> usize {
     // A decoding fill writes the stage value by value, so its lines need only divide the
     // source's loads: as wide as every region below the stage cuts whole along its innermost
-    // dimension, or a step would start mid-line. A stage laid along a run holds one value a line,
-    // of every source line's.
+    // dimension (and at most one swizzle chunk where the stage swizzles its rows), or a step
+    // would start mid-line. A stage laid along a run holds one value a line, of every source
+    // line's.
     if decodes {
-        decoded_vector_size(space, below, source_width)
+        decoded_vector_size(space, below, source_width, storage, elem_bytes)
     } else {
-        order.line_width(source_width)
+        storage.order().line_width(source_width)
     }
 }
 
 /// The values one line of a decoded stage over `space` holds, its operand served `source_width`
 /// wide and cut by `below`, the levels under the stage: as wide as every region they cut whole
-/// along its innermost dimension.
-fn decoded_vector_size(space: &Space, below: &[Level], source_width: usize) -> usize {
+/// along its innermost dimension, narrowed to a swizzle chunk where `storage` swizzles rows.
+fn decoded_vector_size(
+    space: &Space,
+    below: &[Level],
+    source_width: usize,
+    storage: &StageStorage,
+    elem_bytes: usize,
+) -> usize {
     let innermost = space.dimension_at(space.rank() - 1);
-    space.leaf(below).shape().whole_run(innermost, source_width)
+    let leaf_run = space.leaf(below).shape().whole_run(innermost, source_width);
+    match storage {
+        StageStorage::Tiled {
+            chunks: RowChunks::Swizzled,
+            ..
+        } => {
+            let chunk = (RowChunks::CHUNK_BYTES / elem_bytes).max(1);
+            gcd(leaf_run, chunk)
+        }
+        StageStorage::Tiled { .. }
+        | StageStorage::Strided { .. }
+        | StageStorage::Lines { .. } => leaf_run,
+    }
+}
+
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
 #[cfg(test)]
