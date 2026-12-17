@@ -1919,12 +1919,11 @@ pub fn within(
     let first = from.constant();
     let moved = comptime!(first != Some(0));
     let proj = comptime!(this.projection().clone());
-    comptime!(assert!(
-        proj.untiled().is_direct() && !proj.is_tiled(),
-        "Memory::within: placing a window at an element needs a direct, untiled mapping"
-    ));
     let rank = proj.physical_rank();
-    let at = proj.position(dimension);
+    let at = comptime!(placed_axis(&proj, dimension).unwrap_or_else(|| panic!(
+        "Memory::within: placing a window at an element needs one axis of the buffer to be \
+         {dimension:?} alone"
+    )));
     comptime!(assert!(
         outside_a_load(at, rank, this.store().vector_size()),
         "Memory::within: a window bounds {dimension:?} by elements, and this operand is read \
