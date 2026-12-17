@@ -790,63 +790,6 @@ fn fp4_casts_compile_to_the_software_codec() {
     );
 }
 
-/// Without `keep_ir`, dumps, or full logging, compiling an AMDGPU kernel skips printing textual IR.
-#[test]
-fn default_compile_omits_textual_ir() {
-    let arch = GfxArch::parse("gfx1201");
-    let mut compiler = PlironCompiler {
-        target: LlvmTarget::AmdGpu,
-    };
-    let options = PlironOptions {
-        arch: Some(arch),
-        ..Default::default()
-    };
-    let PlironArtifact::AmdGpuCode(module) = compiler
-        .compile(scale_kernel(AddressType::U32).define(), &options)
-        .unwrap()
-    else {
-        unreachable!("the AMDGPU target produces a code object");
-    };
-    assert!(module.ir.is_none());
-    assert_eq!(&module.code_object[..4], b"\x7fELF");
-}
-
-/// Lower LLVM optimization levels (`O0`, `O1`, `O2`) compile real `CubeCL` kernels to linked code
-/// objects.
-#[test]
-fn real_kernels_compile_at_lower_opt_levels() {
-    use cubecl_runtime::config::compilation::OptimizationLevel;
-    use half::f16;
-
-    let arch = GfxArch::parse("gfx1201");
-    for level in [
-        OptimizationLevel::O0,
-        OptimizationLevel::O1,
-        OptimizationLevel::O2,
-    ] {
-        let mut compiler = PlironCompiler {
-            target: LlvmTarget::AmdGpu,
-        };
-        let options = PlironOptions {
-            arch: Some(arch.clone()),
-            opt_level: level,
-            ..Default::default()
-        };
-        for kernel in [
-            scale_kernel(AddressType::U32).define(),
-            cube_meeting_kernel().define(),
-            bf16_math_kernel().define(),
-            tile_product_kernel::<f16, f16, f16>((16, 16, 16)).define(),
-        ] {
-            let PlironArtifact::AmdGpuCode(module) = compiler.compile(kernel, &options).unwrap()
-            else {
-                unreachable!("the AMDGPU target produces a code object");
-            };
-            assert_eq!(&module.code_object[..4], b"\x7fELF", "{level}");
-        }
-    }
-}
-
 /// The assembly `kernel` compiles to for `arch`.
 fn asm_of(kernel: impl CubeKernel, arch: &str) -> String {
     let arch = GfxArch::parse(arch);

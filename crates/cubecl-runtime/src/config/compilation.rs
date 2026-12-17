@@ -207,6 +207,19 @@ pub enum OptimizationLevel {
     O3,
 }
 
+impl OptimizationLevel {
+    /// Cache-namespace suffix tag for a non-default level, or `None` for the default
+    /// [`O3`](Self::O3).
+    pub fn non_default_tag(self) -> Option<&'static str> {
+        match self {
+            Self::O0 => Some("O0"),
+            Self::O1 => Some("O1"),
+            Self::O2 => Some("O2"),
+            Self::O3 => None,
+        }
+    }
+}
+
 impl core::fmt::Display for OptimizationLevel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
@@ -394,5 +407,13 @@ mod tests {
                 alloc::format!("\"{level}\"")
             );
         }
+    }
+
+    #[test]
+    fn non_default_tag_omits_o3_and_names_lower_levels() {
+        assert_eq!(OptimizationLevel::O0.non_default_tag(), Some("O0"));
+        assert_eq!(OptimizationLevel::O1.non_default_tag(), Some("O1"));
+        assert_eq!(OptimizationLevel::O2.non_default_tag(), Some("O2"));
+        assert_eq!(OptimizationLevel::O3.non_default_tag(), None);
     }
 }

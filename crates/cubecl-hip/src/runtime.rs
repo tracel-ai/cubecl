@@ -235,6 +235,7 @@ impl DeviceService for HipComputeServer {
             arch: Some(gfx),
             target: probe.arch_name.clone(),
             opt_level: CubeClRuntimeConfig::get().compilation.opt_level,
+            keep_ir: false,
         };
         let hip_ctx = HipContext::new(comp_opts, device_props.clone(), fingerprint, backend);
         let logger = Arc::new(ServerLogger::default());

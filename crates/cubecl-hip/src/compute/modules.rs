@@ -138,10 +138,10 @@ impl CompilationTarget for HipModules {
 /// while measuring nothing. Non-default LLVM optimization levels get their own
 /// namespace so lower-optimization binaries never serve default `O3` runs.
 fn cache_namespace(fingerprint: &str, backend: HipBackend, opt_level: OptimizationLevel) -> String {
-    match (backend, opt_level) {
+    match (backend, opt_level.non_default_tag()) {
         (HipBackend::Cpp, _) => format!("{fingerprint}-cpp"),
-        (HipBackend::Llvm, OptimizationLevel::O3) => format!("{fingerprint}-llvm"),
-        (HipBackend::Llvm, level) => format!("{fingerprint}-llvm-{level}"),
+        (HipBackend::Llvm, None) => format!("{fingerprint}-llvm"),
+        (HipBackend::Llvm, Some(tag)) => format!("{fingerprint}-llvm-{tag}"),
     }
 }
 
@@ -188,5 +188,25 @@ mod tests {
                 OptimizationLevel::O1
             ),
         );
+    }
+
+    #[test]
+    fn cpp_cache_namespace_ignores_opt_level() {
+        let base = super::cache_namespace(
+            "gfx1201-abc",
+            crate::compiler::HipBackend::Cpp,
+            OptimizationLevel::O3,
+        );
+        for level in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+        ] {
+            assert_eq!(
+                super::cache_namespace("gfx1201-abc", crate::compiler::HipBackend::Cpp, level),
+                base,
+                "{level}"
+            );
+        }
     }
 }

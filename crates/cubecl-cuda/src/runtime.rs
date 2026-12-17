@@ -464,6 +464,7 @@ impl DeviceService for CudaComputeServer {
             arch: Some(SmArch::new(arch_version, arch.tensor_cores)),
             ptx_version: PtxVersion::for_driver(driver_version),
             opt_level: CubeClRuntimeConfig::get().compilation.opt_level,
+            keep_ir: false,
         };
         // The context is current (set above), so the stream lands on it.
         let comm_stream = crate::compute::stream::create_cuda_stream(

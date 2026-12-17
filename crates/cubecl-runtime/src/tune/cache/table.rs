@@ -120,13 +120,11 @@ impl TuneTableName<'_> {
         } else {
             ""
         };
-        let opt = match opt_level {
-            OptimizationLevel::O3 => "",
-            OptimizationLevel::O0 => "@O0",
-            OptimizationLevel::O1 => "@O1",
-            OptimizationLevel::O2 => "@O2",
+        let (sep, tag) = match opt_level.non_default_tag() {
+            Some(tag) => ("@", tag),
+            None => ("", ""),
         };
-        TABLE_LAYOUT_VERSION.namespace(&alloc::format!("{hardware}/{tuner}{policy}{opt}"))
+        TABLE_LAYOUT_VERSION.namespace(&alloc::format!("{hardware}/{tuner}{policy}{sep}{tag}"))
     }
 }
 

@@ -17,11 +17,12 @@ use cubecl_core::{
     zspace::{Shape, Strides},
 };
 use cubecl_llvm::PlironCompiler;
-#[cfg(compilation_cache)]
-use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::{
     allocator::ContiguousMemoryLayoutPolicy,
-    config::{CubeClRuntimeConfig, RuntimeConfig, compilation::F16Evaluation},
+    config::{
+        CubeClRuntimeConfig, RuntimeConfig,
+        compilation::{F16Evaluation, OptimizationLevel},
+    },
     logging::ServerLogger,
     runtime::{DeviceDescription, DeviceKind, DeviceUtilization, Runtime, UtilizationUnavailable},
 };
@@ -201,10 +202,12 @@ impl DeviceService for CpuComputeServer {
         // resident. GPU-like floor when the topology cannot be read.
         let max_shared_memory_size = affinity::l1d_cache_size().unwrap_or(64 * 1024);
         let native_f16 = host_has_f16_arithmetic();
-        let f16_evaluation = CubeClRuntimeConfig::get()
+        let runtime_config = CubeClRuntimeConfig::get();
+        let f16_evaluation = runtime_config
             .compilation
             .f16_evaluation
             .unwrap_or_else(|| F16Evaluation::for_native_f16(native_f16));
+        let opt_level = runtime_config.compilation.opt_level;
         let vector_registers = host_vector_registers();
         let load_width = vector_registers.width;
         let topology = HardwareProperties {
@@ -278,16 +281,14 @@ impl DeviceService for CpuComputeServer {
         #[cfg(compilation_cache)]
         let store = cubecl_server::compiler::ArtifactStore::new(
             cubecl_server::compiler::ArtifactRoot::Cpu,
-            cache_namespace(
-                &fingerprint,
-                CubeClRuntimeConfig::get().compilation.opt_level,
-            ),
+            cache_namespace(&fingerprint, opt_level),
         );
 
         CpuComputeServer::new(
             mem_properties,
             options.memory_config,
             f16_evaluation,
+            opt_level,
             Arc::new(utilities),
             captures,
             #[cfg(compilation_cache)]
@@ -343,9 +344,9 @@ impl Runtime for CpuRuntime {
 /// get their own namespace so lower-optimization binaries never serve default `O3` runs.
 #[cfg(compilation_cache)]
 fn cache_namespace(fingerprint: &str, opt_level: OptimizationLevel) -> String {
-    match opt_level {
-        OptimizationLevel::O3 => fingerprint.to_string(),
-        level => format!("{fingerprint}-{level}"),
+    match opt_level.non_default_tag() {
+        Some(tag) => format!("{fingerprint}-{tag}"),
+        None => fingerprint.to_string(),
     }
 }
 

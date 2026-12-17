@@ -29,7 +29,7 @@ pub struct HipArtifactCompiler {
 }
 
 impl HipArtifactCompiler {
-    pub(crate) fn new(properties: DeviceProperties, options: HipCompilationOptions) -> Self {
+    pub fn new(properties: DeviceProperties, options: HipCompilationOptions) -> Self {
         Self {
             properties,
             options,
@@ -37,7 +37,7 @@ impl HipArtifactCompiler {
     }
 
     /// The options kernels are compiled with.
-    pub(crate) fn options(&self) -> &HipCompilationOptions {
+    pub fn options(&self) -> &HipCompilationOptions {
         &self.options
     }
 }
@@ -70,13 +70,13 @@ impl ArtifactCompiler for HipArtifactCompiler {
         validate_cube_dim(&self.properties, &id.kernel)?;
         validate_units(&self.properties, &id.kernel)?;
 
+        let mut options = self.options.clone();
+        options.keep_ir |= logger.compilation_source_activated()
+            || cubecl_environment::records::level()
+                == cubecl_environment::records::RecordLevel::Full;
+
         let mut lowered = CompiledKernel::lower(kernel, recording, |definition| {
-            CompiledKernel::compile(
-                kernel,
-                definition,
-                &mut HipCompiler::default(),
-                &self.options,
-            )
+            CompiledKernel::compile(kernel, definition, &mut HipCompiler::default(), &options)
         })?;
 
         validate_shared_memory(

@@ -7,68 +7,74 @@ use std::path::PathBuf;
 /// Where `CUBECL_DEBUG_LOG=1` writes the debug log.
 const DEBUG_LOG_PATH: &str = "/tmp/cubecl.log";
 
-/// `config` with every setting an environment variable overrides.
-///
-/// An unset variable, or one whose value names nothing, leaves its setting as configured.
-pub fn override_from_env(config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
-    let config = with_debug_log(config, std::env::var("CUBECL_DEBUG_LOG").ok().as_deref());
-    let mut config =
-        with_debug_option(config, std::env::var("CUBECL_DEBUG_OPTION").ok().as_deref());
+/// Applies environment variable overrides to a [`CubeClRuntimeConfig`].
+pub struct EnvOverrider;
 
-    config.autotune.level =
-        env_parsed("CUBECL_AUTOTUNE_LEVEL", autotune_level).unwrap_or(config.autotune.level);
-    config.autotune.disable_cache = disabled_by(
-        env_bool("CUBECL_AUTOTUNE_CACHE"),
-        config.autotune.disable_cache,
-    );
-    config.autotune.disable_short_circuit = disabled_by(
-        env_bool("CUBECL_AUTOTUNE_SHORT_CIRCUIT"),
-        config.autotune.disable_short_circuit,
-    );
-    config.autotune.disable_races = disabled_by(
-        env_bool("CUBECL_AUTOTUNE_RACE"),
-        config.autotune.disable_races,
-    );
-    config.autotune.bench.adaptive =
-        env_bool("CUBECL_AUTOTUNE_BENCH_ADAPTIVE").unwrap_or(config.autotune.bench.adaptive);
+impl EnvOverrider {
+    /// `config` with every setting an environment variable overrides.
+    ///
+    /// An unset variable, or one whose value names nothing, leaves its setting as configured.
+    pub fn override_config(&self, config: CubeClRuntimeConfig) -> CubeClRuntimeConfig {
+        let config = with_debug_log(config, std::env::var("CUBECL_DEBUG_LOG").ok().as_deref());
+        let mut config =
+            with_debug_option(config, std::env::var("CUBECL_DEBUG_OPTION").ok().as_deref());
 
-    config.compilation.f16_evaluation =
-        env_variant("CUBECL_CPU_F16_EVAL").or(config.compilation.f16_evaluation);
-    config.compilation.dump_dir = env_path("CUBECL_DEBUG_PLIRON").or(config.compilation.dump_dir);
-    config.compilation.time_passes =
-        env_bool("CUBECL_TIME_PASSES").unwrap_or(config.compilation.time_passes);
-    config.compilation.debug_info =
-        env_variant("CUBECL_DEBUG_INFO").or(config.compilation.debug_info);
-    config.compilation.spirv_debug_format =
-        env_variant("CUBECL_SPIRV_DEBUG_FORMAT").unwrap_or(config.compilation.spirv_debug_format);
-    config.compilation.source_cache =
-        env_path("CUBECL_SOURCE_CACHE").or(config.compilation.source_cache);
-    config.compilation.refuse_register_spills = env_bool("CUBECL_REFUSE_REGISTER_SPILLS")
-        .unwrap_or(config.compilation.refuse_register_spills);
-    config.compilation.refuse_register_spills_in_races =
-        env_bool("CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES")
-            .unwrap_or(config.compilation.refuse_register_spills_in_races);
-    config.compilation.opt_level = env_parsed("CUBECL_JIT_OPT_LEVEL", optimization_level)
-        .unwrap_or(config.compilation.opt_level);
+        config.autotune.level =
+            env_parsed("CUBECL_AUTOTUNE_LEVEL", autotune_level).unwrap_or(config.autotune.level);
+        config.autotune.disable_cache = disabled_by(
+            env_bool("CUBECL_AUTOTUNE_CACHE"),
+            config.autotune.disable_cache,
+        );
+        config.autotune.disable_short_circuit = disabled_by(
+            env_bool("CUBECL_AUTOTUNE_SHORT_CIRCUIT"),
+            config.autotune.disable_short_circuit,
+        );
+        config.autotune.disable_races = disabled_by(
+            env_bool("CUBECL_AUTOTUNE_RACE"),
+            config.autotune.disable_races,
+        );
+        config.autotune.bench.adaptive =
+            env_bool("CUBECL_AUTOTUNE_BENCH_ADAPTIVE").unwrap_or(config.autotune.bench.adaptive);
 
-    config.throughput.disable_cache = disabled_by(
-        env_bool("CUBECL_THROUGHPUT_CACHE"),
-        config.throughput.disable_cache,
-    );
-    config.throughput.disable_probes = disabled_by(
-        env_bool("CUBECL_THROUGHPUT_PROBE"),
-        config.throughput.disable_probes,
-    );
+        config.compilation.f16_evaluation =
+            env_variant("CUBECL_CPU_F16_EVAL").or(config.compilation.f16_evaluation);
+        config.compilation.dump_dir =
+            env_path("CUBECL_DEBUG_PLIRON").or(config.compilation.dump_dir);
+        config.compilation.time_passes =
+            env_bool("CUBECL_TIME_PASSES").unwrap_or(config.compilation.time_passes);
+        config.compilation.debug_info =
+            env_variant("CUBECL_DEBUG_INFO").or(config.compilation.debug_info);
+        config.compilation.spirv_debug_format = env_variant("CUBECL_SPIRV_DEBUG_FORMAT")
+            .unwrap_or(config.compilation.spirv_debug_format);
+        config.compilation.source_cache =
+            env_path("CUBECL_SOURCE_CACHE").or(config.compilation.source_cache);
+        config.compilation.refuse_register_spills = env_bool("CUBECL_REFUSE_REGISTER_SPILLS")
+            .unwrap_or(config.compilation.refuse_register_spills);
+        config.compilation.refuse_register_spills_in_races =
+            env_bool("CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES")
+                .unwrap_or(config.compilation.refuse_register_spills_in_races);
+        config.compilation.opt_level = env_parsed("CUBECL_JIT_OPT_LEVEL", optimization_level)
+            .unwrap_or(config.compilation.opt_level);
 
-    config.environment.name =
-        std::env::var("CUBECL_ENVIRONMENT").unwrap_or(config.environment.name);
-    config.environment.records.level = env_parsed("CUBECL_ENVIRONMENT_RECORDS", record_level)
-        .unwrap_or(config.environment.records.level);
+        config.throughput.disable_cache = disabled_by(
+            env_bool("CUBECL_THROUGHPUT_CACHE"),
+            config.throughput.disable_cache,
+        );
+        config.throughput.disable_probes = disabled_by(
+            env_bool("CUBECL_THROUGHPUT_PROBE"),
+            config.throughput.disable_probes,
+        );
 
-    config.transport.device =
-        env_variant("CUBECL_DEVICE_TRANSPORT").unwrap_or(config.transport.device);
+        config.environment.name =
+            std::env::var("CUBECL_ENVIRONMENT").unwrap_or(config.environment.name);
+        config.environment.records.level = env_parsed("CUBECL_ENVIRONMENT_RECORDS", record_level)
+            .unwrap_or(config.environment.records.level);
 
-    config
+        config.transport.device =
+            env_variant("CUBECL_DEVICE_TRANSPORT").unwrap_or(config.transport.device);
+
+        config
+    }
 }
 
 /// The variant of `T` that the environment variable `name` names with its `serde` name, as in
@@ -141,7 +147,7 @@ fn optimization_level(value: &str) -> Option<OptimizationLevel> {
     match value {
         "0" | "O0" | "o0" | "none" => Some(OptimizationLevel::O0),
         "1" | "O1" | "o1" | "less" => Some(OptimizationLevel::O1),
-        "2" | "O2" | "o2" | "default" => Some(OptimizationLevel::O2),
+        "2" | "O2" | "o2" | "balanced" => Some(OptimizationLevel::O2),
         "3" | "O3" | "o3" | "aggressive" => Some(OptimizationLevel::O3),
         _ => None,
     }
@@ -330,6 +336,7 @@ mod tests {
         assert_eq!(optimization_level("O1"), Some(OptimizationLevel::O1));
         assert_eq!(optimization_level("o2"), Some(OptimizationLevel::O2));
         assert_eq!(optimization_level("none"), Some(OptimizationLevel::O0));
+        assert_eq!(optimization_level("balanced"), Some(OptimizationLevel::O2));
     }
 
     #[test]
@@ -343,6 +350,11 @@ mod tests {
     #[test]
     fn an_unknown_optimization_level_is_none() {
         assert_eq!(optimization_level("O4"), None);
+    }
+
+    #[test]
+    fn default_is_not_an_optimization_level_name() {
+        assert_eq!(optimization_level("default"), None);
     }
 
     #[test]

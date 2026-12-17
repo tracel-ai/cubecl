@@ -66,6 +66,8 @@ pub struct CudaCompilationOptions {
     pub ptx_version: Option<PtxVersion>,
     /// LLVM JIT optimization level (`O0` through `O3`).
     pub opt_level: OptimizationLevel,
+    /// Whether to retain textual LLVM IR on compiled modules.
+    pub keep_ir: bool,
 }
 
 pub enum CudaRepresentation {
@@ -102,7 +104,7 @@ impl core::fmt::Display for CudaRepresentation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             CudaRepresentation::Cpp(kernel) => write!(f, "{kernel}"),
-            CudaRepresentation::Llvm(module) => f.write_str(module.ir.as_deref().unwrap_or("")),
+            CudaRepresentation::Llvm(module) => write!(f, "{module}"),
         }
     }
 }
@@ -140,6 +142,7 @@ impl Compiler for CudaCompiler {
                     // launch parameters from it, so both halves have to agree on the shape.
                     grid_constants: options.cpp.supports_features.info_by_value,
                     opt_level: options.opt_level,
+                    keep_ir: options.keep_ir,
                     ..Default::default()
                 };
                 match compiler.compile(kernel, &pliron_options)? {

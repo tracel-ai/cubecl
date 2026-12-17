@@ -68,6 +68,8 @@ pub struct HipCompilationOptions {
     pub target: String,
     /// LLVM JIT optimization level (`O0` through `O3`).
     pub opt_level: OptimizationLevel,
+    /// Whether to retain textual LLVM IR on compiled modules.
+    pub keep_ir: bool,
 }
 
 pub enum HipRepresentation {
@@ -104,7 +106,7 @@ impl core::fmt::Display for HipRepresentation {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             HipRepresentation::Cpp(kernel) => write!(f, "{kernel}"),
-            HipRepresentation::Llvm(module) => f.write_str(module.ir.as_deref().unwrap_or("")),
+            HipRepresentation::Llvm(module) => write!(f, "{module}"),
         }
     }
 }
@@ -139,6 +141,7 @@ impl Compiler for HipCompiler {
                     grid_constants: false,
                     arch: options.arch.clone(),
                     opt_level: options.opt_level,
+                    keep_ir: options.keep_ir,
                     ..Default::default()
                 };
                 match compiler.compile(kernel, &pliron_options)? {

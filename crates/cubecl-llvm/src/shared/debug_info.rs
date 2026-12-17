@@ -85,7 +85,7 @@ pub(crate) fn check_debug_info(module: &LlvmModule, kernel_name: &str, level: De
 mod tests {
     use super::*;
     use crate::{
-        cpu::jit::engine::to_llvm_module,
+        cpu::jit::engine::PlironEngine,
         shared::{
             PlironOptions,
             base::{LoweredCpu, lower_cpu},
@@ -103,7 +103,8 @@ mod tests {
     /// The LLVM IR of `lowered`, with the debug data of `level`.
     fn ir_at(lowered: &LoweredCpu, level: DebugInfo) -> String {
         let module =
-            to_llvm_module(&lowered.ctx, lowered.module, &lowered.kernel_name, level).unwrap();
+            PlironEngine::to_llvm_module(&lowered.ctx, lowered.module, &lowered.kernel_name, level)
+                .unwrap();
         module.verify().unwrap();
         module.print()
     }

@@ -147,9 +147,9 @@ fn cache_namespace(
         (CudaBackend::Llvm, None) => format!("{fingerprint}-llvm"),
         (CudaBackend::Llvm, Some(ptx_version)) => format!("{fingerprint}-llvm-{ptx_version}"),
     };
-    match opt_level {
-        OptimizationLevel::O3 => base,
-        level => format!("{base}-{level}"),
+    match opt_level.non_default_tag() {
+        Some(tag) => format!("{base}-{tag}"),
+        None => base,
     }
 }
 
@@ -275,6 +275,22 @@ mod tests {
             cache_namespace("ptx_sm86", CudaBackend::Llvm, None, OptimizationLevel::O3),
             cache_namespace("ptx_sm86", CudaBackend::Llvm, None, OptimizationLevel::O1),
         );
+    }
+
+    #[test]
+    fn cpp_cache_namespace_ignores_opt_level() {
+        let base = cache_namespace("ptx_sm86", CudaBackend::Cpp, None, OptimizationLevel::O3);
+        for level in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+        ] {
+            assert_eq!(
+                cache_namespace("ptx_sm86", CudaBackend::Cpp, None, level),
+                base,
+                "{level}"
+            );
+        }
     }
 
     /// Comptime variants of one kernel share the id's runtime argument names; their dumps must
