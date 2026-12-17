@@ -303,6 +303,14 @@ impl Tile {
     ///
     /// - Every operand contracted into the sum is `lhs` or `rhs`, a window of one, a stage of
     ///   one, or fragments of one loaded for this sum ([`mma`](Tile::mma)).
+    /// - `semiring` is [`Semiring::SumProd`] and the device supports the product.
+    /// - If the tile layer must walk the leaf in steps along the contraction, exactly one
+    ///   contracted dimension has extent greater than one.
+    /// - If the tile layer must subdivide the output leaf into instruction cells, its rows
+    ///   and columns each span one dimension. For other layouts, specify the steps or cells
+    ///   explicitly as a level below the leaf.
+    /// - With plane group MMA, each group owns a distinct output box. Plane groups split
+    ///   only dimensions present in the output.
     ///
     /// # Guarantees
     ///
@@ -310,15 +318,44 @@ impl Tile {
     ///
     /// # Panics
     ///
-    /// - Expansion panics in [`mma`](Tile::mma) when the Assumption is broken by a read under
-    ///   another split.
+    /// - Opening the sum panics during expansion if no instruction matches, the semiring
+    ///   differs from [`Semiring::SumProd`], or the placement violates the restrictions on
+    ///   implicit steps, cell subdivision or plane group ownership.
+    /// - [`mma`](Tile::mma) panics during expansion if a read uses a different scale split.
     pub fn accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] semiring: Semiring,
     ) -> Tile {
-        accumulator::accumulator::<EA>(self, lhs, rhs, semiring)
+        self.accumulator_with_decoded::<EA>(lhs, rhs, semiring, comptime!(None))
+    }
+
+    /// Open an [`accumulator`](Self::accumulator) before staging, declaring the element
+    /// the fill decodes operands into. A plain operand can also be decoded when the
+    /// fill applies its scales.
+    ///
+    /// # Assumptions
+    ///
+    /// - The assumptions of [`accumulator`](Self::accumulator) apply. Each decoded stage
+    ///   holds the declared element when one is supplied.
+    ///
+    /// # Guarantees
+    ///
+    /// - Instruction selection and scale splitting use `decoded` only for operands decoded
+    ///   by the fill. With `None`, this is equivalent to [`accumulator`](Self::accumulator).
+    ///
+    /// # Panics
+    ///
+    /// - As for [`accumulator`](Self::accumulator).
+    pub fn accumulator_with_decoded<EA: Numeric>(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] semiring: Semiring,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Tile {
+        accumulator::accumulator::<EA>(self, lhs, rhs, semiring, decoded)
     }
 
     /// [`accumulator`](Tile::accumulator) for a sum whose rows are scaled between its products, as
@@ -1797,6 +1834,15 @@ impl Tile {
         scales::fragment_source(self)
     }
 
+    /// What fragments will load after staging. A memory operand decoded by the fill
+    /// takes the declared element. With no declaration, keep the usual inference.
+    pub(crate) fn staged_fragment_source(
+        &self,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> comptime_type!(FragmentSource) {
+        scales::staged_fragment_source(self, decoded)
+    }
+
     /// This stage of `operand` with `operand`'s scales staged beside it as `spec` shapes it,
     /// where a stage keeps them beside it ([`decodes`](Tile::decodes)); itself otherwise.
     pub(crate) fn with_scales_staged(&self, operand: &Tile, #[comptime] spec: StageSpec) -> Tile {
@@ -1807,8 +1853,14 @@ impl Tile {
     /// Split of each operand, decided here and recorded on the sum, which every read of the
     /// operand into it and its drain follow ([`ScaleSplit`]). The drain applies what it takes
     /// once a cell.
-    pub(crate) fn with_operand_scales(&self, lhs: &Tile, rhs: &Tile) -> Tile {
-        scales::with_operand_scales(self, lhs, rhs)
+    pub(crate) fn with_operand_scales(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] lhs_source: FragmentSource,
+        #[comptime] rhs_source: FragmentSource,
+    ) -> Tile {
+        scales::with_operand_scales(self, lhs, rhs, lhs_source, rhs_source)
     }
 
     /// `operand` as a contraction into this sum reads it, marked with the split its decode

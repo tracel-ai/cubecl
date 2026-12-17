@@ -214,6 +214,7 @@ pub fn rescaled_accumulator<EA: Numeric>(
         rhs,
         semiring,
         comptime!(OpenedBy::RescaledAccumulator),
+        comptime!(None),
     );
     let instruction = sum.sum_instruction();
     let bounced = comptime!(instruction.takes_scratch());
@@ -406,8 +407,16 @@ pub fn accumulator<EA: Numeric>(
     lhs: &Tile,
     rhs: &Tile,
     #[comptime] semiring: Semiring,
+    #[comptime] decoded: Option<ElemType>,
 ) -> Tile {
-    opened_accumulator::<EA>(this, lhs, rhs, semiring, comptime!(OpenedBy::Accumulator))
+    opened_accumulator::<EA>(
+        this,
+        lhs,
+        rhs,
+        semiring,
+        comptime!(OpenedBy::Accumulator),
+        decoded,
+    )
 }
 
 #[cube]
@@ -975,13 +984,22 @@ fn opened_accumulator<EA: Numeric>(
     rhs: &Tile,
     #[comptime] semiring: Semiring,
     #[comptime] opened_by: OpenedBy,
+    #[comptime] decoded: Option<ElemType>,
 ) -> Tile {
     let place = comptime!(rows_along(
         &this.placement(),
         &lhs.placement().space,
         &rhs.placement().space
     ));
-    let call = plane_call::<EA>(&place, lhs, rhs, opened_by);
+    let lhs_source = lhs.staged_fragment_source(decoded);
+    let rhs_source = rhs.staged_fragment_source(decoded);
+    let call = plane_call_on::<EA>(
+        &place,
+        &lhs.placement().space,
+        lhs_source,
+        rhs_source,
+        opened_by,
+    );
     let place = comptime!(walk_contraction(
         &place,
         &lhs.placement().space,
@@ -998,33 +1016,13 @@ fn opened_accumulator<EA: Numeric>(
         accumulation: Accumulation::Contraction(semiring),
     });
     // The sum decides what it takes of its operands' scales.
-    accumulator_in::<EA>(&place, lhs, spec).with_operand_scales(lhs, rhs)
+    accumulator_in::<EA>(&place, lhs, spec).with_operand_scales(lhs, rhs, lhs_source, rhs_source)
 }
 
 /// The instruction a plane-held sum at `out` of `lhs · rhs`, summed in `EA`, contracts
 /// through on the device the kernel compiles for, at the shape of one of its calls, read off the
 /// device and its target as the kernel expands ([`Instruction::for_accumulator`],
 /// [`Instruction::for_stage_accumulator`], [`Instruction::for_rescaled_accumulator`]).
-#[cube]
-fn plane_call<EA: Numeric>(
-    #[comptime] out: &Placement,
-    lhs: &Tile,
-    rhs: &Tile,
-    #[comptime] opened_by: OpenedBy,
-) -> comptime_type!(ShapedInstruction) {
-    let lhs_source = lhs.fragment_source();
-    let rhs_source = rhs.fragment_source();
-    plane_call_on::<EA>(
-        out,
-        &lhs.placement().space,
-        lhs_source,
-        rhs_source,
-        opened_by,
-    )
-}
-
-/// [`plane_call`] of factors stated: the first's space, and the source each one's fragments load
-/// from.
 #[cube]
 fn plane_call_on<EA: Numeric>(
     #[comptime] out: &Placement,
