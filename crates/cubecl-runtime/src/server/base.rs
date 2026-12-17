@@ -1237,8 +1237,8 @@ pub trait ServerStorage: Server {
     /// # Guarantees
     ///
     /// - The handle is used like any other: bound to kernels, read, written and sliced. Only its
-    ///   memory stays its owner's: the server never moves it and never hands it to another
-    ///   allocation.
+    ///   memory stays its owner's: the server never moves it, never hands it to another
+    ///   allocation, and no handle of it is [mutable in place](Handle::can_mut).
     /// - The server holds `resource` until [`unregister_external`](Self::unregister_external)
     ///   hands it back or, once the handle and every binding of it are dropped, an explicit
     ///   cleanup releases it, which [`memory_cleanup`](Server::memory_cleanup) and an

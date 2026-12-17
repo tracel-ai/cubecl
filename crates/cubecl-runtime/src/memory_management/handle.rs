@@ -29,8 +29,10 @@ impl ManagedMemoryHandle {
         &self.descriptor
     }
 
-    /// Whether this handle and the pool's are the only handles of memory the device may write, so
-    /// the allocation can be written in place.
+    /// Whether this handle and the pool's are the only handles of memory the device may write and
+    /// the runtime owns, so the allocation can be written in place: never storage
+    /// [registered](crate::client::Client::register_external) from outside, whose contents are
+    /// its owner's.
     pub fn can_mut(&self) -> bool {
         writable_in_place(&self.descriptor, &self.handle_count)
     }
@@ -84,9 +86,10 @@ fn holds_more_than(shared: &Arc<ManagedMemoryDescriptor>, counted: &Arc<()>) -> 
     Arc::strong_count(shared) > Arc::strong_count(counted)
 }
 
-/// Whether memory the device may write has no handle besides `counted`'s own and the pool's.
+/// Whether memory the device may write and the runtime owns has no handle besides `counted`'s own
+/// and the pool's.
 fn writable_in_place(descriptor: &ManagedMemoryDescriptor, counted: &Arc<()>) -> bool {
-    Arc::strong_count(counted) <= 2 && descriptor.is_device_writable()
+    Arc::strong_count(counted) <= 2 && descriptor.is_device_writable() && !descriptor.is_external()
 }
 
 #[cfg(test)]

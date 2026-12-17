@@ -108,6 +108,13 @@ impl ManagedMemoryDescriptor {
         self.location().pool == super::IMPORTED_POOL_POS
     }
 
+    /// Whether this is storage [registered](crate::client::Client::register_external) from outside
+    /// the runtime.
+    #[doc(hidden)]
+    pub fn is_external(&self) -> bool {
+        self.location().pool == super::EXTERNAL_POOL_POS
+    }
+
     /// Whether the device may write this memory: never imported host memory, which the host and
     /// other devices read too.
     #[doc(hidden)]

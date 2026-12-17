@@ -1375,6 +1375,23 @@ mod tests {
         assert_eq!(memory.memory_report().external.page_count, 0);
     }
 
+    /// External storage is its owner's data, not an output to reuse: its handle is never mutable
+    /// in place, held alone or not, while a write aimed at it is still allowed.
+    #[test_log::test]
+    fn external_storage_is_never_mutable_in_place() {
+        let mut memory = memory(MemoryConfiguration::ExclusivePages);
+        let mut failures = ErrorGraph::default();
+        let handle = adopted_external(&mut memory, &mut failures);
+        let reserved = reserve(&mut memory, 64);
+
+        assert!(!handle.can_mut(), "held by its pool and one user");
+        assert!(reserved.can_mut(), "a reservation held the same way");
+        handle
+            .to_binding()
+            .ensure_device_writable()
+            .expect("a write aimed at external storage should be allowed");
+    }
+
     /// Only external storage nothing else holds is unregistered: a reservation, and storage a
     /// clone still holds, are refused and stay where they are.
     #[test_log::test]

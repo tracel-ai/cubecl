@@ -314,6 +314,52 @@ fn unregistering_a_held_buffer_is_refused_and_keeps_it() {
     assert!(view.buffer == buffer, "the registered buffer");
 }
 
+/// The owner's data is not the runtime's to overwrite: no handle of a registration, even one held
+/// alone, is mutable in place, which is what lets an operation write its output over an input. A
+/// write aimed at the registration still lands, and its last handle still unregisters it.
+#[test]
+fn a_registered_buffer_is_never_mutable_in_place() {
+    let (setup, device) = runtime();
+    let client = <WgpuRuntime>::client(&device);
+    let buffer = buffer(setup, VIEW, USAGE);
+    if refused_without_address(&client, &buffer) {
+        return;
+    }
+
+    let handle = client
+        .register_external::<Server>(WgpuResource::from_external_buffer(buffer.clone(), 0, VIEW))
+        .expect("a valid view should register");
+    assert!(!handle.can_mut(), "the registration's only handle");
+    let clone = handle.clone();
+    drop(handle);
+    assert!(!clone.can_mut(), "a clone left on its own");
+    let upper = clone.offset_start(VIEW / 2);
+    assert!(!upper.can_mut(), "a view into it");
+
+    let scratch = client.empty(VIEW as usize);
+    block_on(client.sync()).expect("the reservation should land");
+    assert!(scratch.can_mut(), "the runtime's own allocation still is");
+
+    let written: Vec<f32> = (0..LEN / 2).map(|i| 100.0 + i as f32).collect();
+    client.write(
+        &upper,
+        Bytes::from_bytes_vec(f32::as_bytes(&written).to_vec()),
+    );
+    block_on(client.sync()).expect("the write should land");
+    let mut expected = vec![0.0; LEN];
+    expected[LEN / 2..].copy_from_slice(&written);
+    assert_eq!(
+        owner_read(setup, &buffer),
+        expected,
+        "the write landed in place"
+    );
+
+    let view = client
+        .unregister_external::<Server>(upper)
+        .expect("the last handle, a view, should unregister");
+    assert!(view.buffer == buffer, "the registered buffer");
+}
+
 /// Neither a registration nor its release reaches a stream that records a graph, and the graph
 /// holds the registration it recorded until it is dropped.
 #[test]

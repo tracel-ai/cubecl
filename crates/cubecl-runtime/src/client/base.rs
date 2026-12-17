@@ -537,9 +537,11 @@ impl Client {
     ///
     /// # Guarantees
     ///
-    /// - The handle is used like any other: bound to kernels, read, written and sliced. Like any
-    ///   handle held alone, it [may be mutated in place](crate::server::Handle::can_mut), so an
-    ///   in-place operation writes the owner's memory.
+    /// - The handle is used like any other: bound to kernels, read, written and sliced. But no
+    ///   handle of it, not even one held alone, is
+    ///   [mutable in place](crate::server::Handle::can_mut), so an operation never puts its
+    ///   output over the owner's data, while a [write](Self::write) or a launch aimed at the
+    ///   handle writes the owner's memory.
     /// - The runtime never moves `resource`, never hands it to another allocation and never
     ///   counts it among the bytes it allocated.
     /// - The runtime holds `resource` until [`unregister_external`](Self::unregister_external)
