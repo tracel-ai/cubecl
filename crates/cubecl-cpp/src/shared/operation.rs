@@ -76,6 +76,18 @@ macro_rules! shared_op_with_out {
 }
 pub(crate) use shared_op_with_out;
 
+#[cfg(feature = "cuda")]
+macro_rules! packable {
+    ($ty: ty) => {
+        crate::cuda::packed_ops::packable!($ty);
+    };
+}
+#[cfg(not(feature = "cuda"))]
+macro_rules! packable {
+    ($ty: ty) => {};
+}
+pub(crate) use packable;
+
 pub trait OpExtCPP {
     fn to_cpp(&self, ctx: &Context) -> Result<String>;
 }

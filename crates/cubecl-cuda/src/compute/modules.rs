@@ -43,10 +43,11 @@ pub struct CudaCompiledKernel {
 impl CudaModules {
     /// `backend` is which one compiles here; see [`cache_namespace`].
     pub fn new(compiler: CudaArtifactCompiler, backend: CudaBackend) -> Self {
+        let target = compiler.target();
         let fingerprint = cache_namespace(
-            &format!("ptx_sm{}", compiler.arch().version),
+            &format!("ptx_sm{}", target.arch.version()),
             backend,
-            compiler.options().ptx_version,
+            target.options.ptx_version,
         );
 
         Self {
@@ -138,6 +139,7 @@ fn cache_namespace(
     ptx_version: Option<PtxVersion>,
 ) -> String {
     match (backend, ptx_version) {
+        #[cfg(feature = "cpp")]
         (CudaBackend::Cpp, _) => format!("{fingerprint}-cpp"),
         (CudaBackend::Llvm, None) => format!("{fingerprint}-llvm"),
         (CudaBackend::Llvm, Some(ptx_version)) => format!("{fingerprint}-llvm-{ptx_version}"),
@@ -228,6 +230,7 @@ mod tests {
     use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 
     /// See [`super::cache_namespace`] for why this must hold.
+    #[cfg(feature = "cpp")]
     #[test]
     fn cache_namespace_separates_backends() {
         assert_ne!(

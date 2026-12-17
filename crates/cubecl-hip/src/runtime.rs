@@ -18,15 +18,15 @@ use cubecl_core::{
         DeviceIdentity, DeviceProperties, FragmentPositions, HardwareProperties,
         MemoryDeviceProperties, MmaProperties, PciVendor, PhysicalDevice, StridedRunRead,
         TargetProperties, VectorSize,
-        amd::{AmdMatrixCore, GfxArch},
-        features::Plane,
+        amd::{AmdMatrixCore, AmdWmma, GfxArch},
+        features::{Features, Plane, Types},
     },
     server::ServerUtilities,
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
 };
+#[cfg(feature = "cpp")]
 use cubecl_cpp::{
-    hip::{self, arch::AmdWmma, mma::HipCmmaCompiler},
-    register_supported_types,
+    hip::{self, mma::HipCmmaCompiler},
     shared::{
         Architecture, CompilationOptions, CppSupportedFeatures, register_mma_features,
         register_scaled_mma_features, register_wmma_features,
@@ -76,6 +76,7 @@ impl DeviceService for HipComputeServer {
         // Parsed once, here, and handed to whichever backend compiles: the target feature
         // suffix (`xnack`, `sramecc`) is not part of the name the tables are keyed by.
         let gfx = GfxArch::parse(&probe.arch_name);
+        #[cfg(feature = "cpp")]
         let arch = gfx.family();
         // Each device's kernels read its own target properties, handed to its utilities below.
         // `Runtime::target_properties` is static, so it answers for whichever device came up
@@ -124,10 +125,20 @@ impl DeviceService for HipComputeServer {
                 .with_max_memory(max_memory as u64)
                 .with_max_allocation_size(max_memory as u64);
 
-        let supported_wmma_combinations =
-            HipCmmaCompiler::RocWmma.supported_cmma_combinations(&arch);
-        let supported_mma_combinations = hip::supported_mma_combinations(&arch);
-        let supported_scaled_mma_combinations = hip::supported_scaled_mma_combinations(&arch);
+        #[cfg(feature = "cpp")]
+        let (
+            supported_wmma_combinations,
+            supported_mma_combinations,
+            supported_scaled_mma_combinations,
+        ) = (
+            HipCmmaCompiler::RocWmma.supported_cmma_combinations(&arch),
+            hip::supported_mma_combinations(&arch),
+            hip::supported_scaled_mma_combinations(&arch),
+        );
+        #[cfg(feature = "cpp")]
+        let min_tensor_cores_dim = (!supported_wmma_combinations.is_empty()).then_some(16);
+        #[cfg(not(feature = "cpp"))]
+        let min_tensor_cores_dim = None;
 
         let topology = HardwareProperties {
             load_width: 128,
@@ -145,11 +156,7 @@ impl DeviceService for HipComputeServer {
             // and the cube count bears no relation to the device it runs on.
             num_streaming_multiprocessors: probe.num_sms,
             num_tensor_cores: None,
-            min_tensor_cores_dim: if supported_wmma_combinations.is_empty() {
-                None
-            } else {
-                Some(16)
-            },
+            min_tensor_cores_dim,
             num_cpu_cores: None,
             num_cpu_physical_cores: None,
             last_level_cache_size: None,
@@ -166,7 +173,10 @@ impl DeviceService for HipComputeServer {
         let fingerprint = format!("hip-kernel_{}", probe.arch_name);
 
         let mut device_props = DeviceProperties::new(
-            Default::default(),
+            Features {
+                types: Types::gpu_baseline(),
+                ..Default::default()
+            },
             mem_properties.clone(),
             topology,
             TimingMethod::Device,
@@ -176,7 +186,6 @@ impl DeviceService for HipComputeServer {
                 physical: Some(probe.physical.clone()),
             },
         );
-        register_supported_types(&mut device_props);
         // No currently supported AMD architecture (up to RDNA4 gfx120x and CDNA3 gfx94x) has
         // hardware `f32 -> bf16` (`v_cvt_pk_bf16_f32`); both LLVM and HIP C++ lower it in software.
         // Revisit once `gfx950` / `gfx1250` are added to `AMDArchitecture`.
@@ -210,9 +219,12 @@ impl DeviceService for HipComputeServer {
             .insert(Plane::NonUniformControlFlow);
         device_props.features.host_memory_import = probe.host_memory_import;
 
-        register_wmma_features(supported_wmma_combinations, &mut device_props);
-        register_mma_features(supported_mma_combinations, &mut device_props);
-        register_scaled_mma_features(supported_scaled_mma_combinations, &mut device_props);
+        #[cfg(feature = "cpp")]
+        {
+            register_wmma_features(supported_wmma_combinations, &mut device_props);
+            register_mma_features(supported_mma_combinations, &mut device_props);
+            register_scaled_mma_features(supported_scaled_mma_combinations, &mut device_props);
+        }
 
         // Which backend compiles here decides what may be advertised: a feature the selected
         // one cannot honour is a kernel that fails to compile rather than a slower one.
@@ -223,6 +235,7 @@ impl DeviceService for HipComputeServer {
         }
 
         let comp_opts = HipCompilationOptions {
+            #[cfg(feature = "cpp")]
             cpp: CompilationOptions {
                 warp_size: arch.warp_size() as usize,
                 supports_features: CppSupportedFeatures {
@@ -360,6 +373,7 @@ fn target_properties_for(core: Option<AmdMatrixCore>, backend: HipBackend) -> Ta
             FragmentPositions::AsElementPositions,
             StridedRunRead::ElementWise,
         ),
+        #[cfg(feature = "cpp")]
         HipBackend::Cpp => (FragmentPositions::Hidden, StridedRunRead::Whole),
     };
     TargetProperties {
@@ -550,12 +564,15 @@ mod tests {
                 FragmentPositions::AsElementPositions,
                 "{core:?}"
             );
-            let cpp = target_properties_for(core, HipBackend::Cpp).mma;
-            assert_eq!(
-                cpp.fragment_positions,
-                FragmentPositions::Hidden,
-                "{core:?}"
-            );
+            #[cfg(feature = "cpp")]
+            {
+                let cpp = target_properties_for(core, HipBackend::Cpp).mma;
+                assert_eq!(
+                    cpp.fragment_positions,
+                    FragmentPositions::Hidden,
+                    "{core:?}"
+                );
+            }
         }
     }
 
@@ -566,7 +583,10 @@ mod tests {
         let core = Some(AmdMatrixCore::Wmma(AmdWmma::Rdna3));
         let llvm = target_properties_for(core, HipBackend::Llvm).mma;
         assert_eq!(llvm.strided_run_read, StridedRunRead::ElementWise);
-        let cpp = target_properties_for(core, HipBackend::Cpp).mma;
-        assert_eq!(cpp.strided_run_read, StridedRunRead::Whole);
+        #[cfg(feature = "cpp")]
+        {
+            let cpp = target_properties_for(core, HipBackend::Cpp).mma;
+            assert_eq!(cpp.strided_run_read, StridedRunRead::Whole);
+        }
     }
 }

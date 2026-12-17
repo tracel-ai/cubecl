@@ -137,13 +137,14 @@ impl CompilationTarget for HipModules {
 /// while measuring nothing.
 fn cache_namespace(fingerprint: &str, backend: HipBackend) -> String {
     let backend = match backend {
+        #[cfg(feature = "cpp")]
         HipBackend::Cpp => "cpp",
         HipBackend::Llvm => "llvm",
     };
     format!("{fingerprint}-{backend}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpp"))]
 mod tests {
     /// See [`super::cache_namespace`] for why this must hold.
     #[test]

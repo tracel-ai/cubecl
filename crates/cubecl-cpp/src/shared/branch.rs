@@ -193,10 +193,12 @@ unrolling!(SelectOp);
 #[cfg(test)]
 mod tests {
     use super::push_string_literal;
+    #[cfg(feature = "cuda")]
     use crate::{
         shared::{CompilationOptions, CppCompiler, register_supported_types},
         target::Cuda,
     };
+    #[cfg(feature = "cuda")]
     use cubecl_core::{
         Compiler,
         ir::settings::DebugInfo,
@@ -204,11 +206,14 @@ mod tests {
             SOURCE_PATH, nested_calls_kernel, offline_device_properties, source_line,
         },
     };
+    #[cfg(feature = "cuda")]
     use cubecl_runtime::kernel::CubeKernel;
+    #[cfg(feature = "cuda")]
     use std::sync::Arc;
 
     /// The CUDA source of `nested_calls` at the debug level `level`. The level is set after the
     /// resolution, which gives a `dev` build at least line tables, as `CUBECL_DEBUG_INFO` does.
+    #[cfg(feature = "cuda")]
     fn source(level: DebugInfo) -> String {
         let mut properties = offline_device_properties(32);
         register_supported_types(&mut properties);
@@ -221,13 +226,16 @@ mod tests {
     }
 
     /// A file and a line in it.
+    #[cfg(feature = "cuda")]
     type SourceLine<'a> = (&'a str, u32);
 
     /// Whether a code line is a statement, and the text of the statement in the source.
+    #[cfg(feature = "cuda")]
     type Statement = (fn(&str) -> bool, &'static str);
 
     /// Each code line of `source`, with the file and the line that the C++ compiler gives it after
     /// the `#line` directives.
+    #[cfg(feature = "cuda")]
     fn compiled_lines(source: &str) -> Vec<(&str, Option<SourceLine<'_>>)> {
         let mut next = None;
         source
@@ -247,8 +255,12 @@ mod tests {
 
     /// Each statement gets the line of its innermost `#[cube]` frame, also where a directive is
     /// left out because the line count already gives that line, and after a call returns.
+    #[cfg(feature = "cuda")]
     #[test]
     fn statements_have_the_lines_of_their_source() {
+        if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO == DebugInfo::None {
+            return;
+        }
         let source = source(DebugInfo::LineTables);
         let starts_a_line = source
             .match_indices("#line")
@@ -295,6 +307,7 @@ mod tests {
     }
 
     /// Without debug data, the source has no directive, although the ops have locations.
+    #[cfg(feature = "cuda")]
     #[test]
     fn no_line_directives_without_debug_data() {
         let source = source(DebugInfo::None);
