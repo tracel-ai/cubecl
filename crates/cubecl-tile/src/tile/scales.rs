@@ -938,30 +938,61 @@ mod tests {
 
     #[test]
     fn a_decoded_partner_leaves_the_outer_scale_on_the_sum() {
+        // On RDNA4 a lane run is optional for one instruction and required for a deeper fragment.
+        contract_with_decoded_partner(16);
+        contract_with_decoded_partner(32);
+    }
+
+    fn contract_with_decoded_partner(k: usize) {
+        use crate::Levels;
         use crate::ops::matmul::instruction::tests::{F16, rdna};
+        use crate::stage::pipeline::payload::base::{StageRequest, stage_one};
+        use crate::stage::rendezvous::base::MeetingExpand;
         use cubecl::ir::FloatKind;
+        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
         use cubecl::quant::scheme::QuantValue;
 
         let scope = test_scope();
         scope.device_properties(std::sync::Arc::new(rdna()));
+        scope.state_mut().target_properties.mma =
+            AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties();
         let out = shared(&scope, &[(M, 16), (N, 16)]);
         let blocks = packed(&scope, &[(M, 16)], Field::Fp8(Fp8Format::E4M3));
         let global = Procedural::__expand_constant_tile::<f32>(&scope, 0.5);
-        let codes = packed(&scope, &[(M, 16), (K, 16)], Field::Quant(QuantValue::E2M1))
+        let codes = packed(&scope, &[(M, 16), (K, k)], Field::Quant(QuantValue::E2M1))
             .__expand_mul_method(&scope, &blocks)
             .__expand_mul_method(&scope, &global)
             .__expand_scales_kept_beside_method(&scope);
-        let rhs = packed(&scope, &[(N, 16), (K, 16)], Field::Float(FloatKind::F32));
+        let rhs = packed(&scope, &[(N, 16), (K, k)], Field::Float(FloatKind::F32));
 
-        let sum = out.__expand_accumulator_with_decoded_method::<f32>(
+        let decoded = Some(F16);
+        let mut sum = out.__expand_accumulator_with_decoded_method::<f32>(
             &scope,
             &codes,
             &rhs,
             crate::Semiring::SumProd,
-            Some(F16),
+            decoded,
         );
         let split = sum.carried_scales().taken_on(Side::Lhs);
         assert_eq!(split.sum.outer_level_count, 1);
+
+        let spec = StageSpec {
+            level: Levels::leaf(&[(K, k)]).walk_every(&[K]).level(),
+            owner: StageOwner::CUBE,
+            depth: 0,
+            request: StageRequest {
+                storage: StageStorage::STRIDED,
+                width: None,
+                contracted: Some(K),
+                decoded,
+            },
+        };
+        let mut left = stage_one::expand(&scope, &codes, spec.clone());
+        let mut right = stage_one::expand(&scope, &rhs, spec);
+        let meeting = MeetingExpand::Cube;
+        meeting.__expand_fill_method(&scope, &mut left, &codes);
+        meeting.__expand_fill_method(&scope, &mut right, &rhs);
+        sum.__expand_mma_method(&scope, &left, &right);
     }
 
     /// A `4 × 8` sum over `M × N` that decided `TAKEN` for its `lhs` over `M × K`.

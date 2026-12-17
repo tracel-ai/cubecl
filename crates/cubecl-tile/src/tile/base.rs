@@ -303,6 +303,14 @@ impl Tile {
     ///
     /// - Every operand contracted into the sum is `lhs` or `rhs`, a window of one, a stage of
     ///   one, or fragments of one loaded for this sum ([`mma`](Tile::mma)).
+    /// - `semiring` is [`Semiring::SumProd`] and the device supports the product.
+    /// - If the tile layer must walk the leaf in steps along the contraction, exactly one
+    ///   contracted dimension has extent greater than one.
+    /// - If the tile layer must subdivide the output leaf into instruction cells, its rows
+    ///   and columns each span one dimension. For other layouts, specify the steps or cells
+    ///   explicitly as a level below the leaf.
+    /// - With plane group MMA, each group owns a distinct output box. Plane groups split
+    ///   only dimensions present in the output.
     ///
     /// # Guarantees
     ///
@@ -310,8 +318,10 @@ impl Tile {
     ///
     /// # Panics
     ///
-    /// - Expansion panics in [`mma`](Tile::mma) when the Assumption is broken by a read under
-    ///   another split.
+    /// - Opening the sum panics during expansion if no instruction matches, the semiring
+    ///   differs from [`Semiring::SumProd`], or the placement violates the restrictions on
+    ///   implicit steps, cell subdivision or plane group ownership.
+    /// - [`mma`](Tile::mma) panics during expansion if a read uses a different scale split.
     pub fn accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,
@@ -328,7 +338,7 @@ impl Tile {
     /// # Assumptions
     ///
     /// - The assumptions of [`accumulator`](Self::accumulator) apply. Each decoded stage
-    ///   holds the declared element. The device supports the product under [`Semiring::SumProd`].
+    ///   holds the declared element when one is supplied.
     ///
     /// # Guarantees
     ///
@@ -337,8 +347,7 @@ impl Tile {
     ///
     /// # Panics
     ///
-    /// - In addition to [`accumulator`](Self::accumulator)'s panics, expansion panics if no
-    ///   instruction matches or the semiring differs from [`Semiring::SumProd`].
+    /// - As for [`accumulator`](Self::accumulator).
     pub fn accumulator_with_decoded<EA: Numeric>(
         &self,
         lhs: &Tile,
