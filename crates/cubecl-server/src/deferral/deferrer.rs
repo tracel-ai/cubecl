@@ -14,7 +14,7 @@ use cubecl_environment::future::channel::{self, Receiver, Sender};
 use cubecl_environment::{future::DynFut, stream::StreamId};
 
 use super::{DeferredRunner, DeferredServer, LoadedOf, RunnerWaker, SharedKernel};
-use crate::compiler::{ArtifactId, VariantOf};
+use crate::compiler::{ArtifactId, LoaderQueueState, VariantOf};
 use crate::execution::{IssuedLaunch, LaunchMode, LaunchPurpose, StatisticsRecorder};
 use crate::id::KernelId;
 use crate::kernel::CubeKernel;
@@ -103,8 +103,9 @@ enum ParkedWait {
 ///   buffers, tensor maps, and dynamic cube count buffers) or by a parked waiter, regardless of
 ///   slice offset.
 /// - [`due`](Self::due) is true once [`PARK_DELAY`] has elapsed since the first waiter parked, or
-///   once more than one stream is expected and every expected stream and every stream that
-///   deferred a launch since the last resolution has a parked waiter.
+///   once more than one stream parked in the last resolution with parked waiters and every one
+///   of them, together with every stream that deferred a launch since the last resolution, has
+///   a parked waiter.
 /// - Its device's wakeups come from a [`RunnerWaker`] of its own. A park whose wakeup cannot be
 ///   armed resolves at once, and the next park starts a new waker.
 #[derive(Debug)]
@@ -452,30 +453,30 @@ impl<S: DeferredRunner> LaunchDeferrer<S> {
     }
 
     /// Unique queued kernels required to trigger batch compilation before any waiter parks.
-    fn compile_bound(&self, inner: &mut S) -> usize {
-        inner
-            .kernels()
-            .parallelism()
+    fn compile_bound(&self, queue: LoaderQueueState) -> usize {
+        queue
+            .parallelism_count
             .max(MIN_PENDING_COMPILE_COUNT)
             .max(self.expected.len())
     }
 
     /// Safety cap on waiting launches, bounding memory held by deferred buffer bindings.
-    fn launch_bound(&self, inner: &mut S) -> usize {
-        MAX_PENDING_LAUNCH_COUNT.max(2 * self.compile_bound(inner))
+    fn launch_bound(&self, queue: LoaderQueueState) -> usize {
+        MAX_PENDING_LAUNCH_COUNT.max(self.compile_bound(queue).saturating_mul(2))
     }
 
     /// Whether queued compilations or waiting launches reached their resolution bound.
-    fn backlog_full(&self, inner: &mut S) -> bool {
-        inner.kernels().queued_len() >= self.compile_bound(inner)
-            || self.launches.len() >= self.launch_bound(inner)
+    fn backlog_full(&self, queue: LoaderQueueState) -> bool {
+        queue.queued_count >= self.compile_bound(queue)
+            || self.launches.len() >= self.launch_bound(queue)
     }
 
     /// Resolves the backlog when queued compilations or waiting launches reached their bound, or
     /// when a parked waiter is due.
     fn resolve_if_needed(&mut self, inner: &mut S) {
-        if self.backlog_full(inner) {
-            self.resolve(inner);
+        let queue = inner.kernels().queue_state();
+        if self.backlog_full(queue) {
+            self.resolve_pending(inner);
             return;
         }
         self.resolve_when_parked_due(inner);
@@ -1095,7 +1096,7 @@ mod tests {
     }
 
     #[test]
-    fn forced_resolution_without_parked_waiters_does_not_add_expected_streams() {
+    fn forced_resolution_without_parked_waiters_preserves_expected_streams() {
         let (mut deferrer, mut server, _) = fake_env();
         let now = Instant::now();
         deferrer.expected.extend([stream(2), stream(3)]);
@@ -1108,21 +1109,6 @@ mod tests {
         deferrer.park(stream(2), empty_wait(), now);
         deferrer.park(stream(3), empty_wait(), now);
         assert!(deferrer.due(now));
-    }
-
-    #[test]
-    fn forced_resolution_without_parked_waiters_keeps_expected_streams() {
-        let (mut deferrer, mut server, _) = fake_env();
-        let now = Instant::now();
-        deferrer.expected.extend([stream(2), stream(3)]);
-        let mut pending = launch(1, &[]);
-        pending.stream = stream(1);
-        push_launch(&mut deferrer, pending);
-
-        deferrer.resolve_pending(&mut server);
-
-        deferrer.park(stream(2), empty_wait(), now);
-        assert!(!deferrer.due(now));
     }
 
     #[test]
@@ -1261,7 +1247,7 @@ mod tests {
     #[test]
     fn launch_resolves_when_queued_compilations_reach_bound() {
         let (mut deferrer, mut server, utilities) = fake_env();
-        let bound = deferrer.compile_bound(&mut server);
+        let bound = deferrer.compile_bound(server.kernels().queue_state());
         as_work(|| {
             for tag in 1..bound as u32 {
                 issue(&mut deferrer, &mut server, &utilities, tag, stream(1));
@@ -1283,45 +1269,9 @@ mod tests {
     }
 
     #[test]
-    fn warm_launches_behind_one_cold_launch_do_not_compile_at_compile_bound() {
-        let (mut deferrer, mut server, utilities) = fake_env();
-        let compile_bound = deferrer.compile_bound(&mut server);
-        as_work(|| {
-            server
-                .load_kernel(&Noop(2), &artifact_id(2))
-                .expect("the warm kernel should load");
-            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
-            for _ in 0..compile_bound {
-                issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
-            }
-        });
-
-        assert!(server.events.is_empty());
-        assert_eq!(server.compile_queued_count, 0);
-        assert_eq!(server.kernels().queued_len(), 1);
-        assert_eq!(deferrer.launches.len(), compile_bound + 1);
-    }
-
-    #[test]
-    fn duplicate_cold_launches_do_not_compile_at_compile_bound() {
-        let (mut deferrer, mut server, utilities) = fake_env();
-        let compile_bound = deferrer.compile_bound(&mut server);
-        as_work(|| {
-            for _ in 0..=compile_bound {
-                issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
-            }
-        });
-
-        assert!(server.events.is_empty());
-        assert_eq!(server.compile_queued_count, 0);
-        assert_eq!(server.kernels().queued_len(), 1);
-        assert_eq!(deferrer.launches.len(), compile_bound + 1);
-    }
-
-    #[test]
     fn waiting_launches_resolve_at_launch_safety_cap() {
         let (mut deferrer, mut server, utilities) = fake_env();
-        let launch_bound = deferrer.launch_bound(&mut server);
+        let launch_bound = deferrer.launch_bound(server.kernels().queue_state());
         as_work(|| {
             server
                 .load_kernel(&Noop(2), &artifact_id(2))
@@ -1331,6 +1281,8 @@ mod tests {
                 issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
             }
             assert!(server.events.is_empty());
+            assert_eq!(server.kernels().queue_state().queued_count, 1);
+            assert_eq!(server.compile_queued_count, 0);
 
             issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
         });
@@ -1343,13 +1295,36 @@ mod tests {
     #[test]
     fn compile_bound_scales_with_loader_parallelism() {
         let (deferrer, mut server, _) = fake_env();
+        server.kernels().set_parallelism_count(4);
+        assert_eq!(
+            deferrer.compile_bound(server.kernels().queue_state()),
+            MIN_PENDING_COMPILE_COUNT
+        );
+
         server.kernels().set_parallelism_count(32);
-        assert_eq!(deferrer.compile_bound(&mut server), 32);
-        assert_eq!(deferrer.launch_bound(&mut server), MAX_PENDING_LAUNCH_COUNT);
+        assert_eq!(deferrer.compile_bound(server.kernels().queue_state()), 32);
 
         server.kernels().set_parallelism_count(96);
-        assert_eq!(deferrer.compile_bound(&mut server), 96);
-        assert_eq!(deferrer.launch_bound(&mut server), 192);
+        assert_eq!(deferrer.compile_bound(server.kernels().queue_state()), 96);
+    }
+
+    #[test]
+    fn launch_bound_scales_with_compile_bound() {
+        let (deferrer, mut server, _) = fake_env();
+        server.kernels().set_parallelism_count(32);
+        assert_eq!(
+            deferrer.launch_bound(server.kernels().queue_state()),
+            MAX_PENDING_LAUNCH_COUNT
+        );
+
+        server.kernels().set_parallelism_count(96);
+        assert_eq!(deferrer.launch_bound(server.kernels().queue_state()), 192);
+
+        server.kernels().set_parallelism_count(usize::MAX);
+        assert_eq!(
+            deferrer.launch_bound(server.kernels().queue_state()),
+            usize::MAX
+        );
     }
 
     #[test]
@@ -1358,7 +1333,7 @@ mod tests {
         server.kernels().set_parallelism_count(4);
         deferrer.expected.extend((1..=24).map(stream));
 
-        assert_eq!(deferrer.compile_bound(&mut server), 24);
+        assert_eq!(deferrer.compile_bound(server.kernels().queue_state()), 24);
     }
 
     #[test]

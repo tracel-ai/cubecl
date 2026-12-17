@@ -1025,7 +1025,7 @@ impl Server for CpuComputeServer {
     }
 
     fn compile_queued(&mut self) {
-        if self.kernels.has_queued() {
+        if self.kernels.queue_state().queued_count > 0 {
             self.pause_execution();
             self.kernels.compile_queued(self.scheduler.logger());
         }

@@ -28,9 +28,9 @@ use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 /// eager [`DeferredRunner`].
 ///
 /// Launches issued for work whose kernels are not loaded wait together across streams while reads
-/// and syncs park behind them. Once every expected stream parks, a waiter reaches the park delay,
-/// the backlog fills, or an observing call arrives, all waiting kernels compile in one parallel
-/// batch and the launches and waiters execute in arrival order.
+/// and syncs park behind them. Once every expected stream parks when more than one is expected, a
+/// waiter reaches the park delay, the backlog fills, or an observing call arrives, all waiting
+/// kernels compile in one parallel batch and the launches and waiters execute in arrival order.
 ///
 /// On single-threaded builds, every call forwards directly to the inner server with no deferral.
 ///
