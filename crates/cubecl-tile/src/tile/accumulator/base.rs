@@ -991,10 +991,8 @@ fn opened_accumulator<EA: Numeric>(
         &lhs.placement().space,
         &rhs.placement().space
     ));
-    let lhs_source = lhs.fragment_source();
-    let rhs_source = rhs.fragment_source();
-    let lhs_source = comptime!(lhs_source.with_decoded_element(decoded));
-    let rhs_source = comptime!(rhs_source.with_decoded_element(decoded));
+    let lhs_source = lhs.staged_fragment_source(decoded);
+    let rhs_source = rhs.staged_fragment_source(decoded);
     let call = plane_call_on::<EA>(
         &place,
         &lhs.placement().space,

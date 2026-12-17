@@ -16,6 +16,7 @@ use crate::space::dimension::Dimension;
 use crate::space::matrix::MatrixDimensions;
 use crate::stage::pipeline::payload::base::{StageOperand, StageSpec};
 use crate::stage::rendezvous::base::Meeting;
+use crate::stage::staged::StageElement;
 use crate::tile::base::{Tile, TileExpand};
 use crate::tile::factor::{FactorExpand, FactorReader, FactorReaderExpand};
 use crate::tile::kind::base::{TileKind, TileKindExpand};
@@ -271,6 +272,21 @@ pub fn decodes(this: &Tile) -> comptime_type!(bool) {
 #[cube]
 pub fn scales_beside(this: &Tile) -> comptime_type!(bool) {
     intrinsic!(|scope| !looks_up(this) && this.carried_scales().staged_beside(scope))
+}
+
+/// [`Tile::staged_fragment_source`].
+#[cube]
+pub fn staged_fragment_source(
+    this: &Tile,
+    #[comptime] decoded: Option<ElemType>,
+) -> comptime_type!(FragmentSource) {
+    let memory = this.is_memory();
+    let staged = this.stage_element_for(decoded);
+    let source = this.fragment_source();
+    comptime!(match (memory, staged, decoded) {
+        (true, StageElement::Decoded, Some(element)) => FragmentSource::Values(element),
+        _ => source,
+    })
 }
 
 /// [`Tile::fragment_source`].
@@ -879,6 +895,40 @@ mod tests {
             &rhs,
             crate::Semiring::SumProd,
             Some(tf32),
+        );
+        assert_eq!(
+            sum.__expand_sum_instruction_method(&scope),
+            Instruction::Cmma
+        );
+    }
+
+    #[test]
+    fn a_scaled_plain_input_selects_its_decoded_stage_element() {
+        use crate::ops::matmul::instruction::{
+            Instruction,
+            tests::{F16, plain, shape},
+        };
+
+        let scope = test_scope();
+        let mut device = plain();
+        device.features.matmul.cmma.insert(shape(16, 16, 16));
+        scope.device_properties(std::sync::Arc::new(device));
+
+        let out = shared(&scope, &[(M, 16), (N, 16)]);
+        let scale = Procedural::__expand_constant_tile::<f32>(&scope, 0.5);
+        let lhs = shared(&scope, &[(M, 16), (K, 16)]).__expand_mul_method(&scope, &scale);
+        let rhs = Tile::__expand_shared::<half::f16>(
+            &scope,
+            Space::new(&[(N, 16), (K, 16)]),
+            StageStorage::STRIDED,
+        );
+
+        let sum = out.__expand_accumulator_with_decoded_method::<f32>(
+            &scope,
+            &lhs,
+            &rhs,
+            crate::Semiring::SumProd,
+            Some(F16),
         );
         assert_eq!(
             sum.__expand_sum_instruction_method(&scope),

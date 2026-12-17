@@ -321,8 +321,9 @@ impl Tile {
         self.accumulator_with_decoded::<EA>(lhs, rhs, semiring, comptime!(None))
     }
 
-    /// Open an [`accumulator`](Self::accumulator) before staging when neither operand
-    /// names the element its stage fill decodes into.
+    /// Open an [`accumulator`](Self::accumulator) before staging, declaring the element
+    /// the fill decodes operands into. A plain operand can also be decoded when the
+    /// fill applies its scales.
     ///
     /// # Assumptions
     ///
@@ -1822,6 +1823,15 @@ impl Tile {
     /// ([`Instruction::for_accumulator`](crate::Instruction::for_accumulator)).
     pub(crate) fn fragment_source(&self) -> comptime_type!(FragmentSource) {
         scales::fragment_source(self)
+    }
+
+    /// What fragments will load after staging. A memory operand decoded by the fill
+    /// takes the declared element. With no declaration, keep the usual inference.
+    pub(crate) fn staged_fragment_source(
+        &self,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> comptime_type!(FragmentSource) {
+        scales::staged_fragment_source(self, decoded)
     }
 
     /// This stage of `operand` with `operand`'s scales staged beside it as `spec` shapes it,

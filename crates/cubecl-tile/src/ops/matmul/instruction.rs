@@ -216,15 +216,6 @@ pub enum FragmentSource {
 }
 
 impl FragmentSource {
-    /// Resolve a fill-decoded operand at the element held by its stage. Without a
-    /// declared element it must still infer one from the other operand.
-    pub(crate) fn with_decoded_element(self, decoded: Option<ElemType>) -> Self {
-        match (self, decoded) {
-            (Self::Decoded, Some(element)) => Self::Values(element),
-            _ => self,
-        }
-    }
-
     /// Whether these are packed codes a contraction's fragment loads decode as they load them,
     /// in lane runs or steps, or one fragment at a time where neither applies: the reads whose
     /// decode follows the [`ScaleSplit`](crate::ScaleSplit) the sum opened over them decided.
