@@ -82,7 +82,7 @@ pub struct MetalBindings {
 }
 
 /// Metal, as the shared command sees it.
-pub(crate) struct Metal;
+pub struct Metal;
 
 impl Driver for Metal {
     type Backend = MetalEventStreamSyncer;

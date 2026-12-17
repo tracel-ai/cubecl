@@ -1,13 +1,14 @@
 use core::cell::Ref;
 
 use cubecl_core::ir::{
-    AddressSpace, ContextExt, GlobalState,
+    AddressSpace, ContextExt, GlobalState, aligned,
     attributes::{
         ATTR_BUFFER_BINDING, ATTR_BUFFER_IO, BufferBindingAttr, BufferIOAttr, FuncInterface,
     },
     interfaces::TypedExt,
     match_ty,
     prelude::*,
+    scalar, sized,
     types::{
         ArrayType, AtomicType, PointerType, RuntimeArrayType, StructType, VectorType, scalar::*,
     },
@@ -17,14 +18,98 @@ use pliron::{
         attributes::TypeAttr,
         types::{IntegerType, Signedness, UnitType},
     },
+    derive::format,
     r#type::TypedHandle,
 };
 
 use crate::{
-    cuda::ty::*,
     error::CompileError,
     target::{Shared, dispatch_target},
 };
+
+#[pliron_type(
+    name = "cpp.f16x2",
+    format = "",
+    generate_get = true,
+    verifier = "succ"
+)]
+#[derive(new, Hash, PartialEq, Eq, Debug, Clone, Copy)]
+pub struct Float16x2Type;
+sized!(Float16x2Type, size_of::<u32>());
+aligned!(Float16x2Type, align_of::<u32>());
+scalar!(Float16x2Type);
+
+#[pliron_type(
+    name = "cpp.bf16x2",
+    format = "",
+    generate_get = true,
+    verifier = "succ"
+)]
+#[derive(new, Hash, PartialEq, Eq, Debug, Clone, Copy)]
+pub struct BFloat16x2Type;
+sized!(BFloat16x2Type, size_of::<u32>());
+aligned!(BFloat16x2Type, align_of::<u32>());
+scalar!(BFloat16x2Type);
+
+#[pliron_type(
+    name = "cuda.ue8m0x2",
+    format = "",
+    generate_get = true,
+    verifier = "succ"
+)]
+#[derive(Debug, Hash, PartialEq, Eq)]
+pub struct Float8E8M0x2Type;
+sized!(Float8E8M0x2Type, size_of::<u16>());
+aligned!(Float8E8M0x2Type, align_of::<u16>());
+scalar!(Float8E8M0x2Type);
+
+#[pliron_type(
+    name = "cuda.e4m3x2",
+    format = "",
+    generate_get = true,
+    verifier = "succ"
+)]
+#[derive(Debug, Hash, PartialEq, Eq)]
+pub struct Float8E4M3x2Type;
+sized!(Float8E4M3x2Type, size_of::<u16>());
+aligned!(Float8E4M3x2Type, align_of::<u16>());
+scalar!(Float8E4M3x2Type);
+
+#[pliron_type(
+    name = "cuda.e5m2x2",
+    format = "",
+    generate_get = true,
+    verifier = "succ"
+)]
+#[derive(Debug, Hash, PartialEq, Eq)]
+pub struct Float8E5M2x2Type;
+sized!(Float8E5M2x2Type, size_of::<u16>());
+aligned!(Float8E5M2x2Type, align_of::<u16>());
+scalar!(Float8E5M2x2Type);
+
+#[pliron_type(
+    name = "cuda.e3m2x2",
+    format = "",
+    generate_get = true,
+    verifier = "succ"
+)]
+#[derive(Debug, Hash, PartialEq, Eq)]
+pub struct Float6E3M2x2Type;
+sized!(Float6E3M2x2Type, size_of::<u16>());
+aligned!(Float6E3M2x2Type, align_of::<u16>());
+scalar!(Float6E3M2x2Type);
+
+#[pliron_type(
+    name = "cuda.e2m3x2",
+    format = "",
+    generate_get = true,
+    verifier = "succ"
+)]
+#[derive(Debug, Hash, PartialEq, Eq)]
+pub struct Float6E2M3x2Type;
+sized!(Float6E2M3x2Type, size_of::<u16>());
+aligned!(Float6E2M3x2Type, align_of::<u16>());
+scalar!(Float6E2M3x2Type);
 
 macro_rules! shared_ty {
     ($ty: ty, $impl: expr) => {

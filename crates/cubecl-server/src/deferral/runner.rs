@@ -18,7 +18,7 @@ pub type LoadedOf<S> = <<S as DeferredRunner>::Target as CompilationTarget>::Loa
 ///
 /// Implementations provide eager [`Server`](crate::server::Server) operations with no deferral
 /// logic of their own; [`DeferredServer`](super::DeferredServer) coordinates deferral, batch
-/// compilation, parked reads/syncs, profile-window tracking, and teardown ordering.
+/// compilation, parked reads/syncs/checks, profile-window tracking, and teardown ordering.
 ///
 /// # Assumptions
 ///

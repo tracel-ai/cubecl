@@ -4,6 +4,10 @@
 //! All targets optimize with a target machine; GPU targets also finalize entry points
 //! and emit object code here.
 
+#[cfg(feature = "cpu")]
+use llvm_sys::target_machine::{
+    LLVMGetDefaultTargetTriple, LLVMGetHostCPUFeatures, LLVMGetHostCPUName,
+};
 #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
 use llvm_sys::{
     LLVMAttributeFunctionIndex, LLVMTypeKind,
@@ -26,8 +30,7 @@ use llvm_sys::{
     target::{LLVMDisposeTargetData, LLVMSetModuleDataLayout},
     target_machine::{
         LLVMCodeGenFileType, LLVMCodeGenOptLevel, LLVMCodeModel, LLVMCreateTargetDataLayout,
-        LLVMCreateTargetMachine, LLVMDisposeTargetMachine, LLVMGetDefaultTargetTriple,
-        LLVMGetHostCPUFeatures, LLVMGetHostCPUName, LLVMGetTargetFromTriple, LLVMRelocMode,
+        LLVMCreateTargetMachine, LLVMDisposeTargetMachine, LLVMGetTargetFromTriple, LLVMRelocMode,
         LLVMTargetMachineEmitToMemoryBuffer, LLVMTargetMachineRef,
     },
     transforms::pass_builder::{
@@ -515,6 +518,7 @@ pub(crate) struct TargetMachine(LLVMTargetMachineRef);
 impl TargetMachine {
     /// Builds a machine for the host CPU and all its detected features, with `code_model`, and
     /// sets the module's target triple and data layout. The native target must be initialized.
+    #[cfg(feature = "cpu")]
     pub(crate) fn native(module: &LlvmModule, code_model: LLVMCodeModel) -> Result<Self, String> {
         // SAFETY: host queries return owned LLVM messages, consumed exactly once.
         let (triple, cpu, features) = unsafe {

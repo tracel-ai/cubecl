@@ -3,7 +3,9 @@
 #![cfg_attr(not(any(feature = "amdgpu", feature = "nvptx")), allow(dead_code))]
 
 use cubecl_core as cubecl;
-use cubecl_core::ir::{features::MmaConfig, settings::DebugInfo};
+use cubecl_core::ir::features::MmaConfig;
+#[cfg(any(feature = "cpu", feature = "nvptx"))]
+use cubecl_core::ir::settings::DebugInfo;
 use cubecl_core::prelude::*;
 use cubecl_core::runtime_tests::offline::{self, offline_device_properties};
 #[cfg(feature = "nvptx")]
@@ -40,6 +42,7 @@ pub(crate) fn scale_kernel(address_type: AddressType) -> impl CubeKernel {
 }
 
 /// [`scale_kernel`] at 32-bit addresses, its input marked as a narrow binding and its output not.
+#[cfg(feature = "amdgpu")]
 pub(crate) fn narrow_input_scale_kernel() -> impl CubeKernel {
     let mut settings = KernelSettings::new(
         *CubeDim::new_1d(64),
@@ -57,6 +60,7 @@ pub(crate) fn narrow_input_scale_kernel() -> impl CubeKernel {
 }
 
 /// A buffer struct: two coordinates and two indices, 16 bytes.
+#[cfg(feature = "nvptx")]
 #[derive(CubeType, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Observation {
@@ -66,12 +70,14 @@ pub(crate) struct Observation {
     point: u32,
 }
 
+#[cfg(feature = "nvptx")]
 #[cube(launch)]
 fn struct_fields(obs: &[Observation], output: &mut [f32]) {
     let o = obs[ABSOLUTE_POS];
     output[ABSOLUTE_POS] = o.x + o.y + f32::cast_from(o.cam + o.point);
 }
 
+#[cfg(feature = "nvptx")]
 pub(crate) fn struct_fields_kernel() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(64),
@@ -529,6 +535,7 @@ pub(crate) fn byte_permutes_kernel() -> impl CubeKernel {
 
 /// A store to global memory and one to shared memory ahead of a cube barrier, and a load of each
 /// past it.
+#[cfg(feature = "amdgpu")]
 #[cube(launch)]
 fn cube_meeting(stored: &mut [u32], read: &[u32], out: &mut [u32]) {
     let mut handed = Shared::<[u32]>::new_slice(64usize);
@@ -539,6 +546,7 @@ fn cube_meeting(stored: &mut [u32], read: &[u32], out: &mut [u32]) {
     out[unit] = handed[63 - unit] + read[unit];
 }
 
+#[cfg(feature = "amdgpu")]
 pub(crate) fn cube_meeting_kernel() -> impl CubeKernel {
     // Two planes, or the barrier is a plane's own.
     let settings = KernelSettings::new(
@@ -733,6 +741,7 @@ pub(crate) fn tf32_round_constants_kernel() -> impl CubeKernel {
 }
 
 /// `nested_calls` of `cubecl-core` at `level`: two inlined `#[cube]` functions.
+#[cfg(any(feature = "cpu", feature = "nvptx"))]
 pub(crate) fn nested_calls_kernel(level: DebugInfo) -> impl CubeKernel {
     offline::nested_calls_kernel(device_properties(32), level)
 }
