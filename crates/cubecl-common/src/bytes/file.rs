@@ -42,8 +42,6 @@ impl FileSource {
 
     /// Whether the source is the whole file `at_path` describes, `len_bytes`
     /// long; `None` when the held file's metadata does not read.
-    // Read only by the bundle readers, which the native cache builds.
-    #[cfg_attr(not(native_cache), allow(dead_code))]
     pub fn is_whole_file_at(&self, len_bytes: u64, at_path: &std::fs::Metadata) -> Option<bool> {
         match self {
             Self::Path(_) => Some(at_path.len() == len_bytes),
@@ -100,13 +98,14 @@ impl FileMemoryProvider {
     ///
     /// The path is checked when this is called, not when the caller opens
     /// it: a file renamed over the path between the two is the one opened.
-    // Read only by the bundle readers, which the native cache builds.
-    #[cfg_attr(not(native_cache), allow(dead_code))]
     pub fn whole_file(&self) -> Option<&Path> {
         if self.materialized.is_completed() || self.offset != 0 {
             return None;
         }
         let at_path = std::fs::metadata(self.source.path()).ok()?;
+        if !at_path.is_file() {
+            return None;
+        }
         self.source
             .is_whole_file_at(self.size, &at_path)?
             .then(|| self.source.path())
@@ -242,8 +241,6 @@ fn read_at(source: &FileSource, offset: u64, buf: &mut [u8]) -> std::io::Result<
 
 /// Whether the held `file` is `len_bytes` long and is the file `at_path`
 /// describes; `None` when its metadata does not read.
-// Read only by the bundle readers, which the native cache builds.
-#[cfg_attr(not(native_cache), allow(dead_code))]
 fn is_held_file(file: &HeldFile, len_bytes: u64, at_path: &std::fs::Metadata) -> Option<bool> {
     let held = file.metadata().ok()?;
     Some(held.len() == len_bytes && same_file(&held, at_path))
@@ -251,8 +248,6 @@ fn is_held_file(file: &HeldFile, len_bytes: u64, at_path: &std::fs::Metadata) ->
 
 /// Whether two files' metadata are of one file.
 #[cfg(unix)]
-// Read only by the bundle readers, which the native cache builds.
-#[cfg_attr(not(native_cache), allow(dead_code))]
 fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     (a.dev(), a.ino()) == (b.dev(), b.ino())
@@ -261,8 +256,6 @@ fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
 /// A platform whose std does not say which file a path names: never proven
 /// the same.
 #[cfg(not(unix))]
-// Read only by the bundle readers, which the native cache builds.
-#[cfg_attr(not(native_cache), allow(dead_code))]
 fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
     false
 }

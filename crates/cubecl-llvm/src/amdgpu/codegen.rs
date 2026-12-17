@@ -17,11 +17,11 @@ use crate::{
         target_machine::{TargetMachine, TargetSpec},
     },
 };
+use cubecl_common::bytes::Bytes;
 use cubecl_core::{
     codegen::KernelDump,
     ir::{amd::GfxArch, settings::Dim3},
 };
-use cubecl_environment::bytes::Bytes;
 use cubecl_runtime::config::compilation::OptimizationLevel;
 use llvm_sys::{
     LLVMAtomicRMWBinOp,

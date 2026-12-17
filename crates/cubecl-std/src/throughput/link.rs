@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 use core::cell::OnceCell;
-use cubecl_environment::sync::Mutex;
+use cubecl_common::sync::Mutex;
 use cubecl_runtime::{
     client::{Client, ClientGroup},
     execution::{StreamMode, StreamModeOverride},

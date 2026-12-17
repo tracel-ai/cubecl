@@ -130,19 +130,12 @@ impl EmbeddedBundle {
 
     /// Reads a flat bundle embedded in the binary with `include_bytes!`.
     ///
-    /// With the `shared-bytes` feature the static blob is adopted as is, so
-    /// the bundle occupies no heap at all. Without it, the bytes are copied
-    /// once at startup.
+    /// When the `shared-bytes` feature is enabled on `cubecl-common` or
+    /// `cubecl-environment`, the static blob is adopted as is, so the bundle
+    /// occupies no heap at all. Otherwise, the bytes are copied once at
+    /// startup.
     pub fn from_static(blob: &'static [u8]) -> Result<Self, EmbeddedBundleError> {
-        #[cfg(feature = "shared-bytes")]
-        let bytes = Bytes::from_shared(
-            bytes::Bytes::from_static(blob),
-            crate::bytes::AllocationProperty::Other,
-        );
-        #[cfg(not(feature = "shared-bytes"))]
-        let bytes = Bytes::from_bytes_vec(blob.to_vec());
-
-        Self::open(bytes)
+        Self::open(Bytes::from_static(blob))
     }
 
     fn parse(bytes: Bytes) -> Result<Self, EmbeddedBundleError> {

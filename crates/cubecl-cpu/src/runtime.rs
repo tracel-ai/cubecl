@@ -182,7 +182,7 @@ impl DeviceService for CpuComputeServer {
             .cgroup_limits()
             .map(|g| g.total_memory)
             .unwrap_or(system.total_memory()) as usize;
-        let logger = cubecl_environment::sync::Arc::new(ServerLogger::default());
+        let logger = cubecl_common::sync::Arc::new(ServerLogger::default());
 
         let available_parallelism = std::thread::available_parallelism()
             .expect("the platform should report its available parallelism")

@@ -34,7 +34,6 @@ cubecl-common = { workspace = true, features = [
     "hash",
     "fp8",
 ] }
-cubecl-environment = { workspace = true }
 cubecl-core = { workspace = true }
 cubecl-runtime = { workspace = true }
 half.workspace = true

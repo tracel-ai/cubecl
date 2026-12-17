@@ -36,6 +36,9 @@ use crate::{
 };
 #[cfg(feature = "cpu")]
 use core::cell::RefCell;
+use cubecl_common::backtrace::BackTrace;
+#[cfg(feature = "amdgpu")]
+use cubecl_common::bytes::Bytes;
 #[cfg(feature = "amdgpu")]
 use cubecl_core::ir::amd::GfxArch;
 #[cfg(feature = "nvptx")]
@@ -54,9 +57,6 @@ use cubecl_core::{
     },
     prelude::*,
 };
-use cubecl_environment::backtrace::BackTrace;
-#[cfg(feature = "amdgpu")]
-use cubecl_environment::bytes::Bytes;
 use cubecl_opt::passes::{
     annotate_buffer_visibility::AnnotateGlobalVisibilityPass, inst_combine::InstCombinePass,
     mem2reg::Mem2RegPass, resolve_pending::ResolvePendingPass, sccp::SCCPPass,

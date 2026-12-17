@@ -1,9 +1,9 @@
 use crate::device::{DeviceId, DeviceService, ServerUtilitiesHandle};
+#[cfg(feature = "std")]
+use crate::future::channel::oneshot;
 use alloc::boxed::Box;
 use alloc::string::String;
 use core::any::Any;
-#[cfg(feature = "std")]
-use cubecl_environment::future::channel::oneshot;
 
 /// An error returned by a blocking device call.
 ///

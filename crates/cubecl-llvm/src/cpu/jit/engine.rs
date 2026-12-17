@@ -12,8 +12,8 @@ use crate::{
         target_machine::TargetMachine,
     },
 };
+use cubecl_common::{backtrace::BackTrace, bytes::Bytes};
 use cubecl_core::{codegen::KernelDump, ir::settings::DebugInfo};
-use cubecl_environment::{backtrace::BackTrace, bytes::Bytes};
 use cubecl_runtime::{
     compiler::CompilationError, config::compilation::OptimizationLevel, kernel::BufferIOAttr,
 };

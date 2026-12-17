@@ -8,11 +8,11 @@
 #![cfg(target_vendor = "apple")]
 
 use cubecl_common::bytes::Bytes;
+use cubecl_common::stream::StreamId;
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
 use cubecl_core::runtime_tests::capture_status;
 use cubecl_core::server::Handle;
-use cubecl_environment::stream::StreamId;
 use cubecl_metal::MetalRuntime;
 use cubecl_server::runtime::Runtime;
 use std::sync::Mutex;
