@@ -192,10 +192,32 @@ fn max_nan_fallback<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> 
     select_many(lhs.is_nan(), lhs, value)
 }
 
+/// The error function. Below `|x| = 0.84375` it is the Taylor series
+/// `2x/√π · (1 − x²/3 + x⁴/10 − …)` up to `x¹⁹`, within 2 ulp of the exact value in f32, also for
+/// the small arguments where `erf(x) ≈ 2x/√π` and odd: `erf(-0) = -0`. Above, it is
+/// Abramowitz and Stegun's 7.1.26, within `1.5e-7` of the exact value.
 #[cube]
 pub fn erf<F: Float, N: Size>(x: Vector<F, N>) -> Vector<F, N> {
+    let z = x * x;
+    // 2/√π · (-1)^n / (n! (2n + 1)), from n = 9 down to 0.
+    let mut series = Vector::new(F::new(-1.636_584_469_123_492_4e-7));
+    series = series * z + Vector::new(F::new(1.646_211_436_588_924_6e-6));
+    series = series * z + Vector::new(F::new(-1.492_565_035_840_625e-5));
+    series = series * z + Vector::new(F::new(1.205_533_298_178_966_4e-4));
+    series = series * z + Vector::new(F::new(-8.548_327_023_450_852e-4));
+    series = series * z + Vector::new(F::new(5.223_977_625_442_188e-3));
+    series = series * z + Vector::new(F::new(-2.686_617_064_513_125_2e-2));
+    series = series * z + Vector::new(F::new(1.128_379_167_095_512_6e-1));
+    series = series * z + Vector::new(F::new(-3.761_263_890_318_375_4e-1));
+    series = series * z + Vector::new(F::new(core::f64::consts::FRAC_2_SQRT_PI));
+
     let erf = erf_positive(x.abs());
-    select_many(x.less_than(&Vector::new(F::new(0.0))), -erf, erf)
+    let signed = select_many(x.less_than(&Vector::new(F::new(0.0))), -erf, erf);
+    select_many(
+        x.abs().less_than(&Vector::new(F::new(0.84375))),
+        x * series,
+        signed,
+    )
 }
 
 /// An approximation of the error function: <https://en.wikipedia.org/wiki/Error_function#Numerical_approximations>
