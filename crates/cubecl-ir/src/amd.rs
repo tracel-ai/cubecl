@@ -4,12 +4,10 @@
 //! kernel is built for have to be the same answer whichever one compiles it.
 
 use crate::{
-    ContiguousElements, CoordinatePart, ElementIndex, ElementPositions, MmaProperties, OperandFact,
-    interfaces::TypedExt,
-    types::matrix::{MatrixIdent, MatrixLayout, MatrixShape, MatrixType},
+    CoordinatePart, ElemType, ElementIndex, ElementPositions, MmaLanes, MmaProperties, TypeHash,
+    types::matrix::{MatrixIdent, MatrixLayout, MatrixShape},
 };
 use alloc::{string::String, vec, vec::Vec};
-use pliron::{context::Context, r#type::TypedHandle};
 
 /// The bytes a lane loads of an operand in one go: a swizzle atom and the widest load.
 const LOAD_WIDTH_BYTES: usize = 16;
@@ -20,7 +18,8 @@ const REGISTER_BITS: usize = 32;
 /// Which generation of AMD's WMMA instructions to emit. RDNA4 renamed the builtins and dropped
 /// RDNA3's duplication of the A/B fragments across lane halves, halving them to 8 elements, so the
 /// two aren't interchangeable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, TypeHash)]
 pub enum AmdWmma {
     Rdna3,
     Rdna4,
@@ -40,7 +39,8 @@ impl AmdWmma {
 /// Which generation of CDNA's MFMA instructions to emit. Both lay out the 16x16 forms alike,
 /// over four groups of 16 lanes of a 64-wide wavefront, but CDNA3 replaced CDNA2's 16-deep
 /// 8-bit integer form with a 32-deep one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, TypeHash)]
 pub enum AmdMfma {
     /// gfx90a (MI200).
     Cdna2,
@@ -65,7 +65,8 @@ pub const MFMA_LANE_GROUP_COUNT: usize = 4;
 ///
 /// - Every answer is the same whichever backend lowers the instruction, so the fragments one
 ///   backend builds are the ones another reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, TypeHash)]
 pub enum AmdMatrixCore {
     Wmma(AmdWmma),
     Mfma(AmdMfma),
@@ -85,10 +86,12 @@ impl AmdMatrixCore {
     /// columns. RDNA3 holds every A/B cell in both halves of its 32-lane wavefront, RDNA4 once;
     /// CDNA splits `k` between the four 16-lane groups of its 64-lane wavefront.
     ///
-    /// The accumulator lies along its columns, except on RDNA4: there A and B hold their
-    /// registers alike, so the backends run the instruction with them swapped and get the
-    /// transposed accumulator, along its rows as A is. A product then feeds the next one as its
-    /// A in registers, and each lane holds whole rows for a factor per row.
+    /// The accumulator lies along its columns on CDNA. On RDNA, A and B hold their registers alike,
+    /// so the backends run the instruction with them swapped and get the transposed accumulator,
+    /// along its rows as A is: each lane holds cells of one row, a factor per row reaching it in
+    /// the lane, and a product feeds the next one as its A in registers. On RDNA4 a lane holds its
+    /// row's cells as A holds them; on RDNA3 the two halves of the wavefront split a row's columns
+    /// by their parity, where A holds the whole row in both halves.
     ///
     /// # Guarantees
     ///
@@ -99,11 +102,6 @@ impl AmdMatrixCore {
             AmdMatrixCore::Wmma(AmdWmma::Rdna4) => (32, 1),
             AmdMatrixCore::Mfma(_) => (64, 1),
         };
-        let contiguous_elements = match self {
-            AmdMatrixCore::Wmma(AmdWmma::Rdna3) => ContiguousElements::new(contiguous_rdna3),
-            AmdMatrixCore::Wmma(AmdWmma::Rdna4) => ContiguousElements::new(contiguous_rdna4),
-            AmdMatrixCore::Mfma(_) => ContiguousElements::new(contiguous_cdna),
-        };
         MmaProperties {
             register_size_bits: REGISTER_BITS,
             const_plane_lane_count: plane_lanes,
@@ -112,10 +110,7 @@ impl AmdMatrixCore {
             register_layout_acc: self.run_layout(MatrixIdent::Accumulator),
             register_copy_count_a: copies_ab,
             register_copy_count_b: copies_ab,
-            contiguous_elements,
-            element_positions: OperandFact::new(move |ctx, ident, matrix| {
-                Some(self.element_positions(ident, matrix.deref(ctx).shape))
-            }),
+            lanes: MmaLanes::Amd(self),
             ..MmaProperties::default()
         }
     }
@@ -153,13 +148,13 @@ impl AmdMatrixCore {
     /// # Guarantees
     ///
     /// - A lane names a row of A and a column of B, on every core.
-    /// - A lane names a row of the accumulator only on RDNA4, which runs the instruction
-    ///   transposed and holds the accumulator as it holds A.
+    /// - A lane names a row of the accumulator on RDNA, which runs the instruction transposed,
+    ///   and a column on CDNA.
     pub fn lane_names_row(self, ident: MatrixIdent) -> bool {
         match ident {
             MatrixIdent::A => true,
             MatrixIdent::B => false,
-            MatrixIdent::Accumulator => self == AmdMatrixCore::Wmma(AmdWmma::Rdna4),
+            MatrixIdent::Accumulator => matches!(self, AmdMatrixCore::Wmma(_)),
         }
     }
 
@@ -200,40 +195,26 @@ impl AmdMatrixCore {
         }
     }
 
-    /// Consecutive elements of `matrix` a lane holds in role `ident`: for A and B a lane's run of
-    /// `k`, at most a load wide, and for the accumulator the half of its row RDNA4 gives a lane,
-    /// whole, so a lane keeps one state for the one row it holds, or else one element at a time.
-    fn contiguous_elements(
+    /// Consecutive elements of operand `ident`, of `elem`, in a contraction of `shape` that a lane
+    /// holds: for A and B a lane's run of `k`, at most a load wide, and for the accumulator the
+    /// half of its row RDNA4 gives a lane, whole, so a lane keeps one state for the one row it
+    /// holds, or else one element at a time. Both CDNA generations lay a lane's run of `k` out
+    /// alike.
+    pub(crate) fn contiguous_elements(
         self,
-        ctx: &Context,
         ident: MatrixIdent,
-        matrix: TypedHandle<MatrixType>,
+        shape: MatrixShape,
+        elem: ElemType,
     ) -> usize {
-        let matrix = matrix.deref(ctx);
-        let widest = LOAD_WIDTH_BYTES / matrix.elem_ty.size(ctx);
+        let widest = LOAD_WIDTH_BYTES / elem.size();
         match ident {
-            MatrixIdent::A | MatrixIdent::B => {
-                self.frag_ab_elems_at_depth(matrix.shape.k).min(widest)
-            }
+            MatrixIdent::A | MatrixIdent::B => self.frag_ab_elems_at_depth(shape.k).min(widest),
             MatrixIdent::Accumulator => match self {
-                AmdMatrixCore::Wmma(AmdWmma::Rdna4) => matrix.shape.n / 2,
+                AmdMatrixCore::Wmma(AmdWmma::Rdna4) => shape.n / 2,
                 AmdMatrixCore::Wmma(AmdWmma::Rdna3) | AmdMatrixCore::Mfma(_) => 1,
             },
         }
     }
-}
-
-fn contiguous_rdna3(ctx: &Context, ident: MatrixIdent, matrix: TypedHandle<MatrixType>) -> usize {
-    AmdMatrixCore::Wmma(AmdWmma::Rdna3).contiguous_elements(ctx, ident, matrix)
-}
-
-fn contiguous_rdna4(ctx: &Context, ident: MatrixIdent, matrix: TypedHandle<MatrixType>) -> usize {
-    AmdMatrixCore::Wmma(AmdWmma::Rdna4).contiguous_elements(ctx, ident, matrix)
-}
-
-/// Both CDNA generations lay a lane's run of `k` out alike.
-fn contiguous_cdna(ctx: &Context, ident: MatrixIdent, matrix: TypedHandle<MatrixType>) -> usize {
-    AmdMatrixCore::Mfma(AmdMfma::Cdna3).contiguous_elements(ctx, ident, matrix)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -493,30 +474,29 @@ mod tests {
     }
 
     /// A lane's run lies along the side it names: A's rows, B's columns, and the accumulator's
-    /// columns except on RDNA4.
+    /// columns on CDNA.
     #[test]
     fn a_lane_run_is_contiguous_along_the_side_it_names() {
         use MatrixIdent::{A, Accumulator, B};
         use MatrixLayout::{ColMajor, RowMajor};
 
-        for core in [
-            AmdMatrixCore::Wmma(AmdWmma::Rdna3),
-            AmdMatrixCore::Mfma(AmdMfma::Cdna3),
-        ] {
-            assert_eq!(core.run_layout(A), RowMajor, "{core:?}");
-            assert_eq!(core.run_layout(B), ColMajor, "{core:?}");
-            assert_eq!(core.run_layout(Accumulator), ColMajor, "{core:?}");
-        }
+        let cdna3 = AmdMatrixCore::Mfma(AmdMfma::Cdna3);
+        assert_eq!(cdna3.run_layout(A), RowMajor);
+        assert_eq!(cdna3.run_layout(B), ColMajor);
+        assert_eq!(cdna3.run_layout(Accumulator), ColMajor);
     }
 
-    /// RDNA4 runs the instruction transposed, so its accumulator is held along its rows.
+    /// RDNA runs the instruction transposed, so its accumulator is held along its rows.
     #[test]
-    fn an_rdna4_accumulator_run_is_contiguous_along_its_rows() {
-        let rdna4 = AmdMatrixCore::Wmma(AmdWmma::Rdna4);
-        assert_eq!(
-            rdna4.run_layout(MatrixIdent::Accumulator),
-            MatrixLayout::RowMajor
-        );
+    fn an_rdna_accumulator_run_is_contiguous_along_its_rows() {
+        for generation in [AmdWmma::Rdna3, AmdWmma::Rdna4] {
+            let core = AmdMatrixCore::Wmma(generation);
+            assert_eq!(
+                core.run_layout(MatrixIdent::Accumulator),
+                MatrixLayout::RowMajor,
+                "{core:?}"
+            );
+        }
     }
 
     /// An architecture the table has never heard of reports no width rather than guessing

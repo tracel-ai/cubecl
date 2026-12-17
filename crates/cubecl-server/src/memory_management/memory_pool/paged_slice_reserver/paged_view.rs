@@ -28,6 +28,11 @@ impl<'a> PagedView<'a> {
         !self.pool.pages.is_empty() && self.pool.pages.iter().all(|page| page.view().is_guarded)
     }
 
+    /// Whether a graph guards some page of the pool.
+    pub fn has_guarded_page(&self) -> bool {
+        self.pool.pages.iter().any(|page| page.view().is_guarded)
+    }
+
     /// The pool's shape, usage and high-water marks.
     pub fn report(&self) -> MemoryPoolReport {
         let pool = self.pool;

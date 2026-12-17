@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 use core::cell::OnceCell;
-use cubecl_environment::sync::Mutex;
+use cubecl_common::sync::Mutex;
 use cubecl_runtime::{
     client::{Client, ClientGroup},
     execution::{StreamMode, StreamModeOverride},
@@ -12,7 +12,7 @@ use cubecl_runtime::{
 };
 
 use crate::throughput::{
-    KernelSampler, ShapeSweep, link_collective,
+    KernelSampler, ShapeSweep, fastest_of, link_collective,
     link_peer::{MAX_BYTES, PeerCopier, PeerCopyKind},
     link_transfer,
 };
@@ -109,6 +109,9 @@ impl<'a> LinkProber<'a> {
             if let Some(value) = benchmarker.as_ref().and_then(|cached| cached.cached(key)) {
                 return Ok(value);
             }
+            if CachedThroughput::probes_disabled() {
+                return Err(ThroughputError::Disabled);
+            }
 
             let _probing = LINK_PROBES.lock();
             match benchmarker {
@@ -129,9 +132,11 @@ impl<'a> LinkProber<'a> {
             client.compile_queued();
         }
 
-        ShapeSweep::new(alloc::vec![key.bytes])
-            .fastest(|bytes| self.build(key.route, bytes))
-            .map(|(value, _)| value)
+        fastest_of(|| {
+            ShapeSweep::new(alloc::vec![key.bytes])
+                .fastest(|bytes| self.build(key.route, bytes))
+                .map(|(value, _)| value)
+        })
     }
 
     fn build(&self, route: LinkRoute, bytes: u64) -> Result<KernelSampler, ThroughputError> {

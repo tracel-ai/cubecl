@@ -49,7 +49,7 @@ pub use cubecl_server::compiler::NamespaceRoot;
 
 impl NamespaceRow {
     pub fn root(&self) -> NamespaceRoot<'_> {
-        NamespaceRoot::new(&self.namespace)
+        NamespaceRoot::of_namespace(&self.namespace)
     }
 }
 
@@ -57,7 +57,7 @@ impl From<NamespaceSummary> for NamespaceRow {
     fn from(summary: NamespaceSummary) -> Self {
         Self {
             namespace: summary.namespace,
-            entries: summary.entries,
+            entries: summary.entry_count,
             bytes: summary.bytes,
         }
     }

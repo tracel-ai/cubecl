@@ -15,6 +15,7 @@ use cubecl::{
     zspace::Shape,
 };
 use cubecl_common::{e2m1, e4m3};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
     Dimension, Level, Levels, Partitioning, Projection, Semiring, Space, StageStorage, Stages,
     TileSpec, TileTensor, TileTensorLaunch, kind::Field, layout::PhysicalAxisMap,
@@ -61,8 +62,15 @@ fn block_scaled_matmul<E: Numeric>(
         Semiring::SumProd,
     );
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, 1usize, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         let a_scales_r = a_scales.at(region);
         let b_scales_r = b_scales.at(region);
@@ -92,8 +100,15 @@ fn block_scaled_matmul_under_words<E: Numeric>(
     let (b, b_global) = b.factor();
     let acc = c.accumulator::<E>(&a, &b, Semiring::SumProd);
     let walk = space.over(&level);
-    let mut stages = Stages::smem(&walk, &a, &b, StageStorage::STRIDED, 1usize, None);
-    stages.pipelined(walk, |slot, region| {
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
         let mut acc_r = acc.at(region);
         slot.consume(|a_s, b_s| {
             acc_r.mma(a_s, b_s);

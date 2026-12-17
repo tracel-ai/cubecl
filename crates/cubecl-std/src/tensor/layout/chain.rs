@@ -29,13 +29,13 @@ impl<L0: Layout, L1: Layout<SourceCoordinates = L0::Coordinates>> Layout for Cha
 
     fn is_in_bounds(&self, pos: Self::Coordinates) -> bool {
         let (pos, l1_in_bounds) = self.l1.to_source_pos_checked(pos);
-        self.l0.is_in_bounds(pos) && l1_in_bounds
+        self.l0.is_in_bounds(pos) & l1_in_bounds
     }
 
     fn to_source_pos_checked(&self, pos: Self::Coordinates) -> (Self::SourceCoordinates, bool) {
         let (pos, l1_in_bounds) = self.l1.to_source_pos_checked(pos);
         let (pos, l0_in_bounds) = self.l0.to_source_pos_checked(pos);
-        (pos, l0_in_bounds && l1_in_bounds)
+        (pos, l0_in_bounds & l1_in_bounds)
     }
 
     fn shape(&self) -> Self::Coordinates {

@@ -1,7 +1,7 @@
 use cubecl_core::{
     cmma::MatrixType,
     ir::{
-        AddressSpace, Scope,
+        AddressSpace, CanMaterialize, NoSideEffects, Scope,
         attributes::ZeroAttr,
         cube_op,
         dialect::{
@@ -76,6 +76,18 @@ macro_rules! shared_op_with_out {
 }
 pub(crate) use shared_op_with_out;
 
+#[cfg(feature = "cuda")]
+macro_rules! packable {
+    ($ty: ty) => {
+        crate::cuda::packed_ops::packable!($ty);
+    };
+}
+#[cfg(not(feature = "cuda"))]
+macro_rules! packable {
+    ($ty: ty) => {};
+}
+pub(crate) use packable;
+
 pub trait OpExtCPP {
     fn to_cpp(&self, ctx: &Context) -> Result<String>;
 }
@@ -98,6 +110,7 @@ impl OpExtCPP for Ptr<Operation> {
 
 #[cube_op(name = "cpp.declare_local")]
 #[result_ty(from_inputs = variable_ptr_ty)]
+#[op_traits(NoSideEffects, CanMaterialize)]
 pub struct DeclareLocalOp {
     pub value_ty: TypeAttr,
     #[attribute(optional, untyped)]

@@ -1,6 +1,8 @@
 use cubecl_environment::sync::Arc;
 
-use super::{Countable, IssuedLaunch, PROCESS_MODES, StatisticsCollector, StatisticsCounter};
+use super::{
+    Countable, IssuedLaunch, OPEN_MODE, PROCESS_MODES, StatisticsCollector, StatisticsCounter,
+};
 use crate::id::KernelId;
 use crate::server::LaunchError;
 
@@ -22,6 +24,12 @@ impl StatisticsRecorder {
     /// launch, of the one open now, if one is.
     pub fn current() -> Option<Self> {
         IssuedLaunch::running_recorder().unwrap_or_else(Self::active)
+    }
+
+    /// Whether the work triggered now counts into any statistics collector, without cloning the
+    /// recorder.
+    pub fn is_current() -> bool {
+        IssuedLaunch::is_recorded().unwrap_or_else(|| OPEN_MODE.load().is_some())
     }
 
     /// List `kernel` as one the work needed and could not obtain, once: the

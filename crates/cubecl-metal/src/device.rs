@@ -1,5 +1,5 @@
-use cubecl_environment::collections::HashMap;
-use cubecl_environment::sync::Mutex;
+use cubecl_common::collections::HashMap;
+use cubecl_common::sync::Mutex;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::MTLDevice;

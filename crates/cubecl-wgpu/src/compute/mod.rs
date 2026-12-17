@@ -1,7 +1,7 @@
 pub(crate) mod artifact;
-pub(crate) mod controller;
 pub(crate) mod device_poison;
 mod relocation_copier;
+pub(crate) mod staging;
 
 mod graph;
 mod storage;

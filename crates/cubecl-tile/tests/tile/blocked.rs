@@ -38,7 +38,7 @@ const NB: Dimension = Dimension(5);
 const NI: Dimension = Dimension(6);
 
 /// The register block every leaf here runs under.
-const BLOCK: SoftwareMatmul = SoftwareMatmul::new(16);
+const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `C = A · B`, whichever dimensions the operands spell their contraction over.
 #[cube(launch)]

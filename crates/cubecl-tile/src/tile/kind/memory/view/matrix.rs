@@ -1,36 +1,46 @@
 //! The 2-D matrix views over a [`Tile`]: [`TileMatrix`] and its masked [`MatrixView`].
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::memory::view::projected::line_extents;
 use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn, Layout, LayoutExpand};
 
-use crate::*;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::view::masked::Masked;
+use crate::tile::kind::memory::view::masked_mut::MaskedMut;
+use crate::tile::kind::memory::view::projected::Projected;
 
 /// A masked 2-D view: one matrix of a [`Tile`].
-pub(crate) type MatrixView<'a, T> = Masked<'a, T, Coords2d>;
+pub type MatrixView<'a, T> = Masked<'a, T, Coords2d>;
 /// The mutable twin of [`MatrixView`].
-pub(crate) type MatrixViewMut<'a, T> = MaskedMut<'a, T, Coords2d>;
+pub type MatrixViewMut<'a, T> = MaskedMut<'a, T, Coords2d>;
 
 /// A [`Layout`] presenting a tile's logical box as one `(row, col)` matrix: a pinned batch
 /// prefix, then the dimensions `row` unravels over, then those `col` unravels over (in lines).
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct TileMatrix {
-    /// Leading coordinates, already resolved to this matrix.
+pub struct TileMatrix {
+    /// Leading coordinates, already resolved to this matrix, read by position.
     batches: Coords<u32>,
-    /// The group `row` unravels over, in the space's dimension order.
+    /// The group `row` unravels over, in the space's dimension order, read by position.
     row_extents: Coords<u32>,
-    /// The group `col` unravels over, the innermost a line count.
+    /// The group `col` unravels over, the innermost a line count, read by position.
     col_extents: Coords<u32>,
     tile_shape: Coords2d,
 }
 
 /// A [`TileMatrix`] over the operand's mapping.
-pub(crate) type ProjectedMatrix = Projected<TileMatrix>;
+pub type ProjectedMatrix = Projected<TileMatrix>;
 
 #[cube]
 impl TileMatrix {
-    pub(crate) fn new(
+    pub fn new(
         batches: Coords<u32>,
         row_extents: Coords<u32>,
         col_extents: Coords<u32>,
@@ -48,11 +58,13 @@ impl TileMatrix {
     /// The `i`-th matrix of a tile whose window is `bound`, over the dimensions
     /// [`MatrixDimensions`] names, each dimension counted in `load`s: a run along the innermost
     /// dimension for a plain buffer, and for one stored in tiles, every dimension the load spans
-    /// ([`VectorTile::counts`]).
-    pub(crate) fn batch(
+    /// ([`StatedVectorTile::counts`]).
+    ///
+    /// [`StatedVectorTile::counts`]: crate::layout::storage::vector_tile::StatedVectorTile::counts
+    pub fn batch(
         bound: &Coords<u32>,
         #[comptime] space: &Space,
-        #[comptime] composition: Composition,
+        #[comptime] window_sizes_dimensions: bool,
         #[comptime] load: &VectorTile,
         #[comptime] dimensions: MatrixDimensions,
         i: usize,
@@ -60,7 +72,7 @@ impl TileMatrix {
         let rank = space.rank();
         // Rounded up like the buffer's own load count, so a checked read covers a partial last
         // load.
-        let counts = load.counts(space);
+        let counts = load.as_stated().counts(space);
         // A row, or a column, steps the innermost dimension of its group, so a load may reach along
         // that dimension and no other: the loads of a group are then consecutive rows (or columns),
         // in order. A dimension of one inside a group steps nothing, so the innermost is the last
@@ -87,8 +99,12 @@ impl TileMatrix {
                 .product::<usize>()
         );
         let cols = comptime!(counts[dimensions.col_split..rank].iter().product::<usize>());
-        let extents =
-            Self::leading_extents(bound, comptime!(space), composition, dimensions.row_split);
+        let extents = Self::leading_extents(
+            bound,
+            comptime!(space),
+            window_sizes_dimensions,
+            dimensions.row_split,
+        );
 
         Self::new(
             extents.unravel(i.cast::<u32>()),
@@ -102,7 +118,7 @@ impl TileMatrix {
     }
 
     /// The logical coordinate, in scalars, of the first value of line `(row, col)` of matrix `i`.
-    pub(crate) fn value_coords(
+    pub fn value_coords(
         row: u32,
         col: u32,
         i: usize,
@@ -153,7 +169,7 @@ impl TileMatrix {
     }
 
     /// The tile's whole logical box as one `rows x cols` matrix; `cols` is in scalars.
-    pub(crate) fn whole(
+    pub fn whole(
         #[comptime] space: &Space,
         #[comptime] vector_size: usize,
         #[comptime] rows: usize,
@@ -170,23 +186,25 @@ impl TileMatrix {
             cols / vector_size,
         )
     }
+}
 
+#[cube]
+impl TileMatrix {
     /// The leading (batch) extents a matrix index unravels over, in the space's dimension order.
     fn leading_extents(
         bound: &Coords<u32>,
         #[comptime] space: &Space,
-        #[comptime] composition: Composition,
+        #[comptime] window_sizes_dimensions: bool,
         #[comptime] upto: usize,
     ) -> Coords<u32> {
         let mut out = Coords::<u32>::new();
 
         #[unroll]
         for p in 0..upto {
-            // A partition's windows tile, so the window still sizes every dimension.
-            if comptime!(composition != Composition::Disjoint) {
-                out.push(comptime!(space.extent_at(p) as u32));
-            } else {
+            if window_sizes_dimensions {
                 out.push(bound.at(p));
+            } else {
+                out.push(comptime!(space.extent_at(p) as u32));
             }
         }
 
@@ -232,26 +250,23 @@ impl Layout for TileMatrix {
 }
 
 #[cube]
-impl Tile {
-    /// The `i`-th batch matrix over `dimensions`, unpacked if packed.
-    pub(crate) fn matrix_packed<T: Numeric, W: Size>(
-        &self,
-        #[comptime] dimensions: MatrixDimensions,
-        i: usize,
-    ) -> MatrixView<'_, Vector<T, W>> {
-        let g = self.mem("matrix");
-        let layout = g.batch_matrix(&self.place.space, dimensions, i);
-        g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
-    }
+pub fn matrix_packed<T: Numeric, W: Size>(
+    this: &Tile,
+    #[comptime] dimensions: MatrixDimensions,
+    i: usize,
+) -> MatrixView<'_, Vector<T, W>> {
+    let g = this.mem("matrix");
+    let layout = g.batch_matrix(&this.placement().space, dimensions, i);
+    g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
+}
 
-    /// The fragment's grouped matrix, unpacked if packed; `cols` is in scalars.
-    pub(crate) fn fragment_matrix_packed<T: Numeric, W: Size>(
-        &self,
-        #[comptime] rows: usize,
-        #[comptime] cols: usize,
-    ) -> MatrixView<'_, Vector<T, W>> {
-        let g = self.mem("fragment_matrix");
-        let layout = g.whole_matrix(&self.place.space, rows, cols);
-        g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
-    }
+#[cube]
+pub fn fragment_matrix_packed<T: Numeric, W: Size>(
+    this: &Tile,
+    #[comptime] rows: usize,
+    #[comptime] cols: usize,
+) -> MatrixView<'_, Vector<T, W>> {
+    let g = this.mem("fragment_matrix");
+    let layout = g.whole_matrix(&this.placement().space, rows, cols);
+    g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
 }

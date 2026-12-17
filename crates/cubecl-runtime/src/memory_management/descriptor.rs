@@ -1,4 +1,8 @@
+use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use cubecl_environment::sync::Once;
+
+use super::WriteFailureRecord;
 
 /// Which memory a [`ManagedMemoryHandle`](super::ManagedMemoryHandle) names,
 /// and where in the pools that memory currently lives.
@@ -7,8 +11,9 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// pools move the allocation after the handle exists (on `reserve`, `bind` or a
 /// relocation), so the location is updated through a shared reference.
 ///
-/// All mutation happens on the device thread, so `Relaxed` is all the ordering
-/// it needs, and on the targets that matter that is a plain load and store.
+/// The location is only changed on the device thread, so `Relaxed` is all the
+/// ordering it needs, and on the targets that matter that is a plain load and
+/// store. The write failure record of a shared allocation keeps its own lock.
 /// Being atomic rather than a `Cell` is what makes the descriptor `Sync` by
 /// construction: these methods are public so the pools in `cubecl-server` can
 /// reach them, and anything public can be called from any thread.
@@ -16,6 +21,11 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 pub struct ManagedMemoryDescriptor {
     id: ManagedMemoryId,
     location: AtomicU64,
+    /// Set once the allocation is shared with peers: from then on its write
+    /// failures live here, for its owner and its peers alike. On the
+    /// descriptor so it ends with the allocation and a reused slice never
+    /// sees it.
+    write_failures: Once<Box<WriteFailureRecord>>,
 }
 
 /// The id of one allocation, never given to another.
@@ -47,6 +57,7 @@ impl ManagedMemoryDescriptor {
         Self {
             id: next_id(),
             location: AtomicU64::new(MemoryLocation::uninit().to_bits()),
+            write_failures: Once::new(),
         }
     }
 
@@ -110,6 +121,19 @@ impl ManagedMemoryDescriptor {
     #[doc(hidden)]
     pub fn is_shareable(&self) -> bool {
         !self.is_imported()
+    }
+
+    /// Shares the allocation with peers: its write failures are kept in its
+    /// [`write_failures`](Self::write_failures) record from now on.
+    #[doc(hidden)]
+    pub fn share(&self) {
+        self.write_failures.call_once(Box::default);
+    }
+
+    /// The record of the allocation's write failures, once it is shared.
+    #[doc(hidden)]
+    pub fn write_failures(&self) -> Option<&WriteFailureRecord> {
+        self.write_failures.get().map(|record| &**record)
     }
 
     /// The index of the allocation's slice in its page.

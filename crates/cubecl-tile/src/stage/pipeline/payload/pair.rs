@@ -2,9 +2,19 @@
 
 use cubecl::prelude::*;
 
-use crate::*;
+use crate::space::partition::level::Level;
+use crate::space::region::Region;
+use crate::stage::pipeline::plan::Refill;
+use crate::stage::pipeline::room::RingFill;
+use crate::stage::rendezvous::base::Meeting;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::stage::StageOwner;
 
-use super::base::{Payload, PayloadExpand, StageOperand, StageSpec, stage_one};
+use super::base::{
+    Payload, PayloadExpand, StageOperand, StageRequest, StageSpec, bring_if_refilled,
+    moved_by_lowering, stage_bytes_of, stage_one,
+};
+use crate::stage::pipeline::base::ring_fill_of;
 
 /// Which operands of a contraction its slots stage. One not staged is read where it lies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -68,6 +78,52 @@ fn operand_at(held: &Tile, src: &Tile, region: &Region, #[comptime] refill: Refi
     }
 }
 
+/// `operand`, where it is `staged`: the operand a slot's refills stage.
+fn operand_where_staged(staged: bool, operand: StageOperand) -> Option<StageOperand> {
+    if staged { Some(operand) } else { None }
+}
+
+/// `operand` moved by the engine the Lowering chooses, where it is `staged`.
+#[cube]
+fn moved_if_staged(
+    operand: &Tile,
+    #[comptime] staged: bool,
+    #[comptime] level: &Level,
+    #[comptime] request: &StageRequest,
+    #[comptime] owner: StageOwner,
+) -> Tile {
+    if staged {
+        moved_by_lowering(operand, level, request, owner)
+    } else {
+        operand.clone()
+    }
+}
+
+/// What the units hold of `stage`'s fill from `src` ([`ring_fill_of`]); a copy where the operand
+/// is not `staged`, which leaves the other operand's fill the slot's.
+#[cube]
+fn fill_or_unstaged(
+    stage: &Tile,
+    src: &Tile,
+    #[comptime] staged: bool,
+) -> comptime_type!(RingFill) {
+    if staged {
+        ring_fill_of(stage, src)
+    } else {
+        comptime!(RingFill::Copied)
+    }
+}
+
+/// The bytes `stage` takes where it is `staged`.
+#[cube]
+fn bytes_if_staged(stage: &Tile, #[comptime] staged: bool) -> comptime_type!(usize) {
+    if staged {
+        stage_bytes_of(stage)
+    } else {
+        comptime!(0usize)
+    }
+}
+
 /// Free `operand`'s stage where it is `staged`.
 #[cube]
 fn free_if_staged(operand: &Tile, #[comptime] staged: bool) {
@@ -87,8 +143,8 @@ impl Payload<OperandPair> for OperandPair {
         let rhs_scales = self.rhs.scale_operands();
         comptime!({
             let values = [
-                self.staged.lhs().then_some(lhs),
-                self.staged.rhs().then_some(rhs),
+                operand_where_staged(self.staged.lhs(), lhs),
+                operand_where_staged(self.staged.rhs(), rhs),
             ];
             let lhs_scales = lhs_scales.into_iter().filter(|_| self.staged.lhs());
             let rhs_scales = rhs_scales.into_iter().filter(|_| self.staged.rhs());
@@ -113,6 +169,43 @@ impl Payload<OperandPair> for OperandPair {
     fn free(&self) {
         free_if_staged(&self.lhs, comptime!(self.staged.lhs()));
         free_if_staged(&self.rhs, comptime!(self.staged.rhs()));
+    }
+
+    fn moved_by_lowering(
+        &self,
+        #[comptime] level: Level,
+        #[comptime] request: StageRequest,
+        #[comptime] owner: StageOwner,
+    ) -> OperandPair {
+        OperandPair {
+            lhs: moved_if_staged(
+                &self.lhs,
+                comptime!(self.staged.lhs()),
+                &level,
+                &request,
+                owner,
+            ),
+            rhs: moved_if_staged(
+                &self.rhs,
+                comptime!(self.staged.rhs()),
+                &level,
+                &request,
+                owner,
+            ),
+            staged: comptime!(self.staged),
+        }
+    }
+
+    fn ring_fill(&self, src: &OperandPair) -> comptime_type!(RingFill) {
+        let lhs = fill_or_unstaged(&self.lhs, &src.lhs, comptime!(self.staged.lhs()));
+        let rhs = fill_or_unstaged(&self.rhs, &src.rhs, comptime!(self.staged.rhs()));
+        comptime!(lhs.beside(rhs))
+    }
+
+    fn stage_bytes(&self) -> comptime_type!(usize) {
+        let lhs = bytes_if_staged(&self.lhs, comptime!(self.staged.lhs()));
+        let rhs = bytes_if_staged(&self.rhs, comptime!(self.staged.rhs()));
+        comptime!(lhs + rhs)
     }
 
     fn placed_at(
@@ -144,11 +237,19 @@ impl Payload<OperandPair> for OperandPair {
         #[comptime] refills: Vec<Refill>,
         #[comptime] only: Refill,
     ) {
-        if comptime!(refills[0] == only) {
-            meeting.fill(&mut self.lhs, &src.lhs.at(region));
-        }
-        if comptime!(refills[1] == only) {
-            meeting.fill(&mut self.rhs, &src.rhs.at(region));
-        }
+        bring_if_refilled(
+            &mut self.lhs,
+            &src.lhs,
+            meeting,
+            region,
+            comptime!(refills[0] == only),
+        );
+        bring_if_refilled(
+            &mut self.rhs,
+            &src.rhs,
+            meeting,
+            region,
+            comptime!(refills[1] == only),
+        );
     }
 }

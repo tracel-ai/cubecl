@@ -38,7 +38,7 @@ impl MetalCompiledKernel {
 /// Builds Metal pipelines for one device, from the MSL store when it holds the
 /// kernel and from [`MetalArtifactCompiler`] when it does not.
 #[derive(Debug)]
-pub(crate) struct MetalPipelines {
+pub struct MetalPipelines {
     compiler: MetalArtifactCompiler,
     /// MSL kept between runs, which saves the compilation to MSL; the
     /// driver still builds the library from it.

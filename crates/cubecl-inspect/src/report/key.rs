@@ -201,12 +201,30 @@ mod tests {
             hardware: "cuda_ptx-sm89_NVIDIA-L4_par58",
             tuner: "matmul-tune-gemm",
             refuses_register_spills: false,
+            opt_level: cubecl_runtime::config::compilation::OptimizationLevel::O3,
         }
         .namespace();
         let table = AutotuneTable::new(namespace.as_str()).expect("parses");
         assert_eq!(table.tuner, "matmul-tune-gemm");
         assert_eq!(table.device, "cuda_ptx-sm89_NVIDIA-L4_par58");
         assert!(matches!(table.naming, TableNaming::Hardware { .. }));
+        assert_eq!(table.namespace(), namespace.as_str());
+    }
+
+    /// A table kept apart by its optimization level and its spill policy
+    /// reads back with both in its tuner, the way the runtime names it.
+    #[test]
+    fn a_table_of_a_lower_optimization_level_parses() {
+        let namespace = cubecl_runtime::tune::TuneTableName {
+            hardware: "gfx1151",
+            tuner: "matmul",
+            refuses_register_spills: true,
+            opt_level: cubecl_runtime::config::compilation::OptimizationLevel::O1,
+        }
+        .namespace();
+        let table = AutotuneTable::new(namespace.as_str()).expect("parses");
+        assert_eq!(table.tuner, "matmul@no-spills@O1");
+        assert_eq!(table.device, "gfx1151");
         assert_eq!(table.namespace(), namespace.as_str());
     }
 

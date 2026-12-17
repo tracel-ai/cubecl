@@ -3,7 +3,8 @@ use std::marker::PhantomData;
 use crate::WgpuCompiler;
 use crate::{
     AutoCompiler, AutoGraphicsApi, GraphicsApi, WgpuBackend, WgpuDevice, WgpuDeviceKind, backend,
-    compute::WgpuServer, contiguous_strides,
+    compute::{WgpuComputeServer, WgpuServer},
+    contiguous_strides,
 };
 use cubecl_common::device::{Device, DeviceService, ServiceId};
 use cubecl_common::profile::TimingMethod;
@@ -45,13 +46,13 @@ impl<C> Clone for WgpuRuntime<C> {
     }
 }
 
-impl<C: WgpuCompiler> DeviceService for WgpuServer<C> {
+impl<C: WgpuCompiler> DeviceService for WgpuComputeServer<C> {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
         let device = WgpuDevice::from_id(device_id);
-        let setup =
-            future::block_on(try_create_setup(&device)).expect("Unable to acquire wgpu device");
-        try_create_server(setup, RuntimeOptions::default(), device_id, device.backend)
-            .expect("Unable to initialize wgpu runtime")
+        let setup = future::block_on(try_create_setup(&device))
+            .expect("the wgpu device should be acquired");
+        try_create_compute_server(setup, RuntimeOptions::default(), device_id, device.backend)
+            .expect("the wgpu runtime should initialize")
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {
@@ -162,7 +163,8 @@ impl<C: WgpuCompiler> Runtime for WgpuRuntime<C> {
     }
 
     /// The adapter description, from the list its graphics API enumerates: the one `request_adapter` would
-    /// select, in the order `enumerate_devices` lists them. It reports no memory size.
+    /// select, in the order `enumerate_devices` lists them. Its memory is the capacity a client on it
+    /// reports, where the graphics API states it without a device, as Vulkan does.
     fn description(device: &Self::Device) -> Option<DeviceDescription> {
         #[cfg(target_family = "wasm")]
         {
@@ -287,6 +289,7 @@ fn describe_adapter(adapter: &wgpu::Adapter) -> DeviceDescription {
     };
     let mut description = DeviceDescription::new(info.name.clone(), kind);
     description.physical = backend::physical_device(adapter, &info);
+    description.max_memory = backend::max_memory(adapter);
     // The driver's name and its own version string, e.g. `NVIDIA` and `580.82.09`; either can
     // be empty.
     let driver = [info.driver.trim(), info.driver_info.trim()]
@@ -703,6 +706,18 @@ fn try_create_server<C: WgpuCompiler>(
     device_id: DeviceId,
     requested_backend: WgpuBackend,
 ) -> Result<WgpuServer<C>, WgpuInitError> {
+    let inner = try_create_compute_server(setup, options, device_id, requested_backend)?;
+    Ok(cubecl_server::deferral::DeferredServer::new(
+        device_id, inner,
+    ))
+}
+
+fn try_create_compute_server<C: WgpuCompiler>(
+    setup: WgpuSetup,
+    options: RuntimeOptions,
+    device_id: DeviceId,
+    requested_backend: WgpuBackend,
+) -> Result<WgpuComputeServer<C>, WgpuInitError> {
     let limits = setup.device.limits();
     let adapter_limits = setup.adapter.limits();
     let mut adapter_info = setup.adapter.get_info();
@@ -732,6 +747,7 @@ fn try_create_server<C: WgpuCompiler>(
     let hardware_props = HardwareProperties {
         load_width: 128,
         vector_register_count: None,
+        max_unit_register_count: None,
         // On Apple Silicon, the plane size is 32,
         // though the minimum and maximum differ.
         // https://github.com/gpuweb/gpuweb/issues/3950
@@ -818,6 +834,11 @@ fn try_create_server<C: WgpuCompiler>(
     }
 
     backend::register_features(&setup.adapter, &mut device_props, &mut compilation_options);
+    #[cfg(feature = "spirv")]
+    if device_props.features.host_memory_import {
+        device_props.features.host_memory_import =
+            backend::vulkan::host_memory::HostImporter::new(&setup.device).has_extension();
+    }
 
     // PATCH: remove once wgpu supports `VK_EXT_subgroup_size_control` and this runtime requires
     // full subgroups, so the adapter commits to an exact width on its own.
@@ -873,7 +894,7 @@ fn try_create_server<C: WgpuCompiler>(
         logger,
         allocator,
     );
-    Ok(WgpuServer::new(
+    Ok(WgpuComputeServer::new(
         memory_properties,
         options.memory_config,
         compilation_options,

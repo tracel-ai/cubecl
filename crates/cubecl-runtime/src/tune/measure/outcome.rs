@@ -72,6 +72,13 @@ impl AutotuneResult {
             .as_ref()
             .is_err_and(AutotuneError::executed_unmeasured)
     }
+
+    /// Whether the candidate's race refused one of its kernels for spilling registers.
+    pub(crate) fn refused_for_spilling(&self) -> bool {
+        self.outcome
+            .as_ref()
+            .is_err_and(AutotuneError::refused_for_spilling)
+    }
 }
 
 /// The index of the measured result of `results` that scores best: the first of them among

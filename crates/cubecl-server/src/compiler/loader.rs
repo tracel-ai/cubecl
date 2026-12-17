@@ -24,6 +24,15 @@ use crate::kernel::CubeKernel;
 use crate::logging::ServerLogger;
 use crate::server::LaunchError;
 
+/// Pending compilation backlog and concurrency configuration of a [`KernelLoader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoaderQueueState {
+    /// Unique unloaded kernels currently waiting to compile.
+    pub queued_count: usize,
+    /// Concurrent threads configured to compile queued kernels.
+    pub parallelism_count: usize,
+}
+
 /// Every kernel a device has loaded, in front of the backend that compiles and
 /// loads the ones it has not.
 ///
@@ -54,12 +63,16 @@ pub struct KernelLoader<T: CompilationTarget> {
     /// would only fail again. The next batch drops what is left, so a kernel
     /// whose launch never came compiles again rather than keeping a stale
     /// error: what the launch is spared is one compile, not every later one.
+    ///
+    /// A kernel refused for spilling registers is kept here only where
+    /// spills are refused to every launch: a race warmup refuses a loaded
+    /// kernel.
     failed: HashMap<ArtifactId<VariantOf<T>>, LaunchError>,
     /// How many threads compile at once.
     parallelism: usize,
-    /// Whether an artifact whose compiler reported a register spill fails
-    /// rather than loads.
-    refuse_register_spills: bool,
+    /// Which launches an artifact whose compiler reported a register spill
+    /// fails for rather than loads.
+    spill_refusal: SpillRefusal,
 }
 
 impl<T: CompilationTarget> KernelLoader<T> {
@@ -82,14 +95,43 @@ impl<T: CompilationTarget> KernelLoader<T> {
             queue: KernelQueue::new(),
             failed: HashMap::new(),
             parallelism: config.compilation.parallelism(),
-            refuse_register_spills: config.compilation.refuse_register_spills,
+            spill_refusal: SpillRefusal {
+                everywhere: config.compilation.refuse_register_spills,
+                in_races: config.compilation.refuse_register_spills_in_races,
+            },
         }
     }
 
-    /// The kernel loaded for `id`, if it is.
-    #[cfg(test)]
-    fn get(&mut self, id: &ArtifactId<VariantOf<T>>) -> Option<&T::Loaded> {
-        self.loaded.get(id).map(|loaded| &loaded.kernel)
+    /// Snapshot of this loader's pending compilation backlog and concurrency configuration.
+    ///
+    /// # Guarantees
+    ///
+    /// - `queued_count` counts unique unloaded kernels currently waiting to compile.
+    /// - `parallelism_count` is at least `1`.
+    #[inline]
+    pub fn queue_state(&self) -> LoaderQueueState {
+        LoaderQueueState {
+            queued_count: self.queue.len(),
+            parallelism_count: self.parallelism,
+        }
+    }
+
+    /// Returns the already-loaded kernel for `id` when nothing is queued, or `None` when the
+    /// kernel must compile or queued kernels must compile first.
+    ///
+    /// # Guarantees
+    ///
+    /// Performs at most one cache lookup and never compiles or triggers driver module loads.
+    #[inline]
+    pub fn try_load_loaded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<VariantOf<T>>,
+    ) -> Option<Result<T::Loaded, LaunchError>> {
+        self.queue
+            .is_empty()
+            .then(|| self.launch_loaded(kernel, id))
+            .flatten()
     }
 
     /// The kernel loaded for `kernel`, under `id`, loading it first if it is
@@ -99,7 +141,8 @@ impl<T: CompilationTarget> KernelLoader<T> {
     /// `id` is `kernel`'s, with what the launch adds to it: the launch already
     /// built the kernel's id, and building it again on every launch costs. A
     /// kernel already loaded, with nothing queued, costs one lookup and a
-    /// clone of what was loaded; `id` is only cloned to compile. The first
+    /// clone of what was loaded, and a read of the launch's purpose when its
+    /// compiler reported a spill; `id` is only cloned to compile. The first
     /// time the work's launch loads it, it is recorded as the work's.
     ///
     /// # Errors
@@ -107,27 +150,111 @@ impl<T: CompilationTarget> KernelLoader<T> {
     /// The validation, compilation or load of `kernel` that failed, now or
     /// when it was queued. The failure is reported once and not kept, so the
     /// next launch of the kernel tries again.
+    ///
+    /// [`CompilationError::RegisterSpill`] when `kernel`'s compiler reported
+    /// one, for every launch where spills are refused everywhere, and else
+    /// for a race's warmup where spills are refused in races: the kernel
+    /// loads and is stored at once, so every other launch runs it without
+    /// compiling.
     pub fn load(
         &mut self,
         kernel: &dyn CubeKernel,
         id: &ArtifactId<VariantOf<T>>,
         logger: &ServerLogger,
     ) -> Result<T::Loaded, LaunchError> {
-        if self.queue.is_empty()
-            && let Some(loaded) = self.launch_loaded(id)
-        {
-            return Ok(loaded);
+        if let Some(loaded) = self.try_load_loaded(kernel, id) {
+            return loaded;
         }
         self.load_missing(kernel, id, logger)
     }
 
+    /// Compiles every queued kernel now, rather than inside the next
+    /// [`load`](Self::load), so the launch that follows pays for its own
+    /// kernel only. A queued kernel that fails reports it when it is launched.
+    pub fn compile_queued(&mut self, logger: &ServerLogger) {
+        self.compile_queue(None, logger);
+    }
+
+    /// Queues `kernel` under `variant`, to be compiled with the others when the
+    /// next kernel is [loaded](Self::load) for a launch, and only then. One
+    /// already loaded or queued is left alone; one that failed is tried again,
+    /// its failure dropped.
+    ///
+    /// The queue does not compile on its own when it grows: one phase over
+    /// everything queued lasts about as long as its slowest kernel, where
+    /// two phases would each wait on theirs.
+    pub fn enqueue(&mut self, kernel: Box<dyn CubeKernel>, variant: VariantOf<T>) {
+        let id = ArtifactId {
+            kernel: kernel.id(),
+            variant,
+        };
+        self.enqueue_with_id(kernel, id);
+    }
+
+    /// Queues `kernel` under an already-built `id`, avoiding recomputing [`KernelMetadata::id`].
+    ///
+    /// # Assumptions
+    ///
+    /// `id.kernel` equals `kernel.id()`.
+    pub fn enqueue_with_id(&mut self, kernel: Box<dyn CubeKernel>, id: ArtifactId<VariantOf<T>>) {
+        let purpose = LaunchPurpose::running();
+        // Before anything that leaves the kernel alone: a work's launch queued
+        // in a compile-only pass is the work's, whoever queued it first.
+        if purpose.is_works()
+            && let Some(work) = self.work.as_mut()
+        {
+            work.record(&id.kernel.stable_hash());
+        }
+        if self.loaded.contains(&id) {
+            return;
+        }
+        // Queued by a race first, a kernel the work queues too is the
+        // work's: its failure is then the work's to hear.
+        if self.queue.join(&id, purpose) {
+            return;
+        }
+        self.failed.remove(&id);
+        self.queue
+            .push(id, kernel, KernelRegistration::register(), purpose);
+    }
+}
+
+impl<T: CompilationTarget> KernelLoader<T> {
+    /// Sets the compilation thread count, clamping `0` to `1`.
+    #[cfg(all(test, multi_threading))]
+    pub(crate) fn set_parallelism_count(&mut self, count: usize) {
+        self.parallelism = count.max(1);
+    }
+
+    /// The kernel loaded for `id`, if it is.
+    #[cfg(test)]
+    fn get(&mut self, id: &ArtifactId<VariantOf<T>>) -> Option<&T::Loaded> {
+        self.loaded.get(id).map(|loaded| &loaded.kernel)
+    }
+
     /// The kernel loaded for `id`, for the launch loading it on this thread,
-    /// which is recorded when it is the work's first.
-    fn launch_loaded(&mut self, id: &ArtifactId<VariantOf<T>>) -> Option<T::Loaded> {
+    /// which is recorded when it is the work's first, or its refusal where it
+    /// spills registers and the launch is a race warmup that refuses spills.
+    fn launch_loaded(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        id: &ArtifactId<VariantOf<T>>,
+    ) -> Option<Result<T::Loaded, LaunchError>> {
+        let refusal = self.spill_refusal;
         let loaded = self.loaded.get_mut(id)?;
-        // The per-launch fast path: once the work launched the kernel, a
-        // launch reads this flag and nothing else, neither the launch's
-        // purpose nor the store. A race's launch leaves it unset, for the
+        // Only a kernel that spills reads the launch's purpose here, on
+        // every launch of it: a race's warmup is refused it.
+        if let Some(report) = loaded.spill
+            && refusal.in_races
+            && LaunchPurpose::running() == LaunchPurpose::RaceWarmup
+        {
+            StatisticsRecorder::current()
+                .inspect(|recorder| recorder.count_later::<KernelOutcome>(KernelHandling::Refused));
+            return Some(Err(spill_refused(kernel, report).into()));
+        }
+        // The per-launch fast path: once the work launched a kernel that
+        // does not spill, a launch reads this flag and nothing else, neither
+        // the launch's purpose nor the store. A race's launch leaves it unset, for the
         // work's first to record.
         if !loaded.recorded && LaunchPurpose::running().is_works() {
             loaded.recorded = true;
@@ -135,7 +262,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
                 work.record(&id.kernel.stable_hash());
             }
         }
-        Some(loaded.kernel.clone())
+        Some(Ok(loaded.kernel.clone()))
     }
 
     /// [`load`](Self::load) past its one lookup: the kernel is not loaded, or
@@ -175,17 +302,10 @@ impl<T: CompilationTarget> KernelLoader<T> {
             // An environment switch during the batch drops every kernel loaded
             // before it, this one too when it was: it loads again, from the
             // store of the environment switched to.
-            if let Some(loaded) = self.launch_loaded(id) {
-                return Ok(loaded);
+            if let Some(loaded) = self.launch_loaded(kernel, id) {
+                return loaded;
             }
         }
-    }
-
-    /// Compiles every queued kernel now, rather than inside the next
-    /// [`load`](Self::load), so the launch that follows pays for its own
-    /// kernel only. A queued kernel that fails reports it when it is launched.
-    pub fn compile_queued(&mut self, logger: &ServerLogger) {
-        self.compile_queue(None, logger);
     }
 
     /// Compiles the queue and `asked` together, keeping each kernel or why it
@@ -222,40 +342,6 @@ impl<T: CompilationTarget> KernelLoader<T> {
         }
     }
 
-    /// Queues `kernel` under `variant`, to be compiled with the others when the
-    /// next kernel is [loaded](Self::load) for a launch, and only then. One
-    /// already loaded or queued is left alone; one that failed is tried again,
-    /// its failure dropped.
-    ///
-    /// The queue does not compile on its own when it grows: one phase over
-    /// everything queued lasts about as long as its slowest kernel, where
-    /// two phases would each wait on theirs.
-    pub fn enqueue(&mut self, kernel: Box<dyn CubeKernel>, variant: VariantOf<T>) {
-        let id = ArtifactId {
-            kernel: kernel.id(),
-            variant,
-        };
-        let purpose = LaunchPurpose::running();
-        // Before anything that leaves the kernel alone: a work's launch queued
-        // in a compile-only pass is the work's, whoever queued it first.
-        if purpose.is_works()
-            && let Some(work) = self.work.as_mut()
-        {
-            work.record(&id.kernel.stable_hash());
-        }
-        if self.loaded.contains(&id) {
-            return;
-        }
-        // Queued by a race first, a kernel the work queues too is the
-        // work's: its failure is then the work's to hear.
-        if self.queue.join(&id, purpose) {
-            return;
-        }
-        self.failed.remove(&id);
-        self.queue
-            .push(id, kernel, KernelRegistration::register(), purpose);
-    }
-
     /// Keeps a loaded kernel, or the reason it failed.
     fn keep(&mut self, outcome: JobOutcome<T>) {
         match outcome.result {
@@ -264,6 +350,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
                 LoadedKernel {
                     kernel,
                     recorded: false,
+                    spill: outcome.spill,
                 },
             ),
             Err(err) => {
@@ -367,10 +454,10 @@ impl<T: CompilationTarget> KernelLoader<T> {
             }
         }
 
-        let refuse_register_spills = self.refuse_register_spills;
+        let refusal = self.spill_refusal;
         let outcomes: Vec<JobOutcome<T>> = jobs
             .into_iter()
-            .map(|job| job.load(&mut self.target, refuse_register_spills))
+            .map(|job| job.load(&mut self.target, refusal))
             .collect();
         batch.close(BatchOutcome {
             kernels: jobs_len,
@@ -393,21 +480,52 @@ impl<T: CompilationTarget + core::fmt::Debug> core::fmt::Debug for KernelLoader<
     }
 }
 
+/// Which launches a kernel that spills registers is refused to.
+#[derive(Clone, Copy, Debug)]
+struct SpillRefusal {
+    /// Every launch: the kernel never loads.
+    pub everywhere: bool,
+    /// A race's warmups of a loaded kernel.
+    pub in_races: bool,
+}
+
+impl SpillRefusal {
+    /// Whether some launch may refuse a kernel that spills, so its spills are
+    /// worth reading.
+    fn refuses_any(self) -> bool {
+        self.everywhere || self.in_races
+    }
+}
+
+/// The refusal of `kernel`, whose compiler reported `report`.
+fn spill_refused(kernel: &dyn CubeKernel, report: SpillReport) -> CompilationError {
+    CompilationError::RegisterSpill {
+        kernel: kernel.name().into(),
+        report,
+    }
+}
+
 /// How a [`Job`] ended: its kernel loaded, or why it was not.
 struct JobOutcome<T: CompilationTarget> {
     id: ArtifactId<VariantOf<T>>,
     result: Result<T::Loaded, LaunchError>,
     /// Whether the compilation store took its artifact.
     stored: bool,
+    /// What its compiler reported of its spills, where it spills and some
+    /// launch may refuse it.
+    spill: Option<SpillReport>,
 }
 
-/// A kernel a [`KernelLoader`] holds loaded, and whether the work launched it
-/// since: until it has, each launch of it reads the launch's purpose, and
-/// after, none does.
+/// A kernel a [`KernelLoader`] holds loaded, whether the work launched it
+/// since — until it has, each launch of it reads the launch's purpose, and
+/// after, only a launch of a kernel with a spill report does — and what its
+/// compiler reported of its spills, where it spills and some launch may
+/// refuse it.
 #[derive(Debug)]
 struct LoadedKernel<L> {
     kernel: L,
     recorded: bool,
+    spill: Option<SpillReport>,
 }
 
 /// The kernels a [`KernelLoader`] holds loaded — pipelines, modules — in front
@@ -804,10 +922,11 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
     /// batch has stored it, and finalizes its own only when there is no store
     /// to take it from.
     ///
-    /// With `refuse_register_spills`, an artifact whose compiler reported a
-    /// spill fails as one the device refused, before the device sees it, and
-    /// is never stored.
-    fn load(mut self, target: &mut T, refuse_register_spills: bool) -> JobOutcome<T> {
+    /// An artifact whose compiler reported a spill, where `refusal` refuses
+    /// spills everywhere, fails as one the device refused, before the device
+    /// sees it, and is never stored. Elsewhere it loads, and a race's warmup
+    /// is refused it once it is loaded.
+    fn load(mut self, target: &mut T, refusal: SpillRefusal) -> JobOutcome<T> {
         if let Step::Waiting { .. } = self.step {
             let Step::Waiting { lowered, source } =
                 core::mem::replace(&mut self.step, Step::Missing)
@@ -834,6 +953,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
         self.settle();
 
         let mut stored = false;
+        let mut spill = None;
         let result = match self.step {
             Step::Ready {
                 artifact,
@@ -841,15 +961,14 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
                 outcome,
             } => {
                 let started = Instant::now();
-                let spill = refuse_register_spills
+                spill = refusal
+                    .refuses_any()
                     .then(|| T::Compiler::spill_report(&artifact))
                     .flatten()
                     .filter(SpillReport::spills);
-                let loaded = match spill {
-                    Some(report) => Err(CompilationError::RegisterSpill {
-                        kernel: self.kernel.name().into(),
-                        report,
-                    }),
+                let refused = spill.filter(|_| refusal.everywhere);
+                let loaded = match refused {
+                    Some(report) => Err(spill_refused(self.kernel, report)),
                     None => target.load(&self.id, &artifact),
                 };
                 match loaded {
@@ -890,6 +1009,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
             id: self.id,
             result,
             stored,
+            spill,
         }
     }
 }
@@ -982,9 +1102,7 @@ mod tests {
     use alloc::vec;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use cubecl_environment::backtrace::BackTrace;
-    use cubecl_environment::persistence::{
-        CacheOption, MemoryStorage, Namespace, Store, StoreOptions,
-    };
+    use cubecl_environment::persistence::{CacheOption, Namespace, Store, StoreOptions};
     use std::sync::Mutex;
 
     /// Nothing compiles before something asks: queuing is free, and a load
@@ -1012,6 +1130,63 @@ mod tests {
         for number in 0..3 {
             assert_eq!(loader.get(&id(number)), Some(&number));
         }
+    }
+
+    #[test]
+    fn try_load_loaded_returns_none_when_missing() {
+        let mut loader = loader(2);
+        assert!(loader.try_load_loaded(&Numbered(1), &id(1)).is_none());
+    }
+
+    #[test]
+    fn try_load_loaded_returns_loaded_kernel_when_queue_empty() {
+        let mut loader = loader(2);
+        let logger = ServerLogger::default();
+        IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
+            assert_eq!(loader.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
+            assert_eq!(
+                loader
+                    .try_load_loaded(&Numbered(1), &id(1))
+                    .expect("loaded kernel should hit cache")
+                    .expect("loaded kernel should succeed"),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn try_load_loaded_returns_none_when_queue_non_empty() {
+        let mut loader = loader(2);
+        let logger = ServerLogger::default();
+        IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
+            assert_eq!(loader.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
+            loader.enqueue(Box::new(Numbered(2)), ());
+            assert_eq!(loader.queue_state().queued_count, 1);
+            assert!(loader.try_load_loaded(&Numbered(1), &id(1)).is_none());
+        });
+    }
+
+    #[test]
+    fn queue_state_counts_unique_unloaded_kernels() {
+        let mut loader = loader(2);
+        let logger = ServerLogger::default();
+        IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
+            assert_eq!(loader.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
+            loader.enqueue(Box::new(Numbered(1)), ());
+            loader.enqueue(Box::new(Numbered(2)), ());
+            loader.enqueue(Box::new(Numbered(2)), ());
+            loader.enqueue(Box::new(Numbered(3)), ());
+            assert_eq!(loader.queue_state().queued_count, 2);
+
+            loader.compile_queued(&logger);
+            assert_eq!(loader.queue_state().queued_count, 0);
+        });
+    }
+
+    #[test]
+    fn queue_state_reports_configured_parallelism() {
+        let loader = loader(7);
+        assert_eq!(loader.queue_state().parallelism_count, 7);
     }
 
     /// A collector registers each kernel as it is queued under one of its
@@ -1273,7 +1448,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_spilling_kernel_is_refused_when_spills_are_refused() {
         let mut loader = loader(1);
-        loader.refuse_register_spills = true;
+        loader.spill_refusal.everywhere = true;
         let logger = ServerLogger::default();
 
         let refused = loader.load(&Numbered(SPILLING), &id(SPILLING), &logger);
@@ -1290,7 +1465,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_spilling_kernel_loads_when_spills_are_accepted() {
         let mut loader = loader(1);
-        loader.refuse_register_spills = false;
+        loader.spill_refusal.everywhere = false;
         let logger = ServerLogger::default();
 
         let loaded = loader.load(&Numbered(SPILLING), &id(SPILLING), &logger);
@@ -1302,7 +1477,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_refused_kernel_is_not_stored() {
         let mut loader = loader(1);
-        loader.refuse_register_spills = true;
+        loader.spill_refusal.everywhere = true;
         loader.target.compiler.shared_source = true;
         let logger = ServerLogger::default();
 
@@ -1318,7 +1493,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_spilling_kernel_from_the_store_is_refused() {
         let mut loader = loader(1);
-        loader.refuse_register_spills = true;
+        loader.spill_refusal.everywhere = true;
         loader.target.compiler.shared_source = true;
         loader.target.by_source.insert("shared".into(), SPILLING);
         let logger = ServerLogger::default();
@@ -1339,12 +1514,136 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_kernel_without_a_report_loads_when_spills_are_refused() {
         let mut loader = loader(1);
-        loader.refuse_register_spills = true;
+        loader.spill_refusal.everywhere = true;
         let logger = ServerLogger::default();
 
         let loaded = loader.load(&Numbered(UNREPORTED), &id(UNREPORTED), &logger);
 
         assert_eq!(loaded.unwrap(), UNREPORTED);
+    }
+
+    /// A load for `purpose`, as the launch issued for it loads its kernel.
+    fn load_for(
+        loader: &mut KernelLoader<Fake>,
+        purpose: LaunchPurpose,
+        number: u32,
+    ) -> Result<u32, LaunchError> {
+        let logger = ServerLogger::default();
+        IssuedLaunch::new(purpose).run(|| loader.load(&Numbered(number), &id(number), &logger))
+    }
+
+    fn is_spill_refusal(result: &Result<u32, LaunchError>) -> bool {
+        matches!(
+            result,
+            Err(LaunchError::CompilationError(
+                CompilationError::RegisterSpill { report: SPILL, .. }
+            ))
+        )
+    }
+
+    /// Spills refused to race warmups where `in_races`, and nowhere else.
+    fn refusing_races(in_races: bool) -> KernelLoader<Fake> {
+        let mut loader = loader(1);
+        loader.spill_refusal = SpillRefusal {
+            everywhere: false,
+            in_races,
+        };
+        loader
+    }
+
+    /// Each race warmup is refused a spilling kernel, compiled once, and every
+    /// other race launch runs it.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_race_warmup_is_refused_a_spilling_kernel_a_race_runs_it() {
+        let mut loader = refusing_races(true);
+
+        for _ in 0..2 {
+            let refused = load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING);
+            assert!(is_spill_refusal(&refused));
+        }
+        let loaded = load_for(&mut loader, LaunchPurpose::Race, SPILLING);
+
+        assert_eq!(loaded.unwrap(), SPILLING);
+        assert_eq!(loader.target.compiler.lowered(), 1, "compiled once");
+    }
+
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_race_warmup_loads_a_spilling_kernel_when_races_accept_spills() {
+        let mut loader = refusing_races(false);
+
+        let loaded = load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING);
+
+        assert_eq!(loaded.unwrap(), SPILLING);
+    }
+
+    #[test]
+    #[serial_test::serial(records)]
+    fn the_work_loads_a_spilling_kernel_when_only_races_refuse_spills() {
+        let mut loader = refusing_races(true);
+
+        let loaded = load_for(&mut loader, LaunchPurpose::Work, SPILLING);
+
+        assert_eq!(loaded.unwrap(), SPILLING);
+    }
+
+    /// A spilling kernel a race warmup refused is stored, as the work will
+    /// load it.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_kernel_refused_to_a_race_warmup_is_stored() {
+        let mut loader = refusing_races(true);
+        loader.target.compiler.shared_source = true;
+
+        load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING).unwrap_err();
+
+        assert!(
+            !loader.target.by_source.is_empty(),
+            "the artifact should be stored"
+        );
+    }
+
+    /// A race's gathering only queues its kernels: the batch that compiles
+    /// them refuses nothing, and the race's warmup is the launch refused.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_queued_kernel_is_refused_to_its_race_s_warmup() {
+        let mut loader = refusing_races(true);
+        let logger = ServerLogger::default();
+        IssuedLaunch::new(LaunchPurpose::Race)
+            .run(|| loader.enqueue(Box::new(Numbered(SPILLING)), ()));
+        loader.compile_queued(&logger);
+
+        let refused = load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING);
+
+        assert!(is_spill_refusal(&refused));
+        assert_eq!(loader.target.compiler.lowered(), 1, "compiled once");
+    }
+
+    /// A spilling kernel the work loaded is still refused to a race warmup.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_spilling_kernel_the_work_loaded_is_refused_to_a_race_warmup() {
+        let mut loader = refusing_races(true);
+        load_for(&mut loader, LaunchPurpose::Work, SPILLING).unwrap();
+
+        let refused = load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING);
+
+        assert!(is_spill_refusal(&refused));
+    }
+
+    /// The work still runs the kernel it loaded after a race warmup refused it.
+    #[test]
+    #[serial_test::serial(records)]
+    fn a_refusal_to_a_race_warmup_leaves_the_works_kernel_loaded() {
+        let mut loader = refusing_races(true);
+        load_for(&mut loader, LaunchPurpose::Work, SPILLING).unwrap();
+        load_for(&mut loader, LaunchPurpose::RaceWarmup, SPILLING).unwrap_err();
+
+        let loaded = load_for(&mut loader, LaunchPurpose::Work, SPILLING);
+
+        assert_eq!(loaded.unwrap(), SPILLING);
     }
 
     /// A failure the next batch finds unreported is dropped, not kept: the
@@ -1427,7 +1726,10 @@ mod tests {
         });
 
         let mut loader = loader(4);
-        loader.target.compiler.slow = true;
+        // The batch's wall also holds the store and the records it writes,
+        // which a loaded runner stretches by hundreds of milliseconds: the
+        // lowerings are long enough that three of them outlast that.
+        loader.target.compiler.lowering = core::time::Duration::from_millis(250);
         // A source the store takes: a session that changes nothing keeps
         // nothing it observed.
         loader.target.compiler.shared_source = true;
@@ -1482,7 +1784,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_kernel_without_a_source_finalizes_where_it_lowered() {
         let mut loader = loader(4);
-        loader.target.compiler.slow = true;
+        loader.target.compiler.lowering = SLOW_LOWERING;
         let logger = ServerLogger::default();
         for number in 0..3 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1568,7 +1870,7 @@ mod tests {
     #[serial_test::serial(records)]
     fn a_queue_compiles_on_several_threads() {
         let mut loader = loader(4);
-        loader.target.compiler.slow = true;
+        loader.target.compiler.lowering = SLOW_LOWERING;
         let logger = ServerLogger::default();
         for number in 0..8 {
             loader.enqueue(Box::new(Numbered(number)), ());
@@ -1749,12 +2051,18 @@ mod tests {
 
         let mut loader = KernelLoader::new(Fake::default());
         loader.parallelism = parallelism;
+        // Whatever the process's configuration says: a test refuses spills
+        // only where it says so.
+        loader.spill_refusal = SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        };
         let number = LOADERS.fetch_add(1, Ordering::Relaxed);
-        let storage = MemoryStorage::new(&alloc::format!("work-launches-{number}"));
+        let namespace = Namespace::from(alloc::format!("work-launches-{number}"));
         let store = || {
             Store::new(
                 StoreOptions::new()
-                    .storage_with(Box::new(storage.clone()), Namespace::from("used"))
+                    .shared_memory(namespace.clone())
                     .cache(CacheOption::Lazy),
             )
         };
@@ -1812,6 +2120,10 @@ mod tests {
         scratch_bytes: 64,
     };
 
+    /// A lowering long enough for other threads to pick up the rest of the
+    /// queue.
+    const SLOW_LOWERING: core::time::Duration = core::time::Duration::from_millis(20);
+
     #[derive(Debug, Default)]
     struct FakeCompiler {
         lowered: AtomicUsize,
@@ -1819,9 +2131,9 @@ mod tests {
         failing: Option<u32>,
         /// The number of the kernel whose lowering panics.
         panicking: Option<u32>,
-        /// Whether lowering takes long enough for other threads to pick up
-        /// the rest of the queue.
-        slow: bool,
+        /// How long each lowering takes: long enough, when set, for other
+        /// threads to pick up the rest of the queue.
+        lowering: core::time::Duration,
         /// The threads lowering ran on.
         threads: Mutex<BTreeSet<String>>,
         /// Whether every kernel lowers to the same source.
@@ -1858,9 +2170,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(alloc::format!("{:?}", std::thread::current().id()));
-            if self.slow {
-                std::thread::sleep(core::time::Duration::from_millis(20));
-            }
+            std::thread::sleep(self.lowering);
 
             let number = (0..64)
                 .find(|number| Numbered(*number).id() == id.kernel)

@@ -73,7 +73,14 @@ fn wgmma_walk(
     for cube in space.over(&cubes) {
         let (a, b, c) = (a.at(&cube), b.at(&cube), c.at(&cube));
         let walk = cube.walk();
-        let mut stages = Stages::smem(&walk, &a, &b, storage.clone(), depth, None);
+        let mut stages = Stages::smem(
+            &walk,
+            &a,
+            &b,
+            storage.clone(),
+            comptime!(crate::support::in_flight(depth)),
+            None,
+        );
         let total = walk.total();
         let laps = (total + (depth - 1)) / comptime!(depth);
         match stages.role() {
@@ -187,8 +194,8 @@ fn tma_matrix(
         map,
         &dimensions,
         TmaBox {
-            rows: rows as u32,
-            cols: cols as u32,
+            row_count: rows as u32,
+            col_count: cols as u32,
             batch: None,
             transposed: false,
         },

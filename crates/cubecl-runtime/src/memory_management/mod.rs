@@ -7,6 +7,7 @@ mod handle;
 mod policy;
 mod shared_bindings;
 mod weak_binding;
+mod write_failures;
 
 pub use base::*;
 pub use binding::*;
@@ -17,3 +18,4 @@ pub use handle::*;
 pub use policy::*;
 pub use shared_bindings::*;
 pub use weak_binding::*;
+pub use write_failures::*;

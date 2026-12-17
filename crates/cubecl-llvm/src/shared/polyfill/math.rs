@@ -9,16 +9,16 @@ use cubecl_core::{
         cmp::{FClampOp, SClampOp, UClampOp},
         math::{
             ArcCoshOp, ArcSinhOp, ArcTanhOp, CbrtOp, CosOp, DegreesOp, Dp4aOp, ErfOp, ExpOp,
-            Expm1Op, FModFloorOp, HypotOp, Log1pOp, LogOp, PowiOp, RadiansOp, RcbrtOp, RecipOp,
-            RhypotOp, RsqrtOp, SModFloorOp, SMulHiOp, SNegOp, SinOp, TanhOp, UMulHiOp,
+            Expm1Op, FModFloorOp, FRemOp, HypotOp, Log1pOp, LogOp, PowiOp, RadiansOp, RcbrtOp,
+            RecipOp, RhypotOp, RsqrtOp, SModFloorOp, SMulHiOp, SNegOp, SinOp, TanhOp, UMulHiOp,
         },
         vector::{FDotOp, MagnitudeOp, NormalizeOp, SDotOp, UDotOp},
     },
     prelude::{
         polyfills::{
             cbrt, erf, expand_byte_permute_polyfill, expand_dp4a_polyfill, expand_himul_sim,
-            expand_s_himul_64, expand_u_himul_64, expm1, inverse_cbrt, log1p, powi_int, recip,
-            to_degrees, to_radians,
+            expand_s_himul_64, expand_u_himul_64, expm1, f32_remainder, float_mod_floor,
+            inverse_cbrt, log1p, powi_int, recip, to_degrees, to_radians,
         },
         *,
     },
@@ -40,7 +40,7 @@ impl LowerOp for Dp4aOp {
 #[op_interface_impl]
 impl LowerOp for BytePermuteOp {
     fn should_lower(&self, ctx: &Context) -> bool {
-        ctx.target() == LlvmTarget::Cpu
+        !ctx.target().is_gpu()
     }
 
     fn lower(&self, scope: &Scope) -> Vec<Value> {
@@ -74,9 +74,7 @@ macro_rules! lower_unary_math_arith {
 /// the same device-library call or hardware instruction a scalar does, faster than the
 /// polynomial and with the scalar's result.
 fn is_cpu_narrow_float_line(input: Value, ctx: &Context) -> bool {
-    ctx.target() == LlvmTarget::Cpu
-        && input.vector_size(ctx) > 1
-        && !input.scalar_ty(ctx).is_float64(ctx)
+    !ctx.target().is_gpu() && input.vector_size(ctx) > 1 && !input.scalar_ty(ctx).is_float64(ctx)
 }
 
 lower_unary_math_arith!(ExpOp => exp, is_cpu_narrow_float_line);
@@ -86,9 +84,15 @@ lower_unary_math_arith!(CosOp => cos, is_cpu_narrow_float_line);
 lower_unary_math_arith!(TanhOp => tanh, is_cpu_narrow_float_line);
 
 macro_rules! lower_binary_math_arith {
-    ($cube_op:ty => $polyfill:ident) => {
+    ($cube_op:ty => $polyfill:ident $(, $gate:path)?) => {
         #[op_interface_impl]
         impl LowerOp for $cube_op {
+            $(
+                fn should_lower(&self, ctx: &Context) -> bool {
+                    $gate(self.lhs(ctx), ctx)
+                }
+            )?
+
             fn lower(&self, scope: &Scope) -> Vec<Value> {
                 define_scalar!(T);
                 define_size!(S);
@@ -132,12 +136,12 @@ impl LowerOp for PowiOp {
     }
 }
 
-#[cube]
-fn f_mod_floor<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
-    lhs - rhs * (lhs / rhs).floor()
+fn is_gpu_f32(input: Value, ctx: &Context) -> bool {
+    ctx.target().is_gpu() && input.scalar_ty(ctx).is_float32(ctx)
 }
 
-lower_binary_math_arith!(FModFloorOp => f_mod_floor);
+lower_binary_math_arith!(FRemOp => f32_remainder, is_gpu_f32);
+lower_binary_math_arith!(FModFloorOp => float_mod_floor);
 
 #[cube]
 fn s_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Vector<I, N> {

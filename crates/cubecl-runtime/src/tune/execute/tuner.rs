@@ -18,9 +18,10 @@ use crate::tune::drive::pending_unmarker::PendingUnmarker;
 use crate::tune::drive::settler::TuneSettler;
 use crate::tune::hook::hook_binder::enter_stage;
 use crate::tune::log::tune_logger::TuneLogger;
-use crate::tune::measure::candidate_gathering::CandidateGathering;
 use crate::tune::measure::candidate_sampler::CandidateSampler;
-use crate::tune::{AutotuneKey, AutotuneOutput, CheckResult, TunableSet, TuneInputs, TuneStage};
+use crate::tune::{
+    AutotuneKey, AutotuneOutput, CandidateGathering, CheckResult, TunableSet, TuneInputs, TuneStage,
+};
 
 /// Tunes the keys of one candidate list on the devices of one hardware, and keeps their tunes.
 ///
@@ -68,6 +69,21 @@ impl<K: AutotuneKey> Tuner<K> {
         self.tracker.lock().decided(key)
     }
 
+    /// Keep `winner_index` as the in-memory tune of `key` when `key` is still untracked, without
+    /// writing to the persistent store.
+    ///
+    /// # Assumptions
+    ///
+    /// - `winner_index` is a valid index into the candidate list.
+    pub fn track_tune(&self, key: K, winner_index: usize, #[cfg(persistence)] generation: u32) {
+        self.tracker.lock().track_unmeasured_tune(
+            key,
+            winner_index,
+            #[cfg(persistence)]
+            generation,
+        );
+    }
+
     /// Answer `key` on `client`'s device: from memory, from the store when memory holds no
     /// tune, and otherwise by tuning `tunables` on `inputs`. `checks` cross-checks the
     /// candidates, collecting a mismatch when asked to: only a tune that drives reports them, so
@@ -82,7 +98,9 @@ impl<K: AutotuneKey> Tuner<K> {
     ///
     /// # Guarantees
     ///
-    /// - Never answers [`Miss`](TuneAnswer::Miss).
+    /// - Answers [`Miss`](TuneAnswer::Miss) only when races are disabled and neither memory nor
+    ///   the store holds a tune for `key`, leaving the caller to elect a winner directly on the
+    ///   call's inputs.
     /// - One tune of a key runs at a time within an environment: a concurrent call answers
     ///   [`Pending`](TuneAnswer::Pending). A switch drops the mark, so a tune may run once
     ///   more for the new environment while the old one's finishes.
@@ -109,12 +127,13 @@ impl<K: AutotuneKey> Tuner<K> {
             Err(answer) => return check_then_answer(answer, checks),
         };
 
-        log::info!("Tuning {key}");
         // A `CompileOnly` override queues the kernels of the top of the plan and measures
         // nothing; the key stays untuned for the pass that profiles it.
         let Some((unmarker, gathered)) = opened else {
+            log::debug!("Gathering {key}");
             return check_then_answer(self.compile_plan(key, inputs, tunables, client), checks);
         };
+        log::info!("Tuning {key}");
         // Sure to measure now: a tune registered nowhere yet registers with the override open.
         let settling = (unmarker, gathered.or_else(TuneRegistration::register));
         let logged = self.logger.lock().config().autotune.tunes_logged();
@@ -151,6 +170,12 @@ impl<K: AutotuneKey> Tuner<K> {
         #[cfg(persistence)]
         if let hit @ TuneAnswer::Hit { .. } = self.track_stored(&mut tracker, key, tunables) {
             return Err(hit);
+        }
+        // With races disabled, leave the caller to elect a winner directly on the call's inputs
+        // without running a compile pass, marking pending, holding the device, or flushing
+        // deferred compilation.
+        if CubeClRuntimeConfig::get().autotune.disable_races {
+            return Err(TuneAnswer::Miss);
         }
         // Tracked compiled once its candidates queued, by the compile pass.
         if compiling {
@@ -244,7 +269,8 @@ impl<K: AutotuneKey> Tuner<K> {
             crate::tune::drive::persister::TunePersister::new(checksum, limit, bounds, recorder),
         );
         let names = tunables.autotunables().map(|tune| tune.name());
-        let committer = TuneCommitter::new(key.clone(), names, logger, settler);
+        let plan_order = plan.order().into_iter().map(|(index, _batch)| index);
+        let committer = TuneCommitter::new(key.clone(), names, plan_order, logger, settler);
         TuneDriver::new(committer, key, tunables, inputs, test_inputs, plan, options)
     }
 

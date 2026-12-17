@@ -5,6 +5,8 @@ use cubecl_common::hash::{StableHash, StableHasher};
 use cubecl_environment::collections::HashMap;
 use cubecl_environment::sync::Mutex;
 
+use crate::config::{CubeClRuntimeConfig, RuntimeConfig};
+use crate::throughput::ProbeSuppression;
 use crate::tune::measure::tune_fn::TuneFn;
 use crate::tune::plan::planner::TunePlanner;
 use crate::tune::{AutotuneKey, Tunable, TuneInputs};
@@ -49,9 +51,13 @@ impl<K: AutotuneKey, F: TuneInputs, Out: 'static, Id> CandidateOrderer<K, F, Out
             .expect("an index should be one of the set's candidates")
     }
 
-    /// The plan of the candidates for `key`.
+    /// The plan of the candidates for `key`, keeping its run order so a later
+    /// [`order_candidates`](Self::order_candidates) for `key` reuses it without pricing every
+    /// candidate again.
     pub fn plan(&self, key: &K) -> TunePlanner {
-        TunePlanner::new(key, self.tunables.iter().map(Tunable::groups))
+        let plan = self.build_plan(key);
+        self.remember_order(key, &plan);
+        plan
     }
 
     /// The candidates of `key` in the order an untuned key runs them: its plan's
@@ -61,14 +67,33 @@ impl<K: AutotuneKey, F: TuneInputs, Out: 'static, Id> CandidateOrderer<K, F, Out
             return order.clone();
         }
         // Planned outside the lock: a priority may run for long.
-        let order: Arc<[usize]> = self
-            .plan(key)
-            .order()
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect();
-        self.run_orders.lock().insert(key.clone(), order.clone());
-        order
+        let plan = self.build_plan(key);
+        self.remember_order(key, &plan)
+    }
+}
+
+impl<K: AutotuneKey, F: TuneInputs, Out: 'static, Id> CandidateOrderer<K, F, Out, Id> {
+    /// Plan the candidates for `key`, suppressing live throughput probes when autotune races are
+    /// disabled so planning relies on cached peaks alone.
+    fn build_plan(&self, key: &K) -> TunePlanner {
+        let _suppressed = CubeClRuntimeConfig::get()
+            .autotune
+            .disable_races
+            .then(ProbeSuppression::open);
+        TunePlanner::new(key, self.tunables.iter().map(Tunable::groups))
+    }
+
+    /// Keep `plan`'s run order for `key` if none is kept yet, and answer the kept order.
+    fn remember_order(&self, key: &K, plan: &TunePlanner) -> Arc<[usize]> {
+        if let Some(order) = self.run_orders.lock().get(key) {
+            return order.clone();
+        }
+        let order: Arc<[usize]> = plan.order().into_iter().map(|(index, _)| index).collect();
+        self.run_orders
+            .lock()
+            .entry(key.clone())
+            .or_insert_with(|| order.clone())
+            .clone()
     }
 }
 
@@ -113,6 +138,27 @@ mod tests {
         let again = orderer.order_candidates(&key);
 
         assert_eq!((&*first, &*again), (&[1, 0][..], &[1, 0][..]));
+        assert_eq!(asked.load(Ordering::Relaxed), planned);
+    }
+
+    #[test]
+    fn planning_a_key_caches_its_run_order() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let group = TuneGroup::<String>::new("group", move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            1
+        });
+        let mut orderer = CandidateOrderer::<String, (), usize, ()>::new();
+        orderer.add(tunable("first", 0).group(&group, |_| 1));
+        orderer.add(tunable("second", 1).group(&group, |_| 2));
+        let key = String::from("key");
+
+        let _plan = orderer.plan(&key);
+        let planned = asked.load(Ordering::Relaxed);
+        let order = orderer.order_candidates(&key);
+
+        assert_eq!(&*order, &[1, 0]);
         assert_eq!(asked.load(Ordering::Relaxed), planned);
     }
 

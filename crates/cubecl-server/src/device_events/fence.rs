@@ -20,7 +20,7 @@ use crate::server::ServerError;
 ///
 /// Its event is created and destroyed outright rather than recycled through the
 /// pool an [`EventProfiler`](super::EventProfiler) keeps: a fence is raised from
-/// `StreamBackend::flush`, which is handed a stream and nothing else, so there
+/// `EventStreamSyncer::flush`, which is handed a stream and nothing else, so there
 /// is no pool in reach without threading one through that trait. Pool these too
 /// once something else needs the same argument.
 ///
@@ -99,5 +99,93 @@ impl<A: EventApi> core::fmt::Debug for EventFence<A> {
 impl<A: EventApi> drop_queue::StreamSyncer for EventFence<A> {
     fn sync_host(self) -> Result<(), ServerError> {
         self.sync_host()
+    }
+
+    /// A fence reached at creation, its stream synchronized in place of an
+    /// event, answers `true` without asking the driver.
+    fn is_reached(&self) -> Result<bool, ServerError> {
+        match &self.event {
+            Ok(Some(event)) => event.is_reached().map_err(Into::into),
+            Ok(None) => Ok(true),
+            Err(err) => Err(err.clone()),
+        }
+    }
+}
+
+#[cfg(all(test, multi_threading))]
+mod tests {
+    use super::*;
+    use crate::driver::DriverError;
+    use crate::memory_management::drop_queue::StreamSyncer;
+    use cubecl_common::profile::Duration;
+
+    /// A driver that refuses to record every event, on streams that
+    /// synchronize when they are `true` and fail when they are `false`.
+    struct RefusingRecord;
+
+    impl EventApi for RefusingRecord {
+        type Event = ();
+        type Stream = bool;
+
+        const BACKEND: &'static str = "fake";
+
+        fn event_create() -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        fn event_destroy(_event: &mut ()) -> Result<(), DriverError> {
+            Ok(())
+        }
+
+        fn event_record(_event: &(), _stream: bool) -> Result<(), DriverError> {
+            Err(DriverError::new("event_record", 1))
+        }
+
+        fn event_query(_event: &()) -> Result<bool, DriverError> {
+            unreachable!("a fence with no event should never query one")
+        }
+
+        fn event_wait(_event: &()) -> Result<(), DriverError> {
+            unreachable!("a fence with no event should never wait on one")
+        }
+
+        fn event_elapsed(_start: &(), _end: &()) -> Result<Duration, DriverError> {
+            unreachable!("a fence should never time events")
+        }
+
+        fn stream_wait_event(_stream: bool, _event: &()) -> Result<(), DriverError> {
+            unreachable!("a fence with no event should never order streams")
+        }
+
+        fn stream_synchronize(stream: bool) -> Result<(), DriverError> {
+            match stream {
+                true => Ok(()),
+                false => Err(DriverError::new("stream_synchronize", 2)),
+            }
+        }
+
+        fn stream_create_non_blocking() -> Result<bool, DriverError> {
+            unreachable!("a fence should never create a stream")
+        }
+
+        fn stream_destroy(_stream: bool) -> Result<(), DriverError> {
+            unreachable!("a fence should never destroy a stream")
+        }
+    }
+
+    /// A fence whose stream was synchronized in place of its event is reached.
+    #[test]
+    fn a_fence_synchronized_at_creation_is_reached() {
+        let fence = EventFence::<RefusingRecord>::new(true);
+
+        assert!(matches!(StreamSyncer::is_reached(&fence), Ok(true)));
+    }
+
+    /// A fence whose stream could not be synchronized either answers its error.
+    #[test]
+    fn a_fence_that_could_not_synchronize_answers_its_error() {
+        let fence = EventFence::<RefusingRecord>::new(false);
+
+        assert!(StreamSyncer::is_reached(&fence).is_err());
     }
 }

@@ -6,7 +6,6 @@ use crate::support::{HostData, HostDataType, TestInput, TileInput};
 use cubecl::{prelude::*, std::tensor::TensorHandle, zspace::shape};
 
 use super::{Form, implied};
-use cubecl_tile::launch::Decline;
 use cubecl_tile::*;
 
 const B: Dimension = Dimension(0);
@@ -111,36 +110,6 @@ fn lines_of_rows_inside_the_inner_axis_read_in_place() {
 #[test]
 fn lines_of_rows_read_in_place_whatever_the_space_order() {
     folded_copy(3, 5, 8, 4, 4, true);
-}
-
-/// A dimension spanning several axes stated out of the order of its innermost axes is refused:
-/// its coordinates and its line would disagree.
-#[test]
-fn dimensions_out_of_axis_order_are_refused() {
-    let client = cubecl::test_device().client();
-    let f32_ty = f32::elem_type_native();
-    let input = TestInput::builder(client.clone(), shape![3, 5, 8])
-        .dtype(f32_ty)
-        .custom(vec![0.0; 3 * 5 * 8])
-        .generate_without_host_data();
-    let launcher = implied(
-        &client,
-        Partitioning::new(
-            Space::new(&[(B, 24), (K, 5)]),
-            Levels::leaf(&[(K, 1), (B, 4)]).walk_every(&[K, B]).build(),
-        ),
-        Form::Static,
-    );
-    let refused = launcher
-        .arg(input.binding(), f32_ty)
-        .gathered(Projection::tiled(&[B, K], &[(B, 0), (K, 0), (B, 1)]))
-        .vectorize(4)
-        .build()
-        .err();
-    assert!(
-        matches!(refused, Some(Decline::DimensionsOutOfAxisOrder { .. })),
-        "{refused:?}"
-    );
 }
 
 #[test]

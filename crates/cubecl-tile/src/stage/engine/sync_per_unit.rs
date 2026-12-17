@@ -1,4 +1,4 @@
-//! [`Delivery::SyncPerUnit`]: every unit loads its own lines and stores them into the stage, so
+//! [`CopyEngine::Units`]: every unit loads its own lines and stores them into the stage, so
 //! they have landed when the fill returns, and a line can be decoded, padded, scanned or summed on
 //! its way. The units walk the stage in its own order: their reads go through the cache, which
 //! gathers a warp's lines from several rows back into whole transactions, and their writes stay
@@ -8,19 +8,13 @@ use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
+use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::space::partition::level::Level;
+use crate::space::walk::base::Walk;
 use crate::stage::transport::base::store_line;
+use crate::stage::transport::padded::Padding;
 use crate::stage::transport::padded::read_stage_line;
-use crate::*;
-
-/// What the units' own loads and stores state.
-pub const SYNC_PER_UNIT: Engine = Engine {
-    issuer: Issuer::Unit,
-    route: Route::Registers,
-    present: |_| true,
-    line_bytes: None,
-    box_edge: None,
-    stage_alignment: 0,
-};
+use crate::tile::kind::memory::view::masked::Masked;
 
 /// Write the stage's `total` lines into `d`, dealt to the units `fill` names ([`Walk::copy`]):
 /// each the source's line at the coordinates the stage holds it at, assembled out of narrower

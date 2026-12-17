@@ -91,7 +91,7 @@ impl KernelFn {
 
         let name = &self.full_name;
 
-        let (debug_source, debug_params) = if self.context.debug_symbols {
+        let (debug_source, debug_params) = if self.context.debug_capture.is_enabled() {
             let debug_source = frontend_type("debug_source_expand");
             // Only full debug data embeds the source, so other builds don't carry every file.
             let full = self.args.forces_full_debug_info();
@@ -114,13 +114,15 @@ impl KernelFn {
             } else {
                 quote_spanned! {self.span=> file!(), #source_text, line!(), column!()}
             };
-            let debug_source = quote_spanned! {self.span=>
+            let frame_stmt = quote_spanned! {self.span=>
                 let __cube_frame = #debug_source(scope, #name, #position);
             };
+            let capture = self.context.debug_capture;
+            let debug_source = capture.gate_stmt(frame_stmt);
             let debug_params = sig
                 .runtime_params()
                 .map(|it| &it.name)
-                .map(|name| name_debug_var(&name.to_string(), &quote![#name]))
+                .map(|name| capture.gate_stmt(name_debug_var(&name.to_string(), &quote![#name])))
                 .collect();
             (debug_source, debug_params)
         } else {
@@ -541,6 +543,7 @@ impl Launch {
                             .with_mode(self.settings.execution_mode)
                             .with_debug_info(self.settings.debug_info)
                             .with_float_contraction(self.settings.float_contraction)
+                            .with_narrow_bindings(self.settings.narrow_bindings)
                             .with_info(#info_ty_name #info_generics {
                                 #(#info_names: self.#info_names.clone(),)*
                                 #phantom_data_init

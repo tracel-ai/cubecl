@@ -30,13 +30,13 @@ impl EnvironmentSummary {
     pub fn new(namespaces: &[NamespaceSummary]) -> Self {
         let mut summary = Self::default();
         for namespace in namespaces {
-            let count = match NamespaceRoot::new(&namespace.namespace).content() {
+            let count = match NamespaceRoot::of_namespace(&namespace.namespace).content() {
                 NamespaceContent::Kernels => &mut summary.kernels,
                 NamespaceContent::Tunes => &mut summary.tunes,
                 NamespaceContent::Records => &mut summary.records,
                 NamespaceContent::KernelSources | NamespaceContent::Other => continue,
             };
-            *count += namespace.entries;
+            *count += namespace.entry_count;
         }
         summary
     }
@@ -85,7 +85,7 @@ mod tests {
     fn namespace(segments: &[&str], entries: u64) -> NamespaceSummary {
         NamespaceSummary {
             namespace: segments.join("/"),
-            entries,
+            entry_count: entries,
             bytes: entries * 10,
         }
     }

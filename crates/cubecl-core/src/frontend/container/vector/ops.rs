@@ -246,6 +246,7 @@ impl<P: Scalar + Exp, N: Size> Exp for Vector<P, N> {}
 impl<P: Scalar + Exp2, N: Size> Exp2 for Vector<P, N> {}
 impl<P: Scalar + Powf, N: Size> Powf for Vector<P, N> {}
 impl<P: Scalar + Powi<I>, I: Scalar, N: Size> Powi<Vector<I, N>> for Vector<P, N> {}
+impl<P: Scalar + Ldexp<I>, I: Scalar, N: Size> Ldexp<Vector<I, N>> for Vector<P, N> {}
 impl<P: Scalar + Sqrt, N: Size> Sqrt for Vector<P, N> {}
 impl<P: Scalar + InverseSqrt, N: Size> InverseSqrt for Vector<P, N> {}
 impl<P: Scalar + Cbrt, N: Size> Cbrt for Vector<P, N> {}

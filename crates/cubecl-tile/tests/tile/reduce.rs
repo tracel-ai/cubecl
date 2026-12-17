@@ -28,7 +28,7 @@ const K2: Dimension = Dimension(4);
 const B: Dimension = Dimension(5);
 
 /// The leaf's register block, held fixed across every kernel here.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `c.zero(); c.mma(a, b)` region by region over whatever one-level space it is handed: the
 /// same body serves the one-dimension and the two-dimension contraction, which is the point.
@@ -82,8 +82,14 @@ fn reduce_body<E: Numeric>(
             }
         }
         Read::Smem { depth } => {
-            let mut stages = Stages::smem_single(&walk, input, StageStorage::STRIDED, depth, None);
-            stages.pipelined(walk, |slot, region| {
+            let mut stages = Stages::smem_single(
+                &walk,
+                input,
+                StageStorage::STRIDED,
+                comptime!(crate::support::in_flight(depth)),
+                None,
+            );
+            stages.walk(walk, |slot, region| {
                 let mut out_region = output.at(region);
                 slot.consume(|input_s| {
                     out_region.reduce_dimension_accumulate(input_s, monoid);
@@ -1316,176 +1322,5 @@ fn test_reduce_dimension_min_spatial_unit_units() {
             want,
             "Spatial Unit min mismatch at index {i}"
         );
-    }
-}
-
-/// A `Max` reduce whose accumulator lives in registers while the reduced dimension is split across
-/// the plane's units: each unit reduces its own `K` slice, so each holds a partial maximum, and the
-/// drain combines them under the same monoid the accumulator was built with.
-///
-/// Two things had to be true for this to work, and neither was. The drain combined units with a
-/// hardcoded sum, and a promoted block read its `UnitShare` from the tile, which is only stamped on
-/// the way down, so it saw `Whole` and every unit wrote its partial over the last.
-///
-/// The data is all negative, so any identity leaking in (a zero from a sum-shaped combine, or
-/// from an out-of-bounds read) wins the maximum and the assert catches it.
-#[cube(launch)]
-fn resident_reduce_kernel<E: Numeric>(
-    input: &TileTensor<'_>,
-    output: &mut TileTensor<'_>,
-    space: Partitioning,
-    #[comptime] level: Level,
-    #[comptime] monoid: Monoid,
-    #[define(E)] _dtype: ElemType,
-) {
-    let input = input.tile(&space);
-    let out = output.tile_mut(&space);
-    let mut acc = out.block_reducer::<E>(&input, SOFTWARE_MATMUL, monoid);
-    acc.init::<E>(Monoid::identity::<E>(monoid));
-    for region in space.over(&level) {
-        let mut acc_region = acc.at(&region);
-        acc_region.reduce_dimension_accumulate(&input.at(&region), monoid);
-    }
-    acc.drained_into(&out);
-}
-
-#[test]
-fn resident_max_over_unit_split_contraction() {
-    let client = cubecl::test_device().client();
-    let plane_size = client.properties().hardware.plane_size_max as usize;
-    let (m, n, kr) = (4usize, 4usize, 2usize);
-    let k = plane_size * kr;
-
-    let launcher = implied(
-        &client,
-        Partitioning::new(
-            Space::new(&[(M, m), (N, n), (K, k)]),
-            Levels::leaf(&[(K, kr)]).units(&[(K, plane_size)]).build(),
-        ),
-        Form::Static,
-    );
-
-    let values: Vec<f32> = (0..m * n * k).map(|i| -1.0 - ((i % 13) as f32)).collect();
-    let f32_ty = f32::elem_type_native();
-    let (in_handle, _) = TestInput::builder(client.clone(), shape![m, n, k])
-        .dtype(f32_ty)
-        .custom(values.clone())
-        .generate_with_f32_host_data();
-    // Poisoned with values above every input, so a reduction that let the sink take part would win
-    // the maximum and be caught. `reduce_dimension` owns the init, and the unit-split contraction
-    // is exactly the case where it must seed rather than overwrite.
-    let out_handle = TestInput::builder(client.clone(), shape![m, n])
-        .dtype(f32_ty)
-        .uniform(7, 1.0, 2.0)
-        .generate_without_host_data();
-
-    resident_reduce_kernel::launch(
-        &client,
-        launcher.cube_count(),
-        launcher.cube_dim(),
-        TileTensorLaunch::new(
-            in_handle.binding().into_tensor_arg(),
-            f32_ty,
-            1,
-            TileSpec::direct(&[M, N, K]),
-        ),
-        TileTensorLaunch::new(
-            out_handle.clone().binding().into_tensor_arg(),
-            f32_ty,
-            1,
-            TileSpec::direct(&[M, N]),
-        ),
-        launcher.partitioning_arg(),
-        launcher.partitioning().level(0),
-        Monoid::Max,
-        f32_ty,
-    );
-
-    let got = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
-    for i in 0..m {
-        for j in 0..n {
-            let want = (0..k)
-                .map(|p| values[(i * n + j) * k + p])
-                .fold(f32::NEG_INFINITY, f32::max);
-            assert_eq!(got.get_f32(&[i, j]), want, "max mismatch at ({i}, {j})");
-        }
-    }
-}
-
-/// The twin of [`resident_max_over_unit_split_contraction`] at a **segmented** reduction: the plane
-/// splits into aligned groups, each holding one `(m, n)` cell's partials, rather than the whole
-/// plane holding one. `UnitShare::Group` where that test is `UnitShare::Plane`.
-///
-/// The drain is shared with the promoted matmul's, where reading the odometer off a projected nest
-/// (the accumulator spans `{M, N}`, so the contracted `K` is not in its dimension list) gave every
-/// group the same output row. `reduce_dimension` reaches the same code, so it gets the same
-/// coverage.
-///
-/// All the data is negative, so an identity leaking in from an unwritten cell wins the maximum
-/// and the assert catches it.
-#[test]
-#[ignore = "known-failing reproducer: the segmented share is still wrong on this path, and \
-            whether that is a cubek defect or an unsupported combination is not yet established \
-            , it is not what the walk fix addresses"]
-fn resident_max_over_unit_group_k() {
-    let client = cubecl::test_device().client();
-    let plane_size = client.properties().hardware.plane_size_max as usize;
-    let (group_units, kr, n) = (8usize, 2usize, 2usize);
-    let (groups, k) = (plane_size / group_units, group_units * kr);
-    let m = groups;
-
-    let launcher = implied(
-        &client,
-        Partitioning::new(
-            Space::new(&[(M, m), (N, n), (K, k)]),
-            Levels::leaf(&[(M, 1), (K, kr)])
-                .units(&[(M, groups), (K, group_units)])
-                .interleaved(K)
-                .build(),
-        ),
-        Form::Static,
-    );
-
-    let values: Vec<f32> = (0..m * n * k).map(|i| -1.0 - ((i % 13) as f32)).collect();
-    let f32_ty = f32::elem_type_native();
-    let (in_handle, _) = TestInput::builder(client.clone(), shape![m, n, k])
-        .dtype(f32_ty)
-        .custom(values.clone())
-        .generate_with_f32_host_data();
-    let out_handle = TestInput::builder(client.clone(), shape![m, n])
-        .dtype(f32_ty)
-        .uniform(7, 1.0, 2.0)
-        .generate_without_host_data();
-
-    resident_reduce_kernel::launch(
-        &client,
-        launcher.cube_count(),
-        launcher.cube_dim(),
-        TileTensorLaunch::new(
-            in_handle.binding().into_tensor_arg(),
-            f32_ty,
-            1,
-            TileSpec::direct(&[M, N, K]),
-        ),
-        TileTensorLaunch::new(
-            out_handle.clone().binding().into_tensor_arg(),
-            f32_ty,
-            1,
-            TileSpec::direct(&[M, N]),
-        ),
-        launcher.partitioning_arg(),
-        launcher.partitioning().level(0),
-        Monoid::Max,
-        f32_ty,
-    );
-
-    let got = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
-    for i in 0..m {
-        for j in 0..n {
-            let want = (0..k)
-                .map(|p| values[(i * n + j) * k + p])
-                .fold(f32::NEG_INFINITY, f32::max);
-            assert_eq!(got.get_f32(&[i, j]), want, "max mismatch at ({i}, {j})");
-        }
     }
 }

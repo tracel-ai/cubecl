@@ -16,7 +16,8 @@
 //! names, and keys each answer by sizes an [`Anchor`](tune::Anchor) rounds.
 //!
 //! A [`HostRange`](storage::HostRange) is host memory a device imports, which its kernels read
-//! in place.
+//! in place, and a [`HostAtomicRange`](storage::HostAtomicRange) is host memory of atomic words
+//! the host stores to while they do.
 //!
 //! # Error handling
 //!

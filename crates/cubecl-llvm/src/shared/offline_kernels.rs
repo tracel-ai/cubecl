@@ -3,7 +3,9 @@
 #![cfg_attr(not(any(feature = "amdgpu", feature = "nvptx")), allow(dead_code))]
 
 use cubecl_core as cubecl;
-use cubecl_core::ir::{features::MmaConfig, settings::DebugInfo};
+use cubecl_core::ir::features::MmaConfig;
+#[cfg(any(feature = "cpu", feature = "nvptx"))]
+use cubecl_core::ir::settings::DebugInfo;
 use cubecl_core::prelude::*;
 use cubecl_core::runtime_tests::offline::{self, offline_device_properties};
 #[cfg(feature = "nvptx")]
@@ -39,7 +41,26 @@ pub(crate) fn scale_kernel(address_type: AddressType) -> impl CubeKernel {
     )
 }
 
+/// [`scale_kernel`] at 32-bit addresses, its input marked as a narrow binding and its output not.
+#[cfg(feature = "amdgpu")]
+pub(crate) fn narrow_input_scale_kernel() -> impl CubeKernel {
+    let mut settings = KernelSettings::new(
+        *CubeDim::new_1d(64),
+        ExecutionMode::Checked,
+        AddressType::U32,
+    );
+    settings.narrow_bindings.insert_position(0);
+    scale::Scale::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
 /// A buffer struct: two coordinates and two indices, 16 bytes.
+#[cfg(feature = "nvptx")]
 #[derive(CubeType, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Observation {
@@ -49,12 +70,14 @@ pub(crate) struct Observation {
     point: u32,
 }
 
+#[cfg(feature = "nvptx")]
 #[cube(launch)]
 fn struct_fields(obs: &[Observation], output: &mut [f32]) {
     let o = obs[ABSOLUTE_POS];
     output[ABSOLUTE_POS] = o.x + o.y + f32::cast_from(o.cam + o.point);
 }
 
+#[cfg(feature = "nvptx")]
 pub(crate) fn struct_fields_kernel() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(64),
@@ -512,6 +535,7 @@ pub(crate) fn byte_permutes_kernel() -> impl CubeKernel {
 
 /// A store to global memory and one to shared memory ahead of a cube barrier, and a load of each
 /// past it.
+#[cfg(feature = "amdgpu")]
 #[cube(launch)]
 fn cube_meeting(stored: &mut [u32], read: &[u32], out: &mut [u32]) {
     let mut handed = Shared::<[u32]>::new_slice(64usize);
@@ -522,6 +546,7 @@ fn cube_meeting(stored: &mut [u32], read: &[u32], out: &mut [u32]) {
     out[unit] = handed[63 - unit] + read[unit];
 }
 
+#[cfg(feature = "amdgpu")]
 pub(crate) fn cube_meeting_kernel() -> impl CubeKernel {
     // Two planes, or the barrier is a plane's own.
     let settings = KernelSettings::new(
@@ -716,6 +741,7 @@ pub(crate) fn tf32_round_constants_kernel() -> impl CubeKernel {
 }
 
 /// `nested_calls` of `cubecl-core` at `level`: two inlined `#[cube]` functions.
+#[cfg(any(feature = "cpu", feature = "nvptx"))]
 pub(crate) fn nested_calls_kernel(level: DebugInfo) -> impl CubeKernel {
     offline::nested_calls_kernel(device_properties(32), level)
 }
@@ -877,12 +903,26 @@ pub fn fragment_registers_kernel<CD: Numeric + cubecl_core::CubeElement>(
     )
 }
 
+/// How the lanes of [`register_lines`] hold a line of its sum, as cubecl-tile's register drain
+/// reads them off the target's positions.
+#[cfg(feature = "amdgpu")]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum LineHolding {
+    /// A lane holds its lines as they lie (RDNA4).
+    One,
+    /// Each of four neighbouring lanes holds one cell of each line of a block (CDNA).
+    Neighbours,
+    /// A lane and the lane half a plane away hold a row every other column each (RDNA3).
+    Halves,
+}
+
 /// One `16 × 16 × 16` `f16` product summed in `f32`, its sum written row-major out of the
 /// registers its lanes hold it in, four cells a line: the code cubecl-tile's register drain emits
-/// into a destination bound four values a line. Where `holders` is 4, as on RDNA3 and CDNA, whose
-/// lanes each hold a column, each group of four lanes first transposes its blocks of four cells
-/// by a butterfly of plane shuffles; where it is 1, as on RDNA4, a lane holds its lines as they
-/// lie.
+/// into a destination bound four values a line. Where four neighbouring lanes share a line, as on
+/// CDNA, each group of four first transposes its blocks of four cells by a butterfly of plane
+/// shuffles; where a lane and the lane half a plane away split a row by column parity, as on
+/// RDNA3, they exchange half their cells and each holds its half of the row; where a lane holds
+/// its lines as they lie, as on RDNA4, it writes them so.
 ///
 /// - `lhs`: the `A` tile, row-major, `FRAGMENT_TILE` values a row.
 /// - `rhs`: the `B` tile, column-major, `FRAGMENT_TILE` values a column.
@@ -893,7 +933,7 @@ fn register_lines(
     lhs: &[half::f16],
     rhs: &[half::f16],
     out: &mut [Vector<f32, Const<4>>],
-    #[comptime] holders: usize,
+    #[comptime] holding: LineHolding,
 ) {
     let a = cmma::Matrix::<half::f16>::from_slice(
         cmma::MatrixIdent::A,
@@ -936,6 +976,10 @@ fn register_lines(
             cells[i * run + e] = registers[i].extract(e);
         }
     }
+    let holders = comptime!(match holding {
+        LineHolding::Neighbours => 4usize,
+        LineHolding::One | LineHolding::Halves => 1usize,
+    });
     #[unroll]
     for bit in 0..comptime!(holders.trailing_zeros() as usize) {
         let mask = 1usize << bit;
@@ -950,21 +994,52 @@ fn register_lines(
             cells[high] = select(upper, cells[high], got);
         }
     }
-    let first_holder = UNIT_POS_PLANE / comptime!(holders as u32) * comptime!(holders as u32);
-    let place = UNIT_POS_PLANE % comptime!(holders as u32);
-    #[unroll]
-    for line in 0..comptime!(elems / 4) {
-        let (row, col) = def.position_of_nth(
-            first_holder,
-            (line * 4) as u32 + place,
-            cmma::MatrixIdent::Accumulator,
-        );
-        let mut value = Vector::<f32, Const<4>>::empty();
+    if comptime!(holding == LineHolding::Halves) {
+        let lanes = comptime::target_properties()
+            .comptime()
+            .mma
+            .const_plane_lane_count;
+        let half = lanes / 2;
+        let second = UNIT_POS_PLANE >= half;
+        let pairs = comptime!(elems / 2);
+        let mut regrouped = Array::<f32>::new(elems);
         #[unroll]
-        for e in 0..4usize {
-            value.insert(e, cells[line * 4 + e]);
+        for m in 0..pairs {
+            let sent = select(second, cells[m], cells[pairs + m]);
+            let got = plane_shuffle_xor(sent, half);
+            regrouped[2 * m] = select(second, got, cells[m]);
+            regrouped[2 * m + 1] = select(second, cells[pairs + m], got);
         }
-        out[(row * comptime!((FRAGMENT_TILE / 4) as u32) + col / 4) as usize] = value;
+        let place = UNIT_POS_PLANE / half;
+        let (row, first) =
+            def.position_of_nth(UNIT_POS_PLANE % half, 0u32, cmma::MatrixIdent::Accumulator);
+        #[unroll]
+        for line in 0..comptime!(elems / 4) {
+            let col = first + place * comptime!(elems as u32) + comptime!((line * 4) as u32);
+            let mut value = Vector::<f32, Const<4>>::empty();
+            #[unroll]
+            for e in 0..4usize {
+                value.insert(e, regrouped[line * 4 + e]);
+            }
+            out[(row * comptime!((FRAGMENT_TILE / 4) as u32) + col / 4) as usize] = value;
+        }
+    } else {
+        let first_holder = UNIT_POS_PLANE / comptime!(holders as u32) * comptime!(holders as u32);
+        let place = UNIT_POS_PLANE % comptime!(holders as u32);
+        #[unroll]
+        for line in 0..comptime!(elems / 4) {
+            let (row, col) = def.position_of_nth(
+                first_holder,
+                (line * 4) as u32 + place,
+                cmma::MatrixIdent::Accumulator,
+            );
+            let mut value = Vector::<f32, Const<4>>::empty();
+            #[unroll]
+            for e in 0..4usize {
+                value.insert(e, cells[line * 4 + e]);
+            }
+            out[(row * comptime!((FRAGMENT_TILE / 4) as u32) + col / 4) as usize] = value;
+        }
     }
 }
 
@@ -995,9 +1070,11 @@ pub(crate) fn register_lines_kernel(
         n: FRAGMENT_TILE as u32,
         k: FRAGMENT_TILE as u32,
     });
-    let holders = match core.lane_names_row(cmma::MatrixIdent::Accumulator) {
-        true => 1,
-        false => 4,
+    use cubecl_core::ir::amd::{AmdMatrixCore, AmdWmma};
+    let holding = match core {
+        AmdMatrixCore::Wmma(AmdWmma::Rdna4) => LineHolding::One,
+        AmdMatrixCore::Wmma(AmdWmma::Rdna3) => LineHolding::Halves,
+        AmdMatrixCore::Mfma(_) => LineHolding::Neighbours,
     };
     register_lines::RegisterLines::new(
         settings,
@@ -1006,7 +1083,7 @@ pub(crate) fn register_lines_kernel(
         BufferCompilationArg { inplace: None },
         BufferCompilationArg { inplace: None },
         BufferCompilationArg { inplace: None },
-        holders,
+        holding,
     )
 }
 

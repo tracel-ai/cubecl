@@ -77,7 +77,7 @@ impl KernelPruner {
         let artifacts = database
             .namespaces()
             .into_iter()
-            .filter(|namespace| NamespaceRoot::new(namespace).holds_artifacts());
+            .filter(|namespace| NamespaceRoot::of_namespace(namespace).holds_artifacts());
         for namespace in artifacts {
             self.doomed.clear();
             database.scan(&namespace, &mut |key, value| {

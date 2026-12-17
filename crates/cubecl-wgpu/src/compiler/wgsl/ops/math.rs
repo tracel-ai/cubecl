@@ -142,6 +142,10 @@ wgsl_op_with_out!(FmaOp; |op, ctx| {
     format!("fma({a}, {b}, {c})",)
 });
 
+wgsl_op_with_out!(LdexpOp; |op, ctx| {
+    format!("ldexp({}, {})", op.lhs(ctx).name(ctx), op.rhs(ctx).name(ctx))
+});
+
 wgsl_op_with_out!(SimplePowOp; |op, ctx| {
     format!("pow({}, {})", op.base(ctx).name(ctx), op.exp(ctx).name(ctx))
 });
@@ -199,7 +203,11 @@ impl LowerOp for SModFloorOp {
         )]
     }
 }
-lower_binop!(FModFloorOp, f_mod_floor);
+lower_binop!(FRemOp, f32_remainder, |op, ctx| op
+    .lhs(ctx)
+    .scalar_ty(ctx)
+    .is_float32(ctx));
+lower_binop!(FModFloorOp, float_mod_floor);
 
 lower_unop!(TanhOp, safe_tanh, |_, _| cfg!(target_os = "macos"));
 
@@ -266,11 +274,6 @@ fn abs_and_inf_bits<F: Float, N: Size>(x: Vector<F, N>) -> (Vector<UInt, N>, Vec
     let inf_bits = Vector::new(UInt::from_int(inf_bits));
     let abs_bits = bits & Vector::new(UInt::from_int(abs_mask));
     (abs_bits, inf_bits)
-}
-
-#[cube]
-fn f_mod_floor<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
-    lhs - rhs * (lhs / rhs).floor()
 }
 
 #[op_interface_impl]

@@ -5,7 +5,7 @@ use crate::{
         MemoryLocation, PageGuard,
         memory_pool::{
             PageMapping, PageSuballocator, Slice, SliceAllocator, SliceReserver, missing,
-            pool_origin,
+            page_index, pool_origin,
         },
     },
     server::IoError,
@@ -185,7 +185,10 @@ impl PagedSliceReserver {
         self.pages
             .retain_mut(|page| !page.release_if_unused(storage, failures));
         for (index, page) in self.pages.iter_mut().enumerate() {
-            page.set_page_index(index as u16);
+            let index = u16::try_from(index).expect(
+                "a page that was numbered should stay numbered after a release removes pages",
+            );
+            page.set_page_index(index);
         }
     }
 }
@@ -223,7 +226,7 @@ impl PagedSliceReserver {
         mapping: PageMapping,
     ) -> Result<ManagedMemoryHandle, IoError> {
         let location_base = MemoryLocation {
-            page: self.pages.len() as u16,
+            page: page_index(self.pages.len(), size)?,
             ..self.location_base
         };
         let handle =
@@ -633,6 +636,12 @@ mod tests {
         assert!(!pool().view().is_pinned());
     }
 
+    /// A pool holding no page has no guarded page.
+    #[test_log::test]
+    fn a_pool_without_pages_has_no_guarded_page() {
+        assert!(!pool().view().has_guarded_page());
+    }
+
     /// A pool is pinned once graphs guard every page it holds.
     #[test_log::test]
     fn a_pool_is_pinned_once_every_page_is_guarded() {
@@ -642,5 +651,24 @@ mod tests {
         let _guard = pool.guard(first.descriptor().location());
 
         assert!(pool.view().is_pinned());
+    }
+
+    /// A pool has a guarded page once a graph guards one of its pages, though others are not.
+    #[test_log::test]
+    fn a_pool_has_a_guarded_page_once_any_page_is_guarded() {
+        let mut storage = BytesStorage::default();
+        let mut pool = pool();
+        // Nine 8 KiB slices fill the 64 KiB first page and open a second.
+        let slices: Vec<_> = (0..9)
+            .map(|_| reserve(&mut pool, &mut storage, 8 * KIB))
+            .collect();
+        assert!(pool.view().pages().len() > 1);
+        assert!(!pool.view().has_guarded_page());
+        let first = &slices[0];
+
+        let _guard = pool.guard(first.descriptor().location());
+
+        assert!(pool.view().has_guarded_page());
+        assert!(!pool.view().is_pinned());
     }
 }

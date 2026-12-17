@@ -2,22 +2,22 @@ use crate::compute::capture::RecordedDispatch;
 use crate::compute::driver::MetalBindings;
 use crate::compute::pipelines::MetalCompiledKernel;
 use crate::memory::MetalStorage;
+use cubecl_common::sync::Mutex;
 use cubecl_core::{
     MemoryConfiguration,
-    server::{DeviceCaptures, Handle, IoError, LaunchError, ProfilingToken, ServerError},
+    server::{DeviceCaptures, IoError, LaunchError, ProfilingToken, ServerError},
 };
-use cubecl_environment::sync::Mutex;
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
+    info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
     memory_management::{
         ErrorGraph, FailureId, MemoryAllocationMode, MemoryManagement, MemoryManagementOptions,
         drop_queue::PendingDropQueue,
     },
-    metadata_cache::{MetadataCachePolicy, MetadataInfoCache},
     server::BufferBinding,
     storage::BytesStorage,
-    stream::{EventStreamBackend, StreamCapture, StreamMemory},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -127,8 +127,8 @@ impl Batch {
 /// Installs a completion handler that drops `temporaries` and, on a failed
 /// command buffer, records the fault on the stream's sticky slot. The event
 /// the buffer signals is forced on failure so dependent waiters return
-/// promptly — and fail, because every wait checks the fault slot after its
-/// event lands.
+/// promptly — and fail, because [`MetalEvent::sync_host`] checks the fault slot
+/// after its event lands.
 fn install_completion_handler(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     temporaries: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
@@ -355,7 +355,7 @@ impl MetalQueue {
                 "failed to allocate a {} B Metal buffer for the kernel's metadata",
                 info.len()
             ),
-            backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            backtrace: cubecl_common::backtrace::BackTrace::capture(),
         })
     }
 
@@ -439,12 +439,16 @@ impl MetalQueue {
         self.submitted_ops += ops_in_batch;
 
         if self.submitted_ops >= self.max_submitted_ops {
-            if let Some(cmd_buf) = self.last_command_buffer.take() {
-                (*cmd_buf).waitUntilCompleted();
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-            }
-            self.submitted_ops = 0;
+            self.wait_for_completion();
         }
+    }
+
+    fn wait_for_completion(&mut self) {
+        if let Some(cmd_buf) = self.last_command_buffer.take() {
+            (*cmd_buf).waitUntilCompleted();
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        }
+        self.submitted_ops = 0;
     }
 }
 
@@ -476,10 +480,10 @@ pub struct MetalStream {
     /// the lifecycle, and the memory its recorded launches were given.
     pub capturing: StreamCapture,
     /// Always empty: a dispatch hands its metadata to the encoder, and a
-    /// recorded one to the graph it seals into, so no launch builds a
-    /// metadata buffer to cache. Held because the capture window seals and
-    /// releases what a backend caches through it.
-    pub info_cache: MetadataInfoCache<Handle>,
+    /// recorded one to the graph it seals into, so no launch stages its info
+    /// here, and no page is ever allocated. Held because the capture window
+    /// seals and releases what a backend stages through it.
+    pub info_memory: InfoMemory<MetalStorage>,
     /// The dispatches the open capture window has recorded, in order.
     pub recording: Vec<RecordedDispatch>,
 }
@@ -500,7 +504,7 @@ impl std::fmt::Debug for MetalStream {
     }
 }
 
-impl StreamMemory for MetalStream {
+impl Tainter for MetalStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.memory_management
             .failure(&binding.memory, binding.range())
@@ -518,6 +522,19 @@ impl StreamMemory for MetalStream {
 }
 
 impl MetalStream {
+    /// A shared event can signal before the command buffer releases its resources.
+    /// Finish the batch and wait for completion before handing imported memory back.
+    pub(crate) fn complete_import_releases(&mut self) -> Result<(), ServerError> {
+        self.memory_management
+            .storage()
+            .complete_import_releases(|| {
+                let mut queue = self.queue.borrow_mut();
+                queue.drain()?;
+                queue.wait_for_completion();
+                Ok(())
+            })
+    }
+
     /// The stream's queue, borrowed for one call.
     pub fn queue(&self) -> RefMut<'_, MetalQueue> {
         self.queue.borrow_mut()
@@ -559,7 +576,7 @@ impl MetalStream {
             .and_then(|_| self.queue().drain())
             .map_err(|err| IoError::Unknown {
                 description: err.to_string(),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
             })
     }
 }
@@ -569,8 +586,9 @@ impl MetalStream {
 pub struct MetalEvent {
     shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub value: u64,
-    /// The stream's sticky fault slot, checked after every wait: a forced
-    /// event completes the wait, and this is what fails it.
+    /// The stream's sticky fault slot, checked after every wait but
+    /// [`wait_signaled`](Self::wait_signaled): a forced event completes the wait,
+    /// and this is what fails it.
     fault: Arc<Mutex<Option<String>>>,
 }
 
@@ -605,22 +623,8 @@ impl MetalEvent {
     /// to hear — a read reports it instead of returning garbage, a write
     /// taints its destinations with it.
     pub fn sync_host(self) -> Result<(), ServerError> {
-        let timeout_ms = 60_000;
-        let result = (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms);
-        if !result {
-            return Err(ServerError::Generic {
-                reason: "Metal event wait timed out".to_string(),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
-            });
-        }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        if let Some(reason) = self.fault.lock().clone() {
-            return Err(ServerError::Generic {
-                reason: format!("the Metal stream faulted at execution time: {reason}"),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
-            });
-        }
-        Ok(())
+        self.wait_signaled()?;
+        self.fault()
     }
 
     /// Make the work `queue` submits from here wait for this event.
@@ -646,15 +650,57 @@ impl MetalEvent {
     }
 }
 
+impl MetalEvent {
+    /// Block until the event is signaled, by work that succeeded or faulted.
+    ///
+    /// # Errors
+    ///
+    /// A timeout.
+    fn wait_signaled(&self) -> Result<(), ServerError> {
+        let timeout_ms = 60_000;
+        let result = (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms);
+        if !result {
+            return Err(ServerError::Generic {
+                reason: "Metal event wait timed out".to_string(),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The stream's sticky fault slot, as the error a wait on a signaled
+    /// event fails with. Read after an acquire fence, so it sees every fault
+    /// recorded before the event was signaled.
+    fn fault(&self) -> Result<(), ServerError> {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        match self.fault.lock().clone() {
+            Some(reason) => Err(ServerError::Generic {
+                reason: format!("the Metal stream faulted at execution time: {reason}"),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
+            }),
+            None => Ok(()),
+        }
+    }
+}
+
 impl cubecl_server::memory_management::drop_queue::StreamSyncer for MetalEvent {
     fn sync_host(self) -> Result<(), ServerError> {
         self.sync_host()
+    }
+
+    /// The stream's recorded GPU-time fault answers once the event is
+    /// signaled, as [`sync_host`](MetalEvent::sync_host) reports it.
+    fn is_reached(&self) -> Result<bool, ServerError> {
+        if !self.is_complete() {
+            return Ok(false);
+        }
+        self.fault().map(|()| true)
     }
 }
 
 /// Backend for creating Metal streams
 #[derive(Debug)]
-pub struct MetalStreamBackend {
+pub struct MetalEventStreamSyncer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     mem_props: MemoryDeviceProperties,
     mem_config: MemoryConfiguration,
@@ -663,7 +709,7 @@ pub struct MetalStreamBackend {
     captures: DeviceCaptures,
 }
 
-impl MetalStreamBackend {
+impl MetalEventStreamSyncer {
     pub fn new(
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         mem_props: MemoryDeviceProperties,
@@ -681,7 +727,7 @@ impl MetalStreamBackend {
     }
 }
 
-impl EventStreamBackend for MetalStreamBackend {
+impl EventStreamSyncer for MetalEventStreamSyncer {
     type Stream = MetalStream;
     type Event = MetalEvent;
 
@@ -744,12 +790,16 @@ impl EventStreamBackend for MetalStreamBackend {
             host_memory,
             drop_queue: Default::default(),
             capturing: StreamCapture::new(&self.captures),
-            info_cache: MetadataInfoCache::new(MetadataCachePolicy::default()),
+            info_memory: InfoMemory::new(
+                MetalStorage::new(self.device.clone()),
+                &self.mem_props,
+                SlotReuse::StreamOrdered,
+            ),
             recording: Vec::new(),
         })
     }
 
-    fn flush(stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
         stream.queue().flush()
     }
 
@@ -763,16 +813,40 @@ impl EventStreamBackend for MetalStreamBackend {
             .unwrap_or(u64::MAX)
     }
 
-    fn wait_event(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
+    fn sync_device(stream: &mut Self::Stream, event: Self::Event) -> Result<(), ServerError> {
         event.sync_device(&mut stream.queue());
         Ok(())
     }
 
-    fn wait_event_sync(event: Self::Event) -> Result<(), ServerError> {
-        event.sync_host()
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
+        // A faulted queue keeps its fault, and reporting it here would leak what every later
+        // batch pins.
+        event.wait_signaled()
     }
 
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signaled_fault_allows_collection_but_fails_the_host_wait() {
+        let device = crate::device::default_device().expect("a Metal device should be available");
+        let shared = device
+            .newSharedEvent()
+            .expect("the device should create an event");
+        let fault = Arc::new(Mutex::new(Some("batch failed".to_string())));
+        let event = MetalEvent::new(shared, 1, fault);
+        event.shared_event.setSignaledValue(event.value);
+
+        MetalEventStreamSyncer::sync_host(event.clone()).unwrap();
+        assert!(matches!(
+            event.sync_host(),
+            Err(ServerError::Generic { reason, .. }) if reason.contains("batch failed")
+        ));
     }
 }
