@@ -198,7 +198,7 @@ nvml-wrapper = "0.13"
 windows-sys = "0.61"
 
 # Optimizer
-hi_sparse_bitset = "0.9"
+hi_sparse_bitset = "0.10"
 
 # Crates.io
 pliron = { version = "0.20.0", default-features = false }
@@ -260,8 +260,11 @@ cc = "1.2"
 cfg_aliases = "0.2.2"
 
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.build-override]
-opt-level = 3
+opt-level = 1
 
 # The kernel compilers run on every cold launch, tests included, and unoptimized they dominate a
 # test suite's time.

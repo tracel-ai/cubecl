@@ -690,7 +690,7 @@ entry:
     #[test]
     fn default_compile_omits_textual_ir() {
         use crate::{
-            PlironArtifact, PlironCompiler, PlironOptions, shared::offline_kernels::scale_kernel,
+            PlironCompiler, PlironOptions, shared::offline_kernels::scale_kernel,
             target::LlvmTarget,
         };
         use cubecl_core::{Compiler, ir::AddressType};
@@ -704,12 +704,11 @@ entry:
             arch: Some(arch),
             ..Default::default()
         };
-        let PlironArtifact::AmdGpuCode(module) = compiler
-            .compile(scale_kernel(AddressType::U32).define(), &options)
-            .unwrap()
-        else {
-            unreachable!("the AMDGPU target produces a code object");
-        };
+        let module = into_amdgpu(
+            compiler
+                .compile(scale_kernel(AddressType::U32).define(), &options)
+                .unwrap(),
+        );
         // A dump directory set for the run renders the IR for the dump.
         let dumped = cubecl_core::codegen::KernelDump::new(&module.entrypoint).is_enabled();
         assert_eq!(module.ir.is_some(), dumped);
@@ -719,7 +718,7 @@ entry:
     #[test]
     fn keep_ir_retains_textual_ir() {
         use crate::{
-            PlironArtifact, PlironCompiler, PlironOptions, shared::offline_kernels::scale_kernel,
+            PlironCompiler, PlironOptions, shared::offline_kernels::scale_kernel,
             target::LlvmTarget,
         };
         use cubecl_core::{Compiler, ir::AddressType};
@@ -734,12 +733,11 @@ entry:
             keep_ir: true,
             ..Default::default()
         };
-        let PlironArtifact::AmdGpuCode(module) = compiler
-            .compile(scale_kernel(AddressType::U32).define(), &options)
-            .unwrap()
-        else {
-            unreachable!("the AMDGPU target produces a code object");
-        };
+        let module = into_amdgpu(
+            compiler
+                .compile(scale_kernel(AddressType::U32).define(), &options)
+                .unwrap(),
+        );
         let ir = module.ir.as_deref().expect("keep_ir should retain IR");
         assert!(ir.contains("amdgpu_kernel"), "{ir}");
     }
@@ -747,7 +745,7 @@ entry:
     #[test]
     fn real_kernels_compile_at_lower_opt_levels() {
         use crate::{
-            PlironArtifact, PlironCompiler, PlironOptions,
+            PlironCompiler, PlironOptions,
             shared::offline_kernels::{
                 bf16_math_kernel, cube_meeting_kernel, scale_kernel, tile_product_kernel,
             },
@@ -777,11 +775,7 @@ entry:
                 bf16_math_kernel().define(),
                 tile_product_kernel::<f16, f16, f16>((16, 16, 16)).define(),
             ] {
-                let PlironArtifact::AmdGpuCode(module) =
-                    compiler.compile(kernel, &options).unwrap()
-                else {
-                    unreachable!("the AMDGPU target produces a code object");
-                };
+                let module = into_amdgpu(compiler.compile(kernel, &options).unwrap());
                 assert_eq!(&module.code_object[..4], b"\x7fELF", "{level}");
                 assert_eq!(
                     u16::from_le_bytes([module.code_object[16], module.code_object[17]]),
@@ -789,6 +783,14 @@ entry:
                     "{level}: lld should give ET_DYN"
                 );
             }
+        }
+    }
+
+    fn into_amdgpu(artifact: crate::PlironArtifact) -> AmdGpuModule {
+        match artifact {
+            crate::PlironArtifact::AmdGpuCode(module) => module,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("the AMDGPU target produces a code object"),
         }
     }
 

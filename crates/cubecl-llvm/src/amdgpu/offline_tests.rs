@@ -827,9 +827,9 @@ fn module_of(kernel: impl CubeKernel, arch: &GfxArch) -> AmdGpuModule {
         keep_ir: true,
         ..Default::default()
     };
-    let PlironArtifact::AmdGpuCode(module) = compiler.compile(kernel.define(), &options).unwrap()
-    else {
-        unreachable!("the AMDGPU target produces a code object");
-    };
-    module
+    match compiler.compile(kernel.define(), &options).unwrap() {
+        PlironArtifact::AmdGpuCode(module) => module,
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("the AMDGPU target produces a code object"),
+    }
 }

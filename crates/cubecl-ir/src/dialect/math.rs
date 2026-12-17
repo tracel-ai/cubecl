@@ -727,7 +727,11 @@ impl ConditionallySpeculatable for SModFloorOp {
 pure_binop!("math.f_mod_floor", FModFloorOp);
 const_eval!(FModFloorOp, {
     // As for `FRemOp`: a zero dividend does not decide the result.
-    FloatAttr(f16, bf16, f32, f64): |lhs, rhs| lhs - (lhs / rhs).floor() * rhs,
+    FloatAttr(f32): |lhs, rhs| {
+        let r = lhs % rhs;
+        if r != 0.0 && (r < 0.0) != (rhs < 0.0) { r + rhs } else { r }
+    },
+    FloatAttr(f16, bf16, f64): |lhs, rhs| lhs - (lhs / rhs).floor() * rhs,
 });
 
 pure_binop!("math.s_mul_hi", SMulHiOp);
@@ -850,8 +854,33 @@ fn dp4a_const(a: i32, b: i32, c: i32) -> i32 {
 }
 
 #[cfg(test)]
-mod dp4a_tests {
-    use super::dp4a_const;
+mod tests {
+    use super::*;
+    use crate::types::scalar::Float32Type;
+    use alloc::boxed::Box;
+    use pliron::builtin::ops::ConstantOp;
+
+    #[test]
+    fn f32_mod_floor_folds_without_rounding_the_quotient() {
+        let mut ctx = Context::default();
+        let ty = Float32Type::get(&ctx).to_handle();
+        // Five copies of the f32 divisor overshoot 2 by one ulp of the divisor.
+        let y = 0.4f32;
+        for (x, expected) in [(2.0, y.next_down()), (-2.0, y - y.next_down())] {
+            let attrs = [x, f64::from(y)].map(|v| FloatAttr::from_f64(&ctx, ty, v));
+            let [lhs, rhs] = attrs
+                .each_ref()
+                .map(|attr| ConstantOp::new(&mut ctx, Box::new(attr.clone())).get_result(&ctx));
+            let op = FModFloorOp::new(&mut ctx, lhs, rhs);
+            let folded = op.check_fold(&ctx, &attrs.map(|attr| Some(attr.into())));
+            let result = folded[0]
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<FloatAttr>()
+                .unwrap();
+            assert_eq!(result.as_value::<f32>(&ctx), Some(expected));
+        }
+    }
 
     #[test]
     fn evaluates_signed_bytes_and_wraps_accumulator() {

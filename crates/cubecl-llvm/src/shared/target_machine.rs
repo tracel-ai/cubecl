@@ -2,13 +2,16 @@
 
 use crate::shared::llvm_module::LlvmModule;
 use cubecl_runtime::config::compilation::OptimizationLevel;
+#[cfg(feature = "cpu")]
+use llvm_sys::target_machine::{
+    LLVMGetDefaultTargetTriple, LLVMGetHostCPUFeatures, LLVMGetHostCPUName,
+};
 use llvm_sys::{
     core::{LLVMDisposeMemoryBuffer, LLVMGetBufferSize, LLVMGetBufferStart},
     target::{LLVMDisposeTargetData, LLVMSetModuleDataLayout},
     target_machine::{
         LLVMCodeGenFileType, LLVMCodeGenOptLevel, LLVMCodeModel, LLVMCreateTargetDataLayout,
-        LLVMCreateTargetMachine, LLVMDisposeTargetMachine, LLVMGetDefaultTargetTriple,
-        LLVMGetHostCPUFeatures, LLVMGetHostCPUName, LLVMGetTargetFromTriple, LLVMRelocMode,
+        LLVMCreateTargetMachine, LLVMDisposeTargetMachine, LLVMGetTargetFromTriple, LLVMRelocMode,
         LLVMTargetMachineEmitToMemoryBuffer, LLVMTargetMachineRef,
     },
 };
@@ -40,6 +43,7 @@ impl TargetMachine {
     ///
     /// When LLVM has no target for the host triple, cannot build a machine for it, or host target
     /// strings contain a NUL byte.
+    #[cfg(feature = "cpu")]
     pub fn native(
         module: &LlvmModule,
         code_model: LLVMCodeModel,

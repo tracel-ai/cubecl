@@ -29,6 +29,14 @@ binop_to_spirv_dialect!(math::UDivOp => ops::UDivOp);
 binop_to_spirv_dialect!(math::FDivOp => ops::FDivOp);
 lower_binop!(math::SRemOp, signed_remainder);
 binop_to_spirv_dialect!(math::URemOp => ops::UModOp);
+lower_binop!(math::FRemOp, f32_remainder, |op, ctx| op
+    .lhs(ctx)
+    .scalar_ty(ctx)
+    .is_float32(ctx));
+lower_binop!(math::FModFloorOp, float_mod_floor, |op, ctx| op
+    .lhs(ctx)
+    .scalar_ty(ctx)
+    .is_float32(ctx));
 binop_to_spirv_dialect!(math::FRemOp => ops::FRemOp);
 lower_binop!(math::SModFloorOp, signed_mod_floor);
 binop_to_spirv_dialect!(math::FModFloorOp => ops::FModOp);

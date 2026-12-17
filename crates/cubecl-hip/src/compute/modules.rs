@@ -139,6 +139,7 @@ impl CompilationTarget for HipModules {
 /// namespace so lower-optimization binaries never serve default `O3` runs.
 fn cache_namespace(fingerprint: &str, backend: HipBackend, opt_level: OptimizationLevel) -> String {
     match backend {
+        #[cfg(feature = "cpp")]
         HipBackend::Cpp => format!("{fingerprint}-cpp"),
         HipBackend::Llvm => opt_level.tag_namespace(&format!("{fingerprint}-llvm"), '-'),
     }
@@ -149,6 +150,7 @@ mod tests {
     use cubecl_server::config::compilation::OptimizationLevel;
 
     /// See [`super::cache_namespace`] for why this must hold.
+    #[cfg(feature = "cpp")]
     #[test]
     fn cache_namespace_separates_backends() {
         assert_ne!(
@@ -189,6 +191,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cpp")]
     #[test]
     fn cpp_cache_namespace_ignores_opt_level() {
         let base = super::cache_namespace(

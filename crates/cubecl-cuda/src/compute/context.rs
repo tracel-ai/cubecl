@@ -4,8 +4,10 @@ use crate::compute::events::{EventProfiler, driver_error, poisons_device};
 use crate::compute::modules::{CudaCompiledKernel, CudaModules};
 use crate::compute::storage::gpu::GpuResource;
 use crate::compute::stream::Stream;
-use cubecl_core::{ir::DeviceProperties, prelude::*};
-use cubecl_cpp::cuda::arch::CudaArchitecture;
+use cubecl_core::{
+    ir::{DeviceProperties, nvidia::SmArch},
+    prelude::*,
+};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::command::CONNECT_ELEMENT_SIZE;
 use cubecl_server::compiler::{ArtifactId, KernelLoader};
@@ -52,7 +54,7 @@ impl CudaContext {
         compilation_options: CudaCompilationOptions,
         properties: DeviceProperties,
         retained: Arc<RetainedContext>,
-        arch: CudaArchitecture,
+        arch: SmArch,
         backend: CudaBackend,
         comm_stream: CUstream,
         transfer_stream: CUstream,

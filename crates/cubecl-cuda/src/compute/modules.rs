@@ -44,11 +44,12 @@ pub struct CudaCompiledKernel {
 impl CudaModules {
     /// `backend` is which one compiles here; see [`cache_namespace`].
     pub fn new(compiler: CudaArtifactCompiler, backend: CudaBackend) -> Self {
+        let target = compiler.target();
         let fingerprint = cache_namespace(
-            &format!("ptx_sm{}", compiler.arch().version),
+            &format!("ptx_sm{}", target.arch.version()),
             backend,
-            compiler.options().ptx_version,
-            compiler.options().opt_level,
+            target.options.ptx_version,
+            target.options.opt_level,
         );
 
         Self {
@@ -143,6 +144,7 @@ fn cache_namespace(
     opt_level: OptimizationLevel,
 ) -> String {
     let base = match (backend, ptx_version) {
+        #[cfg(feature = "cpp")]
         (CudaBackend::Cpp, _) => return format!("{fingerprint}-cpp"),
         (CudaBackend::Llvm, None) => format!("{fingerprint}-llvm"),
         (CudaBackend::Llvm, Some(ptx_version)) => format!("{fingerprint}-llvm-{ptx_version}"),
@@ -235,6 +237,7 @@ mod tests {
     use cubecl_server::config::compilation::OptimizationLevel;
 
     /// See [`super::cache_namespace`] for why this must hold.
+    #[cfg(feature = "cpp")]
     #[test]
     fn cache_namespace_separates_backends() {
         assert_ne!(
@@ -274,6 +277,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cpp")]
     #[test]
     fn cpp_cache_namespace_ignores_opt_level() {
         let base = cache_namespace("ptx_sm86", CudaBackend::Cpp, None, OptimizationLevel::O3);

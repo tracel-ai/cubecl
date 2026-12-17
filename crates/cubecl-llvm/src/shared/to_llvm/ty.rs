@@ -16,6 +16,7 @@ use pliron_llvm::types::StructLayout;
 /// CPU uses 64 bits.
 pub fn index_width(ctx: &Context) -> u32 {
     match ctx.target() {
+        #[cfg(feature = "cpu")]
         LlvmTarget::Cpu => 64,
         #[cfg(feature = "nvptx")]
         LlvmTarget::Nvptx => address_width(ctx),
@@ -129,13 +130,13 @@ pub fn cube_type_to_llvm(ctx: &Context, ty: TypeHandle) -> TypeHandle {
 pub fn type_alignment(ctx: &Context, ty: TypeHandle) -> u32 {
     let ty = ty.deref(ctx);
     let alignment = type_cast::<dyn AlignedType>(&*ty)
-        .expect("load/store value type must implement AlignedType")
+        .expect("load/store value type should implement AlignedType")
         .align(ctx) as u32;
+    #[cfg(feature = "cpu")]
     if ctx.target() == LlvmTarget::Cpu {
-        alignment.min(ctx.aux_ty::<crate::target::CpuBufferAlignment>().0)
-    } else {
-        alignment
+        return alignment.min(ctx.aux_ty::<crate::target::CpuBufferAlignment>().0);
     }
+    alignment
 }
 
 pub fn scalar_alignment(ctx: &Context, ty: TypeHandle) -> u32 {

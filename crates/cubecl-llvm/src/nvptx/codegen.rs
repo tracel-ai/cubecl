@@ -462,7 +462,7 @@ entry:
     #[test]
     fn default_compile_omits_textual_ir() {
         use crate::{
-            PlironArtifact, PlironCompiler, PlironOptions, shared::offline_kernels::scale_kernel,
+            PlironCompiler, PlironOptions, shared::offline_kernels::scale_kernel,
             target::LlvmTarget,
         };
         use cubecl_core::{Compiler, ir::AddressType};
@@ -475,12 +475,11 @@ entry:
             sm_arch: Some(SmArch::new(80, true)),
             ..Default::default()
         };
-        let PlironArtifact::NvptxCode(module) = compiler
-            .compile(scale_kernel(AddressType::U32).define(), &options)
-            .unwrap()
-        else {
-            unreachable!("the NVPTX target produces a PTX module");
-        };
+        let module = into_nvptx(
+            compiler
+                .compile(scale_kernel(AddressType::U32).define(), &options)
+                .unwrap(),
+        );
         // A dump directory set for the run renders the IR for the dump.
         let dumped = cubecl_core::codegen::KernelDump::new(&module.entrypoint).is_enabled();
         assert_eq!(module.ir.is_some(), dumped);
@@ -490,7 +489,7 @@ entry:
     #[test]
     fn keep_ir_retains_textual_ir() {
         use crate::{
-            PlironArtifact, PlironCompiler, PlironOptions, shared::offline_kernels::scale_kernel,
+            PlironCompiler, PlironOptions, shared::offline_kernels::scale_kernel,
             target::LlvmTarget,
         };
         use cubecl_core::{Compiler, ir::AddressType};
@@ -504,12 +503,11 @@ entry:
             keep_ir: true,
             ..Default::default()
         };
-        let PlironArtifact::NvptxCode(module) = compiler
-            .compile(scale_kernel(AddressType::U32).define(), &options)
-            .unwrap()
-        else {
-            unreachable!("the NVPTX target produces a PTX module");
-        };
+        let module = into_nvptx(
+            compiler
+                .compile(scale_kernel(AddressType::U32).define(), &options)
+                .unwrap(),
+        );
         let ir = module.ir.as_deref().expect("keep_ir should retain IR");
         assert!(ir.contains("ptx_kernel"), "{ir}");
     }
@@ -555,6 +553,14 @@ define void @k() !dbg !3 {
             "{printed}"
         );
         assert!(printed.contains("linkageName: \"k\""), "{printed}");
+    }
+
+    fn into_nvptx(artifact: crate::PlironArtifact) -> NvptxModule {
+        match artifact {
+            crate::PlironArtifact::NvptxCode(module) => module,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("the NVPTX target produces a PTX module"),
+        }
     }
 
     fn compile_to_ptx(
