@@ -72,6 +72,7 @@ pub use id::*;
 // Private utils for macros
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::{__cube_debug_local, __cube_debug_stmt, __cube_debug_then_pos};
     pub use alloc::sync::Arc;
     pub use alloc::{format, vec};
     pub use cubecl_runtime::runtime::Runtime;

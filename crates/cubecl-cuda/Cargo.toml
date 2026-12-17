@@ -23,15 +23,15 @@ default = [
     "cubecl-common/default",
     "cubecl-core/default",
 ]
-cpp = []
-pliron-dump = ["cubecl-cpp/pliron-dump", "cubecl-llvm/pliron-dump"]
+cpp = ["dep:cubecl-cpp", "cubecl-cpp/cuda"]
+pliron-dump = ["cubecl-cpp?/pliron-dump", "cubecl-llvm/pliron-dump"]
 ptx-wmma = []
 persistence = ["cubecl-server/persistence"]
 std = [
     "cubecl-server/std",
     "cubecl-common/std",
     "cubecl-core/std",
-    "cubecl-cpp/std",
+    "cubecl-cpp?/std",
 ]
 
 
@@ -48,8 +48,7 @@ cubecl-environment = { workspace = true }
 cubecl-core = { workspace = true, features = [
     "nvidia",
 ] }
-cubecl-cpp = { workspace = true, features = [
-] }
+cubecl-cpp = { workspace = true, optional = true }
 cubecl-llvm = { workspace = true, features = [
     "std",
     "nvptx",

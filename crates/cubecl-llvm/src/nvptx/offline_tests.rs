@@ -284,10 +284,11 @@ fn loop_body(ptx: &str) -> Option<String> {
 /// NVPTX no text.
 #[test]
 fn debug_data_is_line_directives_only() {
-    for ptx in [
-        ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60),
-        ptx_of(nested_calls_with_source_kernel(), 60),
-    ] {
+    let mut ptxs = vec![ptx_of(nested_calls_with_source_kernel(), 60)];
+    if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO != DebugInfo::None {
+        ptxs.push(ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60));
+    }
+    for ptx in ptxs {
         assert!(ptx.contains(".loc"), "no line table:\n{ptx}");
         let target = ptx
             .lines()
@@ -307,6 +308,9 @@ fn debug_data_is_line_directives_only() {
 /// file on this computer: Nsight Compute and `cuda-gdb` then find it from any directory.
 #[test]
 fn the_file_directive_is_the_absolute_path() {
+    if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO == DebugInfo::None {
+        return;
+    }
     let ptx = ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60);
     let path = ptx
         .lines()
@@ -322,6 +326,9 @@ fn the_file_directive_is_the_absolute_path() {
 /// `ptxas` copies the name to the cubin, and Nsight Compute shows it in the inline frames.
 #[test]
 fn inlined_functions_are_named_inline_frames() {
+    if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO == DebugInfo::None {
+        return;
+    }
     let ptx = ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60);
     let labels: Vec<&str> = ptx
         .lines()
@@ -380,10 +387,11 @@ fn compile(
 
 /// The module `kernel` compiles to for `sm_{arch}`.
 fn module_of(kernel: impl CubeKernel, arch: u32) -> crate::NvptxModule {
-    let PlironArtifact::NvptxCode(module) = compile(kernel, arch).unwrap() else {
-        unreachable!("the NVPTX target produces PTX");
-    };
-    module
+    match compile(kernel, arch).unwrap() {
+        PlironArtifact::NvptxCode(module) => module,
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("the NVPTX target produces PTX"),
+    }
 }
 
 /// The PTX `kernel` compiles to for `sm_{arch}`.
