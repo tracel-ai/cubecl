@@ -39,8 +39,8 @@ use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 /// - `device_id` passed to [`new`](Self::new) names this server's registered `DeviceService`
 ///   instance.
 /// - Under multi-threading, its device handle runs its calls on a runner thread of its own.
-/// - A parked read, sync, or async check is never awaited inside a task its device's handle runs
-///   on this server: resolving there would borrow the server that task already holds.
+/// - Every parked read, sync, or async check is awaited outside any task its device's handle runs
+///   on this server: resolving inside one would borrow the server that task already holds.
 ///
 /// # Guarantees
 ///

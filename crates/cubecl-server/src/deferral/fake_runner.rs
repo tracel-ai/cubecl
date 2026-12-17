@@ -188,7 +188,7 @@ pub struct FakeServer {
     /// Whether a read panics.
     pub panicking_read: bool,
     /// Allocations left unwritten by a failed launch. Membership Usage: checked by `check`.
-    pub failed_buffers: HashSet<ManagedMemoryId>,
+    failed_buffers: HashSet<ManagedMemoryId>,
 }
 
 /// How the fake server refuses its next allocation.

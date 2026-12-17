@@ -299,10 +299,14 @@ impl Client {
 
     /// Reads the buffer `source` describes lazily, async variant.
     ///
-    /// On native targets, awaits any deferred launches queued ahead of `source` (ready
-    /// immediately when none wait), checks that `source` carries no failure, and yields a lazy
-    /// [`Bytes`] whose device-to-host copy is deferred to first access (see
-    /// [`read_lazy`](Self::read_lazy)).
+    /// # Guarantees
+    ///
+    /// - Submits the check when called with no device barrier (ordering against subsequent
+    ///   launches and writes) and awaits any deferred launches queued ahead of `source`.
+    /// - Dropping the returned future before resolution skips the check without cancelling
+    ///   preceding launches.
+    /// - Yields a lazy [`Bytes`] carrying [`read_lazy`](Self::read_lazy)'s deferred-copy and
+    ///   handle-retention guarantees.
     ///
     /// # Errors
     ///

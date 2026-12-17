@@ -948,18 +948,22 @@ pub trait Server:
     /// compilation instead of resolving them on arrival.
     ///
     /// Returns `Ok(None)` when the check completed immediately with no failures,
-    /// `Ok(Some(future))` when it parked behind pending launches and will answer through `future`,
-    /// or `Err` when an immediate check found failures.
+    /// `Ok(Some(future))` whenever pending launches were queued ahead of the check (including
+    /// when this call triggers their resolution) so the outcome surfaces through `future`, or
+    /// `Err` when an immediate check found failures. By default, runs [`check`](Self::check)
+    /// immediately and returns `Ok(None)`.
     ///
     /// # Guarantees
     ///
-    /// Performs no device barrier; defaults to running [`check`](Self::check) immediately and
-    /// returning `Ok(None)`.
+    /// - Performs no device barrier.
+    /// - Checks `handles` against all launches issued before this call.
     ///
     /// # Errors
     ///
-    /// [`ServerError::Several`] when an immediate check finds failures on `handles`; failures
-    /// discovered after parking surface when awaiting the returned future.
+    /// Returns an error immediately or through the returned future for buffer failures on
+    /// `handles` ([`ServerError::Several`], or another [`ServerError`] from the server), or a
+    /// [`ServerError`] when awaiting a returned future whose server dropped or whose preceding
+    /// batch panicked while waiting.
     fn check_async(
         &mut self,
         handles: Vec<BufferBinding>,

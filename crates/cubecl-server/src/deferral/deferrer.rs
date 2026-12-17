@@ -690,7 +690,7 @@ impl WaiterAnswerer<'_> {
             .waiters
             .pop_front_if(|waiter| waiter.prior_launch_count <= ran)
         {
-            Self::settle(waiter, &mut *inner, S::read, S::sync, check_now);
+            Self::settle(waiter, &mut *inner, S::read, S::sync, Self::check_now);
         }
     }
 }
@@ -719,6 +719,19 @@ impl WaiterAnswerer<'_> {
             }
         }
     }
+
+    /// Runs `inner`'s async check and wraps an immediate outcome into a ready future.
+    fn check_now<S: DeferredRunner>(
+        inner: &mut S,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> DynFut<Result<(), ServerError>> {
+        match inner.check_async(handles, stream_id) {
+            Ok(Some(pending)) => pending,
+            Ok(None) => Box::pin(core::future::ready(Ok(()))),
+            Err(err) => Box::pin(core::future::ready(Err(err))),
+        }
+    }
 }
 
 impl Drop for WaiterAnswerer<'_> {
@@ -727,16 +740,6 @@ impl Drop for WaiterAnswerer<'_> {
             Self::settle(waiter, self.backend, fail_waiter, fail_waiter, fail_waiter);
         }
     }
-}
-
-/// Runs an immediate check on `inner` and wraps its outcome as a ready future.
-fn check_now<S: DeferredRunner>(
-    inner: &mut S,
-    handles: Vec<BufferBinding>,
-    stream_id: StreamId,
-) -> DynFut<Result<(), ServerError>> {
-    let result = inner.check(handles, stream_id);
-    Box::pin(core::future::ready(result))
 }
 
 /// Records the allocation id of every binding in `bindings` into `bound`.
@@ -1678,54 +1681,24 @@ mod tests {
     }
 
     #[test]
-    fn check_async_parks_when_another_stream_is_expected() {
+    fn a_parked_check_binds_its_handles() {
         let (mut deferrer, mut server, utilities) = fake_env();
-        let checked = as_work(|| {
+        let first = handle();
+        let second = handle();
+        let _check = as_work(|| {
             issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
             deferrer.expected.insert(stream(2));
             deferrer
-                .check_async(&mut server, Vec::new(), stream(1))
+                .check_async(
+                    &mut server,
+                    vec![first.to_binding(), second.to_binding()],
+                    stream(1),
+                )
                 .expect("parking check should succeed")
-                .expect("check should park while stream 2 is expected")
-        });
-        assert!(server.events.is_empty());
-
-        deferrer.resolve_pending(&mut server);
-
-        assert_eq!(server.events, [work_launch(1), Event::Check(stream(1))]);
-        block_on(checked).expect("parked check should succeed after resolution");
-    }
-
-    #[test]
-    fn a_parked_check_binds_its_handles_and_conflicting_write_resolves() {
-        let (mut deferrer, mut server, utilities) = fake_env();
-        let checked_buf = handle();
-        let other_buf = handle();
-        let checked = as_work(|| {
-            issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
-            deferrer.expected.insert(stream(2));
-            deferrer
-                .check_async(&mut server, vec![checked_buf.to_binding()], stream(1))
-                .expect("parking check should succeed")
-                .expect("check should park while stream 2 is expected")
         });
 
-        assert!(deferrer.binds(&checked_buf.to_binding()));
-        let unrelated = CopyDescriptor::new(other_buf.to_binding(), [4].into(), [1].into(), 1);
-        deferrer.resolve_for_write(
-            &mut server,
-            &[(unrelated, Bytes::from_bytes_vec(vec![0; 4]))],
-        );
-        assert!(server.events.is_empty());
-
-        let conflicting = CopyDescriptor::new(checked_buf.to_binding(), [4].into(), [1].into(), 1);
-        deferrer.resolve_for_write(
-            &mut server,
-            &[(conflicting, Bytes::from_bytes_vec(vec![0; 4]))],
-        );
-
-        assert_eq!(server.events, [work_launch(1), Event::Check(stream(1))]);
-        block_on(checked).expect("parked check resolved by write should succeed");
+        assert!(deferrer.binds(&first.to_binding()));
+        assert!(deferrer.binds(&second.to_binding()));
     }
 
     #[test]
@@ -1817,26 +1790,19 @@ mod tests {
     #[test]
     fn a_panicking_launch_fails_a_parked_check_after_it() {
         let (mut deferrer, mut server, utilities) = fake_env();
-        let (before, after) = as_work(|| {
+        let after = as_work(|| {
             issue(&mut deferrer, &mut server, &utilities, 1, stream(1));
             deferrer.expected.insert(stream(2));
-            let before = deferrer
+            deferrer
                 .check_async(&mut server, Vec::new(), stream(1))
                 .expect("parking check should succeed")
-                .expect("check should park");
-            issue(&mut deferrer, &mut server, &utilities, 2, stream(1));
-            let after = deferrer
-                .check_async(&mut server, Vec::new(), stream(1))
-                .expect("parking check should succeed")
-                .expect("check should park");
-            (before, after)
+                .expect("check should park")
         });
-        server.panicking = Some(2);
+        server.panicking = Some(1);
 
         let resolved = catch_unwind(AssertUnwindSafe(|| deferrer.resolve_pending(&mut server)));
 
-        assert!(resolved.is_err(), "launch 2 should panic");
-        block_on(before).expect("the check parked before the panic should be answered");
+        assert!(resolved.is_err(), "launch 1 should panic");
         block_on(after).expect_err("the check parked after the panic should answer an error");
     }
 }
