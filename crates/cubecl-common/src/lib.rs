@@ -5,12 +5,36 @@
 //!
 //! Shared primitives, numeric formats, quantization types, device handles, and
 //! portable platform shims across std, no-std, wasm and tokio:
-//! - Compatibility shims mirroring `std` module names: [`sync`], [`collections`],
-//!   [`time`], [`thread`], [`future`], plus [`rand`] and [`backtrace`].
-//! - [`bytes`]: byte payloads ([`bytes::Bytes`]), read and written through a
-//!   [`Reader`](bytes::Reader) or [`Writer`](bytes::Writer) under an
-//!   [`AccessPolicy`](bytes::AccessPolicy).
-//! - [`stream`]: stream identity and policies, including tokio task-stable streams.
+//! - [`sync`]: [`Mutex`](sync::Mutex), [`RwLock`](sync::RwLock),
+//!   [`SyncOnceCell`](sync::SyncOnceCell), [`ThreadId`](sync::ThreadId), and
+//!   (with `std`) `ReentrantMutex`.
+//! - [`bytes`]: byte payloads ([`Bytes`](bytes::Bytes)) read and written through
+//!   [`Reader`](bytes::Reader) and [`Writer`](bytes::Writer) under an
+//!   [`AccessPolicy`](bytes::AccessPolicy), and (with `std`) lazy file handles
+//!   `OpenedFile` and `FileReads`.
+//! - [`collections`], [`time`] ([`Instant`](time::Instant),
+//!   [`Duration`](time::Duration)), [`thread`], [`future`], [`rand`], and
+//!   [`backtrace`] ([`BackTrace`](backtrace::BackTrace)).
+//! - [`stream`]: [`Stream`](stream::Stream), [`StreamFuture`](stream::StreamFuture),
+//!   [`StreamId`](stream::StreamId), and (with `std`) `StreamJoinHandle`.
+//! - [`device`] and [`device_handle`]: [`DeviceHandle`](device_handle::DeviceHandle),
+//!   [`SpawnedCall`](device_handle::SpawnedCall), and (with `std`) `ProcessCpus`.
+//! - Memory and pooling: [`LeasePool`](pool::LeasePool) and
+//!   [`LeaseHandle`](pool::LeaseHandle) in [`pool`], and (with `std`) `Arena`,
+//!   `arena::Bytes`, `ReservedMemory`, and `UninitReservedMemory` in `arena`.
+//! - Profiling and benchmarking: [`ProfileDuration`](profile::ProfileDuration)
+//!   and [`ProfileTicks`](profile::ProfileTicks) in [`profile`],
+//!   [`BenchmarkDurations`](benchmark::BenchmarkDurations),
+//!   [`BenchmarkComputations`](benchmark::BenchmarkComputations), and
+//!   [`BenchmarkResult`](benchmark::BenchmarkResult) in [`benchmark`], and
+//!   [`Work`](work::Work) in [`work`].
+//! - Quantization and hashing: [`QuantScheme`](quant::scheme::QuantScheme),
+//!   [`BlockScale`](quant::scheme::BlockScale), and
+//!   [`BlockSize`](quant::scheme::BlockSize) in [`quant`], and (with `hash`)
+//!   `StableHasher` in `hash`.
+//! - Numeric formats at the crate root: [`Ratio`], [`ComptimeFloat`], [`flex32`],
+//!   [`tf32`], [`e2m1`], [`e2m1x2`], [`e2m3`], [`e3m2`], [`ue8m0`], and
+//!   (with `fp8`) `e4m3` and `e5m2`.
 //!
 //! Environment configuration, persistence, bundles and records live in the
 //! `cubecl-environment` crate.

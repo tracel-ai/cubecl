@@ -197,6 +197,31 @@ impl Bytes {
         }
     }
 
+    /// The bytes of a static slice.
+    ///
+    /// With the `shared-bytes` feature the static slice is adopted in place without copying
+    /// until written. Without it, the bytes are copied into an allocation at 16-byte
+    /// alignment as [`from_bytes_vec`](Self::from_bytes_vec) does.
+    ///
+    /// # Assumptions
+    ///
+    /// - `bytes.len()` rounded up to a multiple of 16 is at most `isize::MAX`.
+    ///
+    /// # Panics
+    ///
+    /// Without `shared-bytes`, when the rounded length is past `isize::MAX`, which breaks the
+    /// Assumption above.
+    pub fn from_static(bytes: &'static [u8]) -> Self {
+        #[cfg(feature = "shared-bytes")]
+        {
+            Self::from_shared(bytes::Bytes::from_static(bytes), AllocationProperty::Other)
+        }
+        #[cfg(not(feature = "shared-bytes"))]
+        {
+            Self::from_bytes_vec(bytes.to_vec())
+        }
+    }
+
     /// How many bytes there are.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
@@ -376,13 +401,17 @@ impl Bytes {
     }
 
     /// The file path to open in place while these bytes are still unread from it
-    /// and span the entire file currently at that path.
+    /// and span the entire regular file currently at that path.
     ///
     /// # Guarantees
     ///
     /// - Returns `Some(path)` only without reading or materializing the bytes,
-    ///   and only when these bytes begin at offset `0` and match the whole file
-    ///   at `path` on platforms that can verify it; returns `None` otherwise.
+    ///   and only when these bytes begin at offset `0` and span the entire
+    ///   regular file at `path`; returns `None` otherwise.
+    /// - The path is checked when `whole_file` is called, not when the caller
+    ///   opens it; a file replaced at `path` in between is not prevented.
+    /// - For [`OpenedFile`](super::OpenedFile)-backed bytes, path identity is
+    ///   verified only on Unix; other platforms return `None`.
     #[cfg(feature = "std")]
     pub fn whole_file(&self) -> Option<&std::path::Path> {
         self.accessor.whole_file()
@@ -896,6 +925,22 @@ mod tests {
     fn whole_file_returns_none_for_heap_bytes() {
         let bytes = Bytes::from_elems(vec![1u8, 2, 3, 4]);
         assert!(bytes.whole_file().is_none());
+    }
+
+    #[test_log::test]
+    fn from_static_reads_the_static_bytes() {
+        static DATA: &[u8] = &[1, 2, 3, 4];
+        let bytes = Bytes::from_static(DATA);
+        assert_eq!(&bytes[..], DATA);
+    }
+
+    #[test_log::test]
+    fn writing_from_static_bytes_does_not_affect_clones() {
+        static DATA: &[u8] = &[1, 2, 3, 4];
+        let bytes = Bytes::from_static(DATA);
+        let mut clone = bytes.clone();
+        clone[0] = 9;
+        assert_eq!((&bytes[..], &clone[..]), (DATA, &[9, 2, 3, 4][..]));
     }
 
     #[test_log::test]

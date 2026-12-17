@@ -21,6 +21,7 @@ workspace = true
 
 [features]
 default = ["std"]
+backtrace = ["std", "dep:backtrace"]
 fp8 = ["float8"]
 hash = ["xxhash-rust"]
 serde = []
@@ -33,7 +34,6 @@ std = [
     "rand/thread_rng",
     "dep:futures-lite",
     "dep:parking_lot",
-    "dep:backtrace",
     "oneshot/std",
     "async-channel/std",
 ]

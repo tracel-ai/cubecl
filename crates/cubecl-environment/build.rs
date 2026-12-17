@@ -4,7 +4,7 @@ fn main() {
     // Setup cfg aliases
     cfg_aliases! {
         // Filesystem and environment access for config loading and caching.
-        // Keep the OS list in step with the `rusqlite` target table of the
+        // Keep the OS list in step with the `std_io` target table of the
         // manifest.
         std_io: { all(feature = "std", any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android")) },
         // Native durable persistence and bundle tooling.

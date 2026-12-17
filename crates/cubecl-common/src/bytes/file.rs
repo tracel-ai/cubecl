@@ -103,6 +103,9 @@ impl FileMemoryProvider {
             return None;
         }
         let at_path = std::fs::metadata(self.source.path()).ok()?;
+        if !at_path.is_file() {
+            return None;
+        }
         self.source
             .is_whole_file_at(self.size, &at_path)?
             .then(|| self.source.path())

@@ -1200,10 +1200,8 @@ dependencies = [
 name = "cubecl-environment"
 version = "0.12.0-pre.3"
 dependencies = [
- "async-channel",
  "branches",
  "buildid",
- "bytes",
  "cfg-if",
  "cfg_aliases",
  "ciborium",

@@ -3,26 +3,36 @@
 
 //! # `CubeCL` Environment Library
 //!
-//! A cohesive API over the environment the code runs on: sync/std/thread,
-//! async/tokio, async/wasm and no-std.
+//! Runtime configuration, durable key-value persistence, named environments,
+//! pre-warmed environment bundles, and build records across std, no-std, wasm
+//! and tokio.
 //!
-//! The crate is organized in pillars:
-//! - Compatibility shims mirroring `std` module names: [`sync`], [`collections`],
-//!   [`time`], [`thread`], [`future`], plus [`rand`] and [`backtrace`].
-//! - [`bytes`]: byte payloads, [`bytes::Bytes`], read and written as an
-//!   [`AccessPolicy`](bytes::AccessPolicy) allows, through a [`Reader`](bytes::Reader)
-//!   or a [`Writer`](bytes::Writer); with `std` they read lazily from a path or from an
-//!   `OpenedFile`, the `FileReads` of a file following the reads.
-//! - [`stream`]: stream identity and policies, including tokio task-stable streams.
-//! - [`config`]: global configuration loading (`cubecl.toml` and friends).
-//! - [`persistence`]: key-value caches, each a [`Store`](persistence::Store) made from
-//!   [`StoreOptions`](persistence::StoreOptions), kept up to date in memory and synced
-//!   under a [`Namespace`](persistence::Namespace) to the file system (std), browser
-//!   storage (wasm) or nothing (no-std); a [`NamespaceRoot`](persistence::NamespaceRoot)
-//!   says who wrote a namespace, and with `persistence` a `Database` reads and writes an
-//!   environment's file whole.
-//! - [`bundle`]: named environment bundles that ship pre-warmed caches.
-//! - [`records`]: what an environment remembers of how it was built.
+//! The nine core portability modules ([`sync`], [`bytes`], [`collections`],
+//! [`time`], [`thread`], [`future`], [`rand`], [`backtrace`], and [`stream`])
+//! are re-exported from `cubecl-common`.
+//!
+//! The environment-specific modules define:
+//! - [`config`]: global TOML configuration via
+//!   [`RuntimeConfig`](config::RuntimeConfig) and deduplicated log sinks via
+//!   [`LoggerSinks`](config::logger::LoggerSinks).
+//! - [`persistence`]: typed caches as [`Store`](persistence::Store) built from
+//!   [`StoreOptions`](persistence::StoreOptions) under a
+//!   [`Namespace`](persistence::Namespace) and
+//!   [`NamespaceRoot`](persistence::NamespaceRoot), backed on native/browser
+//!   persistence builds by `Database` and on filesystem targets by
+//!   `CacheConfig`.
+//! - [`environment`]: named environments addressed by
+//!   [`EnvironmentId`](environment::EnvironmentId), serialized whole as
+//!   [`EnvironmentBundle`](environment::EnvironmentBundle), stamped with
+//!   [`BuildStamp`](environment::BuildStamp), tracked with
+//!   [`WorkUses`](environment::WorkUses), and captured natively with `Bundle`.
+//! - [`bundle`]: pre-warmed cache archives implementing
+//!   [`Bundle`](bundle::Bundle), including [`EmbeddedBundle`](bundle::EmbeddedBundle)
+//!   with [`BundleManifest`](bundle::BundleManifest) and (with native
+//!   `persistence`) `SqliteBundle`.
+//! - [`records`]: build history organized into [`Session`](records::Session)
+//!   records, timed with [`Span`](records::Span) and [`Mark`](records::Mark),
+//!   and read back natively through `Records`.
 
 #[cfg(feature = "std")]
 extern crate std;

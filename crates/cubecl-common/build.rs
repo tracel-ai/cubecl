@@ -13,7 +13,5 @@ fn main() {
         stream_local: { feature = "std" },
         // Tokio runtime support (never on wasm).
         tokio_rt: { all(feature = "tokio", not(target_family = "wasm")) },
-        // TODO: We can't yet activate it for everything because of how error handling is done in matmul.
-        backtrace: { all(test, feature = "std") },
     }
 }
