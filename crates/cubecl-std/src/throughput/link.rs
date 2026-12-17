@@ -3,7 +3,6 @@ use core::cell::OnceCell;
 use cubecl_common::sync::Mutex;
 use cubecl_runtime::{
     client::{Client, ClientGroup},
-    config::{CubeClRuntimeConfig, RuntimeConfig},
     execution::{StreamMode, StreamModeOverride},
     logging::TransferRoute,
     throughput::{
@@ -110,7 +109,7 @@ impl<'a> LinkProber<'a> {
             if let Some(value) = benchmarker.as_ref().and_then(|cached| cached.cached(key)) {
                 return Ok(value);
             }
-            if CubeClRuntimeConfig::get().throughput.disable_probes {
+            if CachedThroughput::probes_disabled() {
                 return Err(ThroughputError::Disabled);
             }
 

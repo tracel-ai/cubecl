@@ -1340,7 +1340,6 @@ name = "cubecl-macros"
 version = "0.12.0-pre.3"
 dependencies = [
  "darling 0.24.1",
- "derive-new",
  "derive_more",
  "ident_case",
  "inflections",
@@ -1378,6 +1377,7 @@ dependencies = [
  "derive-new",
  "half",
  "hashbrown 0.17.1",
+ "libc",
  "log",
  "objc2",
  "objc2-foundation",
@@ -1413,7 +1413,7 @@ dependencies = [
  "expect-test",
  "foldhash 0.2.0",
  "hashbrown 0.17.1",
- "hi_sparse_bitset 0.9.0",
+ "hi_sparse_bitset",
  "itertools 0.15.0",
  "log",
  "pliron",
@@ -2420,15 +2420,6 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
-name = "hi_sparse_bitset"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "244cabe6369d69e97280fccda8e43c82387aa4af83a2c491791ec421cfe94e45"
-dependencies = [
- "wide",
-]
 
 [[package]]
 name = "hi_sparse_bitset"
@@ -3730,7 +3721,7 @@ dependencies = [
  "downcast-rs",
  "dyn-clone",
  "hashbrown 0.17.1",
- "hi_sparse_bitset 0.10.0",
+ "hi_sparse_bitset",
  "indexmap",
  "inventory",
  "linkme",

@@ -21,13 +21,14 @@ use cubecl_core::{
 };
 use num_traits::{One, Zero};
 
+#[cfg(feature = "cuda")]
+use crate::cuda::packed_ops::PackableOp;
 use crate::{
-    cuda::packed_ops::{PackableOp, packable},
     shared::{
         CppValue, OpToCPP,
         convert::{no_half, no_msl_bfloat, promotes_int},
         lowering::LowerOp,
-        shared_op, shared_op_with_out,
+        packable, shared_op, shared_op_with_out,
         ty::{TypeExtCPP, TypedExtCPP},
         unroll::unrolling,
     },
@@ -246,6 +247,7 @@ unrolling!(CastOp);
 
 // In and out packability might differ for cast. Also need to exempt bf16<->f16 because CUDA for some
 // reason omits this cast in packed form, even though it allows packed casts to and from minifloats.
+#[cfg(feature = "cuda")]
 #[op_interface_impl]
 impl PackableOp for CastOp {
     fn should_pack(&self, ctx: &Context) -> bool {

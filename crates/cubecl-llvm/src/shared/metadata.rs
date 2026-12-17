@@ -234,6 +234,7 @@ fn array_ptr_to(ctx: &Context, elem: TypeHandle) -> TypeHandle {
     ptr_to(ctx, RuntimeArrayType::get(ctx, elem).into())
 }
 
+#[cfg(feature = "cpu")]
 pub(crate) fn table_ty(ctx: &Context) -> TypeHandle {
     array_ptr_to(ctx, ptr_to(ctx, BytesType::get(ctx).into()))
 }

@@ -12,7 +12,9 @@ pub use shared::register_supported_types;
 /// Format CPP code.
 pub mod formatter;
 
+#[cfg(feature = "cuda")]
 pub mod cuda;
+#[cfg(feature = "hip")]
 pub mod hip;
 #[cfg(feature = "metal")]
 pub mod metal;

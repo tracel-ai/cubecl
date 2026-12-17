@@ -5,6 +5,8 @@ use cubecl_common::hash::{StableHash, StableHasher};
 use cubecl_environment::collections::HashMap;
 use cubecl_environment::sync::Mutex;
 
+use crate::config::{CubeClRuntimeConfig, RuntimeConfig};
+use crate::throughput::ProbeSuppression;
 use crate::tune::measure::tune_fn::TuneFn;
 use crate::tune::plan::planner::TunePlanner;
 use crate::tune::{AutotuneKey, Tunable, TuneInputs};
@@ -53,7 +55,7 @@ impl<K: AutotuneKey, F: TuneInputs, Out: 'static, Id> CandidateOrderer<K, F, Out
     /// [`order_candidates`](Self::order_candidates) for `key` reuses it without pricing every
     /// candidate again.
     pub fn plan(&self, key: &K) -> TunePlanner {
-        let plan = TunePlanner::new(key, self.tunables.iter().map(Tunable::groups));
+        let plan = self.build_plan(key);
         self.remember_order(key, &plan);
         plan
     }
@@ -65,12 +67,22 @@ impl<K: AutotuneKey, F: TuneInputs, Out: 'static, Id> CandidateOrderer<K, F, Out
             return order.clone();
         }
         // Planned outside the lock: a priority may run for long.
-        let plan = TunePlanner::new(key, self.tunables.iter().map(Tunable::groups));
+        let plan = self.build_plan(key);
         self.remember_order(key, &plan)
     }
 }
 
 impl<K: AutotuneKey, F: TuneInputs, Out: 'static, Id> CandidateOrderer<K, F, Out, Id> {
+    /// Plan the candidates for `key`, suppressing live throughput probes when autotune races are
+    /// disabled so planning relies on cached peaks alone.
+    fn build_plan(&self, key: &K) -> TunePlanner {
+        let _suppressed = CubeClRuntimeConfig::get()
+            .autotune
+            .disable_races
+            .then(ProbeSuppression::open);
+        TunePlanner::new(key, self.tunables.iter().map(Tunable::groups))
+    }
+
     /// Keep `plan`'s run order for `key` if none is kept yet, and answer the kept order.
     fn remember_order(&self, key: &K, plan: &TunePlanner) -> Arc<[usize]> {
         if let Some(order) = self.run_orders.lock().get(key) {
