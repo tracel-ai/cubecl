@@ -58,6 +58,7 @@ pub type MetalServer = DeferredServer<MetalComputeServer>;
 /// Eager Metal compute server wrapped by [`DeferredServer`] as [`MetalServer`].
 #[derive(Debug)]
 pub struct MetalComputeServer {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
     context: MetalContext,
     streams: MultiStream<MetalEventStreamSyncer>,
     pub(crate) utilities: Arc<ServerUtilities>,
@@ -85,8 +86,13 @@ impl MetalComputeServer {
             compilation_options,
         );
 
-        let backend =
-            MetalEventStreamSyncer::new(device, mem_props, mem_config, logger.clone(), captures);
+        let backend = MetalEventStreamSyncer::new(
+            device.clone(),
+            mem_props,
+            mem_config,
+            logger.clone(),
+            captures,
+        );
 
         let config = {
             use cubecl_server::config::RuntimeConfig;
@@ -95,6 +101,7 @@ impl MetalComputeServer {
         let max_stream_count = config.streaming.max_stream_count;
 
         Self {
+            device,
             context,
             streams: MultiStream::new(logger, backend, max_stream_count),
             utilities,
@@ -545,6 +552,14 @@ impl Server for MetalComputeServer {
         command.stream().complete_import_releases()
     }
 
+    fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
+        let budget = self.device.recommendedMaxWorkingSetSize();
+        let allocated = self.device.currentAllocatedSize() as u64;
+        let unified = self.device.hasUnifiedMemory();
+        let host_available = unified.then(unified_host_available_bytes).flatten();
+        available_device_bytes(budget, allocated, host_available)
+    }
+
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
         if let Ok(mut command) = self.issue_command(stream_id) {
             command.stream().device_memory_mut().mode(mode);
@@ -671,5 +686,83 @@ impl ServerStorage for MetalComputeServer {
         self.streams.ensure_written([&binding].into_iter())?;
         let mut command = self.command(stream_id, [&binding].into_iter())?;
         Ok(command.managed_resource(binding)?)
+    }
+}
+
+/// Available Metal working-set bytes, bounded by `host_available` on unified-memory hosts and
+/// returning `None` when the device reports a zero working-set budget.
+fn available_device_bytes(budget: u64, allocated: u64, host_available: Option<u64>) -> Option<u64> {
+    if budget == 0 {
+        return None;
+    }
+    let metal_available = budget.saturating_sub(allocated);
+    Some(match host_available {
+        Some(host) => metal_available.min(host),
+        None => metal_available,
+    })
+}
+
+/// Free plus reclaimable file-backed RAM reported by Mach (`host_statistics64`) on unified-memory
+/// Apple hosts. Metal's `currentAllocatedSize` counts buffers, heaps and indirect command buffers
+/// for this process alone, omitting compiled Metal pipeline wired memory, host RSS, and other
+/// processes sharing the unified pool.
+fn unified_host_available_bytes() -> Option<u64> {
+    static HOST_PORT: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: `mach_host_self` returns a valid host port send right; cached once for the process
+    // lifetime so no send right is leaked across calls.
+    let host = *HOST_PORT.get_or_init(|| unsafe {
+        #[allow(deprecated)]
+        libc::mach_host_self()
+    });
+    // SAFETY: `vm_statistics64_data_t` is a C POD struct of integer counters valid when zeroed.
+    let mut vm: libc::vm_statistics64_data_t = unsafe { core::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: `host` is the cached Mach host port and `vm` holds `HOST_VM_INFO64_COUNT` integer
+    // words matching `HOST_VM_INFO64`.
+    let status = unsafe {
+        libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            core::ptr::addr_of_mut!(vm).cast::<libc::integer_t>(),
+            &mut count,
+        )
+    };
+    if status != libc::KERN_SUCCESS {
+        return None;
+    }
+    // SAFETY: `vm_page_size` is an immutable system-initialized Mach global.
+    let page_size = unsafe { libc::vm_page_size as u64 };
+    // Both `free_count` and `external_page_count` include `speculative_count`, so subtract it once
+    // before summing clean free and reclaimable file-backed pages.
+    let available_pages = u64::from(vm.free_count)
+        .saturating_sub(u64::from(vm.speculative_count))
+        .saturating_add(u64::from(vm.external_page_count));
+    Some(available_pages.saturating_mul(page_size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_working_set_budget_reports_unknown_availability() {
+        assert_eq!(available_device_bytes(0, 0, Some(1024)), None);
+    }
+
+    #[test]
+    fn discrete_gpu_uses_metal_working_set_headroom() {
+        assert_eq!(available_device_bytes(1000, 300, None), Some(700));
+    }
+
+    #[test]
+    fn unified_host_availability_caps_metal_headroom() {
+        assert_eq!(available_device_bytes(1000, 300, Some(500)), Some(500));
+        assert_eq!(available_device_bytes(1000, 300, Some(900)), Some(700));
+    }
+
+    #[test]
+    fn unified_host_statistics_report_nonzero_available_ram() {
+        let available = unified_host_available_bytes().expect("host_statistics64 succeeds");
+        assert!(available > 0);
     }
 }
