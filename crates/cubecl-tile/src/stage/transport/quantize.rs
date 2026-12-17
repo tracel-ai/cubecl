@@ -293,7 +293,7 @@ pub fn calibrate<F: Float>(
     let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
-    let fill_units = comptime!(fill.copied_units());
+    let fill_units = fill.copied_units();
     let blocks = comptime!(load_count(&load, &space) * n);
     let block_lines = comptime!(block_line_count(&space, &from, &line));
     let device = comptime::device_properties().comptime();
@@ -342,7 +342,7 @@ fn calibrate_plane_cooperative<F: Float, LW: Size>(
         from.clone(),
         line.clone(),
     ));
-    let lines = comptime!(blocks.line_count());
+    let lines = blocks.line_count();
     let count = comptime!(load_count(&load, &space) as u32);
     let unit = UNIT_POS_PLANE;
     let width = PLANE_DIM;
@@ -434,7 +434,7 @@ fn calibrate_per_unit<F: Float, N: Size, LW: Size>(
     let width = DimensionDistribution::units_within(within, units, fillers) as u32;
     // A block too wide to scan unrolled, one scale a row, is scanned by a team of a plane's
     // lanes rather than by one unit while the others wait: lanes share no word of scales there.
-    let wide = comptime!(block_lines(&space, &from, &line) > UNROLLED_BLOCK_LINES);
+    let wide = comptime!(block_lines(&space, from, &line) > UNROLLED_BLOCK_LINES);
     let team = if wide {
         select(lanes, 1u32, block_team(shares, width, PLANE_DIM))
     } else {
@@ -727,7 +727,7 @@ fn calibrate_block<F: Float, LW: Size>(
         from.clone(),
         line.clone(),
     ));
-    let lines = comptime!(blocks.line_count());
+    let lines = blocks.line_count();
     let most = if comptime!(lines <= UNROLLED_BLOCK_LINES) {
         block_largest_unrolled::<F, LW>(read, start, c, &blocks, lines)
     } else {
