@@ -1383,6 +1383,7 @@ dependencies = [
  "derive-new",
  "half",
  "hashbrown 0.17.1",
+ "libc",
  "log",
  "objc2",
  "objc2-foundation",
