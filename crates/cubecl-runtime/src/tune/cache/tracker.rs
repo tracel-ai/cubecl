@@ -111,12 +111,12 @@ impl<K: AutotuneKey> TuneTracker<K> {
             use crate::config::RuntimeConfig;
             use alloc::string::ToString;
 
+            let compilation = &crate::config::CubeClRuntimeConfig::get().compilation;
             Self::open(TuneTableName {
                 hardware: &hardware.to_string(),
                 tuner: name,
-                refuses_register_spills: crate::config::CubeClRuntimeConfig::get()
-                    .compilation
-                    .refuse_register_spills,
+                refuses_register_spills: compilation.refuse_register_spills,
+                opt_level: compilation.opt_level,
             })
         }
 

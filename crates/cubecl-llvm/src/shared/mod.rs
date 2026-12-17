@@ -30,6 +30,7 @@ pub mod plane;
 pub mod plane_reduce;
 pub mod polyfill;
 pub mod shared_memory;
+pub(crate) mod target_machine;
 pub mod tma;
 pub mod to_llvm;
 

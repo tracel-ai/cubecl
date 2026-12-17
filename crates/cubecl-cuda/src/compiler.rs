@@ -8,6 +8,7 @@ use cubecl_cpp::shared::CompilationOptions;
 use cubecl_cpp::{ComputeKernel, shared::CppCompiler, target::Cuda};
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_server::compiler::{CompilationError, Compiler};
+use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
 
 /// Which backend turns a `KernelDefinition` into something the CUDA driver can load.
@@ -63,6 +64,10 @@ pub struct CudaCompilationOptions {
     pub arch: Option<SmArch>,
     /// The newest PTX version the driver loads, which the LLVM backend emits.
     pub ptx_version: Option<PtxVersion>,
+    /// LLVM JIT optimization level (`O0` through `O3`).
+    pub opt_level: OptimizationLevel,
+    /// Whether to retain textual LLVM IR on compiled modules.
+    pub keep_ir: bool,
 }
 
 pub enum CudaRepresentation {
@@ -103,7 +108,7 @@ impl core::fmt::Display for CudaRepresentation {
         match self {
             #[cfg(feature = "cpp")]
             CudaRepresentation::Cpp(kernel) => write!(f, "{kernel}"),
-            CudaRepresentation::Llvm(module) => write!(f, "{}", module.ir),
+            CudaRepresentation::Llvm(module) => write!(f, "{module}"),
         }
     }
 }
@@ -138,6 +143,8 @@ impl Compiler for CudaCompiler {
                     ptx_version: options.ptx_version,
                     // Same flag the launch path reads, so both halves agree on the parameter shape.
                     grid_constants: options.info_by_value,
+                    opt_level: options.opt_level,
+                    keep_ir: options.keep_ir,
                     ..Default::default()
                 };
                 match compiler.compile(kernel, &pliron_options)? {

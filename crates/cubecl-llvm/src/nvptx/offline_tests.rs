@@ -380,6 +380,7 @@ fn compile(
     let options = PlironOptions {
         sm_arch: Some(SmArch::new(arch, false)),
         ptx_version: PtxVersion::for_driver(12080),
+        keep_ir: true,
         ..Default::default()
     };
     compiler.compile(kernel.define(), &options)
@@ -655,7 +656,8 @@ fn a_tensor_map_is_a_grid_constant_parameter() {
     );
 
     // The map is no buffer, so it gets none of their aliasing promises, while the output does.
-    let ir = module_of(crate::shared::offline_kernels::tma_tile_load_kernel(), 90).ir;
+    let module = module_of(crate::shared::offline_kernels::tma_tile_load_kernel(), 90);
+    let ir = module.ir.as_deref().expect("module_of should retain IR");
     let define = ir
         .lines()
         .find(|line| line.starts_with("define"))

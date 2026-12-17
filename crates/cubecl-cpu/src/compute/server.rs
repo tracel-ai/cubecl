@@ -26,7 +26,10 @@ use cubecl_core::{
     zspace::{Shape, Strides, strides},
 };
 use cubecl_server::{
-    config::{CubeClRuntimeConfig, RuntimeConfig, compilation::F16Evaluation},
+    config::{
+        CubeClRuntimeConfig, RuntimeConfig,
+        compilation::{F16Evaluation, OptimizationLevel},
+    },
     execution::LaunchMode,
     id::{GraphId, KernelId},
     kernel::CubeKernel,
@@ -105,10 +108,17 @@ impl ScopedWriter for CpuComputeServer {
 }
 
 impl CpuComputeServer {
+    /// Creates an eager CPU compute server.
+    ///
+    /// # Assumptions
+    ///
+    /// - When persistent compilation caching is enabled, `store` was opened with the namespace for
+    ///   `opt_level`.
     pub fn new(
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
         f16_evaluation: F16Evaluation,
+        opt_level: OptimizationLevel,
         utilities: Arc<ServerUtilities>,
         captures: DeviceCaptures,
         #[cfg(compilation_cache)] store: cubecl_server::compiler::ArtifactStore<
@@ -121,8 +131,7 @@ impl CpuComputeServer {
             utilities.logger.clone(),
             captures,
         );
-        let config = CubeClRuntimeConfig::get();
-        let max_stream_count = config.streaming.max_stream_count;
+        let max_stream_count = CubeClRuntimeConfig::get().streaming.max_stream_count;
 
         let scheduler = SchedulerMultiStream::new(
             utilities.logger.clone(),
@@ -140,6 +149,7 @@ impl CpuComputeServer {
             kernels: KernelLoader::new(CpuKernelCompiler::new(
                 PlironOptions {
                     f16_evaluation,
+                    opt_level,
                     ..Default::default()
                 },
                 #[cfg(compilation_cache)]

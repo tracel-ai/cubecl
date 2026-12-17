@@ -19,7 +19,10 @@ use cubecl_core::{
 use cubecl_llvm::PlironCompiler;
 use cubecl_server::{
     allocator::ContiguousMemoryLayoutPolicy,
-    config::{CubeClRuntimeConfig, RuntimeConfig, compilation::F16Evaluation},
+    config::{
+        CubeClRuntimeConfig, RuntimeConfig,
+        compilation::{F16Evaluation, OptimizationLevel},
+    },
     logging::ServerLogger,
     runtime::{DeviceDescription, DeviceKind, DeviceUtilization, Runtime, UtilizationUnavailable},
 };
@@ -199,10 +202,12 @@ impl DeviceService for CpuComputeServer {
         // resident. GPU-like floor when the topology cannot be read.
         let max_shared_memory_size = affinity::l1d_cache_size().unwrap_or(64 * 1024);
         let native_f16 = host_has_f16_arithmetic();
-        let f16_evaluation = CubeClRuntimeConfig::get()
+        let runtime_config = CubeClRuntimeConfig::get();
+        let f16_evaluation = runtime_config
             .compilation
             .f16_evaluation
             .unwrap_or_else(|| F16Evaluation::for_native_f16(native_f16));
+        let opt_level = runtime_config.compilation.opt_level;
         let vector_registers = host_vector_registers();
         let load_width = vector_registers.width;
         let topology = HardwareProperties {
@@ -276,13 +281,14 @@ impl DeviceService for CpuComputeServer {
         #[cfg(compilation_cache)]
         let store = cubecl_server::compiler::ArtifactStore::new(
             cubecl_server::compiler::ArtifactRoot::Cpu,
-            &fingerprint,
+            cache_namespace(&fingerprint, opt_level),
         );
 
         CpuComputeServer::new(
             mem_properties,
             options.memory_config,
             f16_evaluation,
+            opt_level,
             Arc::new(utilities),
             captures,
             #[cfg(compilation_cache)]
@@ -334,6 +340,13 @@ impl Runtime for CpuRuntime {
     }
 }
 
+/// The persistent cache namespace for CPU compiled objects. Non-default LLVM optimization levels
+/// get their own namespace so lower-optimization binaries never serve default `O3` runs.
+#[cfg(compilation_cache)]
+fn cache_namespace(fingerprint: &str, opt_level: OptimizationLevel) -> String {
+    opt_level.tag_namespace(fingerprint, '-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,6 +385,19 @@ mod tests {
         assert_eq!(
             description.name,
             CpuRuntime::client(&CpuDevice).properties().identity.name
+        );
+    }
+
+    #[cfg(compilation_cache)]
+    #[test]
+    fn cache_namespace_separates_opt_levels() {
+        assert_eq!(
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O3),
+            "cpu-x86_64"
+        );
+        assert_ne!(
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O3),
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O1),
         );
     }
 }

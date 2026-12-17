@@ -243,13 +243,11 @@ impl ArtifactCompiler for CudaArtifactCompiler {
         validate_cube_dim(&self.properties, &id.kernel)?;
         validate_units(&self.properties, &id.kernel)?;
 
+        let mut options = self.options.clone();
+        options.keep_ir |= logger.compilation_source_activated() || recording.keeps_source();
+
         let mut lowered = CompiledKernel::lower(kernel, recording, |definition| {
-            CompiledKernel::compile(
-                kernel,
-                definition,
-                &mut CudaCompiler::default(),
-                &self.options,
-            )
+            CompiledKernel::compile(kernel, definition, &mut CudaCompiler::default(), &options)
         })?;
 
         validate_shared_memory(
