@@ -2,7 +2,7 @@
 //!
 //! [`DeferredServer`] wraps an eager [`DeferredRunner`] so launches issued for work whose kernels
 //! are not loaded wait together across streams and compile in one parallel batch before launches
-//! run and parked reads or syncs are answered in arrival order.
+//! run and parked reads, syncs, or async checks are answered in arrival order.
 
 mod deferred_server;
 #[cfg(multi_threading)]
