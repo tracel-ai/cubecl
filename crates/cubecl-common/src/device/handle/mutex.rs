@@ -4,10 +4,10 @@ use crate::device::{
         CallError, DeviceHandleSpec, ServerUtilitiesHandle, ServiceCreationError, SpawnedCall,
     },
 };
+use crate::stream::StreamId;
+use crate::sync::{Arc, Mutex, RwLock};
 use alloc::boxed::Box;
 use core::any::{Any, TypeId};
-use cubecl_environment::stream::StreamId;
-use cubecl_environment::sync::{Arc, Mutex, RwLock};
 use hashbrown::HashMap;
 
 /// A handle to a specific device context (no-std version).

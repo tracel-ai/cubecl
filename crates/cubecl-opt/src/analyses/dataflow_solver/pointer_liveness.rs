@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::{cell::RefCell, fmt};
 
-use cubecl_environment::collections::HashMap;
+use cubecl_common::collections::HashMap;
 use cubecl_ir::{
     AddressSpace,
     interfaces::{

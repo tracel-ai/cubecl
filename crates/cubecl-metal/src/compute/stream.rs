@@ -2,11 +2,11 @@ use crate::compute::capture::RecordedDispatch;
 use crate::compute::driver::MetalBindings;
 use crate::compute::pipelines::MetalCompiledKernel;
 use crate::memory::MetalStorage;
+use cubecl_common::sync::Mutex;
 use cubecl_core::{
     MemoryConfiguration,
     server::{DeviceCaptures, IoError, LaunchError, ProfilingToken, ServerError},
 };
-use cubecl_environment::sync::Mutex;
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
     info_memory::{InfoMemory, SlotReuse},
@@ -355,7 +355,7 @@ impl MetalQueue {
                 "failed to allocate a {} B Metal buffer for the kernel's metadata",
                 info.len()
             ),
-            backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            backtrace: cubecl_common::backtrace::BackTrace::capture(),
         })
     }
 
@@ -576,7 +576,7 @@ impl MetalStream {
             .and_then(|_| self.queue().drain())
             .map_err(|err| IoError::Unknown {
                 description: err.to_string(),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
             })
     }
 }
@@ -662,7 +662,7 @@ impl MetalEvent {
         if !result {
             return Err(ServerError::Generic {
                 reason: "Metal event wait timed out".to_string(),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
             });
         }
         Ok(())
@@ -676,7 +676,7 @@ impl MetalEvent {
         match self.fault.lock().clone() {
             Some(reason) => Err(ServerError::Generic {
                 reason: format!("the Metal stream faulted at execution time: {reason}"),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
             }),
             None => Ok(()),
         }

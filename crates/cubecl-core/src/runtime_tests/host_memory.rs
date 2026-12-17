@@ -131,7 +131,7 @@ pub fn test_kernel_reads_imported_ranges(client: Client) {
 
 /// Lets go of the imports dropped on `client`'s stream.
 fn release(client: &Client) {
-    cubecl_environment::future::block_on(client.sync()).unwrap();
+    cubecl_common::future::block_on(client.sync()).unwrap();
     client.memory_cleanup().unwrap();
 }
 
@@ -252,7 +252,7 @@ pub fn test_cleanup_releases_imported_memory(client: Client) {
     let handle = client.import_host_memory(whole(&memory)).unwrap();
     copy_out(&client, handle);
 
-    cubecl_environment::future::block_on(client.sync()).unwrap();
+    cubecl_common::future::block_on(client.sync()).unwrap();
     client.memory_cleanup().unwrap();
     assert!(Arc::get_mut(&mut memory).is_some());
 }

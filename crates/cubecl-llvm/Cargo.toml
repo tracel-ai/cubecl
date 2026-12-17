@@ -35,10 +35,10 @@ nvptx = ["cubecl-core/nvidia"]
 
 
 [dependencies]
+cubecl-common = { workspace = true }
 cubecl-core = { workspace = true, features = [
     "std",
 ] }
-cubecl-environment = { workspace = true }
 cubecl-opt = { workspace = true, features = [
     "std",
 ] }

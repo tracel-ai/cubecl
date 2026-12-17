@@ -8,6 +8,7 @@ use crate::compute::{
     schedule::ScheduleTask,
     threadpool::{Threadpool, completion_counter::LaunchProgress},
 };
+use cubecl_common::stream::StreamId;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::{
     MemoryConfiguration,
@@ -17,7 +18,6 @@ use cubecl_core::{
         ServerError,
     },
 };
-use cubecl_environment::stream::StreamId;
 use cubecl_server::memory_management::relocation::{
     RelocationReason, StreamRelocationState, StreamRelocator, StreamsSubmitted,
 };

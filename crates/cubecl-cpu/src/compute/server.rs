@@ -11,6 +11,9 @@ use crate::compute::{
     kernel_compiler::{BufferAlignment, CpuKernelCompiler},
     schedule::{BindingsResource, CpuTaskEnqueuer, ScheduleTask},
 };
+use cubecl_common::backtrace::BackTrace;
+use cubecl_common::future::DynFut;
+use cubecl_common::stream::StreamId;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
 use cubecl_core::server::{DeviceCaptures, ServerStorage};
 use cubecl_core::{
@@ -22,9 +25,6 @@ use cubecl_core::{
     },
     zspace::{Shape, Strides, strides},
 };
-use cubecl_environment::backtrace::BackTrace;
-use cubecl_environment::future::DynFut;
-use cubecl_environment::stream::StreamId;
 use cubecl_server::{
     config::{CubeClRuntimeConfig, RuntimeConfig, compilation::F16Evaluation},
     execution::LaunchMode,

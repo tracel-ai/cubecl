@@ -3,8 +3,8 @@
 
 use std::sync::Arc;
 
+use cubecl_common::backtrace::BackTrace;
 use cubecl_core::server::{KernelArguments, KernelResource, LaunchError};
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::{PlironCompiler, PlironOptions};
 #[cfg(compilation_cache)]
 use cubecl_server::compiler::ArtifactStore;

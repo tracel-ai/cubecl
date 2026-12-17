@@ -14,6 +14,8 @@ use crate::{
     compute::stream::MetalEventStreamSyncer,
     memory::MetalStorage,
 };
+use cubecl_common::future::{self, DynFut};
+use cubecl_common::stream::StreamId;
 use cubecl_common::{
     bytes::Bytes,
     profile::{Duration, Instant, ProfileDuration, ProfileTicks},
@@ -28,8 +30,6 @@ use cubecl_core::{
         ServerUtilities,
     },
 };
-use cubecl_environment::future::{self, DynFut};
-use cubecl_environment::stream::StreamId;
 use cubecl_server::command::{CommandIssuer, DeviceStream, PeerLaunch, Refused};
 use cubecl_server::compiler::{ArtifactId, KernelLoader};
 use cubecl_server::deferral::{DeferredRunner, DeferredServer};
@@ -264,7 +264,7 @@ impl Server for MetalComputeServer {
     ) -> Result<Vec<Bytes>, ServerError> {
         // Unnecessary: shared storage gives direct CPU access to GPU buffers.
         Err(IoError::UnsupportedIoOperation {
-            backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            backtrace: cubecl_common::backtrace::BackTrace::capture(),
         }
         .into())
     }

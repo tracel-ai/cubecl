@@ -12,8 +12,8 @@ use core::{
     fmt::{Debug, Display},
     sync::atomic::Ordering,
 };
+use cubecl_common::collections::HashMap;
 use cubecl_common::format::type_name_sanitized;
-use cubecl_environment::collections::HashMap;
 use derive_more::{Eq, PartialEq};
 use derive_new::new;
 use pliron::{
