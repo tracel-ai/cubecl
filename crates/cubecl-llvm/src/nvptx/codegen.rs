@@ -481,7 +481,9 @@ entry:
         else {
             unreachable!("the NVPTX target produces a PTX module");
         };
-        assert!(module.ir.is_none());
+        // A dump directory set for the run renders the IR for the dump.
+        let dumped = cubecl_core::codegen::KernelDump::new(&module.entrypoint).is_enabled();
+        assert_eq!(module.ir.is_some(), dumped);
         assert!(!module.ptx.is_empty());
     }
 

@@ -122,7 +122,8 @@ impl LlvmModule {
     /// - `module` was created in `ctx`.
     ///
     /// # Errors
-    /// The message LLVM's parser gives when the empty-module fallback parses invalid IR.
+    /// The message of LLVM's verifier when the adopted module is not valid, or of LLVM's parser
+    /// when the empty-module fallback parses invalid IR.
     ///
     /// # Panics
     /// When `module` does not belong to `ctx`.
@@ -153,13 +154,16 @@ impl LlvmModule {
             module_ctx, expected_ctx,
             "LLVM module should belong to the provided LLVM context"
         );
-        Ok(Self {
+        let adopted = Self {
             module: module_ref,
             _owner: ModuleOwner::Pliron {
                 _module: module,
                 _ctx: ctx,
             },
-        })
+        };
+        // Parsing printed IR used to reject an invalid module; the verifier keeps that check.
+        adopted.verify()?;
+        Ok(adopted)
     }
 
     /// The raw LLVM module handle owned by `self`.
@@ -198,7 +202,6 @@ impl LlvmModule {
 
     /// # Errors
     /// The message of LLVM's verifier, when the module is not valid.
-    #[cfg(any(test, debug_assertions))]
     pub fn verify(&self) -> Result<(), String> {
         use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
 
@@ -726,7 +729,21 @@ entry:
         let pliron_mod = pliron_llvm::llvm_sys::core::LLVMModule::new("empty", &ctx);
 
         let adopted = LlvmModule::from_pliron(ctx, pliron_mod).unwrap();
+        assert!(matches!(adopted._owner, ModuleOwner::Raw { .. }));
         adopted.verify().unwrap();
+    }
+
+    #[test]
+    fn from_pliron_rejects_an_invalid_module() {
+        // A block without a terminator parses but does not verify.
+        let ctx = pliron_llvm::llvm_sys::core::LLVMContext::default();
+        let pliron_mod = pliron_llvm::llvm_sys::core::LLVMModule::new("invalid", &ctx);
+        let void = pliron_llvm::llvm_sys::core::llvm_void_type_in_context(&ctx);
+        let fn_ty = pliron_llvm::llvm_sys::core::llvm_function_type(void, &[], false);
+        let func = pliron_llvm::llvm_sys::core::llvm_add_function(&pliron_mod, "k", fn_ty);
+        pliron_llvm::llvm_sys::core::llvm_append_basic_block_in_context(&ctx, func, "entry");
+
+        assert!(LlvmModule::from_pliron(ctx, pliron_mod).is_err());
     }
 
     #[test]

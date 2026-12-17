@@ -138,10 +138,9 @@ impl CompilationTarget for HipModules {
 /// while measuring nothing. Non-default LLVM optimization levels get their own
 /// namespace so lower-optimization binaries never serve default `O3` runs.
 fn cache_namespace(fingerprint: &str, backend: HipBackend, opt_level: OptimizationLevel) -> String {
-    match (backend, opt_level.non_default_tag()) {
-        (HipBackend::Cpp, _) => format!("{fingerprint}-cpp"),
-        (HipBackend::Llvm, None) => format!("{fingerprint}-llvm"),
-        (HipBackend::Llvm, Some(tag)) => format!("{fingerprint}-llvm-{tag}"),
+    match backend {
+        HipBackend::Cpp => format!("{fingerprint}-cpp"),
+        HipBackend::Llvm => opt_level.tag_namespace(&format!("{fingerprint}-llvm"), '-'),
     }
 }
 

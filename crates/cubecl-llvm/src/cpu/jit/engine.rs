@@ -216,7 +216,6 @@ impl PlironEngine {
     /// # Assumptions
     ///
     /// - The linked LLVM build supports the host's native target.
-    /// - `entrypoint` in `bytes` matches the CPU kernel ABI.
     ///
     /// # Guarantees
     ///
@@ -231,7 +230,13 @@ impl PlironEngine {
     ///
     /// Panics if the native LLVM target fails to initialize, violating the native target
     /// assumption.
-    pub fn from_object(
+    ///
+    /// # Safety
+    ///
+    /// `entrypoint` in `bytes` is a function with the CPU kernel ABI, as
+    /// [`compile_with_debug_info`](Self::compile_with_debug_info) emits it for `requirements`
+    /// and `io`: running the engine calls it as one.
+    pub unsafe fn from_object(
         bytes: &[u8],
         entrypoint: &str,
         requirements: KernelRequirements,

@@ -147,10 +147,7 @@ fn cache_namespace(
         (CudaBackend::Llvm, None) => format!("{fingerprint}-llvm"),
         (CudaBackend::Llvm, Some(ptx_version)) => format!("{fingerprint}-llvm-{ptx_version}"),
     };
-    match opt_level.non_default_tag() {
-        Some(tag) => format!("{base}-{tag}"),
-        None => base,
-    }
+    opt_level.tag_namespace(&base, '-')
 }
 
 /// Loads the module of the machine code `cubin`. A driver older than the one that assembled it

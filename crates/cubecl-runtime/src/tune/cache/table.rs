@@ -91,8 +91,9 @@ pub struct TuneTableName<'a> {
     /// [to a race's warmups alone](crate::config::compilation::CompilationConfig::refuse_register_spills_in_races)
     /// does not key it.
     pub refuses_register_spills: bool,
-    /// The LLVM JIT optimization level the kernels were compiled at. Non-default levels get their
-    /// own table so tunes measured at lower optimization never serve default `O3` runs.
+    /// The configured LLVM optimization level. A level other than the default gets a table of its
+    /// own whatever the runtime, so tunes measured at lower optimization never serve default `O3`
+    /// runs.
     pub opt_level: OptimizationLevel,
 }
 
@@ -120,17 +121,18 @@ impl TuneTableName<'_> {
         } else {
             ""
         };
-        let (sep, tag) = match opt_level.non_default_tag() {
-            Some(tag) => ("@", tag),
-            None => ("", ""),
-        };
-        TABLE_LAYOUT_VERSION.namespace(&alloc::format!("{hardware}/{tuner}{policy}{sep}{tag}"))
+        let tuner = opt_level.tag_namespace(&alloc::format!("{tuner}{policy}"), TAG_SEPARATOR);
+        TABLE_LAYOUT_VERSION.namespace(&alloc::format!("{hardware}/{tuner}"))
     }
 }
 
 /// What a table's tuner segment ends with when its answers were measured with spills refused.
 #[cfg(persistence)]
 const NO_SPILLS_SUFFIX: &str = "@no-spills";
+
+/// What separates a table's tuner from the optimization level its answers were measured at.
+#[cfg(persistence)]
+const TAG_SEPARATOR: char = '@';
 
 #[cfg(all(test, persistence))]
 mod tests {

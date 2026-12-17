@@ -142,15 +142,20 @@ fn record_level(value: &str) -> Option<RecordLevel> {
     }
 }
 
-/// The LLVM JIT optimization level `CUBECL_JIT_OPT_LEVEL` names, by name or by number.
+/// The LLVM JIT optimization level `CUBECL_JIT_OPT_LEVEL` names, by name or by number, in any
+/// case. A value naming no level is logged and leaves the level as configured.
 fn optimization_level(value: &str) -> Option<OptimizationLevel> {
-    match value {
-        "0" | "O0" | "o0" | "none" => Some(OptimizationLevel::O0),
-        "1" | "O1" | "o1" | "less" => Some(OptimizationLevel::O1),
-        "2" | "O2" | "o2" | "balanced" => Some(OptimizationLevel::O2),
-        "3" | "O3" | "o3" | "aggressive" => Some(OptimizationLevel::O3),
+    let level = match value.trim().to_ascii_lowercase().as_str() {
+        "0" | "o0" | "none" => Some(OptimizationLevel::O0),
+        "1" | "o1" | "fast" | "less" => Some(OptimizationLevel::O1),
+        "2" | "o2" | "balanced" => Some(OptimizationLevel::O2),
+        "3" | "o3" | "full" | "aggressive" => Some(OptimizationLevel::O3),
         _ => None,
+    };
+    if level.is_none() {
+        log::warn!("CUBECL_JIT_OPT_LEVEL={value} names no optimization level; it is ignored");
     }
+    level
 }
 
 /// `config` with what `CUBECL_DEBUG_LOG` set to `value` asks for: the debug log levels, written
@@ -337,6 +342,8 @@ mod tests {
         assert_eq!(optimization_level("o2"), Some(OptimizationLevel::O2));
         assert_eq!(optimization_level("none"), Some(OptimizationLevel::O0));
         assert_eq!(optimization_level("balanced"), Some(OptimizationLevel::O2));
+        assert_eq!(optimization_level("fast"), Some(OptimizationLevel::O1));
+        assert_eq!(optimization_level("full"), Some(OptimizationLevel::O3));
     }
 
     #[test]
@@ -348,12 +355,14 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_optimization_level_is_none() {
-        assert_eq!(optimization_level("O4"), None);
+    fn an_optimization_level_is_named_in_any_case() {
+        assert_eq!(optimization_level("FULL"), Some(OptimizationLevel::O3));
+        assert_eq!(optimization_level(" Fast "), Some(OptimizationLevel::O1));
     }
 
     #[test]
-    fn default_is_not_an_optimization_level_name() {
+    fn a_value_naming_no_optimization_level_is_none() {
+        assert_eq!(optimization_level("O4"), None);
         assert_eq!(optimization_level("default"), None);
     }
 

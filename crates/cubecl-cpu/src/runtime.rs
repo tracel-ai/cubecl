@@ -344,10 +344,7 @@ impl Runtime for CpuRuntime {
 /// get their own namespace so lower-optimization binaries never serve default `O3` runs.
 #[cfg(compilation_cache)]
 fn cache_namespace(fingerprint: &str, opt_level: OptimizationLevel) -> String {
-    match opt_level.non_default_tag() {
-        Some(tag) => format!("{fingerprint}-{tag}"),
-        None => fingerprint.to_string(),
-    }
+    opt_level.tag_namespace(fingerprint, '-')
 }
 
 #[cfg(test)]

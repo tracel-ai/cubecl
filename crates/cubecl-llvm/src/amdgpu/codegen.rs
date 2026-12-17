@@ -710,7 +710,9 @@ entry:
         else {
             unreachable!("the AMDGPU target produces a code object");
         };
-        assert!(module.ir.is_none());
+        // A dump directory set for the run renders the IR for the dump.
+        let dumped = cubecl_core::codegen::KernelDump::new(&module.entrypoint).is_enabled();
+        assert_eq!(module.ir.is_some(), dumped);
         assert_eq!(&module.code_object[..4], b"\x7fELF");
     }
 

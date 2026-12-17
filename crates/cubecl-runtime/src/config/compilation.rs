@@ -86,9 +86,12 @@ pub struct CompilationConfig {
     /// tunes apart: a winner that spills is measured like any other.
     #[serde(default = "refuse_register_spills_in_races_by_default")]
     pub refuse_register_spills_in_races: bool,
-    /// LLVM JIT optimization level (`O0` through `O3`). Non-default levels use separate persistent
-    /// compilation and autotune cache namespaces so lower-optimization builds never serve default
-    /// `O3` runs. Set by `CUBECL_JIT_OPT_LEVEL`.
+    /// How hard the LLVM backends (CPU, and the LLVM backends of CUDA and HIP) optimize kernels;
+    /// the C++ backends, wgpu and Metal compile as they always do. A level other than the default
+    /// keeps the compiled kernels, the autotune tables and the measured throughput peaks of the
+    /// process apart from those of the default level, whatever the runtime. Set by
+    /// `CUBECL_JIT_OPT_LEVEL`, which takes `0`–`3`, `O0`–`O3`, `none`, `fast` or `less`,
+    /// `balanced`, `full` or `aggressive`, in any case.
     #[serde(default)]
     pub opt_level: OptimizationLevel,
 }
@@ -193,41 +196,47 @@ impl core::fmt::Display for F16Evaluation {
 )]
 pub enum OptimizationLevel {
     /// No IR optimization (`default<O0>`, `LLVMCodeGenLevelNone`).
-    #[serde(rename = "O0")]
     O0,
     /// Fast optimization (`default<O1>`, `LLVMCodeGenLevelLess`).
-    #[serde(rename = "O1")]
     O1,
     /// Balanced optimization (`default<O2>`, `LLVMCodeGenLevelDefault`).
-    #[serde(rename = "O2")]
     O2,
     /// Full optimization (`default<O3>`, `LLVMCodeGenLevelAggressive`).
     #[default]
-    #[serde(rename = "O3")]
     O3,
 }
 
 impl OptimizationLevel {
-    /// Cache-namespace suffix tag for a non-default level, or `None` for the default
-    /// [`O3`](Self::O3).
-    pub fn non_default_tag(self) -> Option<&'static str> {
+    /// The level's name, as configuration files and cache namespaces write it.
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::O0 => Some("O0"),
-            Self::O1 => Some("O1"),
-            Self::O2 => Some("O2"),
-            Self::O3 => None,
+            Self::O0 => "O0",
+            Self::O1 => "O1",
+            Self::O2 => "O2",
+            Self::O3 => "O3",
+        }
+    }
+
+    /// The namespace of compiled kernels or of their measurements stored under `base`, kept
+    /// apart for each level that is not the default.
+    ///
+    /// # Guarantees
+    ///
+    /// - [`O3`](Self::O3) gives `base` unchanged, so caches written before levels were
+    ///   configurable stay readable.
+    /// - Any other level gives `base`, `separator` and [`as_str`](Self::as_str): two levels never
+    ///   share a namespace.
+    pub fn tag_namespace(self, base: &str, separator: char) -> alloc::string::String {
+        match self {
+            Self::O3 => base.into(),
+            level => alloc::format!("{base}{separator}{}", level.as_str()),
         }
     }
 }
 
 impl core::fmt::Display for OptimizationLevel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(match self {
-            Self::O0 => "O0",
-            Self::O1 => "O1",
-            Self::O2 => "O2",
-            Self::O3 => "O3",
-        })
+        f.write_str(self.as_str())
     }
 }
 
@@ -410,10 +419,14 @@ mod tests {
     }
 
     #[test]
-    fn non_default_tag_omits_o3_and_names_lower_levels() {
-        assert_eq!(OptimizationLevel::O0.non_default_tag(), Some("O0"));
-        assert_eq!(OptimizationLevel::O1.non_default_tag(), Some("O1"));
-        assert_eq!(OptimizationLevel::O2.non_default_tag(), Some("O2"));
-        assert_eq!(OptimizationLevel::O3.non_default_tag(), None);
+    fn the_default_level_keeps_its_namespace() {
+        assert_eq!(OptimizationLevel::O3.tag_namespace("base", '-'), "base");
+    }
+
+    #[test]
+    fn lower_levels_tag_their_namespace() {
+        assert_eq!(OptimizationLevel::O0.tag_namespace("base", '-'), "base-O0");
+        assert_eq!(OptimizationLevel::O1.tag_namespace("base", '@'), "base@O1");
+        assert_eq!(OptimizationLevel::O2.tag_namespace("base", '-'), "base-O2");
     }
 }
