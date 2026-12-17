@@ -1,6 +1,7 @@
 //! Allocating the tile an operand is staged into, and filling a stage from a procedural source.
 
 use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::algebra::gcd;
 use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
@@ -193,7 +194,7 @@ fn stage_values<S: Numeric>(
     let projection = operand.projection();
     let units = operand.units();
     let source_width = operand.vector_size();
-    let elem_bytes = stage_elem_bytes::<S>();
+    let elem = elem_type_of::<S>();
     let vector_size = comptime!(match width {
         Some(width) => padded_vector_size(source_width, width),
         None => unpadded_vector_size(
@@ -201,7 +202,7 @@ fn stage_values<S: Numeric>(
             operand.placement().below_level(level),
             source_width,
             &storage,
-            elem_bytes,
+            elem.size(),
             decodes,
         ),
     });
@@ -308,16 +309,13 @@ fn padded_vector_size(source_width: usize, width: usize) -> usize {
     width
 }
 
-/// The size in bytes of `S`.
-#[allow(clippy::extra_unused_type_parameters)] // Read by the expansion.
-#[cube]
-fn stage_elem_bytes<S: Numeric>() -> comptime_type!(usize) {
-    intrinsic!(|scope| S::elem_type(scope).size())
-}
-
 /// The line width of a stage over `space` at no width of its own, from `source_width`-wide
 /// source lines, laid in `storage`, holding `elem_bytes`-byte elements, its fill decoding where
 /// `decodes`.
+///
+/// # Assumptions
+///
+/// - When `decodes` is true, `space` has at least one dimension and `elem_bytes` is positive.
 fn unpadded_vector_size(
     space: &Space,
     below: &[Level],
@@ -341,6 +339,11 @@ fn unpadded_vector_size(
 /// The values one line of a decoded stage over `space` holds, its operand served `source_width`
 /// wide and cut by `below`, the levels under the stage: as wide as every region they cut whole
 /// along its innermost dimension, narrowed to a swizzle chunk where `storage` swizzles rows.
+///
+/// # Assumptions
+///
+/// - `space` has at least one dimension.
+/// - `elem_bytes` is positive.
 fn decoded_vector_size(
     space: &Space,
     below: &[Level],
@@ -354,37 +357,35 @@ fn decoded_vector_size(
         StageStorage::Tiled {
             chunks: RowChunks::Swizzled,
             ..
-        } => {
-            let chunk = (RowChunks::CHUNK_BYTES / elem_bytes).max(1);
-            gcd(leaf_run, chunk)
+        } => gcd(leaf_run, (RowChunks::CHUNK_BYTES / elem_bytes).max(1)),
+        StageStorage::Tiled { .. } | StageStorage::Strided { .. } | StageStorage::Lines { .. } => {
+            leaf_run
         }
-        StageStorage::Tiled { .. }
-        | StageStorage::Strided { .. }
-        | StageStorage::Lines { .. } => leaf_run,
     }
-}
-
-fn gcd(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::layout::row_arrangement::base::RowChunks;
+    use crate::layout::row_arrangement::stage_order::StageOrder;
     use crate::space::base::Space;
     use crate::space::dimension::Dimension;
-    use crate::stage::base::{FactorStage, StageStorage};
+    use crate::stage::base::{FactorStage, StageStorage, UnitRead};
     use crate::test_scope::test_scope;
     use crate::tile::base::Tile;
 
-    use super::StageElement;
+    use super::{StageElement, decoded_vector_size, unpadded_vector_size};
 
     const M: Dimension = Dimension(0);
     const K: Dimension = Dimension(1);
+
+    fn tiled_storage(chunks: RowChunks, order: StageOrder) -> StageStorage {
+        StageStorage::Tiled {
+            block: vec![(M, 16), (K, 16)],
+            chunks,
+            order,
+        }
+    }
 
     /// The facts the Lowering decides the order of a plain `[m, k]` `f32` operand's stage by,
     /// its caller stating `contracted` and the stage served `width` wide where stated.
@@ -424,5 +425,69 @@ mod tests {
     #[test]
     fn a_stage_at_a_width_of_its_own_is_not_copied_as_it_lies() {
         assert!(!factor_stage(Some(K), Some(4)).source.copied_as_it_lies());
+    }
+
+    #[test]
+    fn decoded_vector_size_caps_swizzled_stage_to_chunk_gcd() {
+        let swizzled = tiled_storage(RowChunks::Swizzled, StageOrder::AsSource);
+        let space_16 = Space::new(&[(M, 16), (K, 16)]);
+        let space_24 = Space::new(&[(M, 16), (K, 24)]);
+        assert_eq!(decoded_vector_size(&space_16, &[], 16, &swizzled, 2), 8);
+        assert_eq!(decoded_vector_size(&space_16, &[], 16, &swizzled, 4), 4);
+        assert_eq!(decoded_vector_size(&space_24, &[], 12, &swizzled, 2), 4);
+        assert_eq!(decoded_vector_size(&space_16, &[], 16, &swizzled, 1), 16);
+    }
+
+    #[test]
+    fn decoded_vector_size_clamps_swizzled_stage_when_element_exceeds_chunk() {
+        let swizzled = tiled_storage(RowChunks::Swizzled, StageOrder::AsSource);
+        let space = Space::new(&[(M, 16), (K, 16)]);
+        assert_eq!(
+            decoded_vector_size(&space, &[], 16, &swizzled, RowChunks::CHUNK_BYTES * 2),
+            1
+        );
+    }
+
+    #[test]
+    fn decoded_vector_size_leaves_non_swizzled_storages_uncapped() {
+        let space = Space::new(&[(M, 16), (K, 16)]);
+        for storage in [
+            tiled_storage(RowChunks::InOrder, StageOrder::AsSource),
+            tiled_storage(RowChunks::Padded, StageOrder::AsSource),
+            StageStorage::STRIDED,
+            StageStorage::Lines {
+                read: UnitRead::Shuffle,
+            },
+        ] {
+            assert_eq!(decoded_vector_size(&space, &[], 16, &storage, 2), 16);
+        }
+    }
+
+    #[test]
+    fn unpadded_vector_size_uses_decoded_width_when_decoding() {
+        let swizzled = tiled_storage(RowChunks::Swizzled, StageOrder::AsSource);
+        let space = Space::new(&[(M, 16), (K, 16)]);
+        assert_eq!(unpadded_vector_size(&space, &[], 16, &swizzled, 2, true), 8);
+    }
+
+    #[test]
+    fn unpadded_vector_size_uses_storage_order_width_when_not_decoding() {
+        let space = Space::new(&[(M, 16), (K, 16)]);
+        let swizzled = tiled_storage(RowChunks::Swizzled, StageOrder::AsSource);
+        let along_run = tiled_storage(
+            RowChunks::InOrder,
+            StageOrder::AlongRun {
+                dimension: M,
+                run: 4,
+            },
+        );
+        assert_eq!(
+            unpadded_vector_size(&space, &[], 16, &swizzled, 2, false),
+            16
+        );
+        assert_eq!(
+            unpadded_vector_size(&space, &[], 16, &along_run, 2, false),
+            1
+        );
     }
 }
