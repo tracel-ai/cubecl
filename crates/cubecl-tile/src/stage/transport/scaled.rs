@@ -361,7 +361,6 @@ impl ScaledDecode {
 
 /// Decode the `count` destination lines of `held` from its `first`-th on under `decode` into `out`,
 /// `held` being the load `landed` reads starting at `start`, and `out` the window it lands in.
-#[allow(clippy::too_many_arguments)]
 #[cube]
 fn write_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     decode: &ScaledDecode,
