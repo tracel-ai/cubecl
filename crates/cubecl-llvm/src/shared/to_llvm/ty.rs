@@ -130,7 +130,7 @@ pub fn cube_type_to_llvm(ctx: &Context, ty: TypeHandle) -> TypeHandle {
 pub fn type_alignment(ctx: &Context, ty: TypeHandle) -> u32 {
     let ty = ty.deref(ctx);
     let alignment = type_cast::<dyn AlignedType>(&*ty)
-        .expect("load/store value type must implement AlignedType")
+        .expect("load/store value type should implement AlignedType")
         .align(ctx) as u32;
     #[cfg(feature = "cpu")]
     if ctx.target() == LlvmTarget::Cpu {

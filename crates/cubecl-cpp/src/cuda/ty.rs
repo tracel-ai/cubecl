@@ -12,7 +12,7 @@ use cubecl_core::{
 };
 use pliron::derive::type_interface_impl;
 
-pub use crate::shared::ty::{
+use crate::shared::ty::{
     BFloat16x2Type, Float6E2M3x2Type, Float6E3M2x2Type, Float8E4M3x2Type, Float8E5M2x2Type,
     Float8E8M0x2Type, Float16x2Type,
 };

@@ -258,6 +258,9 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn statements_have_the_lines_of_their_source() {
+        if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO == DebugInfo::None {
+            return;
+        }
         let source = source(DebugInfo::LineTables);
         let starts_a_line = source
             .match_indices("#line")

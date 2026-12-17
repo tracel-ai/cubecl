@@ -70,30 +70,12 @@ impl Statement {
 
                 if let Some(mut init) = init {
                     if is_mut || !is_const {
-                        let name_str = name.to_string();
-                        init = match context.debug_capture {
-                            DebugCapture::None => quote! {{ #init }},
-                            DebugCapture::Always => {
-                                let var = quote![__cube_var];
-                                let name_var = name_debug_var(&name_str, &var);
-                                quote! {{
-                                    let #var #ty = #init;
-                                    #name_var
-                                    #var
-                                }}
-                            }
-                            DebugCapture::Profile => {
-                                let private = core_type("__private");
-                                match &ty {
-                                    Some(ty) => {
-                                        quote![#private::__cube_debug_local!(scope, #name_str, #init => #ty)]
-                                    }
-                                    None => {
-                                        quote![#private::__cube_debug_local!(scope, #name_str, #init)]
-                                    }
-                                }
-                            }
-                        };
+                        init = wrap_debug_local(
+                            &name.to_string(),
+                            ty.as_ref(),
+                            init,
+                            context.debug_capture,
+                        );
                     }
 
                     quote![let #mutable #name #ty = #init;]
@@ -134,6 +116,41 @@ impl Statement {
             }
             Statement::Verbatim { tokens } => tokens.clone(),
         }
+    }
+}
+
+fn wrap_debug_local(
+    name: &str,
+    ty: Option<&TokenStream>,
+    init: TokenStream,
+    capture: DebugCapture,
+) -> TokenStream {
+    match capture {
+        DebugCapture::None => quote! {{ #init }},
+        DebugCapture::Always => wrap_always_debug_local(name, ty, init),
+        DebugCapture::Profile => wrap_profile_debug_local(name, ty, init),
+    }
+}
+
+fn wrap_always_debug_local(name: &str, ty: Option<&TokenStream>, init: TokenStream) -> TokenStream {
+    let var = quote![__cube_var];
+    let name_var = name_debug_var(name, &var);
+    quote! {{
+        let #var #ty = #init;
+        #name_var
+        #var
+    }}
+}
+
+fn wrap_profile_debug_local(
+    name: &str,
+    ty: Option<&TokenStream>,
+    init: TokenStream,
+) -> TokenStream {
+    let private = core_type("__private");
+    match ty {
+        Some(ty) => quote![#private::__cube_debug_local!(scope, #name, #init => #ty)],
+        None => quote![#private::__cube_debug_local!(scope, #name, #init)],
     }
 }
 

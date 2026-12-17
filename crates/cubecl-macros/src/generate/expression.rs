@@ -1278,25 +1278,12 @@ fn debug_pos_call(context: &mut Context, span: Span) -> Option<TokenStream> {
     Some(call)
 }
 
-/// Wraps a debug statement according to `capture`: directly when always enabled, or behind the
-/// profile-gated macro otherwise.
-fn gate_debug_stmt(stmt: TokenStream, capture: DebugCapture) -> TokenStream {
-    match capture {
-        DebugCapture::Profile => {
-            let private = core_type("__private");
-            quote![#private::__cube_debug_stmt! { #stmt }]
-        }
-        DebugCapture::Always => stmt,
-        DebugCapture::None => TokenStream::new(),
-    }
-}
-
 /// Moves the debug position to the statement at `span`. Ops that no expression of the statement
 /// emits, for example the copy of a `let mut`, get this position.
 fn debug_position(context: &mut Context, span: Option<Span>) -> TokenStream {
     let capture = context.debug_capture;
     span.and_then(|span| debug_pos_call(context, span))
-        .map(|call| gate_debug_stmt(quote![#call;], capture))
+        .map(|call| capture.gate_stmt(quote![#call;]))
         .unwrap_or_default()
 }
 
@@ -1395,17 +1382,15 @@ fn then_position(
     position: Option<TokenStream>,
     capture: DebugCapture,
 ) -> TokenStream {
-    match position {
-        // A tuple keeps the temporaries of `arg` until the end of the statement.
-        Some(position) => match capture {
-            DebugCapture::Profile => {
-                let private = core_type("__private");
-                quote![#private::__cube_debug_then_pos!(#arg; #position)]
-            }
-            DebugCapture::Always => quote![(#arg, #position).0],
-            DebugCapture::None => arg,
-        },
-        None => arg,
+    let Some(position) = position else {
+        return arg;
+    };
+    let private = core_type("__private");
+    // A tuple keeps the temporaries of `arg` until the end of the statement.
+    match capture {
+        DebugCapture::Profile => quote![#private::__cube_debug_then_pos!(#arg; #position)],
+        DebugCapture::Always => quote![(#arg, #position).0],
+        DebugCapture::None => arg,
     }
 }
 
@@ -1428,13 +1413,12 @@ fn args_with_position(
     let Some(position) = position else {
         return quote![#scope, #(#tokens),*];
     };
-    if let Some(last) = args.iter().rposition(|arg| !is_closure(arg)) {
-        tokens[last] = then_position(core::mem::take(&mut tokens[last]), Some(position), capture);
-        quote![#scope, #(#tokens),*]
-    } else {
-        let pos_stmt = gate_debug_stmt(quote![#position;], capture);
-        quote![{ #pos_stmt #scope }, #(#tokens),*]
-    }
+    let Some(last) = args.iter().rposition(|arg| !is_closure(arg)) else {
+        let pos_stmt = capture.gate_stmt(quote![#position;]);
+        return quote![{ #pos_stmt #scope }, #(#tokens),*];
+    };
+    tokens[last] = then_position(core::mem::take(&mut tokens[last]), Some(position), capture);
+    quote![#scope, #(#tokens),*]
 }
 
 fn variant_name(pat: &Pat) -> Option<String> {

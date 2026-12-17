@@ -19,12 +19,11 @@ use pliron::{
 };
 
 use crate::{
-    cuda::{
-        packed_ops::packable,
-        ptx::InlinePtxOp,
-        ty::{BFloat16x2Type, Float16x2Type},
+    cuda::{packed_ops::packable, ptx::InlinePtxOp},
+    shared::{
+        lowering::LowerOpAfterUnroll,
+        ty::{BFloat16x2Type, Float16x2Type, TypedExtCPP},
     },
-    shared::{lowering::LowerOpAfterUnroll, ty::TypedExtCPP},
     target::Cuda,
 };
 

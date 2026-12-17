@@ -70,14 +70,18 @@ impl KernelArgs {
     }
 
     /// Whether and when the expansion records source locations and variable names.
+    ///
+    /// [`DebugCapture::Profile`] follows `cubecl-core`'s `DEBUG` profile flag, so plain `#[cube]`
+    /// helpers omit debug hooks when `cubecl-core` is built with `debug = false`, even when called
+    /// from a `#[cube(debug_symbols)]` kernel, unless `CUBECL_DEBUG=1` is set.
     pub fn debug_capture(&self) -> DebugCapture {
         if self.forces_full_debug_info() {
-            DebugCapture::Always
-        } else if self.no_debug_symbols.is_present() {
-            DebugCapture::None
-        } else {
-            DebugCapture::Profile
+            return DebugCapture::Always;
         }
+        if self.no_debug_symbols.is_present() {
+            return DebugCapture::None;
+        }
+        DebugCapture::Profile
     }
 
     /// Whether the kernel asks for full debug data, whatever the cargo profile.
@@ -756,5 +760,34 @@ mod tests {
         for _ in 0..16 {
             assert_eq!(expand(), first);
         }
+    }
+
+    #[test]
+    fn debug_symbols_forces_always_capture() {
+        let args: KernelArgs = from_tokens(quote![debug_symbols]).unwrap();
+        assert_eq!(args.debug_capture(), DebugCapture::Always);
+    }
+
+    #[test]
+    fn debug_symbols_takes_precedence_over_no_debug_symbols() {
+        let args: KernelArgs = from_tokens(quote![debug_symbols, no_debug_symbols]).unwrap();
+        assert_eq!(args.debug_capture(), DebugCapture::Always);
+    }
+
+    #[test]
+    fn no_debug_symbols_disables_debug_capture() {
+        let args: KernelArgs = from_tokens(quote![no_debug_symbols]).unwrap();
+        assert_eq!(args.debug_capture(), DebugCapture::None);
+    }
+
+    #[test]
+    fn plain_kernel_args_follow_profile_debug_capture() {
+        let args: KernelArgs = from_tokens(quote![]).unwrap();
+        let expected = if cfg!(debug_symbols) {
+            DebugCapture::Always
+        } else {
+            DebugCapture::Profile
+        };
+        assert_eq!(args.debug_capture(), expected);
     }
 }

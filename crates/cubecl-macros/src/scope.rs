@@ -4,10 +4,11 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use quote::format_ident;
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote};
 use syn::{Ident, Type, parse_quote};
 
-use crate::parse::signature::KernelParam;
+use crate::{parse::signature::KernelParam, paths::core_type};
 
 pub const KEYWORDS: [&str; 31] = [
     "ABSOLUTE_POS",
@@ -54,11 +55,16 @@ pub enum ClosureScope {
     NestedWithValue,
 }
 
+/// How a `#[cube]` expansion emits source locations and local variable debug names.
+///
+/// [`DebugCapture::Profile`] follows `cubecl-core`'s `DEBUG` profile flag, so plain `#[cube]`
+/// helpers omit debug hooks when `cubecl-core` is built with `debug = false`, even when called
+/// from a `#[cube(debug_symbols)]` kernel, unless `CUBECL_DEBUG=1` is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DebugCapture {
     /// Emit no debug hooks (`#[cube(no_debug_symbols)]`).
     None,
-    /// Emit debug hooks gated on the target profile's debug info (`#[cube]`).
+    /// Emit debug hooks gated on `cubecl-core`'s `DEBUG` profile flag (`#[cube]`).
     Profile,
     /// Emit debug hooks unconditionally, even in release builds (`#[cube(debug_symbols)]` or
     /// `CUBECL_DEBUG=1`).
@@ -68,6 +74,18 @@ pub enum DebugCapture {
 impl DebugCapture {
     pub fn is_enabled(self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    /// Wraps `stmt` according to the capture policy: omitted for [`Self::None`], gated behind
+    /// `cubecl-core`'s profile macro for [`Self::Profile`], and emitted verbatim for
+    /// [`Self::Always`].
+    pub fn gate_stmt(self, stmt: TokenStream) -> TokenStream {
+        let private = core_type("__private");
+        match self {
+            Self::Profile => quote![#private::__cube_debug_stmt! { #stmt }],
+            Self::Always => stmt,
+            Self::None => TokenStream::new(),
+        }
     }
 }
 
@@ -148,19 +166,9 @@ impl Context {
         };
         self.scopes
             .last_mut()
-            .expect("Scopes must at least have root scope")
+            .expect("scopes should at least have a root scope")
             .push(var.clone());
         var
-    }
-
-    fn push_scope(&mut self) {
-        self.level += 1;
-        self.scopes.push(ManagedScope::default());
-    }
-
-    fn pop_scope(&mut self) {
-        self.scopes.pop();
-        self.level -= 1;
     }
 
     pub fn in_scope<T>(
@@ -228,8 +236,20 @@ impl Context {
     pub fn extend(&mut self, vars: impl IntoIterator<Item = KernelParam>) {
         self.scopes
             .last_mut()
-            .expect("Scopes must at least have root scope")
+            .expect("scopes should at least have a root scope")
             .extend(vars.into_iter().map(Into::into))
+    }
+}
+
+impl Context {
+    fn push_scope(&mut self) {
+        self.level += 1;
+        self.scopes.push(ManagedScope::default());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+        self.level -= 1;
     }
 }
 
@@ -263,5 +283,40 @@ impl From<KernelParam> for ManagedVar {
             is_mut_owned: value.mutability.is_some(),
             level: 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DebugCapture;
+    use quote::quote;
+
+    #[test]
+    fn debug_capture_is_enabled_except_for_none() {
+        assert!(!DebugCapture::None.is_enabled());
+        assert!(DebugCapture::Profile.is_enabled());
+        assert!(DebugCapture::Always.is_enabled());
+    }
+
+    #[test]
+    fn gate_stmt_omits_statement_for_none() {
+        let gated = DebugCapture::None.gate_stmt(quote![foo();]);
+        assert!(gated.is_empty(), "{gated}");
+    }
+
+    #[test]
+    fn gate_stmt_wraps_statement_for_profile() {
+        let gated = DebugCapture::Profile.gate_stmt(quote![foo();]).to_string();
+        assert!(gated.contains("__cube_debug_stmt"), "{gated}");
+        assert!(gated.contains("foo () ;"), "{gated}");
+    }
+
+    #[test]
+    fn gate_stmt_keeps_statement_verbatim_for_always() {
+        let stmt = quote![foo();];
+        assert_eq!(
+            DebugCapture::Always.gate_stmt(stmt.clone()).to_string(),
+            stmt.to_string()
+        );
     }
 }

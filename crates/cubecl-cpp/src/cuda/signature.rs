@@ -16,7 +16,7 @@ use pliron::{
     value::Value,
 };
 
-pub(crate) use crate::shared::signature::ATTR_GRID_CONSTANT;
+use crate::shared::signature::ATTR_GRID_CONSTANT;
 use crate::{
     cuda::cuda_op,
     shared::{

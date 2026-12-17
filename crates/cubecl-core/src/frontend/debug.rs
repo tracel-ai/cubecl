@@ -163,9 +163,7 @@ macro_rules! __cube_debug_local {
 #[macro_export]
 #[doc(hidden)]
 macro_rules! __cube_debug_local {
-    ($scope:expr, $name:literal, $init:expr $(=> $($ty:tt)*)?) => {
-        $init
-    };
+    ($scope:expr, $name:literal, $init:expr $(=> $($ty:tt)*)?) => {{ $init }};
 }
 
 /// Prints a formatted message using the print debug layer in Vulkan, or `printf` in CUDA.
@@ -395,21 +393,29 @@ mod tests {
             .collect()
     }
 
+    fn assert_single_frame_lines(
+        locations: &[Location],
+        expected_name: &str,
+        expected_lines: [u32; 2],
+    ) {
+        let frames = locations.iter().filter_map(frame).collect::<Vec<_>>();
+        assert!(
+            frames.iter().any(|(_, line, _)| *line == expected_lines[1]),
+            "{frames:?}"
+        );
+        for (name, line, _) in frames {
+            assert_eq!(name, expected_name);
+            assert!(expected_lines.contains(&line), "{line}");
+        }
+    }
+
     #[cfg(cubecl_debug_info)]
     #[test]
     fn ops_get_the_line_of_their_expression() {
         let locations = locations(DebugInfo::LineTables, |scope, x| {
             double::expand(scope, x);
         });
-        let frames = locations.iter().filter_map(frame).collect::<Vec<_>>();
-        assert!(
-            frames.iter().any(|(_, line, _)| *line == DOUBLE_LINES[1]),
-            "{frames:?}"
-        );
-        for (name, line, _) in frames {
-            assert_eq!(name, "double");
-            assert!(DOUBLE_LINES.contains(&line), "{line}");
-        }
+        assert_single_frame_lines(&locations, "double", DOUBLE_LINES);
     }
 
     #[test]
@@ -417,17 +423,7 @@ mod tests {
         let locations = locations(DebugInfo::LineTables, |scope, x| {
             forced_double::expand(scope, x);
         });
-        let frames = locations.iter().filter_map(frame).collect::<Vec<_>>();
-        assert!(
-            frames
-                .iter()
-                .any(|(_, line, _)| *line == FORCED_DOUBLE_LINES[1]),
-            "{frames:?}"
-        );
-        for (name, line, _) in frames {
-            assert_eq!(name, "forced_double");
-            assert!(FORCED_DOUBLE_LINES.contains(&line), "{line}");
-        }
+        assert_single_frame_lines(&locations, "forced_double", FORCED_DOUBLE_LINES);
     }
 
     #[cfg(not(cubecl_debug_info))]
@@ -577,18 +573,30 @@ mod tests {
         }
     }
 
-    #[cube]
+    #[cube(debug_symbols)]
     fn add_one(x: u32) -> u32 {
         x + 1
     }
 
-    #[cube]
+    #[cube(debug_symbols)]
     fn sum_indices(n: u32) -> u32 {
         let mut acc = 0u32;
         for i in 0..n {
             acc += add_one(i);
         }
         acc
+    }
+
+    #[cube]
+    fn typed_local(x: u32) -> u32 {
+        let y: u32 = x + 1;
+        y
+    }
+
+    #[cube(debug_symbols)]
+    fn forced_typed_local(x: u32) -> u32 {
+        let y: u32 = x + 1;
+        y
     }
 
     /// The loop index is a block argument and has no defining op. Debug data names the parameter
@@ -598,6 +606,30 @@ mod tests {
         locations(DebugInfo::Full, |scope, x| {
             sum_indices::expand(scope, x);
         });
+    }
+
+    #[test]
+    fn typed_local_binding_names_value_under_debug_symbols() {
+        use cubecl_ir::{ident, pliron::common_traits::Named};
+
+        let settings =
+            KernelSettings::new(Dim3::new_single(), ExecutionMode::Checked, AddressType::U32)
+                .debug_info(DebugInfo::Full);
+        let scope = &Scope::root(settings);
+        let x = NativeExpand::<u32>::from_lit(scope, 2);
+
+        let profile_y = typed_local::expand(scope, x);
+        let expected_profile_name = cfg!(cubecl_debug_info).then(|| ident("y"));
+        assert_eq!(
+            profile_y.value(scope).given_name(scope.ctx()),
+            expected_profile_name,
+        );
+
+        let forced_y = forced_typed_local::expand(scope, x);
+        assert_eq!(
+            forced_y.value(scope).given_name(scope.ctx()),
+            Some(ident("y")),
+        );
     }
 
     #[test]

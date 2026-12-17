@@ -836,7 +836,9 @@ impl CudaComputeServer {
                     tensor_maps.push(tensor_map);
                 }
                 KernelResource::Peer(peer) => {
-                    let slot = peer_slots.next().expect("one slot per peer binding");
+                    let slot = peer_slots
+                        .next()
+                        .expect("each peer binding should have a slot");
                     resources.push(std::ptr::from_ref(slot) as *mut c_void);
                     peers.push(peer);
                 }

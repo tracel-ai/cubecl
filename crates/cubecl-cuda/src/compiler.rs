@@ -131,9 +131,7 @@ impl Compiler for CudaCompiler {
     ) -> Result<Self::Representation, CompilationError> {
         match self {
             #[cfg(feature = "cpp")]
-            CudaCompiler::Cpp(compiler) => Ok(CudaRepresentation::Cpp(
-                compiler.compile(kernel, &options.cpp)?,
-            )),
+            CudaCompiler::Cpp(compiler) => compile_cpp(compiler, kernel, options),
             CudaCompiler::Llvm(compiler) => {
                 let pliron_options = cubecl_llvm::PlironOptions {
                     sm_arch: options.arch,
@@ -168,4 +166,15 @@ impl Compiler for CudaCompiler {
             CudaCompiler::Llvm(compiler) => compiler.lang_tag(),
         }
     }
+}
+
+#[cfg(feature = "cpp")]
+fn compile_cpp(
+    compiler: &mut CppCompiler<Cuda>,
+    kernel: KernelDefinition,
+    options: &CudaCompilationOptions,
+) -> Result<CudaRepresentation, CompilationError> {
+    let mut cpp = options.cpp;
+    cpp.supports_features.info_by_value = options.info_by_value;
+    Ok(CudaRepresentation::Cpp(compiler.compile(kernel, &cpp)?))
 }

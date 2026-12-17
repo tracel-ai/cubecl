@@ -21,8 +21,10 @@ use cubecl_core::{
         ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
         MemoryDeviceProperties, MmaLanes, MmaProperties, OpaqueType, PciVendor, PhysicalDevice,
         TargetProperties, Type, VectorSize,
-        features::{AtomicUsage, CmmaAccumulatorCast, ComplexUsage, Plane, Tma, TypeUsage},
-        nvidia::SmArch,
+        features::{
+            AtomicUsage, CmmaAccumulatorCast, ComplexUsage, Features, Plane, Tma, TypeUsage, Types,
+        },
+        nvidia::{CudaToolkitVersion, SmArch},
     },
     server::ServerUtilities,
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
@@ -110,7 +112,7 @@ impl DeviceService for CudaComputeServer {
         let supported_cmma_combinations = arch.supported_cmma_combinations();
         let supported_mma_combinations = arch.supported_mma_combinations();
         let supported_scaled_mma_combinations =
-            arch.supported_scaled_mma_combinations(CUDA_VERSION);
+            arch.supported_scaled_mma_combinations(CudaToolkitVersion(CUDA_VERSION));
 
         let retained = Arc::new(
             RetainedContext::retain(device_ptr)
@@ -139,7 +141,6 @@ impl DeviceService for CudaComputeServer {
         #[cfg(feature = "cpp")]
         let mut comp_opts = CompilationOptions {
             supports_features: CppSupportedFeatures {
-                info_by_value: true,
                 fast_math: true,
                 dp4a: arch_version >= 61,
                 ..Default::default()
@@ -221,7 +222,10 @@ impl DeviceService for CudaComputeServer {
         let fingerprint = format!("ptx_sm{arch_version}");
 
         let mut device_props = DeviceProperties::new(
-            Default::default(),
+            Features {
+                types: Types::gpu_baseline(),
+                ..Default::default()
+            },
             mem_properties.clone(),
             hardware_props,
             TimingMethod::Device,
@@ -231,7 +235,6 @@ impl DeviceService for CudaComputeServer {
                 physical: Some(probe.physical),
             },
         );
-        device_props.register_supported_gpu_types();
         // SAFETY: as above, read-only queries of a valid device.
         device_props.features.host_memory_import = unsafe {
             use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};

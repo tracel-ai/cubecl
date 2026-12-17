@@ -19,7 +19,6 @@ use crate::{
         signature::KernelReturns,
     },
     paths::{core_type, frontend_type, prelude_type},
-    scope::DebugCapture,
     statement::Statement,
 };
 
@@ -118,17 +117,12 @@ impl KernelFn {
             let frame_stmt = quote_spanned! {self.span=>
                 let __cube_frame = #debug_source(scope, #name, #position);
             };
-            let private = core_type("__private");
-            let gate = |stmt: TokenStream| match self.context.debug_capture {
-                DebugCapture::Profile => quote![#private::__cube_debug_stmt! { #stmt }],
-                DebugCapture::Always => stmt,
-                DebugCapture::None => TokenStream::new(),
-            };
-            let debug_source = gate(frame_stmt);
+            let capture = self.context.debug_capture;
+            let debug_source = capture.gate_stmt(frame_stmt);
             let debug_params = sig
                 .runtime_params()
                 .map(|it| &it.name)
-                .map(|name| gate(name_debug_var(&name.to_string(), &quote![#name])))
+                .map(|name| capture.gate_stmt(name_debug_var(&name.to_string(), &quote![#name])))
                 .collect();
             (debug_source, debug_params)
         } else {

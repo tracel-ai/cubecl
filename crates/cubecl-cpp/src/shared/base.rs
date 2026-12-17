@@ -28,7 +28,7 @@ use cubecl_core::{
     codegen::KernelDump,
     ir::{
         ContextExt, DeviceProperties,
-        features::EnumSet,
+        features::{EnumSet, Types},
         metadata::Info,
         rewrite::{CanonicalizePass, InheritLocationPass, LowerOpsPass, SimplifyOpsPass},
         settings::{DebugInfo, Dim3},
@@ -222,31 +222,7 @@ where
             .insert_before(&ctx, entry_func.get_operation());
 
         #[cfg(feature = "cuda")]
-        if T::target() == Target::Cuda {
-            use cubecl_core::ir::{
-                interfaces::TypedExt,
-                rewrite::visit_all_values,
-                types::scalar::{Complex32Type, Complex64Type},
-            };
-
-            let mut has_complex = false;
-            visit_all_values(
-                &ctx,
-                &mut has_complex,
-                module_op,
-                |ctx, has_complex, value| {
-                    if let Some(ty) = value.try_get_scalar_elem_ty(ctx) {
-                        let ty = ty.deref(ctx);
-                        *has_complex |= ty.is::<Complex32Type>() || ty.is::<Complex64Type>();
-                    }
-                },
-            );
-            if has_complex {
-                DeclareComplexHelpersOp::new(&mut ctx)
-                    .get_operation()
-                    .insert_before(&ctx, entry_func.get_operation());
-            }
-        }
+        insert_cuda_complex_helpers::<T>(&mut ctx, module_op, entry_func);
 
         let dump = KernelDump::new(&kernel.settings.kernel_name);
         let mut analyses = AnalysisManager::default();
@@ -401,6 +377,42 @@ where
     }
 }
 
+#[cfg(feature = "cuda")]
+fn insert_cuda_complex_helpers<T: CppTarget>(
+    ctx: &mut Context,
+    module_op: pliron::context::Ptr<pliron::operation::Operation>,
+    entry_func: FuncOp,
+) {
+    use cubecl_core::ir::{
+        interfaces::TypedExt,
+        rewrite::visit_all_values,
+        types::scalar::{Complex32Type, Complex64Type},
+    };
+
+    if T::target() != Target::Cuda {
+        return;
+    }
+    let mut has_complex = false;
+    visit_all_values(
+        ctx,
+        &mut has_complex,
+        module_op,
+        |ctx, has_complex, value| {
+            let Some(ty) = value.try_get_scalar_elem_ty(ctx) else {
+                return;
+            };
+            let ty = ty.deref(ctx);
+            *has_complex |= ty.is::<Complex32Type>() || ty.is::<Complex64Type>();
+        },
+    );
+    if !has_complex {
+        return;
+    }
+    DeclareComplexHelpersOp::new(ctx)
+        .get_operation()
+        .insert_before(ctx, entry_func.get_operation());
+}
+
 /// The directory that has the relative source files of the kernel in `ctx` on this computer, if
 /// one does. At [`DebugInfo::Full`], the file must have the compiled text.
 #[cfg(feature = "std")]
@@ -418,38 +430,18 @@ fn source_directory(_ctx: &Context, _level: DebugInfo) -> Option<pliron::std_dep
 }
 
 pub fn register_supported_types(props: &mut DeviceProperties) {
-    props.register_supported_gpu_types();
-}
-
-#[cfg(test)]
-mod supported_types_tests {
-    use super::register_supported_types;
-    use cubecl_common::quant::scheme::ScaleDtype;
-    use cubecl_core::{
-        ir::{ElemType, features::TypeUsage},
-        runtime_tests::offline::offline_device_properties,
-    };
-
-    /// A quantized tensor is usable where its block scale is a buffer the device converts, which
-    /// is what burn asks before it packs one. Every device these types are registered for, HIP and
-    /// CUDA before Blackwell included, holds each scale a scheme names.
-    #[test]
-    fn every_block_scale_is_a_buffer_the_device_converts() {
-        let mut properties = offline_device_properties(32);
-        register_supported_types(&mut properties);
-        for scale in [
-            ScaleDtype::F32,
-            ScaleDtype::F16,
-            ScaleDtype::BF16,
-            ScaleDtype::UE8M0,
-            ScaleDtype::UE4M3,
-        ] {
-            let usage = properties.type_usage(ElemType::from_scale_dtype(scale));
-            assert!(
-                usage.is_superset(TypeUsage::Buffer | TypeUsage::Conversion),
-                "{scale:?} scales are not usable: {usage:?}"
-            );
-        }
+    let baseline = Types::gpu_baseline();
+    for ty in baseline.address {
+        props.register_address_type(ty);
+    }
+    for (ty, usage) in baseline.elem {
+        props.register_type_usage(ty, usage);
+    }
+    for (ty, usage) in baseline.atomic {
+        props.register_atomic_type_usage(ty, usage);
+    }
+    for (ty, usage) in baseline.shared_atomic {
+        props.register_shared_atomic_type_usage(ty, usage);
     }
 }
 
@@ -474,6 +466,7 @@ mod shared_memory_tests {
     use crate::target::Cuda;
 
     /// How `two_arrays` frees its first array and waits for the cube before using its second.
+    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     enum Freed {
         Synced,

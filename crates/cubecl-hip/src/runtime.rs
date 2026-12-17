@@ -19,7 +19,7 @@ use cubecl_core::{
         MemoryDeviceProperties, MmaProperties, PciVendor, PhysicalDevice, StridedRunRead,
         TargetProperties, VectorSize,
         amd::{AmdMatrixCore, AmdWmma, GfxArch},
-        features::Plane,
+        features::{Features, Plane, Types},
     },
     server::ServerUtilities,
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
@@ -173,7 +173,10 @@ impl DeviceService for HipComputeServer {
         let fingerprint = format!("hip-kernel_{}", probe.arch_name);
 
         let mut device_props = DeviceProperties::new(
-            Default::default(),
+            Features {
+                types: Types::gpu_baseline(),
+                ..Default::default()
+            },
             mem_properties.clone(),
             topology,
             TimingMethod::Device,
@@ -183,7 +186,6 @@ impl DeviceService for HipComputeServer {
                 physical: Some(probe.physical.clone()),
             },
         );
-        device_props.register_supported_gpu_types();
         // No currently supported AMD architecture (up to RDNA4 gfx120x and CDNA3 gfx94x) has
         // hardware `f32 -> bf16` (`v_cvt_pk_bf16_f32`); both LLVM and HIP C++ lower it in software.
         // Revisit once `gfx950` / `gfx1250` are added to `AMDArchitecture`.

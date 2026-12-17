@@ -53,8 +53,15 @@ pub struct CudaArtifactCompiler {
     context: DriverContext,
 }
 
+/// The compilation options and target architecture a [`CudaArtifactCompiler`] compiles for.
+#[derive(Debug, Clone, Copy)]
+pub struct CudaArtifactTarget<'a> {
+    pub options: &'a CudaCompilationOptions,
+    pub arch: SmArch,
+}
+
 impl CudaArtifactCompiler {
-    pub(crate) fn new(
+    pub fn new(
         properties: DeviceProperties,
         options: CudaCompilationOptions,
         arch: SmArch,
@@ -68,14 +75,84 @@ impl CudaArtifactCompiler {
         }
     }
 
-    /// The options kernels are compiled with.
-    pub(crate) fn options(&self) -> &CudaCompilationOptions {
-        &self.options
+    /// The compilation options and target architecture kernels are compiled for.
+    pub fn target(&self) -> CudaArtifactTarget<'_> {
+        CudaArtifactTarget {
+            options: &self.options,
+            arch: self.arch,
+        }
     }
 
-    /// The architecture kernels are compiled for.
-    pub(crate) fn arch(&self) -> SmArch {
-        self.arch
+    /// Assembles `ptx` into the machine code of this context's device, with the line table of
+    /// the PTX's `.loc` directives if `line_info` is set, and the assembler's verbose log.
+    ///
+    /// # Errors
+    ///
+    /// The driver call that failed, with the assembler's log when it wrote one: PTX the
+    /// assembler rejects, or a kernel past the device's limits.
+    pub fn assemble(&self, ptx: &[c_char], line_info: bool) -> Result<Assembled, CompilationError> {
+        let mut log = vec![0u8; ASSEMBLER_LOG_BYTES];
+        let mut info = vec![0u8; ASSEMBLER_LOG_BYTES];
+        let mut options = vec![
+            CUjit_option::CU_JIT_ERROR_LOG_BUFFER,
+            CUjit_option::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+            CUjit_option::CU_JIT_INFO_LOG_BUFFER,
+            CUjit_option::CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+            CUjit_option::CU_JIT_LOG_VERBOSE,
+        ];
+        // The driver reads a size or flag option's value as the number itself, not through a
+        // pointer.
+        let mut values = vec![
+            log.as_mut_ptr() as *mut c_void,
+            log.len() as *mut c_void,
+            info.as_mut_ptr() as *mut c_void,
+            info.len() as *mut c_void,
+            std::ptr::without_provenance_mut(1),
+        ];
+        if line_info {
+            options.push(CUjit_option::CU_JIT_GENERATE_LINE_INFO);
+            values.push(std::ptr::without_provenance_mut(1));
+        }
+
+        // SAFETY: the context is the device's, valid for the server's life, and any thread may
+        // make it current. `log`, `options` and `values` outlive the link state, which reads the
+        // options and writes the log and how much of it it filled.
+        let assembled = unsafe {
+            cudarc::driver::result::ctx::set_current(self.context.0)
+                .map_err(|err| driver_error("cuCtxSetCurrent", err))?;
+            let mut state = MaybeUninit::uninit();
+            sys::cuLinkCreate_v2(
+                options.len() as u32,
+                options.as_mut_ptr(),
+                values.as_mut_ptr(),
+                state.as_mut_ptr(),
+            )
+            .result()
+            .map_err(|err| driver_error("cuLinkCreate", err))?;
+            let state = state.assume_init();
+            let assembled = Self::link(state, ptx);
+            let _ = sys::cuLinkDestroy(state);
+            assembled
+        };
+
+        let cubin = assembled.map_err(|err| match CompilationError::from(err) {
+            CompilationError::Generic { reason, backtrace } => {
+                let log = CStr::from_bytes_until_nul(&log).map_or("", |log| {
+                    log.to_str().unwrap_or("the assembler's log is not UTF-8")
+                });
+                CompilationError::Generic {
+                    reason: format!("[Assembly Error] {reason}\n{log}"),
+                    backtrace,
+                }
+            }
+            poisoned => poisoned,
+        })?;
+        let log = CStr::from_bytes_until_nul(&info)
+            .map(|info| info.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        warn_on_unreported_spills(&log);
+
+        Ok(Assembled { cubin, log })
     }
 }
 
@@ -262,78 +339,6 @@ impl ArtifactCompiler for CudaArtifactCompiler {
 }
 
 impl CudaArtifactCompiler {
-    /// Assembles `ptx` into the machine code of this context's device, with the line table of
-    /// the PTX's `.loc` directives if `line_info` is set, and the assembler's verbose log.
-    ///
-    /// # Errors
-    ///
-    /// The driver call that failed, with the assembler's log when it wrote one: PTX the
-    /// assembler rejects, or a kernel past the device's limits.
-    pub fn assemble(&self, ptx: &[c_char], line_info: bool) -> Result<Assembled, CompilationError> {
-        let mut log = vec![0u8; ASSEMBLER_LOG_BYTES];
-        let mut info = vec![0u8; ASSEMBLER_LOG_BYTES];
-        let mut options = vec![
-            CUjit_option::CU_JIT_ERROR_LOG_BUFFER,
-            CUjit_option::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
-            CUjit_option::CU_JIT_INFO_LOG_BUFFER,
-            CUjit_option::CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
-            CUjit_option::CU_JIT_LOG_VERBOSE,
-        ];
-        // The driver reads a size or flag option's value as the number itself, not through a
-        // pointer.
-        let mut values = vec![
-            log.as_mut_ptr() as *mut c_void,
-            log.len() as *mut c_void,
-            info.as_mut_ptr() as *mut c_void,
-            info.len() as *mut c_void,
-            std::ptr::without_provenance_mut(1),
-        ];
-        if line_info {
-            options.push(CUjit_option::CU_JIT_GENERATE_LINE_INFO);
-            values.push(std::ptr::without_provenance_mut(1));
-        }
-
-        // SAFETY: the context is the device's, valid for the server's life, and any thread may
-        // make it current. `log`, `options` and `values` outlive the link state, which reads the
-        // options and writes the log and how much of it it filled.
-        let assembled = unsafe {
-            cudarc::driver::result::ctx::set_current(self.context.0)
-                .map_err(|err| driver_error("cuCtxSetCurrent", err))?;
-            let mut state = MaybeUninit::uninit();
-            sys::cuLinkCreate_v2(
-                options.len() as u32,
-                options.as_mut_ptr(),
-                values.as_mut_ptr(),
-                state.as_mut_ptr(),
-            )
-            .result()
-            .map_err(|err| driver_error("cuLinkCreate", err))?;
-            let state = state.assume_init();
-            let assembled = Self::link(state, ptx);
-            let _ = sys::cuLinkDestroy(state);
-            assembled
-        };
-
-        let cubin = assembled.map_err(|err| match CompilationError::from(err) {
-            CompilationError::Generic { reason, backtrace } => {
-                let log = CStr::from_bytes_until_nul(&log).map_or("", |log| {
-                    log.to_str().unwrap_or("the assembler's log is not UTF-8")
-                });
-                CompilationError::Generic {
-                    reason: format!("[Assembly Error] {reason}\n{log}"),
-                    backtrace,
-                }
-            }
-            poisoned => poisoned,
-        })?;
-        let log = CStr::from_bytes_until_nul(&info)
-            .map(|info| info.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        warn_on_unreported_spills(&log);
-
-        Ok(Assembled { cubin, log })
-    }
-
     /// Assembles `ptx` with the link `state`, and copies out the machine code it yields.
     ///
     /// # Safety

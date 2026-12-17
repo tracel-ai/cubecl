@@ -586,13 +586,14 @@ mod tests {
 
     #[test]
     fn any_other_loop_is_left_to_the_cost_model() {
-        for target in [
+        let targets: &[LlvmTarget] = &[
             LlvmTarget::Nvptx,
             #[cfg(feature = "amdgpu")]
             LlvmTarget::AmdGpu,
             #[cfg(feature = "cpu")]
             LlvmTarget::Cpu,
-        ] {
+        ];
+        for &target in targets {
             assert_eq!(LoopShape::Other.hint(target), None, "{target:?}");
         }
     }
