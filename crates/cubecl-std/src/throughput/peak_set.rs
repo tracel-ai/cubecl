@@ -12,7 +12,7 @@ use crate::throughput::{Arithmetic, cache_read, memory_probe};
 /// The windows re-reads are measured at below the last-level cache, one a level of cache: each
 /// serves every working set from itself up to the next, the smallest also every working set
 /// below it.
-const CACHE_LEVELS_BYTES: [u64; 3] = [1 << 20, 4 << 20, 16 << 20];
+const CACHE_LEVELS_BYTES: [u64; 5] = [32 << 10, 128 << 10, 1 << 20, 4 << 20, 16 << 20];
 
 /// The tile a matrix instruction's rate is measured at where the device has it: a rate in
 /// operations a second is the instruction unit's, whichever tile issues it.
@@ -348,6 +348,7 @@ mod tests {
     const U8: ElemType = ElemType::UInt(UIntKind::U8);
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
+    const KIB: u64 = 1 << 10;
 
     fn tile(m: usize, n: usize, k: usize) -> CmmaDims {
         CmmaDims { m, n, k }
@@ -492,7 +493,7 @@ mod tests {
         });
         let expected: Vec<ThroughputKey> = memory
             .into_iter()
-            .chain([MIB, 4 * MIB, 16 * MIB, 32 * MIB].map(cache_key))
+            .chain([32 * KIB, 128 * KIB, MIB, 4 * MIB, 16 * MIB, 32 * MIB].map(cache_key))
             .chain(
                 [ThroughputMode::SharedRead, ThroughputMode::Launch]
                     .map(|mode| ThroughputKey { mode }),
@@ -613,7 +614,19 @@ mod tests {
 
     #[test]
     fn a_window_below_every_level_reads_the_smallest() {
-        assert_eq!(rdna_set().measured_key(cache_key(1024)), cache_key(MIB));
+        assert_eq!(
+            rdna_set().measured_key(cache_key(1024)),
+            cache_key(32 * KIB)
+        );
+    }
+
+    #[test]
+    fn a_small_working_set_reads_an_l1_cache_level() {
+        let set = rdna_set();
+        assert_eq!(set.measured_key(cache_key(10 * KIB)), cache_key(32 * KIB));
+        assert_eq!(set.measured_key(cache_key(40 * KIB)), cache_key(32 * KIB));
+        assert_eq!(set.measured_key(cache_key(128 * KIB)), cache_key(128 * KIB));
+        assert_eq!(set.measured_key(cache_key(256 * KIB)), cache_key(128 * KIB));
     }
 
     #[test]
