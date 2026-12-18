@@ -1057,7 +1057,7 @@ mod tests {
         let partitioning = Partitioning::new(space.clone(), levels);
         let grid = Grid::Stated {
             cube_count: partitioning.cube_count(),
-            cube_dim: CubeDim::new_1d(32),
+            cube_dim: CubeDim::new_1d(1),
         };
         let launcher = Launcher::new(&client, partitioning, &space, grid).unwrap();
         let make_tensor = |dims: &[Dimension], shape: [usize; 2]| {
@@ -1080,7 +1080,7 @@ mod tests {
             cuda_f16_mma_properties(),
             cuda_mma_target(),
             launcher.cube_count(),
-            launcher.cube_dim(),
+            CubeDim::new_1d(32),
             a,
             b0,
             b1,

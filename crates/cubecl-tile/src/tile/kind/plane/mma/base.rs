@@ -1907,7 +1907,7 @@ mod tests {
         let partitioning = Partitioning::new(space.clone(), levels);
         let grid = Grid::Stated {
             cube_count: partitioning.cube_count(),
-            cube_dim: CubeDim::new_1d(32),
+            cube_dim: CubeDim::new_1d(1),
         };
         let launcher = Launcher::new(&client, partitioning, &space, grid).unwrap();
         let handle = client.empty(8 * 2 * 16 * core::mem::size_of::<f16>());
@@ -1924,7 +1924,7 @@ mod tests {
             cuda_e4m3_properties(),
             cuda_mma_target(),
             launcher.cube_count(),
-            launcher.cube_dim(),
+            CubeDim::new_1d(32),
             input,
             launcher.partitioning_arg(),
             e4m3::elem_type_native(),
