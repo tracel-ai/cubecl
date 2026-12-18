@@ -104,6 +104,11 @@ impl DeviceService for MetalComputeServer {
         );
 
         cubecl_cpp::metal::register_metal_features(&mut device_props);
+        // MSL 3.2 `coherent(device)` and `atomic_thread_fence(..., thread_scope_device)` are
+        // Apple Silicon (Apple7+) features requiring macOS 15 / iOS 18 or later.
+        device_props.features.device_memory_scope = metal_device
+            .supportsFamily(MTLGPUFamily::Apple7)
+            && objc2::available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0);
         device_props.features.host_memory_import = true;
 
         let logger = std::sync::Arc::new(cubecl_server::logging::ServerLogger::default());

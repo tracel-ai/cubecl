@@ -15,7 +15,9 @@ use crate::{
 /// MSL passthrough compile the same source, so they register the same table.
 pub fn register_metal_features(props: &mut DeviceProperties) {
     props.features.alignment = true;
-    // MSL's `threadgroup_barrier(mem_flags::mem_device)` orders device memory at device scope.
+    // MSL 3.2 `coherent(device)` buffers paired with `atomic_thread_fence(..., thread_scope_device)`
+    // provide device-scope memory visibility on Apple Silicon (Apple7+). Runtimes gate this flag
+    // on hardware and compiler support.
     props.features.device_memory_scope = true;
     props.features.plane.insert(Plane::Ops);
     props.features.plane.insert(Plane::Sync);

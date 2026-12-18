@@ -326,7 +326,7 @@ pub fn ptr_constness(ctx: &Context, addr_space: AddressSpace) -> &'static str {
     }
 }
 
-fn find_global_constness(ctx: &Context, idx: usize) -> bool {
+pub fn find_global_io(ctx: &Context, idx: usize) -> BufferIOAttr {
     let func = ctx.aux_ty::<GlobalState>().entry_func;
     let num_args = func.get_entry_block(ctx).deref(ctx).get_num_arguments();
     let arg_pos = (0..num_args)
@@ -334,7 +334,11 @@ fn find_global_constness(ctx: &Context, idx: usize) -> bool {
         .find(|(_, binding): &(_, Ref<'_, BufferBindingAttr>)| binding.buffer_pos == idx)
         .expect("Should exist");
     let io = func.get_arg_attr::<BufferIOAttr>(ctx, arg_pos.0, &ATTR_BUFFER_IO);
-    !io.expect("Should have IO attribute").is_writable()
+    *io.expect("Should have IO attribute")
+}
+
+fn find_global_constness(ctx: &Context, idx: usize) -> bool {
+    !find_global_io(ctx, idx).is_writable()
 }
 
 #[pliron_type(

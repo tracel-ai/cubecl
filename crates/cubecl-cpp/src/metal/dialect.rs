@@ -53,14 +53,11 @@ metal_op!(SyncOp, |op, ctx| {
         // or threadgroup scope around it did not change that.
         SyncScope::Plane => "simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n",
         SyncScope::Cube => "threadgroup_barrier(mem_flags::mem_threadgroup);\n",
-        // Three instructions, each measured on an M2 to be doing something. The barrier is the
-        // cube's half, and on its own it leaves one threadgroup's writes unseen by the next. The
-        // fence at `thread_scope_device` is the device half, and *which side of the barrier it
-        // sits on* decides what it covers: with the fence only after, a store made by one unit
-        // before the barrier still reached no other threadgroup, and the same kernel with one
-        // more `threadgroup_barrier` in front of it did. So the release is stated before the
-        // cube meets and the acquire after, and the barrier between them is what makes both the
-        // whole cube's. `atomic_thread_fence` is MSL 3.2, the version this backend compiles at.
+        // Three instructions paired with `coherent(device)` on read-write global buffers (see
+        // `metal::ty::detect_msl_device_coherence`). Per MSL 3.2 Section 4.8, plain `device`
+        // buffers have threadgroup coherence only; `coherent(device)` gives device coherence,
+        // while `atomic_thread_fence(..., thread_scope_device)` establishes the release/acquire
+        // ordering around the threadgroup barrier. Both require MSL 3.2 on Apple Silicon.
         // No memory is shared with another device, so the system is the device.
         SyncScope::Device | SyncScope::System => {
             "atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n\
