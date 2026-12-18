@@ -500,14 +500,23 @@ mod tests {
     #[cube(launch)]
     fn shared_memory_copy(output: &mut [u32]) {
         let unit = UNIT_POS as usize;
-        let mut shared = Shared::<[u32]>::new_slice(32usize);
+        let mut shared = Shared::<[u32]>::new_slice(48usize);
         shared[unit] = UNIT_POS;
         sync_cube();
-        output[unit] = shared[0];
+        let passed = shared[0];
+        // SAFETY: Every unit frees the array and passes the barrier before reusing it.
+        unsafe { shared.free() };
+        sync_cube();
+
+        let mut second = Shared::<[u32]>::new_slice(32usize);
+        let mut third = Shared::<[u32]>::new_slice(32usize);
+        second[unit] = passed;
+        third[unit] = UNIT_POS;
+        sync_cube();
+        output[unit] = second[0] + third[1];
     }
 
-    #[test]
-    fn ordinary_memory_access_does_not_request_variable_pointers() {
+    fn compile_shared_memory_copy(supports_explicit_smem: bool) -> crate::SpirvKernel {
         let mut properties = offline_device_properties(32);
         properties.register_address_type(AddressType::U32);
         properties.register_type_usage(ElemType::Index, TypeUsage::all());
@@ -525,16 +534,35 @@ mod tests {
         );
         let options = WgpuCompilationOptions {
             vulkan: cubecl_core::VulkanCompilationOptions {
+                supports_explicit_smem,
                 max_spirv_version: (1, 6),
                 max_vector_size: 4,
                 ..Default::default()
             },
             ..Default::default()
         };
-        let compiled = crate::SpirvCompiler
+        crate::SpirvCompiler
             .compile(kernel.define(), &options)
-            .unwrap();
-        let module = compiled.module.unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn explicit_workgroup_layout_counts_reused_bytes_once() {
+        // Two arrays are live together after the first array is freed.
+        let bytes = size_of::<u32>();
+        assert_eq!(
+            compile_shared_memory_copy(true).shared_size,
+            (32 + 32) * bytes
+        );
+        assert_eq!(
+            compile_shared_memory_copy(false).shared_size,
+            (48 + 32 + 32) * bytes
+        );
+    }
+
+    #[test]
+    fn ordinary_memory_access_does_not_request_variable_pointers() {
+        let module = compile_shared_memory_copy(false).module.unwrap();
         let has_capability = |capability| {
             module
                 .capabilities
