@@ -1,6 +1,11 @@
 //! [`PageTable`]: a page table as a kernel reads it, pinned at each window cut.
 
 use crate::algebra::constant::{Integer, IntegerExpand};
+use cubecl::ir::{
+    AddressSpace as IrAddressSpace,
+    prelude::Typed,
+    types::{PointerType, aggregate::SliceType},
+};
 use cubecl::prelude::*;
 
 use super::window::{PagedAxis, PagedWindow, Pin, Spans};
@@ -73,6 +78,43 @@ pub struct PageList {
     /// positions run along the innermost axis, which is addressed in lines; one elsewhere.
     #[cube(comptime)]
     unit: usize,
+    /// The logical paging dimensions and page size this table resolves.
+    #[cube(comptime)]
+    #[allow(dead_code)] // Read on `PageListExpand` by `PageTableExpand::shared_table_key`.
+    paging: Paging,
+    /// The global binding position of `entries` when it addresses a global buffer: two tables
+    /// sharing the same binding and `paging` read the same entries at every coordinate.
+    #[cube(comptime)]
+    #[allow(dead_code)] // Read on `PageListExpand` by `PageTableExpand::shared_table_key`.
+    table_binding: Option<usize>,
+}
+
+/// The global binding position `table` reads from, if its backing slice addresses a global buffer.
+#[cube]
+fn table_binding_id(table: &Tensor<u32>) -> comptime_type!(Option<usize>) {
+    intrinsic!(|scope| {
+        let ctx = scope.ctx();
+        let slice_ty = table.value(scope).get_type(ctx);
+        let base_ty = slice_ty.deref(ctx).downcast_ref::<SliceType>()?.base_ty;
+        match base_ty
+            .deref(ctx)
+            .downcast_ref::<PointerType>()?
+            .address_space
+        {
+            IrAddressSpace::Global(id) => Some(id),
+            IrAddressSpace::Shared | IrAddressSpace::Local => None,
+        }
+    })
+}
+
+impl PageTableExpand {
+    /// The global table binding and logical paging geometry identifying this table when two
+    /// operands may share a resolved [`PageEntry`].
+    pub(crate) fn shared_table_key(&self) -> Option<(usize, Paging)> {
+        self.list
+            .table_binding
+            .map(|binding| (binding, self.list.paging))
+    }
 }
 
 /// Positions one step of a page's position axis covers: a line's `width` where the axis is the
@@ -123,6 +165,7 @@ impl PageTable {
             sequence_stride,
             page_stride,
         );
+        let table_binding = table_binding_id(table);
         let list = PageList {
             entries: unsafe { table.as_slice().as_boxed_unchecked() },
             sequence_stride,
@@ -136,6 +179,8 @@ impl PageTable {
             sequence_axis,
             position_axis,
             unit,
+            paging,
+            table_binding,
         };
         let unpinned = PageTable {
             list,
@@ -326,10 +371,10 @@ impl PageTable {
         }
     }
 
-    /// The page `column` of sequence `sequence` lists: `entry`'s where it names that cell, else
-    /// the table's.
+    /// The page `column` of sequence `sequence` lists: `entry`'s (clamped to this pool) where it
+    /// names that cell, else the table's.
     fn page_from(&self, entry: &PageEntry, sequence: u32, column: u32) -> u32 {
-        let mut page = entry.page();
+        let mut page = entry.page().min_with(self.list.last_page);
         if sequence != entry.sequence() || column != entry.column() {
             page = self.list.lookup(sequence, column);
         }

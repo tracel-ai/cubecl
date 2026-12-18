@@ -276,20 +276,14 @@ impl MmaData {
     /// Whether this fragment loads out of `src`, its window, beside its neighbour along `along`
     /// in one `ldmatrix` ([`load_pair_window`](Self::load_pair_window)): a plain `B` one
     /// instruction deep, which the instruction loads by `ldmatrix`, holds two of the four
-    /// matrices one reads. An 8-bit `B` pairs only along its columns.
+    /// matrices one reads. A row-major 8-bit `B` pairs only along its columns.
     pub fn pairs_from<T: Numeric>(
         &self,
         src: &Tile,
         #[comptime] along: PairAxis,
     ) -> comptime_type!(bool) {
-        let MmaShape { n, k, .. } = comptime!(self.spec.shape);
         let io = comptime!(self.spec.io);
         let steps = lane_run_steps::<T>(comptime!(self.spec.shape));
-        let layout = comptime!(self.spec.layout);
-        let engine_16 = fragment_engine::<T>(src, MatrixIdent::B, (k, n));
-        let serves_8 = transposing_ldmatrix_b8_serves::<T>(src, (k, n), layout);
-        let serves =
-            comptime!(engine_16 == CopyEngine::LoadMatrix || (serves_8 && along == PairAxis::Cols));
         let rhs = match &self.fragment {
             MmaFragment::Rhs(_) => comptime!(true),
             MmaFragment::Lhs(_)
@@ -297,9 +291,12 @@ impl MmaData {
             | MmaFragment::LhsBlockScaled(..)
             | MmaFragment::RhsBlockScaled(..) => comptime!(false),
         };
-        comptime!(
-            rhs && steps == 1 && serves && io.load_method(MatrixIdent::B) == LoadMethod::LoadMatrix
-        )
+        if comptime!(!rhs || steps != 1 || io.load_method(MatrixIdent::B) != LoadMethod::LoadMatrix)
+        {
+            comptime!(false)
+        } else {
+            rhs_pairs_from::<T>(src, comptime!(self.spec), along)
+        }
     }
 
     /// This fragment and `second`, its neighbour along `along` in `src`, a window over both,
@@ -321,11 +318,12 @@ impl MmaData {
             self.rhs_registers_mut::<T>(),
             second.rhs_registers_mut::<T>(),
         );
+        let transposing_8 = comptime!(bytes == 1 && layout == MatrixLayout::RowMajor);
         comptime!(assert!(
-            bytes != 1 || along == PairAxis::Cols,
-            "MmaData::load_pair_window: 8-bit `B`s pair along their columns"
+            !transposing_8 || along == PairAxis::Cols,
+            "MmaData::load_pair_window: transposing 8-bit `B`s pair along their columns"
         ));
-        if bytes == 1 {
+        if transposing_8 {
             load_ldmatrix_b8_pair::<T, W, NR, T, T, T>(src, first, other, &def, (k, n), keys)
         } else {
             load_ldmatrix_pair::<T, W, NR, T, T, T>(
@@ -751,9 +749,25 @@ pub fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     #[comptime] window: FragmentWindow,
     #[comptime] io: MmaIo,
 ) {
-    let FragmentWindow { ident, edges, .. } = window;
+    let FragmentWindow {
+        ident,
+        layout,
+        edges,
+        ..
+    } = window;
+    // Only a `B` reads its rows in another order than they lie.
+    let keys = comptime!(match ident {
+        MatrixIdent::B => io.rhs_keys,
+        MatrixIdent::A | MatrixIdent::Accumulator => KeyOrder::AsLaid,
+    });
     // Any window `ldmatrix` does not read, or device that lacks it, takes the units' reads.
     let chosen = fragment_engine::<T>(src, ident, edges);
+    let plain_8 = plain_ldmatrix_b8_serves::<T, A, B, CD>(src, def, ident, edges, layout, keys);
+    let chosen = comptime!(if plain_8 {
+        CopyEngine::LoadMatrix
+    } else {
+        chosen
+    });
     let engine = comptime!(engine_under_io(chosen, io, ident));
     // A whole stage window whose rows step by one stride reads its cells at offsets the unit
     // finds once; any other window reads each cell through its view.
@@ -764,11 +778,6 @@ pub fn load_fragment<T: Numeric, N: Size, A: Numeric, B: Numeric, CD: Numeric>(
     let whole = comptime!(covered_edges(&src.placement().space, ident, edges) == edges);
     let stepped = src.rows_step_by_stride();
     let strided = comptime!(shared && !gathered && holds_served_values && whole && stepped);
-    // Only a `B` reads its rows in another order than they lie.
-    let keys = comptime!(match ident {
-        MatrixIdent::B => io.rhs_keys,
-        MatrixIdent::A | MatrixIdent::Accumulator => KeyOrder::AsLaid,
-    });
     let size!(W) = src.vector_size();
     match engine {
         CopyEngine::Units => {
@@ -821,7 +830,8 @@ fn fragment_engine<T: Numeric>(
     let gathered = src.gathered();
     let shared = src.is_shared();
     let element = src.stage_element();
-    let served = src.vector_size();
+    let load = src.vector_tile();
+    let (one_dim, served) = comptime!((load.extents().len() == 1, load.values()));
     let target = comptime::target_properties().comptime();
     // An element read at expansion, where the launch has registered it: inside `comptime!` it
     // would be the generic placeholder's.
@@ -838,7 +848,7 @@ fn fragment_engine<T: Numeric>(
         },
         line_bits: served * values.size_bits(),
         edge: if whole { None } else { Some(Boundary::Zero) },
-        lies_in_order: !gathered,
+        lies_in_order: !gathered && one_dim,
         tensor_map: None,
     });
     let destination = comptime!(MoveDestination {
@@ -880,6 +890,81 @@ pub fn fragment_move_engine(
     ))
 }
 
+/// Whether a single-step plain `B` fragment of `spec` pairs along `along` out of `src` through
+/// `ldmatrix`: 16-bit `B` and non-transposing 8-bit `ColMajor` `B` pair along either axis via
+/// `m8n8.b16`; transposing 8-bit `RowMajor` `B` pairs along its columns via `m16n16.trans.b8`.
+#[cube]
+fn rhs_pairs_from<T: Numeric>(
+    src: &Tile,
+    #[comptime] spec: MmaFragmentSpec,
+    #[comptime] along: PairAxis,
+) -> comptime_type!(bool) {
+    let MmaShape { m, n, k } = comptime!(spec.shape);
+    let layout = comptime!(spec.layout);
+    let keys = comptime!(spec.io.rhs_keys);
+    let def = MmaDefinition::<T, T, T>::new(m, n, k);
+    let engine_16 = fragment_engine::<T>(src, MatrixIdent::B, (k, n));
+    let plain_8 =
+        plain_ldmatrix_b8_serves::<T, T, T, T>(src, &def, MatrixIdent::B, (k, n), layout, keys);
+    let num_regs = def.vectors_per_lane(MatrixIdent::B);
+    let pair_fits = comptime!(2 * num_regs <= 4);
+    let trans_8 = transposing_ldmatrix_b8_serves::<T>(src, (k, n), layout);
+    comptime!(
+        engine_16 == CopyEngine::LoadMatrix
+            || (plain_8 && pair_fits)
+            || (trans_8 && along == PairAxis::Cols)
+    )
+}
+
+/// Whether non-transposing `ldmatrix` (`m8n8.b16`) reads an 8-bit `ident` fragment of `edges` out
+/// of `src`, a shared-memory window whose lines run along the fragment's register vectors
+/// (`layout == vector_layout`, in storage order): each 8×8 matrix of 16-bit cells is 8×16 bytes of
+/// 8-bit cells, placing four consecutive bytes in each lane's 32-bit register without transposing
+/// them.
+#[cube]
+fn plain_ldmatrix_b8_serves<T: Numeric, A: Numeric, B: Numeric, CD: Numeric>(
+    src: &Tile,
+    def: &MmaDefinition<A, B, CD>,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] edges: (usize, usize),
+    #[comptime] layout: MatrixLayout,
+    #[comptime] keys: KeyOrder,
+) -> comptime_type!(bool) {
+    let offered = offers_ldmatrix_form(LdMatrixForm::M8N8B16);
+    let gathered = src.gathered();
+    let shared = src.is_shared();
+    let element = src.stage_element();
+    let holds_served_values = comptime!(element.holds_values());
+    let load = src.vector_tile();
+    let (one_dim, served) = comptime!((load.extents().len() == 1, load.values()));
+    let elem_size = T::size().comptime();
+    let num_regs = def.vectors_per_lane(ident);
+    let vector_size = def.vector_size(ident);
+    let vector_layout = def.vector_layout(ident);
+    let whole = comptime!(covered_edges(&src.placement().space, ident, edges) == edges);
+    let row_aligned = comptime!(
+        layout != MatrixLayout::Undefined
+            && line_edge(edges.0, edges.1, layout == MatrixLayout::ColMajor)
+                .is_multiple_of(LDMATRIX_ROW_BYTES)
+    );
+    comptime!(
+        offered
+            && shared
+            && !gathered
+            && holds_served_values
+            && one_dim
+            && elem_size == 1
+            && ident != MatrixIdent::Accumulator
+            && layout == vector_layout
+            && keys == KeyOrder::AsLaid
+            && vector_size == 4
+            && LdMatrixForm::M8N8B16.admits_matrix_count(num_regs)
+            && LDMATRIX_ROW_BYTES.is_multiple_of(served)
+            && row_aligned
+            && whole
+    )
+}
+
 /// Whether the transposing 8-bit `ldmatrix` (`m16n16.trans.b8`) reads a `B` fragment of `edges`
 /// out of `src`, a window over its rows of `k` each holding its columns: a 32 by 8 fragment, one
 /// instruction of `m16n8k32` deep, of 16-byte rows of 8-bit values from shared memory, the window
@@ -897,7 +982,8 @@ fn transposing_ldmatrix_b8_serves<T: Numeric>(
     let shared = src.is_shared();
     let element = src.stage_element();
     let holds_served_values = comptime!(element.holds_values());
-    let served = src.vector_size();
+    let load = src.vector_tile();
+    let (one_dim, served) = comptime!((load.extents().len() == 1, load.values()));
     let elem_size = T::size().comptime();
     let whole = comptime!(covered_edges(&src.placement().space, MatrixIdent::B, edges) == edges);
     let (k, n) = comptime!(edges);
@@ -906,6 +992,7 @@ fn transposing_ldmatrix_b8_serves<T: Numeric>(
             && shared
             && !gathered
             && holds_served_values
+            && one_dim
             && elem_size == 1
             && layout == MatrixLayout::RowMajor
             && k == 32
@@ -1623,6 +1710,8 @@ impl MmaDataExpand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl::e4m3;
+    use half::f16;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
@@ -1681,5 +1770,307 @@ mod tests {
         assert_eq!(k_cells_along_lines(MatrixIdent::B, true, 8), 8);
         assert_eq!(k_cells_along_lines(MatrixIdent::A, true, 8), 0);
         assert_eq!(k_cells_along_lines(MatrixIdent::B, false, 8), 0);
+    }
+
+    fn cuda_e4m3_properties() -> std::sync::Arc<cubecl::ir::DeviceProperties> {
+        use cubecl::ir::{
+            DeviceIdentity, DeviceProperties, HardwareProperties, MemoryDeviceProperties,
+            features::{Features, MmaConfig},
+        };
+        let mut features = Features::default();
+        let e4m3_ty = e4m3::elem_type_native();
+        let f16_ty = f16::elem_type_native();
+        let f32_ty = f32::elem_type_native();
+        features.matmul.mma.insert(MmaConfig {
+            a_type: e4m3_ty,
+            b_type: e4m3_ty,
+            cd_type: f32_ty,
+            m: 16,
+            n: 8,
+            k: 32,
+        });
+        features.matmul.mma.insert(MmaConfig {
+            a_type: f16_ty,
+            b_type: f16_ty,
+            cd_type: f32_ty,
+            m: 16,
+            n: 8,
+            k: 16,
+        });
+        features.matmul.ldmatrix.insert(f16_ty);
+        features.matmul.ldmatrix_forms.insert(LdMatrixForm::M8N8B16);
+        std::sync::Arc::new(DeviceProperties::new(
+            features,
+            MemoryDeviceProperties::new(u64::MAX, 256),
+            HardwareProperties {
+                load_width: 128,
+                vector_register_count: None,
+                max_unit_register_count: None,
+                plane_size_min: 32,
+                plane_size_max: 32,
+                max_bindings: 32,
+                max_shared_memory_size: 65536,
+                max_cube_count: (u32::MAX, u16::MAX as u32, u16::MAX as u32),
+                max_units_per_cube: 1024,
+                max_cube_dim: (1024, 1024, 1024),
+                num_streaming_multiprocessors: None,
+                num_tensor_cores: None,
+                min_tensor_cores_dim: None,
+                num_cpu_cores: None,
+                num_cpu_physical_cores: None,
+                last_level_cache_size: None,
+                max_vector_size: VectorSize::MAX,
+                cube_mma_reserved_shared_memory: 0,
+            },
+            cubecl::profile::TimingMethod::Device,
+            DeviceIdentity {
+                name: "cuda-e4m3-stub".to_string(),
+                fingerprint: "cuda-e4m3-stub".to_string(),
+                physical: None,
+            },
+        ))
+    }
+
+    fn cuda_mma_target() -> std::sync::Arc<cubecl::ir::TargetProperties> {
+        use cubecl::ir::{MmaLanes, MmaProperties, TargetProperties};
+        std::sync::Arc::new(TargetProperties {
+            mma: MmaProperties {
+                lanes: MmaLanes::MmaSync,
+                ..MmaProperties::default()
+            },
+        })
+    }
+
+    #[cube(launch, create_dummy_kernel)]
+    fn check_two_dim_vector_tile_guards<E8: Numeric>(
+        input: &crate::TileTensor<'_>,
+        space: crate::Partitioning,
+        #[define(E8)] _e8: ElemType,
+    ) {
+        let tile = input.tile(&space);
+        let engine = fragment_engine::<f16>(&tile, MatrixIdent::B, (16usize, 8usize));
+        comptime!(assert_eq!(engine, CopyEngine::Units));
+        let trans_8 =
+            transposing_ldmatrix_b8_serves::<E8>(&tile, (32usize, 8usize), MatrixLayout::RowMajor);
+        comptime!(assert!(!trans_8));
+
+        let spec_manual = comptime!(MmaFragmentSpec {
+            shape: MmaShape { m: 16, n: 8, k: 16 },
+            layout: MatrixLayout::ColMajor,
+            io: MmaIo {
+                lhs_load_method: LoadMethod::LoadMatrix,
+                rhs_load_method: LoadMethod::Manual,
+                rhs_keys: KeyOrder::AsLaid,
+            },
+            operands: MmaOperands::Plain,
+        });
+        let spec_deep = comptime!(MmaFragmentSpec {
+            shape: MmaShape { m: 16, n: 8, k: 32 },
+            layout: MatrixLayout::ColMajor,
+            io: MmaIo::default(),
+            operands: MmaOperands::Plain,
+        });
+        let spec_ldm = comptime!(MmaFragmentSpec {
+            shape: MmaShape { m: 16, n: 8, k: 16 },
+            layout: MatrixLayout::ColMajor,
+            io: MmaIo::default(),
+            operands: MmaOperands::Plain,
+        });
+        let rhs_manual = MmaData::operand::<f16>(MatrixIdent::B, spec_manual);
+        let rhs_deep = MmaData::operand::<f16>(MatrixIdent::B, spec_deep);
+        let rhs_ldm = MmaData::operand::<f16>(MatrixIdent::B, spec_ldm);
+        let lhs = MmaData::operand::<f16>(MatrixIdent::A, spec_ldm);
+
+        let p1 = rhs_manual.pairs_from::<f16>(&tile, PairAxis::Cols);
+        let p2 = rhs_deep.pairs_from::<f16>(&tile, PairAxis::Cols);
+        let p3 = rhs_ldm.pairs_from::<f16>(&tile, PairAxis::Cols);
+        let p4 = lhs.pairs_from::<f16>(&tile, PairAxis::Cols);
+        comptime!(assert!(!p1 && !p2 && !p3 && !p4));
+    }
+
+    #[test]
+    fn two_dim_vector_tile_does_not_panic_in_pairs_from_or_engine_checks() {
+        use crate::{
+            Dimension, Grid, Launcher, Levels, Partitioning, Space, TileSpec, TileTensorLaunch,
+        };
+        const N: Dimension = Dimension(0);
+        const KB: Dimension = Dimension(1);
+        const KI: Dimension = Dimension(2);
+
+        let client = cubecl_runtime::test_device().client();
+        let space = Space::new(&[(N, 8), (KB, 2), (KI, 16)]);
+        let levels = Levels::leaf(&[(N, 8), (KB, 2), (KI, 16)])
+            .walk_every(&[N])
+            .build();
+        let partitioning = Partitioning::new(space.clone(), levels);
+        let grid = Grid::Stated {
+            cube_count: partitioning.cube_count(),
+            cube_dim: CubeDim::new_1d(32),
+        };
+        let launcher = Launcher::new(&client, partitioning, &space, grid).unwrap();
+        let handle = client.empty(8 * 2 * 16 * core::mem::size_of::<f16>());
+        let shape = cubecl::zspace::Shape::new([8, 2, 16]);
+        let strides = cubecl::zspace::Strides::new(&[32, 16, 1]);
+        let spec = TileSpec::direct(&[N, KB, KI]).stored(&[(KI, 16), (KB, 2)]);
+        let input = TileTensorLaunch::new(
+            unsafe { TensorArg::from_raw_parts(handle, strides, shape) },
+            f16::elem_type_native(),
+            32,
+            spec,
+        );
+        let kernel = check_two_dim_vector_tile_guards::create_dummy_kernel(
+            cuda_e4m3_properties(),
+            cuda_mma_target(),
+            launcher.cube_count(),
+            launcher.cube_dim(),
+            input,
+            launcher.partitioning_arg(),
+            e4m3::elem_type_native(),
+        );
+        let _ = kernel.define();
+    }
+
+    #[cube(launch, create_dummy_kernel)]
+    fn check_plain_ldmatrix_b8<E: Numeric>(
+        #[comptime] ident: MatrixIdent,
+        #[comptime] layout: MatrixLayout,
+        #[comptime] keys: KeyOrder,
+        #[comptime] pair_along: Option<PairAxis>,
+        #[comptime] expect_ldmatrix: bool,
+        #[define(E)] _dtype: ElemType,
+    ) {
+        use crate::space::dimension::Dimension;
+        use crate::stage::base::StageStorage;
+        use crate::tile::kind::memory::base::Memory;
+
+        const R: Dimension = Dimension(0);
+        const C: Dimension = Dimension(1);
+
+        let (rows, cols) = comptime!(match (ident, layout, pair_along) {
+            (MatrixIdent::A, MatrixLayout::RowMajor, None) => (16usize, 32usize),
+            (MatrixIdent::B, MatrixLayout::ColMajor, None) => (8usize, 32usize),
+            (MatrixIdent::B, MatrixLayout::ColMajor, Some(PairAxis::Rows)) => (16usize, 32usize),
+            (MatrixIdent::B, MatrixLayout::ColMajor, Some(PairAxis::Cols)) => (8usize, 64usize),
+            (MatrixIdent::B, MatrixLayout::RowMajor, None) => (32usize, 8usize),
+            _ => panic!("unsupported test case"),
+        });
+        let stage_space = comptime!(Space::new(&[(R, rows), (C, cols)]));
+        let width = comptime!(cols.min(16usize));
+        let stage = Memory::smem::<E>(&stage_space, width, StageStorage::STRIDED, 32usize);
+        let spec = comptime!(MmaFragmentSpec {
+            shape: MmaShape { m: 16, n: 8, k: 32 },
+            layout,
+            io: MmaIo {
+                rhs_keys: keys,
+                ..MmaIo::default()
+            },
+            operands: MmaOperands::Plain,
+        });
+        let mut first = MmaData::operand::<E>(ident, spec);
+        match comptime!(pair_along) {
+            Some(along) => {
+                let pairs = first.pairs_from::<E>(&stage, along);
+                comptime!(assert_eq!(pairs, expect_ldmatrix));
+                if comptime!(pairs) {
+                    let mut second = MmaData::operand::<E>(ident, spec);
+                    first.load_pair_window::<E>(&mut second, &stage, along);
+                }
+            }
+            None => {
+                let pairs = first.pairs_from::<E>(&stage, PairAxis::Rows);
+                let expect_pair = comptime!(ident == MatrixIdent::B && expect_ldmatrix);
+                comptime!(assert_eq!(pairs, expect_pair));
+                first.load_window::<E>(&stage, DeepLoad::Steps);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_ldmatrix_b8_serves_non_transposing_e4m3_fragments_and_pairs() {
+        let expand = |ident, layout, keys, pair_along, expect_ldmatrix| {
+            let kernel = check_plain_ldmatrix_b8::create_dummy_kernel(
+                cuda_e4m3_properties(),
+                cuda_mma_target(),
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(32),
+                ident,
+                layout,
+                keys,
+                pair_along,
+                expect_ldmatrix,
+                e4m3::elem_type_native(),
+            );
+            kernel.define().body.to_string()
+        };
+
+        // ColMajor E4M3 B (single): non-transposing ldmatrix.m8n8.x2.b16.
+        let b_single = expand(
+            MatrixIdent::B,
+            MatrixLayout::ColMajor,
+            KeyOrder::AsLaid,
+            None,
+            true,
+        );
+        assert!(b_single.contains("matrix.ldmatrix"), "{b_single}");
+        assert!(b_single.contains("M8N8B16"), "{b_single}");
+        assert!(b_single.contains("factor: cube.index 2"), "{b_single}");
+        assert!(
+            b_single.contains("matrix_ldmatrix_transpose: cube.bool false"),
+            "{b_single}"
+        );
+
+        // ColMajor E4M3 B paired along Rows (16x32) and Cols (8x64): ldmatrix.m8n8.x4.b16.
+        for along in [PairAxis::Rows, PairAxis::Cols] {
+            let b_pair = expand(
+                MatrixIdent::B,
+                MatrixLayout::ColMajor,
+                KeyOrder::AsLaid,
+                Some(along),
+                true,
+            );
+            assert!(b_pair.contains("matrix.ldmatrix"), "{b_pair}");
+            assert!(b_pair.contains("M8N8B16"), "{b_pair}");
+            assert!(b_pair.contains("factor: cube.index 4"), "{b_pair}");
+            assert!(
+                b_pair.contains("matrix_ldmatrix_transpose: cube.bool false"),
+                "{b_pair}"
+            );
+        }
+
+        // RowMajor E4M3 A (single): non-transposing ldmatrix.m8n8.x4.b16.
+        let a_single = expand(
+            MatrixIdent::A,
+            MatrixLayout::RowMajor,
+            KeyOrder::AsLaid,
+            None,
+            true,
+        );
+        assert!(a_single.contains("matrix.ldmatrix"), "{a_single}");
+        assert!(a_single.contains("M8N8B16"), "{a_single}");
+        assert!(a_single.contains("factor: cube.index 4"), "{a_single}");
+        assert!(
+            a_single.contains("matrix_ldmatrix_transpose: cube.bool false"),
+            "{a_single}"
+        );
+
+        // AccumulatorRun keys must NOT use plain non-transposing m8n8.b16.
+        let b_acc_run = expand(
+            MatrixIdent::B,
+            MatrixLayout::ColMajor,
+            KeyOrder::AccumulatorRun,
+            None,
+            false,
+        );
+        assert!(!b_acc_run.contains("matrix.ldmatrix"), "{b_acc_run}");
+
+        // RowMajor E4M3 B without M16N16B8 must NOT use m8n8.trans.b16.
+        let b_row_major = expand(
+            MatrixIdent::B,
+            MatrixLayout::RowMajor,
+            KeyOrder::AsLaid,
+            None,
+            false,
+        );
+        assert!(!b_row_major.contains("matrix.ldmatrix"), "{b_row_major}");
     }
 }

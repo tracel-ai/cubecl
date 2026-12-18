@@ -6,16 +6,20 @@ use crate::{InfoBuilder, MetadataOverflow, ScalarArgType};
 use alloc::string::{String, ToString};
 #[cfg(feature = "std")]
 use core::cell::RefCell;
+use cubecl_common::device::ServiceId;
+use cubecl_environment::stream::StreamId;
 use cubecl_ir::{
     AddressType, ElemType, Scope,
     settings::{KernelSettings, NarrowBindings},
 };
 use cubecl_runtime::kernel::BufferIOAttr;
+use cubecl_runtime::memory_management::ManagedMemoryId;
 use cubecl_runtime::server::{
     ArgumentOverflow, BufferBinding, CubeCount, KernelResource, LaunchError, PeerAccess,
     PeerBinding, TensorMapBinding,
 };
 use cubecl_runtime::{client::Client, kernel::CubeKernel, server::KernelArguments};
+use cubecl_zspace::{Shape, Strides};
 
 #[cfg(feature = "std")]
 std::thread_local! {
@@ -24,12 +28,52 @@ std::thread_local! {
     static SCOPE: RefCell<Scope> = RefCell::new(Scope::dummy());
 }
 
+/// Identity of a read-only non-peer tensor binding that may be aliased when registered twice
+/// within the same launch.
+#[derive(Clone, PartialEq, Eq)]
+struct SharedReadonlyTensor {
+    memory_id: ManagedMemoryId,
+    service: ServiceId,
+    offset_start: Option<u64>,
+    offset_end: Option<u64>,
+    stream: StreamId,
+    size: u64,
+    element: ElemType,
+    width: usize,
+    shape: Shape,
+    strides: Strides,
+}
+
+impl SharedReadonlyTensor {
+    fn from_binding(
+        binding: &crate::prelude::TensorBinding,
+        element: ElemType,
+        width: usize,
+    ) -> Self {
+        Self {
+            memory_id: binding.handle.memory.id(),
+            service: binding.handle.service,
+            offset_start: binding.handle.offset_start,
+            offset_end: binding.handle.offset_end,
+            stream: binding.handle.stream,
+            size: binding.handle.size,
+            element,
+            width,
+            shape: binding.shape.clone(),
+            strides: binding.strides.clone(),
+        }
+    }
+}
+
 /// Prepare a kernel for [launch](KernelLauncher::launch).
 pub struct KernelLauncher {
     resources: Vec<KernelResource>,
     /// What the caller declared each resource is for, indexed like
     /// `resources` — see [`declare_io`](Self::declare_io).
     declared_io: Vec<BufferIOAttr>,
+    /// Read-only tensor registrations eligible for deduplication within this launch, paired with
+    /// their position in `resources`.
+    shared_readonly_tensors: Vec<(SharedReadonlyTensor, usize)>,
     /// The declaration the next registered resources fall under.
     declaring: BufferIOAttr,
     /// The name of the argument being registered, for the errors registering
@@ -286,6 +330,53 @@ impl KernelLauncher {
         }
     }
 
+    /// Register a read-only tensor, reusing an earlier identical read-only registration in this
+    /// launch when one exists.
+    ///
+    /// Returns `Some(position)` when `tensor` aliases an existing resource at `position` (either
+    /// because it arrived as [`TensorArg::Alias`] or because it matched an earlier read-only
+    /// registration), and `None` when a new resource was pushed.
+    pub fn register_shared_readonly_tensor(
+        &mut self,
+        tensor: TensorArg,
+        element: ElemType,
+        width: usize,
+    ) -> Option<usize> {
+        let elem_size = element.size() * width;
+        let handle = match tensor {
+            TensorArg::Handle { handle } => handle,
+            TensorArg::Alias { input_pos, .. } => {
+                self.alias_io(input_pos);
+                return Some(input_pos);
+            }
+        };
+        let shareable = self.declaring == BufferIOAttr::ReadOnly && handle.handle.peer.is_none();
+        if shareable {
+            let key = SharedReadonlyTensor::from_binding(&handle, element, width);
+            if let Some(pos) = self.find_shared_readonly_tensor(&key) {
+                return Some(pos);
+            }
+            let pos = self.resources.len();
+            self.register_tensor(TensorArg::Handle { handle }, elem_size);
+            self.shared_readonly_tensors.push((key, pos));
+            None
+        } else {
+            self.register_tensor(TensorArg::Handle { handle }, elem_size);
+            None
+        }
+    }
+
+    /// The resource position of an earlier read-only registration matching `key`, still declared
+    /// read-only.
+    fn find_shared_readonly_tensor(&self, key: &SharedReadonlyTensor) -> Option<usize> {
+        self.shared_readonly_tensors
+            .iter()
+            .find(|(existing, pos)| {
+                existing == key && self.declared_io.get(*pos) == Some(&BufferIOAttr::ReadOnly)
+            })
+            .map(|&(_, pos)| pos)
+    }
+
     fn process_tensor(&mut self, tensor: TensorArg, elem_size: usize) -> Option<BufferBinding> {
         let tensor = match tensor {
             TensorArg::Handle { handle, .. } => handle,
@@ -395,6 +486,7 @@ impl KernelLauncher {
             settings,
             resources: Vec::new(),
             declared_io: Vec::new(),
+            shared_readonly_tensors: Vec::new(),
             declaring: BufferIOAttr::ReadWrite,
             argument: "",
             overflow: None,
@@ -475,5 +567,132 @@ mod tests {
             empty,
             "a discarded launcher left its scalars behind for the next launch"
         );
+    }
+
+    fn tensor_arg_for(
+        memory: cubecl_runtime::memory_management::ManagedMemoryBinding,
+        shape: &[usize],
+        strides: &[usize],
+        offset_start: Option<u64>,
+    ) -> TensorArg {
+        TensorArg::Handle {
+            handle: crate::prelude::TensorBinding {
+                handle: BufferBinding {
+                    memory,
+                    service: ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0)),
+                    offset_start,
+                    offset_end: None,
+                    stream: StreamId::current(),
+                    size: 1024,
+                    peer: None,
+                },
+                shape: Shape::from(shape),
+                strides: Strides::from(strides),
+                tiling: Default::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn register_shared_readonly_tensor_deduplicates_identical_readonly_bindings() {
+        use alloc::sync::Arc;
+        use cubecl_ir::UIntKind;
+        use cubecl_runtime::memory_management::{ManagedMemoryBinding, ManagedMemoryDescriptor};
+
+        let u32_ty = ElemType::UInt(UIntKind::U32);
+        let f32_ty = ElemType::Float(cubecl_ir::FloatKind::F32);
+        let desc_a = Arc::new(ManagedMemoryDescriptor::new());
+        let desc_b = Arc::new(ManagedMemoryDescriptor::new());
+
+        let mut launcher = KernelLauncher::new(settings());
+        let first = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
+            l.register_shared_readonly_tensor(
+                tensor_arg_for(
+                    ManagedMemoryBinding::from_descriptor(desc_a.clone()),
+                    &[2, 4],
+                    &[4, 1],
+                    None,
+                ),
+                u32_ty,
+                1,
+            )
+        });
+        assert_eq!(first, None);
+
+        // Identical read-only tensor reuses position 0 without pushing a resource.
+        let second = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
+            l.register_shared_readonly_tensor(
+                tensor_arg_for(
+                    ManagedMemoryBinding::from_descriptor(desc_a.clone()),
+                    &[2, 4],
+                    &[4, 1],
+                    None,
+                ),
+                u32_ty,
+                1,
+            )
+        });
+        assert_eq!(second, Some(0));
+
+        // Different element type, offset, shape, or handle must NOT alias position 0.
+        let diff_elem = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
+            l.register_shared_readonly_tensor(
+                tensor_arg_for(
+                    ManagedMemoryBinding::from_descriptor(desc_a.clone()),
+                    &[2, 4],
+                    &[4, 1],
+                    None,
+                ),
+                f32_ty,
+                1,
+            )
+        });
+        assert_eq!(diff_elem, None);
+
+        let diff_offset = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
+            l.register_shared_readonly_tensor(
+                tensor_arg_for(
+                    ManagedMemoryBinding::from_descriptor(desc_a.clone()),
+                    &[2, 4],
+                    &[4, 1],
+                    Some(16),
+                ),
+                u32_ty,
+                1,
+            )
+        });
+        assert_eq!(diff_offset, None);
+
+        let diff_handle = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
+            l.register_shared_readonly_tensor(
+                tensor_arg_for(
+                    ManagedMemoryBinding::from_descriptor(desc_b),
+                    &[2, 4],
+                    &[4, 1],
+                    None,
+                ),
+                u32_ty,
+                1,
+            )
+        });
+        assert_eq!(diff_handle, None);
+
+        // Writable declaration must NOT alias position 0.
+        let writable = launcher.declaring_io(BufferIOAttr::ReadWrite, |l| {
+            l.register_shared_readonly_tensor(
+                tensor_arg_for(
+                    ManagedMemoryBinding::from_descriptor(desc_a),
+                    &[2, 4],
+                    &[4, 1],
+                    None,
+                ),
+                u32_ty,
+                1,
+            )
+        });
+        assert_eq!(writable, None);
+
+        let bindings = launcher.into_bindings();
+        assert_eq!(bindings.resources.len(), 5);
     }
 }

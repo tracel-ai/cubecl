@@ -1000,58 +1000,7 @@ impl LaunchArg for TileTensor<'static> {
     type CompilationArg = TileTensorCompilationArg;
 
     fn register(arg: Self::RuntimeArg, launcher: &mut KernelLauncher) -> Self::CompilationArg {
-        let TileTensorLaunch {
-            values,
-            spec,
-            element,
-            scales,
-            index,
-            codebook,
-            runtime_map: (coefficients, offsets),
-            streaming,
-        } = arg;
-        let values = match values {
-            ValuesLaunch::Tensor { tensor, width } => {
-                register_tensor(tensor, element, width, launcher)
-            }
-            ValuesLaunch::TensorMap { map, layout, width } => {
-                register_tensor_map(map, layout, element, width, launcher)
-            }
-            ValuesLaunch::One => ValuesCompilationArg::One,
-        };
-        let scales = scales
-            .into_iter()
-            .map(|scale| TileTensor::register(scale, launcher))
-            .collect();
-        // The tables the values are read through are never written, whichever way the operand
-        // is taken: a launch refused before it runs leaves them unclaimed.
-        let index = index.map(|(table, indexing)| {
-            let table = launcher.declaring_io(BufferIOAttr::ReadOnly, |launcher| {
-                TileTensor::register(*table, launcher)
-            });
-            (Box::new(table), indexing)
-        });
-        let codebook = codebook.map(|table| {
-            Box::new(launcher.declaring_io(BufferIOAttr::ReadOnly, |launcher| {
-                TileTensor::register(*table, launcher)
-            }))
-        });
-        for coefficient in &coefficients {
-            coefficient.register(launcher);
-        }
-        for offset in &offsets {
-            offset.register(launcher);
-        }
-        TileTensorCompilationArg {
-            values,
-            spec,
-            element,
-            scales,
-            index,
-            codebook,
-            runtime_map: (coefficients.len(), offsets.len()),
-            streaming,
-        }
+        register_tile_tensor(arg, false, launcher)
     }
 
     fn expand(
@@ -1059,6 +1008,67 @@ impl LaunchArg for TileTensor<'static> {
         builder: &mut KernelBuilder,
     ) -> TileTensorExpand<'static> {
         expand_tensor_arg(arg, false, builder)
+    }
+}
+
+/// Register `arg` into `launcher`, deduplicating read-only tensor bindings when `share_readonly`.
+fn register_tile_tensor(
+    arg: TileTensorLaunch,
+    share_readonly: bool,
+    launcher: &mut KernelLauncher,
+) -> TileTensorCompilationArg {
+    let TileTensorLaunch {
+        values,
+        spec,
+        element,
+        scales,
+        index,
+        codebook,
+        runtime_map: (coefficients, offsets),
+        streaming,
+    } = arg;
+    let values = match values {
+        ValuesLaunch::Tensor { tensor, width } => {
+            register_tensor(tensor, element, width, share_readonly, launcher)
+        }
+        ValuesLaunch::TensorMap { map, layout, width } => {
+            register_tensor_map(map, layout, element, width, launcher)
+        }
+        ValuesLaunch::One => ValuesCompilationArg::One,
+    };
+    let scales = scales
+        .into_iter()
+        .map(|scale| register_tile_tensor(scale, false, launcher))
+        .collect();
+    // The tables the values are read through are never written, whichever way the operand
+    // is taken: a launch refused before it runs leaves them unclaimed, and two operands sharing the
+    // same page or routing table reuse one read-only binding.
+    let index = index.map(|(table, indexing)| {
+        let table = launcher.declaring_io(BufferIOAttr::ReadOnly, |launcher| {
+            register_tile_tensor(*table, true, launcher)
+        });
+        (Box::new(table), indexing)
+    });
+    let codebook = codebook.map(|table| {
+        Box::new(launcher.declaring_io(BufferIOAttr::ReadOnly, |launcher| {
+            register_tile_tensor(*table, false, launcher)
+        }))
+    });
+    for coefficient in &coefficients {
+        coefficient.register(launcher);
+    }
+    for offset in &offsets {
+        offset.register(launcher);
+    }
+    TileTensorCompilationArg {
+        values,
+        spec,
+        element,
+        scales,
+        index,
+        codebook,
+        runtime_map: (coefficients.len(), offsets.len()),
+        streaming,
     }
 }
 
@@ -1131,19 +1141,25 @@ fn register_tensor(
     tensor: TensorArg,
     element: ElemType,
     width: usize,
+    share_readonly: bool,
     launcher: &mut KernelLauncher,
 ) -> ValuesCompilationArg {
-    let line_size = element.size() * width;
     let rank = tensor.shape().len();
-    let buffer = match &tensor {
-        TensorArg::Handle { .. } => BufferCompilationArg { inplace: None },
-        TensorArg::Alias { input_pos, .. } => BufferCompilationArg {
-            inplace: Some(*input_pos),
-        },
+    let inplace = if share_readonly {
+        launcher.register_shared_readonly_tensor(tensor, element, width)
+    } else {
+        let inplace = match &tensor {
+            TensorArg::Handle { .. } => None,
+            TensorArg::Alias { input_pos, .. } => Some(*input_pos),
+        };
+        launcher.register_tensor(tensor, element.size() * width);
+        inplace
     };
-    launcher.register_tensor(tensor, line_size);
     <usize as LaunchArg>::register(rank, launcher);
-    ValuesCompilationArg::Tensor { buffer, width }
+    ValuesCompilationArg::Tensor {
+        buffer: BufferCompilationArg { inplace },
+        width,
+    }
 }
 
 /// Register `map`, serving `element`, and the `layout` landing a position in it.

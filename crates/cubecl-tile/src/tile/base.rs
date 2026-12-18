@@ -710,6 +710,12 @@ impl Tile {
         navigation::widening_parts(self)
     }
 
+    /// The page table entry this already-cut tile's window was pinned with, or
+    /// [`PageEntry::unlisted`] if it is not read through a page table.
+    pub(crate) fn pinned_page_entry(&self) -> PageEntry {
+        navigation::pinned_page_entry(self)
+    }
+
     /// Cuts `region` and returns the page table entry that window was cut with, loaded from the
     /// table unless an entry handed to this tile already named it. It is [`PageEntry::unlisted`]
     /// for a tile not read through a page table.
@@ -717,11 +723,10 @@ impl Tile {
         navigation::read_page_entry(self, region)
     }
 
-    /// This tile, its cuts taking their page from `entry` where they name its sequence and column,
-    /// and from the table otherwise. `entry` must come from a tile reading the same table, keys
-    /// handing theirs to values included: it is neither checked nor clamped to the pool, so an
-    /// entry from another table reads the page that table lists. A tile not read through a page
-    /// table is unchanged.
+    /// This tile, its cuts taking their page from `entry` (clamped to this pool) where they name
+    /// its sequence and column, and from the table otherwise. `entry` should come from a tile
+    /// reading the same table, keys handing theirs to values included. A tile not read through a
+    /// page table is unchanged.
     pub fn with_page_entry(&self, entry: &PageEntry) -> Tile {
         navigation::with_page_entry(self, entry)
     }

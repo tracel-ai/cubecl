@@ -7,7 +7,7 @@ use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
 use super::payload::base::{Payload, PayloadExpand, StageRequest, StageSpec};
-use super::payload::pair::OperandPair;
+use super::payload::pair::{OperandPair, share_page_table};
 use super::plan::StagePlan;
 use crate::layout::row_arrangement::stage_order::StageOrder;
 use crate::operand::copy_engine::CopyEngine;
@@ -1054,22 +1054,35 @@ impl Stages<OperandPair> {
         let staged = self.slots.index(slot);
         let operands = comptime!(staged.data().staged);
         let (lhs_staged, rhs_staged) = comptime!((operands.lhs(), operands.rhs()));
-        register_fetch_staged(
-            lhs_staged,
-            &staged.data().lhs,
-            &sources.lhs,
-            region,
-            lhs,
-            lhs_scales,
-        );
-        register_fetch_staged(
-            rhs_staged,
-            &staged.data().rhs,
-            &sources.rhs,
-            region,
-            rhs,
-            rhs_scales,
-        );
+        let shared = share_page_table(&sources.lhs, &sources.rhs);
+        if comptime!(lhs_staged && rhs_staged && shared) {
+            let lhs_cut = sources.lhs.at(region);
+            let entry = lhs_cut.pinned_page_entry();
+            register_fetch_from(&staged.data().lhs, &lhs_cut, lhs, lhs_scales);
+            register_fetch_from(
+                &staged.data().rhs,
+                &sources.rhs.with_page_entry(&entry).at(region),
+                rhs,
+                rhs_scales,
+            );
+        } else {
+            register_fetch_staged(
+                lhs_staged,
+                &staged.data().lhs,
+                &sources.lhs,
+                region,
+                lhs,
+                lhs_scales,
+            );
+            register_fetch_staged(
+                rhs_staged,
+                &staged.data().rhs,
+                &sources.rhs,
+                region,
+                rhs,
+                rhs_scales,
+            );
+        }
     }
 
     /// Write what [`fetch`](Stages::fetch) read of `sources` at `region` into slot `slot`; the
