@@ -170,17 +170,26 @@ impl PageSuballocator {
     /// Number the page `page_index` in every location its slices carry.
     pub fn set_page_index(&mut self, page_index: u16) {
         self.location_base.page = page_index;
-        self.number_slices();
+        self.number_slices_from(0);
     }
 
     /// Merge every run of neighbouring free slices into one, so larger
     /// allocations fit the page again. A merged slice is dropped here, so the
     /// failure it carried is released on the spot; nobody holds a handle to a
-    /// free slice, so losing the tag costs nothing but the decrement.
+    /// free slice, so losing the tag costs nothing but the decrement. Only
+    /// the slices from the first merge on move, so only they are renumbered,
+    /// and a page with nothing to merge is left as it is.
     pub fn coalesce(&mut self, failures: &mut ErrorGraph) {
+        let Some(first) = self
+            .slices
+            .windows(2)
+            .position(|pair| pair[0].is_free() && pair[1].is_free())
+        else {
+            return;
+        };
         self.slices
             .dedup_by(|later, earlier| Self::merge_free(later, earlier, failures));
-        self.number_slices();
+        self.number_slices_from(first);
     }
 
     /// Give the page real device backing from `storage`, if it was carved
@@ -241,9 +250,10 @@ impl PageSuballocator {
         }
     }
 
-    /// Give every slice the location of the page with its index.
-    fn number_slices(&self) {
-        for (index, slice) in self.slices.iter().enumerate() {
+    /// Give every slice from `start` on the location of the page with its
+    /// index.
+    fn number_slices_from(&self, start: usize) {
+        for (index, slice) in self.slices.iter().enumerate().skip(start) {
             slice.descriptor().update_location(MemoryLocation {
                 slice: index as u32,
                 ..self.location_base
@@ -256,12 +266,7 @@ impl PageSuballocator {
     /// splits a slice on every launch that allocates, and a page holds many.
     fn insert_after(&mut self, index: usize, slice: Slice) {
         self.slices.insert(index + 1, slice);
-        for (position, slice) in self.slices.iter().enumerate().skip(index + 1) {
-            slice.descriptor().update_location(MemoryLocation {
-                slice: position as u32,
-                ..self.location_base
-            });
-        }
+        self.number_slices_from(index + 1);
     }
 
     /// Serve `size` bytes, `effective_size` once padded, from the start of
@@ -471,6 +476,20 @@ mod tests {
             .clone()
     }
 
+    /// Every slice's descriptor names the page and the slice's position on it.
+    fn assert_numbered(page: &PageSuballocator) {
+        for (index, slice) in page.slices.iter().enumerate() {
+            assert_eq!(
+                slice.descriptor().location(),
+                MemoryLocation {
+                    slice: index as u32,
+                    ..page.location_base
+                },
+                "slice {index}",
+            );
+        }
+    }
+
     /// A reservation splits the free slice it lands on, its storage starting
     /// where that slice did.
     #[test_log::test]
@@ -599,6 +618,44 @@ mod tests {
                 size_bytes: 4 * MB
             },
         );
+    }
+
+    /// Coalescing numbers the slices it moves and the merged slice it makes,
+    /// and the reservations after it number theirs.
+    #[test_log::test]
+    fn coalescing_numbers_the_slices_it_moves() {
+        let mut page = new_memory_page(32 * MB);
+        let [_first, second, third, _fourth] =
+            [4, 15, 8, 4].map(|size| reserve(&mut page, size * MB));
+        core::mem::drop((second, third));
+
+        page.coalesce(&mut ErrorGraph::default());
+        assert_eq!(page.slices.len(), 4, "4, 23 free, 4, 1 free");
+        assert_numbered(&page);
+
+        let _two = reserve(&mut page, 2 * MB);
+        assert_numbered(&page);
+    }
+
+    /// Coalescing leaves the slices before its first merge as they are, and a
+    /// page with nothing to merge altogether.
+    #[test_log::test]
+    fn coalescing_leaves_the_slices_before_its_first_merge_alone() {
+        let mut page = new_memory_page(32 * MB);
+        let [first, second, third, _fourth] =
+            [4, 15, 8, 4].map(|size| reserve(&mut page, size * MB));
+        let marked = MemoryLocation {
+            slice: 7,
+            ..page.location_base
+        };
+        first.descriptor().update_location(marked);
+
+        page.coalesce(&mut ErrorGraph::default());
+        assert_eq!(first.descriptor().location(), marked, "nothing to merge");
+
+        core::mem::drop((second, third));
+        page.coalesce(&mut ErrorGraph::default());
+        assert_eq!(first.descriptor().location(), marked, "before the merge");
     }
 
     /// A freed slice's room includes the padding its last allocation took, so
