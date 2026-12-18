@@ -175,6 +175,13 @@ impl<T: CompilationTarget> KernelLoader<T> {
         self.compile_queue(None, logger);
     }
 
+    /// Drops loaded kernels that were never launched by real work (for example, autotune
+    /// candidates that did not win), releasing their driver pipelines while keeping every kernel
+    /// launched by work resident in memory.
+    pub fn evict_unrecorded(&mut self) {
+        self.loaded.retain(|_, loaded| loaded.recorded);
+    }
+
     /// Queues `kernel` under `variant`, to be compiled with the others when the
     /// next kernel is [loaded](Self::load) for a launch, and only then. One
     /// already loaded or queued is left alone; one that failed is tried again,
@@ -587,6 +594,12 @@ impl<K: Eq + core::hash::Hash, V> CompilationCache<K, V> {
     fn insert(&mut self, key: K, value: V) {
         self.reset_if_switched();
         self.entries.insert(key, value);
+    }
+
+    /// Retains only entries matching `keep`, resetting first if the environment switched.
+    fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        self.reset_if_switched();
+        self.entries.retain(|k, v| keep(k, v));
     }
 
     /// Drops every entry when the environment switched since the last access,
@@ -2036,6 +2049,32 @@ mod tests {
             "one kernel is listed once, however often the work meets it"
         );
         core::mem::drop(tune);
+    }
+
+    #[test]
+    fn evict_unrecorded_drops_tuning_only_kernels_and_keeps_work_kernels() {
+        let mut loader = loader(1);
+        let logger = ServerLogger::default();
+
+        IssuedLaunch::new(LaunchPurpose::RaceWarmup).run(|| {
+            loader.load(&Numbered(1), &id(1), &logger).unwrap();
+            loader.load(&Numbered(2), &id(2), &logger).unwrap();
+        });
+        IssuedLaunch::new(LaunchPurpose::Work).run(|| {
+            loader.load(&Numbered(1), &id(1), &logger).unwrap();
+        });
+
+        assert_eq!(loader.get(&id(1)), Some(&1));
+        assert_eq!(loader.get(&id(2)), Some(&2));
+
+        loader.evict_unrecorded();
+
+        assert_eq!(
+            loader.get(&id(1)),
+            Some(&1),
+            "work-launched kernels stay loaded"
+        );
+        assert_eq!(loader.get(&id(2)), None, "tuning-only kernels are evicted");
     }
 
     /// A loader over a fake target, recording the work's launches in memory

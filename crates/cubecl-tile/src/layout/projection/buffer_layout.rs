@@ -11,15 +11,11 @@ use crate::layout::paging::page_table::PageTable;
 use crate::layout::paging::window::WindowCut;
 use crate::layout::projection::axis_map::Radix;
 use crate::layout::projection::base::Projection;
-use crate::layout::projection::in_kernel::ProjectionInKernel;
 use crate::layout::projection::piece_split::PieceSplit;
-use crate::layout::projection::runtime_map::RuntimeMap;
 use crate::layout::row_arrangement::base::RowArrangement;
 use crate::layout::row_arrangement::stage_order::StageOrder;
 use crate::layout::row_arrangement::swizzle::{ChunkSwizzle, swizzled_line};
-use crate::space::base::Space;
 use crate::space::coords::Coords;
-use crate::space::dimension::Dimension;
 
 /// In-kernel twin of cubecl's `TiledViewLayout` over a buffer's physical coordinates, one per
 /// buffer axis: their offset once paged, placed and dotted with the strides, with no division.
@@ -65,9 +61,13 @@ impl Layout for BufferLayout {
         }
         let (physical, base) = self.paged(physical);
         let physical = self.placed(&physical);
-        dotted(physical, self.physical_strides.clone())
-            .plus(base)
-            .cast::<usize>()
+        dotted_grouped(
+            self.projection.clone(),
+            physical,
+            self.physical_strides.clone(),
+        )
+        .plus(base)
+        .cast::<usize>()
     }
 
     fn to_source_pos_checked(&self, pos: Self::Coordinates) -> (Self::SourceCoordinates, bool) {
@@ -87,35 +87,16 @@ impl Layout for BufferLayout {
 #[cube]
 impl BufferLayout {
     /// The split of a coordinate of this buffer into the pieces it stores it as ([`PieceSplit`]):
-    /// each piece the digit of its coordinate ([`Projection::pieces_as_digits`]) its axis holds,
-    /// a coordinate stored whole the coordinate itself. What every reader holding a coordinate
-    /// composes this layout under; for an untiled buffer, the identity.
+    /// each piece the digit of its coordinate its axis holds, a coordinate stored whole the
+    /// coordinate itself. What every reader holding a coordinate composes this layout under; for
+    /// an untiled buffer, the identity.
     pub fn split(&self) -> PieceSplit {
         let positional = comptime!(self.projection.clone());
-        let rank = positional.coordinate_rank();
-        let radices = self.radices();
-        let split = comptime!(positional.untiled().pieces_as_digits(&positional, &radices));
-        let space = comptime!(
-            Space::new(
-                &(0..rank)
-                    .map(|c| (Dimension(c as u8), 1usize))
-                    .collect::<Vec<_>>()
-            )
-            .all_dynamic()
-        );
-        let map = RuntimeMap {
-            coefficients: Coords::<u32>::new(),
-            residues: Coords::constant(comptime!(vec![0; positional.physical_rank()])),
-            digit_starts: Coords::constant(comptime!(vec![0; split.digit_dimensions().len()])),
-            digit_radices: self.digit_radices(&split.clone()),
-        };
-        PieceSplit::new(ProjectionInKernel::new(
+        PieceSplit::new(
             logical_extent(&positional, &self.physical_shape),
-            map,
-            space,
-            split,
-            1usize,
-        ))
+            self.physical_shape.clone(),
+            positional,
+        )
     }
 
     /// Each buffer axis's place value and extent in loads: [`Radix::Static`] where the extent is a
@@ -418,6 +399,34 @@ fn dotted(physical: Coords<u32>, strides: Coords<u32>) -> u32 {
     terms.sum(comptime!((0..rank).collect::<Vec<_>>()))
 }
 
+/// [`dotted`] grouped by logical dimension of `projection`: every physical carrier of one logical
+/// coordinate is summed together before combining dimensions, so loop-invariant dimensions fold
+/// into a single register across walks along another dimension.
+#[cube(harness)]
+fn dotted_grouped(
+    #[comptime] projection: Projection,
+    physical: Coords<u32>,
+    strides: Coords<u32>,
+) -> u32 {
+    let dim_count = comptime!(projection.logical_rank());
+    let mut by_dim = Coords::<u32>::new();
+    #[unroll]
+    for d in 0..dim_count {
+        let dimension = comptime!(projection.dimensions()[d]);
+        let carriers = comptime!(projection.carriers(dimension));
+        let mut parts = Coords::<u32>::new();
+        #[unroll]
+        for c in 0..carriers.len() {
+            let pa = comptime!(carriers[c]);
+            parts.push(physical.at(pa).times(strides.at(pa)));
+        }
+        let n = parts.len();
+        by_dim.push(parts.sum(comptime!((0..n).collect::<Vec<_>>())));
+    }
+    let n = by_dim.len();
+    by_dim.sum(comptime!((0..n).collect::<Vec<_>>()))
+}
+
 /// `physical` in a stage swizzled as `swizzle` says, its line `XORed` by its row's key.
 #[cube]
 fn swizzled(physical: &Coords<u32>, #[comptime] swizzle: ChunkSwizzle) -> Coords<u32> {
@@ -482,5 +491,25 @@ mod tests {
     #[test]
     fn a_single_axis_scales_by_its_stride() {
         assert_eq!(dotted::harness::<TestRuntime>(vec![5], vec![4]), 20);
+    }
+
+    #[test]
+    fn dotted_grouped_matches_dotted_across_multi_carrier_dimensions() {
+        use crate::layout::projection::axis_map::PhysicalAxisMap;
+        use crate::space::dimension::Dimension;
+
+        let projection = Projection::axes()
+            .axis(PhysicalAxisMap::piece_of(Dimension(0), 0))
+            .axis(PhysicalAxisMap::piece_of(Dimension(1), 0))
+            .axis(PhysicalAxisMap::piece_of(Dimension(0), 1))
+            .axis(PhysicalAxisMap::piece_of(Dimension(1), 1))
+            .build()
+            .positional();
+        let physical = vec![2, 3, 5, 7];
+        let strides = vec![100, 20, 4, 1];
+        assert_eq!(
+            dotted_grouped::harness::<TestRuntime>(projection, physical.clone(), strides.clone()),
+            dotted::harness::<TestRuntime>(physical, strides),
+        );
     }
 }

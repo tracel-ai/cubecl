@@ -47,6 +47,14 @@ impl HeldFile {
         #[cfg(not(any(unix, windows)))]
         return self.locked().metadata();
     }
+
+    /// A new handle to the same open file description.
+    pub fn try_clone(&self) -> std::io::Result<File> {
+        #[cfg(any(unix, windows))]
+        return self.file.try_clone();
+        #[cfg(not(any(unix, windows)))]
+        return self.locked().try_clone();
+    }
 }
 
 #[cfg(not(any(unix, windows)))]

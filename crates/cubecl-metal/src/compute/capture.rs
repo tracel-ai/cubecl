@@ -184,6 +184,13 @@ impl Commands {
         device: &ProtocolObject<dyn MTLDevice>,
         recording: Vec<RecordedDispatch>,
     ) -> Result<Self, ServerError> {
+        objc2::rc::autoreleasepool(|_| Self::encode_inner(device, recording))
+    }
+
+    fn encode_inner(
+        device: &ProtocolObject<dyn MTLDevice>,
+        recording: Vec<RecordedDispatch>,
+    ) -> Result<Self, ServerError> {
         let dispatches = recording.len();
         let info = Self::info_buffer(device, &recording)?;
         let zero_grid = Self::zero_grid_buffer(device)?;

@@ -181,7 +181,12 @@ impl<'a> BufferCreator<'a> {
 
     /// A handle to `host`, which the device reads in place.
     pub fn import_host_memory(&self, host: HostImport) -> Result<Handle, ServerError> {
-        self.require_host_memory_import()?;
+        match host {
+            HostImport::FileRange(_) => self.require_file_memory_import()?,
+            HostImport::Range(_) | HostImport::AtomicRange(_) => {
+                self.require_host_memory_import()?
+            }
+        }
         on_stream(self.client, move |server, stream_id| {
             server.import_host_memory(host, stream_id)
         })
@@ -238,6 +243,17 @@ impl<'a> BufferCreator<'a> {
             true => Ok(()),
             false => Err(IoError::HostMemoryRefused {
                 reason: format!("{} imports no host memory", self.client.service_id()).into(),
+                backtrace: BackTrace::capture(),
+            }
+            .into()),
+        }
+    }
+
+    fn require_file_memory_import(&self) -> Result<(), ServerError> {
+        match self.client.features().file_memory_import {
+            true => Ok(()),
+            false => Err(IoError::HostMemoryRefused {
+                reason: format!("{} imports no file memory", self.client.service_id()).into(),
                 backtrace: BackTrace::capture(),
             }
             .into()),

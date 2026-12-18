@@ -51,6 +51,10 @@ pub struct Features {
     /// (`HostAtomicRange`): a wgpu device refuses that.
     #[cfg_attr(feature = "serde", serde(default))]
     pub host_memory_import: bool,
+    /// Whether the device can import a read-only file-backed range (`HostFileRange`) directly via
+    /// a clean read-only memory mapping without copying or dirtying host memory.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub file_memory_import: bool,
     /// Instructions the compiler lowers to a sequence of other instructions, where the device
     /// has none of its own. The instruction still works, but a caller choosing between ways to
     /// compute the same values can prefer one that does not reach for it.

@@ -1605,6 +1605,12 @@ impl Tile {
         scales::position_in_word(self, coords)
     }
 
+    /// The raw 8-bit scale field at `coords` out of `word`, in its low byte (`0..=255`).
+    #[allow(dead_code)] // Reached through its expand, from `scaled.rs`.
+    pub(crate) fn scale_byte_in_word(&self, word: u32, coords: &Coords<u32>) -> u32 {
+        scales::scale_byte_in_word(self, word, coords)
+    }
+
     /// The load of these scales holding the one covering the value at `coords` of a tile spanning
     /// `values` written as `scales`, the mirror of [`scale_for`](Tile::scale_for)
     /// ([`Factor::write_at`]).

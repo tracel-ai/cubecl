@@ -1031,7 +1031,7 @@ fn advance_along(
     // into the next stored tile lands at that tile's stride, so the advance is the
     // difference of the two offsets.
     if projection.carriers(coordinate).len() > 1 {
-        tiled_advance(this, from, moved, coordinate)
+        tiled_advance(this, index, from, moved, edge, coordinate)
     } else {
         index.cast::<u32>().times(dimension_offset(
             &projection,
@@ -1043,17 +1043,78 @@ fn advance_along(
     }
 }
 
-/// [`advance_along`](Memory::advance_along) over a storage-tiled `coordinate`: the difference
-/// of the offsets of the start moved and unmoved.
 #[cube]
-fn tiled_advance(this: &Memory, from: i32, moved: u32, #[comptime] coordinate: Dimension) -> u32 {
+fn outer_carrier_step(
+    #[comptime] projection: &Projection,
+    shape: &Coords<u32>,
+    #[comptime] edge: usize,
+    #[comptime] coordinate: Dimension,
+) -> comptime_type!(Option<(usize, u32)>) {
+    let outer = comptime!({
+        let carriers = projection.carriers(coordinate);
+        carriers.iter().copied().find_map(|pa| {
+            let (finer, modulo) = projection.carried_by(pa, coordinate);
+            let scale = projection.scale(pa, coordinate);
+            (modulo.is_none() && finer.len() + 1 == carriers.len() && scale >= 0).then_some((
+                pa,
+                finer.to_vec(),
+                scale as usize,
+            ))
+        })
+    });
+    match comptime!(outer) {
+        Some((outer_pa, finer, scale)) => {
+            let block = shape.product(comptime!(finer)).constant();
+            comptime!(block.and_then(|b| {
+                (b > 0 && edge.is_multiple_of(b as usize))
+                    .then_some((outer_pa, ((edge / b as usize) * scale) as u32))
+            }))
+        }
+        None => comptime!(None),
+    }
+}
+
+#[cube]
+fn offset_difference(
+    #[comptime] projection: &Projection,
+    #[comptime] coordinate: Dimension,
+    from: i32,
+    moved: u32,
+    shape: &Coords<u32>,
+    strides: &Coords<u32>,
+) -> u32 {
+    let from = from.cast::<u32>();
+    dimension_offset(projection, coordinate, from.plus(moved), shape, strides).minus(
+        dimension_offset(projection, coordinate, from, shape, strides),
+    )
+}
+
+/// [`advance_along`](Memory::advance_along) over a storage-tiled `coordinate`: when `edge` is a
+/// whole multiple of the product of all finer carrier extents below the unique outermost carrier,
+/// stepping by `index * edge` leaves every finer coordinate unchanged and shifts only the
+/// outermost carrier by `index * (edge / block)`, avoiding per-step division/modulo and
+/// subtraction of `dimension_offset(from)`. Otherwise falls back to the difference of the two
+/// offsets.
+#[cube]
+fn tiled_advance(
+    this: &Memory,
+    index: usize,
+    from: i32,
+    moved: u32,
+    #[comptime] edge: usize,
+    #[comptime] coordinate: Dimension,
+) -> u32 {
     let projection = comptime!(this.layout().projection.clone());
     let shape = &this.layout().physical_shape;
     let strides = &this.layout().physical_strides;
-    let from = from.cast::<u32>();
-    dimension_offset(&projection, coordinate, from.plus(moved), shape, strides).minus(
-        dimension_offset(&projection, coordinate, from, shape, strides),
-    )
+    let outer_step = outer_carrier_step(&projection, shape, edge, coordinate);
+    match comptime!(outer_step) {
+        Some((outer_pa, step)) => index
+            .cast::<u32>()
+            .times(comptime!(step).runtime())
+            .times(strides.at(outer_pa)),
+        None => offset_difference(&projection, coordinate, from, moved, shape, strides),
+    }
 }
 
 /// [`direct_descent`](Memory::direct_descent) under a gathering mapping.

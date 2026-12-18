@@ -154,6 +154,17 @@ impl MetalArtifactCompiler {
         entrypoint_name: &str,
         cube_dim: CubeDim,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, CompilationError> {
+        objc2::rc::autoreleasepool(|_| {
+            self.create_pipeline_inner(source, entrypoint_name, cube_dim)
+        })
+    }
+
+    fn create_pipeline_inner(
+        &self,
+        source: &str,
+        entrypoint_name: &str,
+        cube_dim: CubeDim,
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, CompilationError> {
         use objc2_metal::MTLDevice;
 
         let source_ns = NSString::from_str(source);
