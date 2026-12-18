@@ -497,6 +497,9 @@ mod tests {
     };
     use rspirv::spirv::{AddressingModel, MemoryModel};
 
+    /// Each of the 32 units writes the sum of two shared values to its slot in `output`.
+    /// The two 32-element arrays are live together and can reuse the freed 48-element
+    /// array's storage. The different lengths keep the optimizer from merging the arrays.
     #[cube(launch)]
     fn shared_memory_copy(output: &mut [u32]) {
         let unit = UNIT_POS as usize;
@@ -516,7 +519,12 @@ mod tests {
         output[unit] = second[0] + third[1];
     }
 
-    fn compile_shared_memory_copy(supports_explicit_smem: bool) -> crate::SpirvKernel {
+    enum SharedMemoryLayout {
+        Explicit,
+        Implicit,
+    }
+
+    fn compile_shared_memory_copy(layout: SharedMemoryLayout) -> crate::SpirvKernel {
         let mut properties = offline_device_properties(32);
         properties.register_address_type(AddressType::U32);
         properties.register_type_usage(ElemType::Index, TypeUsage::all());
@@ -534,7 +542,7 @@ mod tests {
         );
         let options = WgpuCompilationOptions {
             vulkan: cubecl_core::VulkanCompilationOptions {
-                supports_explicit_smem,
+                supports_explicit_smem: matches!(layout, SharedMemoryLayout::Explicit),
                 max_spirv_version: (1, 6),
                 max_vector_size: 4,
                 ..Default::default()
@@ -548,21 +556,18 @@ mod tests {
 
     #[test]
     fn explicit_workgroup_layout_counts_reused_bytes_once() {
-        // Two arrays are live together after the first array is freed.
+        let explicit = compile_shared_memory_copy(SharedMemoryLayout::Explicit);
+        let implicit = compile_shared_memory_copy(SharedMemoryLayout::Implicit);
         let bytes = size_of::<u32>();
-        assert_eq!(
-            compile_shared_memory_copy(true).shared_size,
-            (32 + 32) * bytes
-        );
-        assert_eq!(
-            compile_shared_memory_copy(false).shared_size,
-            (48 + 32 + 32) * bytes
-        );
+        assert_eq!(explicit.shared_size, (32 + 32) * bytes);
+        assert_eq!(implicit.shared_size, (48 + 32 + 32) * bytes);
     }
 
     #[test]
     fn ordinary_memory_access_does_not_request_variable_pointers() {
-        let module = compile_shared_memory_copy(false).module.unwrap();
+        let module = compile_shared_memory_copy(SharedMemoryLayout::Implicit)
+            .module
+            .unwrap();
         let has_capability = |capability| {
             module
                 .capabilities
