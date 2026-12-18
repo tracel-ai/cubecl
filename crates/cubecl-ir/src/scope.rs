@@ -43,9 +43,10 @@ use crate::{
     AddressSpace, AddressType, DeviceProperties, ElemType, FastMath, TargetProperties, TypeHash,
     arena::DropBump,
     attributes::{
-        ATTR_BUFFER_BINDING, ATTR_KEY_ARG_ATTRS, ATTR_PEER_BINDING, ATTR_TENSOR_MAP_BINDING,
-        BoolAttr, BufferBindingAttr, EntrypointAbiAttr, EntrypointInterface, FuncInterface,
-        IndexAttr, peer_buffer_positions,
+        ATTR_BUFFER_BINDING, ATTR_KEY_ARG_ATTRS, ATTR_PEER_BINDING, ATTR_STREAMING_BINDING,
+        ATTR_TENSOR_MAP_BINDING, BoolAttr, BufferBindingAttr, EntrypointAbiAttr,
+        EntrypointInterface, FuncInterface, IndexAttr, peer_buffer_positions,
+        streaming_buffer_positions,
     },
     debug::{DebugState, LocationListener},
     dialect::{
@@ -1094,28 +1095,35 @@ impl Scope {
     /// Obtain the index-th buffer, in memory shared with peers (see [`ATTR_PEER_BINDING`]).
     pub fn peer_global(&self, buffer_pos: usize, value_ty: TypeHandle) -> Value {
         let value = self.global(buffer_pos, None, value_ty);
-        let entry_func = self.state().entry_func;
-        let ctx = self.ctx_mut();
-        let id = entry_func
-            .get_entry_block(ctx)
-            .deref(ctx)
-            .get_num_arguments()
-            - 1;
-        entry_func.set_arg_attr_unit(ctx, id, &ATTR_PEER_BINDING);
+        self.set_last_arg_attr(&ATTR_PEER_BINDING);
+        value
+    }
+
+    /// Obtain the index-th buffer, marked for evict-first streaming global loads (see
+    /// [`ATTR_STREAMING_BINDING`]).
+    pub fn streaming_global(
+        &self,
+        buffer_pos: usize,
+        ext_meta_pos: Option<usize>,
+        value_ty: TypeHandle,
+    ) -> Value {
+        let value = self.global(buffer_pos, ext_meta_pos, value_ty);
+        self.set_last_arg_attr(&ATTR_STREAMING_BINDING);
         value
     }
 
     /// Whether `ptr` points into a buffer in memory shared with peers.
     pub fn is_peer_pointer(&self, ptr: Value) -> bool {
-        let ctx = self.ctx();
-        let binding = match ptr.get_type(ctx).deref(ctx).downcast_ref::<PointerType>() {
-            Some(PointerType {
-                address_space: AddressSpace::Global(binding),
-                ..
-            }) => *binding,
-            _ => return false,
-        };
-        peer_buffer_positions(ctx, self.state().entry_func).contains(&binding)
+        self.pointer_global_binding(ptr).is_some_and(|binding| {
+            peer_buffer_positions(self.ctx(), self.state().entry_func).contains(&binding)
+        })
+    }
+
+    /// Whether `ptr` points into a buffer marked for streaming global loads.
+    pub fn is_streaming_pointer(&self, ptr: Value) -> bool {
+        self.pointer_global_binding(ptr).is_some_and(|binding| {
+            streaming_buffer_positions(self.ctx(), self.state().entry_func).contains(&binding)
+        })
     }
 
     /// Obtain the index-th tensor map
@@ -1226,6 +1234,30 @@ impl Drop for SizeDefinition<'_> {
     fn drop(&mut self) {
         if let Some(before) = self.before {
             self.scope.state_mut().sizemap.insert(self.size, before);
+        }
+    }
+}
+
+impl Scope {
+    fn set_last_arg_attr(&self, key: &Identifier) {
+        let entry_func = self.state().entry_func;
+        let ctx = self.ctx_mut();
+        let id = entry_func
+            .get_entry_block(ctx)
+            .deref(ctx)
+            .get_num_arguments()
+            - 1;
+        entry_func.set_arg_attr_unit(ctx, id, key);
+    }
+
+    fn pointer_global_binding(&self, ptr: Value) -> Option<usize> {
+        let ctx = self.ctx();
+        match ptr.get_type(ctx).deref(ctx).downcast_ref::<PointerType>() {
+            Some(PointerType {
+                address_space: AddressSpace::Global(binding),
+                ..
+            }) => Some(*binding),
+            _ => None,
         }
     }
 }
@@ -1344,5 +1376,25 @@ mod tests {
         rewriter.set_insertion_point_to_block_start(entry);
         let rewrite_scope = Scope::from_context_and_inserter(&mut ctx, &mut rewriter);
         let _val = rewrite_scope.const_bool(true);
+    }
+
+    #[test]
+    fn streaming_global_marks_only_streaming_bindings() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let f32_ty = crate::types::scalar::Float32Type::get(scope.ctx()).to_handle();
+
+        let regular = scope.global(0, Some(0), f32_ty);
+        let streamed = scope.streaming_global(1, Some(1), f32_ty);
+        let peer = scope.peer_global(2, f32_ty);
+
+        assert!(!scope.is_streaming_pointer(regular));
+        assert!(scope.is_streaming_pointer(streamed));
+        assert!(!scope.is_streaming_pointer(peer));
+        assert_eq!(
+            streaming_buffer_positions(scope.ctx(), scope.state().entry_func),
+            vec![1]
+        );
     }
 }

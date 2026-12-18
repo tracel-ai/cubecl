@@ -13,7 +13,6 @@ use crate::nvptx::{
     codegen::{MetadataParams, NvptxEntry},
     ptx_version::PtxVersion,
 };
-#[cfg(feature = "cpu")]
 use crate::prelude::ContextExt;
 use crate::shared::native_decode::NativeDecode;
 #[cfg(feature = "cpu")]
@@ -399,6 +398,7 @@ impl PlironCompiler {
         ctx.set_grid_constants(grid_constants);
         let plane_dim = arch.plane_dim();
         ctx.set_plane_dim(plane_dim);
+        ctx.set_aux_ty(ptx_version);
 
         let tensor_maps = crate::nvptx::tensor_map::TensorMapParams::new(&ctx, ir.entry_func);
         let Lowered {
@@ -517,6 +517,30 @@ pub(crate) fn lower_cpu(
     })
 }
 
+/// Buffer positions whose read-only non-peer global loads carry LLVM `!nontemporal` metadata.
+///
+/// The inner `Vec<usize>` is scanned linearly for membership (membership usage), since a kernel
+/// binds at most a handful of streaming buffers.
+pub(crate) struct StreamingBindings(Vec<usize>);
+
+impl StreamingBindings {
+    pub(crate) fn contains(&self, position: usize) -> bool {
+        self.0.contains(&position)
+    }
+}
+
+impl StreamingBindings {
+    fn of(ctx: &Context, entry_func: FuncOp, io: &[BufferIOAttr], peers: &[usize]) -> Self {
+        let positions = cubecl_core::ir::attributes::streaming_buffer_positions(ctx, entry_func)
+            .into_iter()
+            .filter(|&pos| {
+                !peers.contains(&pos) && io.get(pos).is_some_and(|attr| !attr.is_writable())
+            })
+            .collect();
+        Self(positions)
+    }
+}
+
 /// What a lowering read off the cube dialect before it was gone.
 struct Lowered {
     /// Buffer access modes in binding order.
@@ -598,8 +622,8 @@ fn lower(
     let io = cubecl_core::ir::attributes::buffer_io_by_position(ctx, entry_func);
     #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
     let atomic_reads = AtomicReads::of(ctx, module_op);
-    #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
     let peers = cubecl_core::ir::attributes::peer_buffer_positions(ctx, entry_func);
+    ctx.set_aux_ty(StreamingBindings::of(ctx, entry_func, &io, &peers));
 
     let mut passes = OpPass::<ModuleOp, Passes>::default();
     passes.add_pass(NestedOpsPass::new(lowering_passes));

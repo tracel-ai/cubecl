@@ -1,6 +1,11 @@
 //! [`PageTable`]: a page table as a kernel reads it, pinned at each window cut.
 
 use crate::algebra::constant::{Integer, IntegerExpand};
+use cubecl::ir::{
+    AddressSpace as IrAddressSpace,
+    prelude::Typed,
+    types::{PointerType, aggregate::SliceType},
+};
 use cubecl::prelude::*;
 
 use super::window::{PagedAxis, PagedWindow, Pin, Spans};
@@ -73,6 +78,43 @@ pub struct PageList {
     /// positions run along the innermost axis, which is addressed in lines; one elsewhere.
     #[cube(comptime)]
     unit: usize,
+    /// The logical paging dimensions and page size this table resolves.
+    #[cube(comptime)]
+    #[allow(dead_code)] // Read on `PageListExpand` by `PageTableExpand::shared_table_key`.
+    paging: Paging,
+    /// The global binding position of `entries` when it addresses a global buffer: two tables
+    /// sharing the same binding and `paging` read the same entries at every coordinate.
+    #[cube(comptime)]
+    #[allow(dead_code)] // Read on `PageListExpand` by `PageTableExpand::shared_table_key`.
+    table_binding: Option<usize>,
+}
+
+/// The global binding position `table` reads from, if its backing slice addresses a global buffer.
+#[cube]
+fn table_binding_id(table: &Tensor<u32>) -> comptime_type!(Option<usize>) {
+    intrinsic!(|scope| {
+        let ctx = scope.ctx();
+        let slice_ty = table.value(scope).get_type(ctx);
+        let base_ty = slice_ty.deref(ctx).downcast_ref::<SliceType>()?.base_ty;
+        match base_ty
+            .deref(ctx)
+            .downcast_ref::<PointerType>()?
+            .address_space
+        {
+            IrAddressSpace::Global(id) => Some(id),
+            IrAddressSpace::Shared | IrAddressSpace::Local => None,
+        }
+    })
+}
+
+impl PageTableExpand {
+    /// The global table binding and logical paging geometry identifying this table when two
+    /// operands may share a resolved [`PageEntry`].
+    pub(crate) fn shared_table_key(&self) -> Option<(usize, Paging)> {
+        self.list
+            .table_binding
+            .map(|binding| (binding, self.list.paging))
+    }
 }
 
 /// Positions one step of a page's position axis covers: a line's `width` where the axis is the
@@ -123,6 +165,7 @@ impl PageTable {
             sequence_stride,
             page_stride,
         );
+        let table_binding = table_binding_id(table);
         let list = PageList {
             entries: unsafe { table.as_slice().as_boxed_unchecked() },
             sequence_stride,
@@ -136,6 +179,8 @@ impl PageTable {
             sequence_axis,
             position_axis,
             unit,
+            paging,
+            table_binding,
         };
         let unpinned = PageTable {
             list,
@@ -285,7 +330,7 @@ impl PageTable {
         position_stride: u32,
     ) -> PageTable {
         let unit = comptime!(self.list.unit as u32);
-        let page = self.cut_page(sequence, column);
+        let raw_page = self.cut_page_raw(sequence, column);
         let pin_start = column.times(comptime!(self.list.page_size as u32));
         // Wrapping: a base is only ever added to the offset of a line past its column's start.
         let start = pin_start.divided_by(unit);
@@ -294,7 +339,7 @@ impl PageTable {
         #[unroll]
         for k in 0..spans.pages() {
             let listed = if k == 0 {
-                page
+                raw_page.min_with(self.list.last_page)
             } else {
                 self.list.lookup(sequence, column.plus(comptime!(k as u32)))
             };
@@ -307,7 +352,7 @@ impl PageTable {
         }
         PageTable {
             list: self.list.clone(),
-            pin: PageEntry::new(sequence, column, page),
+            pin: PageEntry::new(sequence, column, raw_page),
             pin_start,
             bases,
             handed: self.handed.clone(),
@@ -316,24 +361,31 @@ impl PageTable {
         }
     }
 
-    /// The page `column` of sequence `sequence` lists: the handed entry where it names that cell,
-    /// else the table's [`lookup`](PageList::lookup).
-    fn cut_page(&self, sequence: u32, column: u32) -> u32 {
+    /// The raw (unclamped) page index `column` of sequence `sequence` lists: the handed entry where
+    /// it names that cell, else the table's [`raw_lookup`](PageList::raw_lookup).
+    fn cut_page_raw(&self, sequence: u32, column: u32) -> u32 {
         #[comptime]
         match &self.handed {
-            ComptimeOption::Some(handed) => self.page_from(handed, sequence, column),
-            ComptimeOption::None => self.list.lookup(sequence, column),
+            ComptimeOption::Some(handed) => self.raw_page_from(handed, sequence, column),
+            ComptimeOption::None => self.list.raw_lookup(sequence, column),
         }
     }
 
-    /// The page `column` of sequence `sequence` lists: `entry`'s where it names that cell, else
-    /// the table's.
-    fn page_from(&self, entry: &PageEntry, sequence: u32, column: u32) -> u32 {
+    /// The raw (unclamped) page index `column` of sequence `sequence` lists: `entry`'s where it
+    /// names that cell, else the table's.
+    fn raw_page_from(&self, entry: &PageEntry, sequence: u32, column: u32) -> u32 {
         let mut page = entry.page();
         if sequence != entry.sequence() || column != entry.column() {
-            page = self.list.lookup(sequence, column);
+            page = self.list.raw_lookup(sequence, column);
         }
         page
+    }
+
+    /// The page `column` of sequence `sequence` lists: `entry`'s where it names that cell, else the
+    /// table's, clamped to this pool.
+    fn page_from(&self, entry: &PageEntry, sequence: u32, column: u32) -> u32 {
+        self.raw_page_from(entry, sequence, column)
+            .min_with(self.list.last_page)
     }
 
     /// This table, its window unchanged, with the origin alignment and the handed entry given.
@@ -447,16 +499,21 @@ impl PageTable {
 
 #[cube]
 impl PageList {
-    /// The page column `column` of sequence `sequence` lists, clamped to the pool.
+    /// The raw (unclamped) page index column `column` of sequence `sequence` lists.
     ///
     /// A coordinate past the table, which only a masked read asks for, reads some cell at or before
     /// its last entry, never past it.
-    fn lookup(&self, sequence: u32, column: u32) -> u32 {
+    fn raw_lookup(&self, sequence: u32, column: u32) -> u32 {
         // No branch, so a window's reads schedule around the load, and only two bounds live
         // across the walk.
         let at = entry_at(sequence, column, self.sequence_stride, self.page_stride)
             .min_with(self.last_entry);
-        self.entries[at.cast::<usize>()].min_with(self.last_page)
+        self.entries[at.cast::<usize>()]
+    }
+
+    /// The page column `column` of sequence `sequence` lists, clamped to the pool.
+    fn lookup(&self, sequence: u32, column: u32) -> u32 {
+        self.raw_lookup(sequence, column).min_with(self.last_page)
     }
 }
 

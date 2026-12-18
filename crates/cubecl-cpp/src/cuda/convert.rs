@@ -242,6 +242,14 @@ cuda_op_with_out!(CastOp, |op, ctx| {
         } else {
             format!("{}({input_name}.x)", out_ty.to_cpp(ctx))
         }
+    } else if input.get_type(ctx).deref(ctx).is::<Float16x2Type>()
+        && out_ty.deref(ctx).is::<BFloat16x2Type>()
+    {
+        format!("__float22bfloat162_rn(__half22float2({input_name}))")
+    } else if input.get_type(ctx).deref(ctx).is::<BFloat16x2Type>()
+        && out_ty.deref(ctx).is::<Float16x2Type>()
+    {
+        format!("__float22half2_rn(__bfloat1622float2({input_name}))")
     } else if input.is_fp8_fp6_fp4(ctx) || input.is_packed_fp6_fp8_fp4(ctx) {
         cast_minifloat_to_half(ctx, input)
     } else if out_ty.is_fp8_fp6_fp4(ctx) || out_ty.is_packed_fp6_fp8_fp4(ctx) {

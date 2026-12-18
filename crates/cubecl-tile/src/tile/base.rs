@@ -159,7 +159,7 @@ impl Tile {
     /// The factor of `lhs · rhs` on `side`, loaded into the fragments this accumulator's
     /// [`mma`](Tile::mma) of them loads it into: what a kernel loads ahead of the contraction,
     /// handing `mma` both factors' fragments after. The factor as it is where the contraction
-    /// loads no grid of its own.
+    /// loads neither a fragment grid nor a single manual-MMA fragment of its own.
     ///
     /// # Assumptions
     ///
@@ -510,7 +510,33 @@ impl Tile {
         &self,
         #[comptime] writers: usize,
     ) -> SmemSlotsAccumulation<A> {
-        smem_slots::smem_slots_accumulation::<A>(self, writers)
+        smem_slots::smem_slots_accumulation::<A>(self, writers, true)
+    }
+
+    /// [`smem_slots_accumulation`](Tile::smem_slots_accumulation), eliding the entry cube barrier
+    /// when `reused` is `false`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `writers >= 1`.
+    /// - When `reused` is `false`, this accumulator is opened at most once per cube and no shared
+    ///   memory was allocated and freed earlier in the same cube.
+    ///
+    /// # Guarantees
+    ///
+    /// - When `reused` is `true`, synchronizes the cube before declaring the slot buffer so prior
+    ///   iterations and freed shared allocations finish before reuse.
+    /// - When `reused` is `false`, issues no entry cube barrier.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, when `writers == 0` or when `self` has a dynamic extent.
+    pub fn smem_slots_accumulation_reused<A: Numeric>(
+        &self,
+        #[comptime] writers: usize,
+        #[comptime] reused: bool,
+    ) -> SmemSlotsAccumulation<A> {
+        smem_slots::smem_slots_accumulation::<A>(self, writers, reused)
     }
 
     /// This tile's own box at this depth.
@@ -557,6 +583,12 @@ impl Tile {
     /// Whether this tile is backed by shared memory, the only space a `sync_cube()` orders.
     pub fn is_shared(&self) -> comptime_type!(bool) {
         queries::is_shared(self)
+    }
+
+    /// Whether reads of this tile must mask an overhanging window, underflowing signed origin, or
+    /// clamping boundary.
+    pub fn overhangs(&self) -> comptime_type!(bool) {
+        queries::overhangs(self)
     }
 
     /// This operand's window at `from` on `dimension`, reading zero past `until` (both in
@@ -683,6 +715,12 @@ impl Tile {
         navigation::widening_parts(self)
     }
 
+    /// The page table entry this already-cut tile's window was pinned with, or
+    /// [`PageEntry::unlisted`] if it is not read through a page table.
+    pub(crate) fn pinned_page_entry(&self) -> PageEntry {
+        navigation::pinned_page_entry(self)
+    }
+
     /// Cuts `region` and returns the page table entry that window was cut with, loaded from the
     /// table unless an entry handed to this tile already named it. It is [`PageEntry::unlisted`]
     /// for a tile not read through a page table.
@@ -690,11 +728,10 @@ impl Tile {
         navigation::read_page_entry(self, region)
     }
 
-    /// This tile, its cuts taking their page from `entry` where they name its sequence and column,
-    /// and from the table otherwise. `entry` must come from a tile reading the same table, keys
-    /// handing theirs to values included: it is neither checked nor clamped to the pool, so an
-    /// entry from another table reads the page that table lists. A tile not read through a page
-    /// table is unchanged.
+    /// This tile, its cuts taking their page from `entry` (clamped to this pool) where they name
+    /// its sequence and column, and from the table otherwise. `entry` should come from a tile
+    /// reading the same table, keys handing theirs to values included. A tile not read through a
+    /// page table is unchanged.
     pub fn with_page_entry(&self, entry: &PageEntry) -> Tile {
         navigation::with_page_entry(self, entry)
     }
@@ -1563,6 +1600,11 @@ impl Tile {
         scales::scale_in_word::<S>(self, word, coords)
     }
 
+    /// Where the packed field at `coords` sits within its `u32` word (in fields).
+    pub(crate) fn position_in_word(&self, coords: &Coords<u32>) -> u32 {
+        scales::position_in_word(self, coords)
+    }
+
     /// The load of these scales holding the one covering the value at `coords` of a tile spanning
     /// `values` written as `scales`, the mirror of [`scale_for`](Tile::scale_for)
     /// ([`Factor::write_at`]).
@@ -1637,6 +1679,16 @@ impl Tile {
         i: usize,
     ) -> MatrixView<'_, Vector<T, W>> {
         matrix::matrix_packed::<T, W>(self, dimensions, i)
+    }
+
+    /// The `i`-th batch matrix of a packed tile as its raw stored `u32` words (`WP` words a load),
+    /// unmasked where the tile does not overhang its buffer.
+    pub(crate) fn matrix_words<WP: Size>(
+        &self,
+        #[comptime] dimensions: MatrixDimensions,
+        i: usize,
+    ) -> MatrixView<'_, Vector<u32, WP>> {
+        matrix::matrix_words::<WP>(self, dimensions, i)
     }
 
     /// The fragment's grouped matrix, unpacked if packed; `cols` is in scalars.
