@@ -266,8 +266,7 @@ pub enum Decline {
     /// runs (a bulk copy, a tensor map): the table resolves one line at a time.
     PagingMovedByRuns,
     /// [`indexed`](crate::TileTensorLaunch::indexed) over a pool of pages whose scales span its
-    /// pages or positions unplaced: they are a pool of their own, placed by the same table before
-    /// they are stated.
+    /// pages or positions and are placed by a table of runs already, so they cannot be paged.
     ScalesOfAPoolUnpaged,
     /// [`indexed`](crate::TileTensorLaunch::indexed) with a table that is not plain `u32` entries,
     /// one a line, its axes its keys in their order: an entry is a coordinate.
@@ -548,9 +547,8 @@ impl Display for Decline {
             ),
             Decline::ScalesOfAPoolUnpaged => write!(
                 f,
-                "TileTensorLaunch::indexed: the scales of a pool of pages span its pages or \
-                 positions, so they are a pool of their own, placed by the same table before they \
-                 are stated"
+                "TileTensorLaunch::indexed: a scale of a pool of pages spans its pages or \
+                 positions and another table places it, so it cannot be paged"
             ),
             Decline::PagingMovedByRuns => write!(
                 f,

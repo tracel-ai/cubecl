@@ -1038,6 +1038,8 @@ fn paged_dequantize_kernel(pool: &TileTensor<'_>, out: &mut TileTensor<'_>, spac
 struct PagedPools {
     packed: bool,
     scaled: bool,
+    /// The scales arrive unplaced, for the values' table to page.
+    unplaced: bool,
 }
 
 /// `value(page, row, feature)`: distinct, inside a signed byte.
@@ -1131,9 +1133,13 @@ fn run_packed_paged(pools: PagedPools) -> Option<HostData> {
                 .dimensions(&[B, S])
                 .build()
                 .unwrap()
-                .arg()
-                .indexed(page_table(table.clone(), &[B, S]), Indexing::Coordinate(B))
-                .unwrap();
+                .arg();
+            let scales = match pools.unplaced {
+                true => scales,
+                false => scales
+                    .indexed(page_table(table.clone(), &[B, S]), Indexing::Coordinate(B))
+                    .unwrap(),
+            };
             values.scales(scales)
         }
         false => values,
@@ -1199,6 +1205,7 @@ fn a_packed_pool_reads_each_sequence_through_its_table() {
     check_packed_paged(PagedPools {
         packed: true,
         scaled: false,
+        unplaced: false,
     });
 }
 
@@ -1209,5 +1216,16 @@ fn a_packed_pool_under_paged_scales_reads_each_sequence_through_its_table() {
     check_packed_paged(PagedPools {
         packed: true,
         scaled: true,
+        unplaced: false,
+    });
+}
+
+/// Scales stated unplaced are pools all the same, paged by the table that pages their values.
+#[test]
+fn a_pool_pages_the_scales_it_is_under_with_it() {
+    check_packed_paged(PagedPools {
+        packed: true,
+        scaled: true,
+        unplaced: true,
     });
 }

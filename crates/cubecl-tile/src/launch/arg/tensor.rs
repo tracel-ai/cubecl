@@ -638,9 +638,8 @@ impl TileTensorLaunch {
     /// the one the position labels a page's positions, and sequence `b`'s position `s` lies in page
     /// `table[b, s / page_size]`, `page_size` the pool's extent along the position. The operand's
     /// extents along the two dimensions are the table's, checked on every read. The table is read
-    /// as each window is cut, once a page it holds. The scales of a
-    /// pool spanning either dimension are a pool of their own, placed by the same table before they
-    /// are stated.
+    /// as each window is cut, once a page it holds. A scale spanning either dimension is a pool of
+    /// its own: one stated unplaced is paged by the same table.
     ///
     /// # Errors
     ///
@@ -854,14 +853,45 @@ impl TileTensorLaunch {
         covering: bool,
     ) -> Result<Self, Decline> {
         self.spec = Arc::new(self.paged_spec(sequence, position, covering)?);
-        for scale in self.every_scale() {
-            let spans = |dimension| scale.spec.dimensions().contains(&dimension);
-            if (spans(sequence) || spans(position)) && scale.spec.paging().is_none() {
-                return Err(Decline::ScalesOfAPoolUnpaged);
-            }
+        for scale in &mut self.scales {
+            scale.page_as_scale(&table, &indexing, (sequence, position), covering)?;
         }
         self.index = Some((Box::new(table), indexing));
         Ok(self)
+    }
+
+    /// Pages this scale, and those it is under, by the pool's `table` wherever one spans either of
+    /// its `keys` and no table pages it already.
+    fn page_as_scale(
+        &mut self,
+        table: &TileTensorLaunch,
+        indexing: &Indexing,
+        keys: (Dimension, Dimension),
+        covering: bool,
+    ) -> Result<(), Decline> {
+        let (sequence, position) = keys;
+        let spans = |dimension| self.spec.dimensions().contains(&dimension);
+        if (spans(sequence) || spans(position)) && self.spec.paging().is_none() {
+            if self.index.is_some() {
+                return Err(Decline::ScalesOfAPoolUnpaged);
+            }
+            self.spec = Arc::new(self.paged_spec(sequence, position, covering)?);
+            self.index = Some((Box::new(table.table_again()), indexing.clone()));
+        }
+        for scale in &mut self.scales {
+            scale.page_as_scale(table, indexing, keys, covering)?;
+        }
+        Ok(())
+    }
+
+    /// Another binding of this [plain table](Self::plain_table).
+    fn table_again(&self) -> Self {
+        let tensor = self.plain_table().expect("a table was checked to be plain");
+        Self {
+            spec: self.spec.clone(),
+            runtime_map: self.runtime_map.clone(),
+            ..Self::new(tensor.clone(), self.element, 1, TileSpec::direct(&[]))
+        }
     }
 
     /// Every operand these values are under: what they are multiplied by, and what that is
