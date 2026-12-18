@@ -2052,6 +2052,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(records)]
     fn evict_unrecorded_drops_tuning_only_kernels_and_keeps_work_kernels() {
         let mut loader = loader(1);
         let logger = ServerLogger::default();
