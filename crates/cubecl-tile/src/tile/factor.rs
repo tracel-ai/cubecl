@@ -708,9 +708,12 @@ impl FactorExpand {
         }
         let scale_load = inner.clone().__expand_vector_tile_method(scope);
         let load_extent = scale_load.extent_along(scale_dim);
+        // Require `scale_dim` origin alignment to `count` so a single packed scale word holds all
+        // `count` consecutive block scales without crossing a 32-bit word boundary.
         let contiguous_in_word = scale_load.as_stated().step_along(scale_dim) == 1
             && load_extent >= count
-            && load_extent.is_multiple_of(count);
+            && load_extent.is_multiple_of(count)
+            && values.extent(scale_dim).is_multiple_of(count);
         contiguous_in_word.then_some(field)
     }
 

@@ -801,13 +801,19 @@ fn load_e2m1_run<T: Numeric, N: Size>(
         factor.innermost_packed_scale_field(space.clone(), dimensions.col_split, num_scales);
     let facts = decode_facts();
     let target_16bit = is_f16_or_bf16::<T>();
-    // Gate the f16x2 multiply path strictly on E4M3 scales (max product 6 * 448 = 2688 fits
-    // exactly in f16). Never route UE8M0 through f16 because its exponent range overflows f16.
+    // Gate the f16x2 multiply path strictly on E4M3 scales where `scale * decode_lift` fits in
+    // f16 (max E4M3 scale = 448.0, f16::MAX = 65504.0; admits Native E2M1 at lift = 1.0 and
+    // narrowed F16 Emulated E2M1 at lift = 128.0, while excluding BF16 Emulated E2M1 at
+    // lift = 16384.0 which would overflow f16 for scales >= 4.0). Never route UE8M0 through f16
+    // because its exponent range overflows f16.
+    let lift = decoder.decode_lift();
+    let lift_fits_f16 = comptime!(448.0f32 * lift <= 65504.0f32);
     let fast_e4m3_f16 = comptime!(
         packed_field.is_some_and(|field| field.fp8() == Some(Fp8Format::E4M3))
             && num_scales == 2
             && facts.native_f16
             && target_16bit
+            && lift_fits_f16
     );
     if comptime!(fast_e4m3_f16) {
         load_e2m1_run_e4m3_f16::<T, N, WP>(

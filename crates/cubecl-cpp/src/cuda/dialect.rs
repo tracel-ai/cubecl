@@ -139,32 +139,42 @@ pub(crate) const STREAMING_LOAD_HELPERS: &str = r#"
 template <typename T>
 __device__ __forceinline__ T cubecl_ldcs_1(const T* ptr) {
     uint16_t raw;
-    asm("ld.global.cs.u8 %0, [%1];" : "=h"(raw) : "l"(ptr));
+    asm volatile("ld.global.cs.u8 %0, [%1];" : "=h"(raw) : "l"(ptr));
     uint8_t byte = static_cast<uint8_t>(raw);
-    return reinterpret_cast<const T&>(byte);
+    T out;
+    memcpy(&out, &byte, sizeof(T));
+    return out;
 }
 template <typename T>
 __device__ __forceinline__ T cubecl_ldcs_2(const T* ptr) {
     uint16_t raw;
-    asm("ld.global.cs.b16 %0, [%1];" : "=h"(raw) : "l"(ptr));
-    return reinterpret_cast<const T&>(raw);
+    asm volatile("ld.global.cs.b16 %0, [%1];" : "=h"(raw) : "l"(ptr));
+    T out;
+    memcpy(&out, &raw, sizeof(T));
+    return out;
 }
 template <typename T>
 __device__ __forceinline__ T cubecl_ldcs_4(const T* ptr) {
     uint32_t raw;
-    asm("ld.global.cs.b32 %0, [%1];" : "=r"(raw) : "l"(ptr));
-    return reinterpret_cast<const T&>(raw);
+    asm volatile("ld.global.cs.b32 %0, [%1];" : "=r"(raw) : "l"(ptr));
+    T out;
+    memcpy(&out, &raw, sizeof(T));
+    return out;
 }
 template <typename T>
 __device__ __forceinline__ T cubecl_ldcs_8(const T* ptr) {
     uint2 raw;
-    asm("ld.global.cs.v2.b32 {%0, %1}, [%2];" : "=r"(raw.x), "=r"(raw.y) : "l"(ptr));
-    return reinterpret_cast<const T&>(raw);
+    asm volatile("ld.global.cs.v2.b32 {%0, %1}, [%2];" : "=r"(raw.x), "=r"(raw.y) : "l"(ptr));
+    T out;
+    memcpy(&out, &raw, sizeof(T));
+    return out;
 }
 template <typename T>
 __device__ __forceinline__ T cubecl_ldcs_16(const T* ptr) {
     uint4 raw;
-    asm("ld.global.cs.v4.b32 {%0, %1, %2, %3}, [%4];" : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w) : "l"(ptr));
-    return reinterpret_cast<const T&>(raw);
+    asm volatile("ld.global.cs.v4.b32 {%0, %1, %2, %3}, [%4];" : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w) : "l"(ptr));
+    T out;
+    memcpy(&out, &raw, sizeof(T));
+    return out;
 }
 "#;

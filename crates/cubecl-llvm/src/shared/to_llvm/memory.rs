@@ -310,7 +310,10 @@ fn try_nvptx_streaming_load(
     res_cube_ty: TypeHandle,
     res_ty: TypeHandle,
 ) -> Option<Value> {
-    use crate::{nvptx::registers::registers_result_ty, shared::plane::bitcast};
+    use crate::{
+        nvptx::{address::NvptxSpace, registers::registers_result_ty},
+        shared::plane::bitcast,
+    };
 
     if ctx.target() != LlvmTarget::Nvptx {
         return None;
@@ -339,13 +342,14 @@ fn try_nvptx_streaming_load(
         _ => return None,
     };
 
-    let ptr_to_int = llvm::PtrToIntOp::new(ctx, ptr, i64_ty);
+    let global_ptr = NvptxSpace::Global.cast(ctx, rewriter, ptr);
+    let ptr_to_int = llvm::PtrToIntOp::new(ctx, global_ptr, i64_ty);
     let addr = insert(ctx, rewriter, &ptr_to_int);
     let count = reg_tys.len();
     let asm_ty = registers_result_ty(ctx, reg_tys);
-    // Read-only non-peer global memory is immutable for the kernel's lifetime, so the load
-    // carries no side effects and LLVM can schedule, hoist, and pipeline it freely.
-    let asm = llvm::InlineAsmOp::new(ctx, asm_ty, vec![addr], template, constraints, false);
+    // Keep `has_side_effects = true` so LLVM never speculatively hoists a guarded `ld.global.cs`
+    // past an overhang bounds check (which would fault with illegal memory access).
+    let asm = llvm::InlineAsmOp::new(ctx, asm_ty, vec![addr], template, constraints, true);
     let raw = insert(ctx, rewriter, &asm);
     let bits = match size {
         1 => trunc_to_i8(ctx, rewriter, raw),
