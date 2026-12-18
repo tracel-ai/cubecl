@@ -427,14 +427,18 @@ impl<Storage: StorageAllocator> MemoryManagement<Storage> {
     ///
     /// # Errors
     ///
-    /// [`IoError::ExternalResourceRefused`] when `handle` reaches no external storage, or another
-    /// handle or binding still holds it, which leaves it in place; `handle` is dropped either way.
-    /// Whatever the storage answers otherwise.
+    /// `handle`, back, with [`IoError::ExternalResourceRefused`] when it reaches no external
+    /// storage, or another handle or binding still holds it, which leaves it in place.
+    ///
+    /// # Panics
+    ///
+    /// When the storage holds no registration of the storage `handle` reaches, which
+    /// [`adopt_external`](Self::adopt_external) assumes it does.
     pub fn unregister_external(
         &mut self,
         handle: ManagedMemoryHandle,
         failures: &mut ErrorGraph,
-    ) -> Result<Storage::Resource, IoError> {
+    ) -> Result<Storage::Resource, (ManagedMemoryHandle, IoError)> {
         self.reserver.unregister_external(handle, failures)
     }
 
@@ -740,7 +744,7 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
         &mut self,
         handle: ManagedMemoryHandle,
         failures: &mut ErrorGraph,
-    ) -> Result<Storage::Resource, IoError> {
+    ) -> Result<Storage::Resource, (ManagedMemoryHandle, IoError)> {
         let descriptor = handle.descriptor();
         if !descriptor.is_allocated()
             || !matches!(
@@ -748,14 +752,18 @@ impl<Storage: StorageAllocator> MemoryReserver<Storage> {
                 PoolPosition::External
             )
         {
-            return Err(external_refused(
-                "the handle was not registered from outside",
-            ));
+            let refused = external_refused("the handle was not registered from outside");
+            return Err((handle, refused));
         }
-        let storage = self.external.take(handle, failures).ok_or_else(|| {
-            external_refused("another handle or binding still holds the external storage")
+        let storage = self.external.take(handle, failures).map_err(|handle| {
+            let refused =
+                external_refused("another handle or binding still holds the external storage");
+            (handle, refused)
         })?;
-        self.storage.unregister_external(storage)
+        Ok(self
+            .storage
+            .unregister_external(storage)
+            .expect("the storage should hold the registration its external pool adopted"))
     }
 
     /// The allocation behind `binding`.
@@ -1393,7 +1401,7 @@ mod tests {
     }
 
     /// Only external storage nothing else holds is unregistered: a reservation, and storage a
-    /// clone still holds, are refused and stay where they are.
+    /// clone still holds, are refused, stay where they are, and their handles come back.
     #[test_log::test]
     fn only_external_storage_held_by_its_handle_alone_is_unregistered() {
         let mut memory = memory(MemoryConfiguration::ExclusivePages);
@@ -1403,11 +1411,16 @@ mod tests {
         let clone = handle.clone();
 
         for (case, handle) in [("a reservation", reserved), ("a held handle", handle)] {
-            let refused = memory.unregister_external(handle, &mut failures);
+            let (handle, refused) = memory
+                .unregister_external(handle, &mut failures)
+                .expect_err(case);
             assert!(
-                matches!(refused, Err(IoError::ExternalResourceRefused { .. })),
+                matches!(refused, IoError::ExternalResourceRefused { .. }),
                 "{case}: {refused:?}"
             );
+            memory
+                .get_resource(handle.to_binding(), None, None)
+                .expect("the handle given back should still resolve");
         }
         assert_eq!(memory.memory_report().external.page_count, 1);
         memory

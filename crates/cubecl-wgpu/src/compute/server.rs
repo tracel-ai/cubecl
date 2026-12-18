@@ -22,7 +22,7 @@ use cubecl_core::{
     prelude::*,
     server::{
         CopyDescriptor, Handle, IoError, KernelArguments, LaunchError, ProfileError,
-        ProfilingToken, ServerCommunication, ServerError, ServerUtilities,
+        ProfilingToken, ServerCommunication, ServerError, ServerUtilities, UnregisterExternalError,
     },
     zspace::{Strides, strides},
 };
@@ -1084,16 +1084,23 @@ impl<C: WgpuCompiler> ServerStorage for WgpuComputeServer<C> {
         &mut self,
         handle: Handle,
         stream_id: StreamId,
-    ) -> Result<WgpuResource, ServerError> {
-        self.refuse_external_while_recording(
+    ) -> Result<WgpuResource, UnregisterExternalError> {
+        if let Err(error) = self.refuse_external_while_recording(
             stream_id,
             "a stream is recording a graph: unregister after recording",
-        )?;
+        ) {
+            return Err(UnregisterExternalError::new(handle, error));
+        }
         // Any stream's queued tasks may hold the buffer. Run and submit them all, so none still
         // holds it and its work reaches the queue before the owner gets the buffer back.
         self.scheduler.flush_all();
         let (stream, failures) = self.scheduler.get_or_insert_and_failures(&handle.stream);
-        Ok(stream.memory.unregister_external(handle.memory, failures)?)
+        stream
+            .memory
+            .unregister_external(handle.memory, failures)
+            .map_err(|(memory, error)| {
+                UnregisterExternalError::new(Handle { memory, ..handle }, error.into())
+            })
     }
 }
 

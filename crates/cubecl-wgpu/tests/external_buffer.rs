@@ -14,10 +14,10 @@ use cubecl_core::server::Handle;
 use cubecl_environment::future::block_on;
 use cubecl_server::memory_management::{MemoryPoolReport, MemoryScope};
 use cubecl_server::runtime::Runtime;
-use cubecl_server::server::{IoError, ServerError};
+use cubecl_server::server::{IoError, ServerError, UnregisterExternalError};
 use cubecl_wgpu::{
     AutoCompiler, AutoGraphicsApi, RuntimeOptions, WgpuDevice, WgpuResource, WgpuRuntime,
-    WgpuServer, WgpuSetup, wgpu,
+    WgpuServer, WgpuSetup, WgslCompiler, wgpu,
 };
 
 type Server = WgpuServer<AutoCompiler>;
@@ -121,6 +121,40 @@ fn refusal<T: Debug>(result: Result<T, ServerError>) -> String {
         Err(ServerError::Io(IoError::ExternalResourceRefused { reason, .. })) => reason.to_string(),
         other => panic!("expected an external resource refusal, got {other:?}"),
     }
+}
+
+/// Why unregistering was refused as external storage, and the handle the refusal gave back.
+fn unregister_refusal(result: Result<WgpuResource, UnregisterExternalError>) -> (Handle, String) {
+    let (handle, error) = result
+        .expect_err("the unregistration should be refused")
+        .into_parts();
+    (handle, refusal::<()>(Err(error)))
+}
+
+/// A view of `values` that registers here: in a buffer of the owner's, or where kernels reach
+/// buffers by device address (SPIR-V), in one another runtime allocated, with its address and
+/// the claim that keeps it allocated.
+fn registrable_view(setup: &WgpuSetup, client: &Client, values: &[f32]) -> WgpuResource {
+    if client.name() != "wgpu<spirv>" {
+        let buffer = buffer(setup, VIEW, USAGE);
+        setup.queue.write_buffer(&buffer, 0, f32::as_bytes(values));
+        setup.queue.submit([]);
+        return WgpuResource::from_external_buffer(buffer, 0, VIEW);
+    }
+    let (_, owner_device) = runtime();
+    let owner = <WgpuRuntime>::client(&owner_device);
+    let resource = owner
+        .get_resource::<Server>(owner.create_from_slice(f32::as_bytes(values)))
+        .expect("the owner's handle should resolve");
+    let view = resource.resource().clone();
+    let address = view
+        .address()
+        .expect("a SPIR-V runtime's buffer should carry its device address");
+    // SAFETY: `address` is the device address of `view.buffer`, which the claim keeps allocated.
+    unsafe {
+        WgpuResource::from_external_buffer_with_address(view.buffer, address, view.offset, VIEW)
+    }
+    .retain(Arc::new(resource))
 }
 
 /// Whether kernels here address buffers by device address, which no buffer wgpu allocates
@@ -283,34 +317,67 @@ fn an_unregistered_buffer_comes_back_with_the_kernels_results() {
     assert_eq!(f32::from_bytes(&read), vec![0.0; LEN].as_slice());
 }
 
-/// A registration another handle holds is not handed back, and stays usable through that handle.
+/// A registration another handle holds is not handed back: the refusal gives the handle back,
+/// still usable, and unregistering it again once nothing else holds it hands the buffer back.
 #[test]
-fn unregistering_a_held_buffer_is_refused_and_keeps_it() {
+fn a_refused_unregistration_gives_the_handle_back() {
     let (setup, device) = runtime();
     let client = <WgpuRuntime>::client(&device);
-    let buffer = buffer(setup, VIEW, USAGE);
-    if refused_without_address(&client, &buffer) {
-        return;
-    }
     let (values, doubled) = values();
-    setup.queue.write_buffer(&buffer, 0, f32::as_bytes(&values));
-    setup.queue.submit([]);
+    let view = registrable_view(setup, &client, &values);
+    let buffer = view.buffer.clone();
 
     let handle = client
-        .register_external::<Server>(WgpuResource::from_external_buffer(buffer.clone(), 0, VIEW))
+        .register_external::<Server>(view)
         .expect("a valid view should register");
     let clone = handle.clone();
-    let reason = refusal(client.unregister_external::<Server>(handle));
+    let (handle, reason) = unregister_refusal(client.unregister_external::<Server>(handle));
     assert!(reason.contains("still holds"), "{reason}");
 
-    double_in_place(&client, &clone);
+    double_in_place(&client, &handle);
     let read = client
-        .read_one(clone.clone())
-        .expect("the clone should still be readable");
+        .read_one(handle.clone())
+        .expect("the handle given back should be readable");
     assert_eq!(f32::from_bytes(&read), doubled.as_slice());
+    drop(clone);
     let view = client
-        .unregister_external::<Server>(clone)
-        .expect("the last handle should unregister");
+        .unregister_external::<Server>(handle)
+        .expect("the handle given back, held alone, should unregister");
+    assert!(view.buffer == buffer, "the registered buffer");
+    assert_eq!(external_pool(&client).page_count, 0);
+}
+
+/// A handle the client refuses before the device sees it, as another device's or for another
+/// server type, comes back too, still registered.
+#[test]
+fn a_handle_the_client_refuses_comes_back() {
+    let (setup, device) = runtime();
+    let (_, other_device) = runtime();
+    let client = <WgpuRuntime>::client(&device);
+    let other = <WgpuRuntime>::client(&other_device);
+    let view = registrable_view(setup, &client, &values().0);
+    let buffer = view.buffer.clone();
+    let handle = client
+        .register_external::<Server>(view)
+        .expect("a valid view should register");
+
+    let refused = other
+        .unregister_external::<Server>(handle)
+        .expect_err("another device's client should refuse the handle");
+    assert!(
+        matches!(refused.error(), ServerError::ForeignHandle { .. }),
+        "{refused}"
+    );
+    let refused = client
+        .unregister_external::<WgpuServer<WgslCompiler>>(refused.into_handle())
+        .expect_err("another server type should be refused");
+    assert!(
+        matches!(refused.error(), ServerError::ServiceMismatch { .. }),
+        "{refused}"
+    );
+    let view = client
+        .unregister_external::<Server>(refused.into_handle())
+        .expect("the handle given back should unregister");
     assert!(view.buffer == buffer, "the registered buffer");
 }
 
@@ -394,9 +461,9 @@ fn registration_is_refused_while_a_stream_records() {
         0,
         VIEW,
     ));
-    let unregistered = client.unregister_external::<Server>(handle.clone());
+    let (handle, unregistered) = unregister_refusal(client.unregister_external::<Server>(handle));
     let graph = client.stop_capture().expect("the recording should seal");
-    for reason in [refusal(registered), refusal(unregistered)] {
+    for reason in [refusal(registered), unregistered] {
         assert!(reason.contains("recording a graph"), "{reason}");
     }
 
@@ -405,7 +472,7 @@ fn registration_is_refused_while_a_stream_records() {
         .read_one(handle.clone())
         .expect("the replay's output should be readable");
     assert_eq!(f32::from_bytes(&read), doubled.as_slice(), "doubled once");
-    let reason = refusal(client.unregister_external::<Server>(handle.clone()));
+    let (handle, reason) = unregister_refusal(client.unregister_external::<Server>(handle));
     assert!(
         reason.contains("still holds"),
         "the graph holds it: {reason}"

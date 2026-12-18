@@ -55,6 +55,12 @@ impl ManagedMemoryHandle {
         Arc::strong_count(&self.descriptor) <= 1
     }
 
+    /// Whether nothing but this handle and the pool's refers to the allocation, so dropping this
+    /// one frees it.
+    pub fn is_held_alone(&self) -> bool {
+        Arc::strong_count(&self.descriptor) <= 2
+    }
+
     /// A binding that keeps the allocation reserved while it lives, giving up
     /// this handle's claim on it.
     pub fn binding(self) -> ManagedMemoryBinding {

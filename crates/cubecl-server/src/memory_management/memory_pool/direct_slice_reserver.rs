@@ -114,9 +114,9 @@ impl DirectSliceReserver {
         handle
     }
 
-    /// Take the slice `handle` reaches out of the pool once `handle` is dropped, when nothing
-    /// else holds it, and the storage it held, which the pool will not deallocate: `None`, the
-    /// slice kept, while another handle or binding holds it.
+    /// Take the slice `handle` reaches out of the pool when nothing but `handle` holds it, and the
+    /// storage it held, which the pool will not deallocate. While another handle or binding holds
+    /// it, the slice stays and `handle` comes back.
     ///
     /// # Panics
     ///
@@ -125,7 +125,7 @@ impl DirectSliceReserver {
         &mut self,
         handle: ManagedMemoryHandle,
         failures: &mut ErrorGraph,
-    ) -> Option<StorageHandle> {
+    ) -> Result<StorageHandle, ManagedMemoryHandle> {
         let index = handle.descriptor().slice();
         let entry = self
             .slices
@@ -137,11 +137,13 @@ impl DirectSliceReserver {
                 .is_some_and(|slice| slice.descriptor() == handle.descriptor()),
             "a handle should name its allocation's current location"
         );
-        core::mem::drop(handle);
-        let mut slice = entry.take_if(|slice| slice.is_free())?;
+        if !handle.is_held_alone() {
+            return Err(handle);
+        }
+        let mut slice = entry.take().expect("the slice was checked above");
         slice.tainted.clear(failures);
         self.vacant.push(index);
-        Some(slice.storage)
+        Ok(slice.storage)
     }
 
     /// Bring the pool back under its reclaim watermark, returning free slices
@@ -596,7 +598,7 @@ mod tests {
                 .storage
                 .id;
             let taken = pool.take(handle, &mut ErrorGraph::default());
-            assert_eq!(taken.map(|storage| storage.id), Some(id));
+            assert_eq!(taken.ok().map(|storage| storage.id), Some(id));
             id
         };
 
@@ -615,28 +617,29 @@ mod tests {
         );
     }
 
-    /// A slice another handle or a binding holds stays in the pool, and goes back on an
-    /// explicit cleanup once nothing holds it.
+    /// A slice another handle or a binding holds stays in the pool, and the handle comes back,
+    /// to take it once nothing else holds it.
     #[test_log::test]
     fn a_held_slice_is_not_taken() {
         let mut storage = CountingStorageAllocator::default();
         let mut pool = kept_pool(None);
         let handle = adopted_into(&mut pool, &mut storage);
         let clone = handle.clone();
-        let binding = clone.to_binding();
+        let binding = handle.to_binding();
 
-        assert!(pool.take(handle, &mut ErrorGraph::default()).is_none());
-        assert!(pool.take(clone, &mut ErrorGraph::default()).is_none());
-        assert_eq!(pool.report().page_count, 1, "the binding holds it");
+        let handle = pool
+            .take(handle, &mut ErrorGraph::default())
+            .expect_err("a clone holds the slice");
+        core::mem::drop(clone);
+        let handle = pool
+            .take(handle, &mut ErrorGraph::default())
+            .expect_err("a binding holds the slice");
+        assert_eq!(pool.report().page_count, 1);
         core::mem::drop(binding);
 
-        pool.cleanup(
-            &mut storage,
-            0,
-            Cleanup::Explicit,
-            &mut ErrorGraph::default(),
-        );
-        assert_eq!(storage.into_deallocated().len(), 1);
+        pool.take(handle, &mut ErrorGraph::default())
+            .expect("the handle given back should hold the slice alone");
+        assert_eq!(pool.report().page_count, 0);
     }
 
     /// A guard of a location naming no slice is refused.

@@ -1269,25 +1269,64 @@ pub trait ServerStorage: Server {
     ///
     /// - Every implementation submits the work queued on `handle`, on any stream, before it hands
     ///   the resource back, and refuses while a stream records a graph.
-    /// - `handle` is dropped either way: refused, its memory goes back on an explicit cleanup
-    ///   once nothing holds it, as for any registered handle.
+    /// - Every refusal gives `handle` back, still registered and as usable as before, to retry
+    ///   once nothing else holds its memory. Dropped instead, its memory goes back on an explicit
+    ///   cleanup once nothing holds it, as for any registered handle.
     ///
     /// # Errors
     ///
-    /// [`IoError::ExternalResourceRefused`] when the server registers no external storage, which
-    /// is the default, `handle` was not registered from outside, another handle or binding still
-    /// holds its memory, or a stream records a graph.
+    /// `handle`, back, with [`IoError::ExternalResourceRefused`] when the server registers no
+    /// external storage, which is the default, `handle` was not registered from outside, another
+    /// handle or binding still holds its memory, or a stream records a graph.
     fn unregister_external(
         &mut self,
         handle: Handle,
         stream_id: StreamId,
-    ) -> Result<<Self::Storage as StorageAllocator>::Resource, ServerError> {
-        let _ = (handle, stream_id);
-        Err(IoError::ExternalResourceRefused {
+    ) -> Result<<Self::Storage as StorageAllocator>::Resource, UnregisterExternalError> {
+        let _ = stream_id;
+        let refused = IoError::ExternalResourceRefused {
             reason: "this runtime registers no external storage".into(),
             backtrace: BackTrace::capture(),
+        };
+        Err(UnregisterExternalError::new(handle, refused.into()))
+    }
+}
+
+/// A refused [unregistration](ServerStorage::unregister_external) of storage registered from
+/// outside: the handle it was given, still registered and usable, and why.
+///
+/// Like [`Arc::try_unwrap`], the refusal hands back what it was given, so the caller can keep
+/// using the handle, or retry once nothing else holds its memory.
+#[derive(Debug, Error)]
+#[error("{error}")]
+pub struct UnregisterExternalError {
+    handle: Handle,
+    // Boxed, so the result of an unregistration stays small.
+    error: Box<ServerError>,
+}
+
+impl UnregisterExternalError {
+    /// The refusal to unregister `handle`, for `error`.
+    pub fn new(handle: Handle, error: ServerError) -> Self {
+        Self {
+            handle,
+            error: Box::new(error),
         }
-        .into())
+    }
+
+    /// Why the unregistration was refused.
+    pub fn error(&self) -> &ServerError {
+        &self.error
+    }
+
+    /// The handle, back.
+    pub fn into_handle(self) -> Handle {
+        self.handle
+    }
+
+    /// The handle, back, and why the unregistration was refused.
+    pub fn into_parts(self) -> (Handle, ServerError) {
+        (self.handle, *self.error)
     }
 }
 

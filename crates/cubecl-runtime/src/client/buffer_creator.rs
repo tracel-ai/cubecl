@@ -7,7 +7,7 @@ use crate::{
     memory_management::MemoryAllocationMode,
     server::{
         CopyDescriptor, Handle, IoError, MemoryLayout, MemoryLayoutDescriptor,
-        MemoryLayoutStrategy, Server, ServerError, ServerStorage,
+        MemoryLayoutStrategy, Server, ServerError, ServerStorage, UnregisterExternalError,
     },
     storage::{HostImport, StorageAllocator},
 };
@@ -198,14 +198,23 @@ impl<'a> BufferCreator<'a> {
     }
 
     /// The resource `handle`, registered from outside the runtime, was registered with, on a
-    /// server of type `S`.
+    /// server of type `S`, or `handle` back with why it was refused.
     pub fn unregister_external<S: ServerStorage>(
         &self,
         handle: Handle,
-    ) -> Result<<S::Storage as StorageAllocator>::Resource, ServerError> {
-        local(self.client.service_id(), &handle.to_binding())?;
-        on_stream_as::<S, _>(self.client, move |server, stream_id| {
-            server.unregister_external(handle, stream_id)
+    ) -> Result<<S::Storage as StorageAllocator>::Resource, UnregisterExternalError> {
+        if let Err(error) = local(self.client.service_id(), &handle.to_binding()) {
+            return Err(UnregisterExternalError::new(handle, error));
+        }
+        // Lent to the call, so a call refused before it runs leaves the handle to give back.
+        let mut handle = Some(handle);
+        on_stream_as::<S, _>(self.client, |server, stream_id| {
+            let handle = handle.take().expect("the call should take the handle once");
+            Ok(server.unregister_external(handle, stream_id))
+        })
+        .unwrap_or_else(|error| {
+            let handle = handle.expect("a call refused before it runs should leave the handle");
+            Err(UnregisterExternalError::new(handle, error))
         })
     }
 

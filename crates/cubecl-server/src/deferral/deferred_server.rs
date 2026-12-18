@@ -21,6 +21,7 @@ use crate::server::{
     BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, CubeCount, Handle,
     KernelArguments, PeerAccess, ProfileError, ProfilingToken, Reduction, SendOutcome, SendReport,
     Server, ServerCommunication, ServerError, ServerStorage, ServerUtilities,
+    UnregisterExternalError,
 };
 use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 
@@ -550,7 +551,7 @@ impl<S: DeferredRunner> ServerStorage for DeferredServer<S> {
         &mut self,
         handle: Handle,
         stream_id: StreamId,
-    ) -> Result<<Self::Storage as StorageAllocator>::Resource, ServerError> {
+    ) -> Result<<Self::Storage as StorageAllocator>::Resource, UnregisterExternalError> {
         self.resolve_pending();
         self.inner.unregister_external(handle, stream_id)
     }

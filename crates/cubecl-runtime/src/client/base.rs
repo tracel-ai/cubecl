@@ -20,7 +20,7 @@ use crate::{
     server::{
         CommunicationSkips, CopyDescriptor, CubeCount, Handle, KernelArguments, MemoryLayout,
         MemoryLayoutDescriptor, PeerAccess, ProfileError, ReduceOperation, Server, ServerError,
-        ServerStorage, ServerUtilities,
+        ServerStorage, ServerUtilities, UnregisterExternalError,
     },
     storage::{HostImport, ManagedResource, StorageAllocator},
     throughput::{ThroughputError, ThroughputKey, ThroughputValue},
@@ -569,11 +569,12 @@ impl Client {
     /// # Guarantees
     ///
     /// The work queued on `handle`, on any stream, is submitted before the resource comes back.
-    /// `handle` is dropped either way: refused, its memory goes back on an explicit cleanup once
-    /// nothing holds it.
+    /// Every refusal gives `handle` back, still registered and as usable as before, to retry once
+    /// nothing else holds its memory.
     ///
     /// # Errors
     ///
+    /// `handle`, back, in an [`UnregisterExternalError`] with
     /// [`ServerError::ServiceMismatch`] when the server is not an `S`,
     /// [`ServerError::ForeignHandle`] for a handle of another device, and
     /// [`IoError::ExternalResourceRefused`](crate::server::IoError::ExternalResourceRefused) on a
@@ -582,7 +583,7 @@ impl Client {
     pub fn unregister_external<S: ServerStorage>(
         &self,
         handle: Handle,
-    ) -> Result<<S::Storage as StorageAllocator>::Resource, ServerError> {
+    ) -> Result<<S::Storage as StorageAllocator>::Resource, UnregisterExternalError> {
         BufferCreator::new(self).unregister_external::<S>(handle)
     }
 
