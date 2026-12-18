@@ -189,6 +189,7 @@ fn keep_nvptx_scaled_forms(props: &mut DeviceProperties) {
         }
         let fp4 = config.a_type == pairs
             && config.b_type == pairs
+            && (config.m, config.n, config.k) == (16, 8, 64)
             && match config.scales_factor {
                 2 => config.scales_type == ue8m0,
                 4 => config.scales_type == ue8m0 || config.scales_type == e4m3,

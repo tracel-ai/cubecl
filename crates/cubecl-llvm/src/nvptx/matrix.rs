@@ -650,13 +650,13 @@ pub(crate) fn mma_manual_scaled(
         .lookup_most_recent_type(op.scales_a(ctx))
         .unwrap_or_else(|| op.scales_a(ctx).get_type(ctx))
         .scalar_ty(ctx);
-    let scale = scale_type_name(ctx, scale_elem);
-    let form = cd_elem
-        .is_float32(ctx)
-        .then(|| {
-            scale.and_then(|scale| scaled_mma_form(ctx, a_elem, b_elem, (m, n, k), factor, scale))
-        })
-        .flatten();
+    let form = scale_type_name(ctx, scale_elem).and_then(|scale| {
+        let (kind, a_name, b_name) = cd_elem
+            .is_float32(ctx)
+            .then(|| scaled_mma_form(ctx, a_elem, b_elem, (m, n, k), factor, scale))
+            .flatten()?;
+        Some((kind, a_name, b_name, scale))
+    });
     let Some((kind, a_name, b_name, scale)) = form else {
         let config = format!(
             "{} x {} into {} ({m}x{n}x{k}), {} scales, {factor} along k",
@@ -698,8 +698,8 @@ pub(crate) fn mma_manual_scaled(
     Ok(())
 }
 
-/// The NVVM intrinsic family, operand type names, and scale suffix for a supported block-scaled
-/// `mma` into `f32`, or `None` when NVPTX has no lowering for it.
+/// The NVVM intrinsic family and operand type names for a supported block-scaled `mma` into `f32`,
+/// or `None` when NVPTX has no lowering for it.
 fn scaled_mma_form(
     ctx: &Context,
     a_elem: TypeHandle,
@@ -707,7 +707,7 @@ fn scaled_mma_form(
     shape: (usize, usize, usize),
     factor: usize,
     scale: &'static str,
-) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+) -> Option<(&'static str, &'static str, &'static str)> {
     let pairs = |elem: TypeHandle| elem.deref(ctx).is::<Float4E2M1x2Type>();
     let fp8 = |elem: TypeHandle| {
         let elem = elem.deref(ctx);
@@ -717,12 +717,14 @@ fn scaled_mma_form(
     };
     match factor {
         1 if shape == (16, 8, 32) && scale == "ue8m0" => {
-            Some(("mxf8f6f4", fp8(a_elem)?, fp8(b_elem)?, scale))
+            Some(("mxf8f6f4", fp8(a_elem)?, fp8(b_elem)?))
         }
-        2 if pairs(a_elem) && pairs(b_elem) && scale == "ue8m0" => {
-            Some(("mxf4nvf4", "e2m1", "e2m1", scale))
+        2 if shape == (16, 8, 64) && pairs(a_elem) && pairs(b_elem) && scale == "ue8m0" => {
+            Some(("mxf4nvf4", "e2m1", "e2m1"))
         }
-        4 if pairs(a_elem) && pairs(b_elem) => Some(("mxf4nvf4", "e2m1", "e2m1", scale)),
+        4 if shape == (16, 8, 64) && pairs(a_elem) && pairs(b_elem) => {
+            Some(("mxf4nvf4", "e2m1", "e2m1"))
+        }
         _ => None,
     }
 }

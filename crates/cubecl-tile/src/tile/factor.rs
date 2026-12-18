@@ -13,7 +13,7 @@ use cubecl::prelude::*;
 use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn};
 
-use crate::layout::projection::Divisor;
+use crate::layout::projection::{Divisor, Projection};
 use crate::layout::storage::vector_tile::VectorTile;
 use crate::operand::packing::{Field, Packing};
 use crate::ops::matmul::leaf::scale::Side;
@@ -222,14 +222,35 @@ impl Factor {
     pub fn calibrate_from<F: Float>(&self, src: &Tile, coarse: f32, #[comptime] value: QuantValue) {
         intrinsic!(|scope| self.calibrate_innermost::<F>(scope, src, coarse, value))
     }
-}
 
-#[cube]
-impl Factor {
-    /// The innermost scale word's sub-word phase (in scales, `0..per_word`) along the innermost
-    /// physical axis packed by `Divisor::Static(per_word)`; `0` where none is divided.
-    pub(crate) fn word_residue_modulo(&self, #[comptime] per_word: usize) -> u32 {
-        intrinsic!(|scope| self.innermost_word_residue(scope, per_word))
+    /// The innermost scale word's sub-word phase (in scales, `0..per_word`) along the contraction
+    /// physical axis addressing any dimension in `along`: accepts `Divisor::Static(per_word)` (in
+    /// blocks) or `Divisor::Static(per_word * block_value_count)` (in values, divided by
+    /// `block_value_count`), and returns `0` where none is divided.
+    pub fn word_residue_modulo(
+        &self,
+        #[comptime] along: Vec<Dimension>,
+        #[comptime] per_word: usize,
+        #[comptime] block_value_count: usize,
+    ) -> u32 {
+        intrinsic!(|scope| self.innermost_word_residue(scope, &along, per_word, block_value_count))
+    }
+
+    /// The `(physical_axis, divisor)` of the innermost scale tile's contraction axis when its
+    /// divisor is neither `1`, `per_word`, nor `per_word * block_value_count`; `None` when valid
+    /// or not in memory.
+    pub fn invalid_word_divisor(
+        &self,
+        #[comptime] along: Vec<Dimension>,
+        #[comptime] per_word: usize,
+        #[comptime] block_value_count: usize,
+    ) -> comptime_type!(Option<(usize, Divisor)>) {
+        intrinsic!(|scope| self.innermost_invalid_word_divisor(
+            scope,
+            &along,
+            per_word,
+            block_value_count
+        ))
     }
 }
 
@@ -639,7 +660,13 @@ impl FactorExpand {
     }
 
     /// [`Factor::word_residue_modulo`] as the kernel expands.
-    fn innermost_word_residue(&self, scope: &Scope, per_word: usize) -> NativeExpand<u32> {
+    fn innermost_word_residue(
+        &self,
+        scope: &Scope,
+        along: &[Dimension],
+        per_word: usize,
+        block_value_count: usize,
+    ) -> NativeExpand<u32> {
         let Some(scale) = self.leaves().next() else {
             return NativeExpand::from_lit(scope, 0u32);
         };
@@ -648,20 +675,67 @@ impl FactorExpand {
         };
         let projection = mem.clone().__expand_projection_method(scope);
         let map = mem.__expand_map_method(scope);
-        for pa in (0..projection.physical_rank()).rev() {
-            match projection.physical_axis(pa).as_stated().divisor {
-                Divisor::Static(d) if d == per_word => {
-                    return map.residues.__expand_at_method(scope, pa.into());
+        match word_residue_axis(&projection, along, per_word, block_value_count) {
+            Ok(Some((pa, 1))) => map.residues.__expand_at_method(scope, pa.into()),
+            Ok(Some((pa, unit))) => {
+                let residue = map.residues.__expand_at_method(scope, pa.into());
+                if let Some(c) = residue.expand.as_const() {
+                    NativeExpand::from_lit(scope, c.as_u32() / unit as u32)
+                } else {
+                    let unit = NativeExpand::from_lit(scope, unit as u32);
+                    DivExpand::__expand_div_method(residue, scope, unit)
                 }
-                Divisor::Static(1) => continue,
-                other => panic!(
-                    "Factor::word_residue_modulo: expected static divisor {per_word} along \
-                     word-packed scale axis {pa}, got {other:?}"
-                ),
             }
+            Ok(None) => NativeExpand::from_lit(scope, 0u32),
+            Err((pa, other)) => panic!(
+                "Factor::word_residue_modulo: expected static divisor {per_word} or {} along \
+                 word-packed scale axis {pa}, got {other:?}",
+                per_word * block_value_count
+            ),
         }
-        NativeExpand::from_lit(scope, 0u32)
     }
+
+    /// [`Factor::invalid_word_divisor`] as the kernel expands.
+    fn innermost_invalid_word_divisor(
+        &self,
+        scope: &Scope,
+        along: &[Dimension],
+        per_word: usize,
+        block_value_count: usize,
+    ) -> Option<(usize, Divisor)> {
+        let scale = self.leaves().next()?;
+        let TileKindExpand::Memory(mem) = scale.kind() else {
+            return None;
+        };
+        let projection = mem.clone().__expand_projection_method(scope);
+        word_residue_axis(&projection, along, per_word, block_value_count).err()
+    }
+}
+
+/// The contraction physical axis of `projection` carrying a word-packing divisor along `along`:
+/// `Ok(Some((pa, 1)))` for `Divisor::Static(per_word)` (block-indexed), `Ok(Some((pa,
+/// block_value_count)))` for `Divisor::Static(per_word * block_value_count)` (value-indexed),
+/// `Ok(None)` when no contraction axis is divided, or `Err((pa, divisor))` on any other divisor.
+fn word_residue_axis(
+    projection: &Projection,
+    along: &[Dimension],
+    per_word: usize,
+    block_value_count: usize,
+) -> Result<Option<(usize, usize)>, (usize, Divisor)> {
+    let value_divisor = per_word * block_value_count;
+    for pa in (0..projection.physical_rank()).rev() {
+        let axis = projection.physical_axis(pa).as_stated();
+        if !along.iter().any(|&dim| axis.addresses(dim)) {
+            continue;
+        }
+        match axis.divisor {
+            Divisor::Static(d) if d == per_word => return Ok(Some((pa, 1))),
+            Divisor::Static(d) if d == value_divisor => return Ok(Some((pa, block_value_count))),
+            Divisor::Static(1) => continue,
+            other => return Err((pa, other)),
+        }
+    }
+    Ok(None)
 }
 
 #[cube]
@@ -980,5 +1054,155 @@ fn fp8_format(scope: &Scope, scale: &TileExpand) -> Option<Fp8Format> {
             _ => None,
         },
         Packing::Words { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::projection::PhysicalAxisMap;
+    use crate::layout::projection::runtime_map::RuntimeMap;
+    use crate::test_scope::test_scope;
+    use crate::tile::kind::memory::base::Memory;
+
+    const M: Dimension = Dimension(0);
+    const K: Dimension = Dimension(1);
+    const KB: Dimension = Dimension(2);
+
+    /// A factor whose innermost scale is a memory tile carrying `projection` and `residues`.
+    fn memory_factor(scope: &Scope, projection: Projection, residues: Vec<usize>) -> FactorExpand {
+        let mut tile = Tile::__expand_shared::<u32>(
+            scope,
+            Space::new(&[(M, 16), (KB, 4)]),
+            StageStorage::STRIDED,
+        );
+        let TileKindExpand::Memory(mem) = tile.kind_mut() else {
+            unreachable!("Tile::shared builds a Memory tile");
+        };
+        let mut map = RuntimeMap::__expand_integral(scope, projection.physical_rank());
+        map.residues = Coords::<u32>::__expand_constant(scope, residues);
+        *mem = Memory::__expand_new(
+            scope,
+            mem.__expand_address_method(scope),
+            mem.__expand_store_method(scope).clone(),
+            mem.__expand_layout_method(scope).clone(),
+            mem.__expand_window_method(scope).clone(),
+            projection,
+            map,
+            mem.__expand_offsets_method(scope).clone(),
+            mem.__expand_access_method(scope),
+            mem.__expand_split_share_method(scope),
+            mem.__expand_source_window_method(scope).clone(),
+        );
+        FactorExpand::of(&tile)
+    }
+
+    #[test]
+    fn word_residue_picks_contraction_axis_and_ignores_outer_divisors() {
+        let scope = test_scope();
+        let projection = Projection::new(
+            &[M, KB],
+            &[
+                PhysicalAxisMap::of(M).over(2),
+                PhysicalAxisMap::of(KB).over(4),
+            ],
+        );
+        let factor = memory_factor(&scope, projection, vec![1, 3]);
+        assert_eq!(
+            factor.innermost_invalid_word_divisor(&scope, &[KB], 4, 32),
+            None
+        );
+        let residue = factor.innermost_word_residue(&scope, &[KB], 4, 32);
+        assert_eq!(residue.expand.as_const().map(|c| c.as_u32()), Some(3));
+    }
+
+    #[test]
+    fn word_residue_supports_value_indexed_contraction_divisor() {
+        let scope = test_scope();
+        let projection = Projection::new(
+            &[M, K],
+            &[PhysicalAxisMap::of(M), PhysicalAxisMap::of(K).over(4 * 32)],
+        );
+        let factor = memory_factor(&scope, projection, vec![0, 64]);
+        assert_eq!(
+            factor.innermost_invalid_word_divisor(&scope, &[K], 4, 32),
+            None
+        );
+        let residue = factor.innermost_word_residue(&scope, &[K], 4, 32);
+        assert_eq!(residue.expand.as_const().map(|c| c.as_u32()), Some(2));
+    }
+
+    #[test]
+    fn word_residue_is_zero_when_unscaled_non_memory_or_undivided() {
+        let scope = test_scope();
+
+        let empty = FactorExpand::default();
+        assert_eq!(
+            empty
+                .innermost_word_residue(&scope, &[KB], 4, 32)
+                .expand
+                .as_const()
+                .map(|c| c.as_u32()),
+            Some(0)
+        );
+
+        let procedural = FactorExpand::of(&Procedural::__expand_constant_tile::<f32>(&scope, 2.0));
+        assert_eq!(
+            procedural
+                .innermost_word_residue(&scope, &[KB], 4, 32)
+                .expand
+                .as_const()
+                .map(|c| c.as_u32()),
+            Some(0)
+        );
+
+        let undivided = memory_factor(&scope, Projection::direct(&[M, KB]), vec![0, 0]);
+        assert_eq!(
+            undivided.innermost_invalid_word_divisor(&scope, &[KB], 4, 32),
+            None
+        );
+        assert_eq!(
+            undivided
+                .innermost_word_residue(&scope, &[KB], 4, 32)
+                .expand
+                .as_const()
+                .map(|c| c.as_u32()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Factor::word_residue_modulo: expected static divisor 4 or 128")]
+    fn word_residue_panics_on_mismatched_contraction_divisor() {
+        let scope = test_scope();
+        let projection = Projection::new(
+            &[M, KB],
+            &[PhysicalAxisMap::of(M), PhysicalAxisMap::of(KB).over(2)],
+        );
+        let factor = memory_factor(&scope, projection, vec![0, 1]);
+        assert_eq!(
+            factor.innermost_invalid_word_divisor(&scope, &[KB], 4, 32),
+            Some((1, Divisor::Static(2)))
+        );
+        let _ = factor.innermost_word_residue(&scope, &[KB], 4, 32);
+    }
+
+    #[test]
+    #[should_panic(expected = "Factor::word_residue_modulo: expected static divisor 4 or 128")]
+    fn word_residue_panics_on_dynamic_contraction_divisor() {
+        let scope = test_scope();
+        let projection = Projection::new(
+            &[M, KB],
+            &[
+                PhysicalAxisMap::of(M),
+                PhysicalAxisMap::of(KB).over(Divisor::Dynamic { min: 4 }),
+            ],
+        );
+        let factor = memory_factor(&scope, projection, vec![0, 1]);
+        assert_eq!(
+            factor.innermost_invalid_word_divisor(&scope, &[KB], 4, 32),
+            Some((1, Divisor::Dynamic { min: 4 }))
+        );
+        let _ = factor.innermost_word_residue(&scope, &[KB], 4, 32);
     }
 }

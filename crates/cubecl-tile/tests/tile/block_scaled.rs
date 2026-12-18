@@ -152,16 +152,7 @@ fn check_block_scaled(k: usize, globals: Option<(f32, f32)>) {
     let a_scale_values: Vec<f32> = (0..m * k / BLOCK).map(scale).collect();
     let b_scale_values: Vec<f32> = (0..n * k / BLOCK).map(|i| scale(i + 3)).collect();
 
-    let words = |codes: &[u8]| -> Vec<u32> {
-        codes
-            .chunks(8)
-            .map(|word| {
-                word.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (j, &code)| acc | (code as u32) << (4 * j))
-            })
-            .collect()
-    };
+    let words = |codes: &[u8]| pack_words(&codes.iter().map(|&c| c as u32).collect::<Vec<_>>(), 4);
     let a_words = client.create_from_slice(u32::as_bytes(&words(&a_codes)));
     let b_words = client.create_from_slice(u32::as_bytes(&words(&b_codes)));
     let c = TestInput::builder(client.clone(), Shape::from(vec![m, n]))
@@ -206,14 +197,11 @@ fn check_block_scaled(k: usize, globals: Option<(f32, f32)>) {
         // as they are staged, which the block-scaled instruction cannot read.
         Some((a_global, b_global)) => {
             let scale_words = |values: &[f32]| -> Vec<u32> {
-                values
-                    .chunks(STEP / BLOCK)
-                    .map(|word| {
-                        word.iter().enumerate().fold(0u32, |acc, (j, &scale)| {
-                            acc | (e4m3::from_f32(scale).to_bits() as u32) << (8 * j)
-                        })
-                    })
-                    .collect()
+                let fields: Vec<u32> = values
+                    .iter()
+                    .map(|&scale| e4m3::from_f32(scale).to_bits() as u32)
+                    .collect();
+                pack_words(&fields, 8)
             };
             let word_scales = |values: &[f32], rows: usize, dimension: Dimension| {
                 let handle = client.create_from_slice(u32::as_bytes(&scale_words(values)));
@@ -326,23 +314,13 @@ fn check_block_scaled_in_blocks(k: usize, (a_global, b_global): (f32, f32)) {
     let scale = |i: usize| (1 + i % 8) as f32 * 2f32.powi((i % 5) as i32 - 3);
     let a_scale_values: Vec<f32> = (0..m * blocks).map(scale).collect();
     let b_scale_values: Vec<f32> = (0..n * blocks).map(|i| scale(i + 3)).collect();
-    let pack = |fields: &[u32], bits: usize| -> Vec<u32> {
-        fields
-            .chunks(32 / bits)
-            .map(|word| {
-                word.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (j, &field)| acc | field << (bits * j))
-            })
-            .collect()
-    };
-    let codes = |codes: &[u8]| pack(&codes.iter().map(|&c| c as u32).collect::<Vec<_>>(), 4);
+    let codes = |codes: &[u8]| pack_words(&codes.iter().map(|&c| c as u32).collect::<Vec<_>>(), 4);
     let scale_words = |values: &[f32]| {
         let fields: Vec<u32> = values
             .iter()
             .map(|&v| e4m3::from_f32(v).to_bits() as u32)
             .collect();
-        pack(&fields, 8)
+        pack_words(&fields, 8)
     };
     let c = TestInput::builder(client.clone(), Shape::from(vec![m, n]))
         .zeros()
@@ -451,10 +429,28 @@ fn check_block_scaled_in_blocks(k: usize, (a_global, b_global): (f32, f32)) {
     }
 }
 
-/// Whether `client`'s device offers the block-scaled `16 × 8 × 64` instruction over `e2m1`
-/// operands under `e4m3` scales.
-pub(crate) fn offers_nvfp4(client: &Client) -> bool {
-    let fp4 = ElemType::Float(FloatKind::E2M1x2);
+/// Pack `width`-bit fields little-endian into `u32` words.
+fn pack_words(fields: &[u32], width: usize) -> Vec<u32> {
+    fields
+        .chunks(32 / width)
+        .map(|word| {
+            word.iter()
+                .enumerate()
+                .fold(0u32, |acc, (j, &field)| acc | (field << (width * j)))
+        })
+        .collect()
+}
+
+/// Whether `client`'s device offers the block-scaled `16 × 8 × k` instruction over `code`
+/// operands under `scales` with `scales_factor` scales per step.
+fn offers_scaled_mma(
+    client: &Client,
+    code: FloatKind,
+    scales: FloatKind,
+    k: u32,
+    scales_factor: u32,
+) -> bool {
+    let elem = ElemType::Float(code);
     client
         .properties()
         .features
@@ -462,11 +458,17 @@ pub(crate) fn offers_nvfp4(client: &Client) -> bool {
         .scaled_mma
         .iter()
         .any(|config| {
-            config.a_type == fp4
-                && config.b_type == fp4
-                && config.scales_type == ElemType::Float(FloatKind::E4M3)
-                && (config.m, config.n, config.k, config.scales_factor) == (16, 8, 64, 4)
+            config.a_type == elem
+                && config.b_type == elem
+                && config.scales_type == ElemType::Float(scales)
+                && (config.m, config.n, config.k, config.scales_factor) == (16, 8, k, scales_factor)
         })
+}
+
+/// Whether `client`'s device offers the block-scaled `16 × 8 × 64` instruction over `e2m1`
+/// operands under `e4m3` scales.
+pub(crate) fn offers_nvfp4(client: &Client) -> bool {
+    offers_scaled_mma(client, FloatKind::E2M1x2, FloatKind::E4M3, 64, 4)
 }
 
 /// One instruction's depth: a single stage, a single step.
@@ -535,22 +537,6 @@ fn block_scaled_matmul_mx<E: Numeric>(
     c.dequantize_from(&acc);
 }
 
-fn offers_mx(client: &Client, code: FloatKind, k: u32, scales_factor: u32) -> bool {
-    let elem = ElemType::Float(code);
-    client
-        .properties()
-        .features
-        .matmul
-        .scaled_mma
-        .iter()
-        .any(|config| {
-            config.a_type == elem
-                && config.b_type == elem
-                && config.scales_type == ElemType::Float(FloatKind::UE8M0)
-                && (config.m, config.n, config.k, config.scales_factor) == (16, 8, k, scales_factor)
-        })
-}
-
 fn check_mx_subword_scales(
     code: FloatKind,
     quant: QuantValue,
@@ -563,7 +549,13 @@ fn check_mx_subword_scales(
     let word_k = mx_block * scales_per_word;
     let step_blocks = step_k / mx_block;
     let client = cubecl::test_device().client();
-    if !offers_mx(&client, code, step_k as u32, step_blocks as u32) {
+    if !offers_scaled_mma(
+        &client,
+        code,
+        FloatKind::UE8M0,
+        step_k as u32,
+        step_blocks as u32,
+    ) {
         ValidationResult::Skipped(format!(
             "the device offers no block-scaled 16x8x{step_k} {code:?} instruction under ue8m0"
         ))
@@ -583,20 +575,15 @@ fn check_mx_subword_scales(
         Form::Static,
     );
 
-    let pack = |fields: &[u32], width: usize| -> Vec<u32> {
-        fields
-            .chunks(32 / width)
-            .map(|word| {
-                word.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (j, &field)| acc | (field << (width * j)))
-            })
-            .collect()
-    };
     let decode: fn(u8) -> f32 = match bits {
         4 => |c| e2m1::from_bits(c).to_f32(),
         8 => |c| e4m3::from_bits(c).to_f32(),
         _ => unreachable!(),
+    };
+    let small_e4m3 = |idx: usize| {
+        let sign = if idx.is_multiple_of(3) { -1.0 } else { 1.0 };
+        let mag = ((idx % 7) as f32) * 0.25;
+        e4m3::from_f32(sign * mag).to_bits()
     };
     let (a_raw, b_raw): (Vec<u8>, Vec<u8>) = match bits {
         4 => (
@@ -605,19 +592,12 @@ fn check_mx_subword_scales(
                 .map(|i| ((i * 5 + 3 * (i / k)) % 16) as u8)
                 .collect(),
         ),
-        8 => {
-            let small_e4m3 = |idx: usize| {
-                let sign = if idx.is_multiple_of(3) { -1.0 } else { 1.0 };
-                let mag = ((idx % 7) as f32) * 0.25;
-                e4m3::from_f32(sign * mag).to_bits()
-            };
-            (
-                (0..m * k).map(|i| small_e4m3(i * 7 + i / k)).collect(),
-                (0..n * k)
-                    .map(|i| small_e4m3(i * 5 + 3 * (i / k)))
-                    .collect(),
-            )
-        }
+        8 => (
+            (0..m * k).map(|i| small_e4m3(i * 7 + i / k)).collect(),
+            (0..n * k)
+                .map(|i| small_e4m3(i * 5 + 3 * (i / k)))
+                .collect(),
+        ),
         _ => unreachable!(),
     };
     // Distinct UE8M0 power-of-two exponents across all 4 bytes of every scale word so selecting
@@ -625,13 +605,13 @@ fn check_mx_subword_scales(
     let exp_byte = |i: usize| (124 + ((i * 3 + i / scales_per_word) % 7)) as u8;
     let a_scale_bytes: Vec<u8> = (0..m * blocks).map(exp_byte).collect();
     let b_scale_bytes: Vec<u8> = (0..n * blocks).map(|i| exp_byte(i + 1)).collect();
-    let a_words = pack(&a_raw.iter().map(|&c| c as u32).collect::<Vec<_>>(), bits);
-    let b_words = pack(&b_raw.iter().map(|&c| c as u32).collect::<Vec<_>>(), bits);
-    let a_scale_words = pack(
+    let a_words = pack_words(&a_raw.iter().map(|&c| c as u32).collect::<Vec<_>>(), bits);
+    let b_words = pack_words(&b_raw.iter().map(|&c| c as u32).collect::<Vec<_>>(), bits);
+    let a_scale_words = pack_words(
         &a_scale_bytes.iter().map(|&b| b as u32).collect::<Vec<_>>(),
         8,
     );
-    let b_scale_words = pack(
+    let b_scale_words = pack_words(
         &b_scale_bytes.iter().map(|&b| b as u32).collect::<Vec<_>>(),
         8,
     );
