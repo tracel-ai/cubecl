@@ -156,6 +156,9 @@ pub fn register_metal_features(
             MslSupport::Supported => {
                 comp_options.supports_msl_compiler = true;
                 cubecl_cpp::metal::register_metal_features(props);
+                // MSL 3.2 `coherent(device)` and `atomic_thread_fence(..., thread_scope_device)`
+                // are Apple Silicon (Apple7+) features; non-Apple-Silicon `Mac2` GPUs lack them.
+                props.features.device_memory_scope = raw.supportsFamily(MTLGPUFamily::Apple7);
                 true
             }
             MslSupport::FamilyTooOld => {

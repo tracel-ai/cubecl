@@ -30,6 +30,8 @@ pub struct MetalDeviceReport {
     pub name: String,
     pub supports_apple7: bool,
     pub supports_apple10: bool,
+    /// True on macOS 15 / iOS 18 / tvOS 18 / visionOS 2 and later, where MSL 3.2 is available.
+    pub supports_msl32: bool,
     pub supports_metal4: bool,
     pub unified_memory: bool,
     pub max_buffer_bytes: u64,
@@ -68,6 +70,9 @@ impl MetalDeviceReport {
             },
         );
         register_metal_features(&mut props);
+        // MSL 3.2 `coherent(device)` and `atomic_thread_fence(..., thread_scope_device)` are
+        // Apple Silicon (Apple7+) features requiring macOS 15 / iOS 18 or later.
+        props.features.device_memory_scope = self.supports_apple7 && self.supports_msl32;
         props.features.host_memory_import = true;
         props.features.file_memory_import = self.unified_memory;
         if self.supports_metal4 && self.supports_apple10 {
@@ -131,7 +136,9 @@ impl MetalDeviceReport {
 /// MSL passthrough compile the same source, so they register the same table.
 pub fn register_metal_features(props: &mut DeviceProperties) {
     props.features.alignment = true;
-    // MSL's `threadgroup_barrier(mem_flags::mem_device)` orders device memory at device scope.
+    // MSL 3.2 `coherent(device)` buffers paired with `atomic_thread_fence(..., thread_scope_device)`
+    // provide device-scope memory visibility on Apple Silicon (Apple7+). Runtimes gate this flag
+    // on hardware and compiler support.
     props.features.device_memory_scope = true;
     props.features.plane.insert(Plane::Ops);
     props.features.plane.insert(Plane::Sync);
@@ -282,6 +289,7 @@ mod tests {
             name: "Apple M5".to_string(),
             supports_apple7: true,
             supports_apple10: true,
+            supports_msl32: true,
             supports_metal4: true,
             unified_memory: true,
             max_buffer_bytes: 8 << 30,
@@ -316,5 +324,36 @@ mod tests {
             supports_metal4: false,
             ..card()
         }));
+    }
+
+    #[test]
+    fn apple7_on_msl32_offers_device_memory_scope() {
+        assert!(card().device_properties().features.device_memory_scope);
+    }
+
+    #[test]
+    fn device_memory_scope_needs_apple7() {
+        assert!(
+            !MetalDeviceReport {
+                supports_apple7: false,
+                ..card()
+            }
+            .device_properties()
+            .features
+            .device_memory_scope
+        );
+    }
+
+    #[test]
+    fn device_memory_scope_needs_msl32() {
+        assert!(
+            !MetalDeviceReport {
+                supports_msl32: false,
+                ..card()
+            }
+            .device_properties()
+            .features
+            .device_memory_scope
+        );
     }
 }

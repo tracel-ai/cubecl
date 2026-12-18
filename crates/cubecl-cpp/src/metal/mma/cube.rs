@@ -173,5 +173,5 @@ fn view_ty(ptr_ty: &str) -> String {
 fn writable_ptr(ctx: &Context, ptr: Value) -> String {
     let ptr = ptr.get_type(ctx).as_ptr(ctx);
     let elem = ptr.inner.scalar_ty(ctx).to_cpp(ctx);
-    format!("{} {elem}*", ptr_space(ptr.address_space))
+    format!("{} {elem}*", ptr_space(ctx, ptr.address_space))
 }
