@@ -53,6 +53,7 @@ pub struct SmemSlotsAccumulation<A: Numeric> {
 pub fn smem_slots_accumulation<A: Numeric>(
     this: &Tile,
     #[comptime] writers: usize,
+    #[comptime] reused: bool,
 ) -> SmemSlotsAccumulation<A> {
     let define!(Served) = this.element();
     let space = comptime!(this.placement().space.clone());
@@ -63,10 +64,13 @@ pub fn smem_slots_accumulation<A: Numeric>(
         StageStorage::STRIDED,
         LineBytes(A::size().comptime() * width)
     ));
-    // The previous open from this call site may still be read; let it finish first. Met
-    // before the declaration, the barrier lets the accumulator take the bytes of shared memory
-    // freed before it, which the compiler reuses only past a barrier ahead of the first use.
-    sync_cube();
+    // Where the slots are opened in a loop or alias shared memory freed earlier in the cube,
+    // wait for prior readers to finish before taking those bytes. Met before the declaration,
+    // the barrier lets the accumulator reuse freed bytes. A single fresh open in a cube with no
+    // prior shared memory has nothing to wait on.
+    if comptime!(reused) {
+        sync_cube();
+    }
     let values = Shared::<[A]>::new_slice(comptime!(form.cells() * width * writers));
 
     let units = this.units();
@@ -323,5 +327,56 @@ mod tests {
         assert_eq!(read_width(&scope, &wide, 0), 4);
         assert_eq!(read_width(&scope, &narrow, 0), 1);
         assert_eq!(read_width(&scope, &wide, 1), 4);
+    }
+
+    #[cube]
+    fn open_slots_for_test(#[comptime] reused: bool) {
+        let space = comptime!(crate::space::base::Space::new(&[
+            (crate::space::dimension::Dimension(0), 4),
+            (crate::space::dimension::Dimension(1), 4),
+        ]));
+        let form = comptime!(StageForm::dense(
+            &space,
+            1,
+            StageStorage::STRIDED,
+            LineBytes(4),
+        ));
+        let shared = Shared::<[f32]>::new_slice(16usize);
+        let tile = Memory::smem_backed::<f32>(
+            &space,
+            1usize,
+            comptime!(Level::copied_by_cube(32)),
+            Backing::new_ReadCall(RawCall::of::<f32>(smem_slots_sum_source::<f32, f32>(
+                &shared, 2usize, 1usize,
+            ))),
+            comptime!(Packing::Plain),
+            form.clone(),
+            RuntimeMap::integral(form.physical_rank()),
+            ComptimeOption::new_None(),
+            comptime!(Write::Replace),
+            comptime!(Overhang::Never),
+        );
+        let _acc = tile.smem_slots_accumulation_reused::<f32>(2usize, reused);
+    }
+
+    #[test]
+    fn smem_slots_entry_barrier_is_gated_on_reused() {
+        use cubecl::ir::dialect::synchronization::SyncOp;
+        use cubecl::ir::pliron::op::Op;
+        use cubecl::ir::rewrite::visit_all_ops_of_type;
+
+        let count_syncs = |reused: bool| {
+            let scope = test_scope();
+            open_slots_for_test::expand(&scope, reused);
+            let mut syncs = 0usize;
+            let module = scope.state().module.get_operation();
+            visit_all_ops_of_type::<SyncOp, _>(scope.ctx(), &mut syncs, module, |_, n, _| {
+                *n += 1;
+            });
+            syncs
+        };
+
+        assert_eq!(count_syncs(true), 1);
+        assert_eq!(count_syncs(false), 0);
     }
 }

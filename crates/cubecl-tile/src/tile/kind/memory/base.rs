@@ -619,6 +619,15 @@ impl Memory {
         access::nd_words_as::<I, WP>(self, layout, guard)
     }
 
+    /// A packed store's raw `u32` words viewed through `layout` under `guard`.
+    pub fn words_view<WP: Size, C: Coordinates + 'static, L: TileLayout<C>>(
+        &self,
+        layout: L,
+        #[comptime] guard: Guard,
+    ) -> Masked<'_, Vector<u32, WP>, C> {
+        access::words_view::<WP, C, L>(self, layout, guard)
+    }
+
     /// The mutable twin of [`nd_words`](Memory::nd_words): a packed store's raw words, each written
     /// whole by a writer that packed every field of it.
     pub fn nd_words_mut<WP: Size>(

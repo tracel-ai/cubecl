@@ -3,8 +3,10 @@
 //! tile itself. `((c, g), t)` is `c` under `[g, t]`, and `(c, (g, t))` is `c` under `[g]`, `g`
 //! itself under `[t]`.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use crate::tile::kind::memory::base::Guard;
 use crate::tile::packing::view::pack_line;
+use cubecl::e4m3;
 use cubecl::frontend::{
     AsMutExpand, AsRefExpand, CubeDebug, ExpandTypeClone, IntoExpand, PlaceExpand,
 };
@@ -12,6 +14,7 @@ use cubecl::ir::{ExpandValue, Scope, types::Fp8Format};
 use cubecl::prelude::*;
 use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn};
+use half::f16;
 
 use crate::layout::projection::{Divisor, Projection};
 use crate::layout::storage::vector_tile::VectorTile;
@@ -30,7 +33,9 @@ use crate::tile::cell_scales::{CellScales, CellScalesExpand};
 use crate::tile::kind::base::TileKindExpand;
 use crate::tile::kind::memory::view::matrix::TileMatrix;
 use crate::tile::kind::procedural::kind::Procedural;
-use crate::tile::packing::decoder::{DecodeSite, Decoder, ScaleLevel, ScaleSplit};
+use crate::tile::packing::decoder::{
+    ConversionSupport, DecodeSite, Decoder, ScaleLevel, ScaleSplit, decode_facts,
+};
 
 /// The tiles a tile's stored values are multiplied by, in the order they were
 /// ([`Tile::mul`](crate::Tile::mul)), each a tile of its own.
@@ -153,6 +158,24 @@ impl Factor {
         intrinsic!(|_| self.innermost_tile().expect(
             "Tile::quantize_from: the values are written under the block scales they carry"
         ))
+    }
+
+    /// Whether any scale tile in this factor overhangs its buffer, underflows a signed origin, or
+    /// clamps at a boundary.
+    pub fn overhangs(&self) -> comptime_type!(bool) {
+        intrinsic!(|scope| self.has_overhang(scope))
+    }
+
+    /// The packed field of the single innermost scale tile when `count` aligned consecutive scales
+    /// along `values`'s dimensions from `from` in lie contiguously in one `u32` word; `None`
+    /// otherwise.
+    pub fn innermost_packed_scale_field(
+        &self,
+        #[comptime] values: Space,
+        #[comptime] from: usize,
+        #[comptime] count: usize,
+    ) -> comptime_type!(Option<Field>) {
+        intrinsic!(|scope| self.packed_scale_field_in_word(scope, &values, from, count))
     }
 
     /// Every scale outside the innermost, multiplied into one value read at the region's origin.
@@ -642,6 +665,55 @@ impl FactorExpand {
         in_memory && held_in_a_word && coarse_is_whole
     }
 
+    /// [`Factor::overhangs`] as the kernel expands.
+    fn has_overhang(&self, scope: &Scope) -> bool {
+        self.leaves()
+            .any(|scale| scale.clone().__expand_overhangs_method(scope))
+    }
+
+    /// [`Factor::innermost_packed_scale_field`] as the kernel expands.
+    fn packed_scale_field_in_word(
+        &self,
+        scope: &Scope,
+        values: &Space,
+        from: usize,
+        count: usize,
+    ) -> Option<Field> {
+        if self.depth() != 1 || count == 0 {
+            return None;
+        }
+        let inner = self.leaves().next()?;
+        if !matches!(inner.kind(), TileKindExpand::Memory(_)) {
+            return None;
+        }
+        let Packing::Packed { field } = inner.clone().__expand_packing_method(scope) else {
+            return None;
+        };
+        if !field.per_word().is_multiple_of(count) {
+            return None;
+        }
+        if count == 1 {
+            return Some(field);
+        }
+        let scale_dim = (from..values.rank())
+            .rev()
+            .map(|p| values.dimension_at(p))
+            .find(|&dim| self.innermost_varies_along(scope, dim))?;
+        if !values.extent(scale_dim).is_multiple_of(count) {
+            return None;
+        }
+        let projection = inner.clone().__expand_projection_method(scope);
+        if (0..projection.physical_rank()).any(|pa| projection.divisor(pa).bound() != 1) {
+            return None;
+        }
+        let scale_load = inner.clone().__expand_vector_tile_method(scope);
+        let load_extent = scale_load.extent_along(scale_dim);
+        let contiguous_in_word = scale_load.as_stated().step_along(scale_dim) == 1
+            && load_extent >= count
+            && load_extent.is_multiple_of(count);
+        contiguous_in_word.then_some(field)
+    }
+
     /// [`Factor::word_at`] as the kernel expands.
     fn innermost_word_at(
         &self,
@@ -914,6 +986,9 @@ pub struct FactorReader {
     pub dimensions: MatrixDimensions,
     #[cube(comptime)]
     pub vector_size: usize,
+    /// The values' vector load, used to map matrix load coordinates back to scalar coordinates.
+    #[cube(comptime)]
+    pub load: VectorTile,
     /// Whether there is a scale at all.
     #[cube(comptime)]
     pub scaled: bool,
@@ -928,6 +1003,19 @@ impl FactorReader {
         self.apply_scale::<E, V>(value, self.scale_at_pos(pos))
     }
 
+    /// Values covered by one innermost scale along the matrix's column dimensions, or
+    /// `vector_size` when unscaled.
+    pub fn scale_read(&self) -> comptime_type!(usize) {
+        if comptime!(self.scaled) {
+            self.per_line.values_a_scale(
+                comptime!(self.values.clone()),
+                comptime!(self.dimensions.col_split),
+            )
+        } else {
+            comptime!(self.vector_size)
+        }
+    }
+
     /// The scale covering the line at `pos` of the values' matrix (`per_line` at the line times
     /// `once`), or `1.0` when unscaled.
     pub fn scale_at_pos(&self, pos: Coords2d) -> f32 {
@@ -935,6 +1023,16 @@ impl FactorReader {
             self.scaled_factor_at_pos(pos)
         } else {
             1.0f32.runtime()
+        }
+    }
+
+    /// `count` consecutive scales covering the sub-blocks of line `pos`, each multiplied by `once`.
+    /// Loads a single packed `u32` word when all `count` scales lie contiguously inside it.
+    pub fn scales_at_pos(&self, pos: Coords2d, #[comptime] count: usize) -> Array<f32> {
+        if comptime!(self.scaled) {
+            self.scaled_scales_at_pos(pos, count)
+        } else {
+            unscaled_array(count)
         }
     }
 
@@ -970,24 +1068,157 @@ impl FactorReader {
     /// [`scale_at_pos`](Self::scale_at_pos) of a scaled factor.
     fn scaled_factor_at_pos(&self, pos: Coords2d) -> f32 {
         let (row, col) = pos;
-        let coords = TileMatrix::value_coords(
+        let coords = TileMatrix::value_coords_in_loads(
             row,
             col,
             self.matrix,
             comptime!(&self.values),
             comptime!(self.dimensions),
-            comptime!(self.vector_size),
+            comptime!(&self.load),
         );
         self.scale_at(&coords)
     }
 
+    /// [`scales_at_pos`](Self::scales_at_pos) on a scaled factor.
+    fn scaled_scales_at_pos(&self, pos: Coords2d, #[comptime] count: usize) -> Array<f32> {
+        if comptime!(count == 1) {
+            single_scale_array(self.scaled_factor_at_pos(pos))
+        } else {
+            self.multi_scales_at_pos(pos, count)
+        }
+    }
+
+    /// [`scales_at_pos`](Self::scales_at_pos) for `count > 1` on a scaled factor.
+    fn multi_scales_at_pos(&self, pos: Coords2d, #[comptime] count: usize) -> Array<f32> {
+        let packed = self.per_line.innermost_packed_scale_field(
+            comptime!(self.values.clone()),
+            comptime!(self.dimensions.col_split),
+            count,
+        );
+        if comptime!(packed.is_some()) {
+            self.packed_word_scales_at_pos(
+                pos,
+                count,
+                comptime!(packed.expect("packed field should exist when checked")),
+            )
+        } else {
+            self.fallback_scales_at_pos(pos, count)
+        }
+    }
+
+    /// Read `count` scales from one packed `u32` word of the innermost scale tile.
+    fn packed_word_scales_at_pos(
+        &self,
+        pos: Coords2d,
+        #[comptime] count: usize,
+        #[comptime] field: Field,
+    ) -> Array<f32> {
+        let (row, col) = pos;
+        let inner = self.per_line.innermost_scale();
+        let overhangs = inner.overhangs();
+        let scale_guard = comptime!(if overhangs {
+            Guard::Checked
+        } else {
+            Guard::Proved
+        });
+        let col0 = col.times(comptime!(self.vector_size as u32));
+        let coords0 = TileMatrix::value_coords(
+            row,
+            col0,
+            self.matrix,
+            comptime!(&self.values),
+            comptime!(self.dimensions),
+            1usize,
+        );
+        let own0 = inner.scale_coords(&coords0, comptime!(&self.values));
+        let word = inner.scale_word_at(&own0, scale_guard);
+        let facts = decode_facts();
+        let fast_e4m3_pair = comptime!(
+            count == 2
+                && field.fp8() == Some(Fp8Format::E4M3)
+                && facts.e4m3_conversion == ConversionSupport::Native
+        );
+        if comptime!(fast_e4m3_pair) {
+            self.decode_e4m3_pair_scales(&inner, &own0, word)
+        } else {
+            self.decode_word_scales(&inner, row, col0, word, count)
+        }
+    }
+
+    /// Convert two adjacent `e4m3` scales from one `u32` word in a single packed conversion and
+    /// multiply by `once`.
+    fn decode_e4m3_pair_scales(&self, inner: &Tile, own0: &Coords<u32>, word: u32) -> Array<f32> {
+        let shift = inner.position_in_word(own0).times(8u32);
+        let pair_u16 = u16::cast_from(word >> shift);
+        let pair_f16 =
+            Vector::<f16, Const<2>>::cast_from(Vector::<e4m3, Const<2>>::reinterpret(pair_u16));
+        let scaled =
+            Vector::<f32, Const<2>>::cast_from(pair_f16) * Vector::<f32, Const<2>>::new(self.once);
+        let mut out = Array::<f32>::new(2usize);
+        out[0usize] = scaled.extract(0usize);
+        out[1usize] = scaled.extract(1usize);
+        out
+    }
+
+    /// Decode `count` scales from one already-loaded `u32` word and multiply by `once`.
+    fn decode_word_scales(
+        &self,
+        inner: &Tile,
+        row: u32,
+        col0: u32,
+        word: u32,
+        #[comptime] count: usize,
+    ) -> Array<f32> {
+        let block_len = comptime!(self.vector_size / count);
+        let mut out = Array::<f32>::new(count);
+        #[unroll]
+        for b in 0..count {
+            let coords_b = TileMatrix::value_coords(
+                row,
+                col0.plus(comptime!((b * block_len) as u32)),
+                self.matrix,
+                comptime!(&self.values),
+                comptime!(self.dimensions),
+                1usize,
+            );
+            let own_b = inner.scale_coords(&coords_b, comptime!(&self.values));
+            out[b] = inner.scale_in_word::<f32>(word, &own_b) * self.once;
+        }
+        out
+    }
+
+    /// Fallback multi-scale read when scales are not packed contiguously in one word.
+    fn fallback_scales_at_pos(&self, pos: Coords2d, #[comptime] count: usize) -> Array<f32> {
+        let (row, col) = pos;
+        let col0 = col.times(comptime!(self.vector_size as u32));
+        let block_len = comptime!(self.vector_size / count);
+        let mut out = Array::<f32>::new(count);
+        #[unroll]
+        for b in 0..count {
+            let coords_b = TileMatrix::value_coords(
+                row,
+                col0.plus(comptime!((b * block_len) as u32)),
+                self.matrix,
+                comptime!(&self.values),
+                comptime!(self.dimensions),
+                1usize,
+            );
+            out[b] = self.scale_at(&coords_b);
+        }
+        out
+    }
+
     /// The scale covering the line at `coords` (`per_line` at the line times `once`).
     fn scale_at(&self, coords: &Coords<u32>) -> f32 {
-        let scale = self.per_line.at_coords(
-            coords,
-            comptime!(self.values.clone()),
-            comptime!(Guard::Checked),
-        );
+        let overhangs = self.per_line.overhangs();
+        let guard = comptime!(if overhangs {
+            Guard::Checked
+        } else {
+            Guard::Proved
+        });
+        let scale = self
+            .per_line
+            .at_coords(coords, comptime!(self.values.clone()), guard);
         scale * self.once
     }
 
@@ -1007,6 +1238,25 @@ impl FactorReader {
     ) -> Vector<E, V> {
         self.scale_value::<E, V>(value, self.scale_at(coords))
     }
+}
+
+/// An array of `count` unit scales for an unscaled [`FactorReader`].
+#[cube]
+fn unscaled_array(#[comptime] count: usize) -> Array<f32> {
+    let mut out = Array::<f32>::new(count);
+    #[unroll]
+    for b in 0..count {
+        out[b] = 1.0f32.runtime();
+    }
+    out
+}
+
+/// A one-element scale array holding `scale`.
+#[cube]
+fn single_scale_array(scale: f32) -> Array<f32> {
+    let mut out = Array::<f32>::new(1usize);
+    out[0usize] = scale;
+    out
 }
 
 impl CubeType for Factor {

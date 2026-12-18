@@ -122,9 +122,11 @@ pub fn reader(
     intrinsic!(|scope| {
         refuse_codebook(this, "a leaf's read");
         let values = this.placement().space.clone();
-        // A line is the run of a load along the innermost dimension; a load stored across several
-        // columns is read as their runs, each placed at its own column.
-        let vector_size = this.clone().__expand_vector_tile_method(scope).extents()[0].1;
+        let load = this.clone().__expand_vector_tile_method(scope);
+        // A line is the run of a load along the column dimensions (`col_split..rank`).
+        let vector_size: usize = (dimensions.col_split..values.rank())
+            .map(|p| load.extent_along(values.dimension_at(p)))
+            .product();
         let factor = this.carried_scales().clone();
         let (per_line, once) = factor.split_over(scope, &values);
         for scale in per_line.each_alone() {
@@ -154,6 +156,7 @@ pub fn reader(
             values,
             dimensions,
             vector_size,
+            load,
             matrix,
         }
     })
@@ -669,6 +672,19 @@ pub fn position_in_load(this: &Tile, coords: &Coords<u32>) -> u32 {
         }
     }
     position
+}
+
+/// Where the packed field at `coords` sits within its `u32` word (in fields, `0..per_word`).
+#[cube]
+pub fn position_in_word(this: &Tile, coords: &Coords<u32>) -> u32 {
+    let packing = this.packing();
+    let per_word = comptime!(match packing {
+        Packing::Packed { field } => field.per_word() as u32,
+        Packing::Plain | Packing::Words { .. } => {
+            panic!("Tile::position_in_word: only a packed tile packs fields in a word")
+        }
+    });
+    position_in_load(this, coords).remainder(per_word)
 }
 
 #[cube]

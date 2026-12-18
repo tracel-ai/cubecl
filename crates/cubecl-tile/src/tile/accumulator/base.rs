@@ -535,7 +535,12 @@ pub fn register_accumulator<EA: Numeric>(
     // The block's lines are the rhs's loads, or, where the rhs runs along the contraction, one
     // column's run of a load summed into a cell.
     let rhs_load = rhs.vector_tile();
-    let rw = comptime!(rhs_load.as_stated().run_length());
+    let rw = comptime!(memory::rhs_step_width(
+        &rhs_load,
+        &lhs.placement().space,
+        &rhs.placement().space,
+        &out.placement().space
+    ));
     let aw = out.vector_size();
     let contracted_per_step = comptime!(memory::contracted_per_step(
         &lhs.placement().space,

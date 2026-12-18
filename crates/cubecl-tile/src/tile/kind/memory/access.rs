@@ -648,6 +648,23 @@ pub fn nd_words_as<I: Numeric, WP: Size>(
 }
 
 #[cube]
+pub fn words_view<WP: Size, C: Coordinates + 'static, L: TileLayout<C>>(
+    this: &Memory,
+    layout: L,
+    #[comptime] guard: Guard,
+) -> Masked<'_, Vector<u32, WP>, C> {
+    comptime!(assert!(
+        matches!(this.store().packing(), Packing::Packed { .. }),
+        "Memory::words_view: only a packed store holds words"
+    ));
+    let words = this.window_view_storage::<u32, WP>(guard).view(layout);
+    Masked::new(
+        words,
+        comptime!(guard.checks() && this.access().overhang.masks()),
+    )
+}
+
+#[cube]
 pub fn nd_words_mut<WP: Size>(
     this: &mut Memory,
     layout: ProjectionInKernel,

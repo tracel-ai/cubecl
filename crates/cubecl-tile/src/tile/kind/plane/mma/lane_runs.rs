@@ -33,18 +33,25 @@
 use crate::tile::kind::memory::base::Guard;
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MatrixShape, MmaDefinition},
+    e4m3,
     ir::{ElemType, FloatKind, TargetProperties, types::Fp8Format},
     prelude::*,
 };
 
 use super::widths::*;
+use crate::layout::storage::vector_tile::VectorTile;
 use crate::operand::packing::Packing;
 use crate::ops::matmul::instruction::MmaShape;
+use crate::space::base::Space;
 use crate::space::matrix::MatrixDimensions;
 use crate::tile::base::Tile;
+use crate::tile::factor::Factor;
+use crate::tile::kind::memory::view::masked::Masked;
 use crate::tile::kind::memory::view::matrix::TileMatrix;
 use crate::tile::kind::plane::mma::base::DeepLoad;
-use crate::tile::packing::decoder::{DecodeSite, Decoder};
+use crate::tile::packing::decoder::{ConversionSupport, DecodeSite, Decoder, decode_facts};
+use cubecl_std::tensor::layout::CoordsDyn;
+use half::f16;
 
 /// `e2m1` values one stored word holds.
 use crate::operand::packing::E2M1_PER_WORD;
@@ -778,21 +785,236 @@ fn load_e2m1_run<T: Numeric, N: Size>(
         run.len,
     ));
     let size!(WP) = comptime!(values / E2M1_PER_WORD);
-    let words = src.nd_words::<WP>(comptime!(Guard::Checked));
+    let val_overhangs = src.overhangs();
+    let val_guard = comptime!(if val_overhangs {
+        Guard::Checked
+    } else {
+        Guard::Proved
+    });
+    let words = src.nd_words::<WP>(val_guard);
     // Under its block's scale alone: the sum takes every coarser level, and the lift a narrow
     // decode leaves.
     let decoder = fragment_decoder(src);
     let first = LaneRun::first(run);
+    let num_scales = comptime!(run.len / scale_read);
+    let packed_field =
+        factor.innermost_packed_scale_field(space.clone(), dimensions.col_split, num_scales);
+    let facts = decode_facts();
+    let target_16bit = is_f16_or_bf16::<T>();
+    // Gate the f16x2 multiply path strictly on E4M3 scales (max product 6 * 448 = 2688 fits
+    // exactly in f16). Never route UE8M0 through f16 because its exponent range overflows f16.
+    let fast_e4m3_f16 = comptime!(
+        packed_field.is_some_and(|field| field.fp8() == Some(Fp8Format::E4M3))
+            && num_scales == 2
+            && facts.native_f16
+            && target_16bit
+    );
+    if comptime!(fast_e4m3_f16) {
+        load_e2m1_run_e4m3_f16::<T, N, WP>(
+            &words,
+            &factor,
+            &decoder,
+            fragment,
+            first,
+            run,
+            space,
+            dimensions,
+            load,
+            values,
+            scale_read,
+            comptime!(facts.e4m3_conversion == ConversionSupport::Native),
+        );
+    } else {
+        load_e2m1_run_general::<T, N, WP>(
+            &words,
+            &factor,
+            &decoder,
+            fragment,
+            first,
+            run,
+            space,
+            dimensions,
+            load,
+            values,
+            scale_read,
+            num_scales,
+            comptime!(packed_field.is_some()),
+        );
+    }
+}
+
+/// Whether `T` is `f16` or `bf16` at expansion.
+#[allow(clippy::extra_unused_type_parameters)]
+#[cube]
+fn is_f16_or_bf16<T: Numeric>() -> comptime_type!(bool) {
+    intrinsic!(|scope| matches!(
+        T::elem_type(scope),
+        ElemType::Float(FloatKind::F16 | FloatKind::BF16)
+    ))
+}
+
+/// [`load_e2m1_run`] fast path for 2 packed `e4m3` scales per run on devices with native `f16`:
+/// loads one `u32` scale word per row, converts both scales to `f16`, multiplies decoded `f16`
+/// codes in packed `f16x2`, and converts once to `T`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn load_e2m1_run_e4m3_f16<T: Numeric, N: Size, WP: Size>(
+    words: &Masked<'_, Vector<u32, WP>, CoordsDyn>,
+    factor: &Factor,
+    decoder: &Decoder,
+    fragment: &mut Array<Vector<T, N>>,
+    first: u32,
+    #[comptime] run: LaneRun,
+    #[comptime] space: Space,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] load: VectorTile,
+    #[comptime] values: usize,
+    #[comptime] scale_read: usize,
+    #[comptime] native_e4m3: bool,
+) {
+    let inner = factor.innermost_scale();
+    let scale_overhangs = inner.overhangs();
+    let scale_guard = comptime!(if scale_overhangs {
+        Guard::Checked
+    } else {
+        Guard::Proved
+    });
+    let lift = decoder.decode_lift();
     #[unroll]
     for held_row in 0..run.rows_per_unit() {
         let at = LaneRun::window_row(run, held_row);
-        let mut scales = Array::<f32>::new(run.len / scale_read);
+        let scales_f16 = read_e4m3_scale_pair_f16(
+            &inner,
+            at,
+            first,
+            space.clone(),
+            dimensions,
+            scale_read,
+            scale_guard,
+            native_e4m3,
+            lift,
+        );
         #[unroll]
-        for b in 0..(run.len / scale_read) {
-            let col = first + comptime!((b * scale_read) as u32);
+        for l in 0..(run.len / values) {
+            let col = first + comptime!((l * values) as u32);
             let coords = TileMatrix::value_coords(at, col, 0usize, &space, dimensions, 1usize);
-            scales[b] = factor.at_coords(&coords, space.clone(), comptime!(Guard::Checked));
+            let line = words.read(load.index(&coords, &space));
+            #[unroll]
+            for w in 0..comptime!(values / E2M1_PER_WORD) {
+                let word = comptime!(l * values + w * E2M1_PER_WORD);
+                let codes_f16 = decoder
+                    .decode::<f16, u32, Const<1>, Const<8>>(Vector::new(line.extract(w)), 0usize);
+                let scale_f16 = scales_f16.extract(comptime!(word / scale_read));
+                let scaled_f16 = codes_f16 * Vector::<f16, Const<8>>::new(scale_f16);
+                let decoded = Vector::<T, Const<8>>::cast_from(scaled_f16);
+                store_decoded_word::<T, N>(fragment, decoded, word, held_row, run);
+            }
         }
+    }
+}
+
+/// Read two adjacent `e4m3` scales from one `u32` word of `inner` as `Vector<f16, Const<2>>`,
+/// applying `lift` when `lift != 1.0`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn read_e4m3_scale_pair_f16(
+    inner: &Tile,
+    at: u32,
+    first: u32,
+    #[comptime] space: Space,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] scale_read: usize,
+    #[comptime] scale_guard: Guard,
+    #[comptime] native_e4m3: bool,
+    #[comptime] lift: f32,
+) -> Vector<f16, Const<2>> {
+    let coords0 = TileMatrix::value_coords(at, first, 0usize, &space, dimensions, 1usize);
+    let own0 = inner.scale_coords(&coords0, &space);
+    let word = inner.scale_word_at(&own0, scale_guard);
+    let scales = if comptime!(native_e4m3) {
+        let shift = inner.position_in_word(&own0) * 8u32;
+        let pair_u16 = u16::cast_from(word >> shift);
+        Vector::<f16, Const<2>>::cast_from(Vector::<e4m3, Const<2>>::reinterpret(pair_u16))
+    } else {
+        decode_word_pair_f16(inner, word, at, first, space, dimensions, scale_read)
+    };
+    apply_f16_pair_lift(scales, lift)
+}
+
+/// Fallback two-scale extraction from one `u32` word when the device lacks native `e4m3` casts.
+#[cube]
+fn decode_word_pair_f16(
+    inner: &Tile,
+    word: u32,
+    at: u32,
+    first: u32,
+    #[comptime] space: Space,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] scale_read: usize,
+) -> Vector<f16, Const<2>> {
+    let mut scales = Vector::<f16, Const<2>>::empty();
+    #[unroll]
+    for b in 0..2usize {
+        let col = first + comptime!((b * scale_read) as u32);
+        let coords = TileMatrix::value_coords(at, col, 0usize, &space, dimensions, 1usize);
+        let own = inner.scale_coords(&coords, &space);
+        scales.insert(b, f16::cast_from(inner.scale_in_word::<f32>(word, &own)));
+    }
+    scales
+}
+
+/// Multiply a pair of `f16` scales by `lift` when `lift != 1.0`.
+#[cube]
+fn apply_f16_pair_lift(
+    scales: Vector<f16, Const<2>>,
+    #[comptime] lift: f32,
+) -> Vector<f16, Const<2>> {
+    if comptime!(lift == 1.0) {
+        scales
+    } else {
+        scales * Vector::<f16, Const<2>>::new(f16::new(comptime!(lift as f64)))
+    }
+}
+
+/// [`load_e2m1_run`] general path: handles `UE8M0` scales, non-2 scale counts, plain scale tiles,
+/// and devices without native `f16` arithmetic, reading one `u32` word when packed contiguously.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn load_e2m1_run_general<T: Numeric, N: Size, WP: Size>(
+    words: &Masked<'_, Vector<u32, WP>, CoordsDyn>,
+    factor: &Factor,
+    decoder: &Decoder,
+    fragment: &mut Array<Vector<T, N>>,
+    first: u32,
+    #[comptime] run: LaneRun,
+    #[comptime] space: Space,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] load: VectorTile,
+    #[comptime] values: usize,
+    #[comptime] scale_read: usize,
+    #[comptime] num_scales: usize,
+    #[comptime] single_word_scales: bool,
+) {
+    let scale_overhangs = factor.overhangs();
+    let scale_guard = comptime!(if scale_overhangs {
+        Guard::Checked
+    } else {
+        Guard::Proved
+    });
+    #[unroll]
+    for held_row in 0..run.rows_per_unit() {
+        let at = LaneRun::window_row(run, held_row);
+        let scales = read_run_scales(
+            factor,
+            at,
+            first,
+            space.clone(),
+            dimensions,
+            scale_read,
+            num_scales,
+            scale_guard,
+            single_word_scales,
+        );
         #[unroll]
         for l in 0..(run.len / values) {
             let col = first + comptime!((l * values) as u32);
@@ -806,18 +1028,120 @@ fn load_e2m1_run<T: Numeric, N: Size>(
                 // No check that the scale lies within `T`'s range, as `lane_runs_decline`
                 // assumes: this is a hot path, a per-word decode.
                 let decoded = decoder.scaled::<T, T, Const<8>>(codes, scales[word / scale_read]);
-                #[unroll]
-                for p in 0..comptime!(E2M1_PER_WORD / run.cells_per_register) {
-                    let mut vector = Vector::<T, N>::empty();
-                    #[unroll]
-                    for e in 0..run.cells_per_register {
-                        vector.insert(e, decoded.extract(p * run.cells_per_register + e));
-                    }
-                    let cell = word + p * run.cells_per_register;
-                    fragment[run.register(cell, held_row)] = vector;
-                }
+                store_decoded_word::<T, N>(fragment, decoded, word, held_row, run);
             }
         }
+    }
+}
+
+/// Read `num_scales` scales for a lane run, from one `u32` word when packed contiguously or via
+/// `factor.at_coords` otherwise.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn read_run_scales(
+    factor: &Factor,
+    at: u32,
+    first: u32,
+    #[comptime] space: Space,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] scale_read: usize,
+    #[comptime] num_scales: usize,
+    #[comptime] scale_guard: Guard,
+    #[comptime] single_word_scales: bool,
+) -> Array<f32> {
+    if comptime!(single_word_scales) {
+        read_run_scales_packed(
+            &factor.innermost_scale(),
+            at,
+            first,
+            space,
+            dimensions,
+            scale_read,
+            num_scales,
+            scale_guard,
+        )
+    } else {
+        read_run_scales_plain(
+            factor,
+            at,
+            first,
+            space,
+            dimensions,
+            scale_read,
+            num_scales,
+            scale_guard,
+        )
+    }
+}
+
+/// Read `num_scales` scales from one packed `u32` word of `inner`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn read_run_scales_packed(
+    inner: &Tile,
+    at: u32,
+    first: u32,
+    #[comptime] space: Space,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] scale_read: usize,
+    #[comptime] num_scales: usize,
+    #[comptime] scale_guard: Guard,
+) -> Array<f32> {
+    let coords0 = TileMatrix::value_coords(at, first, 0usize, &space, dimensions, 1usize);
+    let own0 = inner.scale_coords(&coords0, &space);
+    let word = inner.scale_word_at(&own0, scale_guard);
+    let mut scales = Array::<f32>::new(num_scales);
+    #[unroll]
+    for b in 0..num_scales {
+        let col = first + comptime!((b * scale_read) as u32);
+        let coords = TileMatrix::value_coords(at, col, 0usize, &space, dimensions, 1usize);
+        let own = inner.scale_coords(&coords, &space);
+        scales[b] = inner.scale_in_word::<f32>(word, &own);
+    }
+    scales
+}
+
+/// Read `num_scales` scales via `factor.at_coords`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn read_run_scales_plain(
+    factor: &Factor,
+    at: u32,
+    first: u32,
+    #[comptime] space: Space,
+    #[comptime] dimensions: MatrixDimensions,
+    #[comptime] scale_read: usize,
+    #[comptime] num_scales: usize,
+    #[comptime] scale_guard: Guard,
+) -> Array<f32> {
+    let mut scales = Array::<f32>::new(num_scales);
+    #[unroll]
+    for b in 0..num_scales {
+        let col = first + comptime!((b * scale_read) as u32);
+        let coords = TileMatrix::value_coords(at, col, 0usize, &space, dimensions, 1usize);
+        scales[b] = factor.at_coords(&coords, space.clone(), scale_guard);
+    }
+    scales
+}
+
+/// Store one decoded 8-value word into `fragment` at `word` along `held_row`.
+#[cube]
+fn store_decoded_word<T: Numeric, N: Size>(
+    fragment: &mut Array<Vector<T, N>>,
+    decoded: Vector<T, Const<8>>,
+    #[comptime] word: usize,
+    #[comptime] held_row: usize,
+    #[comptime] run: LaneRun,
+) {
+    #[unroll]
+    for p in 0..comptime!(E2M1_PER_WORD / run.cells_per_register) {
+        let mut vector = Vector::<T, N>::empty();
+        #[unroll]
+        for e in 0..run.cells_per_register {
+            vector.insert(e, decoded.extract(p * run.cells_per_register + e));
+        }
+        let cell = word + p * run.cells_per_register;
+        fragment[run.register(cell, held_row)] = vector;
     }
 }
 

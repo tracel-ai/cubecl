@@ -1,7 +1,6 @@
 //! The `mr × nr` register block: seed it from the accumulator, contract into it, commit it back.
 
 use crate::algebra::constant::{Integer, IntegerExpand};
-use crate::tile::packing::view::values_at;
 use cubecl::prelude::*;
 
 use crate::algebra::monoid::Monoid;
@@ -11,6 +10,14 @@ use crate::ops::line_position::LinePosition;
 use crate::tile::accumulator::accumulate_view::AccumulateView;
 use crate::tile::factor::FactorReader;
 use crate::tile::kind::memory::view::matrix::MatrixView;
+use crate::tile::packing::decoder::{DecodeSite, Decoder};
+
+/// Maximum RHS words held per step for 2-line software pipelining (keeps two lines <= 64 words).
+const PIPELINE_MAX_WORDS_PER_LINE_COUNT: usize = 32;
+
+/// Maximum `mr * contracted_per_step` scalars for hoisting unscaled LHS widening outside the
+/// column loop.
+const HOISTED_LHS_MAX_SCALAR_COUNT: usize = 64;
 
 /// The `mr × nr` register block a unit contracts into.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -33,8 +40,10 @@ pub fn block_cell(row: usize, col: usize, #[comptime] col_count: usize) -> usize
 }
 
 /// `c += lhs · rhs` over the block, one line of the contraction at a time, each factor times its
-/// scales.
+/// scales. When `rhs_packing` is `Packing::Packed`, `rhs` holds raw stored `u32` words and each
+/// column's sub-block is decoded on consumption under `rhs_placed`.
 #[cube]
+#[allow(clippy::too_many_arguments)]
 pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -48,6 +57,8 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     #[comptime] component_fanout: bool,
     #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
 ) {
     let RegisterBlock {
         nr,
@@ -68,13 +79,51 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     } = comptime!(LinePosition::of(kc, width));
     // Constant units let the backend merge an `mr`-row fan-out's repeated line reads into one.
     let fixed = along_k || (component_fanout && lw > 1) || lw == 1;
+    let groups = comptime!(nr / columns);
+    let rl = RL::value();
+    let pipeline_two = comptime!(
+        along_k
+            && lines == 2
+            && matches!(rhs_packing, Packing::Packed { .. })
+            && unroll
+            && groups * rl <= PIPELINE_MAX_WORDS_PER_LINE_COUNT
+    );
 
-    #[unroll(unroll)]
-    for line in 0..lines {
-        line_update::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, &mut b, line, lw, fixed, along_k, columns, block,
+    if comptime!(pipeline_two) {
+        contract_pipelined_two_lines::<E, EL, L, ER, V, RL>(
+            lhs,
+            lhs_scales,
+            rhs,
+            rhs_scales,
+            c,
+            lw,
+            columns,
+            block,
             semiring,
+            rhs_packing,
+            rhs_placed,
         );
+    } else {
+        #[unroll(unroll)]
+        for line in 0..lines {
+            line_update::<E, EL, L, ER, V, RL>(
+                lhs,
+                lhs_scales,
+                rhs,
+                rhs_scales,
+                c,
+                &mut b,
+                line,
+                lw,
+                fixed,
+                along_k,
+                columns,
+                block,
+                semiring,
+                rhs_packing,
+                rhs_placed,
+            );
+        }
     }
 
     // A partial last line, unrolled at comptime.
@@ -91,17 +140,87 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
             comptime!(lines) as u32,
             0usize,
             comptime!(Some(unit)),
+            lw,
             along_k,
             columns,
             block,
             semiring,
+            rhs_packing,
+            rhs_placed,
         );
     }
+}
+
+/// Software-pipelined 2-line contraction for packed `u32` RHS words: issues both lines' RHS word
+/// and scale loads upfront so step 1's memory latency overlaps step 0's decode and FMA.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn contract_pipelined_two_lines<
+    E: Numeric,
+    EL: Numeric,
+    L: Size,
+    ER: Numeric,
+    V: Size,
+    RL: Size,
+>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    #[comptime] lw: usize,
+    #[comptime] columns: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
+) {
+    let groups = comptime!(block.nr / columns);
+    let blocks_per_step = step_blocks(rhs_scales, block.contracted_per_step, rhs_packing);
+    let rhs_held_0 = read_rhs_groups::<ER, RL>(rhs, 0u32, groups, block.unroll);
+    let rhs_scales_0 =
+        preload_rhs_scales(rhs_scales, 0u32, block.nr, blocks_per_step, block.unroll);
+    let rhs_held_1 = read_rhs_groups::<ER, RL>(rhs, 1u32, groups, block.unroll);
+    let rhs_scales_1 =
+        preload_rhs_scales(rhs_scales, 1u32, block.nr, blocks_per_step, block.unroll);
+    finish_step_along_k::<E, EL, L, ER, V, RL>(
+        lhs,
+        lhs_scales,
+        &rhs_held_0,
+        &rhs_scales_0,
+        rhs_scales,
+        c,
+        0u32,
+        lw,
+        columns,
+        blocks_per_step,
+        block,
+        semiring,
+        rhs_packing,
+        rhs_placed,
+    );
+    finish_step_along_k::<E, EL, L, ER, V, RL>(
+        lhs,
+        lhs_scales,
+        &rhs_held_1,
+        &rhs_scales_1,
+        rhs_scales,
+        c,
+        1u32,
+        lw,
+        columns,
+        blocks_per_step,
+        block,
+        semiring,
+        rhs_packing,
+        rhs_placed,
+    );
 }
 
 /// The update of the block off whole line `line`: one step off it where the rhs lines along the
 /// contraction (`along_k`), one step for each of its units along the lhs's width otherwise.
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -116,6 +235,8 @@ fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>
     #[comptime] columns: usize,
     #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
 ) {
     if along_k {
         rank1_update::<E, EL, L, ER, V, RL>(
@@ -129,10 +250,13 @@ fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>
             line as u32,
             0usize,
             comptime!(Some(0usize)),
+            lw,
             along_k,
             columns,
             block,
             semiring,
+            rhs_packing,
+            rhs_placed,
         );
     } else {
         units_update::<E, EL, L, ER, V, RL>(
@@ -148,10 +272,10 @@ fn line_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>
 /// load is read once and split into its columns' runs, and each run's products with a row's line
 /// go into that row's cell. A cell as wide as the run keeps one partial a lane, which the commit
 /// sums. A one-wide cell, a block that lives across the walk, takes the run's sum each step, so
-/// it holds one value however long a run is; under the sum of products the run's scale then
-/// multiplies that sum, one product a cell rather than one a value, since a run lies inside one
-/// scale.
+/// it holds one value however long a run is; under the sum of products each scale block's scale
+/// multiplies its block's partial sum, one product a block rather than one a value.
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn rank1_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -163,14 +287,28 @@ fn rank1_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
     k_line: u32,
     unit: usize,
     #[comptime] fixed: Option<usize>,
+    #[comptime] lw: usize,
     #[comptime] along_k: bool,
     #[comptime] columns: usize,
     #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
 ) {
     if along_k {
         rank1_update_along_k::<E, EL, L, ER, V, RL>(
-            lhs, lhs_scales, rhs, rhs_scales, c, k_line, columns, block, semiring,
+            lhs,
+            lhs_scales,
+            rhs,
+            rhs_scales,
+            c,
+            k_line,
+            lw,
+            columns,
+            block,
+            semiring,
+            rhs_packing,
+            rhs_placed,
         );
     } else {
         rank1_update_across_k::<E, EL, L, ER, V, RL>(
@@ -271,10 +409,37 @@ fn dynamic_units_update<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     }
 }
 
-/// [`rank1_update`] of an rhs lined along the contraction. Issues rhs values, rhs scales, and
-/// native-width lhs loads before widening unscaled narrow lhs elements (such as `bf16`) to `E`
-/// on consumption, overlapping memory loads without inflating register pressure.
+/// Sub-blocks per K step along `rhs`: `1` when one scale covers the whole step, or
+/// `contracted_per_step / block_len` when a single load spans multiple scale blocks.
 #[cube]
+fn step_blocks(
+    rhs_scales: &FactorReader,
+    #[comptime] contracted_per_step: usize,
+    #[comptime] rhs_packing: Packing,
+) -> comptime_type!(usize) {
+    let raw_scale_read = rhs_scales.scale_read();
+    comptime!({
+        let block_len = raw_scale_read.min(contracted_per_step);
+        let word_aligned = match rhs_packing {
+            Packing::Packed { field } => {
+                block_len.is_multiple_of(field.per_word())
+                    || field.per_word().is_multiple_of(block_len)
+            }
+            Packing::Plain | Packing::Words { .. } => true,
+        };
+        if block_len > 0 && contracted_per_step.is_multiple_of(block_len) && word_aligned {
+            contracted_per_step / block_len
+        } else {
+            1
+        }
+    })
+}
+
+/// [`rank1_update`] of an rhs lined along the contraction. Issues rhs loads (as raw `u32` words
+/// when packed) and rhs scales before reading lhs and contracting, decoding one column sub-block
+/// at a time.
+#[cube]
+#[allow(clippy::too_many_arguments)]
 fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -282,9 +447,54 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     rhs_scales: &FactorReader,
     c: &mut Array<Vector<E, V>>,
     k_line: u32,
+    #[comptime] lw: usize,
     #[comptime] columns: usize,
     #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
+) {
+    let blocks_per_step = step_blocks(rhs_scales, block.contracted_per_step, rhs_packing);
+    let rhs_held = read_rhs_groups::<ER, RL>(rhs, k_line, block.nr / columns, block.unroll);
+    let rhs_scale_vals =
+        preload_rhs_scales(rhs_scales, k_line, block.nr, blocks_per_step, block.unroll);
+    finish_step_along_k::<E, EL, L, ER, V, RL>(
+        lhs,
+        lhs_scales,
+        &rhs_held,
+        &rhs_scale_vals,
+        rhs_scales,
+        c,
+        k_line,
+        lw,
+        columns,
+        blocks_per_step,
+        block,
+        semiring,
+        rhs_packing,
+        rhs_placed,
+    );
+}
+
+/// Load `lhs` for `k_line` (hoisting narrow-to-`E` widening outside the column loop when within
+/// register budget) and contract preloaded `rhs_held` and `rhs_scale_vals` into `c`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn finish_step_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs_held: &Array<Vector<ER, RL>>,
+    rhs_scale_vals: &Array<f32>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    k_line: u32,
+    #[comptime] lw: usize,
+    #[comptime] columns: usize,
+    #[comptime] blocks_per_step: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
 ) {
     let contracted_per_step = block.contracted_per_step;
     let cell = V::value();
@@ -294,33 +504,111 @@ fn rank1_update_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, 
     ));
     let summed = comptime!(cell == 1);
     let scale_sum = comptime!(summed && semiring == Semiring::SumProd);
-    let rhs_held = read_rhs_groups::<ER, RL>(rhs, k_line, block.nr / columns, block.unroll);
-    let rhs_scale_vals = preload_rhs_scales(rhs_scales, k_line, block.nr, block.unroll);
-    if comptime!(!lhs_scales.scaled) {
-        contract_along_k::<E, EL, L, ER, V, RL>(
-            &read_lhs_raw::<EL, L>(lhs, k_line, block.mr, block.unroll),
-            &rhs_held,
-            &rhs_scale_vals,
+    let lhs_loads_per_step = comptime!(contracted_per_step / lw);
+    if comptime!(lhs_scales.scaled) {
+        contract_along_k::<E, E, L, ER, V, RL>(
+            &read_lhs_scaled::<E, EL, L>(
+                lhs,
+                lhs_scales,
+                k_line,
+                block.mr,
+                lhs_loads_per_step,
+                block.unroll,
+            ),
+            rhs_held,
+            rhs_scale_vals,
             rhs_scales,
             c,
+            lw,
             columns,
+            blocks_per_step,
             block,
             summed,
             scale_sum,
             semiring,
+            rhs_packing,
+            rhs_placed,
         );
     } else {
-        contract_along_k::<E, E, L, ER, V, RL>(
-            &read_lhs_scaled::<E, EL, L>(lhs, lhs_scales, k_line, block.mr, block.unroll),
-            &rhs_held,
-            &rhs_scale_vals,
+        finish_unscaled_lhs_along_k::<E, EL, L, ER, V, RL>(
+            lhs,
+            rhs_held,
+            rhs_scale_vals,
             rhs_scales,
             c,
+            k_line,
+            lw,
+            lhs_loads_per_step,
             columns,
+            blocks_per_step,
             block,
             summed,
             scale_sum,
             semiring,
+            rhs_packing,
+            rhs_placed,
+        );
+    }
+}
+
+/// [`finish_step_along_k`] when `lhs` is unscaled: widens `lhs` to `E` once outside the column
+/// loop when `nr > 1` and `mr * contracted_per_step <= HOISTED_LHS_MAX_SCALAR_COUNT`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn finish_unscaled_lhs_along_k<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    rhs_held: &Array<Vector<ER, RL>>,
+    rhs_scale_vals: &Array<f32>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    k_line: u32,
+    #[comptime] lw: usize,
+    #[comptime] lhs_loads_per_step: usize,
+    #[comptime] columns: usize,
+    #[comptime] blocks_per_step: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] summed: bool,
+    #[comptime] scale_sum: bool,
+    #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
+) {
+    let widen_lhs = comptime!(
+        block.nr > 1 && block.mr * block.contracted_per_step <= HOISTED_LHS_MAX_SCALAR_COUNT
+    );
+    if comptime!(widen_lhs) {
+        contract_along_k::<E, E, L, ER, V, RL>(
+            &read_lhs_widened::<E, EL, L>(lhs, k_line, block.mr, lhs_loads_per_step, block.unroll),
+            rhs_held,
+            rhs_scale_vals,
+            rhs_scales,
+            c,
+            lw,
+            columns,
+            blocks_per_step,
+            block,
+            summed,
+            scale_sum,
+            semiring,
+            rhs_packing,
+            rhs_placed,
+        );
+    } else {
+        contract_along_k::<E, EL, L, ER, V, RL>(
+            &read_lhs_raw::<EL, L>(lhs, k_line, block.mr, lhs_loads_per_step, block.unroll),
+            rhs_held,
+            rhs_scale_vals,
+            rhs_scales,
+            c,
+            lw,
+            columns,
+            blocks_per_step,
+            block,
+            summed,
+            scale_sum,
+            semiring,
+            rhs_packing,
+            rhs_placed,
         );
     }
 }
@@ -341,92 +629,211 @@ fn read_rhs_groups<ER: Numeric, RL: Size>(
     held
 }
 
-/// Preload `nr` rhs scales for `k_line` when scaled, or return an unused placeholder array otherwise.
+/// Preload `nr * blocks_per_step` rhs scales for `k_line` when scaled, or return an unused
+/// placeholder array otherwise.
 #[cube]
 fn preload_rhs_scales(
     rhs_scales: &FactorReader,
     k_line: u32,
     #[comptime] nr: usize,
+    #[comptime] blocks_per_step: usize,
     #[comptime] unroll: bool,
 ) -> Array<f32> {
     if comptime!(rhs_scales.scaled) {
-        read_rhs_scales(rhs_scales, k_line, nr, unroll)
+        read_rhs_scales(rhs_scales, k_line, nr, blocks_per_step, unroll)
     } else {
         Array::<f32>::new(1usize)
     }
 }
 
-/// Read `nr` rhs scales for `k_line`.
+/// Read `nr * blocks_per_step` rhs scales for `k_line`.
 #[cube]
 fn read_rhs_scales(
     rhs_scales: &FactorReader,
     k_line: u32,
     #[comptime] nr: usize,
+    #[comptime] blocks_per_step: usize,
     #[comptime] unroll: bool,
 ) -> Array<f32> {
-    let mut vals = Array::<f32>::new(nr);
+    let mut vals = Array::<f32>::new(comptime!(nr * blocks_per_step));
     #[unroll(unroll)]
     for n in 0..nr {
-        vals[n] = rhs_scales.scale_at_pos((n as u32, k_line));
+        if comptime!(blocks_per_step == 1) {
+            vals[n] = rhs_scales.scale_at_pos((n as u32, k_line));
+        } else {
+            let block_scales = rhs_scales.scales_at_pos((n as u32, k_line), blocks_per_step);
+            #[unroll]
+            for b in 0..blocks_per_step {
+                vals[n * comptime!(blocks_per_step) + b] = block_scales[b];
+            }
+        }
     }
     vals
 }
 
-/// The preloaded rhs scale for column `n`, or `1.0` when `rhs_scales` is unscaled.
+/// The preloaded rhs scale at flat index `idx`, or `1.0` when `rhs_scales` is unscaled.
 #[cube]
-fn preloaded_rhs_scale(rhs_scale_vals: &Array<f32>, rhs_scales: &FactorReader, n: usize) -> f32 {
+fn preloaded_rhs_scale(rhs_scale_vals: &Array<f32>, rhs_scales: &FactorReader, idx: usize) -> f32 {
     if comptime!(rhs_scales.scaled) {
-        rhs_scale_vals[n]
+        rhs_scale_vals[idx]
     } else {
         1.0f32.runtime()
     }
 }
 
-/// Read `mr` native-width lhs lines for `k_line` without widening.
+/// Read `mr * lhs_loads_per_step` native-width lhs lines for `k_line` without widening.
 #[cube]
 fn read_lhs_raw<EL: Numeric, L: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     k_line: u32,
     #[comptime] mr: usize,
+    #[comptime] lhs_loads_per_step: usize,
     #[comptime] unroll: bool,
 ) -> Array<Vector<EL, L>> {
-    let mut a = Array::<Vector<EL, L>>::new(mr);
+    let mut a = Array::<Vector<EL, L>>::new(comptime!(mr * lhs_loads_per_step));
     #[unroll(unroll)]
     for i in 0..mr {
-        a[i] = lhs.read((i as u32, k_line));
+        #[unroll]
+        for l in 0..lhs_loads_per_step {
+            let col = k_line * comptime!(lhs_loads_per_step as u32) + comptime!(l as u32);
+            a[i * comptime!(lhs_loads_per_step) + l] = lhs.read((i as u32, col));
+        }
     }
     a
 }
 
-/// Read, widen to `E`, and scale `mr` lhs lines for `k_line`.
+/// Read and widen to `E` all `mr * lhs_loads_per_step` unscaled lhs lines for `k_line` once
+/// outside the column loop.
+#[cube]
+fn read_lhs_widened<E: Numeric, EL: Numeric, L: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    k_line: u32,
+    #[comptime] mr: usize,
+    #[comptime] lhs_loads_per_step: usize,
+    #[comptime] unroll: bool,
+) -> Array<Vector<E, L>> {
+    let mut a = Array::<Vector<E, L>>::new(comptime!(mr * lhs_loads_per_step));
+    #[unroll(unroll)]
+    for i in 0..mr {
+        #[unroll]
+        for l in 0..lhs_loads_per_step {
+            let col = k_line * comptime!(lhs_loads_per_step as u32) + comptime!(l as u32);
+            a[i * comptime!(lhs_loads_per_step) + l] =
+                Vector::<E, L>::cast_from(lhs.read((i as u32, col)));
+        }
+    }
+    a
+}
+
+/// Read, widen to `E`, and scale `mr * lhs_loads_per_step` lhs lines for `k_line`.
 #[cube]
 fn read_lhs_scaled<E: Numeric, EL: Numeric, L: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
     k_line: u32,
     #[comptime] mr: usize,
+    #[comptime] lhs_loads_per_step: usize,
     #[comptime] unroll: bool,
 ) -> Array<Vector<E, L>> {
-    let mut a = Array::<Vector<E, L>>::new(mr);
+    let mut a = Array::<Vector<E, L>>::new(comptime!(mr * lhs_loads_per_step));
     #[unroll(unroll)]
     for i in 0..mr {
-        let pos = (i as u32, k_line);
-        a[i] = lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
+        #[unroll]
+        for l in 0..lhs_loads_per_step {
+            let col = k_line * comptime!(lhs_loads_per_step as u32) + comptime!(l as u32);
+            let pos = (i as u32, col);
+            a[i * comptime!(lhs_loads_per_step) + l] =
+                lhs_scales.apply::<E, L>(Vector::<E, L>::cast_from(lhs.read(pos)), pos);
+        }
     }
     a
 }
 
-/// Contract preloaded `a` (element `EA`) and `rhs_held` into `c` across the register block.
+/// Contract preloaded `a` (element `EA`) and `rhs_held` into `c` across the register block,
+/// decoding one column sub-block at a time when `rhs_packing` is packed.
 #[cube]
+#[allow(clippy::too_many_arguments)]
 fn contract_along_k<E: Numeric, EA: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     a: &Array<Vector<EA, L>>,
     rhs_held: &Array<Vector<ER, RL>>,
     rhs_scale_vals: &Array<f32>,
     rhs_scales: &FactorReader,
     c: &mut Array<Vector<E, V>>,
+    #[comptime] lw: usize,
     #[comptime] columns: usize,
+    #[comptime] blocks_per_step: usize,
     #[comptime] block: RegisterBlock,
     #[comptime] summed: bool,
+    #[comptime] scale_sum: bool,
+    #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
+) {
+    let block_len = comptime!(block.contracted_per_step / blocks_per_step);
+    let size!(BL) = block_len;
+    let decoder = Decoder::new(
+        rhs_packing,
+        comptime!(DecodeSite::Accumulator { placed: rhs_placed }),
+    );
+    if comptime!(summed) {
+        contract_along_k_summed::<E, EA, L, ER, V, RL, BL>(
+            a,
+            rhs_held,
+            rhs_scale_vals,
+            rhs_scales,
+            &decoder,
+            c,
+            lw,
+            columns,
+            blocks_per_step,
+            block_len,
+            block,
+            scale_sum,
+            semiring,
+        );
+    } else {
+        contract_along_k_partials::<E, EA, L, ER, V, RL, BL>(
+            a,
+            rhs_held,
+            rhs_scale_vals,
+            rhs_scales,
+            &decoder,
+            c,
+            lw,
+            columns,
+            blocks_per_step,
+            block_len,
+            block,
+            semiring,
+        );
+    }
+}
+
+/// [`contract_along_k`] when each accumulator cell holds a single summed scalar (`V == 1`).
+/// Decodes one `block_len`-wide sub-block of one column at a time so peak decoded RHS stays at
+/// `block_len` registers even across multi-block loads.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn contract_along_k_summed<
+    E: Numeric,
+    EA: Numeric,
+    L: Size,
+    ER: Numeric,
+    V: Size,
+    RL: Size,
+    BL: Size,
+>(
+    a: &Array<Vector<EA, L>>,
+    rhs_held: &Array<Vector<ER, RL>>,
+    rhs_scale_vals: &Array<f32>,
+    rhs_scales: &FactorReader,
+    decoder: &Decoder,
+    c: &mut Array<Vector<E, V>>,
+    #[comptime] lw: usize,
+    #[comptime] columns: usize,
+    #[comptime] blocks_per_step: usize,
+    #[comptime] block_len: usize,
+    #[comptime] block: RegisterBlock,
     #[comptime] scale_sum: bool,
     #[comptime] semiring: Semiring,
 ) {
@@ -437,32 +844,174 @@ fn contract_along_k<E: Numeric, EA: Numeric, L: Size, ER: Numeric, V: Size, RL: 
         unroll,
     } = block;
     let groups = nr / columns;
+    let lhs_loads_per_step = comptime!(contracted_per_step / lw);
     #[unroll(unroll)]
     for g in 0..groups {
         let held = rhs_held[g];
         #[unroll]
         for j in 0..columns {
             let n = g * columns + j;
-            let rhs_scale = preloaded_rhs_scale(rhs_scale_vals, rhs_scales, n);
-            let values =
-                values_at::<E, ER, RL, L>(held, j * contracted_per_step, comptime!(Packing::Plain));
-            let values = scaled_value_where::<E, L>(values, rhs_scales, rhs_scale, !scale_sum);
+            #[unroll]
+            for b in 0..blocks_per_step {
+                let rhs_scale = preloaded_rhs_scale(
+                    rhs_scale_vals,
+                    rhs_scales,
+                    n * comptime!(blocks_per_step) + b,
+                );
+                let offset = comptime!(j * contracted_per_step + b * block_len);
+                let values = decoder.decode::<E, ER, RL, BL>(held, offset);
+                let values = scaled_value_where::<E, BL>(values, rhs_scales, rhs_scale, !scale_sum);
+                #[unroll(unroll)]
+                for i in 0..mr {
+                    let at = block_cell(i, n, nr);
+                    c[at] = summed_run_step_raw::<E, EA, L, BL, V>(
+                        c[at],
+                        a,
+                        i * comptime!(lhs_loads_per_step),
+                        comptime!(b * block_len),
+                        lw,
+                        values,
+                        rhs_scales,
+                        rhs_scale,
+                        block_len,
+                        scale_sum,
+                        semiring,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// [`contract_along_k`] when each accumulator cell holds `contracted_per_step` per-lane partials.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn contract_along_k_partials<
+    E: Numeric,
+    EA: Numeric,
+    L: Size,
+    ER: Numeric,
+    V: Size,
+    RL: Size,
+    BL: Size,
+>(
+    a: &Array<Vector<EA, L>>,
+    rhs_held: &Array<Vector<ER, RL>>,
+    rhs_scale_vals: &Array<f32>,
+    rhs_scales: &FactorReader,
+    decoder: &Decoder,
+    c: &mut Array<Vector<E, V>>,
+    #[comptime] lw: usize,
+    #[comptime] columns: usize,
+    #[comptime] blocks_per_step: usize,
+    #[comptime] block_len: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+) {
+    let RegisterBlock {
+        mr,
+        nr,
+        contracted_per_step,
+        unroll,
+    } = block;
+    let groups = nr / columns;
+    let lhs_loads_per_step = comptime!(contracted_per_step / lw);
+    #[unroll(unroll)]
+    for g in 0..groups {
+        let held = rhs_held[g];
+        #[unroll]
+        for j in 0..columns {
+            let n = g * columns + j;
+            let values = decode_step_values::<E, ER, RL, BL, V>(
+                held,
+                rhs_scale_vals,
+                rhs_scales,
+                decoder,
+                n,
+                j,
+                contracted_per_step,
+                blocks_per_step,
+                block_len,
+            );
             #[unroll(unroll)]
             for i in 0..mr {
                 let at = block_cell(i, n, nr);
-                c[at] = run_step_raw::<E, EA, L, V>(
-                    c[at],
-                    a[i],
-                    values,
-                    rhs_scales,
-                    rhs_scale,
-                    contracted_per_step,
-                    summed,
-                    scale_sum,
-                    semiring,
+                let a_vec = gather_lhs_step::<E, EA, L, V>(
+                    a,
+                    i * comptime!(lhs_loads_per_step),
+                    lhs_loads_per_step,
+                    lw,
                 );
+                c[at] = semiring.step::<Vector<E, V>>(a_vec, values, c[at]);
             }
         }
+    }
+}
+
+/// Decode and scale one column's full `V`-wide step vector from `held` across `blocks_per_step`
+/// scale sub-blocks.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn decode_step_values<E: Numeric, ER: Numeric, RL: Size, BL: Size, V: Size>(
+    held: Vector<ER, RL>,
+    rhs_scale_vals: &Array<f32>,
+    rhs_scales: &FactorReader,
+    decoder: &Decoder,
+    n: usize,
+    #[comptime] j: usize,
+    #[comptime] contracted_per_step: usize,
+    #[comptime] blocks_per_step: usize,
+    #[comptime] block_len: usize,
+) -> Vector<E, V> {
+    if comptime!(blocks_per_step == 1) {
+        let rhs_scale = preloaded_rhs_scale(rhs_scale_vals, rhs_scales, n);
+        let values = decoder.decode::<E, ER, RL, BL>(held, comptime!(j * contracted_per_step));
+        Vector::<E, V>::cast_from(scaled_value_where::<E, BL>(
+            values, rhs_scales, rhs_scale, true,
+        ))
+    } else {
+        let mut out = Vector::<E, V>::empty();
+        #[unroll]
+        for b in 0..blocks_per_step {
+            let rhs_scale = preloaded_rhs_scale(
+                rhs_scale_vals,
+                rhs_scales,
+                n * comptime!(blocks_per_step) + b,
+            );
+            let offset = comptime!(j * contracted_per_step + b * block_len);
+            let values = decoder.decode::<E, ER, RL, BL>(held, offset);
+            let values = scaled_value_where::<E, BL>(values, rhs_scales, rhs_scale, true);
+            #[unroll]
+            for v in 0..block_len {
+                out.insert(comptime!(b * block_len + v), values.extract(v));
+            }
+        }
+        out
+    }
+}
+
+/// Assemble a row's full `V`-wide lhs step vector from `lhs_loads_per_step` lines starting at
+/// `row_base`.
+#[cube]
+fn gather_lhs_step<E: Numeric, EA: Numeric, L: Size, V: Size>(
+    a: &Array<Vector<EA, L>>,
+    row_base: usize,
+    #[comptime] lhs_loads_per_step: usize,
+    #[comptime] lw: usize,
+) -> Vector<E, V> {
+    if comptime!(lhs_loads_per_step == 1) {
+        Vector::<E, V>::cast_from(a[row_base])
+    } else {
+        let mut out = Vector::<E, V>::empty();
+        #[unroll]
+        for l in 0..lhs_loads_per_step {
+            let line = a[row_base + l];
+            #[unroll]
+            for v in 0..lw {
+                out.insert(comptime!(l * lw + v), E::cast_from(line.extract(v)));
+            }
+        }
+        out
     }
 }
 
@@ -481,65 +1030,128 @@ fn scaled_value_where<E: Numeric, W: Size>(
     }
 }
 
-/// `cell` after one step of the run `a · values`: their sum combined in, under the preloaded rhs
-/// `scale` where `scale_sum`, where the cell is `summed`; their products lane by lane otherwise.
-/// Keeps `a` in its native element `EA` until each element is consumed so narrow operands do not
-/// widen all `mr` rows at once.
+/// Accumulate the dot product of `block_len` elements starting at `k_base` in row `row_base` of
+/// `a` with `values` into `cell`, applying `scale` once to the partial sum where `scale_sum`.
+/// Uses two independent accumulators under `Semiring::SumProd` to halve the FMA dependency chain.
 #[cube]
-fn run_step_raw<E: Numeric, EA: Numeric, L: Size, V: Size>(
+#[allow(clippy::too_many_arguments)]
+fn summed_run_step_raw<E: Numeric, EA: Numeric, L: Size, BL: Size, V: Size>(
     cell: Vector<E, V>,
-    a: Vector<EA, L>,
-    values: Vector<E, L>,
+    a: &Array<Vector<EA, L>>,
+    row_base: usize,
+    #[comptime] k_base: usize,
+    #[comptime] lw: usize,
+    values: Vector<E, BL>,
     rhs_scales: &FactorReader,
     scale: f32,
-    #[comptime] contracted_per_step: usize,
-    #[comptime] summed: bool,
+    #[comptime] block_len: usize,
     #[comptime] scale_sum: bool,
     #[comptime] semiring: Semiring,
 ) -> Vector<E, V> {
-    if summed {
-        summed_run_step_raw::<E, EA, L, V>(
-            cell,
+    let sum = if comptime!(block_len >= 2 && semiring == Semiring::SumProd) {
+        dual_sum_step::<E, EA, L, BL, V>(a, row_base, k_base, lw, values, block_len, semiring)
+    } else {
+        single_sum_step::<E, EA, L, BL, V>(a, row_base, k_base, lw, values, block_len, semiring)
+    };
+    let sum = scaled_value_where::<E, V>(sum, rhs_scales, scale, scale_sum);
+    semiring.add().combine::<Vector<E, V>>(cell, sum)
+}
+
+/// Dual-accumulator FMA reduction over `block_len` elements, halving latency chain depth.
+#[cube]
+fn dual_sum_step<E: Numeric, EA: Numeric, L: Size, BL: Size, V: Size>(
+    a: &Array<Vector<EA, L>>,
+    row_base: usize,
+    #[comptime] k_base: usize,
+    #[comptime] lw: usize,
+    values: Vector<E, BL>,
+    #[comptime] block_len: usize,
+    #[comptime] semiring: Semiring,
+) -> Vector<E, V> {
+    let zero = Vector::<E, V>::cast_from(Monoid::identity::<E>(semiring.add()));
+    let mut sum0 = zero;
+    let mut sum1 = zero;
+    #[unroll]
+    for v in 0..(block_len / 2) {
+        let v0 = comptime!(2 * v);
+        let v1 = comptime!(2 * v + 1);
+        sum0 = semiring.step::<Vector<E, V>>(
+            Vector::<E, V>::cast_from(
+                a[row_base + comptime!((k_base + v0) / lw)].extract(comptime!((k_base + v0) % lw)),
+            ),
+            Vector::<E, V>::cast_from(values.extract(v0)),
+            sum0,
+        );
+        sum1 = semiring.step::<Vector<E, V>>(
+            Vector::<E, V>::cast_from(
+                a[row_base + comptime!((k_base + v1) / lw)].extract(comptime!((k_base + v1) % lw)),
+            ),
+            Vector::<E, V>::cast_from(values.extract(v1)),
+            sum1,
+        );
+    }
+    let sum = semiring.add().combine::<Vector<E, V>>(sum0, sum1);
+    if comptime!(block_len % 2 == 1) {
+        add_tail_elem::<E, EA, L, BL, V>(
             a,
+            row_base,
+            k_base,
+            lw,
             values,
-            rhs_scales,
-            scale,
-            contracted_per_step,
-            scale_sum,
+            block_len - 1,
+            sum,
             semiring,
         )
     } else {
-        semiring.step::<Vector<E, V>>(
-            Vector::<E, V>::cast_from(a),
-            Vector::<E, V>::cast_from(values),
-            cell,
-        )
+        sum
     }
 }
 
-/// [`run_step_raw`] into a cell that takes the run's sum.
+/// Fold the trailing odd element `last` into `sum`.
 #[cube]
-fn summed_run_step_raw<E: Numeric, EA: Numeric, L: Size, V: Size>(
-    cell: Vector<E, V>,
-    a: Vector<EA, L>,
-    values: Vector<E, L>,
-    rhs_scales: &FactorReader,
-    scale: f32,
-    #[comptime] contracted_per_step: usize,
-    #[comptime] scale_sum: bool,
+#[allow(clippy::too_many_arguments)]
+fn add_tail_elem<E: Numeric, EA: Numeric, L: Size, BL: Size, V: Size>(
+    a: &Array<Vector<EA, L>>,
+    row_base: usize,
+    #[comptime] k_base: usize,
+    #[comptime] lw: usize,
+    values: Vector<E, BL>,
+    #[comptime] last: usize,
+    sum: Vector<E, V>,
+    #[comptime] semiring: Semiring,
+) -> Vector<E, V> {
+    semiring.step::<Vector<E, V>>(
+        Vector::<E, V>::cast_from(
+            a[row_base + comptime!((k_base + last) / lw)].extract(comptime!((k_base + last) % lw)),
+        ),
+        Vector::<E, V>::cast_from(values.extract(last)),
+        sum,
+    )
+}
+
+/// Single-accumulator reduction over `block_len` elements.
+#[cube]
+fn single_sum_step<E: Numeric, EA: Numeric, L: Size, BL: Size, V: Size>(
+    a: &Array<Vector<EA, L>>,
+    row_base: usize,
+    #[comptime] k_base: usize,
+    #[comptime] lw: usize,
+    values: Vector<E, BL>,
+    #[comptime] block_len: usize,
     #[comptime] semiring: Semiring,
 ) -> Vector<E, V> {
     let mut sum = Vector::<E, V>::cast_from(Monoid::identity::<E>(semiring.add()));
     #[unroll]
-    for v in 0..contracted_per_step {
+    for v in 0..block_len {
         sum = semiring.step::<Vector<E, V>>(
-            Vector::<E, V>::cast_from(a.extract(v)),
+            Vector::<E, V>::cast_from(
+                a[row_base + comptime!((k_base + v) / lw)].extract(comptime!((k_base + v) % lw)),
+            ),
             Vector::<E, V>::cast_from(values.extract(v)),
             sum,
         );
     }
-    let sum = scaled_value_where::<E, V>(sum, rhs_scales, scale, scale_sum);
-    semiring.add().combine::<Vector<E, V>>(cell, sum)
+    sum
 }
 
 /// [`rank1_update`] of an rhs lined along the accumulator: the `k`-th value of each lhs line,
