@@ -55,3 +55,79 @@ impl HostFileRange {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::boxed::Box;
+    use alloc::vec::Vec;
+    use core::mem::MaybeUninit;
+    use cubecl_environment::bytes::{AccessError, AccessPolicy, MemoryFacts, MemoryProvider};
+
+    struct StubProvider {
+        property: AllocationProperty,
+        aliases: bool,
+        storage: Vec<MaybeUninit<u8>>,
+    }
+
+    impl MemoryProvider for StubProvider {
+        fn facts(&self) -> MemoryFacts {
+            MemoryFacts {
+                align_bytes: 1,
+                capacity_bytes: self.storage.len(),
+                property: self.property,
+                may_alias_mutable_storage: self.aliases,
+                detach_align_bytes: None,
+            }
+        }
+
+        unsafe fn provide_mut(
+            &mut self,
+            _policy: AccessPolicy,
+        ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
+            Ok(&mut self.storage)
+        }
+
+        fn provide(&self, _policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
+            Ok(&self.storage)
+        }
+    }
+
+    fn stub_bytes(property: AllocationProperty, aliases: bool, len: usize) -> Bytes {
+        let storage = alloc::vec![MaybeUninit::new(0u8); len];
+        let provider = StubProvider {
+            property,
+            aliases,
+            storage,
+        };
+        // SAFETY: `storage` has `len` initialized bytes and never hands memory over.
+        unsafe { Bytes::from_provider(Box::new(provider), len) }
+    }
+
+    #[test]
+    fn non_empty_read_only_file_bytes_are_accepted() {
+        let range = HostFileRange::new(stub_bytes(AllocationProperty::File, false, 16)).unwrap();
+        assert_eq!(range.len(), 16);
+        assert!(!range.is_empty());
+        assert_eq!(range.bytes().len(), 16);
+    }
+
+    #[test]
+    fn non_file_backed_bytes_are_refused() {
+        let err =
+            HostFileRange::new(stub_bytes(AllocationProperty::Native, false, 16)).unwrap_err();
+        assert!(matches!(err, IoError::HostMemoryRefused { .. }));
+    }
+
+    #[test]
+    fn aliasing_mutable_file_bytes_are_refused() {
+        let err = HostFileRange::new(stub_bytes(AllocationProperty::File, true, 16)).unwrap_err();
+        assert!(matches!(err, IoError::HostMemoryRefused { .. }));
+    }
+
+    #[test]
+    fn empty_file_bytes_are_refused() {
+        let err = HostFileRange::new(stub_bytes(AllocationProperty::File, false, 0)).unwrap_err();
+        assert!(matches!(err, IoError::HostMemoryRefused { .. }));
+    }
+}

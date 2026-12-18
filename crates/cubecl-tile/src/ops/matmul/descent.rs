@@ -16,6 +16,7 @@ use crate::tile::base::Tile;
 use crate::tile::kind::base::TileKind;
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::plane::base::PlanePartition;
+use crate::tile::kind::plane::mma::base::DeepLoad;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
 use crate::tile::navigation::witnessed_space;
 use crate::tile::placement::Placement;
@@ -276,6 +277,22 @@ impl Descent {
         }
     }
 
+    /// Loads `operand`'s fragments once into registers when `preload` holds, or returns `operand`
+    /// unchanged so each cell streams its own fragment.
+    fn maybe_load_operand<T: Numeric>(
+        operand: &Tile,
+        acc: &Tile,
+        #[comptime] instruction: Instruction,
+        #[comptime] load: DeepLoad,
+        #[comptime] preload: bool,
+    ) -> Tile {
+        if comptime!(preload) {
+            PlanePartition::operand::<T>(operand, acc, instruction, load)
+        } else {
+            operand.clone()
+        }
+    }
+
     /// [`Descent::Cells`]: each operand's fragments loaded once where more than one cell reuses
     /// them, then every cell of the grid. On manual-mma grids with a single fragment row (`m == 1`)
     /// or column (`n == 1`), streaming the non-reused side per cell avoids holding up to `n` or `m`
@@ -295,21 +312,20 @@ impl Descent {
         ));
         let load = deep_load(lhs, rhs);
         let keys = lhs.rhs_keys();
-        let lhs = if comptime!(!manual_mma || n_tiles > 1) {
-            PlanePartition::operand::<Lhs>(lhs, acc, instruction, load)
-        } else {
-            lhs.clone()
-        };
-        let rhs = if comptime!(!manual_mma || m_tiles > 1 || loads_b_pairs) {
-            PlanePartition::operand::<Rhs>(
-                rhs,
-                acc,
-                comptime!(instruction.reading_keys(keys)),
-                load,
-            )
-        } else {
-            rhs.clone()
-        };
+        let lhs = Self::maybe_load_operand::<Lhs>(
+            lhs,
+            acc,
+            instruction,
+            load,
+            comptime!(!manual_mma || n_tiles > 1),
+        );
+        let rhs = Self::maybe_load_operand::<Rhs>(
+            rhs,
+            acc,
+            comptime!(instruction.reading_keys(keys)),
+            load,
+            comptime!(!manual_mma || m_tiles > 1 || loads_b_pairs),
+        );
         for cell in acc.walk().unrolled() {
             let mut acc_cell = acc.at(&cell);
             Self::contract::<E, Lhs, Rhs>(

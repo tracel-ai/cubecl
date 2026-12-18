@@ -38,11 +38,11 @@ const MAX_INLINE_INFO_BYTES: usize = 4096;
 /// Maximum committed command buffers allowed in flight on desktop/laptop tiers before back-pressure
 /// waits on the oldest one. Kept well below Metal's 64-buffer per-queue pool while keeping enough
 /// batches queued ahead that the GPU never drains idle between submissions.
-const MAX_IN_FLIGHT_BUFFERS: usize = 8;
+const MAX_IN_FLIGHT_BUFFER_COUNT: usize = 8;
 
 /// Dispatches accumulated before flushing the first batch on an otherwise idle stream, so the GPU
 /// starts executing promptly while the CPU encodes subsequent larger batches in parallel.
-const IDLE_KICK_OPS: usize = 12;
+const IDLE_KICK_OP_COUNT: usize = 12;
 
 /// Whether Metal has finished executing `cmd_buf` (either normally or with an error).
 fn is_command_buffer_finished(cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
@@ -104,9 +104,9 @@ impl ReadbackGate {
 /// host copy into `dst_ptr` runs inside the command buffer's completion handler before its
 /// [`ReadbackGate`] signals.
 struct PendingReadback {
-    staging: Retained<ProtocolObject<dyn MTLBuffer>>,
-    dst_ptr: usize,
-    len: usize,
+    pub staging: Retained<ProtocolObject<dyn MTLBuffer>>,
+    pub dst_ptr: usize,
+    pub len_bytes: usize,
 }
 
 /// The command buffer a stream is filling, and the pass open on it.
@@ -116,7 +116,9 @@ pub struct Batch {
     pass: Option<Pass>,
     /// Temporary buffers that must stay alive until this batch's work completes.
     temporaries: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
-    /// Staged GPU-to-host copies completed in this batch's completion handler.
+    /// Staged GPU-to-host copies completed in this batch's completion handler (Arrival Usage:
+    /// appended as staged reads are encoded, drained once in the command buffer completion
+    /// handler).
     readbacks: Vec<PendingReadback>,
 }
 
@@ -204,6 +206,62 @@ impl Batch {
     }
 }
 
+/// Records a command buffer execution fault on the stream's sticky slot and force-signals the
+/// batch's event so dependent waiters return promptly and observe the fault.
+fn record_command_buffer_fault(
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    signal_event: &(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64),
+    fault: &Mutex<Option<String>>,
+) {
+    let reason = match cmd_buf.error() {
+        Some(err) => format!(
+            "Metal command buffer failed: {}",
+            err.localizedDescription()
+        ),
+        None => "Metal command buffer failed with an unknown error".to_string(),
+    };
+    log::warn!("{reason}");
+
+    // A fault at execution time can name no buffer: the work's claims were released at enqueue —
+    // a claim covers enqueue, not execution — and this handler holds only the event and the
+    // staging temporaries. So the fault is recorded on the stream instead, sticky, and every later
+    // wait on it fails: reads report the fault instead of returning garbage, and writes taint
+    // their destinations with it. First fault wins, and none is ever cleared — clearing is exactly
+    // how stale bytes would start reading clean again.
+    fault.lock().get_or_insert(reason);
+
+    // Metal leaves encoded events unsignaled on fault; signal manually so a dependent wait returns
+    // promptly — with the fault recorded above.
+    let (event, value) = signal_event;
+    event.setSignaledValue(*value);
+}
+
+/// Completes every staged GPU-to-host readback attached to a finished command buffer.
+fn copy_pending_readbacks(pending_readbacks: Option<Vec<PendingReadback>>) {
+    for readback in pending_readbacks.into_iter().flatten() {
+        // SAFETY: the GPU blit into `readback.staging` finished before this completion handler
+        // ran, and the caller keeps `readback.dst_ptr` alive until the `MetalEvent` covering
+        // `readback_gate` completes.
+        let src = readback.staging.contents().as_ptr() as *const u8;
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, readback.dst_ptr as *mut u8, readback.len_bytes);
+        }
+    }
+}
+
+fn handle_command_buffer_completion(
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    pending_readbacks: Option<Vec<PendingReadback>>,
+    signal_event: &(Retained<ProtocolObject<dyn MTLSharedEvent>>, u64),
+    fault: &Mutex<Option<String>>,
+) {
+    if cmd_buf.status() == MTLCommandBufferStatus::Error {
+        record_command_buffer_fault(cmd_buf, signal_event, fault);
+    } else {
+        copy_pending_readbacks(pending_readbacks);
+    }
+}
+
 /// Installs a completion handler that completes any staged host readbacks, drops
 /// `temporaries`, and, on a failed command buffer, records the fault on the stream's
 /// sticky slot. The event the buffer signals is forced on failure so dependent waiters
@@ -223,50 +281,7 @@ fn install_completion_handler(
         move |cmd_buf: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             let cmd_buf = unsafe { cmd_buf.as_ref() };
             let pending_readbacks = readbacks.lock().take();
-            if cmd_buf.status() == MTLCommandBufferStatus::Error {
-                let reason = match cmd_buf.error() {
-                    Some(err) => format!(
-                        "Metal command buffer failed: {}",
-                        err.localizedDescription()
-                    ),
-                    None => "Metal command buffer failed with an unknown error".to_string(),
-                };
-                log::warn!("{reason}");
-
-                // A fault at execution time can name no buffer: the work's
-                // claims were released at enqueue — a claim covers enqueue,
-                // not execution — and this handler holds only the event and
-                // the staging temporaries. So the fault is recorded on the
-                // stream instead, sticky, and every later wait on it fails:
-                // reads report the fault instead of returning garbage, and
-                // writes taint their destinations with it. First fault wins,
-                // and none is ever cleared — clearing is exactly how stale
-                // bytes would start reading clean again.
-                let mut slot = fault.lock();
-                if slot.is_none() {
-                    *slot = Some(reason);
-                }
-
-                // Metal leaves encoded events unsignaled on fault; signal
-                // manually so a dependent wait returns promptly — with the
-                // fault recorded above.
-                let (event, value) = &signal_event;
-                event.setSignaledValue(*value);
-            } else if let Some(pending_readbacks) = pending_readbacks {
-                for readback in pending_readbacks {
-                    // SAFETY: the GPU blit into `readback.staging` finished before this
-                    // completion handler ran, and the caller keeps `readback.dst_ptr` alive
-                    // until the `MetalEvent` covering `readback_gate` completes.
-                    let src = readback.staging.contents().as_ptr() as *const u8;
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            src,
-                            readback.dst_ptr as *mut u8,
-                            readback.len,
-                        );
-                    }
-                }
-            }
+            handle_command_buffer_completion(cmd_buf, pending_readbacks, &signal_event, &fault);
             if let Some(gate) = &readback_gate {
                 gate.signal();
             }
@@ -351,9 +366,11 @@ pub struct MetalQueue {
     max_submitted_ops: usize,
     /// Max committed command buffers allowed in flight simultaneously.
     max_in_flight: usize,
-    /// Committed command buffers in FIFO order with each buffer's dispatch count.
+    /// Committed command buffers in FIFO order with each buffer's dispatch count (Arrival Usage:
+    /// pushed at the back on commit, popped from the front as buffers finish or on back-pressure).
     in_flight: VecDeque<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, usize)>,
-    /// Gates for staged GPU-to-host readbacks whose completion handlers have not finished yet.
+    /// Gates for staged GPU-to-host readbacks whose completion handlers have not finished yet
+    /// (Arrival Usage: appended on flush, retained until ready and cloned onto events).
     pending_readback_gates: Vec<Arc<ReadbackGate>>,
     /// The profile windows open on this stream, and the command buffers they measure.
     pub profile_windows: ProfileWindows,
@@ -439,38 +456,14 @@ impl MetalQueue {
         Ok(())
     }
 
-    /// A buffer holding `info`, for metadata too large to hand the encoder
-    /// inline.
-    fn info_buffer(
-        &self,
-        info: &[u8],
-    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, LaunchError> {
-        // SAFETY: the pointer and length are a live slice, which the device
-        // copies into the new buffer.
-        unsafe {
-            self.device().newBufferWithBytes_length_options(
-                NonNull::from(info).cast(),
-                info.len(),
-                MTLResourceOptions::StorageModeShared,
-            )
-        }
-        .ok_or_else(|| LaunchError::Unknown {
-            reason: format!(
-                "failed to allocate a {} B Metal buffer for the kernel's metadata",
-                info.len()
-            ),
-            backtrace: cubecl_common::backtrace::BackTrace::capture(),
-        })
-    }
-
     /// Count `ops` dispatches touching `bytes` of memory toward the open
     /// batch, and submit it once it is past the device's thresholds.
     pub fn encoded(&mut self, ops: usize, bytes: usize) {
         self.batch_ops += ops;
         self.batch_bytes += bytes;
 
-        let gpu_idle_kick = self.batch_ops >= IDLE_KICK_OPS
-            && self.batch_ops.is_multiple_of(IDLE_KICK_OPS)
+        let gpu_idle_kick = self.batch_ops >= IDLE_KICK_OP_COUNT
+            && self.batch_ops.is_multiple_of(IDLE_KICK_OP_COUNT)
             && self.batch_ops < self.max_ops_per_batch
             && self
                 .in_flight
@@ -673,11 +666,37 @@ impl MetalQueue {
         batch.readbacks.push(PendingReadback {
             staging,
             dst_ptr: dst_ptr as usize,
-            len,
+            len_bytes: len,
         });
         self.batch_ops += 1;
         self.batch_bytes += len;
         Ok(())
+    }
+}
+
+impl MetalQueue {
+    /// A buffer holding `info`, for metadata too large to hand the encoder
+    /// inline.
+    fn info_buffer(
+        &self,
+        info: &[u8],
+    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, LaunchError> {
+        // SAFETY: the pointer and length are a live slice, which the device
+        // copies into the new buffer.
+        unsafe {
+            self.device().newBufferWithBytes_length_options(
+                NonNull::from(info).cast(),
+                info.len(),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .ok_or_else(|| LaunchError::Unknown {
+            reason: format!(
+                "failed to allocate a {} B Metal buffer for the kernel's metadata",
+                info.len()
+            ),
+            backtrace: cubecl_common::backtrace::BackTrace::capture(),
+        })
     }
 
     /// Drops already-completed command buffers from the front of the in-flight ring without
@@ -688,7 +707,10 @@ impl MetalQueue {
             if !is_command_buffer_finished(cmd_buf) {
                 break;
             }
-            let (_, ops) = self.in_flight.pop_front().expect("checked non-empty");
+            let (_, ops) = self
+                .in_flight
+                .pop_front()
+                .expect("in-flight queue should be non-empty when front returned Some");
             self.submitted_ops = self.submitted_ops.saturating_sub(ops);
             popped = true;
         }
@@ -710,7 +732,10 @@ impl MetalQueue {
             && (self.submitted_ops > self.max_submitted_ops
                 || self.in_flight.len() > self.max_in_flight)
         {
-            let (oldest, ops) = self.in_flight.pop_front().expect("checked len > 1");
+            let (oldest, ops) = self
+                .in_flight
+                .pop_front()
+                .expect("in-flight queue should hold at least two buffers while regulating");
             (*oldest).waitUntilCompleted();
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             self.submitted_ops = self.submitted_ops.saturating_sub(ops);
@@ -869,7 +894,8 @@ pub struct MetalEvent {
     /// and this is what fails it.
     fault: Arc<Mutex<Option<String>>>,
     /// Gates for staged GPU-to-host readbacks that must finish copying into caller-owned host
-    /// memory before this event reports complete on the host.
+    /// memory before this event reports complete on the host (Arrival Usage: cloned from the queue
+    /// at event creation and waited in order).
     host_readbacks: Vec<Arc<ReadbackGate>>,
 }
 
@@ -884,20 +910,6 @@ impl MetalEvent {
         fault: Arc<Mutex<Option<String>>>,
     ) -> Self {
         Self::with_readbacks(shared_event, value, fault, Vec::new())
-    }
-
-    fn with_readbacks(
-        shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
-        value: u64,
-        fault: Arc<Mutex<Option<String>>>,
-        host_readbacks: Vec<Arc<ReadbackGate>>,
-    ) -> Self {
-        Self {
-            shared_event,
-            value,
-            fault,
-            host_readbacks,
-        }
     }
 
     /// Check if the event has been signaled (non-blocking).
@@ -944,6 +956,20 @@ impl MetalEvent {
 }
 
 impl MetalEvent {
+    fn with_readbacks(
+        shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+        value: u64,
+        fault: Arc<Mutex<Option<String>>>,
+        host_readbacks: Vec<Arc<ReadbackGate>>,
+    ) -> Self {
+        Self {
+            shared_event,
+            value,
+            fault,
+            host_readbacks,
+        }
+    }
+
     /// Block until the event is signaled, by work that succeeded or faulted.
     ///
     /// # Errors
@@ -1062,9 +1088,9 @@ impl EventStreamSyncer for MetalEventStreamSyncer {
         let arch = (*self.device).architecture().name().to_string();
         let (max_ops_per_batch, max_mb_per_batch, max_submitted_ops, max_in_flight) =
             match arch.chars().last() {
-                Some('s' | 'd') => (128, 2048, 4096, MAX_IN_FLIGHT_BUFFERS), // max, ultra
-                Some('p') => (64, 512, 1024, 4),                             // phone
-                _ => (128, 2048, 4096, MAX_IN_FLIGHT_BUFFERS), // base, pro, and unrecognized
+                Some('s' | 'd') => (128, 2048, 4096, MAX_IN_FLIGHT_BUFFER_COUNT), // max, ultra
+                Some('p') => (64, 512, 1024, 4),                                  // phone
+                _ => (128, 2048, 4096, MAX_IN_FLIGHT_BUFFER_COUNT), // base, pro, and unrecognized
             };
 
         Ok(MetalStream {

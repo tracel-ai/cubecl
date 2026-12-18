@@ -162,10 +162,7 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         let first = line_coords(&start, &load, s * lines_under * vw, &space);
         let decode = match comptime!(mode) {
             ScaledDecodeMode::Ue8m0Bf16 => {
-                let inner = this.carried_scales().innermost_scale();
-                let own = inner.scale_coords(&first, &space);
-                let word = inner.scale_word_at(&own, comptime!(Guard::Checked));
-                ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own))
+                ue8m0_decode_checked(this.carried_scales(), &first, &space)
             }
             _ => ScaledDecode::under::<O>(
                 this.carried_scales()
@@ -173,7 +170,8 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
                 mode,
             ),
         };
-        decode.write_lines::<S, O, I, WP, VW>(
+        write_decoded_lines::<S, O, I, WP, VW>(
+            &decode,
             held,
             out,
             &start,
@@ -183,6 +181,19 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             mem,
         );
     }
+}
+
+/// Reads the innermost `ue8m0` scale byte at `first` (checked) into a [`ScaledDecode`].
+#[cube]
+fn ue8m0_decode_checked(
+    scales: &Factor,
+    first: &Coords<u32>,
+    #[comptime] space: &Space,
+) -> ScaledDecode {
+    let inner = scales.innermost_scale();
+    let own = inner.scale_coords(first, space);
+    let word = inner.scale_word_at(&own, comptime!(Guard::Checked));
+    ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own))
 }
 
 /// Scales a load of these values lands its lines, as `lands` holds them, under: one for the
@@ -339,103 +350,6 @@ impl ScaledDecode {
         }
     }
 
-    /// Decode the `count` destination lines of `held` from its `first`-th on into `out`, `held`
-    /// being the load `landed` reads starting at `start`, and `out` the window it lands in.
-    #[allow(clippy::too_many_arguments)]
-    fn write_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
-        &self,
-        held: Vector<I, WP>,
-        out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
-        start: &Coords<u32>,
-        #[comptime] first: usize,
-        #[comptime] count: usize,
-        #[comptime] landed: &DecodedLanding,
-        mem: &Memory,
-    ) {
-        let vw = VW::value();
-        if comptime!(self.mode == ScaledDecodeMode::Ue8m0Bf16) {
-            let facts = crate::tile::packing::decoder::decode_facts();
-            let native_f16 = comptime!(facts.native_f16);
-            // Unsigned wrapping range check (`u32` wraps mod 2^32): avoids a short-circuit branch
-            // and stack bool slot before the plane-uniform check.
-            let fast_max = comptime!(if native_f16 {
-                UE8M0_BF16_FPU_MAX
-            } else {
-                UE8M0_BF16_FAST_MAX
-            });
-            let in_fast_range =
-                (self.ue8m0 - UE8M0_BF16_FAST_MIN) <= comptime!(fast_max - UE8M0_BF16_FAST_MIN);
-            let plane_uniform = plane_all_non_uniform_supported();
-            let fast = if comptime!(plane_uniform) {
-                plane_all(in_fast_range)
-            } else {
-                in_fast_range
-            };
-            if fast {
-                if comptime!(native_f16) {
-                    let scale = Vector::<f32, Const<2>>::cast_from(f32::reinterpret(
-                        (self.ue8m0 + 14u32) << 23u32,
-                    ));
-                    #[unroll]
-                    for c in 0..count {
-                        let offset = comptime!((first + c) * vw);
-                        let to = landing(
-                            &line_coords(start, &landed.load, offset, &landed.space),
-                            &landed.space,
-                            &landed.dst,
-                        );
-                        out.write(
-                            landed.lands.index(&to, &landed.dst),
-                            e2m1_ue8m0_bf16_line_fpu::<O, I, WP, VW>(held, offset, scale),
-                        );
-                    }
-                } else {
-                    let base_shr6 = (self.ue8m0 - 1u32) << 1u32;
-                    #[unroll]
-                    for c in 0..count {
-                        let offset = comptime!((first + c) * vw);
-                        let to = landing(
-                            &line_coords(start, &landed.load, offset, &landed.space),
-                            &landed.space,
-                            &landed.dst,
-                        );
-                        out.write(
-                            landed.lands.index(&to, &landed.dst),
-                            e2m1_ue8m0_bf16_line::<O, I, WP, VW>(held, offset, base_shr6),
-                        );
-                    }
-                }
-            } else {
-                #[unroll]
-                for c in 0..count {
-                    let offset = comptime!((first + c) * vw);
-                    let to = landing(
-                        &line_coords(start, &landed.load, offset, &landed.space),
-                        &landed.space,
-                        &landed.dst,
-                    );
-                    out.write(
-                        landed.lands.index(&to, &landed.dst),
-                        e2m1_ue8m0_bf16_line_exact::<O, I, WP, VW>(held, offset, self.ue8m0),
-                    );
-                }
-            }
-        } else {
-            #[unroll]
-            for c in 0..count {
-                let offset = comptime!((first + c) * vw);
-                let to = landing(
-                    &line_coords(start, &landed.load, offset, &landed.space),
-                    &landed.space,
-                    &landed.dst,
-                );
-                out.write(
-                    landed.lands.index(&to, &landed.dst),
-                    self.line::<S, O, I, WP, VW>(held, offset, mem, landed.stored_as),
-                );
-            }
-        }
-    }
     /// The `VW` values of `held` from `offset` on.
     fn line<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         &self,
@@ -481,25 +395,238 @@ impl ScaledDecode {
         held: Vector<I, WP>,
         #[comptime] offset: usize,
     ) -> Vector<O, VW> {
-        let width = VW::value();
-        let size!(VB) = comptime!(width / FLOAT16_PER_WORD_COUNT);
-        let mut words = Vector::<u32, VB>::empty();
-        #[unroll]
-        for w in 0..comptime!(width / E2M1_CODES_PER_WORD) {
-            let word = u32::cast_from(held.extract(comptime!(offset / E2M1_CODES_PER_WORD + w)));
-            let (w0, w1, w2, w3) = e2m1_word_looked_up_float16(
-                word,
-                self.products_low,
-                self.products_high,
-                self.products_hi_low,
-                self.products_hi_high,
-            );
-            words.insert(4 * w, w0);
-            words.insert(4 * w + 1, w1);
-            words.insert(4 * w + 2, w2);
-            words.insert(4 * w + 3, w3);
-        }
-        Vector::<O, VW>::reinterpret(words)
+        let unpack = Float16WordUnpack::new_Table(
+            self.products_low,
+            self.products_high,
+            self.products_hi_low,
+            self.products_hi_high,
+        );
+        e2m1_float16_line::<O, I, WP, VW>(held, offset, &unpack)
+    }
+}
+
+/// How an 8-code `e2m1` word is unpacked into four `u32` words of 16-bit floats.
+// Expanded only inside `#[cube]` kernels via `Float16WordUnpackExpand`.
+#[allow(dead_code)]
+#[derive(CubeType, Clone)]
+enum Float16WordUnpack {
+    /// Byte-lookup product table (`bf16` or `f16`).
+    Table {
+        products_low: u32,
+        products_high: u32,
+        products_hi_low: u32,
+        products_hi_high: u32,
+    },
+    /// Native `f16 -> f32` scaling under a fast-range `ue8m0` scale (`2^(ue8m0 - 127 + 14)`).
+    Ue8m0Fpu(Vector<f32, Const<2>>),
+    /// Integer SWAR under a fast-range `ue8m0` scale (`base_shr6 = (ue8m0 - 1) << 1`).
+    Ue8m0Swar(u32),
+    /// Bit-exact `u32` fallback for edge `ue8m0` exponents (`0, 1, 240..=255`).
+    Ue8m0Exact(u32),
+}
+
+#[cube]
+fn unpack_e2m1_float16_word(word: u32, unpack: &Float16WordUnpack) -> (u32, u32, u32, u32) {
+    match unpack {
+        Float16WordUnpack::Table {
+            products_low,
+            products_high,
+            products_hi_low,
+            products_hi_high,
+        } => e2m1_word_looked_up_float16(
+            word,
+            *products_low,
+            *products_high,
+            *products_hi_low,
+            *products_hi_high,
+        ),
+        Float16WordUnpack::Ue8m0Fpu(scale) => e2m1_word_ue8m0_bf16_fpu(word, *scale),
+        Float16WordUnpack::Ue8m0Swar(base_shr6) => e2m1_word_ue8m0_bf16(word, *base_shr6),
+        Float16WordUnpack::Ue8m0Exact(ue8m0) => e2m1_word_ue8m0_bf16_exact(word, *ue8m0),
+    }
+}
+
+/// The `VW` `e2m1` codes of `held` from `offset` on, eight a word, unpacked as 16-bit floats
+/// according to `unpack`.
+#[cube]
+fn e2m1_float16_line<O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    held: Vector<I, WP>,
+    #[comptime] offset: usize,
+    unpack: &Float16WordUnpack,
+) -> Vector<O, VW> {
+    let width = VW::value();
+    let size!(VB) = comptime!(width / FLOAT16_PER_WORD_COUNT);
+    let mut words = Vector::<u32, VB>::empty();
+    #[unroll]
+    for w in 0..comptime!(width / E2M1_CODES_PER_WORD) {
+        let word = u32::cast_from(held.extract(comptime!(offset / E2M1_CODES_PER_WORD + w)));
+        let (w0, w1, w2, w3) = unpack_e2m1_float16_word(word, unpack);
+        words.insert(4 * w, w0);
+        words.insert(4 * w + 1, w1);
+        words.insert(4 * w + 2, w2);
+        words.insert(4 * w + 3, w3);
+    }
+    Vector::<O, VW>::reinterpret(words)
+}
+
+/// Writes `decoded` at line offset `offset` from `start` into `out` as `landed` describes.
+#[cube]
+fn write_landed_line<O: Numeric, VW: Size>(
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    start: &Coords<u32>,
+    #[comptime] offset: usize,
+    #[comptime] landed: &DecodedLanding,
+    decoded: Vector<O, VW>,
+) {
+    let to = landing(
+        &line_coords(start, &landed.load, offset, &landed.space),
+        &landed.space,
+        &landed.dst,
+    );
+    out.write(landed.lands.index(&to, &landed.dst), decoded);
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn write_e2m1_float16_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    unpack: Float16WordUnpack,
+    held: Vector<I, WP>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    start: &Coords<u32>,
+    #[comptime] first: usize,
+    #[comptime] count: usize,
+    #[comptime] landed: &DecodedLanding,
+) {
+    let vw = VW::value();
+    #[unroll]
+    for c in 0..count {
+        let offset = comptime!((first + c) * vw);
+        let decoded = e2m1_float16_line::<O, I, WP, VW>(held, offset, &unpack);
+        write_landed_line(out, start, offset, landed, decoded);
+    }
+}
+
+fn ue8m0_bf16_fast_max(native_f16: bool) -> u32 {
+    if native_f16 {
+        UE8M0_BF16_FPU_MAX
+    } else {
+        UE8M0_BF16_FAST_MAX
+    }
+}
+
+#[cube]
+fn ue8m0_bf16_is_fast(ue8m0: u32, #[comptime] native_f16: bool) -> bool {
+    let fast_max = comptime!(ue8m0_bf16_fast_max(native_f16));
+    // Unsigned wrapping range check (`u32` wraps mod 2^32): avoids a short-circuit branch and
+    // stack bool slot before the plane-uniform check.
+    let in_fast_range = (ue8m0 - UE8M0_BF16_FAST_MIN) <= comptime!(fast_max - UE8M0_BF16_FAST_MIN);
+    let plane_uniform = plane_all_non_uniform_supported();
+    if comptime!(plane_uniform) {
+        plane_all(in_fast_range)
+    } else {
+        in_fast_range
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn write_ue8m0_bf16_fast_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    ue8m0: u32,
+    held: Vector<I, WP>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    start: &Coords<u32>,
+    #[comptime] first: usize,
+    #[comptime] count: usize,
+    #[comptime] landed: &DecodedLanding,
+    #[comptime] native_f16: bool,
+) {
+    let unpack = if comptime!(native_f16) {
+        Float16WordUnpack::new_Ue8m0Fpu(Vector::<f32, Const<2>>::cast_from(f32::reinterpret(
+            (ue8m0 + 14u32) << 23u32,
+        )))
+    } else {
+        Float16WordUnpack::new_Ue8m0Swar((ue8m0 - 1u32) << 1u32)
+    };
+    write_e2m1_float16_lines::<O, I, WP, VW>(unpack, held, out, start, first, count, landed);
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn write_ue8m0_bf16_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    ue8m0: u32,
+    held: Vector<I, WP>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    start: &Coords<u32>,
+    #[comptime] first: usize,
+    #[comptime] count: usize,
+    #[comptime] landed: &DecodedLanding,
+) {
+    let facts = crate::tile::packing::decoder::decode_facts();
+    let native_f16 = comptime!(facts.native_f16);
+    if ue8m0_bf16_is_fast(ue8m0, native_f16) {
+        write_ue8m0_bf16_fast_lines::<O, I, WP, VW>(
+            ue8m0, held, out, start, first, count, landed, native_f16,
+        );
+    } else {
+        write_e2m1_float16_lines::<O, I, WP, VW>(
+            Float16WordUnpack::new_Ue8m0Exact(ue8m0),
+            held,
+            out,
+            start,
+            first,
+            count,
+            landed,
+        );
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn write_general_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    decode: &ScaledDecode,
+    held: Vector<I, WP>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    start: &Coords<u32>,
+    #[comptime] first: usize,
+    #[comptime] count: usize,
+    #[comptime] landed: &DecodedLanding,
+    mem: &Memory,
+) {
+    let vw = VW::value();
+    #[unroll]
+    for c in 0..count {
+        let offset = comptime!((first + c) * vw);
+        let decoded = decode.line::<S, O, I, WP, VW>(held, offset, mem, landed.stored_as);
+        write_landed_line(out, start, offset, landed, decoded);
+    }
+}
+
+/// Decode the `count` destination lines of `held` from its `first`-th on into `out`, `held`
+/// being the load `landed` reads starting at `start`, and `out` the window it lands in.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn write_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    decode: &ScaledDecode,
+    held: Vector<I, WP>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    start: &Coords<u32>,
+    #[comptime] first: usize,
+    #[comptime] count: usize,
+    #[comptime] landed: &DecodedLanding,
+    mem: &Memory,
+) {
+    if comptime!(decode.mode == ScaledDecodeMode::Ue8m0Bf16) {
+        write_ue8m0_bf16_lines::<O, I, WP, VW>(
+            decode.ue8m0,
+            held,
+            out,
+            start,
+            first,
+            count,
+            landed,
+        );
+    } else {
+        write_general_lines::<S, O, I, WP, VW>(decode, held, out, start, first, count, landed, mem);
     }
 }
 
@@ -748,16 +875,15 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             &line_coords(&start, &landed.load, s * lines_under * vw, &landed.space),
             &landed.space,
         );
+        let word = scales[t * per_load + s];
         let decode = match comptime!(mode) {
             ScaledDecodeMode::Ue8m0Bf16 => {
-                ScaledDecode::under_ue8m0(inner.scale_byte_in_word(scales[t * per_load + s], &own))
+                ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own))
             }
-            _ => {
-                let block = inner.scale_in_word::<f32>(scales[t * per_load + s], &own);
-                ScaledDecode::under::<O>(block * coarse, mode)
-            }
+            _ => ScaledDecode::under::<O>(inner.scale_in_word::<f32>(word, &own) * coarse, mode),
         };
-        decode.write_lines::<S, O, I, WP, VW>(
+        write_decoded_lines::<S, O, I, WP, VW>(
+            &decode,
             held,
             out,
             &start,
@@ -1023,52 +1149,6 @@ fn e2m1_word_ue8m0_bf16_fpu(word: u32, scale: Vector<f32, Const<2>>) -> (u32, u3
     )
 }
 
-/// The `VW` `e2m1` codes of `held` from `offset` on, eight a word, unpacked as `bf16` via native
-/// `f16 -> f32` scaling under a fast-range `ue8m0` scale (`scale = 2^(ue8m0 - 127 + 14)`).
-#[cube]
-fn e2m1_ue8m0_bf16_line_fpu<O: Numeric, I: Numeric, WP: Size, VW: Size>(
-    held: Vector<I, WP>,
-    #[comptime] offset: usize,
-    scale: Vector<f32, Const<2>>,
-) -> Vector<O, VW> {
-    let width = VW::value();
-    let size!(VB) = comptime!(width / FLOAT16_PER_WORD_COUNT);
-    let mut words = Vector::<u32, VB>::empty();
-    #[unroll]
-    for w in 0..comptime!(width / E2M1_CODES_PER_WORD) {
-        let word = u32::cast_from(held.extract(comptime!(offset / E2M1_CODES_PER_WORD + w)));
-        let (w0, w1, w2, w3) = e2m1_word_ue8m0_bf16_fpu(word, scale);
-        words.insert(4 * w, w0);
-        words.insert(4 * w + 1, w1);
-        words.insert(4 * w + 2, w2);
-        words.insert(4 * w + 3, w3);
-    }
-    Vector::<O, VW>::reinterpret(words)
-}
-
-/// The `VW` `e2m1` codes of `held` from `offset` on, eight a word, unpacked as `bf16` under a
-/// fast-range `ue8m0` scale (`base_shr6 = (ue8m0 - 1) << 1`).
-#[cube]
-fn e2m1_ue8m0_bf16_line<O: Numeric, I: Numeric, WP: Size, VW: Size>(
-    held: Vector<I, WP>,
-    #[comptime] offset: usize,
-    base_shr6: u32,
-) -> Vector<O, VW> {
-    let width = VW::value();
-    let size!(VB) = comptime!(width / FLOAT16_PER_WORD_COUNT);
-    let mut words = Vector::<u32, VB>::empty();
-    #[unroll]
-    for w in 0..comptime!(width / E2M1_CODES_PER_WORD) {
-        let word = u32::cast_from(held.extract(comptime!(offset / E2M1_CODES_PER_WORD + w)));
-        let (w0, w1, w2, w3) = e2m1_word_ue8m0_bf16(word, base_shr6);
-        words.insert(4 * w, w0);
-        words.insert(4 * w + 1, w1);
-        words.insert(4 * w + 2, w2);
-        words.insert(4 * w + 3, w3);
-    }
-    Vector::<O, VW>::reinterpret(words)
-}
-
 /// Branchless bit-exact `bf16` bits for one 4-bit `e2m1` code under any `ue8m0` exponent
 /// (`0..=255`), computed purely in `u32` so subnormals (`ue8m0 in {0, 1}`), overflows
 /// (`{253, 254}`), and NaN (`255`) remain IEEE-754 bit-exact even on FTZ GPUs with zero CFG
@@ -1110,29 +1190,6 @@ fn e2m1_word_ue8m0_bf16_exact(word: u32, ue8m0: u32) -> (u32, u32, u32, u32) {
         p3 = select(pair_idx == 3u32, p3 | shifted, p3);
     }
     (p0, p1, p2, p3)
-}
-
-/// The `VW` `e2m1` codes of `held` from `offset` on, eight a word, unpacked as exact `bf16` for
-/// edge `ue8m0` exponents (`0, 1, 240..=255`) with zero thread-local arrays.
-#[cube]
-fn e2m1_ue8m0_bf16_line_exact<O: Numeric, I: Numeric, WP: Size, VW: Size>(
-    held: Vector<I, WP>,
-    #[comptime] offset: usize,
-    ue8m0: u32,
-) -> Vector<O, VW> {
-    let width = VW::value();
-    let size!(VB) = comptime!(width / FLOAT16_PER_WORD_COUNT);
-    let mut words = Vector::<u32, VB>::empty();
-    #[unroll]
-    for w in 0..comptime!(width / E2M1_CODES_PER_WORD) {
-        let word = u32::cast_from(held.extract(comptime!(offset / E2M1_CODES_PER_WORD + w)));
-        let (w0, w1, w2, w3) = e2m1_word_ue8m0_bf16_exact(word, ue8m0);
-        words.insert(4 * w, w0);
-        words.insert(4 * w + 1, w1);
-        words.insert(4 * w + 2, w2);
-        words.insert(4 * w + 3, w3);
-    }
-    Vector::<O, VW>::reinterpret(words)
 }
 
 /// Harness exercising both the fast path (`f16 -> f32` FPU when native `f16` is available, else

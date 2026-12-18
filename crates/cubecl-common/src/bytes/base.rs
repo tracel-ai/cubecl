@@ -416,18 +416,27 @@ impl Bytes {
     pub fn whole_file(&self) -> Option<&std::path::Path> {
         self.accessor.whole_file()
     }
+
+    /// The open file handle and `(offset, size)` byte window backing these lazy file bytes while
+    /// they remain unread on disk; `None` for in-memory or already-materialized bytes.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns `Some(Ok((file, offset, size)))` only without reading or materializing the
+    ///   bytes, and only while they remain backed by an unread file window on disk; returns
+    ///   `None` for in-memory or already-materialized bytes.
+    /// - Returns `Some(Err(err))` when the bytes are backed by an unread file window whose
+    ///   underlying file descriptor could not be opened or duplicated.
+    #[cfg(feature = "std")]
+    pub fn file_window(&self) -> Option<std::io::Result<(std::fs::File, u64, u64)>> {
+        self.accessor.file_window()
+    }
 }
 
 impl Bytes {
     /// What the memory is, without reading it.
     pub(crate) fn facts(&self) -> MemoryFacts {
         self.accessor.facts()
-    }
-    /// The open file handle and `(offset, size)` byte window backing these lazy file bytes while
-    /// they remain unread on disk; `None` for in-memory or already-materialized bytes.
-    #[cfg(feature = "std")]
-    pub fn file_window(&self) -> Option<std::io::Result<(std::fs::File, u64, u64)>> {
-        self.accessor.file_window()
     }
 }
 

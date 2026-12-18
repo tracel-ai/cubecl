@@ -61,9 +61,13 @@ impl Layout for BufferLayout {
         }
         let (physical, base) = self.paged(physical);
         let physical = self.placed(&physical);
-        dotted_grouped(&self.projection, physical, self.physical_strides.clone())
-            .plus(base)
-            .cast::<usize>()
+        dotted_grouped(
+            self.projection.clone(),
+            physical,
+            self.physical_strides.clone(),
+        )
+        .plus(base)
+        .cast::<usize>()
     }
 
     fn to_source_pos_checked(&self, pos: Self::Coordinates) -> (Self::SourceCoordinates, bool) {
@@ -398,9 +402,9 @@ fn dotted(physical: Coords<u32>, strides: Coords<u32>) -> u32 {
 /// [`dotted`] grouped by logical dimension of `projection`: every physical carrier of one logical
 /// coordinate is summed together before combining dimensions, so loop-invariant dimensions fold
 /// into a single register across walks along another dimension.
-#[cube]
+#[cube(harness)]
 fn dotted_grouped(
-    #[comptime] projection: &Projection,
+    #[comptime] projection: Projection,
     physical: Coords<u32>,
     strides: Coords<u32>,
 ) -> u32 {
@@ -487,5 +491,25 @@ mod tests {
     #[test]
     fn a_single_axis_scales_by_its_stride() {
         assert_eq!(dotted::harness::<TestRuntime>(vec![5], vec![4]), 20);
+    }
+
+    #[test]
+    fn dotted_grouped_matches_dotted_across_multi_carrier_dimensions() {
+        use crate::layout::projection::axis_map::PhysicalAxisMap;
+        use crate::space::dimension::Dimension;
+
+        let projection = Projection::axes()
+            .axis(PhysicalAxisMap::piece_of(Dimension(0), 0))
+            .axis(PhysicalAxisMap::piece_of(Dimension(1), 0))
+            .axis(PhysicalAxisMap::piece_of(Dimension(0), 1))
+            .axis(PhysicalAxisMap::piece_of(Dimension(1), 1))
+            .build()
+            .positional();
+        let physical = vec![2, 3, 5, 7];
+        let strides = vec![100, 20, 4, 1];
+        assert_eq!(
+            dotted_grouped::harness::<TestRuntime>(projection, physical.clone(), strides.clone()),
+            dotted::harness::<TestRuntime>(physical, strides),
+        );
     }
 }

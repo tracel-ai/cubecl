@@ -65,6 +65,93 @@ fn carrier_slots(projection: &Projection) -> Vec<Option<usize>> {
     slots
 }
 
+const ZERO_COORD: u32 = 0;
+const FIRST_COARSEST_SLICE: u32 = 0;
+const SECOND_COARSEST_SLICE: u32 = 1;
+
+/// Paired two-slice decomposition step (`rem < 2 * extent`): a single compare and subtract
+/// replaces both dynamic 32-bit `/` and `%`.
+#[cube]
+fn split_paired_step(rem: u32, extent: u32) -> (u32, u32) {
+    let over = rem >= extent;
+    (
+        select(over, rem.minus(extent), rem),
+        select(over, SECOND_COARSEST_SLICE, FIRST_COARSEST_SLICE),
+    )
+}
+
+/// General dynamic decomposition step returning `(rem % extent, rem / extent)` with one division.
+#[cube]
+fn split_dynamic_step(rem: u32, extent: u32) -> (u32, u32) {
+    let q = rem.divided_by(extent);
+    (rem.minus(q.times(extent)), q)
+}
+
+/// One finest-to-coarsest decomposition step of `rem` against `extent`, returning
+/// `(carrier_coord, next_rem)`.
+#[cube]
+fn split_carrier_step(
+    rem: u32,
+    extent: u32,
+    #[comptime] is_penultimate: bool,
+    #[comptime] coarsest_const: Option<u64>,
+) -> (u32, u32) {
+    let extent_const = extent.constant();
+    match comptime!((extent_const, is_penultimate, coarsest_const)) {
+        (Some(1), _, _) => (ZERO_COORD.runtime(), rem),
+        (Some(_), _, _) => (rem.remainder(extent), rem.divided_by(extent)),
+        // Only one coarsest slice exists, so every in-bounds coordinate fits in this dynamic axis
+        // with no division.
+        (None, true, Some(1)) => (rem, ZERO_COORD.runtime()),
+        // Two coarsest slices (e.g. paired column roles): `rem < 2 * extent`.
+        (None, true, Some(2)) => split_paired_step(rem, extent),
+        _ => split_dynamic_step(rem, extent),
+    }
+}
+
+/// Decomposes a logical coordinate carried by more than one physical axis from finest to coarsest.
+#[cube]
+fn push_multi_carrier(
+    physical_shape: &Coords<u32>,
+    coord: u32,
+    #[comptime] carriers: Vec<usize>,
+    flat: &mut Coords<u32>,
+) {
+    let count = comptime!(carriers.len());
+    let coarsest_pa = comptime!(carriers[0]);
+    let coarsest_const = physical_shape.at(coarsest_pa).constant();
+    let mut rems = Coords::<u32>::new();
+    rems.push(coord);
+    #[unroll]
+    for step in 0..comptime!(count - 1) {
+        let idx = comptime!(count - 1 - step);
+        let pa = comptime!(carriers[idx]);
+        let (piece, next_rem) = split_carrier_step(
+            rems.at(step),
+            physical_shape.at(pa),
+            comptime!(idx == 1),
+            coarsest_const,
+        );
+        flat.push(piece);
+        rems.push(next_rem);
+    }
+    flat.push(rems.at(comptime!(count - 1)));
+}
+
+#[cube]
+fn push_coordinate_carriers(
+    physical_shape: &Coords<u32>,
+    coord: u32,
+    #[comptime] carriers: Vec<usize>,
+    flat: &mut Coords<u32>,
+) {
+    match comptime!(carriers.len()) {
+        0 => {}
+        1 => flat.push(coord),
+        _ => push_multi_carrier(physical_shape, coord, carriers, flat),
+    }
+}
+
 #[cube]
 impl Layout for PieceSplit {
     type Coordinates = CoordsDyn;
@@ -78,47 +165,8 @@ impl Layout for PieceSplit {
 
         #[unroll]
         for c in 0..coord_rank {
-            let carriers = comptime!(self.projection.carriers(Dimension(c as u8)));
-            let count = comptime!(carriers.len());
-            if comptime!(count == 1) {
-                flat.push(pos[c]);
-            } else if comptime!(count > 1) {
-                let coarsest_pa = comptime!(carriers[0]);
-                let coarsest_const = self.physical_shape.at(coarsest_pa).constant();
-                let mut rems = Coords::<u32>::new();
-                rems.push(pos[c]);
-                #[unroll]
-                for step in 0..comptime!(count - 1) {
-                    let idx = comptime!(count - 1 - step);
-                    let pa = comptime!(carriers[idx]);
-                    let extent = self.physical_shape.at(pa);
-                    let extent_const = extent.constant();
-                    let rem = rems.at(step);
-                    if comptime!(extent_const == Some(1)) {
-                        flat.push(0u32.runtime());
-                        rems.push(rem);
-                    } else if comptime!(extent_const.is_some()) {
-                        flat.push(rem.remainder(extent));
-                        rems.push(rem.divided_by(extent));
-                    } else if comptime!(idx == 1 && coarsest_const == Some(1)) {
-                        // Only one coarsest slice exists, so every in-bounds coordinate fits in
-                        // this dynamic axis with no division.
-                        flat.push(rem);
-                        rems.push(0u32.runtime());
-                    } else if comptime!(idx == 1 && coarsest_const == Some(2)) {
-                        // Two coarsest slices (e.g. paired column roles): `rem < 2 * extent`, so a
-                        // single compare and subtract replaces both dynamic 32-bit `/` and `%`.
-                        let over = rem >= extent;
-                        flat.push(select(over, rem.minus(extent), rem));
-                        rems.push(select(over, 1u32, 0u32));
-                    } else {
-                        let q = rem.divided_by(extent);
-                        flat.push(rem.minus(q.times(extent)));
-                        rems.push(q);
-                    }
-                }
-                flat.push(rems.at(comptime!(count - 1)));
-            }
+            let carriers = comptime!(self.projection.carriers(Dimension(c as u8)).to_vec());
+            push_coordinate_carriers(&self.physical_shape, pos[c], carriers, &mut flat);
         }
 
         let mut out = Coords::<u32>::new();
@@ -127,7 +175,7 @@ impl Layout for PieceSplit {
         for pa in 0..phys_rank {
             match comptime!(slots[pa]) {
                 Some(slot) => out.push(flat.at(slot)),
-                None => out.push(0u32.runtime()),
+                None => out.push(ZERO_COORD.runtime()),
             }
         }
         out.to_dyn()

@@ -756,15 +756,15 @@ fn unified_host_available_bytes() -> Option<u64> {
 /// `hw.memsize`, ensuring cold compressed pages are never counted as available when swap/memory
 /// pressure is actually high.
 fn unified_host_pressure_cap_bytes() -> Option<u64> {
-    let memsize = sysctl_u64(c"hw.memsize")?;
-    let level = sysctl_u32(c"kern.memorystatus_level")?;
-    let clamped = u64::from(level.min(100));
+    let memsize = sysctl_scalar::<u64>(c"hw.memsize")?;
+    let level = sysctl_scalar::<i32>(c"kern.memorystatus_level")?;
+    let clamped = u64::try_from(level).ok()?.min(100);
     Some(memsize / 100 * clamped + (memsize % 100) * clamped / 100)
 }
 
-fn sysctl_u64(name: &core::ffi::CStr) -> Option<u64> {
-    let mut value: u64 = 0;
-    let mut size = core::mem::size_of::<u64>();
+fn sysctl_scalar<T: Default>(name: &core::ffi::CStr) -> Option<T> {
+    let mut value = T::default();
+    let mut size = core::mem::size_of::<T>();
     // SAFETY: `name` is NUL-terminated and `value` points to `size` writable bytes.
     let status = unsafe {
         libc::sysctlbyname(
@@ -775,23 +775,7 @@ fn sysctl_u64(name: &core::ffi::CStr) -> Option<u64> {
             0,
         )
     };
-    (status == 0 && size == core::mem::size_of::<u64>()).then_some(value)
-}
-
-fn sysctl_u32(name: &core::ffi::CStr) -> Option<u32> {
-    let mut value: u32 = 0;
-    let mut size = core::mem::size_of::<u32>();
-    // SAFETY: `name` is NUL-terminated and `value` points to `size` writable bytes.
-    let status = unsafe {
-        libc::sysctlbyname(
-            name.as_ptr(),
-            core::ptr::addr_of_mut!(value).cast(),
-            &mut size,
-            core::ptr::null_mut(),
-            0,
-        )
-    };
-    (status == 0 && size == core::mem::size_of::<u32>()).then_some(value)
+    (status == 0 && size == core::mem::size_of::<T>()).then_some(value)
 }
 
 #[cfg(test)]

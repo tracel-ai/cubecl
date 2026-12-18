@@ -756,23 +756,30 @@ pub fn scale_in_word<S: Numeric>(this: &Tile, word: u32, coords: &Coords<u32>) -
 pub fn scale_byte_in_word(this: &Tile, word: u32, coords: &Coords<u32>) -> u32 {
     let packing = this.packing();
     match comptime!(packing) {
-        Packing::Packed { field } => {
-            let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word() as u32));
-            let position = position_in_load(this, coords);
-            let shift = if comptime!(per_word.is_power_of_two() && bits.is_power_of_two()) {
-                let mask = comptime!(per_word - 1);
-                let shift_bits = comptime!(bits.trailing_zeros());
-                (position & mask) << shift_bits
-            } else {
-                (position % per_word) * bits
-            };
-            (word >> shift) & 0xFFu32
-        }
+        Packing::Packed { field } => packed_scale_byte_in_word(this, word, coords, field),
         Packing::Plain => word & 0xFFu32,
         Packing::Words { .. } => {
             panic!("Tile::scale_byte_in_word: a tile holding whole words is read as its words")
         }
     }
+}
+
+/// [`scale_byte_in_word`] of a tile packing its 8-bit scales into words as `field`.
+#[cube]
+fn packed_scale_byte_in_word(
+    this: &Tile,
+    word: u32,
+    coords: &Coords<u32>,
+    #[comptime] field: Field,
+) -> u32 {
+    let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word() as u32));
+    let position = position_in_load(this, coords);
+    let shift = if comptime!(per_word.is_power_of_two() && bits.is_power_of_two()) {
+        (position & comptime!(per_word - 1)) << comptime!(bits.trailing_zeros())
+    } else {
+        (position % per_word) * bits
+    };
+    (word >> shift) & 0xFFu32
 }
 
 /// [`scale_in_word`] of a tile packing its values into words as `field`: the field at `coords`.

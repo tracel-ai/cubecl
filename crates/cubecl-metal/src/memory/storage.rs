@@ -7,7 +7,7 @@ use cubecl_server::storage::{
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
+use objc2_metal::{MTLBuffer, MTLDevice, MTLGPUFamily, MTLResourceOptions};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::fd::AsRawFd;
@@ -187,9 +187,14 @@ impl MetalStorage {
                 "file window {offset}..+{len} exceeds file length {file_len}"
             )));
         }
-        if !offset.is_multiple_of(32) {
+        let alignment = if self.device.supportsFamily(MTLGPUFamily::Apple7) {
+            32
+        } else {
+            256
+        };
+        if !offset.is_multiple_of(alignment) {
             return Err(refused(format!(
-                "file window offset {offset} is not aligned to 32 bytes"
+                "file window offset {offset} is not aligned to {alignment} bytes"
             )));
         }
         // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions.
