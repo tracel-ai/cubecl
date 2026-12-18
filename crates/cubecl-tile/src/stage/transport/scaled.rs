@@ -1831,11 +1831,11 @@ mod tests {
             eprintln!("skipped: device lacks BF16 conversion");
             return;
         }
-        for ue in 0u32..=255 {
-            let scale = ue8m0::from_bits(ue as u8).to_f32();
-            for (w, word) in [0x7654_3210u32, 0xFEDC_BA98u32].into_iter().enumerate() {
+        for scale_bits in 0u32..=255 {
+            let scale = ue8m0::from_bits(scale_bits as u8).to_f32();
+            for (w, word) in [0x76543210u32, 0xFEDCBA98u32].into_iter().enumerate() {
                 let (w0, w1, w2, w3) =
-                    e2m1_word_ue8m0_bf16_checked::harness::<TestRuntime>(word, ue);
+                    e2m1_word_ue8m0_bf16_checked::harness::<TestRuntime>(word, scale_bits);
                 let got_bits: Vec<u16> = [w0, w1, w2, w3]
                     .into_iter()
                     .flat_map(|v| [(v & 0xffff) as u16, (v >> 16) as u16])
@@ -1847,13 +1847,13 @@ mod tests {
                     if want.is_nan() {
                         assert!(
                             got.is_nan(),
-                            "ue8m0={ue} code={code}: expected NaN, got {got:?} ({bits:#06x})"
+                            "ue8m0={scale_bits} code={code}: expected NaN, got {got:?} ({bits:#06x})"
                         );
                     } else {
                         assert_eq!(
                             got.to_bits(),
                             want.to_bits(),
-                            "ue8m0={ue} (scale={scale}) code={code}: got {got} ({:#06x}) != want {want} ({:#06x})",
+                            "ue8m0={scale_bits} (scale={scale}) code={code}: got {got} ({:#06x}) != want {want} ({:#06x})",
                             got.to_bits(),
                             want.to_bits(),
                         );
