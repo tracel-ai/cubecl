@@ -7,7 +7,8 @@
 //! same bits from run to run. Each writer's slot is stored lane-major (all lines of lane `0`, then
 //! lane `1`, and so on) so threads accessing consecutive lines hit consecutive shared-memory banks
 //! at any vector width with zero padding bytes. It holds a copy of the box a writer: little where
-//! the box is, as a decode's output is, against the rounds a [`SmemCyclicAccumulation`]
+//! the box is, as a decode's output is, against the rounds a
+//! [`SmemCyclicAccumulation`](super::smem_cyclic::SmemCyclicAccumulation)
 //! synchronizes, which a box of fewer fragments than writers lands one writer at a time.
 
 use crate::tile::kind::memory::base::Overhang;

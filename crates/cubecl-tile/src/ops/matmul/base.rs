@@ -297,9 +297,7 @@ fn factor_fragment_of_kind<A: Numeric, B: Numeric>(
 ) -> Tile {
     match &this.kind() {
         TileKind::PlaneTile(tile) => factor_plane_tile_here::<A, B>(tile, a, b, in_a),
-        TileKind::PlanePartition(partition) => {
-            factor_partition_here::<A, B>(partition, a, b, in_a)
-        }
+        TileKind::PlanePartition(partition) => factor_partition_here::<A, B>(partition, a, b, in_a),
         TileKind::Memory(_)
         | TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
@@ -350,10 +348,8 @@ fn load_mma_factor<A: Numeric, B: Numeric>(
 ) -> Tile {
     let spec = comptime!(d.spec());
     let shape = comptime!(spec.shape);
-    let (lhs_layout, rhs_layout) = comptime!(window_layouts(
-        &a.placement().space,
-        &b.placement().space,
-    ));
+    let (lhs_layout, rhs_layout) =
+        comptime!(window_layouts(&a.placement().space, &b.placement().space,));
     let load = deep_load(a, b);
     let form = comptime!(spec.operands.block_scaled());
     if in_a {
@@ -1020,8 +1016,11 @@ mod tests {
                     let a_frags = u0.factor_fragments(&b0u, &au, Side::Rhs);
                     let b0_frags = u0.factor_fragments(&b0u, &au, Side::Lhs);
                     let b1_frags = u1.factor_fragments(&b1u, &au, Side::Lhs);
-                    let (am, b0m, b1m) =
-                        (a_frags.is_memory(), b0_frags.is_memory(), b1_frags.is_memory());
+                    let (am, b0m, b1m) = (
+                        a_frags.is_memory(),
+                        b0_frags.is_memory(),
+                        b1_frags.is_memory(),
+                    );
                     comptime!(assert!(!am && !b0m && !b1m));
                     u0.mma(&b0_frags, &a_frags);
                     u1.mma(&b1_frags, &a_frags);
@@ -1029,8 +1028,11 @@ mod tests {
                     let a_frags = u0.factor_fragments(&au, &b0u, Side::Lhs);
                     let b0_frags = u0.factor_fragments(&au, &b0u, Side::Rhs);
                     let b1_frags = u1.factor_fragments(&au, &b1u, Side::Rhs);
-                    let (am, b0m, b1m) =
-                        (a_frags.is_memory(), b0_frags.is_memory(), b1_frags.is_memory());
+                    let (am, b0m, b1m) = (
+                        a_frags.is_memory(),
+                        b0_frags.is_memory(),
+                        b1_frags.is_memory(),
+                    );
                     comptime!(assert!(!am && !b0m && !b1m));
                     u0.mma(&a_frags, &b0_frags);
                     u1.mma(&a_frags, &b1_frags);
