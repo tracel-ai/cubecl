@@ -1896,6 +1896,23 @@ fn register_plane_attention_matches_the_reference() {
     run_registers::<half::f16>(REGISTER_PREFILL, Ending::Normalized, 1);
 }
 
+/// One output fragment a plane (`1 × 1` along queries and values) contracting a multi-fragment
+/// block of held scores steps `S` one instruction deep rather than loading deep in lane runs.
+#[test]
+fn register_plane_attention_with_one_output_fragment_steps_score_contraction() {
+    run_registers::<half::f16>(
+        Case {
+            queries: 32,
+            value: 16,
+            rows: 1,
+            block: 4,
+            ..REGISTER_PREFILL
+        },
+        Ending::Normalized,
+        1,
+    );
+}
+
 /// Each unit's rows under a probability scale, the keys masked causally: `f16` probabilities
 /// times `2^15`, `f16`'s largest power of two.
 #[test]
