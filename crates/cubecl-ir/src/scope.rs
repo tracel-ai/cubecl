@@ -515,7 +515,8 @@ impl Scope {
 
     /// Create a parse scope that is at the root of a kernel definition.
     ///
-    /// A local scope can be created with the [child](Self::child) method.
+    /// Child scopes can be created with [`branch_child`](Self::branch_child),
+    /// [`loop_child`](Self::loop_child), or [`func_child`](Self::func_child).
     pub fn root(settings: KernelSettings) -> Self {
         let ctx = new_context(settings);
         let (entry_block, inserter) = {
@@ -614,7 +615,7 @@ impl Scope {
         state.module_inserter.append_op(ctx, &func);
     }
 
-    /// Register an [`Instruction`] into the scope.
+    /// Register an [`Op`] into the scope.
     pub fn register(&self, op: &dyn Op) {
         let ctx = self.ctx();
         let is_owned = self.inserter.is_owned();
@@ -630,7 +631,7 @@ impl Scope {
         inserter.append_op(ctx, op);
     }
 
-    /// Register an [`Instruction`] into the scope and return its result.
+    /// Register a [`OneResultInterface`] op into the scope and return its result.
     pub fn register_with_result(&self, op: &dyn OneResultInterface) -> Value {
         self.register(op);
         op.get_result(self.ctx())
