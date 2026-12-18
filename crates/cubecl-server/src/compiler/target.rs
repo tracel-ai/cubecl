@@ -39,7 +39,7 @@ pub trait ArtifactCompiler: Sync {
     /// What the device loads. The compilation store keeps it, or the part of
     /// it that outlives the process: a pipeline the driver built is rebuilt
     /// from the kept source.
-    type Artifact: Send;
+    type Artifact: Send + 'static;
 
     /// Validates `kernel` against the device, expands it to IR and lowers it
     /// with cubecl's compiler for this backend, telling `recording` its IR and
@@ -90,6 +90,16 @@ pub trait ArtifactCompiler: Sync {
         let _ = artifact;
         None
     }
+
+    /// Returns a device-independent copy of `artifact` that another device sharing the same
+    /// [`CompilationTarget::compilation_scope`] can load without recompiling, or `None` when the
+    /// artifact cannot be shared across devices.
+    ///
+    /// `None`, the default, disables cross-device in-flight sharing for this artifact.
+    fn share_artifact(artifact: &Self::Artifact) -> Option<Self::Artifact> {
+        let _ = artifact;
+        None
+    }
 }
 
 /// The variant an [`ArtifactCompiler`] keys its artifacts by.
@@ -113,6 +123,15 @@ pub trait CompilationTarget {
     /// loaded kernels to the active environment: a switch replaces the store
     /// they mirror, so the [`KernelLoader`](super::KernelLoader) drops them.
     fn persists(&self) -> bool;
+
+    /// Stable scope identifying this target's hardware, compiler backend, and compilation options.
+    ///
+    /// Two loaders whose targets return the same scope compile interchangeable artifacts for the
+    /// same [`ArtifactId`], allowing concurrent compilations to share a single compilation.
+    /// `None`, the default, disables cross-loader deduplication for this target.
+    fn compilation_scope(&self) -> Option<&str> {
+        None
+    }
 
     /// Takes the artifact the compilation store holds for `id` out of it, to
     /// be loaded; `None` when there is no store or it holds nothing for `id`.

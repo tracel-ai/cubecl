@@ -54,6 +54,9 @@ pub struct WgpuPipelines<C> {
     properties_hash: u64,
     #[cfg(feature = "spirv")]
     built_by: cubecl_environment::environment::BuildStamp,
+    /// Stable scope identifying compatible SPIR-V targets across devices.
+    #[cfg(feature = "spirv")]
+    scope: alloc::string::String,
 }
 
 impl<C> WgpuPipelines<C> {
@@ -65,6 +68,11 @@ impl<C> WgpuPipelines<C> {
         >,
         #[cfg(feature = "spirv")] properties_hash: u64,
     ) -> Self {
+        #[cfg(feature = "spirv")]
+        let scope = match spirv_store.as_ref().and_then(Store::namespace) {
+            Some(namespace) => alloc::format!("{}/{properties_hash:016x}", namespace.as_str()),
+            None => alloc::format!("vulkan/spirv/{properties_hash:016x}"),
+        };
         Self {
             compiler,
             #[cfg(feature = "spirv")]
@@ -73,6 +81,8 @@ impl<C> WgpuPipelines<C> {
             properties_hash,
             #[cfg(feature = "spirv")]
             built_by: cubecl_environment::environment::BuildStamp::current(),
+            #[cfg(feature = "spirv")]
+            scope,
         }
     }
 }
@@ -92,6 +102,13 @@ impl<C: WgpuCompiler> CompilationTarget for WgpuPipelines<C> {
         return self.spirv_store.is_some();
         #[cfg(not(feature = "spirv"))]
         return false;
+    }
+
+    fn compilation_scope(&self) -> Option<&str> {
+        #[cfg(feature = "spirv")]
+        return Some(&self.scope);
+        #[cfg(not(feature = "spirv"))]
+        return None;
     }
 
     #[allow(unused_variables)]

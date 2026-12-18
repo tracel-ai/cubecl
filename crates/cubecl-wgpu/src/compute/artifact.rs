@@ -135,6 +135,23 @@ impl<C: WgpuCompiler> ArtifactCompiler for WgpuArtifactCompiler<C> {
         artifact.pipeline = Some(self.build(id, &artifact)?);
         Ok(artifact)
     }
+
+    fn share_artifact(artifact: &WgpuArtifact) -> Option<WgpuArtifact> {
+        #[cfg(feature = "spirv")]
+        if let Some(AutoRepresentation::SpirV(kernel)) = &artifact.repr {
+            return Some(WgpuArtifact {
+                entrypoint_name: artifact.entrypoint_name.clone(),
+                source: artifact.source.clone(),
+                lang: artifact.lang,
+                repr: Some(AutoRepresentation::SpirV(kernel.clone())),
+                compiler_info: artifact.compiler_info,
+                io: artifact.io.clone(),
+                pipeline: None,
+            });
+        }
+        let _ = artifact;
+        None
+    }
 }
 
 impl<C> WgpuArtifactCompiler<C> {

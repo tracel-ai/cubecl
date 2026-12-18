@@ -72,6 +72,10 @@ impl CompilationTarget for MetalPipelines {
         self.msl_store.persists()
     }
 
+    fn compilation_scope(&self) -> Option<&str> {
+        Some(self.msl_store.scope())
+    }
+
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<MetalArtifact> {
         let entry = self.msl_store.take(&id.kernel)?;
         Some(MetalArtifact {

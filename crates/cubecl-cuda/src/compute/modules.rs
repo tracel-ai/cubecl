@@ -77,6 +77,10 @@ impl CompilationTarget for CudaModules {
         self.ptx_store.persists()
     }
 
+    fn compilation_scope(&self) -> Option<&str> {
+        Some(self.ptx_store.scope())
+    }
+
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<CudaArtifact> {
         self.ptx_store.take(&id.kernel)
     }

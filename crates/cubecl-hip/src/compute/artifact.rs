@@ -162,6 +162,10 @@ impl ArtifactCompiler for HipArtifactCompiler {
     fn spill_report(artifact: &HipArtifact) -> Option<SpillReport> {
         CodeObject::from_bytes(&artifact.binary).spill_report()
     }
+
+    fn share_artifact(artifact: &HipArtifact) -> Option<HipArtifact> {
+        Some(artifact.clone())
+    }
 }
 
 /// Which backend finalizes `lowered`: the one that compiled it, or, for a
