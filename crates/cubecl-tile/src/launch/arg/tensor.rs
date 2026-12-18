@@ -1421,7 +1421,7 @@ mod tests {
 
     #[test]
     fn a_scale_another_table_places_is_declined() {
-        let runs = buffer(ElemType::UInt(cubecl::ir::UIntKind::U32), &[SEQUENCE], &[3]);
+        let runs = buffer(ElemType::UInt(cubecl::ir::UIntKind::U32), &[SLOT], &[8]);
         let placed = scale_pool(4)
             .indexed(runs, Indexing::Coordinate(SEQUENCE))
             .unwrap();
