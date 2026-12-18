@@ -869,14 +869,9 @@ impl TileTensorLaunch {
         keys: (Dimension, Dimension),
         covering: bool,
     ) -> Result<(), Decline> {
-        let (sequence, position) = keys;
         let spans = |dimension| self.spec.dimensions().contains(&dimension);
-        if (spans(sequence) || spans(position)) && self.spec.paging().is_none() {
-            if self.index.is_some() {
-                return Err(Decline::ScalesOfAPoolUnpaged);
-            }
-            self.spec = Arc::new(self.paged_spec(sequence, position, covering)?);
-            self.index = Some((Box::new(table.table_again()), indexing.clone()));
+        if (spans(keys.0) || spans(keys.1)) && self.spec.paging().is_none() {
+            self.page_with(table, indexing, keys, covering)?;
         }
         for scale in &mut self.scales {
             scale.page_as_scale(table, indexing, keys, covering)?;
@@ -884,9 +879,27 @@ impl TileTensorLaunch {
         Ok(())
     }
 
+    /// Reads this scale as a pool of pages through a binding of its own of `table`.
+    fn page_with(
+        &mut self,
+        table: &TileTensorLaunch,
+        indexing: &Indexing,
+        (sequence, position): (Dimension, Dimension),
+        covering: bool,
+    ) -> Result<(), Decline> {
+        if self.index.is_some() {
+            return Err(Decline::ScalesOfAPoolUnpaged);
+        }
+        self.spec = Arc::new(self.paged_spec(sequence, position, covering)?);
+        self.index = Some((Box::new(table.table_again()), indexing.clone()));
+        Ok(())
+    }
+
     /// Another binding of this [plain table](Self::plain_table).
     fn table_again(&self) -> Self {
-        let tensor = self.plain_table().expect("a table was checked to be plain");
+        let tensor = self
+            .plain_table()
+            .expect("a table should be plain, as checked before paging");
         Self {
             spec: self.spec.clone(),
             runtime_map: self.runtime_map.clone(),
