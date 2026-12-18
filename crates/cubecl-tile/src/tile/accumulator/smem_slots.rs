@@ -70,12 +70,12 @@ pub fn smem_slots_accumulation<A: Numeric>(
         StageStorage::STRIDED,
         LineBytes(A::size().comptime() * width)
     ));
-    let lines = comptime!(form.cells());
+    let lines = form.cells();
     // Where the slots are opened in a loop or alias shared memory freed earlier in the cube,
     // wait for prior readers to finish before taking those bytes. Met before the declaration,
     // the barrier lets the accumulator reuse freed bytes. A single fresh open in a cube with no
     // prior shared memory has nothing to wait on.
-    if comptime!(reused) {
+    if reused {
         sync_cube();
     }
     let values = Shared::<[A]>::new_slice(comptime!(lines * width * writers));
@@ -133,7 +133,7 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
             StageStorage::STRIDED,
             LineBytes(A::size().comptime() * width)
         ));
-        let lines = comptime!(form.cells());
+        let lines = form.cells();
         let slot = comptime!(lines * width);
         let units = self.like.units();
         let sink = Memory::smem_backed::<A>(
@@ -197,7 +197,7 @@ fn writer_lane_cell(
     #[comptime] lane: usize,
     line: usize,
 ) -> usize {
-    slot_start + line + comptime!(lane * lines)
+    slot_start + line + lane * lines
 }
 
 /// The cell lane `lane` of `line` occupies in `writer`'s lane-major slot of a buffer holding
@@ -210,7 +210,7 @@ fn slot_lane_cell(
     #[comptime] lane: usize,
     line: usize,
 ) -> usize {
-    comptime!((writer * width + lane) * lines) + line
+    (writer * width + lane) * lines + line
 }
 
 /// Sum `count` writer slots starting at `first` for lane `lane` of line `index`, in a fixed
@@ -225,7 +225,7 @@ fn sum_writers<A: Numeric>(
     #[comptime] lane: usize,
     index: usize,
 ) -> A {
-    if comptime!(count == 1) {
+    if count == 1 {
         values[slot_lane_cell(first, width, lines, lane, index)]
     } else {
         sum_writers_split::<A>(values, first, count, width, lines, lane, index)
@@ -243,12 +243,12 @@ fn sum_writers_split<A: Numeric>(
     #[comptime] lane: usize,
     index: usize,
 ) -> A {
-    let left = comptime!(count / 2);
+    let left = count / 2;
     let a = sum_writers::<A>(values, first, left, width, lines, lane, index);
     let b = sum_writers::<A>(
         values,
-        comptime!(first + left),
-        comptime!(count - left),
+        first + left,
+        count - left,
         width,
         lines,
         lane,

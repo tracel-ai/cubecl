@@ -347,11 +347,11 @@ fn load_mma_factor<A: Numeric, B: Numeric>(
     #[comptime] in_a: bool,
 ) -> Tile {
     let spec = comptime!(d.spec());
-    let shape = comptime!(spec.shape);
+    let shape = spec.shape;
     let (lhs_layout, rhs_layout) =
         comptime!(window_layouts(&a.placement().space, &b.placement().space,));
     let load = deep_load(a, b);
-    let form = comptime!(spec.operands.block_scaled());
+    let form = spec.operands.block_scaled();
     if in_a {
         load_mma_lhs_factor::<A>(a, form, spec, shape, lhs_layout, load)
     } else {
@@ -991,7 +991,7 @@ mod tests {
             let a_box = a_tile.at(&cube);
             let b0_box = b0_tile.at(&cube);
             let b1_box = b1_tile.at(&cube);
-            let (mut sum_0, mut sum_1) = if comptime!(rows_along_n) {
+            let (mut sum_0, mut sum_1) = if rows_along_n {
                 (
                     c_box.accumulator::<f32>(&b0_box, &a_box, Semiring::SumProd),
                     c_box.accumulator::<f32>(&b1_box, &a_box, Semiring::SumProd),
@@ -1012,7 +1012,7 @@ mod tests {
                 let b1u = b1_box.at(&unit);
                 let descent = Descent::of_tile(&u0, &au, &b0u);
                 comptime!(assert_eq!(descent, Descent::Here));
-                if comptime!(rows_along_n) {
+                if rows_along_n {
                     let a_frags = u0.factor_fragments(&b0u, &au, Side::Rhs);
                     let b0_frags = u0.factor_fragments(&b0u, &au, Side::Lhs);
                     let b1_frags = u1.factor_fragments(&b1u, &au, Side::Lhs);

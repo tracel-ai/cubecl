@@ -171,7 +171,7 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
         let mut acc_view =
             acc.matrix_accumulate::<E, A>(mat, shape.acc_dimensions, &shape.space, semiring.add());
 
-        if comptime!(raw_packed_rhs) {
+        if raw_packed_rhs {
             let size!(WP) = comptime!(rhs_packing.physical(rhs_load.values()));
             let rhs_words = rhs.matrix_words::<WP>(rhs_dimensions, mat);
             run_matrix::<E, EL, L, u32, V, A, WP>(
@@ -210,7 +210,6 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
 
 /// Run the split in-bounds / edge contraction for one batch matrix into `acc_view`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn run_matrix<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Size>(
     acc_view: &mut AccumulateView<'_, E, A>,
     lhs_mat: &MatrixView<'_, Vector<EL, L>>,
@@ -290,7 +289,6 @@ fn run_matrix<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, R
 
 /// [`registers::contract`] of this matrix's `lhs` and `rhs` into `c`, a block of `block`'s shape.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn contract_block<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,

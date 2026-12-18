@@ -796,7 +796,7 @@ fn load_e2m1_run<T: Numeric, N: Size>(
     // decode leaves.
     let decoder = fragment_decoder(src);
     let first = LaneRun::first(run);
-    let num_scales = comptime!(run.len / scale_read);
+    let num_scales = run.len / scale_read;
     let packed_field =
         factor.innermost_packed_scale_field(space.clone(), dimensions.col_split, num_scales);
     let facts = decode_facts();
@@ -815,7 +815,7 @@ fn load_e2m1_run<T: Numeric, N: Size>(
             && target_16bit
             && lift_fits_f16
     );
-    if comptime!(fast_e4m3_f16) {
+    if fast_e4m3_f16 {
         load_e2m1_run_e4m3_f16::<T, N, WP>(
             &words,
             &factor,
@@ -863,7 +863,6 @@ fn is_f16_or_bf16<T: Numeric>() -> comptime_type!(bool) {
 /// loads one `u32` scale word per row, converts both scales to `f16`, multiplies decoded `f16`
 /// codes in packed `f16x2`, and converts once to `T`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn load_e2m1_run_e4m3_f16<T: Numeric, N: Size, WP: Size>(
     words: &Masked<'_, Vector<u32, WP>, CoordsDyn>,
     factor: &Factor,
@@ -910,7 +909,7 @@ fn load_e2m1_run_e4m3_f16<T: Numeric, N: Size, WP: Size>(
                 let word = comptime!(l * values + w * E2M1_PER_WORD);
                 let codes_f16 = decoder
                     .decode::<f16, u32, Const<1>, Const<8>>(Vector::new(line.extract(w)), 0usize);
-                let scale_f16 = scales_f16.extract(comptime!(word / scale_read));
+                let scale_f16 = scales_f16.extract(word / scale_read);
                 let scaled_f16 = codes_f16 * Vector::<f16, Const<8>>::new(scale_f16);
                 let decoded = Vector::<T, Const<8>>::cast_from(scaled_f16);
                 store_decoded_word::<T, N>(fragment, decoded, word, held_row, run);
@@ -922,7 +921,6 @@ fn load_e2m1_run_e4m3_f16<T: Numeric, N: Size, WP: Size>(
 /// Read two adjacent `e4m3` scales from one `u32` word of `inner` as `Vector<f16, Const<2>>`,
 /// applying `lift` when `lift != 1.0`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn read_e4m3_scale_pair_f16(
     inner: &Tile,
     at: u32,
@@ -937,7 +935,7 @@ fn read_e4m3_scale_pair_f16(
     let coords0 = TileMatrix::value_coords(at, first, 0usize, &space, dimensions, 1usize);
     let own0 = inner.scale_coords(&coords0, &space);
     let word = inner.scale_word_at(&own0, scale_guard);
-    let scales = if comptime!(native_e4m3) {
+    let scales = if native_e4m3 {
         let shift = inner.position_in_word(&own0) * 8u32;
         let pair_u16 = u16::cast_from(word >> shift);
         Vector::<f16, Const<2>>::cast_from(Vector::<e4m3, Const<2>>::reinterpret(pair_u16))
@@ -975,7 +973,7 @@ fn apply_f16_pair_lift(
     scales: Vector<f16, Const<2>>,
     #[comptime] lift: f32,
 ) -> Vector<f16, Const<2>> {
-    if comptime!(lift == 1.0) {
+    if lift == 1.0 {
         scales
     } else {
         scales * Vector::<f16, Const<2>>::new(f16::new(comptime!(lift as f64)))
@@ -985,7 +983,6 @@ fn apply_f16_pair_lift(
 /// [`load_e2m1_run`] general path: handles `UE8M0` scales, non-2 scale counts, plain scale tiles,
 /// and devices without native `f16` arithmetic, reading one `u32` word when packed contiguously.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn load_e2m1_run_general<T: Numeric, N: Size, WP: Size>(
     words: &Masked<'_, Vector<u32, WP>, CoordsDyn>,
     factor: &Factor,
@@ -1043,7 +1040,6 @@ fn load_e2m1_run_general<T: Numeric, N: Size, WP: Size>(
 /// Read `num_scales` scales for a lane run, from one `u32` word when packed contiguously or via
 /// `factor.at_coords` otherwise.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn read_run_scales(
     factor: &Factor,
     at: u32,
@@ -1055,7 +1051,7 @@ fn read_run_scales(
     #[comptime] scale_guard: Guard,
     #[comptime] single_word_scales: bool,
 ) -> Array<f32> {
-    if comptime!(single_word_scales) {
+    if single_word_scales {
         read_run_scales_packed(
             &factor.innermost_scale(),
             at,
@@ -1082,7 +1078,6 @@ fn read_run_scales(
 
 /// Read `num_scales` scales from one packed `u32` word of `inner`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn read_run_scales_packed(
     inner: &Tile,
     at: u32,
@@ -1109,7 +1104,6 @@ fn read_run_scales_packed(
 
 /// Read `num_scales` scales via `factor.at_coords`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn read_run_scales_plain(
     factor: &Factor,
     at: u32,

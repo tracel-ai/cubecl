@@ -1084,7 +1084,7 @@ impl FactorReader {
 
     /// [`scales_at_pos`](Self::scales_at_pos) on a scaled factor.
     fn scaled_scales_at_pos(&self, pos: Coords2d, #[comptime] count: usize) -> Array<f32> {
-        if comptime!(count == 1) {
+        if count == 1 {
             single_scale_array(self.scaled_factor_at_pos(pos))
         } else {
             self.multi_scales_at_pos(pos, count)
@@ -1141,7 +1141,7 @@ impl FactorReader {
                 && field.fp8() == Some(Fp8Format::E4M3)
                 && facts.e4m3_conversion == ConversionSupport::Native
         );
-        if comptime!(fast_e4m3_pair) {
+        if fast_e4m3_pair {
             self.decode_e4m3_pair_scales(&inner, &own0, word)
         } else {
             self.decode_word_scales(&inner, row, col0, word, count)

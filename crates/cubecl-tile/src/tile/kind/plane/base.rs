@@ -1530,7 +1530,7 @@ impl PlanePartition {
             (0, _) => Some(PairAxis::Rows),
             _ => None,
         });
-        let paired = match comptime!(along) {
+        let paired = match along {
             Some(dimension) => {
                 let (pair, pairs) = self.pair_grid(dimension);
                 let pair_level = comptime!(fragment_level(&src.placement().space, pair, pairs));

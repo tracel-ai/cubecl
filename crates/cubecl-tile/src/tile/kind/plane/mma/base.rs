@@ -899,9 +899,9 @@ fn rhs_pairs_from<T: Numeric>(
     #[comptime] spec: MmaFragmentSpec,
     #[comptime] along: PairAxis,
 ) -> comptime_type!(bool) {
-    let MmaShape { m, n, k } = comptime!(spec.shape);
-    let layout = comptime!(spec.layout);
-    let keys = comptime!(spec.io.rhs_keys);
+    let MmaShape { m, n, k } = spec.shape;
+    let layout = spec.layout;
+    let keys = spec.io.rhs_keys;
     let def = MmaDefinition::<T, T, T>::new(m, n, k);
     let engine_16 = fragment_engine::<T>(src, MatrixIdent::B, (k, n));
     let plain_8 =
@@ -1957,7 +1957,7 @@ mod tests {
             _ => panic!("unsupported test case"),
         });
         let stage_space = comptime!(Space::new(&[(R, rows), (C, cols)]));
-        let width = comptime!(cols.min(16usize));
+        let width = cols.min(16usize);
         let stage = Memory::smem::<E>(&stage_space, width, StageStorage::STRIDED, 32usize);
         let spec = comptime!(MmaFragmentSpec {
             shape: MmaShape { m: 16, n: 8, k: 32 },
@@ -1969,7 +1969,7 @@ mod tests {
             operands: MmaOperands::Plain,
         });
         let mut first = MmaData::operand::<E>(ident, spec);
-        match comptime!(pair_along) {
+        match pair_along {
             Some(along) => {
                 let pairs = first.pairs_from::<E>(&stage, along);
                 comptime!(assert_eq!(pairs, expect_ldmatrix));
@@ -2099,7 +2099,7 @@ mod tests {
             io: MmaIo::default(),
             operands: MmaOperands::Plain,
         });
-        if comptime!(expect_pair) {
+        if expect_pair {
             let partition = PlanePartition::mma_operands::<E>(
                 MatrixIdent::B,
                 spec,

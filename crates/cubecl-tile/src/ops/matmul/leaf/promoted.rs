@@ -132,7 +132,7 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         comptime!(lined_along_k && matches!(rhs_packing, Packing::Packed { .. }) && zero_fill_ok);
 
     let data = this.lines_mut::<T>();
-    if comptime!(raw_packed_rhs) {
+    if raw_packed_rhs {
         let size!(WP) = comptime!(rhs_packing.physical(rhs_load.values()));
         let rhs_words = rhs.matrix_words::<WP>(rhs_dimensions, 0usize);
         registers::contract::<T, EL, L, u32, RA, WP>(

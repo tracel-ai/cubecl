@@ -207,8 +207,8 @@ impl TileMatrix {
         let n = cols.len();
         #[unroll]
         for p in 0..n {
-            let step = comptime!(load.extent_along(space.dimension_at(dimensions.col_split + p)));
-            if comptime!(step > 1) {
+            let step = load.extent_along(space.dimension_at(dimensions.col_split + p));
+            if step > 1 {
                 coords.push(cols.at(p).times(comptime!(step as u32)));
             } else {
                 coords.push(cols.at(p));
