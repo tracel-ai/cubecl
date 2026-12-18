@@ -965,10 +965,10 @@ fn plain_ldmatrix_b8_serves<T: Numeric, A: Numeric, B: Numeric, CD: Numeric>(
     )
 }
 
-/// Whether the transposing 8-bit `ldmatrix` (`m16n16.trans.b8`) reads a `B` fragment of `edges`
-/// out of `src`, a window over its rows of `k` each holding its columns: a 32 by 8 fragment, one
-/// instruction of `m16n8k32` deep, of 16-byte rows of 8-bit values from shared memory, the window
-/// covering every row, on a device that offers the form.
+/// Whether the transposing 8-bit `ldmatrix` (`m16n16.trans.b8`) reads a column-neighbour pair of
+/// `B` fragments of `edges` each out of `src`, a pair window over their rows of `k` holding both
+/// fragments' columns (`k × 2n`): 32 by 16 of 8-bit values from shared memory, covering every
+/// column of the pair, on a device that offers the form.
 /// Each of its 16×16 matrices lands transposed, a unit's four cells a register running along `k`
 /// as the `B` holds them.
 #[cube]
@@ -985,8 +985,10 @@ fn transposing_ldmatrix_b8_serves<T: Numeric>(
     let load = src.vector_tile();
     let (one_dim, served) = comptime!((load.extents().len() == 1, load.values()));
     let elem_size = T::size().comptime();
-    let whole = comptime!(covered_edges(&src.placement().space, MatrixIdent::B, edges) == edges);
     let (k, n) = comptime!(edges);
+    let pair_edges = comptime!((k, 2 * n));
+    let whole =
+        comptime!(covered_edges(&src.placement().space, MatrixIdent::B, pair_edges) == pair_edges);
     comptime!(
         offered
             && shared
@@ -2072,5 +2074,93 @@ mod tests {
             false,
         );
         assert!(!b_row_major.contains("matrix.ldmatrix"), "{b_row_major}");
+    }
+
+    #[cube(launch, create_dummy_kernel)]
+    fn check_wide_transposing_ldmatrix_b8_partition<E: Numeric>(
+        #[comptime] cols: usize,
+        #[comptime] width: usize,
+        #[comptime] expect_pair: bool,
+        #[define(E)] _dtype: ElemType,
+    ) {
+        use crate::space::dimension::Dimension;
+        use crate::stage::base::StageStorage;
+        use crate::tile::kind::memory::base::Memory;
+        use crate::tile::kind::plane::base::PlanePartition;
+
+        const K: Dimension = Dimension(0);
+        const N: Dimension = Dimension(1);
+
+        let stage_space = comptime!(Space::new(&[(K, 64usize), (N, cols)]));
+        let stage = Memory::smem::<E>(&stage_space, width, StageStorage::STRIDED, 32usize);
+        let spec = comptime!(MmaFragmentSpec {
+            shape: MmaShape { m: 16, n: 8, k: 32 },
+            layout: MatrixLayout::RowMajor,
+            io: MmaIo::default(),
+            operands: MmaOperands::Plain,
+        });
+        if comptime!(expect_pair) {
+            let partition = PlanePartition::mma_operands::<E>(
+                MatrixIdent::B,
+                spec,
+                comptime!((2usize, cols / 8usize)),
+                comptime!((32usize, 8usize)),
+            );
+            partition.fill_from::<E>(&stage, DeepLoad::Steps);
+        } else {
+            let single_space = comptime!(Space::new(&[(K, 32usize), (N, cols)]));
+            let single = Memory::smem::<E>(&single_space, width, StageStorage::STRIDED, 32usize);
+            let frag = MmaData::operand::<E>(MatrixIdent::B, spec);
+            let pairs = frag.pairs_from::<E>(&single, PairAxis::Cols);
+            comptime!(assert!(!pairs));
+        }
+    }
+
+    #[test]
+    fn fill_mma_from_probes_pair_level_for_16_wide_e4m3_row_major_b() {
+        let mut props = (*cuda_e4m3_properties()).clone();
+        props
+            .features
+            .matmul
+            .ldmatrix_forms
+            .insert(LdMatrixForm::M16N16B8);
+        let props = std::sync::Arc::new(props);
+
+        // 16-wide (128-bit) RowMajor E4M3 stage `(64, 128)` loaded as paired `(32, 16)` tiles:
+        // must probe the pair level without slicing single-fragment `edge = 8`, and emit
+        // `ldmatrix.m16n16.x2.trans.b8`.
+        let wide_kernel = check_wide_transposing_ldmatrix_b8_partition::create_dummy_kernel(
+            props.clone(),
+            cuda_mma_target(),
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(32),
+            128usize,
+            16usize,
+            true,
+            e4m3::elem_type_native(),
+        );
+        let ir = wide_kernel.define().body.to_string();
+        assert!(ir.contains("matrix.ldmatrix"), "{ir}");
+        assert!(ir.contains("M16N16B8"), "{ir}");
+        assert!(ir.contains("factor: cube.index 2"), "{ir}");
+        assert!(
+            ir.contains("matrix_ldmatrix_transpose: cube.bool true"),
+            "{ir}"
+        );
+
+        // A single-fragment `(32, 8)` or short `(32, 12)` window cannot supply a `(32, 16)` pair.
+        for (cols, width) in [(8usize, 8usize), (12usize, 4usize)] {
+            let short_kernel = check_wide_transposing_ldmatrix_b8_partition::create_dummy_kernel(
+                props.clone(),
+                cuda_mma_target(),
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(32),
+                cols,
+                width,
+                false,
+                e4m3::elem_type_native(),
+            );
+            let _ = short_kernel.define();
+        }
     }
 }
