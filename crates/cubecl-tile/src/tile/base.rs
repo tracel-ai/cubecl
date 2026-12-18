@@ -159,7 +159,7 @@ impl Tile {
     /// The factor of `lhs · rhs` on `side`, loaded into the fragments this accumulator's
     /// [`mma`](Tile::mma) of them loads it into: what a kernel loads ahead of the contraction,
     /// handing `mma` both factors' fragments after. The factor as it is where the contraction
-    /// loads no grid of its own.
+    /// loads neither a fragment grid nor a single manual-MMA fragment of its own.
     ///
     /// # Assumptions
     ///

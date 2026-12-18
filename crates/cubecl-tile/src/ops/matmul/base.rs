@@ -1,7 +1,7 @@
 //! `c.mm(a, b)` and `c.mma(a, b)` at a final tile, each descending to its leaf through
 //! [`Descent::contract`].
 
-use crate::ops::matmul::leaf::mma::deep_load;
+use crate::ops::matmul::leaf::mma::{deep_load, mma_operand};
 use crate::tile::kind::base::TileKindExpand;
 use crate::tile::kind::plane::base::PlaneTileExpand;
 use crate::tile::kind::plane::mma::block_scaled::assert_block_scaled;
@@ -16,6 +16,7 @@ use crate::ops::matmul::instruction::{BlockScaledOperands, Instruction, MmaShape
 use crate::ops::matmul::leaf::memory::gather;
 use crate::ops::matmul::leaf::scale::Side;
 use crate::ops::matmul::leaf::{FragmentRead, window_layouts};
+use crate::ops::matmul::mma_io::MmaIo;
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
 use crate::space::base::Space;
 use crate::space::extent::Shape;
@@ -27,7 +28,7 @@ use crate::tile::kind::base::TileKind;
 use crate::tile::kind::memory::base::{AddressSpace, Memory, WindowContraction};
 use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
 use crate::tile::kind::plane::cmma::CmmaData;
-use crate::tile::kind::plane::mma::base::{DeepLoad, MmaData};
+use crate::tile::kind::plane::mma::base::{DeepLoad, MmaData, MmaFragmentSpec};
 use crate::tile::kind::plane::registers::RegisterData;
 use crate::tile::kind::plane::wgmma::WgmmaData;
 
@@ -220,9 +221,9 @@ fn factors_reversed(this: &Tile, lhs: &Tile, rhs: &Tile) -> comptime_type!(bool)
 
 /// The factor of `lhs · rhs` on `side`, loaded into the fragments this accumulator's
 /// [`mma`](Tile::mma) of them loads it into, at the element that contraction decodes it at; the
-/// factor as it is where the contraction loads no grid of its own (one fragment, or a walk of
-/// steps). What a kernel issues ahead of the contraction, handing `mma` the fragments of both
-/// factors after.
+/// factor as it is where the contraction loads neither a fragment grid nor a single manual-MMA
+/// fragment of its own. What a kernel issues ahead of the contraction, handing `mma` the fragments
+/// of both factors after.
 #[cube]
 pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: Side) -> Tile {
     let lhs = this.read_following_sum(lhs);
@@ -241,29 +242,191 @@ pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: S
     let descent = Descent::of_tile(this, &a, &b);
     match comptime!(descent) {
         Descent::Cells(instruction) => {
-            let load = deep_load(&a, &b);
-            // The fragments carry the split they were decoded under, for `mma` to check.
-            if in_a {
-                PlanePartition::operand::<A>(&a, this, instruction, load).decoded_as(&a)
-            } else {
-                let keys = a.rhs_keys();
-                PlanePartition::operand::<B>(
-                    &b,
-                    this,
-                    comptime!(instruction.reading_keys(keys)),
-                    load,
-                )
-                .decoded_as(&b)
-            }
+            factor_fragments_in_cells::<A, B>(this, &a, &b, instruction, in_a)
         }
-        Descent::Here | Descent::Steps(_) => {
-            if in_a {
-                a
-            } else {
-                b
-            }
+        Descent::Here => factor_fragment_here::<A, B>(this, &a, &b, in_a),
+        Descent::Steps(_) => select_factor(&a, &b, in_a),
+    }
+}
+
+/// [`factor_fragments`] over a multi-fragment grid (`Descent::Cells`).
+#[cube]
+fn factor_fragments_in_cells<A: Numeric, B: Numeric>(
+    this: &Tile,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] instruction: Instruction,
+    #[comptime] in_a: bool,
+) -> Tile {
+    let load = deep_load(a, b);
+    // The fragments carry the split they were decoded under, for `mma` to check.
+    if in_a {
+        PlanePartition::operand::<A>(a, this, instruction, load).decoded_as(a)
+    } else {
+        let keys = a.rhs_keys();
+        PlanePartition::operand::<B>(b, this, comptime!(instruction.reading_keys(keys)), load)
+            .decoded_as(b)
+    }
+}
+
+/// [`factor_fragments`] for a single accumulator (`Descent::Here`): loads one manual-MMA operand
+/// fragment when both factors lie in memory so `deep_load` preserves `CodeRuns` for packed
+/// operands, and returns the factor unchanged otherwise.
+#[cube]
+fn factor_fragment_here<A: Numeric, B: Numeric>(
+    this: &Tile,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] in_a: bool,
+) -> Tile {
+    let (a_mem, b_mem) = (a.is_memory(), b.is_memory());
+    if comptime!(a_mem && b_mem) {
+        factor_fragment_of_kind::<A, B>(this, a, b, in_a)
+    } else {
+        select_factor(a, b, in_a)
+    }
+}
+
+/// [`factor_fragment_here`] dispatched on `this`'s tile kind.
+#[cube]
+fn factor_fragment_of_kind<A: Numeric, B: Numeric>(
+    this: &Tile,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] in_a: bool,
+) -> Tile {
+    match &this.kind() {
+        TileKind::PlaneTile(tile) => factor_plane_tile_here::<A, B>(tile, a, b, in_a),
+        TileKind::PlanePartition(partition) => {
+            factor_partition_here::<A, B>(partition, a, b, in_a)
+        }
+        TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => select_factor(a, b, in_a),
+    }
+}
+
+/// [`factor_fragment_here`] on a `1 × 1` manual-MMA partition; non-MMA partitions return the
+/// factor unchanged.
+#[cube]
+fn factor_partition_here<A: Numeric, B: Numeric>(
+    partition: &PlanePartition,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] in_a: bool,
+) -> Tile {
+    let mma = partition.contracts_through_mma();
+    if comptime!(mma) {
+        factor_plane_tile_here::<A, B>(&partition.fragment(), a, b, in_a)
+    } else {
+        select_factor(a, b, in_a)
+    }
+}
+
+/// [`factor_fragment_here`] on one plane tile.
+#[cube]
+fn factor_plane_tile_here<A: Numeric, B: Numeric>(
+    tile: &PlaneTile,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] in_a: bool,
+) -> Tile {
+    match tile {
+        PlaneTile::Mma(d) => load_mma_factor::<A, B>(d, a, b, in_a),
+        PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
+            select_factor(a, b, in_a)
         }
     }
+}
+
+/// Loads `a` (when `in_a`) or `b` into one `PlaneTile::Mma` fragment matching `d`.
+#[cube]
+fn load_mma_factor<A: Numeric, B: Numeric>(
+    d: &MmaData,
+    a: &Tile,
+    b: &Tile,
+    #[comptime] in_a: bool,
+) -> Tile {
+    let spec = comptime!(d.spec());
+    let shape = comptime!(spec.shape);
+    let (lhs_layout, rhs_layout) = comptime!(window_layouts(
+        &a.placement().space,
+        &b.placement().space,
+    ));
+    let load = deep_load(a, b);
+    let form = comptime!(spec.operands.block_scaled());
+    if in_a {
+        load_mma_lhs_factor::<A>(a, form, spec, shape, lhs_layout, load)
+    } else {
+        load_mma_rhs_factor::<B>(a, b, form, spec, shape, rhs_layout, load)
+    }
+}
+
+/// Loads `a` into a `MatrixIdent::A` manual-MMA fragment.
+#[cube]
+fn load_mma_lhs_factor<A: Numeric>(
+    a: &Tile,
+    #[comptime] form: Option<BlockScaledOperands>,
+    #[comptime] spec: MmaFragmentSpec,
+    #[comptime] shape: MmaShape,
+    #[comptime] layout: MatrixLayout,
+    #[comptime] load: DeepLoad,
+) -> Tile {
+    assert_block_scaled_in_memory::<A>(a, form, MatrixIdent::A, shape);
+    let steps = lane_run_steps::<A>(shape);
+    let run = loads_one_deep_run::<A>(a, MatrixIdent::A, layout, shape, load);
+    refuse_factor_for_mma_where(a, comptime!(form.is_none() && steps == 1 && !run));
+    let lhs_spec = comptime!(MmaFragmentSpec {
+        shape,
+        layout,
+        ..spec
+    });
+    let data = mma_operand::<A>(a, MatrixIdent::A, lhs_spec, load);
+    Tile::new::<A>(
+        TileKind::new_PlaneTile(PlaneTile::new_Mma(data)),
+        comptime!(a.placement().clone()),
+    )
+    .decoded_as(a)
+}
+
+/// Loads `b` into a `MatrixIdent::B` manual-MMA fragment, carrying `a`'s key order.
+#[cube]
+fn load_mma_rhs_factor<B: Numeric>(
+    a: &Tile,
+    b: &Tile,
+    #[comptime] form: Option<BlockScaledOperands>,
+    #[comptime] spec: MmaFragmentSpec,
+    #[comptime] shape: MmaShape,
+    #[comptime] layout: MatrixLayout,
+    #[comptime] load: DeepLoad,
+) -> Tile {
+    assert_block_scaled_in_memory::<B>(b, form, MatrixIdent::B, shape);
+    let steps = lane_run_steps::<B>(shape);
+    let run = loads_one_deep_run::<B>(b, MatrixIdent::B, layout, shape, load);
+    refuse_factor_for_mma_where(b, comptime!(form.is_none() && steps == 1 && !run));
+    let keys = a.rhs_keys();
+    let rhs_spec = comptime!(MmaFragmentSpec {
+        shape,
+        layout,
+        io: MmaIo {
+            rhs_keys: keys,
+            ..spec.io
+        },
+        ..spec
+    });
+    let data = mma_operand::<B>(b, MatrixIdent::B, rhs_spec, load);
+    Tile::new::<B>(
+        TileKind::new_PlaneTile(PlaneTile::new_Mma(data)),
+        comptime!(b.placement().clone()),
+    )
+    .decoded_as(b)
+}
+
+/// Returns `a` when `in_a` and `b` otherwise.
+#[cube]
+fn select_factor(a: &Tile, b: &Tile, #[comptime] in_a: bool) -> Tile {
+    if in_a { a.clone() } else { b.clone() }
 }
 
 /// The element a factor read at `own.0` decodes at against one read at `other.0`, each with
@@ -740,4 +903,213 @@ fn flattened_k(lhs: &Tile, rhs: &Tile, #[comptime] out: &Space) {
             .difference(out.shape())
             .collect::<Vec<_>>()
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Dimension, Grid, Launcher, Levels, Partitioning, Space, TileSpec, TileTensorLaunch,
+    };
+    use cubecl::ir::{
+        DeviceIdentity, DeviceProperties, HardwareProperties, MemoryDeviceProperties, MmaLanes,
+        MmaProperties, TargetProperties,
+        features::{Features, MmaConfig, Plane},
+    };
+    extern crate cubecl as cubecl_runtime;
+    use half::f16;
+
+    const M: Dimension = Dimension(0);
+    const N: Dimension = Dimension(1);
+    const K: Dimension = Dimension(2);
+
+    fn cuda_f16_mma_properties() -> std::sync::Arc<DeviceProperties> {
+        let mut features = Features::default();
+        features.plane.insert(Plane::Ops);
+        let f16_ty = f16::elem_type_native();
+        let f32_ty = f32::elem_type_native();
+        features.matmul.mma.insert(MmaConfig {
+            a_type: f16_ty,
+            b_type: f16_ty,
+            cd_type: f32_ty,
+            m: 16,
+            n: 8,
+            k: 16,
+        });
+        std::sync::Arc::new(DeviceProperties::new(
+            features,
+            MemoryDeviceProperties::new(u64::MAX, 256),
+            HardwareProperties {
+                load_width: 128,
+                vector_register_count: None,
+                max_unit_register_count: None,
+                plane_size_min: 32,
+                plane_size_max: 32,
+                max_bindings: 32,
+                max_shared_memory_size: 65536,
+                max_cube_count: (u32::MAX, u16::MAX as u32, u16::MAX as u32),
+                max_units_per_cube: 1024,
+                max_cube_dim: (1024, 1024, 1024),
+                num_streaming_multiprocessors: None,
+                num_tensor_cores: None,
+                min_tensor_cores_dim: None,
+                num_cpu_cores: None,
+                num_cpu_physical_cores: None,
+                last_level_cache_size: None,
+                max_vector_size: VectorSize::MAX,
+                cube_mma_reserved_shared_memory: 0,
+            },
+            cubecl::profile::TimingMethod::Device,
+            DeviceIdentity {
+                name: "cuda-mma-stub".to_string(),
+                fingerprint: "cuda-mma-stub".to_string(),
+                physical: None,
+            },
+        ))
+    }
+
+    fn cuda_mma_target() -> std::sync::Arc<TargetProperties> {
+        std::sync::Arc::new(TargetProperties {
+            mma: MmaProperties {
+                lanes: MmaLanes::MmaSync,
+                ..MmaProperties::default()
+            },
+        })
+    }
+
+    #[cube(launch, create_dummy_kernel)]
+    fn check_one_by_one_factor_fragments(
+        a: &crate::TileTensor<'_>,
+        b0: &crate::TileTensor<'_>,
+        b1: &crate::TileTensor<'_>,
+        out: &mut crate::TileTensor<'_>,
+        space: Partitioning,
+        #[comptime] rows_along_n: bool,
+    ) {
+        let a_tile = a.tile(&space);
+        let b0_tile = b0.tile(&space);
+        let b1_tile = b1.tile(&space);
+        let out_tile = out.tile(&space);
+        for cube in space {
+            let c_box = out_tile.at(&cube);
+            let a_box = a_tile.at(&cube);
+            let b0_box = b0_tile.at(&cube);
+            let b1_box = b1_tile.at(&cube);
+            let (mut sum_0, mut sum_1) = if comptime!(rows_along_n) {
+                (
+                    c_box.accumulator::<f32>(&b0_box, &a_box, Semiring::SumProd),
+                    c_box.accumulator::<f32>(&b1_box, &a_box, Semiring::SumProd),
+                )
+            } else {
+                (
+                    c_box.accumulator::<f32>(&a_box, &b0_box, Semiring::SumProd),
+                    c_box.accumulator::<f32>(&a_box, &b1_box, Semiring::SumProd),
+                )
+            };
+            sum_0.zero();
+            sum_1.zero();
+            for unit in cube.walk() {
+                let mut u0 = sum_0.at(&unit);
+                let mut u1 = sum_1.at(&unit);
+                let au = a_box.at(&unit);
+                let b0u = b0_box.at(&unit);
+                let b1u = b1_box.at(&unit);
+                let descent = Descent::of_tile(&u0, &au, &b0u);
+                comptime!(assert_eq!(descent, Descent::Here));
+                if comptime!(rows_along_n) {
+                    let a_frags = u0.factor_fragments(&b0u, &au, Side::Rhs);
+                    let b0_frags = u0.factor_fragments(&b0u, &au, Side::Lhs);
+                    let b1_frags = u1.factor_fragments(&b1u, &au, Side::Lhs);
+                    let (am, b0m, b1m) =
+                        (a_frags.is_memory(), b0_frags.is_memory(), b1_frags.is_memory());
+                    comptime!(assert!(!am && !b0m && !b1m));
+                    u0.mma(&b0_frags, &a_frags);
+                    u1.mma(&b1_frags, &a_frags);
+                } else {
+                    let a_frags = u0.factor_fragments(&au, &b0u, Side::Lhs);
+                    let b0_frags = u0.factor_fragments(&au, &b0u, Side::Rhs);
+                    let b1_frags = u1.factor_fragments(&au, &b1u, Side::Rhs);
+                    let (am, b0m, b1m) =
+                        (a_frags.is_memory(), b0_frags.is_memory(), b1_frags.is_memory());
+                    comptime!(assert!(!am && !b0m && !b1m));
+                    u0.mma(&a_frags, &b0_frags);
+                    u1.mma(&a_frags, &b1_frags);
+                }
+            }
+        }
+    }
+
+    fn expand_one_by_one(
+        m: usize,
+        n: usize,
+        k: usize,
+        step_k: usize,
+        rows_along_n: bool,
+    ) -> String {
+        let client = cubecl_runtime::test_device().client();
+        let space = Space::new(&[(M, m), (N, n), (K, k)]);
+        let levels = Levels::leaf(&[(M, m), (N, n), (K, step_k)])
+            .walk(&[(K, k / step_k)])
+            .cubes(&[M, N])
+            .build();
+        let partitioning = Partitioning::new(space.clone(), levels);
+        let grid = Grid::Stated {
+            cube_count: partitioning.cube_count(),
+            cube_dim: CubeDim::new_1d(32),
+        };
+        let launcher = Launcher::new(&client, partitioning, &space, grid).unwrap();
+        let make_tensor = |dims: &[Dimension], shape: [usize; 2]| {
+            let elem_count = shape[0] * shape[1];
+            let handle = client.empty(elem_count * core::mem::size_of::<f16>());
+            let z_shape = cubecl::zspace::Shape::new(shape);
+            let z_strides = cubecl::zspace::Strides::new(&[shape[1], 1]);
+            TileTensorLaunch::new(
+                unsafe { TensorArg::from_raw_parts(handle, z_strides, z_shape) },
+                f16::elem_type_native(),
+                8,
+                TileSpec::direct(dims),
+            )
+        };
+        let a = make_tensor(&[M, K], [m, k]);
+        let b0 = make_tensor(&[N, K], [n, k]);
+        let b1 = make_tensor(&[N, K], [n, k]);
+        let out = make_tensor(&[M, N], [m, n]);
+        let kernel = check_one_by_one_factor_fragments::create_dummy_kernel(
+            cuda_f16_mma_properties(),
+            cuda_mma_target(),
+            launcher.cube_count(),
+            launcher.cube_dim(),
+            a,
+            b0,
+            b1,
+            out,
+            launcher.partitioning_arg(),
+            rows_along_n,
+        );
+        kernel.define().body.to_string()
+    }
+
+    #[test]
+    fn factor_fragments_preloads_one_by_one_manual_mma_for_reuse() {
+        let m_rows = expand_one_by_one(16, 8, 64, 16, false);
+        assert_eq!(m_rows.matches("matrix.mma_manual").count(), 2, "{m_rows}");
+        let n_rows = expand_one_by_one(8, 16, 64, 16, true);
+        assert_eq!(n_rows.matches("matrix.mma_manual").count(), 2, "{n_rows}");
+        let deep_n_rows = expand_one_by_one(8, 16, 256, 128, true);
+        assert_eq!(
+            deep_n_rows.matches("matrix.mma_manual").count(),
+            16,
+            "{deep_n_rows}"
+        );
+        // Neither `tile.mma` body re-reads global memory; both reuse preloaded fragment registers.
+        for ir in [&m_rows, &n_rows, &deep_n_rows] {
+            let mma_tail = ir
+                .split_once("tile.mma")
+                .expect("expanded IR should contain tile.mma")
+                .1;
+            assert!(!mma_tail.contains("Global<0>"), "{mma_tail}");
+            assert!(!mma_tail.contains("Global<1>"), "{mma_tail}");
+            assert!(!mma_tail.contains("Global<2>"), "{mma_tail}");
+        }
+    }
 }
