@@ -203,7 +203,6 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
 
 /// Run [`run_matrix`] reading packed `rhs` values as raw `u32` words to decode in registers.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn run_matrix_raw_packed_rhs<E: Numeric, EL: Numeric, L: Size, V: Size, A: Size>(
     acc_view: &mut AccumulateView<'_, E, A>,
     lhs_mat: &MatrixView<'_, Vector<EL, L>>,
@@ -221,7 +220,7 @@ fn run_matrix_raw_packed_rhs<E: Numeric, EL: Numeric, L: Size, V: Size, A: Size>
     #[comptime] rhs_placed: bool,
     #[comptime] rhs_load_values: usize,
 ) {
-    let size!(WP) = comptime!(rhs_packing.physical(rhs_load_values));
+    let size!(WP) = rhs_packing.physical(rhs_load_values);
     let rhs_words = rhs.matrix_words::<WP>(rhs_dimensions, mat);
     run_matrix::<E, EL, L, u32, V, A, WP>(
         acc_view,
@@ -241,7 +240,6 @@ fn run_matrix_raw_packed_rhs<E: Numeric, EL: Numeric, L: Size, V: Size, A: Size>
 
 /// Run [`run_matrix`] reading `rhs` as decoded `ER` vectors.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn run_matrix_plain_rhs<
     E: Numeric,
     EL: Numeric,

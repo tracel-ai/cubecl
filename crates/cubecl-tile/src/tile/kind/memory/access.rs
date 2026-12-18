@@ -1062,7 +1062,7 @@ fn outer_carrier_step(
             ))
         })
     });
-    match comptime!(outer) {
+    match outer {
         Some((outer_pa, finer, scale)) => {
             let block = shape.product(comptime!(finer)).constant();
             comptime!(block.and_then(|b| {

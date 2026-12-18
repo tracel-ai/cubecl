@@ -117,25 +117,25 @@ fn push_multi_carrier(
     #[comptime] carriers: Vec<usize>,
     flat: &mut Coords<u32>,
 ) {
-    let count = comptime!(carriers.len());
+    let count = carriers.len();
     let coarsest_pa = comptime!(carriers[0]);
     let coarsest_const = physical_shape.at(coarsest_pa).constant();
     let mut rems = Coords::<u32>::new();
     rems.push(coord);
     #[unroll]
-    for step in 0..comptime!(count - 1) {
-        let idx = comptime!(count - 1 - step);
+    for step in 0..count - 1 {
+        let idx = count - 1 - step;
         let pa = comptime!(carriers[idx]);
         let (piece, next_rem) = split_carrier_step(
             rems.at(step),
             physical_shape.at(pa),
-            comptime!(idx == 1),
+            idx == 1,
             coarsest_const,
         );
         flat.push(piece);
         rems.push(next_rem);
     }
-    flat.push(rems.at(comptime!(count - 1)));
+    flat.push(rems.at(count - 1));
 }
 
 #[cube]
@@ -145,7 +145,7 @@ fn push_coordinate_carriers(
     #[comptime] carriers: Vec<usize>,
     flat: &mut Coords<u32>,
 ) {
-    match comptime!(carriers.len()) {
+    match carriers.len() {
         0 => {}
         1 => flat.push(coord),
         _ => push_multi_carrier(physical_shape, coord, carriers, flat),

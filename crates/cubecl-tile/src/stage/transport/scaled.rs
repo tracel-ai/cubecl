@@ -123,7 +123,6 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
 /// This source's `line`-th load, read out of `stored`, decoded under its table and scales
 /// into `out`, a window spanning `dst` written in `lands`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     this: &Tile,
     stored: &Masked<'_, Vector<I, WP>, CoordsDyn>,
@@ -487,7 +486,6 @@ fn write_landed_line<O: Numeric, VW: Size>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_e2m1_float16_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
     unpack: Float16WordUnpack,
     held: Vector<I, WP>,
@@ -529,7 +527,6 @@ fn ue8m0_bf16_is_fast(ue8m0: u32, #[comptime] native_f16: bool) -> bool {
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_ue8m0_bf16_fast_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
     ue8m0: u32,
     held: Vector<I, WP>,
@@ -540,7 +537,7 @@ fn write_ue8m0_bf16_fast_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
     #[comptime] landed: &DecodedLanding,
     #[comptime] native_f16: bool,
 ) {
-    let unpack = if comptime!(native_f16) {
+    let unpack = if native_f16 {
         Float16WordUnpack::new_Ue8m0Fpu(Vector::<f32, Const<2>>::cast_from(f32::reinterpret(
             (ue8m0 + 14u32) << 23u32,
         )))
@@ -551,7 +548,6 @@ fn write_ue8m0_bf16_fast_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_ue8m0_bf16_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
     ue8m0: u32,
     held: Vector<I, WP>,
@@ -581,7 +577,6 @@ fn write_ue8m0_bf16_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_general_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     decode: &ScaledDecode,
     held: Vector<I, WP>,
@@ -604,7 +599,6 @@ fn write_general_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
 /// Decode the `count` destination lines of `held` from its `first`-th on into `out`, `held`
 /// being the load `landed` reads starting at `start`, and `out` the window it lands in.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     decode: &ScaledDecode,
     held: Vector<I, WP>,
@@ -850,7 +844,6 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
 /// `inner` keeps, their words in `scales`, `per_load` a load, each times `coarse`, into `out`,
 /// where `landed` lands it.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     raw: &Array<Vector<I, WP>>,
     scales: &Array<u32>,
@@ -876,7 +869,7 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             &landed.space,
         );
         let word = scales[t * per_load + s];
-        let decode = match comptime!(mode) {
+        let decode = match mode {
             ScaledDecodeMode::Ue8m0Bf16 => {
                 ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own))
             }

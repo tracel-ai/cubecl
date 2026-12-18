@@ -774,8 +774,8 @@ fn packed_scale_byte_in_word(
 ) -> u32 {
     let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word() as u32));
     let position = position_in_load(this, coords);
-    let shift = if comptime!(per_word.is_power_of_two() && bits.is_power_of_two()) {
-        (position & comptime!(per_word - 1)) << comptime!(bits.trailing_zeros())
+    let shift = if per_word.is_power_of_two() && bits.is_power_of_two() {
+        (position & (per_word - 1)) << bits.trailing_zeros()
     } else {
         (position % per_word) * bits
     };

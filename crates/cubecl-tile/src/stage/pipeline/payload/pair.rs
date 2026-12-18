@@ -302,7 +302,6 @@ fn bring_shared_page_pair(
 
 /// Fill each operand of a pair independently according to its refill flag.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn bring_separate_pair(
     dst_lhs: &mut Tile,
     dst_rhs: &mut Tile,

@@ -408,12 +408,12 @@ fn dotted_grouped(
     physical: Coords<u32>,
     strides: Coords<u32>,
 ) -> u32 {
-    let dim_count = comptime!(projection.logical_rank());
+    let dim_count = projection.logical_rank();
     let mut by_dim = Coords::<u32>::new();
     #[unroll]
     for d in 0..dim_count {
         let dimension = comptime!(projection.dimensions()[d]);
-        let carriers = comptime!(projection.carriers(dimension));
+        let carriers = projection.carriers(dimension);
         let mut parts = Coords::<u32>::new();
         #[unroll]
         for c in 0..carriers.len() {

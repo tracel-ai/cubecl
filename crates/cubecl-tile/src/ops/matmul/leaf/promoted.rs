@@ -182,7 +182,6 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
 /// Run [`registers::contract`] reading packed `rhs` values as raw `u32` words to decode in
 /// registers.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn contract_raw_packed_rhs<T: Numeric, EL: Numeric, L: Size>(
     lhs_mat: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -201,7 +200,7 @@ fn contract_raw_packed_rhs<T: Numeric, EL: Numeric, L: Size>(
     #[comptime] rhs_placed: bool,
     #[comptime] rhs_load_values: usize,
 ) {
-    let size!(WP) = comptime!(rhs_packing.physical(rhs_load_values));
+    let size!(WP) = rhs_packing.physical(rhs_load_values);
     let rhs_words = rhs.matrix_words::<WP>(rhs_dimensions, 0usize);
     registers::contract::<T, EL, L, u32, RA, WP>(
         lhs_mat,
@@ -223,7 +222,6 @@ fn contract_raw_packed_rhs<T: Numeric, EL: Numeric, L: Size>(
 
 /// Run [`registers::contract`] reading `rhs` as decoded `ER` vectors.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn contract_plain_rhs<T: Numeric, EL: Numeric, L: Size, ER: Numeric, RL: Size>(
     lhs_mat: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
