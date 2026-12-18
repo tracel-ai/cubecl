@@ -398,6 +398,7 @@ impl PlironCompiler {
         ctx.set_grid_constants(grid_constants);
         let plane_dim = arch.plane_dim();
         ctx.set_plane_dim(plane_dim);
+        ctx.set_aux_ty(ptx_version);
 
         let tensor_maps = crate::nvptx::tensor_map::TensorMapParams::new(&ctx, ir.entry_func);
         let Lowered {

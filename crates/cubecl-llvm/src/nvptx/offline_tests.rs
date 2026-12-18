@@ -1025,3 +1025,132 @@ fn streaming_buffer_emits_ld_global_cs_across_widths() {
         );
     }
 }
+
+/// Streaming read-only `CopyAsyncOp` emits `createpolicy.fractional.L2::evict_first.b64` and
+/// `cp.async.{cg,ca}.shared::cta.global.L2::cache_hint` on PTX >= 7.4, while non-streaming copies
+/// and PTX < 7.4 keep the plain `cp.async` instruction.
+#[test]
+fn streaming_copy_async_emits_l2_evict_first_on_nvptx() {
+    use cubecl_core::{
+        compute::KernelBuilder,
+        ir::{
+            ElemType, UIntKind,
+            dialect::{
+                barrier::CopyAsyncOp,
+                memory::{IndexOp, LoadOp, StoreOp},
+            },
+            settings::{Dim3, ExecutionMode, KernelSettings},
+            types::{ArrayType, VectorType},
+        },
+    };
+
+    let build = |copy_bytes: usize, checked: bool, streaming: bool| {
+        let mut settings =
+            KernelSettings::new(Dim3::new_1d(32), ExecutionMode::Unchecked, AddressType::U32);
+        settings.kernel_name = "copy_async_streaming_test".to_string();
+        let mut builder = KernelBuilder::new(settings);
+        let u32_ty = ElemType::UInt(UIntKind::U32).to_type(builder.scope.ctx());
+        let width = copy_bytes / 4;
+        let ty = match width {
+            1 => u32_ty,
+            w => VectorType::get(builder.scope.ctx(), u32_ty, w).into(),
+        };
+        let src = if streaming {
+            builder.streaming_buffer(ty)
+        } else {
+            builder.buffer(ty)
+        };
+        let out = builder.buffer(ty);
+        let smem_ty = ArrayType::get(builder.scope.ctx(), ty, 4);
+        let smem = builder.scope.create_shared(smem_ty, Some(16));
+        let zero = builder.scope.const_usize(0);
+        let src_ptr = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), src, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let smem_ptr = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), smem, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let src_len = builder.scope.const_usize(copy_bytes);
+        let copy = CopyAsyncOp::new(
+            builder.scope.ctx_mut(),
+            src_ptr,
+            smem_ptr,
+            src_len,
+            copy_bytes,
+            checked,
+        );
+        builder.scope.register(&copy);
+        let val = {
+            let op = LoadOp::new(builder.scope.ctx_mut(), smem_ptr);
+            builder.scope.register_with_result(&op)
+        };
+        let out_ptr = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), out, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let store = StoreOp::new(builder.scope.ctx_mut(), out_ptr, val);
+        builder.scope.register(&store);
+        builder.build()
+    };
+
+    let compile = |def, driver: i32| {
+        let mut compiler = PlironCompiler {
+            target: LlvmTarget::Nvptx,
+        };
+        let options = PlironOptions {
+            sm_arch: Some(SmArch::new(80, false)),
+            ptx_version: PtxVersion::for_driver(driver),
+            keep_ir: true,
+            ..Default::default()
+        };
+        let module = match compiler
+            .compile(def, &options)
+            .expect("copy_async kernel should compile")
+        {
+            PlironArtifact::NvptxCode(module) => module,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("the NVPTX target produces PTX"),
+        };
+        // SAFETY: the module's PTX is NUL-terminated.
+        unsafe { CStr::from_ptr(module.ptx.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    for (bytes, cache) in [(16, "cg"), (8, "ca"), (4, "ca")] {
+        for checked in [false, true] {
+            let streaming_ptx = compile(build(bytes, checked, true), 12080);
+            assert!(
+                streaming_ptx.contains("createpolicy.fractional.L2::evict_first.b64"),
+                "bytes={bytes}, checked={checked}:\n{streaming_ptx}"
+            );
+            assert!(
+                streaming_ptx.contains(&format!(
+                    "cp.async.{cache}.shared::cta.global.L2::cache_hint"
+                )),
+                "bytes={bytes}, checked={checked}:\n{streaming_ptx}"
+            );
+
+            let plain_ptx = compile(build(bytes, checked, false), 12080);
+            assert!(
+                !plain_ptx.contains("createpolicy"),
+                "bytes={bytes}, checked={checked}:\n{plain_ptx}"
+            );
+            assert!(
+                !plain_ptx.contains("L2::cache_hint"),
+                "bytes={bytes}, checked={checked}:\n{plain_ptx}"
+            );
+            assert!(
+                plain_ptx.contains(&format!("cp.async.{cache}.shared.global")),
+                "bytes={bytes}, checked={checked}:\n{plain_ptx}"
+            );
+        }
+    }
+
+    // Drivers below CUDA 11.4 (PTX < 7.4) fall back to plain cp.async without L2::cache_hint.
+    let old_ptx = compile(build(16, false, true), 11020);
+    assert!(!old_ptx.contains("createpolicy"), "{old_ptx}");
+    assert!(!old_ptx.contains("L2::cache_hint"), "{old_ptx}");
+}

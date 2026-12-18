@@ -250,7 +250,7 @@ impl ToLLVMDialect for StructFieldOp {
 }
 
 /// Whether `ptr_ty` points into a read-only non-peer streaming global binding.
-fn is_streaming_load(ctx: &Context, ptr_ty: TypeHandle) -> bool {
+pub(crate) fn is_streaming_load(ctx: &Context, ptr_ty: TypeHandle) -> bool {
     let ptr_ty = ptr_ty.deref(ctx);
     let Some(CubePointerType {
         address_space: AddressSpace::Global(position),
