@@ -286,6 +286,11 @@ impl<C: Int> CoordsExpand<C> {
         CoordsExpand { values }
     }
 
+    /// The comptime constant value of the entry at `i`, or `None` when runtime.
+    pub(crate) fn constant_at(&self, scope: &Scope, i: usize) -> Option<u64> {
+        self.values[i].__expand_constant_method(scope)
+    }
+
     /// The entry at `i`, which the kernel knows as it compiles.
     fn entry_at(&self, i: NativeExpand<usize>) -> NativeExpand<C> {
         let i = i
