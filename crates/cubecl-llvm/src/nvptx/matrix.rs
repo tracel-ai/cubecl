@@ -618,16 +618,15 @@ pub(crate) fn mma_manual(
 #[derive(Debug, Error)]
 #[error(
     "the NVPTX backend lowers the block-scaled `mma` on `e2m1x2` pairs scaled two or four times \
-     along `k` (MXFP4, NVFP4) only, not {0}"
+     along `k` (MXFP4, NVFP4) or `e4m3`/`e5m2` `16×8×32` scaled once by `ue8m0` (MXFP8) only, not {0}"
 )]
 pub struct ScaledMmaUnsupported(String);
 
-/// The block-scaled `mma` of Blackwell's consumer parts: `e2m1` operands, a scale for every
-/// `k / scales_factor` of them, an `f32` accumulator. The intrinsic names its scale type, the
-/// scales a register holds and the kind that pairs them: `mxf4nvf4` both for MXFP4, two `ue8m0`
-/// scales, and for NVFP4, four `ue4m3` ones. Each unit's scales are one register; the byte and
-/// unit selectors are zero, as the C++ backend's `{0, 0}`: a unit's register holds the scales of
-/// the rows it owns.
+/// The block-scaled `mma` of Blackwell's consumer parts into an `f32` accumulator: `e2m1` pairs
+/// (`mxf4nvf4`, two `ue8m0` scales for MXFP4 or four `ue4m3`/`ue8m0` ones for NVFP4) and
+/// `e4m3`/`e5m2` (`mxf8f6f4`, one `ue8m0` scale for MXFP8). Each unit's scales are one 32-bit
+/// register; the byte and thread selectors are zero (`{0, 0}`), matching the C++ backend: callers
+/// shift sub-word scales into the low byte(s) before calling.
 pub(crate) fn mma_manual_scaled(
     op: &MmaManualScaledOp,
     ctx: &mut Context,
@@ -651,17 +650,16 @@ pub(crate) fn mma_manual_scaled(
         .lookup_most_recent_type(op.scales_a(ctx))
         .unwrap_or_else(|| op.scales_a(ctx).get_type(ctx))
         .scalar_ty(ctx);
-    let pairs = |elem: TypeHandle| elem.deref(ctx).is::<Float4E2M1x2Type>();
-    let scale = match factor {
-        2 => scale_type_name(ctx, scale_elem).filter(|name| *name == "ue8m0"),
-        4 => scale_type_name(ctx, scale_elem),
-        _ => None,
-    };
-    let (true, true, true, Some(scale)) =
-        (pairs(a_elem), pairs(b_elem), cd_elem.is_float32(ctx), scale)
-    else {
+    let scale = scale_type_name(ctx, scale_elem);
+    let form = cd_elem
+        .is_float32(ctx)
+        .then(|| {
+            scale.and_then(|scale| scaled_mma_form(ctx, a_elem, b_elem, (m, n, k), factor, scale))
+        })
+        .flatten();
+    let Some((kind, a_name, b_name, scale)) = form else {
         let config = format!(
-            "{} x {} into {}, {} scales, {factor} along k",
+            "{} x {} into {} ({m}x{n}x{k}), {} scales, {factor} along k",
             a_elem.disp(ctx),
             b_elem.disp(ctx),
             cd_elem.disp(ctx),
@@ -678,13 +676,16 @@ pub(crate) fn mma_manual_scaled(
     let c_regs = RegisterForm::Scalar.split(ctx, rw, c_val);
     let reg_tys: Vec<TypeHandle> = c_regs.iter().map(|reg| reg.get_type(ctx)).collect();
     args.extend(c_regs);
+    const SELECTOR_BITS: u32 = 16;
+    const ZERO_SELECTOR: i128 = 0;
     for scales in [op.scales_a(ctx), op.scales_b(ctx)] {
         args.push(scales_word(ctx, rw, scales));
-        args.extend((0..2).map(|_| insert_int_const(ctx, rw, 16, 0)));
+        args.push(insert_int_const(ctx, rw, SELECTOR_BITS, ZERO_SELECTOR));
+        args.push(insert_int_const(ctx, rw, SELECTOR_BITS, ZERO_SELECTOR));
     }
 
     let name = format!(
-        "llvm.nvvm.mma.block.scale.m{m}n{n}k{k}.row.col.mxf4nvf4.scale.{factor}x.f32.e2m1.e2m1.f32.{scale}"
+        "llvm.nvvm.mma.block.scale.m{m}n{n}k{k}.row.col.{kind}.scale.{factor}x.f32.{a_name}.{b_name}.f32.{scale}"
     );
     let regs = call_returning_registers(ctx, rw, &name, reg_tys, args);
 
@@ -695,6 +696,35 @@ pub(crate) fn mma_manual_scaled(
 
     rw.erase_operation(ctx, old_op);
     Ok(())
+}
+
+/// The NVVM intrinsic family, operand type names, and scale suffix for a supported block-scaled
+/// `mma` into `f32`, or `None` when NVPTX has no lowering for it.
+fn scaled_mma_form(
+    ctx: &Context,
+    a_elem: TypeHandle,
+    b_elem: TypeHandle,
+    shape: (usize, usize, usize),
+    factor: usize,
+    scale: &'static str,
+) -> Option<(&'static str, &'static str, &'static str, &'static str)> {
+    let pairs = |elem: TypeHandle| elem.deref(ctx).is::<Float4E2M1x2Type>();
+    let fp8 = |elem: TypeHandle| {
+        let elem = elem.deref(ctx);
+        elem.is::<Float8E4M3Type>()
+            .then_some("e4m3")
+            .or_else(|| elem.is::<Float8E5M2Type>().then_some("e5m2"))
+    };
+    match factor {
+        1 if shape == (16, 8, 32) && scale == "ue8m0" => {
+            Some(("mxf8f6f4", fp8(a_elem)?, fp8(b_elem)?, scale))
+        }
+        2 if pairs(a_elem) && pairs(b_elem) && scale == "ue8m0" => {
+            Some(("mxf4nvf4", "e2m1", "e2m1", scale))
+        }
+        4 if pairs(a_elem) && pairs(b_elem) => Some(("mxf4nvf4", "e2m1", "e2m1", scale)),
+        _ => None,
+    }
 }
 
 /// How the block-scaled intrinsics name a scale type: `e4m3` scales are read unsigned.

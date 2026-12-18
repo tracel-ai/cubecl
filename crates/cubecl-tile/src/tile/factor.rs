@@ -13,6 +13,7 @@ use cubecl::prelude::*;
 use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn};
 
+use crate::layout::projection::Divisor;
 use crate::layout::storage::vector_tile::VectorTile;
 use crate::operand::packing::{Field, Packing};
 use crate::ops::matmul::leaf::scale::Side;
@@ -220,6 +221,15 @@ impl Factor {
     #[allow(clippy::extra_unused_type_parameters)] // `F` is the source's float, which the expand reads.
     pub fn calibrate_from<F: Float>(&self, src: &Tile, coarse: f32, #[comptime] value: QuantValue) {
         intrinsic!(|scope| self.calibrate_innermost::<F>(scope, src, coarse, value))
+    }
+}
+
+#[cube]
+impl Factor {
+    /// The innermost scale word's sub-word phase (in scales, `0..per_word`) along the innermost
+    /// physical axis packed by `Divisor::Static(per_word)`; `0` where none is divided.
+    pub(crate) fn word_residue_modulo(&self, #[comptime] per_word: usize) -> u32 {
+        intrinsic!(|scope| self.innermost_word_residue(scope, per_word))
     }
 }
 
@@ -626,6 +636,31 @@ impl FactorExpand {
         scale
             .clone()
             .__expand_scale_for_method::<u32>(scope, coords, values, Guard::Checked)
+    }
+
+    /// [`Factor::word_residue_modulo`] as the kernel expands.
+    fn innermost_word_residue(&self, scope: &Scope, per_word: usize) -> NativeExpand<u32> {
+        let Some(scale) = self.leaves().next() else {
+            return NativeExpand::from_lit(scope, 0u32);
+        };
+        let TileKindExpand::Memory(mem) = scale.kind() else {
+            return NativeExpand::from_lit(scope, 0u32);
+        };
+        let projection = mem.clone().__expand_projection_method(scope);
+        let map = mem.__expand_map_method(scope);
+        for pa in (0..projection.physical_rank()).rev() {
+            match projection.physical_axis(pa).as_stated().divisor {
+                Divisor::Static(d) if d == per_word => {
+                    return map.residues.__expand_at_method(scope, pa.into());
+                }
+                Divisor::Static(1) => continue,
+                other => panic!(
+                    "Factor::word_residue_modulo: expected static divisor {per_word} along \
+                     word-packed scale axis {pa}, got {other:?}"
+                ),
+            }
+        }
+        NativeExpand::from_lit(scope, 0u32)
     }
 }
 

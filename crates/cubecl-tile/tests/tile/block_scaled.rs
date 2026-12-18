@@ -494,3 +494,240 @@ fn per_tensor_factors_scale_the_block_scaled_sum() {
 fn block_scaled_steps_read_packed_scales_in_blocks() {
     check_block_scaled_in_blocks(256, (0.375, 1.0 / 448.0));
 }
+
+/// `c = a · b` over MXFP8 or MXFP4 operands whose `u32` scale words each span multiple MMA K-steps.
+///
+/// # Operand Leaves
+///
+/// - `a`: packed `e4m3` or `e2m1` matrix `[m, k]` carrying packed `u32` `ue8m0` block scales.
+/// - `b`: packed `e4m3` or `e2m1` matrix `[n, k]` carrying packed `u32` `ue8m0` block scales.
+/// - `c`: `f32` output matrix `[m, n]`.
+#[cube(launch)]
+fn block_scaled_matmul_mx<E: Numeric>(
+    a: &TileTensor<'_>,
+    b: &TileTensor<'_>,
+    c: &mut TileTensor<'_>,
+    space: Partitioning,
+    #[comptime] stage_level: Level,
+    #[define(E)] _dtype: ElemType,
+) {
+    let mut c = c.tile_mut(&space);
+    let (a, b) = (a.tile(&space), b.tile(&space));
+    let acc = c.accumulator::<E>(&a, &b, Semiring::SumProd);
+    let walk = space.over(&stage_level);
+    let mut stages = Stages::smem(
+        &walk,
+        &a,
+        &b,
+        StageStorage::STRIDED,
+        Pipelining::SINGLE,
+        None,
+    );
+    stages.walk(walk, |slot, region| {
+        let acc_r = acc.at(region);
+        slot.consume(|a_s, b_s| {
+            for step in region.walk().unrolled() {
+                let mut acc_s = acc_r.at(&step);
+                acc_s.mma(&a_s.at(&step), &b_s.at(&step));
+            }
+        });
+    });
+    c.dequantize_from(&acc);
+}
+
+fn offers_mx(client: &Client, code: FloatKind, k: u32, scales_factor: u32) -> bool {
+    let elem = ElemType::Float(code);
+    client
+        .properties()
+        .features
+        .matmul
+        .scaled_mma
+        .iter()
+        .any(|config| {
+            config.a_type == elem
+                && config.b_type == elem
+                && config.scales_type == ElemType::Float(FloatKind::UE8M0)
+                && (config.m, config.n, config.k, config.scales_factor) == (16, 8, k, scales_factor)
+        })
+}
+
+fn check_mx_subword_scales(
+    code: FloatKind,
+    quant: QuantValue,
+    bits: usize,
+    step_k: usize,
+    k: usize,
+) {
+    let mx_block = 32usize;
+    let scales_per_word = 4usize;
+    let word_k = mx_block * scales_per_word;
+    let step_blocks = step_k / mx_block;
+    let client = cubecl::test_device().client();
+    if !offers_mx(&client, code, step_k as u32, step_blocks as u32) {
+        ValidationResult::Skipped(format!(
+            "the device offers no block-scaled 16x8x{step_k} {code:?} instruction under ue8m0"
+        ))
+        .enforce();
+        return;
+    }
+    let (m, n, blocks) = (16, 8, k / mx_block);
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (KB, blocks), (KI, mx_block)]),
+            Levels::leaf(&[(M, m), (N, n), (KB, step_blocks), (KI, mx_block)])
+                .walk(&[(M, 1), (N, 1), (KB, scales_per_word / step_blocks), (KI, 1)])
+                .walk_every(&[M, N, KB, KI])
+                .build(),
+        ),
+        Form::Static,
+    );
+
+    let pack = |fields: &[u32], width: usize| -> Vec<u32> {
+        fields
+            .chunks(32 / width)
+            .map(|word| {
+                word.iter()
+                    .enumerate()
+                    .fold(0u32, |acc, (j, &field)| acc | (field << (width * j)))
+            })
+            .collect()
+    };
+    let decode: fn(u8) -> f32 = match bits {
+        4 => |c| e2m1::from_bits(c).to_f32(),
+        8 => |c| e4m3::from_bits(c).to_f32(),
+        _ => unreachable!(),
+    };
+    let (a_raw, b_raw): (Vec<u8>, Vec<u8>) = match bits {
+        4 => (
+            (0..m * k).map(|i| ((i * 7 + i / k) % 16) as u8).collect(),
+            (0..n * k)
+                .map(|i| ((i * 5 + 3 * (i / k)) % 16) as u8)
+                .collect(),
+        ),
+        8 => {
+            let small_e4m3 = |idx: usize| {
+                let sign = if idx.is_multiple_of(3) { -1.0 } else { 1.0 };
+                let mag = ((idx % 7) as f32) * 0.25;
+                e4m3::from_f32(sign * mag).to_bits()
+            };
+            (
+                (0..m * k).map(|i| small_e4m3(i * 7 + i / k)).collect(),
+                (0..n * k)
+                    .map(|i| small_e4m3(i * 5 + 3 * (i / k)))
+                    .collect(),
+            )
+        }
+        _ => unreachable!(),
+    };
+    // Distinct UE8M0 power-of-two exponents across all 4 bytes of every scale word so selecting
+    // the wrong sub-word byte fails immediately.
+    let exp_byte = |i: usize| (124 + ((i * 3 + i / scales_per_word) % 7)) as u8;
+    let a_scale_bytes: Vec<u8> = (0..m * blocks).map(exp_byte).collect();
+    let b_scale_bytes: Vec<u8> = (0..n * blocks).map(|i| exp_byte(i + 1)).collect();
+    let a_words = pack(&a_raw.iter().map(|&c| c as u32).collect::<Vec<_>>(), bits);
+    let b_words = pack(&b_raw.iter().map(|&c| c as u32).collect::<Vec<_>>(), bits);
+    let a_scale_words = pack(
+        &a_scale_bytes.iter().map(|&b| b as u32).collect::<Vec<_>>(),
+        8,
+    );
+    let b_scale_words = pack(
+        &b_scale_bytes.iter().map(|&b| b as u32).collect::<Vec<_>>(),
+        8,
+    );
+
+    let c = TestInput::builder(client.clone(), Shape::from(vec![m, n]))
+        .zeros()
+        .generate_without_host_data();
+    let tensor = |handle, rows: usize, cols: usize| unsafe {
+        TensorArg::from_raw_parts(handle, [cols, 1].into(), [rows, cols].into())
+    };
+    let along_k = |rows: Dimension| {
+        Projection::new(
+            &[rows, KB, KI],
+            &[
+                PhysicalAxisMap::of(rows),
+                PhysicalAxisMap::disjoint(&[(KB, mx_block), (KI, 1)]),
+            ],
+        )
+    };
+    let words_ty = u32::elem_type_native();
+    let element = f32::elem_type_native();
+    let operand = |codes: Vec<u32>, scales: Vec<u32>, rows: usize, dimension: Dimension| {
+        let values = TileTensorLaunch::new(
+            tensor(client.create_from_slice(u32::as_bytes(&codes)), rows, k),
+            words_ty,
+            1,
+            TileSpec::new(along_k(dimension)).packed(Field::Quant(quant)),
+        );
+        let block_scales = TileTensorLaunch::new(
+            tensor(
+                client.create_from_slice(u32::as_bytes(&scales)),
+                rows,
+                k / word_k,
+            ),
+            words_ty,
+            1,
+            TileSpec::new(Projection::new(
+                &[dimension, KB],
+                &[
+                    PhysicalAxisMap::of(dimension),
+                    PhysicalAxisMap::of(KB).over(scales_per_word),
+                ],
+            ))
+            .words(Field::Fp8(Fp8Format::UE8M0)),
+        );
+        values.scales(block_scales)
+    };
+
+    block_scaled_matmul_mx::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        operand(a_words, a_scale_words, m, M),
+        operand(b_words, b_scale_words, n, N),
+        TileTensorLaunch::new(
+            c.clone().binding().into_tensor_arg(),
+            element,
+            1,
+            TileSpec::direct(&[M, N]),
+        ),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        element,
+    );
+
+    let got = HostData::from_tensor_handle(&client, c, HostDataType::F32);
+    let ue8m0_val = |byte: u8| 2f32.powi(byte as i32 - 127);
+    for i in 0..m {
+        for j in 0..n {
+            let want: f32 = (0..k)
+                .map(|l| {
+                    decode(a_raw[i * k + l])
+                        * ue8m0_val(a_scale_bytes[i * blocks + l / mx_block])
+                        * decode(b_raw[j * k + l])
+                        * ue8m0_val(b_scale_bytes[j * blocks + l / mx_block])
+                })
+                .sum();
+            let have = got.get_f32(&[i, j]);
+            assert!(
+                (have - want).abs() <= 1e-3 * want.abs().max(1.0),
+                "{code:?} k={k} step={step_k}, element ({i}, {j}): got {have}, want {want}"
+            );
+        }
+    }
+}
+
+/// MXFP8 (`e4m3`, block 32, `ue8m0`): one `u32` scale word feeds four `16×8×32` `scale_vec::1X`
+/// MMA steps (non-power-of-two `k = 384`, three full scale words).
+#[test]
+fn mxfp8_subword_scale_words_match_the_reference() {
+    check_mx_subword_scales(FloatKind::E4M3, QuantValue::E4M3, 8, 32, 384);
+}
+
+/// MXFP4 (`e2m1x2`, block 32, `ue8m0`): one `u32` scale word feeds two `16×8×64` `scale_vec::2X`
+/// MMA steps (non-power-of-two `k = 384`, three full scale words).
+#[test]
+fn mxfp4_subword_scale_words_match_the_reference() {
+    check_mx_subword_scales(FloatKind::E2M1x2, QuantValue::E2M1, 4, 64, 384);
+}
