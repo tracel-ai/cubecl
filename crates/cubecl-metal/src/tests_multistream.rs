@@ -143,3 +143,106 @@ fn cross_thread_dynamic_cube_count() {
         assert_eq!(actual, data.as_slice(), "mismatch on iteration {iter}");
     }
 }
+
+/// Staged async GPU-to-host readback must snapshot the buffer in stream order before a
+/// subsequent GPU write overwrites the same buffer on the same stream.
+#[test]
+fn async_readback_snapshots_before_subsequent_gpu_overwrite() {
+    let client = client();
+    let n = 256usize;
+
+    for iter in 0..64u32 {
+        let initial: Vec<u32> = (0..n as u32).map(|i| i.wrapping_add(iter * 10)).collect();
+        let after_first: Vec<u32> = initial.iter().map(|v| v.wrapping_add(1)).collect();
+        let after_second: Vec<u32> = after_first.iter().map(|v| v.wrapping_add(1)).collect();
+
+        let src = client.create_from_slice(u32::as_bytes(&initial));
+        let buf = client.empty(n * core::mem::size_of::<u32>());
+
+        // First GPU write: `buf = src + 1` (makes stream non-idle so `read_async` takes the
+        // staged blit readback path).
+        unsafe {
+            add_one_kernel::launch_unchecked(
+                &client,
+                CubeCount::Static(n.div_ceil(64) as u32, 1, 1),
+                CubeDim::new_1d(64),
+                BufferArg::from_raw_parts(src.clone(), n),
+                BufferArg::from_raw_parts(buf.clone(), n),
+            );
+        }
+
+        // Enqueue the async readback without awaiting it yet.
+        let snapshot_future = client.read_async(vec![buf.clone()]);
+
+        // Immediately overwrite `buf` in place on the same stream: `buf = buf + 1`.
+        unsafe {
+            add_one_kernel::launch_unchecked(
+                &client,
+                CubeCount::Static(n.div_ceil(64) as u32, 1, 1),
+                CubeDim::new_1d(64),
+                BufferArg::from_raw_parts(buf.clone(), n),
+                BufferArg::from_raw_parts(buf.clone(), n),
+            );
+        }
+
+        let snapshot_bytes = cubecl_common::future::block_on(snapshot_future)
+            .expect("staged async readback should succeed");
+        let snapshot = u32::from_bytes(&snapshot_bytes[0]);
+        assert_eq!(
+            snapshot,
+            after_first.as_slice(),
+            "async readback saw overwritten data on iteration {iter}"
+        );
+
+        let final_bytes = client.read_one_unchecked(buf.clone());
+        let final_vals = u32::from_bytes(&final_bytes);
+        assert_eq!(
+            final_vals,
+            after_second.as_slice(),
+            "subsequent GPU write mismatch on iteration {iter}"
+        );
+    }
+}
+
+/// Staged async host-to-GPU write must execute in stream order after prior GPU reads of the
+/// destination buffer so overwriting `src` immediately after launching `copy_kernel(src -> dst)`
+/// never corrupts `dst`.
+#[test]
+fn async_host_write_preserves_prior_gpu_read() {
+    let client = client();
+    let n = 256usize;
+    let poison = vec![0xDEAD_BEEFu32; n];
+    let poison_bytes = cubecl_common::bytes::Bytes::from_bytes_vec(u32::as_bytes(&poison).to_vec());
+
+    for iter in 0..64u32 {
+        let initial: Vec<u32> = (0..n as u32).map(|i| i.wrapping_add(iter * 17)).collect();
+        let src = client.create_from_slice(u32::as_bytes(&initial));
+        let dst = client.empty(n * core::mem::size_of::<u32>());
+
+        unsafe {
+            copy_kernel::launch_unchecked(
+                &client,
+                CubeCount::Static(n.div_ceil(64) as u32, 1, 1),
+                CubeDim::new_1d(64),
+                BufferArg::from_raw_parts(src.clone(), n),
+                BufferArg::from_raw_parts(dst.clone(), n),
+            );
+        }
+
+        // Immediately overwrite `src` from the host while `copy_kernel` is in flight.
+        client.write(&src, poison_bytes.clone());
+
+        let dst_bytes = client.read_one_unchecked(dst.clone());
+        assert_eq!(
+            u32::from_bytes(&dst_bytes),
+            initial.as_slice(),
+            "async host write clobbered prior GPU read on iteration {iter}"
+        );
+        let src_bytes = client.read_one_unchecked(src.clone());
+        assert_eq!(
+            u32::from_bytes(&src_bytes),
+            poison.as_slice(),
+            "async host write did not land on iteration {iter}"
+        );
+    }
+}

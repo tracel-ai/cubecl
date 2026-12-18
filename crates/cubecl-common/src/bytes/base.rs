@@ -423,6 +423,12 @@ impl Bytes {
     pub(crate) fn facts(&self) -> MemoryFacts {
         self.accessor.facts()
     }
+    /// The open file handle and `(offset, size)` byte window backing these lazy file bytes while
+    /// they remain unread on disk; `None` for in-memory or already-materialized bytes.
+    #[cfg(feature = "std")]
+    pub fn file_window(&self) -> Option<std::io::Result<(std::fs::File, u64, u64)>> {
+        self.accessor.file_window()
+    }
 }
 
 impl Deref for Bytes {
@@ -689,6 +695,15 @@ impl Accessor {
         provider
             .downcast_ref::<super::file::FileMemoryProvider>()?
             .whole_file()
+    }
+
+    /// [`Bytes::file_window`].
+    #[cfg(feature = "std")]
+    fn file_window(&self) -> Option<std::io::Result<(std::fs::File, u64, u64)>> {
+        let provider: &dyn core::any::Any = self.provider.as_ref();
+        provider
+            .downcast_ref::<super::file::FileMemoryProvider>()?
+            .file_window()
     }
 
     /// A copy of `data`, its first byte aligned to `align`.

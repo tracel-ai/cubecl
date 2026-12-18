@@ -547,9 +547,13 @@ impl Server for MetalComputeServer {
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.issue_command(stream_id)?;
-        command.memory_cleanup()?;
-        command.stream().complete_import_releases()
+        {
+            let mut command = self.issue_command(stream_id)?;
+            command.memory_cleanup()?;
+            command.stream().complete_import_releases()?;
+        }
+        self.kernels().evict_unrecorded();
+        Ok(())
     }
 
     fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
@@ -702,10 +706,11 @@ fn available_device_bytes(budget: u64, allocated: u64, host_available: Option<u6
     })
 }
 
-/// Free plus reclaimable file-backed RAM reported by Mach (`host_statistics64`) on unified-memory
-/// Apple hosts. Metal's `currentAllocatedSize` counts buffers, heaps and indirect command buffers
-/// for this process alone, omitting compiled Metal pipeline wired memory, host RSS, and other
-/// processes sharing the unified pool.
+/// Free plus reclaimable RAM reported by Mach (`host_statistics64`) on unified-memory Apple hosts,
+/// bounded by XNU's `kern.memorystatus_level` pressure ceiling when available. Metal's
+/// `currentAllocatedSize` counts buffers, heaps and indirect command buffers for this process
+/// alone, omitting compiled Metal pipeline wired memory, host RSS, and other processes sharing
+/// the unified pool.
 fn unified_host_available_bytes() -> Option<u64> {
     static HOST_PORT: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
     // SAFETY: `mach_host_self` returns a valid host port send right; cached once for the process
@@ -733,11 +738,60 @@ fn unified_host_available_bytes() -> Option<u64> {
     // SAFETY: `vm_page_size` is an immutable system-initialized Mach global.
     let page_size = unsafe { libc::vm_page_size as u64 };
     // Both `free_count` and `external_page_count` include `speculative_count`, so subtract it once
-    // before summing clean free and reclaimable file-backed pages.
-    let available_pages = u64::from(vm.free_count)
+    // before summing clean free, reclaimable file-backed, purgeable, and cold compressor pages.
+    let reclaimable_pages = u64::from(vm.free_count)
         .saturating_sub(u64::from(vm.speculative_count))
-        .saturating_add(u64::from(vm.external_page_count));
-    Some(available_pages.saturating_mul(page_size))
+        .saturating_add(u64::from(vm.external_page_count))
+        .saturating_add(u64::from(vm.purgeable_count))
+        .saturating_add(u64::from(vm.compressor_page_count));
+    let reclaimable_bytes = reclaimable_pages.saturating_mul(page_size);
+    let pressure_cap = unified_host_pressure_cap_bytes();
+    Some(match pressure_cap {
+        Some(cap) => reclaimable_bytes.min(cap),
+        None => reclaimable_bytes,
+    })
+}
+
+/// System-wide available RAM ceiling derived from XNU's `kern.memorystatus_level` (0..=100) and
+/// `hw.memsize`, ensuring cold compressed pages are never counted as available when swap/memory
+/// pressure is actually high.
+fn unified_host_pressure_cap_bytes() -> Option<u64> {
+    let memsize = sysctl_u64(c"hw.memsize")?;
+    let level = sysctl_u32(c"kern.memorystatus_level")?;
+    let clamped = u64::from(level.min(100));
+    Some(memsize / 100 * clamped + (memsize % 100) * clamped / 100)
+}
+
+fn sysctl_u64(name: &core::ffi::CStr) -> Option<u64> {
+    let mut value: u64 = 0;
+    let mut size = core::mem::size_of::<u64>();
+    // SAFETY: `name` is NUL-terminated and `value` points to `size` writable bytes.
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            core::ptr::addr_of_mut!(value).cast(),
+            &mut size,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && size == core::mem::size_of::<u64>()).then_some(value)
+}
+
+fn sysctl_u32(name: &core::ffi::CStr) -> Option<u32> {
+    let mut value: u32 = 0;
+    let mut size = core::mem::size_of::<u32>();
+    // SAFETY: `name` is NUL-terminated and `value` points to `size` writable bytes.
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            core::ptr::addr_of_mut!(value).cast(),
+            &mut size,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && size == core::mem::size_of::<u32>()).then_some(value)
 }
 
 #[cfg(test)]

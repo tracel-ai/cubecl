@@ -24,6 +24,13 @@ use cubecl_server::storage::{
 use cubecl_server::stream::StreamCapture;
 use objc2_metal::MTLBlitCommandEncoder;
 
+/// Largest contiguous host-to-device write or device-to-host read staged through a temporary
+/// Metal buffer + blit pass while the stream has in-flight GPU work. Small metadata, table,
+/// token, and sampling transfers stay 100% asynchronous instead of draining the queue; larger
+/// tensor transfers drain once and copy directly in unified memory to avoid duplicating
+/// multi-megabyte buffers.
+const ASYNC_TRANSFER_STAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 impl DeviceStream for MetalStream {
     type Fence = MetalEvent;
     type DeviceStorage = MetalStorage;
@@ -113,13 +120,38 @@ impl Driver for Metal {
         bytes: &mut Bytes,
         stream: &MetalStream,
     ) -> Result<(), IoError> {
-        stream.host_access("read")?;
+        stream
+            .reject_while_recording("read")
+            .map_err(|err| IoError::Unknown {
+                description: err.to_string(),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
+            })?;
         let source = resource.host_ptr(layout, bytes.len())?;
         let target = bytes.as_mut_ptr();
+        {
+            let mut queue = stream.queue();
+            queue.check_fault().map_err(|err| IoError::Unknown {
+                description: err.to_string(),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
+            })?;
+            if !queue.is_idle() {
+                if layout.pitch.is_none()
+                    && bytes.len() <= ASYNC_TRANSFER_STAGE_MAX_BYTES
+                    && resource.offset().is_multiple_of(4)
+                    && bytes.len().is_multiple_of(4)
+                {
+                    // SAFETY: `resource.host_ptr` validated that `bytes.len()` bytes lie inside
+                    // `resource`, and the caller awaits the fence returned by `read_async` before
+                    // reading or dropping `bytes`.
+                    return unsafe { queue.copy_buffer_to_host(resource, target, bytes.len()) };
+                }
+                drop(queue);
+                stream.host_access("read")?;
+            }
+        }
         match layout.pitch {
-            // SAFETY: the stream has drained, so nothing writes the source,
-            // `host_ptr` checked the source holds the copy, and the
-            // destination was sized for it.
+            // SAFETY: the stream is idle (or has drained above), so nothing writes the source,
+            // `host_ptr` checked the source holds the copy, and the destination was sized for it.
             None => unsafe { std::ptr::copy_nonoverlapping(source, target, bytes.len()) },
             Some(pitch) => {
                 for row in 0..pitch.height {
@@ -144,10 +176,33 @@ impl Driver for Metal {
         data: &[u8],
         stream: &MetalStream,
     ) -> Result<(), IoError> {
-        stream.host_access("write")?;
+        stream
+            .reject_while_recording("write")
+            .map_err(|err| IoError::Unknown {
+                description: err.to_string(),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
+            })?;
         let target = resource.host_ptr(layout, data.len())?;
+        {
+            let mut queue = stream.queue();
+            queue.check_fault().map_err(|err| IoError::Unknown {
+                description: err.to_string(),
+                backtrace: cubecl_common::backtrace::BackTrace::capture(),
+            })?;
+            if !queue.is_idle() {
+                if layout.pitch.is_none()
+                    && data.len() <= ASYNC_TRANSFER_STAGE_MAX_BYTES
+                    && resource.offset().is_multiple_of(4)
+                    && data.len().is_multiple_of(4)
+                {
+                    return queue.copy_bytes_to_buffer(data, resource);
+                }
+                drop(queue);
+                stream.host_access("write")?;
+            }
+        }
         match layout.pitch {
-            // SAFETY: the stream has drained, so nothing reads or writes the
+            // SAFETY: the stream is idle (or has drained above), so nothing reads or writes the
             // target, and `host_ptr` checked it holds the copy.
             None => unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), target, data.len()) },
             Some(pitch) => {

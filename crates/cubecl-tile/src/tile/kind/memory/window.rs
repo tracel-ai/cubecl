@@ -291,12 +291,13 @@ impl Layout for Window {
 
         #[unroll]
         for i in 0..self.origin.len() {
-            let abs = self.origin.at(i).plus(pos[i].cast::<i32>());
-            // Branchless: this runs per tap of every gathered read.
+            // Branchless: this runs per tap of every gathered read. Keep unsigned arithmetic pure
+            // when the origin cannot be negative so downstream div/mod optimizations stay intact.
             let shifted = if comptime!(self.signed) {
+                let abs = self.origin.at(i).plus(pos[i].cast::<i32>());
                 select(abs >= 0i32, abs.cast::<u32>(), 0u32)
             } else {
-                abs.cast::<u32>()
+                self.origin.at(i).cast::<u32>().plus(pos[i])
             };
             let shifted = match comptime!(self.boundaries.get(i).copied().flatten()) {
                 Some(Boundary::Clamp) => self.clamped(shifted, i),

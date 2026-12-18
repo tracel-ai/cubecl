@@ -48,6 +48,14 @@ impl FileSource {
             Self::Opened { file, .. } => is_held_file(file, len_bytes, at_path),
         }
     }
+
+    /// Open or duplicate a handle to the underlying file.
+    pub fn open_clone(&self) -> std::io::Result<File> {
+        match self {
+            Self::Path(path) => File::open(path),
+            Self::Opened { file, .. } => file.try_clone(),
+        }
+    }
 }
 
 /// Bytes of a file, read into memory the first time something reads them.
@@ -109,6 +117,19 @@ impl FileMemoryProvider {
         self.source
             .is_whole_file_at(self.size, &at_path)?
             .then(|| self.source.path())
+    }
+
+    /// The open file handle and `[offset, offset + len)` byte window backing these lazy bytes
+    /// while they remain unread on disk; `None` once materialized into host memory.
+    pub fn file_window(&self) -> Option<std::io::Result<(File, u64, u64)>> {
+        if self.materialized.is_completed() {
+            return None;
+        }
+        Some(
+            self.source
+                .open_clone()
+                .map(|file| (file, self.offset, self.size)),
+        )
     }
 }
 

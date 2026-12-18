@@ -621,7 +621,9 @@ impl<C: WgpuCompiler> Server for WgpuComputeServer<C> {
         self.scheduler.relocating(stream_id).reclaim()?;
         self.scheduler
             .get_or_insert(&stream_id)
-            .complete_import_releases()
+            .complete_import_releases()?;
+        self.pipelines.evict_unrecorded();
+        Ok(())
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {

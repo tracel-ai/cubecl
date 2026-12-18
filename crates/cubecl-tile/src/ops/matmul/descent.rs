@@ -7,6 +7,7 @@ use cubecl::prelude::*;
 use super::base::plane_tile_mma;
 use super::leaf::{Side, deep_load, memory};
 use crate::ops::matmul::instruction::Instruction;
+use crate::ops::matmul::mma_io::LoadMethod;
 use crate::space::base::Space;
 use crate::space::partition::level::Level;
 use crate::space::region::Region;
@@ -18,6 +19,7 @@ use crate::tile::kind::plane::base::PlanePartition;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
 use crate::tile::navigation::witnessed_space;
 use crate::tile::placement::Placement;
+use cubecl::cmma::MatrixIdent;
 
 /// Where `acc += lhs · rhs` runs, from the accumulator it is called on and the level below it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -157,6 +159,15 @@ fn fragment_loads_deep(
     })
 }
 
+/// The `(m_tiles, n_tiles)` grid shape of an accumulator tile, `(1, 1)` when not a partition.
+#[cube]
+fn acc_grid_tiles(acc: &Tile) -> comptime_type!((usize, usize)) {
+    match &acc.kind() {
+        TileKind::PlanePartition(p) => comptime!(p.tiles()),
+        _ => comptime!((1, 1)),
+    }
+}
+
 /// Whether the level below `acc` steps only dimensions the sum does not hold: the contraction.
 fn steps_contraction_only(acc: &Placement) -> bool {
     acc.below().first().is_some_and(|level| {
@@ -265,22 +276,40 @@ impl Descent {
         }
     }
 
-    /// [`Descent::Cells`]: each operand's fragments loaded once, then every cell of the grid.
+    /// [`Descent::Cells`]: each operand's fragments loaded once where more than one cell reuses
+    /// them, then every cell of the grid. On manual-mma grids with a single fragment row (`m == 1`)
+    /// or column (`n == 1`), streaming the non-reused side per cell avoids holding up to `n` or `m`
+    /// single-use fragments live simultaneously (e.g., 32 value tiles in `O += P · V` attention or
+    /// 16 key tiles in recurrent chunk scan) while keeping `ldmatrix` paired loads intact.
     fn cells<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
         acc: &Tile,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] instruction: Instruction,
     ) {
+        let (m_tiles, n_tiles) = acc_grid_tiles(acc);
+        let manual_mma = comptime!(matches!(instruction, Instruction::Mma { .. }));
+        let loads_b_pairs = comptime!(matches!(
+            instruction,
+            Instruction::Mma { io, .. } if io.load_method(MatrixIdent::B) == LoadMethod::LoadMatrix
+        ));
         let load = deep_load(lhs, rhs);
         let keys = lhs.rhs_keys();
-        let lhs = PlanePartition::operand::<Lhs>(lhs, acc, instruction, load);
-        let rhs = PlanePartition::operand::<Rhs>(
-            rhs,
-            acc,
-            comptime!(instruction.reading_keys(keys)),
-            load,
-        );
+        let lhs = if comptime!(!manual_mma || n_tiles > 1) {
+            PlanePartition::operand::<Lhs>(lhs, acc, instruction, load)
+        } else {
+            lhs.clone()
+        };
+        let rhs = if comptime!(!manual_mma || m_tiles > 1 || loads_b_pairs) {
+            PlanePartition::operand::<Rhs>(
+                rhs,
+                acc,
+                comptime!(instruction.reading_keys(keys)),
+                load,
+            )
+        } else {
+            rhs.clone()
+        };
         for cell in acc.walk().unrolled() {
             let mut acc_cell = acc.at(&cell);
             Self::contract::<E, Lhs, Rhs>(
