@@ -134,3 +134,37 @@ __device__ __host__ inline cuDoubleComplex tanh(cuDoubleComplex a) { const doubl
 __device__ __host__ inline cuFloatComplex pow(cuFloatComplex a, cuFloatComplex b) { return exp(b*log(a)); }
 __device__ __host__ inline cuDoubleComplex pow(cuDoubleComplex a, cuDoubleComplex b) { return exp(b*log(a)); }
 "#;
+
+pub(crate) const STREAMING_LOAD_HELPERS: &str = r#"
+template <typename T>
+__device__ __forceinline__ T cubecl_ldcs_1(const T* ptr) {
+    uint16_t raw;
+    asm("ld.global.cs.u8 %0, [%1];" : "=h"(raw) : "l"(ptr));
+    uint8_t byte = static_cast<uint8_t>(raw);
+    return reinterpret_cast<const T&>(byte);
+}
+template <typename T>
+__device__ __forceinline__ T cubecl_ldcs_2(const T* ptr) {
+    uint16_t raw;
+    asm("ld.global.cs.b16 %0, [%1];" : "=h"(raw) : "l"(ptr));
+    return reinterpret_cast<const T&>(raw);
+}
+template <typename T>
+__device__ __forceinline__ T cubecl_ldcs_4(const T* ptr) {
+    uint32_t raw;
+    asm("ld.global.cs.b32 %0, [%1];" : "=r"(raw) : "l"(ptr));
+    return reinterpret_cast<const T&>(raw);
+}
+template <typename T>
+__device__ __forceinline__ T cubecl_ldcs_8(const T* ptr) {
+    uint2 raw;
+    asm("ld.global.cs.v2.b32 {%0, %1}, [%2];" : "=r"(raw.x), "=r"(raw.y) : "l"(ptr));
+    return reinterpret_cast<const T&>(raw);
+}
+template <typename T>
+__device__ __forceinline__ T cubecl_ldcs_16(const T* ptr) {
+    uint4 raw;
+    asm("ld.global.cs.v4.b32 {%0, %1, %2, %3}, [%4];" : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w) : "l"(ptr));
+    return reinterpret_cast<const T&>(raw);
+}
+"#;

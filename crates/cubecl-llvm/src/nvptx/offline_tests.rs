@@ -920,3 +920,108 @@ fn a_unit_fence_lowers_to_the_ptx_scope_of_its_scope() {
         }
     }
 }
+
+/// A read-only streaming buffer emits `ld.global.cs` across 1-, 2-, 4-, 8-, and 16-byte widths on
+/// NVPTX, while a non-streaming buffer beside it keeps a regular global load.
+#[test]
+fn streaming_buffer_emits_ld_global_cs_across_widths() {
+    use cubecl_core::{
+        compute::KernelBuilder,
+        ir::{
+            ElemType, FloatKind, UIntKind,
+            dialect::memory::{IndexOp, LoadOp, StoreOp},
+            settings::{Dim3, ExecutionMode, KernelSettings},
+            types::VectorType,
+        },
+    };
+
+    let cases = [
+        (ElemType::UInt(UIntKind::U8), 1, "ld.global.cs.u8"),
+        (ElemType::Float(FloatKind::F16), 1, "ld.global.cs.b16"),
+        (ElemType::Float(FloatKind::F32), 1, "ld.global.cs.b32"),
+        (ElemType::UInt(UIntKind::U32), 2, "ld.global.cs.v2.b32"),
+        (ElemType::Float(FloatKind::F32), 4, "ld.global.cs.v4.b32"),
+        (ElemType::Float(FloatKind::BF16), 8, "ld.global.cs.v4.b32"),
+    ];
+
+    for (elem, width, expected_ptx) in cases {
+        let mut settings =
+            KernelSettings::new(Dim3::new_1d(32), ExecutionMode::Unchecked, AddressType::U32);
+        settings.kernel_name = "streaming_test".to_string();
+        let mut builder = KernelBuilder::new(settings);
+        let scalar_ty = elem.to_type(builder.scope.ctx());
+        let ty = match width {
+            1 => scalar_ty,
+            w => VectorType::get(builder.scope.ctx(), scalar_ty, w).into(),
+        };
+        let streamed = builder.streaming_buffer(ty);
+        let regular = builder.buffer(ty);
+        let out = builder.buffer(ty);
+        let zero = builder.scope.const_usize(0);
+        let one = builder.scope.const_usize(1);
+
+        let ptr_s = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), streamed, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let ptr_r = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), regular, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let ptr_o0 = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), out, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let ptr_o1 = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), out, one, None);
+            builder.scope.register_with_result(&op)
+        };
+        let val_s = {
+            let op = LoadOp::new(builder.scope.ctx_mut(), ptr_s);
+            builder.scope.register_with_result(&op)
+        };
+        let val_r = {
+            let op = LoadOp::new(builder.scope.ctx_mut(), ptr_r);
+            builder.scope.register_with_result(&op)
+        };
+        let store_s = StoreOp::new(builder.scope.ctx_mut(), ptr_o0, val_s);
+        builder.scope.register(&store_s);
+        let store_r = StoreOp::new(builder.scope.ctx_mut(), ptr_o1, val_r);
+        builder.scope.register(&store_r);
+
+        let mut compiler = PlironCompiler {
+            target: LlvmTarget::Nvptx,
+        };
+        let options = PlironOptions {
+            sm_arch: Some(SmArch::new(80, false)),
+            ptx_version: PtxVersion::for_driver(12080),
+            keep_ir: true,
+            ..Default::default()
+        };
+        let module = match compiler
+            .compile(builder.build(), &options)
+            .expect("streaming kernel should compile")
+        {
+            PlironArtifact::NvptxCode(module) => module,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("the NVPTX target produces PTX"),
+        };
+        // SAFETY: the module's PTX is NUL-terminated.
+        let ptx = unsafe { CStr::from_ptr(module.ptx.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            ptx.matches(expected_ptx).count(),
+            1,
+            "{elem}x{width}: expected `{expected_ptx}` once:\n{ptx}"
+        );
+        let regular_loads = ptx
+            .lines()
+            .filter(|line| line.contains("ld.global") && !line.contains("ld.global.cs"))
+            .count();
+        assert!(
+            regular_loads >= 1,
+            "{elem}x{width}: non-streaming buffer should keep a regular global load:\n{ptx}"
+        );
+    }
+}

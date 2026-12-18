@@ -833,3 +833,81 @@ fn module_of(kernel: impl CubeKernel, arch: &GfxArch) -> AmdGpuModule {
         _ => unreachable!("the AMDGPU target produces a code object"),
     }
 }
+
+/// A read-only streaming buffer attaches `!nontemporal` to its LLVM load on AMDGPU, while a
+/// non-streaming buffer beside it does not.
+#[test]
+fn streaming_buffer_attaches_nontemporal_load_metadata() {
+    use cubecl_core::{
+        compute::KernelBuilder,
+        ir::{
+            dialect::memory::{IndexOp, LoadOp, StoreOp},
+            settings::{Dim3, ExecutionMode, KernelSettings},
+            types::{VectorType, scalar::Float32Type},
+        },
+    };
+
+    let mut settings =
+        KernelSettings::new(Dim3::new_1d(32), ExecutionMode::Unchecked, AddressType::U32);
+    settings.kernel_name = "streaming_test".to_string();
+    let mut builder = KernelBuilder::new(settings);
+    let f32_ty = Float32Type::get(builder.scope.ctx()).to_handle();
+    let vec_ty = VectorType::get(builder.scope.ctx(), f32_ty, 4).into();
+    let streamed = builder.streaming_buffer(vec_ty);
+    let regular = builder.buffer(vec_ty);
+    let out = builder.buffer(vec_ty);
+    let zero = builder.scope.const_usize(0);
+    let one = builder.scope.const_usize(1);
+
+    let ptr_s = {
+        let op = IndexOp::new(builder.scope.ctx_mut(), streamed, zero, None);
+        builder.scope.register_with_result(&op)
+    };
+    let ptr_r = {
+        let op = IndexOp::new(builder.scope.ctx_mut(), regular, zero, None);
+        builder.scope.register_with_result(&op)
+    };
+    let ptr_o0 = {
+        let op = IndexOp::new(builder.scope.ctx_mut(), out, zero, None);
+        builder.scope.register_with_result(&op)
+    };
+    let ptr_o1 = {
+        let op = IndexOp::new(builder.scope.ctx_mut(), out, one, None);
+        builder.scope.register_with_result(&op)
+    };
+    let val_s = {
+        let op = LoadOp::new(builder.scope.ctx_mut(), ptr_s);
+        builder.scope.register_with_result(&op)
+    };
+    let val_r = {
+        let op = LoadOp::new(builder.scope.ctx_mut(), ptr_r);
+        builder.scope.register_with_result(&op)
+    };
+    let store_s = StoreOp::new(builder.scope.ctx_mut(), ptr_o0, val_s);
+    builder.scope.register(&store_s);
+    let store_r = StoreOp::new(builder.scope.ctx_mut(), ptr_o1, val_r);
+    builder.scope.register(&store_r);
+
+    let mut compiler = PlironCompiler {
+        target: LlvmTarget::AmdGpu,
+    };
+    let options = PlironOptions {
+        arch: Some(GfxArch::parse("gfx1201")),
+        keep_ir: true,
+        ..Default::default()
+    };
+    let module = match compiler
+        .compile(builder.build(), &options)
+        .expect("streaming kernel should compile")
+    {
+        PlironArtifact::AmdGpuCode(module) => module,
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("the AMDGPU target produces a code object"),
+    };
+    let ir = module.ir.as_deref().expect("keep_ir should retain LLVM IR");
+    assert_eq!(
+        ir.matches("!nontemporal").count(),
+        1,
+        "only the streaming load should carry !nontemporal:\n{ir}"
+    );
+}

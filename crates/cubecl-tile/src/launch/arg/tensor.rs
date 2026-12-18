@@ -484,6 +484,9 @@ pub struct TileTensorLaunch {
     /// The projection's dynamic coefficients and divisors, then its dynamic offsets: an Arrival
     /// Usage each, handed to the kernel in order.
     runtime_map: (Vec<u32>, Vec<i32>),
+    /// Whether this operand's global buffer (and any attached non-scalar scale buffers) uses
+    /// evict-first streaming global loads.
+    streaming: bool,
 }
 
 /// The host side of the values: a tensor and the width it is bound at, or a tensor map, boxed for
@@ -615,6 +618,21 @@ impl TileTensorLaunch {
     /// [`Tile::factor`] takes `t` out of, and `c.scales(g.scales(t))` is `(c, (g, t))`.
     pub fn scales(mut self, scale: TileTensorLaunch) -> Self {
         self.scales.push(scale);
+        self
+    }
+
+    /// Mark this operand's global buffer and any attached non-scalar scale buffers for
+    /// evict-first streaming global loads, avoiding cache pollution when elements are read once.
+    ///
+    /// Tensor maps, procedural ones, 0-dimension per-tensor scales, codebooks, and index tables
+    /// remain unstreamed.
+    pub fn streaming(self) -> Self {
+        self.with_streaming(true)
+    }
+
+    /// [`streaming`](Self::streaming) toggled by `streaming`.
+    pub fn with_streaming(mut self, streaming: bool) -> Self {
+        self.streaming = streaming;
         self
     }
 
@@ -795,6 +813,7 @@ impl TileTensorLaunch {
             index: None,
             codebook: None,
             runtime_map: (Vec::new(), Vec::new()),
+            streaming: false,
         }
     }
 
@@ -953,6 +972,9 @@ pub struct TileTensorCompilationArg {
     codebook: Option<Box<TileTensorCompilationArg>>,
     /// How many dynamic coefficients and offsets the runtime map holds.
     runtime_map: (usize, usize),
+    /// Whether this operand's global buffer (and attached non-scalar scales) emits streaming
+    /// global loads.
+    streaming: bool,
 }
 
 /// What the values compile to: a buffer's and the width it is bound at, or a tensor map's layout.
@@ -986,6 +1008,7 @@ impl LaunchArg for TileTensor<'static> {
             index,
             codebook,
             runtime_map: (coefficients, offsets),
+            streaming,
         } = arg;
         let values = match values {
             ValuesLaunch::Tensor { tensor, width } => {
@@ -1027,6 +1050,7 @@ impl LaunchArg for TileTensor<'static> {
             index,
             codebook,
             runtime_map: (coefficients.len(), offsets.len()),
+            streaming,
         }
     }
 
@@ -1034,58 +1058,71 @@ impl LaunchArg for TileTensor<'static> {
         arg: &Self::CompilationArg,
         builder: &mut KernelBuilder,
     ) -> TileTensorExpand<'static> {
-        let values = match &arg.values {
-            ValuesCompilationArg::Tensor { buffer, width } => {
-                expand_tensor(buffer, arg.element, *width, builder)
-            }
-            // The map and its layout kept apart: a tile builds the view where a box moves, at the
-            // element the map serves.
-            ValuesCompilationArg::TensorMap { layout, width } => ValuesExpand::TensorMap {
-                layout: layout.expand(Type::new(arg.element), builder),
-                map: builder.tensor_map(),
-                width: *width,
-            },
-            ValuesCompilationArg::One => ValuesExpand::One,
-        };
-        let scales = arg
-            .scales
-            .iter()
-            .map(|scale| TileTensor::expand(scale, builder))
-            .collect();
-        let index = arg.index.as_ref().map(|(table, indexing)| {
-            (
-                Box::new(TileTensor::expand(table, builder)),
-                indexing.clone(),
-            )
-        });
-        let codebook = arg
-            .codebook
-            .as_ref()
-            .map(|table| Box::new(TileTensor::expand(table, builder)));
-        let (coefficients, offsets) = arg.runtime_map;
-        let mut runtime_map = (
-            Coords::<u32>::__expand_new(&builder.scope),
-            Coords::<i32>::__expand_new(&builder.scope),
-        );
-        for _ in 0..coefficients {
-            let coefficient = u32::expand_scalar(builder);
-            runtime_map
-                .0
-                .__expand_push_method(&builder.scope, coefficient);
+        expand_tensor_arg(arg, false, builder)
+    }
+}
+
+/// Expand `arg`, inheriting `inherited_streaming` for global value buffers and non-scalar scales.
+fn expand_tensor_arg(
+    arg: &TileTensorCompilationArg,
+    inherited_streaming: bool,
+    builder: &mut KernelBuilder,
+) -> TileTensorExpand<'static> {
+    let streaming = arg.streaming || inherited_streaming;
+    let values = match &arg.values {
+        ValuesCompilationArg::Tensor { buffer, width } => {
+            expand_tensor(buffer, arg.element, *width, streaming, builder)
         }
-        for _ in 0..offsets {
-            let offset = i32::expand_scalar(builder);
-            runtime_map.1.__expand_push_method(&builder.scope, offset);
-        }
-        TileTensorExpand {
-            values,
-            spec: TileSpec::clone(&arg.spec),
-            element: arg.element,
-            scales,
-            index,
-            codebook,
-            runtime_map,
-        }
+        // The map and its layout kept apart: a tile builds the view where a box moves, at the
+        // element the map serves.
+        ValuesCompilationArg::TensorMap { layout, width } => ValuesExpand::TensorMap {
+            layout: layout.expand(Type::new(arg.element), builder),
+            map: builder.tensor_map(),
+            width: *width,
+        },
+        ValuesCompilationArg::One => ValuesExpand::One,
+    };
+    let scales = arg
+        .scales
+        .iter()
+        .map(|scale| {
+            let scale_streaming = streaming && !scale.spec.dimensions().is_empty();
+            expand_tensor_arg(scale, scale_streaming, builder)
+        })
+        .collect();
+    let index = arg.index.as_ref().map(|(table, indexing)| {
+        (
+            Box::new(expand_tensor_arg(table, false, builder)),
+            indexing.clone(),
+        )
+    });
+    let codebook = arg
+        .codebook
+        .as_ref()
+        .map(|table| Box::new(expand_tensor_arg(table, false, builder)));
+    let (coefficients, offsets) = arg.runtime_map;
+    let mut runtime_map = (
+        Coords::<u32>::__expand_new(&builder.scope),
+        Coords::<i32>::__expand_new(&builder.scope),
+    );
+    for _ in 0..coefficients {
+        let coefficient = u32::expand_scalar(builder);
+        runtime_map
+            .0
+            .__expand_push_method(&builder.scope, coefficient);
+    }
+    for _ in 0..offsets {
+        let offset = i32::expand_scalar(builder);
+        runtime_map.1.__expand_push_method(&builder.scope, offset);
+    }
+    TileTensorExpand {
+        values,
+        spec: TileSpec::clone(&arg.spec),
+        element: arg.element,
+        scales,
+        index,
+        codebook,
+        runtime_map,
     }
 }
 
@@ -1128,11 +1165,12 @@ fn expand_tensor(
     buffer: &BufferCompilationArg,
     element: ElemType,
     width: usize,
+    streaming: bool,
     builder: &mut KernelBuilder,
 ) -> ValuesExpand<'static> {
     let buffer = match buffer.inplace {
         Some(id) => builder.inplace(id),
-        None => expand_buffer(element, width, builder),
+        None => expand_buffer(element, width, streaming, builder),
     };
     let rank = <usize as LaunchArg>::expand(&(), builder);
     let scope = &builder.scope;
@@ -1156,14 +1194,23 @@ fn expand_tensor(
 }
 
 /// A new buffer of lines of `width` `element`s.
-fn expand_buffer(element: ElemType, width: usize, builder: &mut KernelBuilder) -> Value {
+fn expand_buffer(
+    element: ElemType,
+    width: usize,
+    streaming: bool,
+    builder: &mut KernelBuilder,
+) -> Value {
     let scope = &builder.scope;
     let held = element.to_type(scope.ctx());
     let line = match width {
         1 => held,
         width => VectorType::get(scope.ctx(), held, width).into(),
     };
-    builder.tensor(line)
+    if streaming {
+        builder.streaming_tensor(line)
+    } else {
+        builder.tensor(line)
+    }
 }
 
 impl IntoExpand for TileTensorExpand<'_> {
@@ -1263,6 +1310,7 @@ mod tests {
             index: None,
             codebook: None,
             runtime_map: (0, 0),
+            streaming: false,
         };
         TileTensor::expand(&arg, builder)
     }
@@ -1299,6 +1347,7 @@ mod tests {
             index: None,
             codebook: None,
             runtime_map: (0, 0),
+            streaming: false,
         };
         TileTensor::expand(&arg, builder)
     }
@@ -1382,5 +1431,118 @@ mod tests {
             spec.boundary_modes(),
             &[Some(Boundary::Zero), Some(Boundary::Zero)]
         );
+    }
+
+    fn tensor_compilation_arg(
+        dimensions: &[Dimension],
+        element: ElemType,
+        streaming: bool,
+        scales: Vec<TileTensorCompilationArg>,
+    ) -> TileTensorCompilationArg {
+        TileTensorCompilationArg {
+            values: ValuesCompilationArg::Tensor {
+                buffer: BufferCompilationArg { inplace: None },
+                width: 1,
+            },
+            spec: Arc::new(TileSpec::direct(dimensions)),
+            element,
+            scales,
+            index: None,
+            codebook: None,
+            runtime_map: (0, 0),
+            streaming,
+        }
+    }
+
+    #[test]
+    fn streaming_builder_sets_compilation_arg_flag() {
+        let alias = || TensorArg::Alias {
+            input_pos: 0,
+            strides: zspace::Strides::new(&[1]),
+            shape: zspace::Shape::new([4]),
+        };
+        let spec = || TileSpec::direct(&[Dimension(0)]);
+        let element = ElemType::Float(FloatKind::F32);
+
+        let mut launcher = KernelLauncher::new(builder_settings());
+        let default_arg = TileTensor::register(
+            TileTensorLaunch::new(alias(), element, 1, spec()),
+            &mut launcher,
+        );
+        let streamed_arg = TileTensor::register(
+            TileTensorLaunch::new(alias(), element, 1, spec()).streaming(),
+            &mut launcher,
+        );
+        let toggled_off = TileTensor::register(
+            TileTensorLaunch::new(alias(), element, 1, spec())
+                .streaming()
+                .with_streaming(false),
+            &mut launcher,
+        );
+
+        assert!(!default_arg.streaming);
+        assert!(streamed_arg.streaming);
+        assert!(!toggled_off.streaming);
+    }
+
+    #[test]
+    fn streaming_expansion_marks_value_and_block_scales_only() {
+        use cubecl::ir::attributes::streaming_buffer_positions;
+
+        let f32_ty = ElemType::Float(FloatKind::F32);
+        let u32_ty = u32::elem_type_native();
+
+        let tensor_scale = tensor_compilation_arg(&[], f32_ty, false, Vec::new());
+        let block_scales = tensor_compilation_arg(
+            &[Dimension(0), Dimension(1)],
+            f32_ty,
+            false,
+            vec![tensor_scale],
+        );
+        let mut weights = tensor_compilation_arg(
+            &[Dimension(0), Dimension(1)],
+            u32_ty,
+            true,
+            vec![block_scales],
+        );
+        weights.index = Some((
+            Box::new(tensor_compilation_arg(
+                &[Dimension(2)],
+                u32_ty,
+                false,
+                Vec::new(),
+            )),
+            Indexing::Run(Dimension(0)),
+        ));
+        weights.codebook = Some(Box::new(tensor_compilation_arg(
+            &[Dimension(3)],
+            f32_ty,
+            false,
+            Vec::new(),
+        )));
+
+        let mut builder = KernelBuilder::new(builder_settings());
+        TileTensor::expand(&weights, &mut builder);
+        let scope = &builder.scope;
+        // Pos 0: weights (streaming), Pos 1: 2D block_scales (inherited streaming),
+        // Pos 2: 0D tensor_scale (cached), Pos 3: index table (cached), Pos 4: codebook (cached).
+        assert_eq!(
+            streaming_buffer_positions(scope.ctx(), scope.state().entry_func),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn non_streaming_expansion_marks_no_streaming_buffers() {
+        use cubecl::ir::attributes::streaming_buffer_positions;
+
+        let f32_ty = ElemType::Float(FloatKind::F32);
+        let block_scales = tensor_compilation_arg(&[Dimension(0)], f32_ty, false, Vec::new());
+        let weights = tensor_compilation_arg(&[Dimension(0)], f32_ty, false, vec![block_scales]);
+
+        let mut builder = KernelBuilder::new(builder_settings());
+        TileTensor::expand(&weights, &mut builder);
+        let scope = &builder.scope;
+        assert!(streaming_buffer_positions(scope.ctx(), scope.state().entry_func).is_empty());
     }
 }

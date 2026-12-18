@@ -3,7 +3,7 @@ use crate::cuda::{mma::CudaCmmaCompiler, packed_ops::PackOpsPass};
 #[cfg(feature = "hip")]
 use crate::hip::{arch::AmdWmma, mma::HipCmmaCompiler};
 #[cfg(feature = "cuda")]
-use crate::shared::signature::DeclareComplexHelpersOp;
+use crate::shared::signature::{DeclareComplexHelpersOp, DeclareStreamingLoadHelpersOp};
 use crate::{
     error::EmissionErrors,
     shared::{
@@ -325,6 +325,9 @@ where
 
         passes.run(module_op, &mut ctx, &mut analyses)?;
 
+        #[cfg(feature = "cuda")]
+        insert_cuda_streaming_load_helpers::<T>(&mut ctx, module_op, entry_func);
+
         #[cfg(feature = "metal")]
         if T::target() == Target::Metal {
             crate::metal::builtin::append_msl_builtins(&mut ctx, entry_func);
@@ -409,6 +412,34 @@ fn insert_cuda_complex_helpers<T: CppTarget>(
         return;
     }
     DeclareComplexHelpersOp::new(ctx)
+        .get_operation()
+        .insert_before(ctx, entry_func.get_operation());
+}
+
+#[cfg(feature = "cuda")]
+fn insert_cuda_streaming_load_helpers<T: CppTarget>(
+    ctx: &mut Context,
+    module_op: pliron::context::Ptr<pliron::operation::Operation>,
+    entry_func: FuncOp,
+) {
+    use cubecl_core::ir::{dialect::memory::LoadOp, rewrite::visit_all_ops_of_type};
+
+    if T::target() != Target::Cuda {
+        return;
+    }
+    let mut has_streaming_load = false;
+    visit_all_ops_of_type::<LoadOp, _>(
+        ctx,
+        &mut has_streaming_load,
+        module_op,
+        |ctx, found, op| {
+            *found |= crate::cuda::unary::streaming_load_bytes(ctx, &op).is_some();
+        },
+    );
+    if !has_streaming_load {
+        return;
+    }
+    DeclareStreamingLoadHelpersOp::new(ctx)
         .get_operation()
         .insert_before(ctx, entry_func.get_operation());
 }

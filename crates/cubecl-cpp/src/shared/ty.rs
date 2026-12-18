@@ -329,15 +329,35 @@ pub fn ptr_constness(ctx: &Context, addr_space: AddressSpace) -> &'static str {
     }
 }
 
-fn find_global_constness(ctx: &Context, idx: usize) -> bool {
+fn find_global_arg(ctx: &Context, idx: usize) -> (pliron::builtin::ops::FuncOp, usize) {
     let func = ctx.aux_ty::<GlobalState>().entry_func;
     let num_args = func.get_entry_block(ctx).deref(ctx).get_num_arguments();
     let arg_pos = (0..num_args)
         .filter_map(|i| Some((i, func.get_arg_attr(ctx, i, &ATTR_BUFFER_BINDING)?)))
         .find(|(_, binding): &(_, Ref<'_, BufferBindingAttr>)| binding.buffer_pos == idx)
-        .expect("Should exist");
-    let io = func.get_arg_attr::<BufferIOAttr>(ctx, arg_pos.0, &ATTR_BUFFER_IO);
-    !io.expect("Should have IO attribute").is_writable()
+        .expect("Global buffer binding should exist");
+    (func, arg_pos.0)
+}
+
+fn find_global_constness(ctx: &Context, idx: usize) -> bool {
+    let (func, arg_pos) = find_global_arg(ctx, idx);
+    let io = func.get_arg_attr::<BufferIOAttr>(ctx, arg_pos, &ATTR_BUFFER_IO);
+    !io.expect("Global buffer binding should have IO attribute")
+        .is_writable()
+}
+
+/// Whether global binding `idx` is read-only, non-peer, and marked for streaming loads.
+#[cfg(feature = "cuda")]
+pub(crate) fn is_global_streaming_readonly(ctx: &Context, idx: usize) -> bool {
+    use cubecl_core::ir::attributes::{ATTR_PEER_BINDING, ATTR_STREAMING_BINDING};
+
+    let (func, arg_pos) = find_global_arg(ctx, idx);
+    let streaming = func.has_arg_attr(ctx, arg_pos, &ATTR_STREAMING_BINDING);
+    let peer = func.has_arg_attr(ctx, arg_pos, &ATTR_PEER_BINDING);
+    let readonly = func
+        .get_arg_attr::<BufferIOAttr>(ctx, arg_pos, &ATTR_BUFFER_IO)
+        .is_some_and(|io| !io.is_writable());
+    streaming && !peer && readonly
 }
 
 #[pliron_type(
