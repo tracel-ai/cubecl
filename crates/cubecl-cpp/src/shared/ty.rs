@@ -235,7 +235,10 @@ pub trait TypedExtCPP: Typed {
     }
 
     fn can_pack(&self, ctx: &Context) -> bool {
-        if !self.is_vector(ctx) && !self.is_float4x2(ctx) {
+        let even_vector = self.is_vector(ctx)
+            && self.vector_size(ctx) >= 2
+            && self.vector_size(ctx).is_multiple_of(2);
+        if !even_vector && !self.is_float4x2(ctx) {
             return false;
         }
         let scalar = self.scalar_ty(ctx);
