@@ -1,12 +1,16 @@
 //! The contraction nest's entry point: routes to the 2-D or the N-D nest.
 
+use cubecl::ir::types::Fp8Format;
 use cubecl::prelude::*;
 
 use super::direct;
 use super::gather;
 use super::shape::ContractShape;
+use crate::algebra::monoid::Monoid;
 use crate::algebra::semiring::Semiring;
 use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::Boundary;
+use crate::operand::packing::{Field, Packing};
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
 use crate::space::base::Space;
 use crate::space::dimension::Dimension;
@@ -89,6 +93,27 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     } else {
         direct::contract::<E, EL, ER>(acc, lhs, rhs, space, contracted_per_step, config, semiring);
     }
+}
+
+/// Whether a packed `rhs` lined along the contraction can be read as raw `u32` words and decoded
+/// in registers: requires `lined_along_k`, `Packing::Packed`, and — when `rhs_overhangs` is true —
+/// only sum-identity boundaries and a field whose zero bits decode to `0.0`.
+pub(crate) fn can_read_raw_packed_rhs(
+    lined_along_k: bool,
+    rhs_packing: Packing,
+    rhs_overhangs: bool,
+    rhs_boundaries: &[Option<Boundary>],
+) -> bool {
+    let Packing::Packed { field } = rhs_packing else {
+        return false;
+    };
+    let zero_bits_are_zero = field != Field::Fp8(Fp8Format::UE8M0);
+    let zero_fill_ok = !rhs_overhangs
+        || (zero_bits_are_zero
+            && !rhs_boundaries
+                .iter()
+                .any(|b| matches!(b, Some(Boundary::Identity(m)) if *m != Monoid::Sum)));
+    lined_along_k && zero_fill_ok
 }
 
 /// Values one column's run of `rhs_load` carries: the product of every contracted dimension the

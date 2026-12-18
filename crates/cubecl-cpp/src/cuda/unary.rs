@@ -324,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn non_streaming_and_writable_buffers_emit_no_ldcs_helpers() {
+    fn non_streaming_buffer_emits_no_ldcs_helpers() {
         use cubecl_core::ir::{ElemType, UIntKind};
 
         let plain = compile_def(build_streaming_load_kernel(
@@ -335,6 +335,11 @@ mod tests {
         ));
         assert!(!plain.contains("cubecl_ldcs"), "{plain}");
         assert!(!plain.contains("ld.global.cs"), "{plain}");
+    }
+
+    #[test]
+    fn writable_streaming_buffer_emits_no_ldcs_helpers() {
+        use cubecl_core::ir::{ElemType, UIntKind};
 
         let writable = compile_def(build_streaming_load_kernel(
             ElemType::UInt(UIntKind::U32),

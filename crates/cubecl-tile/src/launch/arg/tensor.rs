@@ -1148,18 +1148,28 @@ fn register_tensor(
     let inplace = if share_readonly {
         launcher.register_shared_readonly_tensor(tensor, element, width)
     } else {
-        let inplace = match &tensor {
-            TensorArg::Handle { .. } => None,
-            TensorArg::Alias { input_pos, .. } => Some(*input_pos),
-        };
-        launcher.register_tensor(tensor, element.size() * width);
-        inplace
+        register_unshared_tensor(tensor, element, width, launcher)
     };
     <usize as LaunchArg>::register(rank, launcher);
     ValuesCompilationArg::Tensor {
         buffer: BufferCompilationArg { inplace },
         width,
     }
+}
+
+/// Register `tensor` without read-only deduplication, returning its aliased input position if any.
+fn register_unshared_tensor(
+    tensor: TensorArg,
+    element: ElemType,
+    width: usize,
+    launcher: &mut KernelLauncher,
+) -> Option<usize> {
+    let inplace = match &tensor {
+        TensorArg::Handle { .. } => None,
+        TensorArg::Alias { input_pos, .. } => Some(*input_pos),
+    };
+    launcher.register_tensor(tensor, element.size() * width);
+    inplace
 }
 
 /// Register `map`, serving `element`, and the `layout` landing a position in it.

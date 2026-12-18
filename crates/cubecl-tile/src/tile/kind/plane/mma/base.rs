@@ -909,10 +909,27 @@ fn rhs_pairs_from<T: Numeric>(
     let num_regs = def.vectors_per_lane(MatrixIdent::B);
     let pair_fits = comptime!(2 * num_regs <= 4);
     let trans_8 = transposing_ldmatrix_b8_serves::<T>(src, (k, n), layout);
+    let pair_edges = comptime!(match (along, layout) {
+        (PairAxis::Rows, MatrixLayout::ColMajor) | (PairAxis::Cols, MatrixLayout::RowMajor) => {
+            (k, 2 * n)
+        }
+        _ => (2 * k, n),
+    });
+    let covers_pair = comptime!(
+        covered_edges(&src.placement().space, MatrixIdent::B, pair_edges) == pair_edges
+            && src
+                .placement()
+                .space
+                .dimensions()
+                .map(|dimension| src.placement().space.extent(dimension))
+                .product::<usize>()
+                >= pair_edges.0 * pair_edges.1
+    );
     comptime!(
-        engine_16 == CopyEngine::LoadMatrix
-            || (plain_8 && pair_fits)
-            || (trans_8 && along == PairAxis::Cols)
+        covers_pair
+            && (engine_16 == CopyEngine::LoadMatrix
+                || (plain_8 && pair_fits)
+                || (trans_8 && along == PairAxis::Cols))
     )
 }
 
@@ -1980,8 +1997,7 @@ mod tests {
             }
             None => {
                 let pairs = first.pairs_from::<E>(&stage, PairAxis::Rows);
-                let expect_pair = comptime!(ident == MatrixIdent::B && expect_ldmatrix);
-                comptime!(assert_eq!(pairs, expect_pair));
+                comptime!(assert!(!pairs));
                 first.load_window::<E>(&stage, DeepLoad::Steps);
             }
         }

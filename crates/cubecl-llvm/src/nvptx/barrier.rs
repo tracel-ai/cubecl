@@ -322,11 +322,11 @@ fn is_streaming_copy_async(ctx: &Context, info: &OperandsInfo, source: Value) ->
     let ptx_supported = ctx
         .try_aux_ty::<Option<PtxVersion>>()
         .and_then(|version| *version)
-        .is_none_or(|version| version.number() >= 74);
-    ptx_supported
-        && info
-            .lookup_most_recent_type(source)
-            .is_some_and(|ty| is_streaming_load(ctx, ty))
+        .is_some_and(|version| version.number() >= 74);
+    let ty = info
+        .lookup_most_recent_type(source)
+        .unwrap_or_else(|| source.get_type(ctx));
+    ptx_supported && is_streaming_load(ctx, ty)
 }
 
 fn emit_plain_copy_async(
@@ -378,19 +378,45 @@ fn emit_streaming_copy_async(
     let dst = asm.input(dst_addr);
     let src = asm.input(src_addr);
     let template = if op.checked(ctx).0 {
-        let len = u32_operand(ctx, rw, op.source_length(ctx));
-        let len = asm.input(len);
-        let policy = asm.input(policy);
-        format!(
-            "cp.async.{cache}.shared::cta.global.L2::cache_hint [{dst}], [{src}], {bytes}, {len}, {policy};"
-        )
+        streaming_copy_async_checked_template(op, ctx, rw, &mut asm, dst, src, policy, cache, bytes)
     } else {
-        let policy = asm.input(policy);
-        format!(
-            "cp.async.{cache}.shared::cta.global.L2::cache_hint [{dst}], [{src}], {bytes}, {policy};"
-        )
+        streaming_copy_async_unchecked_template(&mut asm, dst, src, policy, cache, bytes)
     };
     asm.emit(ctx, rw, &template);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn streaming_copy_async_checked_template(
+    op: &CopyAsyncOp,
+    ctx: &mut Context,
+    rw: &mut DialectConversionRewriter,
+    asm: &mut InlineAsm,
+    dst: String,
+    src: String,
+    policy: Value,
+    cache: &str,
+    bytes: usize,
+) -> String {
+    let len = u32_operand(ctx, rw, op.source_length(ctx));
+    let len = asm.input(len);
+    let policy = asm.input(policy);
+    format!(
+        "cp.async.{cache}.shared::cta.global.L2::cache_hint [{dst}], [{src}], {bytes}, {len}, {policy};"
+    )
+}
+
+fn streaming_copy_async_unchecked_template(
+    asm: &mut InlineAsm,
+    dst: String,
+    src: String,
+    policy: Value,
+    cache: &str,
+    bytes: usize,
+) -> String {
+    let policy = asm.input(policy);
+    format!(
+        "cp.async.{cache}.shared::cta.global.L2::cache_hint [{dst}], [{src}], {bytes}, {policy};"
+    )
 }
 
 /// Completes the unit's earlier [`copy_async`] copies on the barrier. A cube barrier's phase

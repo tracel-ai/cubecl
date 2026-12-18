@@ -518,6 +518,7 @@ impl Tile {
     ///
     /// # Assumptions
     ///
+    /// - `writers >= 1`.
     /// - When `reused` is `false`, this accumulator is opened at most once per cube and no shared
     ///   memory was allocated and freed earlier in the same cube.
     ///
@@ -526,6 +527,10 @@ impl Tile {
     /// - When `reused` is `true`, synchronizes the cube before declaring the slot buffer so prior
     ///   iterations and freed shared allocations finish before reuse.
     /// - When `reused` is `false`, issues no entry cube barrier.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, when `writers == 0` or when `self` has a dynamic extent.
     pub fn smem_slots_accumulation_reused<A: Numeric>(
         &self,
         #[comptime] writers: usize,

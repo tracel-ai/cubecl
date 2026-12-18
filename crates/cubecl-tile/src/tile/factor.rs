@@ -712,8 +712,7 @@ impl FactorExpand {
         // `count` consecutive block scales without crossing a 32-bit word boundary.
         let contiguous_in_word = scale_load.as_stated().step_along(scale_dim) == 1
             && load_extent >= count
-            && load_extent.is_multiple_of(count)
-            && values.extent(scale_dim).is_multiple_of(count);
+            && load_extent.is_multiple_of(count);
         contiguous_in_word.then_some(field)
     }
 
@@ -811,6 +810,28 @@ fn word_residue_axis(
         }
     }
     Ok(None)
+}
+
+/// The [`Guard`] for a tile read: checked when the tile overhangs its backing buffer, proved
+/// otherwise.
+pub(crate) fn guard_for_overhang(overhangs: bool) -> Guard {
+    if overhangs {
+        Guard::Checked
+    } else {
+        Guard::Proved
+    }
+}
+
+/// Decode two adjacent `e4m3` scales starting at `own0` from one packed `u32` `word` into `f16x2`.
+#[cube]
+pub(crate) fn decode_e4m3_pair_from_word(
+    inner: &Tile,
+    own0: &Coords<u32>,
+    word: u32,
+) -> Vector<f16, Const<2>> {
+    let shift = inner.position_in_word(own0).times(8u32);
+    let pair_u16 = u16::cast_from(word >> shift);
+    Vector::<f16, Const<2>>::cast_from(Vector::<e4m3, Const<2>>::reinterpret(pair_u16))
 }
 
 #[cube]
@@ -1119,11 +1140,7 @@ impl FactorReader {
         let (row, col) = pos;
         let inner = self.per_line.innermost_scale();
         let overhangs = inner.overhangs();
-        let scale_guard = comptime!(if overhangs {
-            Guard::Checked
-        } else {
-            Guard::Proved
-        });
+        let scale_guard = comptime!(guard_for_overhang(overhangs));
         let col0 = col.times(comptime!(self.vector_size as u32));
         let coords0 = TileMatrix::value_coords(
             row,
@@ -1151,10 +1168,7 @@ impl FactorReader {
     /// Convert two adjacent `e4m3` scales from one `u32` word in a single packed conversion and
     /// multiply by `once`.
     fn decode_e4m3_pair_scales(&self, inner: &Tile, own0: &Coords<u32>, word: u32) -> Array<f32> {
-        let shift = inner.position_in_word(own0).times(8u32);
-        let pair_u16 = u16::cast_from(word >> shift);
-        let pair_f16 =
-            Vector::<f16, Const<2>>::cast_from(Vector::<e4m3, Const<2>>::reinterpret(pair_u16));
+        let pair_f16 = decode_e4m3_pair_from_word(inner, own0, word);
         let scaled =
             Vector::<f32, Const<2>>::cast_from(pair_f16) * Vector::<f32, Const<2>>::new(self.once);
         let mut out = Array::<f32>::new(2usize);
@@ -1214,11 +1228,7 @@ impl FactorReader {
     /// The scale covering the line at `coords` (`per_line` at the line times `once`).
     fn scale_at(&self, coords: &Coords<u32>) -> f32 {
         let overhangs = self.per_line.overhangs();
-        let guard = comptime!(if overhangs {
-            Guard::Checked
-        } else {
-            Guard::Proved
-        });
+        let guard = comptime!(guard_for_overhang(overhangs));
         let scale = self
             .per_line
             .at_coords(coords, comptime!(self.values.clone()), guard);

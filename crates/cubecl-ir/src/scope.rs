@@ -1126,28 +1126,6 @@ impl Scope {
         })
     }
 
-    fn set_last_arg_attr(&self, key: &Identifier) {
-        let entry_func = self.state().entry_func;
-        let ctx = self.ctx_mut();
-        let id = entry_func
-            .get_entry_block(ctx)
-            .deref(ctx)
-            .get_num_arguments()
-            - 1;
-        entry_func.set_arg_attr_unit(ctx, id, key);
-    }
-
-    fn pointer_global_binding(&self, ptr: Value) -> Option<usize> {
-        let ctx = self.ctx();
-        match ptr.get_type(ctx).deref(ctx).downcast_ref::<PointerType>() {
-            Some(PointerType {
-                address_space: AddressSpace::Global(binding),
-                ..
-            }) => Some(*binding),
-            _ => None,
-        }
-    }
-
     /// Obtain the index-th tensor map
     pub fn tensor_map(&self, buffer_pos: usize, ext_meta_pos: usize) -> Value {
         let entry_func = self.state().entry_func;
@@ -1256,6 +1234,30 @@ impl Drop for SizeDefinition<'_> {
     fn drop(&mut self) {
         if let Some(before) = self.before {
             self.scope.state_mut().sizemap.insert(self.size, before);
+        }
+    }
+}
+
+impl Scope {
+    fn set_last_arg_attr(&self, key: &Identifier) {
+        let entry_func = self.state().entry_func;
+        let ctx = self.ctx_mut();
+        let id = entry_func
+            .get_entry_block(ctx)
+            .deref(ctx)
+            .get_num_arguments()
+            - 1;
+        entry_func.set_arg_attr_unit(ctx, id, key);
+    }
+
+    fn pointer_global_binding(&self, ptr: Value) -> Option<usize> {
+        let ctx = self.ctx();
+        match ptr.get_type(ctx).deref(ctx).downcast_ref::<PointerType>() {
+            Some(PointerType {
+                address_space: AddressSpace::Global(binding),
+                ..
+            }) => Some(*binding),
+            _ => None,
         }
     }
 }

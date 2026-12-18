@@ -32,16 +32,16 @@ std::thread_local! {
 /// within the same launch.
 #[derive(Clone, PartialEq, Eq)]
 struct SharedReadonlyTensor {
-    memory_id: ManagedMemoryId,
-    service: ServiceId,
-    offset_start: Option<u64>,
-    offset_end: Option<u64>,
-    stream: StreamId,
-    size: u64,
-    element: ElemType,
-    width: usize,
-    shape: Shape,
-    strides: Strides,
+    pub memory_id: ManagedMemoryId,
+    pub service: ServiceId,
+    pub offset_start: Option<u64>,
+    pub offset_end: Option<u64>,
+    pub stream: StreamId,
+    pub size_bytes: u64,
+    pub element: ElemType,
+    pub width: usize,
+    pub shape: Shape,
+    pub strides: Strides,
 }
 
 impl SharedReadonlyTensor {
@@ -56,7 +56,7 @@ impl SharedReadonlyTensor {
             offset_start: binding.handle.offset_start,
             offset_end: binding.handle.offset_end,
             stream: binding.handle.stream,
-            size: binding.handle.size,
+            size_bytes: binding.handle.size,
             element,
             width,
             shape: binding.shape.clone(),
@@ -73,6 +73,9 @@ pub struct KernelLauncher {
     declared_io: Vec<BufferIOAttr>,
     /// Read-only tensor registrations eligible for deduplication within this launch, paired with
     /// their position in `resources`.
+    ///
+    /// Appended in registration order (arrival usage) and scanned linearly for an equal binding
+    /// identity (membership usage), since a launch registers at most a handful of tensors.
     shared_readonly_tensors: Vec<(SharedReadonlyTensor, usize)>,
     /// The declaration the next registered resources fall under.
     declaring: BufferIOAttr,
@@ -346,35 +349,22 @@ impl KernelLauncher {
         let handle = match tensor {
             TensorArg::Handle { handle } => handle,
             TensorArg::Alias { input_pos, .. } => {
-                self.alias_io(input_pos);
-                return Some(input_pos);
+                return Some(self.alias_readonly_tensor(input_pos));
             }
         };
         let shareable = self.declaring == BufferIOAttr::ReadOnly && handle.handle.peer.is_none();
-        if shareable {
-            let key = SharedReadonlyTensor::from_binding(&handle, element, width);
-            if let Some(pos) = self.find_shared_readonly_tensor(&key) {
-                return Some(pos);
-            }
-            let pos = self.resources.len();
+        if !shareable {
             self.register_tensor(TensorArg::Handle { handle }, elem_size);
-            self.shared_readonly_tensors.push((key, pos));
-            None
-        } else {
-            self.register_tensor(TensorArg::Handle { handle }, elem_size);
-            None
+            return None;
         }
-    }
-
-    /// The resource position of an earlier read-only registration matching `key`, still declared
-    /// read-only.
-    fn find_shared_readonly_tensor(&self, key: &SharedReadonlyTensor) -> Option<usize> {
-        self.shared_readonly_tensors
-            .iter()
-            .find(|(existing, pos)| {
-                existing == key && self.declared_io.get(*pos) == Some(&BufferIOAttr::ReadOnly)
-            })
-            .map(|&(_, pos)| pos)
+        let key = SharedReadonlyTensor::from_binding(&handle, element, width);
+        if let Some(pos) = self.find_shared_readonly_tensor(&key) {
+            return Some(pos);
+        }
+        let pos = self.resources.len();
+        self.register_tensor(TensorArg::Handle { handle }, elem_size);
+        self.shared_readonly_tensors.push((key, pos));
+        None
     }
 
     fn process_tensor(&mut self, tensor: TensorArg, elem_size: usize) -> Option<BufferBinding> {
@@ -498,6 +488,25 @@ impl KernelLauncher {
     }
 }
 
+impl KernelLauncher {
+    /// Record an aliased read-only registration against `input_pos` and return that position.
+    fn alias_readonly_tensor(&mut self, input_pos: usize) -> usize {
+        self.alias_io(input_pos);
+        input_pos
+    }
+
+    /// The resource position of an earlier read-only registration matching `key`, still declared
+    /// read-only.
+    fn find_shared_readonly_tensor(&self, key: &SharedReadonlyTensor) -> Option<usize> {
+        self.shared_readonly_tensors
+            .iter()
+            .find(|(existing, pos)| {
+                existing == key && self.declared_io.get(*pos) == Some(&BufferIOAttr::ReadOnly)
+            })
+            .map(|&(_, pos)| pos)
+    }
+}
+
 /// Whether a buffer of `size_bytes` is a [narrow binding](NarrowBindings): the device addresses
 /// narrow bindings (`device_marks`), the kernel computes its addresses in 32 bits and every byte
 /// offset into the buffer fits 32 bits.
@@ -600,6 +609,46 @@ mod tests {
         use cubecl_runtime::memory_management::{ManagedMemoryBinding, ManagedMemoryDescriptor};
 
         let u32_ty = ElemType::UInt(UIntKind::U32);
+        let desc = Arc::new(ManagedMemoryDescriptor::new());
+
+        let mut launcher = KernelLauncher::new(settings());
+        let first = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
+            l.register_shared_readonly_tensor(
+                tensor_arg_for(
+                    ManagedMemoryBinding::from_descriptor(desc.clone()),
+                    &[2, 4],
+                    &[4, 1],
+                    None,
+                ),
+                u32_ty,
+                1,
+            )
+        });
+        let second = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
+            l.register_shared_readonly_tensor(
+                tensor_arg_for(
+                    ManagedMemoryBinding::from_descriptor(desc),
+                    &[2, 4],
+                    &[4, 1],
+                    None,
+                ),
+                u32_ty,
+                1,
+            )
+        });
+
+        assert_eq!(first, None);
+        assert_eq!(second, Some(0));
+        assert_eq!(launcher.into_bindings().resources.len(), 1);
+    }
+
+    #[test]
+    fn register_shared_readonly_tensor_distinguishes_element_offset_and_handle() {
+        use alloc::sync::Arc;
+        use cubecl_ir::UIntKind;
+        use cubecl_runtime::memory_management::{ManagedMemoryBinding, ManagedMemoryDescriptor};
+
+        let u32_ty = ElemType::UInt(UIntKind::U32);
         let f32_ty = ElemType::Float(cubecl_ir::FloatKind::F32);
         let desc_a = Arc::new(ManagedMemoryDescriptor::new());
         let desc_b = Arc::new(ManagedMemoryDescriptor::new());
@@ -617,24 +666,6 @@ mod tests {
                 1,
             )
         });
-        assert_eq!(first, None);
-
-        // Identical read-only tensor reuses position 0 without pushing a resource.
-        let second = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
-            l.register_shared_readonly_tensor(
-                tensor_arg_for(
-                    ManagedMemoryBinding::from_descriptor(desc_a.clone()),
-                    &[2, 4],
-                    &[4, 1],
-                    None,
-                ),
-                u32_ty,
-                1,
-            )
-        });
-        assert_eq!(second, Some(0));
-
-        // Different element type, offset, shape, or handle must NOT alias position 0.
         let diff_elem = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
             l.register_shared_readonly_tensor(
                 tensor_arg_for(
@@ -647,12 +678,10 @@ mod tests {
                 1,
             )
         });
-        assert_eq!(diff_elem, None);
-
         let diff_offset = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
             l.register_shared_readonly_tensor(
                 tensor_arg_for(
-                    ManagedMemoryBinding::from_descriptor(desc_a.clone()),
+                    ManagedMemoryBinding::from_descriptor(desc_a),
                     &[2, 4],
                     &[4, 1],
                     Some(16),
@@ -661,8 +690,6 @@ mod tests {
                 1,
             )
         });
-        assert_eq!(diff_offset, None);
-
         let diff_handle = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
             l.register_shared_readonly_tensor(
                 tensor_arg_for(
@@ -675,13 +702,28 @@ mod tests {
                 1,
             )
         });
-        assert_eq!(diff_handle, None);
 
-        // Writable declaration must NOT alias position 0.
-        let writable = launcher.declaring_io(BufferIOAttr::ReadWrite, |l| {
+        assert_eq!(first, None);
+        assert_eq!(diff_elem, None);
+        assert_eq!(diff_offset, None);
+        assert_eq!(diff_handle, None);
+        assert_eq!(launcher.into_bindings().resources.len(), 4);
+    }
+
+    #[test]
+    fn register_shared_readonly_tensor_does_not_alias_writable_binding() {
+        use alloc::sync::Arc;
+        use cubecl_ir::UIntKind;
+        use cubecl_runtime::memory_management::{ManagedMemoryBinding, ManagedMemoryDescriptor};
+
+        let u32_ty = ElemType::UInt(UIntKind::U32);
+        let desc = Arc::new(ManagedMemoryDescriptor::new());
+
+        let mut launcher = KernelLauncher::new(settings());
+        let first = launcher.declaring_io(BufferIOAttr::ReadOnly, |l| {
             l.register_shared_readonly_tensor(
                 tensor_arg_for(
-                    ManagedMemoryBinding::from_descriptor(desc_a),
+                    ManagedMemoryBinding::from_descriptor(desc.clone()),
                     &[2, 4],
                     &[4, 1],
                     None,
@@ -690,9 +732,21 @@ mod tests {
                 1,
             )
         });
-        assert_eq!(writable, None);
+        let writable = launcher.declaring_io(BufferIOAttr::ReadWrite, |l| {
+            l.register_shared_readonly_tensor(
+                tensor_arg_for(
+                    ManagedMemoryBinding::from_descriptor(desc),
+                    &[2, 4],
+                    &[4, 1],
+                    None,
+                ),
+                u32_ty,
+                1,
+            )
+        });
 
-        let bindings = launcher.into_bindings();
-        assert_eq!(bindings.resources.len(), 5);
+        assert_eq!(first, None);
+        assert_eq!(writable, None);
+        assert_eq!(launcher.into_bindings().resources.len(), 2);
     }
 }

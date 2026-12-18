@@ -518,7 +518,16 @@ pub(crate) fn lower_cpu(
 }
 
 /// Buffer positions whose read-only non-peer global loads carry LLVM `!nontemporal` metadata.
+///
+/// The inner `Vec<usize>` is scanned linearly for membership (membership usage), since a kernel
+/// binds at most a handful of streaming buffers.
 pub(crate) struct StreamingBindings(Vec<usize>);
+
+impl StreamingBindings {
+    pub(crate) fn contains(&self, position: usize) -> bool {
+        self.0.contains(&position)
+    }
+}
 
 impl StreamingBindings {
     fn of(ctx: &Context, entry_func: FuncOp, io: &[BufferIOAttr], peers: &[usize]) -> Self {
@@ -529,10 +538,6 @@ impl StreamingBindings {
             })
             .collect();
         Self(positions)
-    }
-
-    pub(crate) fn contains(&self, position: usize) -> bool {
-        self.0.contains(&position)
     }
 }
 

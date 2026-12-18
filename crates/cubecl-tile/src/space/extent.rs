@@ -314,23 +314,6 @@ impl Shape {
         if sums_lines { width } else { 1 }
     }
 
-    /// The product of the contiguous trailing dimensions of `self` that belong to `contracted`,
-    /// or [`Extent::Dynamic`] if any of them is dynamic.
-    fn trailing_contracted_extent(&self, contracted: &[Dimension]) -> Extent {
-        let mut product: usize = 1;
-        for p in (0..self.rank()).rev() {
-            let dim = self.dimension_at(p);
-            if !contracted.contains(&dim) {
-                break;
-            }
-            match self.extent_raw(dim) {
-                Extent::Static(extent) => product *= extent,
-                Extent::Dynamic => return Extent::Dynamic,
-            }
-        }
-        Extent::Static(product)
-    }
-
     /// The `k` edge this operand contracts over against `output`.
     pub fn contracted_extent(&self, output: &Shape) -> usize {
         self.difference(output)
@@ -398,6 +381,25 @@ impl Shape {
                 .checked_mul(need)
                 .expect("the count of a box every divisor divides should fit a usize")
         })
+    }
+}
+
+impl Shape {
+    /// The product of the contiguous trailing dimensions of `self` that belong to `contracted`,
+    /// or [`Extent::Dynamic`] if any of them is dynamic.
+    fn trailing_contracted_extent(&self, contracted: &[Dimension]) -> Extent {
+        let mut product: usize = 1;
+        for p in (0..self.rank()).rev() {
+            let dim = self.dimension_at(p);
+            if !contracted.contains(&dim) {
+                break;
+            }
+            match self.extent_raw(dim) {
+                Extent::Static(extent) => product *= extent,
+                Extent::Dynamic => return Extent::Dynamic,
+            }
+        }
+        Extent::Static(product)
     }
 }
 

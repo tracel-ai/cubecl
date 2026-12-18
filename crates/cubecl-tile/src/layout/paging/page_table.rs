@@ -330,7 +330,7 @@ impl PageTable {
         position_stride: u32,
     ) -> PageTable {
         let unit = comptime!(self.list.unit as u32);
-        let page = self.cut_page(sequence, column);
+        let raw_page = self.cut_page_raw(sequence, column);
         let pin_start = column.times(comptime!(self.list.page_size as u32));
         // Wrapping: a base is only ever added to the offset of a line past its column's start.
         let start = pin_start.divided_by(unit);
@@ -339,7 +339,7 @@ impl PageTable {
         #[unroll]
         for k in 0..spans.pages() {
             let listed = if k == 0 {
-                page
+                raw_page.min_with(self.list.last_page)
             } else {
                 self.list.lookup(sequence, column.plus(comptime!(k as u32)))
             };
@@ -352,7 +352,7 @@ impl PageTable {
         }
         PageTable {
             list: self.list.clone(),
-            pin: PageEntry::new(sequence, column, page),
+            pin: PageEntry::new(sequence, column, raw_page),
             pin_start,
             bases,
             handed: self.handed.clone(),
@@ -361,24 +361,31 @@ impl PageTable {
         }
     }
 
-    /// The page `column` of sequence `sequence` lists: the handed entry where it names that cell,
-    /// else the table's [`lookup`](PageList::lookup).
-    fn cut_page(&self, sequence: u32, column: u32) -> u32 {
+    /// The raw (unclamped) page index `column` of sequence `sequence` lists: the handed entry where
+    /// it names that cell, else the table's [`raw_lookup`](PageList::raw_lookup).
+    fn cut_page_raw(&self, sequence: u32, column: u32) -> u32 {
         #[comptime]
         match &self.handed {
-            ComptimeOption::Some(handed) => self.page_from(handed, sequence, column),
-            ComptimeOption::None => self.list.lookup(sequence, column),
+            ComptimeOption::Some(handed) => self.raw_page_from(handed, sequence, column),
+            ComptimeOption::None => self.list.raw_lookup(sequence, column),
         }
     }
 
-    /// The page `column` of sequence `sequence` lists: `entry`'s (clamped to this pool) where it
+    /// The raw (unclamped) page index `column` of sequence `sequence` lists: `entry`'s where it
     /// names that cell, else the table's.
-    fn page_from(&self, entry: &PageEntry, sequence: u32, column: u32) -> u32 {
-        let mut page = entry.page().min_with(self.list.last_page);
+    fn raw_page_from(&self, entry: &PageEntry, sequence: u32, column: u32) -> u32 {
+        let mut page = entry.page();
         if sequence != entry.sequence() || column != entry.column() {
-            page = self.list.lookup(sequence, column);
+            page = self.list.raw_lookup(sequence, column);
         }
         page
+    }
+
+    /// The page `column` of sequence `sequence` lists: `entry`'s where it names that cell, else the
+    /// table's, clamped to this pool.
+    fn page_from(&self, entry: &PageEntry, sequence: u32, column: u32) -> u32 {
+        self.raw_page_from(entry, sequence, column)
+            .min_with(self.list.last_page)
     }
 
     /// This table, its window unchanged, with the origin alignment and the handed entry given.
@@ -492,16 +499,21 @@ impl PageTable {
 
 #[cube]
 impl PageList {
-    /// The page column `column` of sequence `sequence` lists, clamped to the pool.
+    /// The raw (unclamped) page index column `column` of sequence `sequence` lists.
     ///
     /// A coordinate past the table, which only a masked read asks for, reads some cell at or before
     /// its last entry, never past it.
-    fn lookup(&self, sequence: u32, column: u32) -> u32 {
+    fn raw_lookup(&self, sequence: u32, column: u32) -> u32 {
         // No branch, so a window's reads schedule around the load, and only two bounds live
         // across the walk.
         let at = entry_at(sequence, column, self.sequence_stride, self.page_stride)
             .min_with(self.last_entry);
-        self.entries[at.cast::<usize>()].min_with(self.last_page)
+        self.entries[at.cast::<usize>()]
+    }
+
+    /// The page column `column` of sequence `sequence` lists, clamped to the pool.
+    fn lookup(&self, sequence: u32, column: u32) -> u32 {
+        self.raw_lookup(sequence, column).min_with(self.last_page)
     }
 }
 

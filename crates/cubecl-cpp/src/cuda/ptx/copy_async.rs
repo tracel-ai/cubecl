@@ -47,35 +47,32 @@ fn emit_copy_async(ctx: &Context, op: &CopyAsyncOp) -> String {
     let src = op.source(ctx).name(ctx);
     let checked = op.checked(ctx).0;
     let streaming = is_streaming_copy_async(ctx, op);
-    match (checked, streaming) {
-        (false, false) => {
+    let len = checked.then(|| op.source_length(ctx).name(ctx));
+    match (len, streaming) {
+        (None, false) => {
             format!(
                 r#"asm volatile("cp.async.{cache}.shared::cta.global [%0], [%1], {copy_size}, {copy_size};" : : "r"(static_cast<uint32_t>(__cvta_generic_to_shared({dst}))), "l"({src}) : "memory");"#
             ) + "\n"
         }
-        (true, false) => {
-            let len = op.source_length(ctx).name(ctx);
+        (Some(len), false) => {
             format!(
                 r#"asm volatile("cp.async.{cache}.shared::cta.global [%0], [%1], {copy_size}, %2;" : : "r"(static_cast<uint32_t>(__cvta_generic_to_shared({dst}))), "l"({src}), "r"(static_cast<uint32_t>({len})) : "memory");"#
             ) + "\n"
         }
-        (false, true) => format!(
+        (None, true) => format!(
             "#if __CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 4)\n\
              {{ uint64_t policy; asm(\"createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\" : \"=l\"(policy)); asm volatile(\"cp.async.{cache}.shared::cta.global.L2::cache_hint [%0], [%1], {copy_size}, %2;\" : : \"r\"(static_cast<uint32_t>(__cvta_generic_to_shared({dst}))), \"l\"({src}), \"l\"(policy) : \"memory\"); }}\n\
              #else\n\
              asm volatile(\"cp.async.{cache}.shared::cta.global [%0], [%1], {copy_size}, {copy_size};\" : : \"r\"(static_cast<uint32_t>(__cvta_generic_to_shared({dst}))), \"l\"({src}) : \"memory\");\n\
              #endif\n"
         ),
-        (true, true) => {
-            let len = op.source_length(ctx).name(ctx);
-            format!(
-                "#if __CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 4)\n\
-                 {{ uint64_t policy; asm(\"createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\" : \"=l\"(policy)); asm volatile(\"cp.async.{cache}.shared::cta.global.L2::cache_hint [%0], [%1], {copy_size}, %2, %3;\" : : \"r\"(static_cast<uint32_t>(__cvta_generic_to_shared({dst}))), \"l\"({src}), \"r\"(static_cast<uint32_t>({len})), \"l\"(policy) : \"memory\"); }}\n\
-                 #else\n\
-                 asm volatile(\"cp.async.{cache}.shared::cta.global [%0], [%1], {copy_size}, %2;\" : : \"r\"(static_cast<uint32_t>(__cvta_generic_to_shared({dst}))), \"l\"({src}), \"r\"(static_cast<uint32_t>({len})) : \"memory\");\n\
-                 #endif\n"
-            )
-        }
+        (Some(len), true) => format!(
+            "#if __CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 4)\n\
+             {{ uint64_t policy; asm(\"createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\" : \"=l\"(policy)); asm volatile(\"cp.async.{cache}.shared::cta.global.L2::cache_hint [%0], [%1], {copy_size}, %2, %3;\" : : \"r\"(static_cast<uint32_t>(__cvta_generic_to_shared({dst}))), \"l\"({src}), \"r\"(static_cast<uint32_t>({len})), \"l\"(policy) : \"memory\"); }}\n\
+             #else\n\
+             asm volatile(\"cp.async.{cache}.shared::cta.global [%0], [%1], {copy_size}, %2;\" : : \"r\"(static_cast<uint32_t>(__cvta_generic_to_shared({dst}))), \"l\"({src}), \"r\"(static_cast<uint32_t>({len})) : \"memory\");\n\
+             #endif\n"
+        ),
     }
 }
 

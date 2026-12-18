@@ -4,11 +4,9 @@ use cubecl::prelude::*;
 
 use super::super::registers;
 use super::super::scale::Side;
-use super::base::rhs_step_width;
+use super::base::{can_read_raw_packed_rhs, rhs_step_width};
 use super::shape::ContractShape;
-use crate::algebra::monoid::Monoid;
 use crate::algebra::semiring::Semiring;
-use crate::operand::boundary::Boundary;
 use crate::operand::packing::Packing;
 use crate::ops::matmul::leaf::registers::RegisterBlock;
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
@@ -141,17 +139,12 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
     let rhs_placed = rhs.is_placed();
     let rhs_overhangs = rhs.overhangs();
     let rhs_boundaries = rhs.window_boundaries();
-    let zero_fill_ok = comptime!(
-        !rhs_overhangs
-            || !rhs_boundaries
-                .iter()
-                .any(|b| matches!(b, Some(Boundary::Identity(m)) if *m != Monoid::Sum))
-    );
-    let raw_packed_rhs = comptime!(
-        shape.contracted_per_step > 1
-            && matches!(rhs_packing, Packing::Packed { .. })
-            && zero_fill_ok
-    );
+    let raw_packed_rhs = comptime!(can_read_raw_packed_rhs(
+        shape.contracted_per_step > 1,
+        rhs_packing,
+        rhs_overhangs,
+        &rhs_boundaries,
+    ));
     for mat in 0..matrices {
         let lhs_mat = lhs.matrix_packed::<EL, L>(lhs_dimensions, mat);
         let lhs_scales = lhs.reader(
@@ -172,14 +165,14 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
             acc.matrix_accumulate::<E, A>(mat, shape.acc_dimensions, &shape.space, semiring.add());
 
         if raw_packed_rhs {
-            let size!(WP) = comptime!(rhs_packing.physical(rhs_load.values()));
-            let rhs_words = rhs.matrix_words::<WP>(rhs_dimensions, mat);
-            run_matrix::<E, EL, L, u32, V, A, WP>(
+            run_matrix_raw_packed_rhs::<E, EL, L, V, A>(
                 &mut acc_view,
                 &lhs_mat,
                 &lhs_scales,
-                &rhs_words,
+                &rhs,
                 &rhs_scales,
+                rhs_dimensions,
+                mat,
                 &shape,
                 columns,
                 component_fanout,
@@ -187,25 +180,105 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
                 semiring,
                 rhs_packing,
                 rhs_placed,
+                comptime!(rhs_load.values()),
             );
         } else {
-            let rhs_mat = rhs.matrix_packed::<ER, RL>(rhs_dimensions, mat);
-            run_matrix::<E, EL, L, ER, V, A, RL>(
+            run_matrix_plain_rhs::<E, EL, L, ER, V, A, RL>(
                 &mut acc_view,
                 &lhs_mat,
                 &lhs_scales,
-                &rhs_mat,
+                &rhs,
                 &rhs_scales,
+                rhs_dimensions,
+                mat,
                 &shape,
                 columns,
                 component_fanout,
                 config,
                 semiring,
-                comptime!(Packing::Plain),
-                false,
             );
         }
     }
+}
+
+/// Run [`run_matrix`] reading packed `rhs` values as raw `u32` words to decode in registers.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn run_matrix_raw_packed_rhs<E: Numeric, EL: Numeric, L: Size, V: Size, A: Size>(
+    acc_view: &mut AccumulateView<'_, E, A>,
+    lhs_mat: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &Tile,
+    rhs_scales: &FactorReader,
+    #[comptime] rhs_dimensions: crate::space::matrix::MatrixDimensions,
+    mat: usize,
+    #[comptime] shape: &ContractShape,
+    #[comptime] columns: usize,
+    #[comptime] component_fanout: bool,
+    #[comptime] config: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
+    #[comptime] rhs_load_values: usize,
+) {
+    let size!(WP) = comptime!(rhs_packing.physical(rhs_load_values));
+    let rhs_words = rhs.matrix_words::<WP>(rhs_dimensions, mat);
+    run_matrix::<E, EL, L, u32, V, A, WP>(
+        acc_view,
+        lhs_mat,
+        lhs_scales,
+        &rhs_words,
+        rhs_scales,
+        shape,
+        columns,
+        component_fanout,
+        config,
+        semiring,
+        rhs_packing,
+        rhs_placed,
+    );
+}
+
+/// Run [`run_matrix`] reading `rhs` as decoded `ER` vectors.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn run_matrix_plain_rhs<
+    E: Numeric,
+    EL: Numeric,
+    L: Size,
+    ER: Numeric,
+    V: Size,
+    A: Size,
+    RL: Size,
+>(
+    acc_view: &mut AccumulateView<'_, E, A>,
+    lhs_mat: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &Tile,
+    rhs_scales: &FactorReader,
+    #[comptime] rhs_dimensions: crate::space::matrix::MatrixDimensions,
+    mat: usize,
+    #[comptime] shape: &ContractShape,
+    #[comptime] columns: usize,
+    #[comptime] component_fanout: bool,
+    #[comptime] config: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+) {
+    let rhs_mat = rhs.matrix_packed::<ER, RL>(rhs_dimensions, mat);
+    run_matrix::<E, EL, L, ER, V, A, RL>(
+        acc_view,
+        lhs_mat,
+        lhs_scales,
+        &rhs_mat,
+        rhs_scales,
+        shape,
+        columns,
+        component_fanout,
+        config,
+        semiring,
+        comptime!(Packing::Plain),
+        false,
+    );
 }
 
 /// Run the split in-bounds / edge contraction for one batch matrix into `acc_view`.

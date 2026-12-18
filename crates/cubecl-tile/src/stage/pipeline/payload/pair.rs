@@ -260,15 +260,61 @@ impl Payload<OperandPair> for OperandPair {
         let refill_rhs = comptime!(refills[1] == only);
         let shared = share_page_table(&src.lhs, &src.rhs);
         if comptime!(refill_lhs && refill_rhs && shared) {
-            let lhs = src.lhs.at(region);
-            let entry = lhs.pinned_page_entry();
-            meeting.fill(&mut self.lhs, &lhs);
-            meeting.fill(&mut self.rhs, &src.rhs.with_page_entry(&entry).at(region));
+            bring_shared_page_pair(
+                &mut self.lhs,
+                &mut self.rhs,
+                &src.lhs,
+                &src.rhs,
+                meeting,
+                region,
+            );
         } else {
-            bring_if_refilled(&mut self.lhs, &src.lhs, meeting, region, refill_lhs);
-            bring_if_refilled(&mut self.rhs, &src.rhs, meeting, region, refill_rhs);
+            bring_separate_pair(
+                &mut self.lhs,
+                &mut self.rhs,
+                &src.lhs,
+                &src.rhs,
+                meeting,
+                region,
+                refill_lhs,
+                refill_rhs,
+            );
         }
     }
+}
+
+/// Fill both operands of a pair sharing one global page table, reusing `lhs`'s pinned entry on
+/// `rhs`.
+#[cube]
+fn bring_shared_page_pair(
+    dst_lhs: &mut Tile,
+    dst_rhs: &mut Tile,
+    src_lhs: &Tile,
+    src_rhs: &Tile,
+    meeting: &Meeting,
+    region: &Region,
+) {
+    let lhs = src_lhs.at(region);
+    let entry = lhs.pinned_page_entry();
+    meeting.fill(dst_lhs, &lhs);
+    meeting.fill(dst_rhs, &src_rhs.with_page_entry(&entry).at(region));
+}
+
+/// Fill each operand of a pair independently according to its refill flag.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn bring_separate_pair(
+    dst_lhs: &mut Tile,
+    dst_rhs: &mut Tile,
+    src_lhs: &Tile,
+    src_rhs: &Tile,
+    meeting: &Meeting,
+    region: &Region,
+    #[comptime] refill_lhs: bool,
+    #[comptime] refill_rhs: bool,
+) {
+    bring_if_refilled(dst_lhs, src_lhs, meeting, region, refill_lhs);
+    bring_if_refilled(dst_rhs, src_rhs, meeting, region, refill_rhs);
 }
 
 #[cfg(test)]

@@ -1531,20 +1531,7 @@ impl PlanePartition {
             _ => None,
         });
         let paired = match along {
-            Some(dimension) => {
-                let (pair, pairs) = self.pair_grid(dimension);
-                let pair_level = comptime!(fragment_level(&src.placement().space, pair, pairs));
-                let first = src.at(&Region::cell(
-                    comptime!(src.placement().depth),
-                    &src.placement().space,
-                    &pair_level,
-                    edges,
-                    0usize,
-                    0usize,
-                ));
-                let ok = frags.index(0usize).pairs_from::<T>(&first, dimension);
-                comptime!(ok.then_some((dimension, pairs, pair_level)))
-            }
+            Some(dimension) => self.probe_mma_pair_from::<T>(frags, src, edges, dimension),
             None => comptime!(None),
         };
         match comptime!(paired) {
@@ -1553,6 +1540,29 @@ impl PlanePartition {
             }
             None => self.fill_mma_each_from::<T>(frags, src, load, level, edges),
         }
+    }
+
+    /// Probe whether `src` supports paired `ldmatrix` loading along `dimension`, returning the
+    /// pair grid and level when supported.
+    fn probe_mma_pair_from<T: Numeric>(
+        &self,
+        frags: &Sequence<MmaData>,
+        src: &Tile,
+        #[comptime] edges: MatrixDimensions,
+        #[comptime] dimension: PairAxis,
+    ) -> comptime_type!(Option<(PairAxis, (usize, usize), Level)>) {
+        let (pair, pairs) = self.pair_grid(dimension);
+        let pair_level = comptime!(fragment_level(&src.placement().space, pair, pairs));
+        let first = src.at(&Region::cell(
+            comptime!(src.placement().depth),
+            &src.placement().space,
+            &pair_level,
+            edges,
+            0usize,
+            0usize,
+        ));
+        let ok = frags.index(0usize).pairs_from::<T>(&first, dimension);
+        comptime!(ok.then_some((dimension, pairs, pair_level)))
     }
 
     /// [`fill_from`](Self::fill_from) over a manual-mma grid, one tile at a time.

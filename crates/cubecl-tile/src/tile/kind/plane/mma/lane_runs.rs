@@ -30,10 +30,10 @@
 //! holding whatever those units read: the rows a store drops, and that a fused consumer of the
 //! accumulator masks as it masks any cell past the product's edge.
 
+use crate::tile::factor::{decode_e4m3_pair_from_word, guard_for_overhang};
 use crate::tile::kind::memory::base::Guard;
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MatrixShape, MmaDefinition},
-    e4m3,
     ir::{ElemType, FloatKind, TargetProperties, types::Fp8Format},
     prelude::*,
 };
@@ -786,11 +786,7 @@ fn load_e2m1_run<T: Numeric, N: Size>(
     ));
     let size!(WP) = comptime!(values / E2M1_PER_WORD);
     let val_overhangs = src.overhangs();
-    let val_guard = comptime!(if val_overhangs {
-        Guard::Checked
-    } else {
-        Guard::Proved
-    });
+    let val_guard = comptime!(guard_for_overhang(val_overhangs));
     let words = src.nd_words::<WP>(val_guard);
     // Under its block's scale alone: the sum takes every coarser level, and the lift a narrow
     // decode leaves.
@@ -879,11 +875,7 @@ fn load_e2m1_run_e4m3_f16<T: Numeric, N: Size, WP: Size>(
 ) {
     let inner = factor.innermost_scale();
     let scale_overhangs = inner.overhangs();
-    let scale_guard = comptime!(if scale_overhangs {
-        Guard::Checked
-    } else {
-        Guard::Proved
-    });
+    let scale_guard = comptime!(guard_for_overhang(scale_overhangs));
     let lift = decoder.decode_lift();
     #[unroll]
     for held_row in 0..run.rows_per_unit() {
@@ -936,9 +928,7 @@ fn read_e4m3_scale_pair_f16(
     let own0 = inner.scale_coords(&coords0, &space);
     let word = inner.scale_word_at(&own0, scale_guard);
     let scales = if native_e4m3 {
-        let shift = inner.position_in_word(&own0) * 8u32;
-        let pair_u16 = u16::cast_from(word >> shift);
-        Vector::<f16, Const<2>>::cast_from(Vector::<e4m3, Const<2>>::reinterpret(pair_u16))
+        decode_e4m3_pair_from_word(inner, &own0, word)
     } else {
         decode_word_pair_f16(inner, word, at, first, space, dimensions, scale_read)
     };
@@ -999,11 +989,7 @@ fn load_e2m1_run_general<T: Numeric, N: Size, WP: Size>(
     #[comptime] single_word_scales: bool,
 ) {
     let scale_overhangs = factor.overhangs();
-    let scale_guard = comptime!(if scale_overhangs {
-        Guard::Checked
-    } else {
-        Guard::Proved
-    });
+    let scale_guard = comptime!(guard_for_overhang(scale_overhangs));
     #[unroll]
     for held_row in 0..run.rows_per_unit() {
         let at = LaneRun::window_row(run, held_row);

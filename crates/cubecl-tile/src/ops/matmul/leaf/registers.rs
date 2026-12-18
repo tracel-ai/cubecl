@@ -103,26 +103,23 @@ pub fn contract<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size
             rhs_placed,
         );
     } else {
-        #[unroll(unroll)]
-        for line in 0..lines {
-            line_update::<E, EL, L, ER, V, RL>(
-                lhs,
-                lhs_scales,
-                rhs,
-                rhs_scales,
-                c,
-                &mut b,
-                line,
-                lw,
-                fixed,
-                along_k,
-                columns,
-                block,
-                semiring,
-                rhs_packing,
-                rhs_placed,
-            );
-        }
+        contract_lines::<E, EL, L, ER, V, RL>(
+            lhs,
+            lhs_scales,
+            rhs,
+            rhs_scales,
+            c,
+            &mut b,
+            lines,
+            lw,
+            fixed,
+            along_k,
+            columns,
+            block,
+            semiring,
+            rhs_packing,
+            rhs_placed,
+        );
     }
 
     // A partial last line, unrolled at comptime.
@@ -414,21 +411,78 @@ fn step_blocks(
     #[comptime] rhs_packing: Packing,
 ) -> comptime_type!(usize) {
     let raw_scale_read = rhs_scales.scale_read();
-    comptime!({
-        let block_len = raw_scale_read.min(contracted_per_step);
-        let word_aligned = match rhs_packing {
-            Packing::Packed { field } => {
-                block_len.is_multiple_of(field.per_word())
-                    || field.per_word().is_multiple_of(block_len)
-            }
-            Packing::Plain | Packing::Words { .. } => true,
-        };
-        if block_len > 0 && contracted_per_step.is_multiple_of(block_len) && word_aligned {
-            contracted_per_step / block_len
-        } else {
-            1
+    comptime!(resolve_step_blocks(
+        raw_scale_read,
+        contracted_per_step,
+        rhs_packing
+    ))
+}
+
+/// Resolve [`step_blocks`] at expansion: `1` when one scale covers the step, else assert that the
+/// scale block is positive, divides `contracted_per_step`, and aligns with any packed word width.
+fn resolve_step_blocks(
+    raw_scale_read: usize,
+    contracted_per_step: usize,
+    rhs_packing: Packing,
+) -> usize {
+    if raw_scale_read >= contracted_per_step {
+        return 1;
+    }
+    let word_aligned = match rhs_packing {
+        Packing::Packed { field } => {
+            raw_scale_read.is_multiple_of(field.per_word())
+                || field.per_word().is_multiple_of(raw_scale_read)
         }
-    })
+        Packing::Plain | Packing::Words { .. } => true,
+    };
+    assert!(
+        raw_scale_read > 0 && contracted_per_step.is_multiple_of(raw_scale_read) && word_aligned,
+        "mm: rhs scale block ({raw_scale_read}) must be positive, divide the step \
+         ({contracted_per_step}), and align with the packed word width"
+    );
+    contracted_per_step / raw_scale_read
+}
+
+/// Contract `lines` full lines of `lhs` and `rhs` into `c` sequentially.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn contract_lines<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
+    lhs: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    c: &mut Array<Vector<E, V>>,
+    b: &mut Array<Vector<E, V>>,
+    #[comptime] lines: usize,
+    #[comptime] lw: usize,
+    #[comptime] fixed: bool,
+    #[comptime] along_k: bool,
+    #[comptime] columns: usize,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
+) {
+    #[unroll(block.unroll)]
+    for line in 0..lines {
+        line_update::<E, EL, L, ER, V, RL>(
+            lhs,
+            lhs_scales,
+            rhs,
+            rhs_scales,
+            c,
+            b,
+            line,
+            lw,
+            fixed,
+            along_k,
+            columns,
+            block,
+            semiring,
+            rhs_packing,
+            rhs_placed,
+        );
+    }
 }
 
 /// [`rank1_update`] of an rhs lined along the contraction. Issues rhs loads (as raw `u32` words
@@ -654,14 +708,26 @@ fn read_rhs_scales(
         if blocks_per_step == 1 {
             vals[n] = rhs_scales.scale_at_pos((n as u32, k_line));
         } else {
-            let block_scales = rhs_scales.scales_at_pos((n as u32, k_line), blocks_per_step);
-            #[unroll]
-            for b in 0..blocks_per_step {
-                vals[n * comptime!(blocks_per_step) + b] = block_scales[b];
-            }
+            store_multi_rhs_scales(&mut vals, rhs_scales, n, k_line, blocks_per_step);
         }
     }
     vals
+}
+
+/// Read `blocks_per_step` rhs scales for column `n` at `k_line` into `vals`.
+#[cube]
+fn store_multi_rhs_scales(
+    vals: &mut Array<f32>,
+    rhs_scales: &FactorReader,
+    n: usize,
+    k_line: u32,
+    #[comptime] blocks_per_step: usize,
+) {
+    let block_scales = rhs_scales.scales_at_pos((n as u32, k_line), blocks_per_step);
+    #[unroll]
+    for b in 0..blocks_per_step {
+        vals[n * comptime!(blocks_per_step) + b] = block_scales[b];
+    }
 }
 
 /// The preloaded rhs scale at flat index `idx`, or `1.0` when `rhs_scales` is unscaled.
@@ -953,30 +1019,77 @@ fn decode_step_values<E: Numeric, ER: Numeric, RL: Size, BL: Size, V: Size>(
     #[comptime] block_len: usize,
 ) -> Vector<E, V> {
     if blocks_per_step == 1 {
-        let rhs_scale = preloaded_rhs_scale(rhs_scale_vals, rhs_scales, n);
-        let values = decoder.decode::<E, ER, RL, BL>(held, j * contracted_per_step);
-        Vector::<E, V>::cast_from(scaled_value_where::<E, BL>(
-            values, rhs_scales, rhs_scale, true,
-        ))
+        decode_single_block_step_values::<E, ER, RL, BL, V>(
+            held,
+            rhs_scale_vals,
+            rhs_scales,
+            decoder,
+            n,
+            j * contracted_per_step,
+        )
     } else {
-        let mut out = Vector::<E, V>::empty();
-        #[unroll]
-        for b in 0..blocks_per_step {
-            let rhs_scale = preloaded_rhs_scale(
-                rhs_scale_vals,
-                rhs_scales,
-                n * comptime!(blocks_per_step) + b,
-            );
-            let offset = j * contracted_per_step + b * block_len;
-            let values = decoder.decode::<E, ER, RL, BL>(held, offset);
-            let values = scaled_value_where::<E, BL>(values, rhs_scales, rhs_scale, true);
-            #[unroll]
-            for v in 0..block_len {
-                out.insert(b * block_len + v, values.extract(v));
-            }
-        }
-        out
+        decode_multi_block_step_values::<E, ER, RL, BL, V>(
+            held,
+            rhs_scale_vals,
+            rhs_scales,
+            decoder,
+            n,
+            j,
+            contracted_per_step,
+            blocks_per_step,
+            block_len,
+        )
     }
+}
+
+/// Decode and scale one column's step vector when a single scale covers the whole step.
+#[cube]
+fn decode_single_block_step_values<E: Numeric, ER: Numeric, RL: Size, BL: Size, V: Size>(
+    held: Vector<ER, RL>,
+    rhs_scale_vals: &Array<f32>,
+    rhs_scales: &FactorReader,
+    decoder: &Decoder,
+    n: usize,
+    #[comptime] offset: usize,
+) -> Vector<E, V> {
+    let rhs_scale = preloaded_rhs_scale(rhs_scale_vals, rhs_scales, n);
+    let values = decoder.decode::<E, ER, RL, BL>(held, offset);
+    Vector::<E, V>::cast_from(scaled_value_where::<E, BL>(
+        values, rhs_scales, rhs_scale, true,
+    ))
+}
+
+/// Decode and scale one column's step vector across multiple scale sub-blocks.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn decode_multi_block_step_values<E: Numeric, ER: Numeric, RL: Size, BL: Size, V: Size>(
+    held: Vector<ER, RL>,
+    rhs_scale_vals: &Array<f32>,
+    rhs_scales: &FactorReader,
+    decoder: &Decoder,
+    n: usize,
+    #[comptime] j: usize,
+    #[comptime] contracted_per_step: usize,
+    #[comptime] blocks_per_step: usize,
+    #[comptime] block_len: usize,
+) -> Vector<E, V> {
+    let mut out = Vector::<E, V>::empty();
+    #[unroll]
+    for b in 0..blocks_per_step {
+        let rhs_scale = preloaded_rhs_scale(
+            rhs_scale_vals,
+            rhs_scales,
+            n * comptime!(blocks_per_step) + b,
+        );
+        let offset = j * contracted_per_step + b * block_len;
+        let values = decoder.decode::<E, ER, RL, BL>(held, offset);
+        let values = scaled_value_where::<E, BL>(values, rhs_scales, rhs_scale, true);
+        #[unroll]
+        for v in 0..block_len {
+            out.insert(b * block_len + v, values.extract(v));
+        }
+    }
+    out
 }
 
 /// Assemble a row's full `V`-wide lhs step vector from `lhs_loads_per_step` lines starting at
@@ -991,17 +1104,28 @@ fn gather_lhs_step<E: Numeric, EA: Numeric, L: Size, V: Size>(
     if lhs_loads_per_step == 1 {
         Vector::<E, V>::cast_from(a[row_base])
     } else {
-        let mut out = Vector::<E, V>::empty();
-        #[unroll]
-        for l in 0..lhs_loads_per_step {
-            let line = a[row_base + l];
-            #[unroll]
-            for v in 0..lw {
-                out.insert(l * lw + v, E::cast_from(line.extract(v)));
-            }
-        }
-        out
+        gather_lhs_step_lines::<E, EA, L, V>(a, row_base, lhs_loads_per_step, lw)
     }
+}
+
+/// Assemble a row's full `V`-wide lhs step vector from multiple `L`-wide lines.
+#[cube]
+fn gather_lhs_step_lines<E: Numeric, EA: Numeric, L: Size, V: Size>(
+    a: &Array<Vector<EA, L>>,
+    row_base: usize,
+    #[comptime] lhs_loads_per_step: usize,
+    #[comptime] lw: usize,
+) -> Vector<E, V> {
+    let mut out = Vector::<E, V>::empty();
+    #[unroll]
+    for l in 0..lhs_loads_per_step {
+        let line = a[row_base + l];
+        #[unroll]
+        for v in 0..lw {
+            out.insert(l * lw + v, E::cast_from(line.extract(v)));
+        }
+    }
+    out
 }
 
 /// `values` under preloaded `scale` where `scaled`, as they are otherwise.

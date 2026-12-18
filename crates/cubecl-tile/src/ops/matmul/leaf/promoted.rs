@@ -4,17 +4,18 @@
 use crate::tile::kind::plane::registers::{RA, assert_whole_cells, register_line_width};
 use cubecl::prelude::*;
 
-use super::memory::rhs_step_width;
+use super::memory::{can_read_raw_packed_rhs, rhs_step_width};
 use super::registers::{self, block_cell};
 use super::scale::Side;
-use crate::algebra::monoid::Monoid;
-use crate::operand::boundary::Boundary;
+use crate::algebra::semiring::Semiring;
 use crate::operand::packing::Packing;
 use crate::ops::matmul::base::contracted_matrix;
 use crate::ops::matmul::leaf::registers::RegisterBlock;
 use crate::space::base::Space;
 use crate::space::matrix::MatrixDimensions;
 use crate::tile::base::Tile;
+use crate::tile::factor::FactorReader;
+use crate::tile::kind::memory::view::matrix::MatrixView;
 use crate::tile::kind::plane::registers::RegisterData;
 
 /// [`RegisterData::mma`]: `this += lhs · rhs` over the block.
@@ -60,11 +61,21 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
         vw,
         lined_along_k
     ));
-    comptime!(assert!(
-        contracted_per_step == 1 || contracted_per_step.is_multiple_of(lw),
-        "RegisterData::mma: a step consumes {contracted_per_step} contracted values, so the lhs must line \
+    comptime!({
+        let contracted = Space::contracted(&[&lhs.placement().space, &rhs.placement().space], out);
+        let lhs_step = lhs
+            .placement()
+            .space
+            .shape()
+            .contracted_per_step(&contracted, lw);
+        assert!(
+            contracted_per_step == 1
+                || lw == 1
+                || (lhs_step > 1 && contracted_per_step.is_multiple_of(lhs_step)),
+            "RegisterData::mma: a step consumes {contracted_per_step} contracted values, so the lhs must line \
              along the contraction at a width that divides it (it is {lw} wide)"
-    ));
+        );
+    });
     let size!(L) = lw;
 
     let operands = comptime!(Space::merge(&[
@@ -122,25 +133,22 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
     let rhs_placed = rhs.is_placed();
     let rhs_overhangs = rhs.overhangs();
     let rhs_boundaries = rhs.window_boundaries();
-    let zero_fill_ok = comptime!(
-        !rhs_overhangs
-            || !rhs_boundaries
-                .iter()
-                .any(|b| matches!(b, Some(Boundary::Identity(m)) if *m != Monoid::Sum))
-    );
-    let raw_packed_rhs =
-        comptime!(lined_along_k && matches!(rhs_packing, Packing::Packed { .. }) && zero_fill_ok);
+    let raw_packed_rhs = comptime!(can_read_raw_packed_rhs(
+        lined_along_k,
+        rhs_packing,
+        rhs_overhangs,
+        &rhs_boundaries,
+    ));
 
     let data = this.lines_mut::<T>();
     if raw_packed_rhs {
-        let size!(WP) = comptime!(rhs_packing.physical(rhs_load.values()));
-        let rhs_words = rhs.matrix_words::<WP>(rhs_dimensions, 0usize);
-        registers::contract::<T, EL, L, u32, RA, WP>(
+        contract_raw_packed_rhs::<T, EL, L>(
             &lhs_mat,
             &lhs_scales,
-            &rhs_words,
+            &rhs,
             &rhs_scales,
             data,
+            rhs_dimensions,
             lw,
             lined_along_k,
             columns,
@@ -150,15 +158,16 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
             semiring,
             rhs_packing,
             rhs_placed,
+            comptime!(rhs_load.values()),
         );
     } else {
-        let rhs_mat = rhs.matrix_packed::<ER, RL>(rhs_dimensions, 0usize);
-        registers::contract::<T, EL, L, ER, RA, RL>(
+        contract_plain_rhs::<T, EL, L, ER, RL>(
             &lhs_mat,
             &lhs_scales,
-            &rhs_mat,
+            &rhs,
             &rhs_scales,
             data,
+            rhs_dimensions,
             lw,
             lined_along_k,
             columns,
@@ -166,10 +175,87 @@ pub fn mma<T: Numeric, EL: Numeric, ER: Numeric>(
             component_fanout,
             block,
             semiring,
-            comptime!(Packing::Plain),
-            false,
         );
     }
+}
+
+/// Run [`registers::contract`] reading packed `rhs` values as raw `u32` words to decode in
+/// registers.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn contract_raw_packed_rhs<T: Numeric, EL: Numeric, L: Size>(
+    lhs_mat: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &Tile,
+    rhs_scales: &FactorReader,
+    data: &mut Array<Vector<T, RA>>,
+    #[comptime] rhs_dimensions: MatrixDimensions,
+    #[comptime] lw: usize,
+    #[comptime] lined_along_k: bool,
+    #[comptime] columns: usize,
+    #[comptime] kc: usize,
+    #[comptime] component_fanout: bool,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
+    #[comptime] rhs_load_values: usize,
+) {
+    let size!(WP) = comptime!(rhs_packing.physical(rhs_load_values));
+    let rhs_words = rhs.matrix_words::<WP>(rhs_dimensions, 0usize);
+    registers::contract::<T, EL, L, u32, RA, WP>(
+        lhs_mat,
+        lhs_scales,
+        &rhs_words,
+        rhs_scales,
+        data,
+        lw,
+        lined_along_k,
+        columns,
+        kc,
+        component_fanout,
+        block,
+        semiring,
+        rhs_packing,
+        rhs_placed,
+    );
+}
+
+/// Run [`registers::contract`] reading `rhs` as decoded `ER` vectors.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn contract_plain_rhs<T: Numeric, EL: Numeric, L: Size, ER: Numeric, RL: Size>(
+    lhs_mat: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &Tile,
+    rhs_scales: &FactorReader,
+    data: &mut Array<Vector<T, RA>>,
+    #[comptime] rhs_dimensions: MatrixDimensions,
+    #[comptime] lw: usize,
+    #[comptime] lined_along_k: bool,
+    #[comptime] columns: usize,
+    #[comptime] kc: usize,
+    #[comptime] component_fanout: bool,
+    #[comptime] block: RegisterBlock,
+    #[comptime] semiring: Semiring,
+) {
+    let rhs_mat = rhs.matrix_packed::<ER, RL>(rhs_dimensions, 0usize);
+    registers::contract::<T, EL, L, ER, RA, RL>(
+        lhs_mat,
+        lhs_scales,
+        &rhs_mat,
+        rhs_scales,
+        data,
+        lw,
+        lined_along_k,
+        columns,
+        kc,
+        component_fanout,
+        block,
+        semiring,
+        comptime!(Packing::Plain),
+        false,
+    );
 }
 
 /// [`RegisterData::mma_block`]: `this += lhs · rhs` with `lhs` a register block over the same
