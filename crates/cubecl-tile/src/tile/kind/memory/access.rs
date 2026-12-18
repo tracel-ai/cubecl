@@ -850,8 +850,8 @@ fn direct_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
 #[cube]
 fn gathered_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
     let descent = gathered_descent(this, step);
-    let cut = comptime!(shifted_cut_unless_paged(this.layout().paging.is_some()));
-    descended_to(this, step, space, descent, cut)
+    // A gathered window's origin moves by runtime amounts, so a paged one resolves its pages anew.
+    descended_to(this, step, space, descent, comptime!(WindowCut::Shifted))
 }
 
 /// This store one level down, at the tile `step` names, moved by `descent`, cut from this one as
@@ -1919,12 +1919,11 @@ pub fn within(
     let first = from.constant();
     let moved = comptime!(first != Some(0));
     let proj = comptime!(this.projection().clone());
-    comptime!(assert!(
-        proj.untiled().is_direct() && !proj.is_tiled(),
-        "Memory::within: placing a window at an element needs a direct, untiled mapping"
-    ));
     let rank = proj.physical_rank();
-    let at = proj.position(dimension);
+    let at = comptime!(placed_axis(&proj, dimension).unwrap_or_else(|| panic!(
+        "Memory::within: placing a window at an element needs one axis of the buffer to be \
+         {dimension:?} alone"
+    )));
     comptime!(assert!(
         outside_a_load(at, rank, this.store().vector_size()),
         "Memory::within: a window bounds {dimension:?} by elements, and this operand is read \
@@ -2509,15 +2508,6 @@ fn load_edge(
             space.shape().extent_raw(dimension),
         )),
     }
-}
-
-/// The cut of a gathered window, whose origin moves by runtime amounts; never a `paged` one.
-fn shifted_cut_unless_paged(paged: bool) -> WindowCut {
-    assert!(
-        !paged,
-        "Memory::at: a pool of pages is read through a direct mapping only"
-    );
-    WindowCut::Shifted
 }
 
 /// The cut of a direct window of the operand's box `operand` to the tile `level` makes of `parent`,
