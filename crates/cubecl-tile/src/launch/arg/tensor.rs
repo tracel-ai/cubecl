@@ -613,7 +613,18 @@ impl TileTensorLaunch {
     /// ([`Tile::mul`]): words of block scales where `scale` is bound as [words](TileSpec::words),
     /// scales read as numbers otherwise. `c.scales(g).scales(t)` is `((c, g), t)`, which
     /// [`Tile::factor`] takes `t` out of, and `c.scales(g.scales(t))` is `(c, (g, t))`.
+    ///
+    /// # Panics
+    ///
+    /// Where these values are a pool of pages already and `scale` spans it unpaged: the table pages
+    /// the scales stated before it.
     pub fn scales(mut self, scale: TileTensorLaunch) -> Self {
+        if let Some(&paging) = self.spec.paging() {
+            assert!(
+                !scale.lies_unpaged((paging.sequence, paging.position)),
+                "TileTensorLaunch::scales: a pool's scales are stated before its table"
+            );
+        }
         self.scales.push(scale);
         self
     }
@@ -639,12 +650,14 @@ impl TileTensorLaunch {
     /// `table[b, s / page_size]`, `page_size` the pool's extent along the position. The operand's
     /// extents along the two dimensions are the table's, checked on every read. The table is read
     /// as each window is cut, once a page it holds. A scale spanning either dimension is a pool of
-    /// its own: one stated unplaced is paged by the same table.
+    /// its own, of the values' pages, with both keys on an axis each: one stated unplaced is paged
+    /// by the same table.
     ///
     /// # Errors
     ///
     /// The [`Decline`] for a table that is not plain `u32` entries over one axis per key, or for
-    /// values, or a scale level spanning the placed dimension, whose windows an entry cannot place.
+    /// values, or a scale level spanning the placed dimension, whose windows an entry cannot place,
+    /// or a scale of a pool that another table places or whose pages are not the values'.
     ///
     /// # Panics
     ///
@@ -853,8 +866,9 @@ impl TileTensorLaunch {
         covering: bool,
     ) -> Result<Self, Decline> {
         self.spec = Arc::new(self.paged_spec(sequence, position, covering)?);
+        let pool = self.pool_extents();
         for scale in &mut self.scales {
-            scale.page_as_scale(&table, &indexing, (sequence, position), covering)?;
+            scale.page_as_scale(&table, &indexing, (sequence, position), pool, covering)?;
         }
         self.index = Some((Box::new(table), indexing));
         Ok(self)
@@ -867,16 +881,37 @@ impl TileTensorLaunch {
         table: &TileTensorLaunch,
         indexing: &Indexing,
         keys: (Dimension, Dimension),
+        pool: Option<(usize, usize)>,
         covering: bool,
     ) -> Result<(), Decline> {
-        let spans = |dimension| self.spec.dimensions().contains(&dimension);
-        if (spans(keys.0) || spans(keys.1)) && self.spec.paging().is_none() {
-            self.page_with(table, indexing, keys, covering)?;
+        if self.spans_unpaged(keys) {
+            self.page_with(table, indexing, keys, pool, covering)?;
         }
         for scale in &mut self.scales {
-            scale.page_as_scale(table, indexing, keys, covering)?;
+            scale.page_as_scale(table, indexing, keys, pool, covering)?;
         }
         Ok(())
+    }
+
+    /// Whether this operand spans either of a pool's `keys` and no table pages it.
+    fn spans_unpaged(&self, keys: (Dimension, Dimension)) -> bool {
+        let spans = |dimension| self.spec.dimensions().contains(&dimension);
+        (spans(keys.0) || spans(keys.1)) && self.spec.paging().is_none()
+    }
+
+    /// [`spans_unpaged`](Self::spans_unpaged), of this operand or a scale it is under.
+    fn lies_unpaged(&self, keys: (Dimension, Dimension)) -> bool {
+        self.spans_unpaged(keys) || self.every_scale().any(|scale| scale.spans_unpaged(keys))
+    }
+
+    /// The pages this pool holds and the positions of one, where it is a pool.
+    fn pool_extents(&self) -> Option<(usize, usize)> {
+        let paging = self.spec.paging()?;
+        let ValuesLaunch::Tensor { tensor, .. } = &self.values else {
+            return None;
+        };
+        let (sequence_axis, _) = paging.axes(self.spec.projection()).ok()?;
+        Some((tensor.shape()[sequence_axis], paging.page_position_count))
     }
 
     /// Reads this scale as a pool of pages through a binding of its own of `table`.
@@ -885,12 +920,17 @@ impl TileTensorLaunch {
         table: &TileTensorLaunch,
         indexing: &Indexing,
         (sequence, position): (Dimension, Dimension),
+        pool: Option<(usize, usize)>,
         covering: bool,
     ) -> Result<(), Decline> {
         if self.index.is_some() {
-            return Err(Decline::ScalesOfAPoolUnpaged);
+            return Err(Decline::ScaleOfAPoolPlacedElsewhere);
         }
         self.spec = Arc::new(self.paged_spec(sequence, position, covering)?);
+        // One table reads both, so an entry must name the same page of each.
+        if self.pool_extents() != pool {
+            return Err(Decline::ScalePoolOfOtherPages);
+        }
         self.index = Some((Box::new(table.table_again()), indexing.clone()));
         Ok(())
     }
@@ -1316,6 +1356,83 @@ mod tests {
             cubecl::ir::settings::ExecutionMode::Checked,
             cubecl::ir::AddressType::U32,
         )
+    }
+
+    const SEQUENCE: Dimension = Dimension(0);
+    const SLOT: Dimension = Dimension(1);
+    const FEATURE: Dimension = Dimension(2);
+
+    fn buffer(element: ElemType, dimensions: &[Dimension], shape: &[usize]) -> TileTensorLaunch {
+        let mut strides = vec![1; shape.len()];
+        for axis in (1..shape.len()).rev() {
+            strides[axis - 1] = strides[axis] * shape[axis];
+        }
+        let tensor = TensorArg::Alias {
+            input_pos: 0,
+            strides: zspace::Strides::new(&strides),
+            shape: zspace::Shape::from(shape.to_vec()),
+        };
+        TileTensorLaunch::new(tensor, element, 1, TileSpec::direct(dimensions))
+    }
+
+    fn scale_pool(pages: usize) -> TileTensorLaunch {
+        buffer(
+            ElemType::Float(FloatKind::F32),
+            &[SEQUENCE, SLOT],
+            &[pages, 8],
+        )
+    }
+
+    fn values_pool() -> TileTensorLaunch {
+        buffer(
+            ElemType::Float(FloatKind::F32),
+            &[SEQUENCE, SLOT, FEATURE],
+            &[4, 8, 2],
+        )
+    }
+
+    fn pages(pool: TileTensorLaunch) -> Result<TileTensorLaunch, Decline> {
+        let table = buffer(
+            ElemType::UInt(cubecl::ir::UIntKind::U32),
+            &[SEQUENCE, SLOT],
+            &[3, 3],
+        );
+        pool.indexed(table, Indexing::Coordinate(SEQUENCE))
+    }
+
+    /// A scale under a coarser one that spans no key is paged as one placed by hand is.
+    #[test]
+    fn an_unplaced_scale_is_paged_as_a_hand_placed_one_is() {
+        let tensor_scale = || buffer(ElemType::Float(FloatKind::F32), &[FEATURE], &[2]);
+        let unplaced = pages(values_pool().scales(tensor_scale().scales(scale_pool(4)))).unwrap();
+        let by_hand = pages(scale_pool(4)).unwrap();
+
+        let paged = &unplaced.scales[0].scales[0];
+        assert_eq!(paged.spec, by_hand.spec);
+        assert!(paged.index.is_some());
+        assert!(unplaced.scales[0].index.is_none());
+    }
+
+    #[test]
+    fn a_scale_pool_of_other_pages_is_declined() {
+        let declined = pages(values_pool().scales(scale_pool(2))).err();
+        assert_eq!(declined, Some(Decline::ScalePoolOfOtherPages));
+    }
+
+    #[test]
+    fn a_scale_another_table_places_is_declined() {
+        let runs = buffer(ElemType::UInt(cubecl::ir::UIntKind::U32), &[SEQUENCE], &[3]);
+        let placed = scale_pool(4)
+            .indexed(runs, Indexing::Coordinate(SEQUENCE))
+            .unwrap();
+        let declined = pages(values_pool().scales(placed)).err();
+        assert_eq!(declined, Some(Decline::ScaleOfAPoolPlacedElsewhere));
+    }
+
+    #[test]
+    #[should_panic(expected = "a pool's scales are stated before its table")]
+    fn a_scale_stated_after_the_table_is_refused() {
+        let _ = pages(values_pool()).unwrap().scales(scale_pool(4));
     }
 
     #[test]

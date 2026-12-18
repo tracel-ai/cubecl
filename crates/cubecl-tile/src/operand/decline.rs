@@ -265,9 +265,12 @@ pub enum Decline {
     /// [`indexed`](crate::TileTensorLaunch::indexed) over a pool of pages on an operand moved by
     /// runs (a bulk copy, a tensor map): the table resolves one line at a time.
     PagingMovedByRuns,
-    /// [`indexed`](crate::TileTensorLaunch::indexed) over a pool of pages whose scales span its
-    /// pages or positions and are placed by a table of runs already, so they cannot be paged.
-    ScalesOfAPoolUnpaged,
+    /// [`indexed`](crate::TileTensorLaunch::indexed) over a pool of pages with a scale spanning
+    /// its pages or positions that another table places, so it cannot be paged.
+    ScaleOfAPoolPlacedElsewhere,
+    /// [`indexed`](crate::TileTensorLaunch::indexed) over a pool of pages with a scale whose pool
+    /// holds other pages, or other positions a page: one table entry reads both.
+    ScalePoolOfOtherPages,
     /// [`indexed`](crate::TileTensorLaunch::indexed) with a table that is not plain `u32` entries,
     /// one a line, its axes its keys in their order: an entry is a coordinate.
     IndexTableNotU32,
@@ -545,10 +548,15 @@ impl Display for Decline {
                 "TileTensorLaunch::indexed: the pool holds no page, or its pages no position, for \
                  a table entry to read"
             ),
-            Decline::ScalesOfAPoolUnpaged => write!(
+            Decline::ScaleOfAPoolPlacedElsewhere => write!(
                 f,
                 "TileTensorLaunch::indexed: a scale of a pool of pages spans its pages or \
                  positions and another table places it, so it cannot be paged"
+            ),
+            Decline::ScalePoolOfOtherPages => write!(
+                f,
+                "TileTensorLaunch::indexed: a scale of a pool of pages holds the values' pages, \
+                 and their positions a page"
             ),
             Decline::PagingMovedByRuns => write!(
                 f,
