@@ -1244,7 +1244,6 @@ impl<T: CubeType> StagesExpand<T> {
 /// Fetch both operands of a pair sharing one global page table into register buffers, reusing
 /// `lhs`'s pinned entry on `rhs`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn register_fetch_shared_pair<Lhs: Numeric, Rhs: Numeric>(
     dst_lhs: &Tile,
     dst_rhs: &Tile,
@@ -1269,7 +1268,6 @@ fn register_fetch_shared_pair<Lhs: Numeric, Rhs: Numeric>(
 
 /// Fetch each staged operand of a pair into its register buffers independently.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn register_fetch_separate_pair<Lhs: Numeric, Rhs: Numeric>(
     #[comptime] lhs_staged: bool,
     #[comptime] rhs_staged: bool,

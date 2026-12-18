@@ -123,7 +123,6 @@ fn copy_decoded<O: Numeric, S: Numeric, I: Numeric, WP: Size>(
 /// This source's `line`-th load, read out of `stored`, decoded under its table and scales
 /// into `out`, a window spanning `dst` written in `lands`.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     this: &Tile,
     stored: &Masked<'_, Vector<I, WP>, CoordsDyn>,
@@ -487,7 +486,6 @@ fn write_landed_line<O: Numeric, VW: Size>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_e2m1_float16_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
     unpack: Float16WordUnpack,
     held: Vector<I, WP>,
@@ -529,7 +527,6 @@ fn ue8m0_bf16_is_fast(ue8m0: u32, #[comptime] native_f16: bool) -> bool {
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_ue8m0_bf16_fast_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
     ue8m0: u32,
     held: Vector<I, WP>,
@@ -540,7 +537,7 @@ fn write_ue8m0_bf16_fast_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
     #[comptime] landed: &DecodedLanding,
     #[comptime] native_f16: bool,
 ) {
-    let unpack = if comptime!(native_f16) {
+    let unpack = if native_f16 {
         Float16WordUnpack::new_Ue8m0Fpu(Vector::<f32, Const<2>>::cast_from(f32::reinterpret(
             (ue8m0 + 14u32) << 23u32,
         )))
@@ -551,7 +548,6 @@ fn write_ue8m0_bf16_fast_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_ue8m0_bf16_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
     ue8m0: u32,
     held: Vector<I, WP>,
@@ -581,7 +577,6 @@ fn write_ue8m0_bf16_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
 }
 
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_general_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     decode: &ScaledDecode,
     held: Vector<I, WP>,
@@ -604,7 +599,6 @@ fn write_general_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
 /// Decode the `count` destination lines of `held` from its `first`-th on into `out`, `held`
 /// being the load `landed` reads starting at `start`, and `out` the window it lands in.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn write_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     decode: &ScaledDecode,
     held: Vector<I, WP>,
@@ -850,7 +844,6 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
 /// `inner` keeps, their words in `scales`, `per_load` a load, each times `coarse`, into `out`,
 /// where `landed` lands it.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     raw: &Array<Vector<I, WP>>,
     scales: &Array<u32>,
@@ -876,7 +869,7 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
             &landed.space,
         );
         let word = scales[t * per_load + s];
-        let decode = match comptime!(mode) {
+        let decode = match mode {
             ScaledDecodeMode::Ue8m0Bf16 => {
                 ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own))
             }
@@ -1838,11 +1831,11 @@ mod tests {
             eprintln!("skipped: device lacks BF16 conversion");
             return;
         }
-        for ue in 0u32..=255 {
-            let scale = ue8m0::from_bits(ue as u8).to_f32();
-            for (w, word) in [0x7654_3210u32, 0xFEDC_BA98u32].into_iter().enumerate() {
+        for scale_bits in 0u32..=255 {
+            let scale = ue8m0::from_bits(scale_bits as u8).to_f32();
+            for (w, word) in [0x76543210u32, 0xFEDCBA98u32].into_iter().enumerate() {
                 let (w0, w1, w2, w3) =
-                    e2m1_word_ue8m0_bf16_checked::harness::<TestRuntime>(word, ue);
+                    e2m1_word_ue8m0_bf16_checked::harness::<TestRuntime>(word, scale_bits);
                 let got_bits: Vec<u16> = [w0, w1, w2, w3]
                     .into_iter()
                     .flat_map(|v| [(v & 0xffff) as u16, (v >> 16) as u16])
@@ -1854,13 +1847,13 @@ mod tests {
                     if want.is_nan() {
                         assert!(
                             got.is_nan(),
-                            "ue8m0={ue} code={code}: expected NaN, got {got:?} ({bits:#06x})"
+                            "ue8m0={scale_bits} code={code}: expected NaN, got {got:?} ({bits:#06x})"
                         );
                     } else {
                         assert_eq!(
                             got.to_bits(),
                             want.to_bits(),
-                            "ue8m0={ue} (scale={scale}) code={code}: got {got} ({:#06x}) != want {want} ({:#06x})",
+                            "ue8m0={scale_bits} (scale={scale}) code={code}: got {got} ({:#06x}) != want {want} ({:#06x})",
                             got.to_bits(),
                             want.to_bits(),
                         );

@@ -142,7 +142,7 @@ fn refuse_unless_block_scaled<T: Numeric>(
     let scale_field = comptime!(Field::of_float(form.scales));
     let invalid_word_divisor = src.innermost_factor().invalid_word_divisor(
         comptime!(contraction_dims(&src.placement().space, k).unwrap_or_default()),
-        comptime!(scale_field.per_word()),
+        scale_field.per_word(),
         form.block_value_count,
     );
     comptime!({

@@ -286,7 +286,7 @@ impl Descent {
         #[comptime] load: DeepLoad,
         #[comptime] preload: bool,
     ) -> Tile {
-        if comptime!(preload) {
+        if preload {
             PlanePartition::operand::<T>(operand, acc, instruction, load)
         } else {
             operand.clone()

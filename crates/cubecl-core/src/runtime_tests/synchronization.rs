@@ -334,12 +334,12 @@ fn kernel_test_shared_freed_in_a_loop(out: &mut [u32], rounds: u32, #[comptime] 
     }
 }
 
-/// Shared memory freed inside a loop is taken by what the same round declares after it: two arrays
-/// of five eighths of a cube's shared memory each fit, every round, and pass the right values.
+/// Checks that units exchange the expected values on every loop iteration when the
+/// second shared array reuses the first array's storage.
 ///
-/// Generated only for a runtime whose launch counts shared memory as the allocator lays it out
-/// ([`testgen_shared_freed_in_a_loop`]): one that counts every declaration apart refuses the
-/// launch, as a CPU runtime and wgpu do.
+/// Each array uses five eighths of the cube's shared memory budget. Only enable
+/// [`crate::testgen_shared_freed_in_a_loop`] where the compiler accounts for reuse, since
+/// counting the arrays separately would exceed the device limit.
 pub fn test_shared_freed_in_a_loop<R: Runtime>(client: Client) {
     let units = 32u32;
     let rounds = 3u32;

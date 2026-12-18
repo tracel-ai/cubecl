@@ -445,7 +445,6 @@ fn resolve_step_blocks(
 
 /// Contract `lines` full lines of `lhs` and `rhs` into `c` sequentially.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn contract_lines<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Size>(
     lhs: &MatrixView<'_, Vector<EL, L>>,
     lhs_scales: &FactorReader,
@@ -1061,7 +1060,6 @@ fn decode_single_block_step_values<E: Numeric, ER: Numeric, RL: Size, BL: Size, 
 
 /// Decode and scale one column's step vector across multiple scale sub-blocks.
 #[cube]
-#[allow(clippy::too_many_arguments)]
 fn decode_multi_block_step_values<E: Numeric, ER: Numeric, RL: Size, BL: Size, V: Size>(
     held: Vector<ER, RL>,
     rhs_scale_vals: &Array<f32>,
