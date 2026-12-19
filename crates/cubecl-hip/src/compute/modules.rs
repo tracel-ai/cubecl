@@ -7,6 +7,7 @@ use crate::compute::status::checked;
 use cubecl_core::prelude::*;
 use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
+    TargetInfo,
 };
 use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
@@ -55,6 +56,10 @@ impl HipModules {
     /// `backend` is which one compiles here; see [`cache_namespace`].
     ///
     /// [`DeviceProperties::identity`]: cubecl_core::ir::DeviceProperties::identity
+    ///
+    /// # Assumptions
+    ///
+    /// `fingerprint` matches `compiler`'s device architecture and target options.
     pub fn new(compiler: HipArtifactCompiler, fingerprint: String, backend: HipBackend) -> Self {
         let fingerprint = cache_namespace(&fingerprint, backend, compiler.options().opt_level);
 
@@ -75,16 +80,12 @@ impl CompilationTarget for HipModules {
     type Compiler = HipArtifactCompiler;
     type Loaded = HipCompiledKernel;
 
-    fn compiler(&self) -> &HipArtifactCompiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
-        self.store.persists()
-    }
-
-    fn compilation_scope(&self) -> Option<&str> {
-        Some(self.store.scope())
+    fn info(&self) -> TargetInfo<'_, HipArtifactCompiler> {
+        TargetInfo {
+            compiler: &self.compiler,
+            persists: self.store.persists(),
+            compilation_scope: Some(self.store.scope()),
+        }
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<HipArtifact> {

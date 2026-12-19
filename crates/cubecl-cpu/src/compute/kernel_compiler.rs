@@ -4,12 +4,15 @@
 use std::sync::Arc;
 
 use cubecl_common::backtrace::BackTrace;
+#[cfg(compilation_cache)]
+use cubecl_common::bytes::Bytes;
 use cubecl_core::server::{KernelArguments, KernelResource, LaunchError};
 use cubecl_llvm::{PlironCompiler, PlironOptions};
 #[cfg(compilation_cache)]
 use cubecl_server::compiler::ArtifactStore;
 use cubecl_server::compiler::{
     ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording, CompilationTarget,
+    TargetInfo,
 };
 use cubecl_server::kernel::{CompiledKernel, CubeKernel};
 use cubecl_server::logging::ServerLogger;
@@ -56,6 +59,16 @@ impl BufferAlignment {
     }
 }
 
+/// Compiled CPU kernel together with optional precompiled object bytes for persistent caching.
+#[derive(Clone)]
+pub struct CpuArtifact {
+    /// Compiled kernel holding the JIT engine ready to load.
+    pub kernel: Arc<CompiledKernel<PlironCompiler>>,
+    /// Precompiled object bytes retained independently of the engine for store persistence.
+    #[cfg(compilation_cache)]
+    pub object_bytes: Option<Bytes>,
+}
+
 /// The compiler half that lowers kernels and may run on worker threads.
 #[derive(Debug, Clone)]
 pub struct CpuArtifactCompiler {
@@ -71,7 +84,7 @@ impl CpuArtifactCompiler {
 impl ArtifactCompiler for CpuArtifactCompiler {
     type Variant = BufferAlignment;
     type Lowered = CompiledKernel<PlironCompiler>;
-    type Artifact = Arc<CompiledKernel<PlironCompiler>>;
+    type Artifact = CpuArtifact;
 
     fn lower(
         &self,
@@ -107,11 +120,20 @@ impl ArtifactCompiler for CpuArtifactCompiler {
         _id: &ArtifactId<Self::Variant>,
         lowered: Self::Lowered,
     ) -> Result<Self::Artifact, LaunchError> {
-        Ok(Arc::new(lowered))
+        #[cfg(compilation_cache)]
+        let object_bytes = match lowered.repr.as_ref() {
+            Some(cubecl_llvm::PlironArtifact::Jit(engine)) => engine.take_object_bytes(),
+            _ => None,
+        };
+        Ok(CpuArtifact {
+            kernel: Arc::new(lowered),
+            #[cfg(compilation_cache)]
+            object_bytes,
+        })
     }
 
     fn share_artifact(artifact: &Self::Artifact) -> Option<Self::Artifact> {
-        Some(Arc::clone(artifact))
+        Some(artifact.clone())
     }
 }
 
@@ -124,6 +146,12 @@ pub struct CpuKernelCompiler {
 }
 
 impl CpuKernelCompiler {
+    /// Creates a CPU kernel compiler configured with `options`.
+    ///
+    /// # Assumptions
+    ///
+    /// When persistent compilation caching is enabled, `store` was opened with a namespace
+    /// covering `options.f16_evaluation` and `options.opt_level`.
     pub fn new(
         options: PlironOptions,
         #[cfg(compilation_cache)] store: ArtifactStore<CpuCacheEntry>,
@@ -146,29 +174,15 @@ impl CompilationTarget for CpuKernelCompiler {
     type Compiler = CpuArtifactCompiler;
     type Loaded = CpuCompiledKernel;
 
-    fn compiler(&self) -> &Self::Compiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
+    fn info(&self) -> TargetInfo<'_, Self::Compiler> {
         #[cfg(compilation_cache)]
-        {
-            self.store.persists()
-        }
+        let (persists, compilation_scope) = (self.store.persists(), Some(self.store.scope()));
         #[cfg(not(compilation_cache))]
-        {
-            false
-        }
-    }
-
-    fn compilation_scope(&self) -> Option<&str> {
-        #[cfg(compilation_cache)]
-        {
-            Some(self.store.scope())
-        }
-        #[cfg(not(compilation_cache))]
-        {
-            None
+        let (persists, compilation_scope) = (false, None);
+        TargetInfo {
+            compiler: &self.compiler,
+            persists,
+            compilation_scope,
         }
     }
 
@@ -206,7 +220,10 @@ impl CompilationTarget for CpuKernelCompiler {
                         io: entry.io.clone(),
                         debug_info: None,
                     };
-                    Some(Arc::new(compiled))
+                    Some(CpuArtifact {
+                        kernel: Arc::new(compiled),
+                        object_bytes: Some(entry.object),
+                    })
                 }
                 Err(err) => {
                     log::warn!(
@@ -230,7 +247,7 @@ impl CompilationTarget for CpuKernelCompiler {
         _id: &ArtifactId<BufferAlignment>,
         artifact: &<Self::Compiler as ArtifactCompiler>::Artifact,
     ) -> Result<CpuCompiledKernel, CompilationError> {
-        Ok(CpuCompiledKernel::new(artifact.clone()))
+        Ok(CpuCompiledKernel::new(Arc::clone(&artifact.kernel)))
     }
 
     fn store(
@@ -245,19 +262,20 @@ impl CompilationTarget for CpuKernelCompiler {
                 return false;
             }
 
-            let Some(cubecl_llvm::PlironArtifact::Jit(engine)) = artifact.repr.as_ref() else {
+            let Some(object) = artifact.object_bytes else {
                 return false;
             };
 
-            let Some(object) = engine.take_object_bytes() else {
+            let Some(cubecl_llvm::PlironArtifact::Jit(engine)) = artifact.kernel.repr.as_ref()
+            else {
                 return false;
             };
 
             let entry = CpuCacheEntry {
                 object,
-                entrypoint_name: artifact.entrypoint_name.clone(),
-                cube_dim: artifact.cube_dim,
-                io: artifact.io.clone(),
+                entrypoint_name: artifact.kernel.entrypoint_name.clone(),
+                cube_dim: artifact.kernel.cube_dim,
+                io: artifact.kernel.io.clone(),
                 shared_memories: (&engine.requirements().shared_memories).into(),
                 needs_parallelism: engine.requirements().needs_parallelism,
             };
@@ -288,5 +306,36 @@ mod tests {
             BufferAlignment::from_offsets([0, 32, 8].into_iter()),
             BufferAlignment(8)
         );
+    }
+
+    #[test]
+    fn share_artifact_preserves_independent_object_bytes() {
+        let compiled = CompiledKernel {
+            entrypoint_name: String::from("test_kernel"),
+            debug_name: None,
+            source: String::new(),
+            repr: None,
+            cube_dim: cubecl_core::CubeDim::new_1d(1),
+            io: None,
+            debug_info: None,
+        };
+        let artifact = CpuArtifact {
+            kernel: Arc::new(compiled),
+            #[cfg(compilation_cache)]
+            object_bytes: Some(Bytes::from_bytes_vec(vec![1u8, 2, 3, 4])),
+        };
+
+        let mut shared = CpuArtifactCompiler::share_artifact(&artifact)
+            .expect("CPU artifact should be shareable");
+        assert!(Arc::ptr_eq(&artifact.kernel, &shared.kernel));
+
+        #[cfg(compilation_cache)]
+        {
+            let taken = shared.object_bytes.take();
+            assert_eq!(taken.as_deref(), Some(&[1u8, 2, 3, 4][..]));
+            assert_eq!(artifact.object_bytes.as_deref(), Some(&[1u8, 2, 3, 4][..]));
+        }
+        #[cfg(not(compilation_cache))]
+        let _ = &mut shared;
     }
 }

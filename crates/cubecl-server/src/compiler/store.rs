@@ -22,7 +22,12 @@ pub fn compilation_store<K: StoreKey, V: StoreValue>(
     root: ArtifactRoot,
     fingerprint: impl AsRef<str>,
 ) -> Option<Store<K, V>> {
-    persistent_store(Namespace::scoped(root.as_str(), fingerprint))
+    persistent_store(artifact_namespace(root, fingerprint.as_ref()))
+}
+
+/// Builds the scoped storage namespace for compiled artifacts under `root` and `fingerprint`.
+fn artifact_namespace(root: ArtifactRoot, fingerprint: &str) -> Namespace {
+    Namespace::scoped(root.as_str(), fingerprint)
 }
 
 /// A store over `namespace` in the active environment, read lazily, or `None`
@@ -114,9 +119,9 @@ impl<A: StoreValue> ArtifactStore<A> {
     /// The artifacts compiled for `fingerprint`, kept by kernel only, under
     /// `root`. See [`compilation_store`] for what the two name.
     pub fn new(root: ArtifactRoot, fingerprint: impl AsRef<str>) -> Self {
-        let namespace = Namespace::scoped(root.as_str(), fingerprint.as_ref());
+        let fingerprint = fingerprint.as_ref();
         Self {
-            namespace,
+            namespace: artifact_namespace(root, fingerprint),
             by_kernel: compilation_store(root, fingerprint),
             by_source: None,
             built_by: BuildStamp::current(),
@@ -126,14 +131,14 @@ impl<A: StoreValue> ArtifactStore<A> {
     /// The artifacts compiled for `fingerprint`, kept by kernel and by
     /// source, each map under its name in `names`.
     pub fn with_sources(names: StoreNames, fingerprint: impl AsRef<str>) -> Self {
-        let namespace = Namespace::scoped(names.kernels.as_str(), fingerprint.as_ref());
-        let by_kernel = compilation_store(names.kernels, fingerprint.as_ref());
+        let fingerprint = fingerprint.as_ref();
+        let by_kernel = compilation_store(names.kernels, fingerprint);
         let by_source = by_kernel
             .is_some()
             .then(|| compilation_store(names.sources, fingerprint))
             .flatten();
         Self {
-            namespace,
+            namespace: artifact_namespace(names.kernels, fingerprint),
             by_kernel,
             by_source,
             built_by: BuildStamp::current(),
@@ -332,7 +337,7 @@ mod scope_tests {
 
     #[test]
     fn scope_returns_root_and_fingerprint_even_without_store() {
-        let expected = Namespace::scoped(ArtifactRoot::Hip.as_str(), "gfx1201-llvm");
+        let expected = artifact_namespace(ArtifactRoot::Hip, "gfx1201-llvm");
         let store: ArtifactStore<u32> = ArtifactStore {
             namespace: expected.clone(),
             by_kernel: None,
@@ -341,6 +346,28 @@ mod scope_tests {
         };
 
         assert!(!store.persists());
+        assert_eq!(store.scope(), expected.as_str());
+    }
+
+    #[test]
+    fn new_sets_scope_from_root_and_fingerprint() {
+        let expected = artifact_namespace(ArtifactRoot::Metal, "msl_apple_m3");
+        let store: ArtifactStore<u32> = ArtifactStore::new(ArtifactRoot::Metal, "msl_apple_m3");
+
+        assert_eq!(store.scope(), expected.as_str());
+    }
+
+    #[test]
+    fn with_sources_sets_scope_from_kernels_root_and_fingerprint() {
+        let expected = artifact_namespace(ArtifactRoot::Cuda, "ptx_sm90-llvm");
+        let store: ArtifactStore<u32> = ArtifactStore::with_sources(
+            StoreNames {
+                kernels: ArtifactRoot::Cuda,
+                sources: ArtifactRoot::CudaSources,
+            },
+            "ptx_sm90-llvm",
+        );
+
         assert_eq!(store.scope(), expected.as_str());
     }
 }

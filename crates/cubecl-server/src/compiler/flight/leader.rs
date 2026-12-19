@@ -20,15 +20,11 @@ use super::publisher::{FlightKey, FlightPublisher};
 /// abandoned so waiting peers compile locally instead of hanging.
 pub struct FlightLeader {
     #[cfg(multi_threading)]
-    coordinator: Arc<FlightCoordinator>,
-    #[cfg(multi_threading)]
-    key: FlightKey,
+    registration: Option<(Arc<FlightCoordinator>, FlightKey)>,
     #[cfg(multi_threading)]
     publisher: Arc<FlightPublisher>,
     #[cfg(multi_threading)]
     published: bool,
-    #[cfg(multi_threading)]
-    retired: bool,
 }
 
 #[cfg(multi_threading)]
@@ -40,11 +36,9 @@ impl FlightLeader {
         publisher: Arc<FlightPublisher>,
     ) -> Self {
         Self {
-            coordinator,
-            key,
+            registration: Some((coordinator, key)),
             publisher,
             published: false,
-            retired: false,
         }
     }
 
@@ -63,9 +57,19 @@ impl FlightLeader {
         self.publish_error(error);
     }
 
-    /// Records that this leader persisted its artifact into the compilation store.
+    /// Claims exclusive responsibility for persisting this flight's artifact into the store.
+    pub fn try_claim_store(&self) -> bool {
+        self.publisher.try_claim_store()
+    }
+
+    /// Records that this flight's artifact has been persisted into the compilation store.
     pub fn mark_stored(&self) {
         self.publisher.mark_stored();
+    }
+
+    /// Releases an unfinished store claim so another loader sharing this flight may persist it.
+    pub fn release_store_claim(&self) {
+        self.publisher.release_store_claim();
     }
 
     /// Abandons sharing and retires this entry immediately so followers fall back to local
@@ -97,8 +101,16 @@ impl FlightLeader {
         let _ = error;
     }
 
+    /// Always grants the store claim on single-threaded targets.
+    pub fn try_claim_store(&self) -> bool {
+        true
+    }
+
     /// No-op on single-threaded targets.
     pub fn mark_stored(&self) {}
+
+    /// No-op on single-threaded targets.
+    pub fn release_store_claim(&self) {}
 
     /// No-op on single-threaded targets.
     pub fn abandon(&mut self) {}
@@ -123,11 +135,10 @@ impl FlightLeader {
     }
 
     fn retire_entry(&mut self) {
-        if self.retired {
+        let Some((coordinator, key)) = self.registration.take() else {
             return;
-        }
-        self.retired = true;
-        self.coordinator.retire(&self.key, &self.publisher);
+        };
+        coordinator.retire(&key, &self.publisher);
     }
 }
 
@@ -210,6 +221,23 @@ mod tests {
     }
 
     #[test]
+    fn dropping_unpublished_leader_abandons_waiting_followers() {
+        let coordinator = Arc::new(FlightCoordinator::new());
+        let FlightClaim::Lead(leader) = coordinator.coordinate(key(11)) else {
+            panic!("first claim should lead");
+        };
+        let FlightClaim::Follow(follower) = coordinator.coordinate(key(11)) else {
+            panic!("second claim should follow");
+        };
+
+        drop(leader);
+        assert!(matches!(
+            follower.wait::<u32>(|v| Some(*v)),
+            FlightOutcome::Abandoned
+        ));
+    }
+
+    #[test]
     fn mark_stored_records_store_completion_for_followers() {
         let coordinator = Arc::new(FlightCoordinator::new());
         let FlightClaim::Lead(mut leader) = coordinator.coordinate(key(3)) else {
@@ -220,8 +248,29 @@ mod tests {
         };
 
         leader.publish_artifact(42u32);
+        assert!(leader.try_claim_store());
         leader.mark_stored();
         drop(leader);
-        assert!(!follower.retired_without_storing());
+        assert!(follower.is_stored());
+        assert!(!follower.try_claim_store());
+    }
+
+    #[test]
+    fn release_store_claim_hands_persistence_to_follower() {
+        let coordinator = Arc::new(FlightCoordinator::new());
+        let FlightClaim::Lead(mut leader) = coordinator.coordinate(key(4)) else {
+            panic!("first claim should lead");
+        };
+        let FlightClaim::Follow(follower) = coordinator.coordinate(key(4)) else {
+            panic!("second claim should follow");
+        };
+
+        leader.publish_artifact(42u32);
+        assert!(leader.try_claim_store());
+        assert!(!follower.try_claim_store());
+        leader.release_store_claim();
+        assert!(follower.try_claim_store());
+        follower.mark_stored();
+        assert!(follower.is_stored());
     }
 }

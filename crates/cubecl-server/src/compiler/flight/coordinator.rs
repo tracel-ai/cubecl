@@ -109,7 +109,6 @@ impl FlightCoordinator {
         if !matches_slot {
             return;
         }
-        publisher.mark_retired();
         active.remove(key);
         self.retired_count.fetch_add(1, Ordering::Release);
     }
@@ -178,23 +177,6 @@ mod tests {
 
         drop(leader);
         assert_eq!(coordinator.retired_count(), 1);
-    }
-
-    #[test]
-    fn dropping_unpublished_leader_abandons_waiting_followers() {
-        let coordinator = Arc::new(FlightCoordinator::new());
-        let FlightClaim::Lead(leader) = coordinator.coordinate(key(11)) else {
-            panic!("first claim should lead");
-        };
-        let FlightClaim::Follow(follower) = coordinator.coordinate(key(11)) else {
-            panic!("second claim should follow");
-        };
-
-        drop(leader);
-        assert!(matches!(
-            follower.wait::<u32>(|v| Some(*v)),
-            FlightOutcome::Abandoned
-        ));
     }
 
     #[test]

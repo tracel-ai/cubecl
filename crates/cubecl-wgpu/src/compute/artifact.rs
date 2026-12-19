@@ -45,7 +45,7 @@ pub struct WgpuArtifactCompiler<C> {
 }
 
 impl<C> WgpuArtifactCompiler<C> {
-    pub(crate) fn new(
+    pub fn new(
         device: wgpu::Device,
         properties: DeviceProperties,
         options: WgpuCompilationOptions,
@@ -60,15 +60,39 @@ impl<C> WgpuArtifactCompiler<C> {
         }
     }
 
-    /// Whether `C` compiles to SPIR-V for this device's backend and compilation options.
+    /// Returns the Vulkan compilation options when `C` compiles to SPIR-V for this device's
+    /// backend and compilation options, or `None` when another shader language is selected.
     #[cfg(feature = "spirv")]
-    pub(crate) fn uses_spirv(&self) -> bool
+    pub fn spirv_options(&self) -> Option<&cubecl_core::VulkanCompilationOptions>
     where
         C: WgpuCompiler,
     {
         use cubecl_core::Compiler;
 
-        C::init(self.backend, &self.options).lang_tag() == cubecl_spirv::SpirvCompiler.lang_tag()
+        (C::init(self.backend, &self.options).lang_tag() == cubecl_spirv::SpirvCompiler.lang_tag())
+            .then_some(&self.options.vulkan)
+    }
+
+    /// Has the device build `artifact`'s module and pipeline, laid out for
+    /// `id`'s metadata.
+    pub fn build(
+        &self,
+        id: &ArtifactId<MetadataLayout>,
+        artifact: &WgpuArtifact,
+    ) -> Result<WgpuCompiledKernel, CompilationError> {
+        let repr = artifact.repr.as_ref().map(|repr| repr.as_ref());
+        let module = self.create_module(
+            &artifact.entrypoint_name,
+            id.kernel.cube_dim().into(),
+            ModuleSource::resolve(repr, artifact.lang, &artifact.source)?,
+            id.kernel.mode(),
+        )?;
+        let pipeline = self.create_pipeline(&artifact.entrypoint_name, repr, module, id.variant)?;
+        Ok(WgpuCompiledKernel {
+            pipeline,
+            compiler_info: artifact.compiler_info,
+            io: artifact.io.clone(),
+        })
     }
 }
 
@@ -166,28 +190,6 @@ impl<C: WgpuCompiler> ArtifactCompiler for WgpuArtifactCompiler<C> {
 }
 
 impl<C> WgpuArtifactCompiler<C> {
-    /// Has the device build `artifact`'s module and pipeline, laid out for
-    /// `id`'s metadata.
-    pub fn build(
-        &self,
-        id: &ArtifactId<MetadataLayout>,
-        artifact: &WgpuArtifact,
-    ) -> Result<WgpuCompiledKernel, CompilationError> {
-        let repr = artifact.repr.as_ref().map(|repr| repr.as_ref());
-        let module = self.create_module(
-            &artifact.entrypoint_name,
-            id.kernel.cube_dim().into(),
-            ModuleSource::resolve(repr, artifact.lang, &artifact.source)?,
-            id.kernel.mode(),
-        )?;
-        let pipeline = self.create_pipeline(&artifact.entrypoint_name, repr, module, id.variant)?;
-        Ok(WgpuCompiledKernel {
-            pipeline,
-            compiler_info: artifact.compiler_info,
-            io: artifact.io.clone(),
-        })
-    }
-
     fn create_module(
         &self,
         entrypoint_name: &str,
@@ -416,5 +418,60 @@ fn refused(object: &str, entrypoint_name: &str, err: wgpu::Error) -> Compilation
     CompilationError::Generic {
         reason: format!("the device refused the {object} of kernel `{entrypoint_name}`: {err}"),
         backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_artifact(repr: Option<AutoRepresentation>) -> WgpuArtifact {
+        WgpuArtifact {
+            entrypoint_name: String::from("test_kernel"),
+            source: String::from("// shader"),
+            lang: "spv",
+            repr,
+            compiler_info: CompilerInfo::WGSL,
+            io: Some(Arc::from([BufferIOAttr::ReadWrite])),
+            pipeline: None,
+        }
+    }
+
+    #[test]
+    fn share_artifact_returns_none_without_repr() {
+        let artifact = test_artifact(None);
+        assert!(WgpuArtifactCompiler::<crate::AutoCompiler>::share_artifact(&artifact).is_none());
+    }
+
+    #[cfg(feature = "spirv")]
+    #[test]
+    fn share_artifact_clones_spirv_and_drops_pipeline() {
+        let kernel = cubecl_spirv::SpirvKernel {
+            module: None,
+            assembled_module: vec![0x0723_0203, 0x0001_0500],
+            bindings: vec![Visibility::ReadWrite],
+            io: Some(vec![BufferIOAttr::ReadWrite]),
+            shared_size: 64,
+            immediate_size: Some(16),
+            info_visibility: Visibility::Uniform,
+        };
+        let mut artifact = test_artifact(Some(AutoRepresentation::SpirV(kernel.clone())));
+        artifact.compiler_info = CompilerInfo::Vulkan {
+            params_transfer: crate::ParamsTransfer::Immediate,
+        };
+
+        let shared = WgpuArtifactCompiler::<crate::AutoCompiler>::share_artifact(&artifact)
+            .expect("SPIR-V artifact should be shareable");
+
+        assert!(shared.pipeline.is_none());
+        assert_eq!(shared.entrypoint_name, artifact.entrypoint_name);
+        assert_eq!(shared.source, artifact.source);
+        assert_eq!(shared.lang, artifact.lang);
+        assert_eq!(shared.compiler_info, artifact.compiler_info);
+        assert_eq!(shared.io, artifact.io);
+        assert_eq!(
+            shared.repr.as_ref().and_then(AutoRepresentation::as_spirv),
+            Some(&kernel)
+        );
     }
 }

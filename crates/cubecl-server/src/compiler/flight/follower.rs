@@ -23,6 +23,10 @@ impl FlightFollower {
 
     /// Blocks until the leader publishes or abandons the compilation, cloning a shareable artifact
     /// via `share`.
+    ///
+    /// # Assumptions
+    ///
+    /// `share` is non-reentrant with respect to the underlying flight publisher.
     pub fn wait<A: Send + 'static>(&self, share: impl FnOnce(&A) -> Option<A>) -> FlightOutcome<A> {
         #[cfg(multi_threading)]
         {
@@ -35,11 +39,40 @@ impl FlightFollower {
         }
     }
 
-    /// Whether the leader already retired without persisting the artifact to the compilation store.
-    pub fn retired_without_storing(&self) -> bool {
+    /// Claims exclusive responsibility for persisting this flight's artifact into the store.
+    pub fn try_claim_store(&self) -> bool {
         #[cfg(multi_threading)]
         {
-            self.publisher.retired_without_storing()
+            self.publisher.try_claim_store()
+        }
+        #[cfg(not(multi_threading))]
+        {
+            false
+        }
+    }
+
+    /// Records that this flight's artifact has been persisted into the compilation store.
+    pub fn mark_stored(&self) {
+        #[cfg(multi_threading)]
+        {
+            self.publisher.mark_stored();
+        }
+    }
+
+    /// Releases an unfinished store claim so another loader sharing this flight may persist it.
+    pub fn release_store_claim(&self) {
+        #[cfg(multi_threading)]
+        {
+            self.publisher.release_store_claim();
+        }
+    }
+
+    /// Whether this flight's artifact has already been persisted into the compilation store.
+    #[cfg(test)]
+    pub fn is_stored(&self) -> bool {
+        #[cfg(multi_threading)]
+        {
+            self.publisher.is_stored()
         }
         #[cfg(not(multi_threading))]
         {

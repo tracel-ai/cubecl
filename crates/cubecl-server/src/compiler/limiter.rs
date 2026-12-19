@@ -53,6 +53,11 @@ impl CompilationLimiter {
 
     /// Runs `work` once fewer than `max_concurrency.max(1)` compilations are active, releasing the
     /// slot when `work` returns or unwinds.
+    ///
+    /// # Assumptions
+    ///
+    /// `work` is non-reentrant with respect to this limiter and runs independently of any thread
+    /// waiting to acquire a permit from it.
     pub fn limit<R>(&self, max_concurrency: usize, work: impl FnOnce() -> R) -> R {
         #[cfg(multi_threading)]
         {

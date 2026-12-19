@@ -92,7 +92,7 @@ pub trait ArtifactCompiler: Sync {
     }
 
     /// Returns a device-independent copy of `artifact` that another device sharing the same
-    /// [`CompilationTarget::compilation_scope`] can load without recompiling, or `None` when the
+    /// [`TargetInfo::compilation_scope`] can load without recompiling, or `None` when the
     /// artifact cannot be shared across devices.
     ///
     /// `None`, the default, disables cross-device in-flight sharing for this artifact.
@@ -113,6 +113,21 @@ pub type VariantOf<T> = <<T as CompilationTarget>::Compiler as ArtifactCompiler>
 /// The artifact an [`ArtifactCompiler`] produces.
 pub type ArtifactOf<T> = <<T as CompilationTarget>::Compiler as ArtifactCompiler>::Artifact;
 
+/// Snapshot of a [`CompilationTarget`]'s compiler, persistence flag, and optional sharing scope.
+#[derive(Debug, Clone, Copy)]
+pub struct TargetInfo<'a, C> {
+    /// The half that may run on any thread.
+    pub compiler: &'a C,
+    /// Whether artifacts are kept between runs, which is what binds the
+    /// loaded kernels to the active environment: a switch replaces the store
+    /// they mirror, so the [`KernelLoader`](super::KernelLoader) drops them.
+    pub persists: bool,
+    /// Scope identifying this target's hardware, compiler backend, and compilation options.
+    ///
+    /// `None` disables cross-loader deduplication for this target.
+    pub compilation_scope: Option<&'a str>,
+}
+
 /// The half of a backend's compilation that runs only where the server does:
 /// the compilation store, and the loads on the server's context.
 pub trait CompilationTarget {
@@ -122,25 +137,14 @@ pub trait CompilationTarget {
     /// handles and shared pointers.
     type Loaded: Clone;
 
-    /// The half that may run on any thread.
-    fn compiler(&self) -> &Self::Compiler;
-
-    /// Whether artifacts are kept between runs, which is what binds the
-    /// loaded kernels to the active environment: a switch replaces the store
-    /// they mirror, so the [`KernelLoader`](super::KernelLoader) drops them.
-    fn persists(&self) -> bool;
-
-    /// Scope identifying this target's hardware, compiler backend, and compilation options.
-    ///
-    /// `None`, the default, disables cross-loader deduplication for this target.
+    /// Returns this target's compiler, persistence flag, and optional cross-device compilation scope.
     ///
     /// # Guarantees
     ///
-    /// The returned scope is stable for the lifetime of this target, and any two targets returning
-    /// equal `Some(scope)` values compile interchangeable artifacts for equal [`ArtifactId`]s.
-    fn compilation_scope(&self) -> Option<&str> {
-        None
-    }
+    /// `compilation_scope` is stable for the lifetime of this target, and any two targets
+    /// returning equal `Some(scope)` values compile interchangeable artifacts for equal
+    /// [`ArtifactId`]s.
+    fn info(&self) -> TargetInfo<'_, Self::Compiler>;
 
     /// Takes the artifact the compilation store holds for `id` out of it, to
     /// be loaded; `None` when there is no store or it holds nothing for `id`.

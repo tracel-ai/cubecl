@@ -5,6 +5,7 @@
 
 use super::tests::{Numbered, id};
 use super::*;
+use crate::compiler::TargetInfo;
 use crate::kernel::KernelMetadata;
 use alloc::vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -65,6 +66,7 @@ struct SharedCompiler {
     on_first_lower: Mutex<Option<Arc<Barrier>>>,
     on_kernel_finished: Option<(u32, Arc<Barrier>)>,
     failing: Option<u32>,
+    failing_device_poison: Option<u32>,
     failing_finalize: bool,
     shared_source: bool,
     shareable: bool,
@@ -104,6 +106,13 @@ impl ArtifactCompiler for SharedCompiler {
         }
         self.counters.exit_active();
 
+        if self.failing_device_poison == Some(number) {
+            return Err(LaunchError::CompilationError(
+                CompilationError::DevicePoisoned(crate::driver::DevicePoison::new(
+                    "leader device poisoned",
+                )),
+            ));
+        }
         if self.failing == Some(number) {
             return Err(LaunchError::Unknown {
                 reason: alloc::format!("kernel {number} failed"),
@@ -159,6 +168,7 @@ impl ArtifactCompiler for SharedCompiler {
 struct SharedTarget {
     compiler: SharedCompiler,
     scope: String,
+    persists: bool,
     store: Arc<SharedStore>,
     on_first_lookup_miss: Option<(Arc<Barrier>, Arc<Barrier>)>,
     on_store_refuse: Option<(Arc<Barrier>, Arc<Barrier>)>,
@@ -170,16 +180,12 @@ impl CompilationTarget for SharedTarget {
     type Compiler = SharedCompiler;
     type Loaded = u32;
 
-    fn compiler(&self) -> &SharedCompiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
-        true
-    }
-
-    fn compilation_scope(&self) -> Option<&str> {
-        Some(&self.scope)
+    fn info(&self) -> TargetInfo<'_, SharedCompiler> {
+        TargetInfo {
+            compiler: &self.compiler,
+            persists: self.persists,
+            compilation_scope: Some(&self.scope),
+        }
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<SharedArtifact> {
@@ -272,11 +278,13 @@ fn shared_loader(
             on_first_lower: Mutex::new(None),
             on_kernel_finished: None,
             failing: None,
+            failing_device_poison: None,
             failing_finalize: false,
             shared_source: false,
             shareable: true,
         },
         scope: String::from(scope),
+        persists: true,
         store,
         on_first_lookup_miss: None,
         on_store_refuse: None,
@@ -970,11 +978,8 @@ fn follower_stores_artifact_when_leader_retires_without_storing() {
             leader.compile_queued(&logger);
         });
         kernel0_done.wait();
-        // Join kernel 0 while leader is still compiling kernel 1; delay loading slightly or let
-        // leader fail its load and retire while follower waits on the flight.
-        let logger = ServerLogger::default();
-        // Wait until leader finishes (fails load of 0 and retires without storing) while we hold
-        // no store entry yet, OR claim flight while kernel 1 is still running:
+        // Join kernel 0 while leader is still compiling kernel 1, then wait until leader finishes
+        // (failing load of 0 and retiring without storing).
         let key = FlightKey {
             scope: String::from("hip/gfx1201-llvm"),
             environment_generation: Some(cubecl_environment::environment::generation()),
@@ -987,7 +992,7 @@ fn follower_stores_artifact_when_leader_retires_without_storing() {
         leader_handle
             .join()
             .expect("leader thread should not panic");
-        assert!(flight_follower.retired_without_storing());
+        assert!(!flight_follower.is_stored());
         assert_eq!(counters.stored.load(Ordering::SeqCst), 1); // only kernel 1 stored by leader
 
         // Simulate follower job receiving that artifact after leader retired without storing.
@@ -1005,7 +1010,6 @@ fn follower_stores_artifact_when_leader_retires_without_storing() {
         let outcome = job.load(&mut follower.target, follower.spill_refusal, &limiter, 2);
         assert!(outcome.result.is_ok());
         assert!(outcome.stored);
-        let _ = logger;
     });
 
     assert!(
@@ -1140,4 +1144,240 @@ fn follower_stores_artifact_when_environment_generation_changed() {
         outcome.stored,
         "follower should persist into the new environment when generation changed"
     );
+}
+
+/// A follower that finishes loading kernel 0 before the leader fails to load kernel 0 and retires
+/// still persists kernel 0 into the store.
+#[test]
+#[serial_test::serial(records)]
+fn follower_stores_artifact_before_leader_fails_load_and_retires() {
+    let counters = SharedCounters::new();
+    let store = Arc::new(SharedStore::default());
+    let flights = Arc::new(FlightCoordinator::new());
+    let limiter = Arc::new(CompilationLimiter::new());
+    let kernel0_done = Arc::new(Barrier::new(2));
+
+    let mut leader = shared_loader(
+        "hip/gfx1201-llvm",
+        2,
+        Arc::clone(&counters),
+        Arc::clone(&store),
+        Arc::clone(&flights),
+        Arc::clone(&limiter),
+        Duration::ZERO,
+    );
+    leader.target.reject_load = Some(0);
+    leader.target.compiler.slow_kernel = Some((1, Duration::from_millis(60)));
+    leader.target.compiler.on_kernel_finished = Some((0, Arc::clone(&kernel0_done)));
+    leader.enqueue(Box::new(Numbered(0)), ());
+    leader.enqueue(Box::new(Numbered(1)), ());
+
+    let mut follower = shared_loader(
+        "hip/gfx1201-llvm",
+        2,
+        Arc::clone(&counters),
+        Arc::clone(&store),
+        Arc::clone(&flights),
+        Arc::clone(&limiter),
+        Duration::ZERO,
+    );
+
+    let follower_result = std::thread::scope(|scope| {
+        let leader_handle = scope.spawn(|| {
+            let logger = ServerLogger::default();
+            leader.compile_queued(&logger);
+        });
+        kernel0_done.wait();
+        let logger = ServerLogger::default();
+        let loaded = follower.load(&Numbered(0), &id(0), &logger);
+        leader_handle
+            .join()
+            .expect("leader thread should not panic");
+        loaded
+    });
+
+    assert_eq!(follower_result.unwrap(), 0);
+    assert!(
+        store
+            .by_kernel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&0),
+        "follower should persist kernel 0 even when it finishes before the leader fails load"
+    );
+    assert_eq!(counters.stored.load(Ordering::SeqCst), 2);
+    assert_eq!(counters.lowered.load(Ordering::SeqCst), 2);
+}
+
+/// When a leader fails with a device-poisoned error, its flight is abandoned rather than
+/// propagating the device-local error so a healthy follower compiles locally and succeeds.
+#[test]
+#[serial_test::serial(records)]
+fn device_poisoned_leader_abandons_flight_so_healthy_follower_succeeds() {
+    let counters = SharedCounters::new();
+    let store = Arc::new(SharedStore::default());
+    let flights = Arc::new(FlightCoordinator::new());
+    let limiter = Arc::new(CompilationLimiter::new());
+    let leader_claimed = Arc::new(Barrier::new(2));
+
+    let mut leader = shared_loader(
+        "cuda/ptx_sm90-llvm-tc-ibv",
+        2,
+        Arc::clone(&counters),
+        Arc::clone(&store),
+        Arc::clone(&flights),
+        Arc::clone(&limiter),
+        Duration::from_millis(30),
+    );
+    leader.target.compiler.failing_device_poison = Some(0);
+    *leader
+        .target
+        .compiler
+        .on_first_lower
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&leader_claimed));
+
+    let mut follower = shared_loader(
+        "cuda/ptx_sm90-llvm-tc-ibv",
+        2,
+        Arc::clone(&counters),
+        Arc::clone(&store),
+        Arc::clone(&flights),
+        Arc::clone(&limiter),
+        Duration::ZERO,
+    );
+
+    let (leader_result, follower_result) = std::thread::scope(|scope| {
+        let leader_handle = scope.spawn(|| {
+            let logger = ServerLogger::default();
+            leader.load(&Numbered(0), &id(0), &logger)
+        });
+        leader_claimed.wait();
+        let logger = ServerLogger::default();
+        let follower_result = follower.load(&Numbered(0), &id(0), &logger);
+        let leader_result = leader_handle
+            .join()
+            .expect("leader thread should not panic");
+        (leader_result, follower_result)
+    });
+
+    assert!(
+        leader_result
+            .expect_err("poisoned leader should fail")
+            .is_device_poisoned()
+    );
+    assert_eq!(follower_result.unwrap(), 0);
+    assert_eq!(counters.lowered.load(Ordering::SeqCst), 2);
+}
+
+/// Targets without persistent storage still deduplicate concurrent in-flight compilations without
+/// rechecking or writing the store.
+#[test]
+#[serial_test::serial(records)]
+fn claim_flights_deduplicates_without_persistence() {
+    let counters = SharedCounters::new();
+    let store = Arc::new(SharedStore::default());
+    let flights = Arc::new(FlightCoordinator::new());
+    let limiter = Arc::new(CompilationLimiter::new());
+    let barrier = Arc::new(Barrier::new(2));
+    let kernel_count = 4u32;
+
+    let mut loaders: Vec<_> = (0..2)
+        .map(|_| {
+            let mut loader = shared_loader(
+                "hip/gfx1201-llvm",
+                2,
+                Arc::clone(&counters),
+                Arc::clone(&store),
+                Arc::clone(&flights),
+                Arc::clone(&limiter),
+                Duration::from_millis(15),
+            );
+            loader.target.persists = false;
+            loader.target.refuse_store = true;
+            for number in 0..kernel_count {
+                loader.enqueue(Box::new(Numbered(number)), ());
+            }
+            loader
+        })
+        .collect();
+
+    std::thread::scope(|scope| {
+        for loader in loaders.iter_mut() {
+            let barrier = Arc::clone(&barrier);
+            scope.spawn(move || {
+                let logger = ServerLogger::default();
+                barrier.wait();
+                loader.compile_queued(&logger);
+            });
+        }
+    });
+
+    for loader in loaders.iter_mut() {
+        for number in 0..kernel_count {
+            assert_eq!(loader.get(&id(number)), Some(&number));
+        }
+    }
+    assert_eq!(
+        counters.lowered.load(Ordering::SeqCst),
+        kernel_count as usize
+    );
+    assert_eq!(counters.stored.load(Ordering::SeqCst), 0);
+}
+
+/// When an unrelated kernel retires between lookup and flight claim, `recheck_store` misses and
+/// the job compiles normally.
+#[test]
+#[serial_test::serial(records)]
+fn claim_flights_recheck_miss_compiles_normally_after_unrelated_retirement() {
+    let counters = SharedCounters::new();
+    let store = Arc::new(SharedStore::default());
+    let flights = Arc::new(FlightCoordinator::new());
+    let limiter = Arc::new(CompilationLimiter::new());
+    let peer_missed = Arc::new(Barrier::new(2));
+    let unrelated_retired = Arc::new(Barrier::new(2));
+
+    let mut peer = shared_loader(
+        "hip/gfx1201-llvm",
+        2,
+        Arc::clone(&counters),
+        Arc::clone(&store),
+        Arc::clone(&flights),
+        Arc::clone(&limiter),
+        Duration::ZERO,
+    );
+    peer.target.on_first_lookup_miss =
+        Some((Arc::clone(&peer_missed), Arc::clone(&unrelated_retired)));
+
+    let mut other = shared_loader(
+        "hip/gfx1201-llvm",
+        2,
+        Arc::clone(&counters),
+        Arc::clone(&store),
+        Arc::clone(&flights),
+        Arc::clone(&limiter),
+        Duration::ZERO,
+    );
+
+    std::thread::scope(|scope| {
+        let peer_handle = scope.spawn(|| {
+            let logger = ServerLogger::default();
+            peer.load(&Numbered(0), &id(0), &logger)
+        });
+        peer_missed.wait();
+        let logger = ServerLogger::default();
+        assert_eq!(other.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
+        assert_eq!(flights.retired_count(), 1);
+        unrelated_retired.wait();
+
+        assert_eq!(
+            peer_handle
+                .join()
+                .expect("peer thread should not panic")
+                .unwrap(),
+            0
+        );
+    });
+
+    assert_eq!(counters.lowered.load(Ordering::SeqCst), 2);
 }

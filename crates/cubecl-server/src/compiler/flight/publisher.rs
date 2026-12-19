@@ -11,7 +11,7 @@ use alloc::boxed::Box;
 #[cfg(multi_threading)]
 use core::any::Any;
 #[cfg(multi_threading)]
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 #[cfg(multi_threading)]
 use std::sync::{Condvar, Mutex, PoisonError};
 
@@ -70,20 +70,27 @@ enum FlightState {
     Abandoned,
 }
 
-/// Publishes one in-flight kernel compilation's outcome to waiting followers and tracks whether
-/// the leader persisted it before retiring.
+#[cfg(multi_threading)]
+const STORE_PENDING: u8 = 0;
+#[cfg(multi_threading)]
+const STORE_CLAIMED: u8 = 1;
+#[cfg(multi_threading)]
+const STORE_DONE: u8 = 2;
+
+/// Publishes one in-flight kernel compilation's outcome to waiting followers and coordinates
+/// single-writer persistence into the compilation store.
 ///
 /// # Guarantees
 ///
 /// At most one transition out of the in-flight state takes effect; later publish calls are
 /// ignored. Calls to [`wait`](Self::wait) serialize `share` access so `!Sync` artifacts remain
-/// sound to share.
+/// sound to share. At most one caller holds the store claim at any time until it is released or
+/// marked stored.
 #[cfg(multi_threading)]
 pub struct FlightPublisher {
     state: Mutex<FlightState>,
     changed: Condvar,
-    stored: AtomicBool,
-    retired: AtomicBool,
+    store_state: AtomicU8,
 }
 
 #[cfg(multi_threading)]
@@ -93,8 +100,7 @@ impl FlightPublisher {
         Self {
             state: Mutex::new(FlightState::InFlight),
             changed: Condvar::new(),
-            stored: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
+            store_state: AtomicU8::new(STORE_PENDING),
         }
     }
 
@@ -113,22 +119,44 @@ impl FlightPublisher {
         self.transition(FlightState::Abandoned);
     }
 
-    /// Records that the leader persisted its artifact into the compilation store.
+    /// Claims exclusive responsibility for persisting this flight's artifact into the store.
+    pub fn try_claim_store(&self) -> bool {
+        self.store_state
+            .compare_exchange(
+                STORE_PENDING,
+                STORE_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Records that this flight's artifact has been persisted into the compilation store.
     pub fn mark_stored(&self) {
-        self.stored.store(true, Ordering::Release);
+        self.store_state.store(STORE_DONE, Ordering::Release);
     }
 
-    /// Records that the leader has retired from the coordinator table.
-    pub fn mark_retired(&self) {
-        self.retired.store(true, Ordering::Release);
+    /// Releases an unfinished store claim so another loader sharing this flight may persist it.
+    pub fn release_store_claim(&self) {
+        let _ = self.store_state.compare_exchange(
+            STORE_CLAIMED,
+            STORE_PENDING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
-    /// Whether the leader already retired without persisting the artifact to the store.
-    pub fn retired_without_storing(&self) -> bool {
-        self.retired.load(Ordering::Acquire) && !self.stored.load(Ordering::Acquire)
+    /// Whether this flight's artifact has already been persisted into the compilation store.
+    #[cfg(test)]
+    pub fn is_stored(&self) -> bool {
+        self.store_state.load(Ordering::Acquire) == STORE_DONE
     }
 
     /// Blocks until the leader publishes or abandons, then clones the artifact via `share`.
+    ///
+    /// # Assumptions
+    ///
+    /// `share` is non-reentrant with respect to this publisher.
     pub fn wait<A: Send + 'static>(&self, share: impl FnOnce(&A) -> Option<A>) -> FlightOutcome<A> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         while matches!(*state, FlightState::InFlight) {
@@ -212,15 +240,61 @@ mod tests {
     }
 
     #[test]
-    fn retired_without_storing_is_true_only_after_retire_without_store() {
-        let unstored = FlightPublisher::in_flight();
-        assert!(!unstored.retired_without_storing());
-        unstored.mark_retired();
-        assert!(unstored.retired_without_storing());
+    fn publish_failed_returns_error_to_waiter() {
+        let publisher = FlightPublisher::in_flight();
+        publisher.publish_failed(LaunchError::Unknown {
+            reason: alloc::string::String::from("failed"),
+            backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+        });
 
-        let stored = FlightPublisher::in_flight();
-        stored.mark_stored();
-        stored.mark_retired();
-        assert!(!stored.retired_without_storing());
+        assert!(matches!(
+            publisher.wait::<u32>(|v| Some(*v)),
+            FlightOutcome::Failed(LaunchError::Unknown { .. })
+        ));
+    }
+
+    #[test]
+    fn publish_abandoned_returns_abandoned_to_waiter() {
+        let publisher = FlightPublisher::in_flight();
+        publisher.publish_abandoned();
+
+        assert!(matches!(
+            publisher.wait::<u32>(|v| Some(*v)),
+            FlightOutcome::Abandoned
+        ));
+    }
+
+    #[test]
+    fn try_claim_store_grants_only_first_claimer() {
+        let publisher = FlightPublisher::in_flight();
+        assert!(publisher.try_claim_store());
+        assert!(!publisher.try_claim_store());
+        assert!(!publisher.is_stored());
+    }
+
+    #[test]
+    fn release_store_claim_allows_another_claimer() {
+        let publisher = FlightPublisher::in_flight();
+        assert!(publisher.try_claim_store());
+        publisher.release_store_claim();
+        assert!(publisher.try_claim_store());
+    }
+
+    #[test]
+    fn mark_stored_sets_is_stored_and_blocks_claims() {
+        let publisher = FlightPublisher::in_flight();
+        assert!(publisher.try_claim_store());
+        publisher.mark_stored();
+        assert!(publisher.is_stored());
+        assert!(!publisher.try_claim_store());
+    }
+
+    #[test]
+    fn release_store_claim_does_not_clear_stored_state() {
+        let publisher = FlightPublisher::in_flight();
+        publisher.mark_stored();
+        publisher.release_store_claim();
+        assert!(publisher.is_stored());
+        assert!(!publisher.try_claim_store());
     }
 }

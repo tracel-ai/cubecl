@@ -87,9 +87,9 @@ pub struct KernelLoader<T: CompilationTarget> {
 
 impl<T: CompilationTarget> KernelLoader<T> {
     /// A loader holding nothing yet, bound to the active environment exactly
-    /// when `target` [persists](CompilationTarget::persists) what it compiles.
+    /// when `target` [persists](TargetInfo::persists) what it compiles.
     pub fn new(target: T) -> Self {
-        let bound = target.persists();
+        let bound = target.info().persists;
         let loaded = CompilationCache::new(bound);
         let work = match bound {
             true => persistent_store(UsedContent::Kernels.namespace(BuildStamp::current()))
@@ -415,7 +415,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
 
         self.claim_flights(&mut jobs, retired_before);
 
-        let compiling_count = jobs.iter().filter(|job| job.is_missing()).count();
+        let compiling_count = missing_count(&jobs);
         let following_count = jobs.iter().filter(|job| job.is_following()).count();
         let threads = self.parallelism.min(compiling_count).max(1);
         log_compilation_batch(compiling_count, following_count, jobs_len, threads);
@@ -447,6 +447,10 @@ impl<T: CompilationTarget> KernelLoader<T> {
     }
 
     /// Waits on peer flights, compiles any abandoned followers locally, and loads each follower.
+    ///
+    /// # Assumptions
+    ///
+    /// Every job in `followers` is in `Step::Following`.
     fn resolve_followers(
         &mut self,
         mut followers: Vec<Job<'_, T>>,
@@ -469,7 +473,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
     /// Compiles followers whose peer flights were abandoned, returning the worker thread count
     /// used (or `0` when every follower resolved without compiling).
     fn compile_fallback(&mut self, followers: &mut [Job<'_, T>], logger: &ServerLogger) -> usize {
-        let fallback_count = followers.iter().filter(|job| job.is_missing()).count();
+        let fallback_count = missing_count(followers);
         if fallback_count == 0 {
             return 0;
         }
@@ -480,21 +484,20 @@ impl<T: CompilationTarget> KernelLoader<T> {
     /// Coordinates missing jobs with peers sharing the same compilation scope, re-checking the
     /// store if a peer retired an entry while lookups ran.
     fn claim_flights(&mut self, jobs: &mut [Job<'_, T>], retired_before: u64) {
-        let Some(scope) = self.target.compilation_scope().map(String::from) else {
+        let info = self.target.info();
+        let Some(scope) = info.compilation_scope.map(String::from) else {
             return;
         };
-        let generation = self
-            .target
-            .persists()
-            .then(cubecl_environment::environment::generation);
+        let persists = info.persists;
+        let generation = persists.then(cubecl_environment::environment::generation);
         let built_by = BuildStamp::current();
-        for job in jobs.iter_mut().filter(|job| job.is_missing()) {
+        for job in missing_jobs(jobs) {
             job.claim_flight(&self.flights, &scope, generation, built_by);
         }
-        if !self.target.persists() || self.flights.retired_count() == retired_before {
+        if !persists || self.flights.retired_count() == retired_before {
             return;
         }
-        for job in jobs.iter_mut().filter(|job| job.is_missing()) {
+        for job in missing_jobs(jobs) {
             job.recheck_store(&mut self.target);
         }
     }
@@ -502,12 +505,12 @@ impl<T: CompilationTarget> KernelLoader<T> {
     /// Lowers, deduplicates by source, and finalizes every `Step::Missing` job in `jobs`,
     /// publishing each leader's flight slot as soon as its artifact or error is ready.
     fn compile_leaders(&mut self, jobs: &mut [Job<'_, T>], logger: &ServerLogger) {
-        let compiler = self.target.compiler();
+        let info = self.target.info();
+        let compiler = info.compiler;
+        let reuses = info.persists;
         let limiter = &self.limiter;
         let parallelism = self.parallelism;
-        let reuses = self.target.persists();
-        let mut missing: Vec<&mut Job<'_, T>> =
-            jobs.iter_mut().filter(|job| job.is_missing()).collect();
+        let mut missing: Vec<&mut Job<'_, T>> = missing_jobs(jobs).collect();
         for_each_at_once(&mut missing, parallelism, limiter, |job| {
             job.lower(compiler, logger);
             // With no artifact to reuse it by, a kernel finalizes on the thread
@@ -538,7 +541,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
                 _ => None,
             })
             .collect();
-        let compiler = self.target.compiler();
+        let compiler = self.target.info().compiler;
         // Those the store took by their source settle now; those waiting on
         // another kernel of the batch with the same source settle once it is
         // done, as they are loaded.
@@ -977,8 +980,8 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
         if self.is_missing() {
             return;
         }
-        self.publish_flight();
         self.mark_flight_stored();
+        self.publish_flight();
         self.flight = None;
         self.settle();
     }
@@ -997,7 +1000,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
                 Some(shared) => leader.publish_artifact(shared),
                 None => leader.abandon(),
             },
-            Step::Failed(err) => leader.publish_failure(err.clone()),
+            Step::Failed(err) => publish_flight_failure(leader, err),
             Step::Missing | Step::Following(_) | Step::Lowered { .. } | Step::Waiting { .. } => {}
         }
     }
@@ -1095,7 +1098,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
         else {
             return;
         };
-        if !target.persists() {
+        if !target.info().persists {
             return;
         }
 
@@ -1168,45 +1171,178 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
             },
         };
         if self.is_lowered() {
-            limiter.limit(parallelism, || self.finalize(target.compiler()));
+            limiter.limit(parallelism, || self.finalize(target.info().compiler));
         }
         self.publish_flight();
     }
 
-    /// Whether a successfully loaded artifact must be written to `target`'s compilation store.
-    fn needs_store(&self, target: &T, outcome: CompilationOutcome) -> bool {
-        if outcome != CompilationOutcome::Loaded {
-            return true;
-        }
-        let Some(followed) = self.followed.as_ref() else {
-            return false;
-        };
-        let generation_switched = target.persists()
-            && followed
-                .generation
-                .is_some_and(|claimed| claimed != cubecl_environment::environment::generation());
-        generation_switched || followed.follower.retired_without_storing()
-    }
-
-    /// Persists a loaded artifact when needed and notifies both the statistics collector and the
-    /// active leader flight.
+    /// Persists a loaded artifact when needed and coordinates single-writer storage across
+    /// concurrent peer flights.
     fn store_loaded(
         &mut self,
         target: &mut T,
         artifact: ArtifactOf<T>,
         source: Option<&str>,
-        needs_store: bool,
+        outcome: CompilationOutcome,
     ) -> bool {
-        if !needs_store {
+        match outcome {
+            CompilationOutcome::Loaded => self.store_followed(target, artifact, source),
+            CompilationOutcome::Compiled | CompilationOutcome::Rekeyed => {
+                self.store_compiled(target, artifact, source)
+            }
+        }
+    }
+
+    /// Persists an artifact received from a peer flight, either into a newly switched environment
+    /// or as the winning store claimer for the flight's generation.
+    fn store_followed(
+        &mut self,
+        target: &mut T,
+        artifact: ArtifactOf<T>,
+        source: Option<&str>,
+    ) -> bool {
+        let Some(followed) = self.followed.as_ref() else {
+            return false;
+        };
+        if !target.info().persists {
             return false;
         }
-        let stored = target.store(&self.id, artifact, source);
-        if !stored {
+        let generation_switched = followed
+            .generation
+            .is_some_and(|claimed| claimed != cubecl_environment::environment::generation());
+        if generation_switched {
+            return persist_store(target, &self.id, &mut self.count, artifact, source);
+        }
+        if !followed.follower.try_claim_store() {
             return false;
         }
-        self.count.record(KernelHandling::Stored);
+        if !persist_store(target, &self.id, &mut self.count, artifact, source) {
+            followed.follower.release_store_claim();
+            return false;
+        }
+        followed.follower.mark_stored();
+        true
+    }
+
+    /// Persists a locally compiled or rekeyed artifact, coordinating with followers when an active
+    /// flight exists without shared-source indexing.
+    fn store_compiled(
+        &mut self,
+        target: &mut T,
+        artifact: ArtifactOf<T>,
+        source: Option<&str>,
+    ) -> bool {
+        let can_coordinate = source.is_none() && target.info().persists;
+        if !can_coordinate {
+            return self.persist_and_mark_flight(target, artifact, source);
+        }
+        let Some(leader) = self.flight.as_ref() else {
+            return self.persist_and_mark_flight(target, artifact, source);
+        };
+        if !leader.try_claim_store() {
+            return false;
+        }
+        if !persist_store(target, &self.id, &mut self.count, artifact, source) {
+            leader.release_store_claim();
+            return false;
+        }
+        leader.mark_stored();
+        true
+    }
+
+    /// Persists `artifact` directly and marks any active leader flight as stored.
+    fn persist_and_mark_flight(
+        &mut self,
+        target: &mut T,
+        artifact: ArtifactOf<T>,
+        source: Option<&str>,
+    ) -> bool {
+        if !persist_store(target, &self.id, &mut self.count, artifact, source) {
+            return false;
+        }
         self.mark_flight_stored();
         true
+    }
+
+    /// Evaluates register-spill refusal, loads `artifact` onto `target`, and persists it on
+    /// success.
+    fn load_ready(
+        self,
+        target: &mut T,
+        refusal: SpillRefusal,
+        artifact: ArtifactOf<T>,
+        source: Option<String>,
+        outcome: CompilationOutcome,
+    ) -> JobOutcome<T> {
+        let started = Instant::now();
+        let spill = refusal
+            .refuses_any()
+            .then(|| T::Compiler::spill_report(&artifact))
+            .flatten()
+            .filter(SpillReport::spills);
+        let refused = spill.filter(|_| refusal.everywhere);
+        let loaded = match refused {
+            Some(report) => Err(spill_refused(self.kernel, report)),
+            None => target.load(&self.id, &artifact),
+        };
+        let mut job_outcome = match loaded {
+            Ok(loaded) => self.finish_loaded(
+                target,
+                loaded,
+                artifact,
+                source.as_deref(),
+                outcome,
+                started,
+            ),
+            Err(err) => self.record_refusal(err),
+        };
+        job_outcome.spill = spill;
+        job_outcome
+    }
+
+    /// Records load duration, persists the artifact if needed, and closes the compilation record.
+    fn finish_loaded(
+        mut self,
+        target: &mut T,
+        loaded: T::Loaded,
+        artifact: ArtifactOf<T>,
+        source: Option<&str>,
+        outcome: CompilationOutcome,
+        started: Instant,
+    ) -> JobOutcome<T> {
+        self.recording.worked(started.elapsed());
+        let stored = self.store_loaded(target, artifact, source, outcome);
+        self.recording.close(outcome, stored);
+        JobOutcome {
+            id: self.id,
+            result: Ok(loaded),
+            stored,
+            spill: None,
+        }
+    }
+
+    /// Records a device or spill refusal on the statistics collector and returns its failed
+    /// outcome.
+    fn record_refusal(mut self, err: CompilationError) -> JobOutcome<T> {
+        // Settled as obtained before the device saw it: the refusal is counted on its own.
+        self.count.record(KernelHandling::Refused);
+        self.fail_outcome(err.into())
+    }
+
+    /// Returns a failed outcome, reporting the failure to the collector when issued for work.
+    fn fail_outcome(self, err: LaunchError) -> JobOutcome<T> {
+        // A race's candidate that fails is dropped from its race, silently;
+        // the work's kernel that fails is one its launches can never run,
+        // which a pass discarding them hears only here.
+        if self.purpose == LaunchPurpose::Work {
+            self.count.fail_work(&self.id.kernel, &err);
+        }
+        JobOutcome {
+            id: self.id,
+            result: Err(err),
+            stored: false,
+            spill: None,
+        }
     }
 
     /// Loads the artifact on the device, keeps it in the store when it was
@@ -1232,63 +1368,61 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
         // batch grows: a waiting one settles now, its source done.
         self.settle();
 
-        let mut stored = false;
-        let mut spill = None;
         let step = core::mem::replace(&mut self.step, Step::Missing);
-        let result = match step {
+        match step {
             Step::Ready {
                 artifact,
                 source,
                 outcome,
-            } => {
-                let started = Instant::now();
-                spill = refusal
-                    .refuses_any()
-                    .then(|| T::Compiler::spill_report(&artifact))
-                    .flatten()
-                    .filter(SpillReport::spills);
-                let refused = spill.filter(|_| refusal.everywhere);
-                let loaded = match refused {
-                    Some(report) => Err(spill_refused(self.kernel, report)),
-                    None => target.load(&self.id, &artifact),
-                };
-                match loaded {
-                    Ok(loaded) => {
-                        self.recording.worked(started.elapsed());
-                        let needs_store = self.needs_store(target, outcome);
-                        stored =
-                            self.store_loaded(target, artifact, source.as_deref(), needs_store);
-                        self.recording.close(outcome, stored);
-                        Ok(loaded)
-                    }
-                    Err(err) => {
-                        // Settled as obtained before the device saw it: the
-                        // refusal is counted on its own.
-                        self.count.record(KernelHandling::Refused);
-                        Err(err.into())
-                    }
-                }
-            }
-            Step::Failed(err) => Err(err),
+            } => self.load_ready(target, refusal, artifact, source, outcome),
+            Step::Failed(err) => self.fail_outcome(err),
             Step::Missing | Step::Following(_) | Step::Lowered { .. } | Step::Waiting { .. } => {
                 unreachable!("every job is lowered, then finalized or reused, or failed")
             }
-        };
-        // A race's candidate that fails is dropped from its race, silently;
-        // the work's kernel that fails is one its launches can never run,
-        // which a pass discarding them hears only here.
-        if let Err(err) = &result
-            && self.purpose == LaunchPurpose::Work
-        {
-            self.count.fail_work(&self.id.kernel, err);
-        }
-        JobOutcome {
-            id: self.id,
-            result,
-            stored,
-            spill,
         }
     }
+}
+
+/// Counts jobs still awaiting compilation.
+fn missing_count<T: CompilationTarget>(jobs: &[Job<'_, T>]) -> usize {
+    jobs.iter().filter(|job| job.is_missing()).count()
+}
+
+/// Iterates mutably over jobs still awaiting compilation.
+fn missing_jobs<'a, 'k, T: CompilationTarget>(
+    jobs: &'a mut [Job<'k, T>],
+) -> impl Iterator<Item = &'a mut Job<'k, T>> {
+    jobs.iter_mut().filter(|job| job.is_missing())
+}
+
+/// Whether `error` reflects a failure local to the compiling device rather than a deterministic
+/// compilation failure shared across compatible devices.
+fn is_device_local_failure(error: &LaunchError) -> bool {
+    error.is_device_poisoned() || matches!(error, LaunchError::OutOfMemory { .. })
+}
+
+/// Abandons `leader` on device-local failures so healthy peers compile locally, and propagates
+/// deterministic compilation errors otherwise.
+fn publish_flight_failure(leader: &mut FlightLeader, error: &LaunchError) {
+    match is_device_local_failure(error) {
+        true => leader.abandon(),
+        false => leader.publish_failure(error.clone()),
+    }
+}
+
+/// Writes `artifact` to `target`'s store and records `KernelHandling::Stored` on success.
+fn persist_store<T: CompilationTarget>(
+    target: &mut T,
+    id: &ArtifactId<VariantOf<T>>,
+    count: &mut JobCount,
+    artifact: ArtifactOf<T>,
+    source: Option<&str>,
+) -> bool {
+    if !target.store(id, artifact, source) {
+        return false;
+    }
+    count.record(KernelHandling::Stored);
+    true
 }
 
 /// Runs one kernel's compiler step, a panic inside it becoming that kernel's
@@ -1327,28 +1461,23 @@ fn log_compilation_batch(
     asked_count: usize,
     threads: usize,
 ) {
-    if compiling_count > 1 && following_count > 0 {
-        log::info!(
+    match (compiling_count, following_count) {
+        (2.., 1..) => log::info!(
             target: "cubecl::compilation",
             "Compiling {compiling_count} kernels together ({asked_count} asked, {following_count} \
              in flight on another device, the rest read from the store) on {threads} threads",
-        );
-        return;
-    }
-    if compiling_count > 1 {
-        log::info!(
+        ),
+        (2.., 0) => log::info!(
             target: "cubecl::compilation",
             "Compiling {compiling_count} kernels together ({asked_count} asked, the rest read \
              from the store) on {threads} threads",
-        );
-        return;
-    }
-    if compiling_count == 0 && following_count > 1 {
-        log::debug!(
+        ),
+        (0, 2..) => log::debug!(
             target: "cubecl::compilation",
             "Waiting on {following_count} kernels already compiling on another device \
              ({asked_count} asked)",
-        );
+        ),
+        _ => {}
     }
 }
 
@@ -1382,6 +1511,41 @@ fn run_next_slot<J>(
     })
 }
 
+/// Runs `work` across `jobs` in parallel on scoped worker threads, bounded globally by `limiter`.
+#[cfg(multi_threading)]
+fn run_parallel<J: Send>(
+    jobs: &mut [J],
+    parallelism: usize,
+    limiter: &CompilationLimiter,
+    work: impl Fn(&mut J) + Sync,
+) {
+    use core::sync::atomic::AtomicUsize;
+
+    let slots: Vec<std::sync::Mutex<&mut J>> = jobs.iter_mut().map(std::sync::Mutex::new).collect();
+    let next = AtomicUsize::new(0);
+    let panic = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..parallelism.min(slots.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    cubecl_common::device_handle::ProcessCpus::get().spread_current_thread();
+                    while run_next_slot(&slots, &next, parallelism, limiter, &work) {}
+                })
+            })
+            .collect();
+        // Every worker is joined, so the scope itself never panics: left
+        // to it, a worker's panic comes out as "a scoped thread panicked",
+        // its message gone.
+        workers
+            .into_iter()
+            .fold(None, |first, worker| first.or(worker.join().err()))
+    });
+    // The first panic goes on with its own payload, as it would have
+    // on one thread.
+    if let Some(payload) = panic {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 /// Runs `work` on every job, on up to `parallelism` threads at once, bounded across all loaders
 /// by `limiter`, each taking the next job as it finishes one: kernels differ by orders of
 /// magnitude in how long they take to compile, so a fixed split would leave threads idle behind
@@ -1394,33 +1558,7 @@ fn for_each_at_once<J: Send>(
 ) {
     #[cfg(multi_threading)]
     if jobs.len() > 1 && parallelism > 1 {
-        use core::sync::atomic::AtomicUsize;
-
-        let slots: Vec<std::sync::Mutex<&mut J>> =
-            jobs.iter_mut().map(std::sync::Mutex::new).collect();
-        let next = AtomicUsize::new(0);
-        let panic = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..parallelism.min(slots.len()))
-                .map(|_| {
-                    scope.spawn(|| {
-                        cubecl_common::device_handle::ProcessCpus::get().spread_current_thread();
-                        while run_next_slot(&slots, &next, parallelism, limiter, &work) {}
-                    })
-                })
-                .collect();
-            // Every worker is joined, so the scope itself never panics: left
-            // to it, a worker's panic comes out as "a scoped thread panicked",
-            // its message gone.
-            workers
-                .into_iter()
-                .fold(None, |first, worker| first.or(worker.join().err()))
-        });
-        // The first panic goes on with its own payload, as it would have
-        // on one thread.
-        if let Some(payload) = panic {
-            std::panic::resume_unwind(payload);
-        }
-        return;
+        return run_parallel(jobs, parallelism, limiter, work);
     }
 
     for job in jobs.iter_mut() {
@@ -1433,7 +1571,7 @@ fn for_each_at_once<J: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compiler::CompilationError;
+    use crate::compiler::{CompilationError, TargetInfo};
     use crate::id::KernelId;
     use crate::kernel::{KernelDefinition, KernelMetadata};
     use alloc::collections::BTreeSet;
@@ -2438,7 +2576,7 @@ mod tests {
         (loader, store())
     }
 
-    pub(super) fn id(number: u32) -> ArtifactId<()> {
+    pub fn id(number: u32) -> ArtifactId<()> {
         ArtifactId {
             kernel: Numbered(number).id(),
             variant: (),
@@ -2448,7 +2586,7 @@ mod tests {
     /// A kernel the fake compiler tells apart by its number, and never
     /// expands.
     #[derive(Debug)]
-    pub(super) struct Numbered(pub(super) u32);
+    pub struct Numbered(pub u32);
 
     impl KernelMetadata for Numbered {
         fn id(&self) -> KernelId {
@@ -2599,12 +2737,12 @@ mod tests {
         type Compiler = FakeCompiler;
         type Loaded = u32;
 
-        fn compiler(&self) -> &FakeCompiler {
-            &self.compiler
-        }
-
-        fn persists(&self) -> bool {
-            !self.storeless
+        fn info(&self) -> TargetInfo<'_, FakeCompiler> {
+            TargetInfo {
+                compiler: &self.compiler,
+                persists: !self.storeless,
+                compilation_scope: None,
+            }
         }
 
         fn stored(&mut self, _id: &ArtifactId<()>) -> Option<u32> {

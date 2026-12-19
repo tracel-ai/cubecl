@@ -8,7 +8,7 @@ use crate::{WgpuCompiledKernel, WgpuCompiler};
 use cubecl_core::server::MetadataBindingInfo;
 #[cfg(feature = "spirv")]
 use cubecl_environment::persistence::Store;
-use cubecl_server::compiler::{ArtifactId, CompilationError, CompilationTarget};
+use cubecl_server::compiler::{ArtifactId, CompilationError, CompilationTarget, TargetInfo};
 #[cfg(feature = "spirv")]
 use cubecl_server::compiler::{KernelCacheKey, store_compiled};
 
@@ -54,13 +54,19 @@ pub struct WgpuPipelines<C> {
     properties_hash: u64,
     #[cfg(feature = "spirv")]
     built_by: cubecl_environment::environment::BuildStamp,
-    /// Stable scope identifying compatible SPIR-V targets across devices.
+    /// Stable scope identifying compatible SPIR-V targets across devices, or `None` when the
+    /// compiler does not emit SPIR-V.
     #[cfg(feature = "spirv")]
-    scope: alloc::string::String,
+    scope: Option<alloc::string::String>,
 }
 
-impl<C> WgpuPipelines<C> {
+impl<C: WgpuCompiler> WgpuPipelines<C> {
     /// Pipelines built by `compiler`'s device, with nothing built yet.
+    ///
+    /// # Assumptions
+    ///
+    /// When SPIR-V is enabled, `fingerprint` and `properties_hash` describe `compiler`'s adapter
+    /// and device properties.
     pub fn new(
         compiler: WgpuArtifactCompiler<C>,
         #[cfg(feature = "spirv")] spirv_store: Option<
@@ -68,10 +74,11 @@ impl<C> WgpuPipelines<C> {
         >,
         #[cfg(feature = "spirv")] fingerprint: alloc::string::String,
         #[cfg(feature = "spirv")] properties_hash: u64,
-        #[cfg(feature = "spirv")] vulkan_options: cubecl_core::VulkanCompilationOptions,
     ) -> Self {
         #[cfg(feature = "spirv")]
-        let scope = spirv_scope(&fingerprint, properties_hash, &vulkan_options);
+        let scope = compiler
+            .spirv_options()
+            .map(|vulkan| spirv_scope(&fingerprint, properties_hash, vulkan));
         Self {
             compiler,
             #[cfg(feature = "spirv")]
@@ -90,24 +97,18 @@ impl<C: WgpuCompiler> CompilationTarget for WgpuPipelines<C> {
     type Compiler = WgpuArtifactCompiler<C>;
     type Loaded = WgpuCompiledKernel;
 
-    fn compiler(&self) -> &WgpuArtifactCompiler<C> {
-        &self.compiler
-    }
-
     /// WGSL is compiled by the driver on every run, so without the SPIR-V
     /// store there is nothing persisted for a switch to invalidate.
-    fn persists(&self) -> bool {
+    fn info(&self) -> TargetInfo<'_, WgpuArtifactCompiler<C>> {
         #[cfg(feature = "spirv")]
-        return self.spirv_store.is_some();
+        let (persists, compilation_scope) = (self.spirv_store.is_some(), self.scope.as_deref());
         #[cfg(not(feature = "spirv"))]
-        return false;
-    }
-
-    fn compilation_scope(&self) -> Option<&str> {
-        #[cfg(feature = "spirv")]
-        return self.compiler.uses_spirv().then_some(self.scope.as_str());
-        #[cfg(not(feature = "spirv"))]
-        return None;
+        let (persists, compilation_scope) = (false, None);
+        TargetInfo {
+            compiler: &self.compiler,
+            persists,
+            compilation_scope,
+        }
     }
 
     #[allow(unused_variables)]

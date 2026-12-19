@@ -4,7 +4,7 @@
 use crate::compute::artifact::{MetalArtifact, MetalArtifactCompiler, MslCacheEntry};
 use cubecl_core::prelude::*;
 use cubecl_server::compiler::{
-    ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget,
+    ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, TargetInfo,
 };
 use cubecl_server::kernel::BufferIOAttr;
 use objc2::rc::Retained;
@@ -64,16 +64,12 @@ impl CompilationTarget for MetalPipelines {
     type Compiler = MetalArtifactCompiler;
     type Loaded = MetalCompiledKernel;
 
-    fn compiler(&self) -> &MetalArtifactCompiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
-        self.msl_store.persists()
-    }
-
-    fn compilation_scope(&self) -> Option<&str> {
-        Some(self.msl_store.scope())
+    fn info(&self) -> TargetInfo<'_, MetalArtifactCompiler> {
+        TargetInfo {
+            compiler: &self.compiler,
+            persists: self.msl_store.persists(),
+            compilation_scope: Some(self.msl_store.scope()),
+        }
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<MetalArtifact> {

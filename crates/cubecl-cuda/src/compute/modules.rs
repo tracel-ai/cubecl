@@ -9,6 +9,7 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
+    TargetInfo,
 };
 use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
@@ -26,8 +27,7 @@ pub struct CudaModules {
     /// there is no source to keep it by.
     ptx_store: ArtifactStore<CudaArtifact>,
     /// Target scope for cross-device in-flight compilation deduplication, including tensor-core
-    /// support so GPUs sharing an SM version with different tensor-core capabilities never share
-    /// artifacts.
+    /// support and metadata parameter passing mode so incompatible targets never share artifacts.
     scope: String,
 }
 
@@ -47,6 +47,10 @@ pub struct CudaCompiledKernel {
 
 impl CudaModules {
     /// `backend` is which one compiles here; see [`cache_namespace`].
+    ///
+    /// # Assumptions
+    ///
+    /// `compiler`'s `options.arch` and `options.cpp` match the active device and `backend`.
     pub fn new(compiler: CudaArtifactCompiler, backend: CudaBackend) -> Self {
         let target = compiler.target();
         let fingerprint = cache_namespace(
@@ -62,7 +66,8 @@ impl CudaModules {
             },
             fingerprint,
         );
-        let scope = compilation_scope_for(ptx_store.scope(), target.arch);
+        let scope =
+            compilation_scope_for(ptx_store.scope(), target.arch, target.options.info_by_value);
 
         Self {
             ptx_store,
@@ -76,16 +81,12 @@ impl CompilationTarget for CudaModules {
     type Compiler = CudaArtifactCompiler;
     type Loaded = CudaCompiledKernel;
 
-    fn compiler(&self) -> &CudaArtifactCompiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
-        self.ptx_store.persists()
-    }
-
-    fn compilation_scope(&self) -> Option<&str> {
-        Some(&self.scope)
+    fn info(&self) -> TargetInfo<'_, CudaArtifactCompiler> {
+        TargetInfo {
+            compiler: &self.compiler,
+            persists: self.ptx_store.persists(),
+            compilation_scope: Some(&self.scope),
+        }
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<CudaArtifact> {
@@ -140,13 +141,23 @@ impl CompilationTarget for CudaModules {
     }
 }
 
-/// Builds the cross-device compilation scope from `store_scope` and `arch`, distinguishing GPUs
-/// that share an SM version but differ in tensor-core support (such as `sm_75` GTX vs RTX/Tesla).
-fn compilation_scope_for(store_scope: &str, arch: cubecl_core::ir::nvidia::SmArch) -> String {
-    match arch.tensor_cores() {
-        true => format!("{store_scope}-tc"),
-        false => format!("{store_scope}-notc"),
-    }
+/// Builds the cross-device compilation scope from `store_scope`, `arch`, and `info_by_value`,
+/// distinguishing GPUs that share an SM version but differ in tensor-core support (such as
+/// `sm_75` GTX vs RTX/Tesla) or metadata parameter passing layout.
+fn compilation_scope_for(
+    store_scope: &str,
+    arch: cubecl_core::ir::nvidia::SmArch,
+    info_by_value: bool,
+) -> String {
+    let tc = match arch.tensor_cores() {
+        true => "tc",
+        false => "notc",
+    };
+    let info = match info_by_value {
+        true => "ibv",
+        false => "ibuf",
+    };
+    format!("{store_scope}-{tc}-{info}")
 }
 
 /// The namespace a backend's compiled artifacts live under.
@@ -370,8 +381,16 @@ mod tests {
     #[test]
     fn compilation_scope_separates_tensor_core_support() {
         assert_ne!(
-            compilation_scope_for("cuda/ptx_sm75-llvm", SmArch::new(75, true)),
-            compilation_scope_for("cuda/ptx_sm75-llvm", SmArch::new(75, false)),
+            compilation_scope_for("cuda/ptx_sm75-llvm", SmArch::new(75, true), true),
+            compilation_scope_for("cuda/ptx_sm75-llvm", SmArch::new(75, false), true),
+        );
+    }
+
+    #[test]
+    fn compilation_scope_separates_info_by_value() {
+        assert_ne!(
+            compilation_scope_for("cuda/ptx_sm86-llvm", SmArch::new(86, true), true),
+            compilation_scope_for("cuda/ptx_sm86-llvm", SmArch::new(86, true), false),
         );
     }
 }
