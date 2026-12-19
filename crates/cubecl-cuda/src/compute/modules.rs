@@ -79,6 +79,14 @@ impl CompilationTarget for CudaModules {
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<CudaArtifact> {
         crate::aot::lookup(&id.kernel, self.compiler.target().arch.version())
+            .map(|image| CudaArtifact {
+                entrypoint_name: image.entrypoint_name,
+                shared_mem_bytes: image.shared_mem_bytes,
+                io: image.io,
+                cubin: image.binary,
+                ptx: Vec::new(),
+                assembler_log: String::new(),
+            })
             .or_else(|| self.ptx_store.take(&id.kernel))
     }
 
@@ -91,7 +99,9 @@ impl CompilationTarget for CudaModules {
         id: &ArtifactId<()>,
         artifact: &CudaArtifact,
     ) -> Result<CudaCompiledKernel, CompilationError> {
-        dump_ptx(&id.kernel, &artifact.entrypoint_name, &artifact.ptx);
+        if !artifact.ptx.is_empty() {
+            dump_ptx(&id.kernel, &artifact.entrypoint_name, &artifact.ptx);
+        }
 
         let func_name = CString::new(artifact.entrypoint_name.clone()).unwrap();
         let line_info = id.kernel.debug_info() != DebugInfo::None;
@@ -102,7 +112,7 @@ impl CompilationTarget for CudaModules {
         // again from its PTX.
         let module = unsafe {
             match load_cubin(&artifact.cubin) {
-                Err(err) if !poisons_device(err.0) => {
+                Err(err) if !artifact.ptx.is_empty() && !poisons_device(err.0) => {
                     load_cubin(&self.compiler.assemble(&artifact.ptx, line_info)?.cubin)
                 }
                 loaded => loaded,

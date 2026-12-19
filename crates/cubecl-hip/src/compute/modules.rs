@@ -85,6 +85,12 @@ impl CompilationTarget for HipModules {
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<HipArtifact> {
         crate::aot::lookup(&id.kernel, self.compiler.options().target.clone())
+            .map(|image| HipArtifact {
+                entrypoint_name: image.entrypoint_name,
+                shared_mem_bytes: image.shared_mem_bytes,
+                io: image.io,
+                binary: image.binary,
+            })
             .or_else(|| self.store.take(&id.kernel))
     }
 
