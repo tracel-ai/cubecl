@@ -2,6 +2,7 @@
 extern crate derive_new;
 extern crate alloc;
 
+pub mod artifacts;
 pub mod compiler;
 mod compute;
 mod device;

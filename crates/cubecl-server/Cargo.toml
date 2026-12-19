@@ -20,7 +20,7 @@ workspace = true
 autotune-checks = ["cubecl-runtime/autotune-checks"]
 default = ["std", "storage-bytes", "persistence", "cubecl-runtime/default"]
 exclusive-memory-only = ["cubecl-runtime/exclusive-memory-only"]
-persistence = ["std", "cubecl-runtime/persistence", "dep:ciborium"]
+persistence = ["std", "cubecl-runtime/persistence"]
 profile-tracy = ["cubecl-runtime/profile-tracy", "dep:tracy-client"]
 std = ["cubecl-runtime/std", "cubecl-common/std", "cubecl-environment/std", "thiserror/std"]
 storage-bytes = []
@@ -32,8 +32,8 @@ tokio = ["cubecl-runtime/tokio"]
 log = { workspace = true }
 
 bytemuck = { workspace = true }
-# Reads the kernel keys a prune decides by.
-ciborium = { workspace = true, features = ["std"], optional = true }
+# Artifact interchange and persistent cache keys.
+ciborium = { workspace = true }
 cfg-if = { workspace = true }
 cubecl-common = { workspace = true, features = [
     "serde",

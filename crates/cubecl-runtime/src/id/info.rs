@@ -13,6 +13,12 @@ pub struct Info {
 }
 
 impl Info {
+    // A build script and the binary importing its kernels compile the argument
+    // type in separate crates. TypeId can differ even with identical sources.
+    pub(crate) fn stable_key(&self) -> (&'static str, StableHash) {
+        (self.value.dyn_type_name(), self.value.dyn_hash_one())
+    }
+
     /// Comptime arguments compared, hashed and printed as `value` is.
     pub fn new<T: 'static + PartialEq + Eq + Hash + core::fmt::Debug + Send + Sync>(
         value: T,
@@ -51,6 +57,7 @@ impl Hash for Info {
 /// follow that hasher's own algorithm.
 trait Keyable: core::fmt::Debug + Send + Sync {
     fn dyn_type_id(&self) -> TypeId;
+    fn dyn_type_name(&self) -> &'static str;
     fn dyn_eq(&self, other: &dyn Keyable) -> bool;
     fn dyn_hash(&self, state: &mut dyn Hasher);
     fn dyn_hash_one(&self) -> StableHash;
@@ -63,6 +70,10 @@ impl<T: 'static + PartialEq + Eq + Hash + core::fmt::Debug + Send + Sync> Keyabl
             .as_any()
             .downcast_ref::<T>()
             .is_some_and(|other| self == other)
+    }
+
+    fn dyn_type_name(&self) -> &'static str {
+        core::any::type_name::<T>()
     }
 
     fn dyn_type_id(&self) -> TypeId {

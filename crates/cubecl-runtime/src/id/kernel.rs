@@ -231,11 +231,11 @@ fn suffix_unless_default<T: Default + PartialEq + core::fmt::Debug>(setting: &T)
 }
 
 /// Hashes everything of `id` but its type into `state`, in the order both of its hashes use.
-fn hash_settings<H: Hasher>(id: &KernelId, state: &mut H) {
+fn hash_settings<H: Hasher>(id: &KernelId, info: impl Hash, state: &mut H) {
     id.address_type.hash(state);
     id.cube_dim.hash(state);
     id.mode.hash(state);
-    id.info.hash(state);
+    info.hash(state);
     hash_unless_default(&id.debug_info, state);
     hash_unless_default(&id.float_contraction, state);
     hash_unless_default(&id.narrow_bindings, state);
@@ -244,14 +244,14 @@ fn hash_settings<H: Hasher>(id: &KernelId, state: &mut H) {
 /// The in-process hash: the type by its id, then the settings.
 fn hash_kernel_id<H: Hasher>(id: &KernelId, state: &mut H) {
     id.type_id.hash(state);
-    hash_settings(id, state);
+    hash_settings(id, &id.info, state);
 }
 
 /// The hash across runs: the type by its name, then the settings.
 fn stable_hash(id: &KernelId) -> StableHash {
     let mut hasher = StableHasher::new();
     id.type_name.hash(&mut hasher);
-    hash_settings(id, &mut hasher);
+    hash_settings(id, id.info.as_ref().map(Info::stable_key), &mut hasher);
     hasher.finalize()
 }
 
@@ -328,6 +328,14 @@ mod tests {
             KernelId::new::<()>().with_info("1").stable_format(),
             "()-u32-Dim3 { x: 1, y: 1, z: 1 }-Checked-Some(\"1\")"
         );
+    }
+
+    #[test]
+    fn stable_hash_includes_comptime_type_and_value() {
+        let id = KernelId::new::<()>();
+        let hash = id.clone().with_info(1u32).stable_hash();
+        assert_ne!(hash, id.clone().with_info(1i32).stable_hash());
+        assert_ne!(hash, id.with_info(2u32).stable_hash());
     }
 
     #[test]
