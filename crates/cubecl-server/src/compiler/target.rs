@@ -114,6 +114,15 @@ pub trait CompilationTarget {
     /// they mirror, so the [`KernelLoader`](super::KernelLoader) drops them.
     fn persists(&self) -> bool;
 
+    /// An explicitly registered image takes precedence over persistent artifacts.
+    /// A target miss falls through. An invalid matching image fails the launch.
+    fn registered(
+        &self,
+        _id: &ArtifactId<VariantOf<Self>>,
+    ) -> Result<Option<ArtifactOf<Self>>, CompilationError> {
+        Ok(None)
+    }
+
     /// Takes the artifact the compilation store holds for `id` out of it, to
     /// be loaded; `None` when there is no store or it holds nothing for `id`.
     fn stored(&mut self, id: &ArtifactId<VariantOf<Self>>) -> Option<ArtifactOf<Self>>;

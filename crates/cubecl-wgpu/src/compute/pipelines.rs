@@ -94,6 +94,13 @@ impl<C: WgpuCompiler> CompilationTarget for WgpuPipelines<C> {
         return false;
     }
 
+    fn registered(
+        &self,
+        id: &ArtifactId<MetadataLayout>,
+    ) -> Result<Option<WgpuArtifact>, CompilationError> {
+        Ok(self.compiler.registered(id))
+    }
+
     #[allow(unused_variables)]
     fn stored(&mut self, id: &ArtifactId<MetadataLayout>) -> Option<WgpuArtifact> {
         #[cfg(not(feature = "spirv"))]
@@ -116,6 +123,7 @@ impl<C: WgpuCompiler> CompilationTarget for WgpuPipelines<C> {
                 entrypoint_name: entry.entrypoint_name,
                 // SPIR-V reaches the device as an assembled module, never as text.
                 source: String::new(),
+                bindings: None,
                 lang: "spv",
                 io: entry.kernel.io.clone().map(Arc::from),
                 repr: Some(AutoRepresentation::SpirV(entry.kernel)),

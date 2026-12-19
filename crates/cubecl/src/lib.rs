@@ -15,6 +15,27 @@
 //! # #[cfg(not(feature = "wgpu"))]
 //! # fn main() {}
 //! ```
+//!
+//! # Registering precompiled kernels
+//!
+//! Each runtime exposes `aot::NativeImage::register`. The application builds and
+//! packages the images, then registers them before launching a specialization.
+//! Registration is unsafe. Only supply trusted code matching the exact kernel
+//! ABI, execution mode, target features and buffer access modes.
+//!
+//! | Runtime | Image | Target in addition to the kernel ID |
+//! | --- | --- | --- |
+//! | CUDA | CUBIN | Compute capability |
+//! | HIP | Code object | Architecture name including feature suffixes |
+//! | CPU | LLVM-generated object | Host target and exact buffer alignment |
+//! | Metal | Metal library | Device name |
+//! | WGPU | WGSL, SPIR-V or MSL | Graphics API, adapter fingerprint, shader language and metadata layout |
+//!
+//! WGPU still creates a pipeline and the driver compiles text shaders. Metal
+//! builds a pipeline from the library. CPU objects are linked on first use.
+//! A registered image takes precedence over persistent artifacts. Other
+//! targets follow the ordinary compilation path. Loading a matching image
+//! that fails returns an error. Registration leaves loaded kernels in place.
 
 extern crate alloc;
 

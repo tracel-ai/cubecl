@@ -67,6 +67,8 @@ pub struct WgpuArtifact {
     /// The shader's text: what a module is built from unless `repr` says
     /// the device takes something else.
     pub source: String,
+    /// The complete binding layout of a registered text shader.
+    pub bindings: Option<Vec<Visibility>>,
     /// The tag of the language `source` is written in.
     pub lang: &'static str,
     pub repr: Option<AutoRepresentation>,
@@ -126,6 +128,7 @@ impl<C: WgpuCompiler> ArtifactCompiler for WgpuArtifactCompiler<C> {
         let mut artifact = WgpuArtifact {
             entrypoint_name: lowered.entrypoint_name,
             source: lowered.source,
+            bindings: None,
             lang: compiler.lang_tag(),
             repr,
             compiler_info,
@@ -134,6 +137,22 @@ impl<C: WgpuCompiler> ArtifactCompiler for WgpuArtifactCompiler<C> {
         };
         artifact.pipeline = Some(self.build(id, &artifact)?);
         Ok(artifact)
+    }
+}
+
+impl<C: WgpuCompiler> WgpuArtifactCompiler<C> {
+    pub(crate) fn registered(&self, id: &ArtifactId<MetadataLayout>) -> Option<WgpuArtifact> {
+        crate::aot::IMAGES
+            .lookup(&id.kernel, || {
+                let compiler = C::init(self.backend, &self.options);
+                (
+                    self.backend,
+                    self.properties.identity.fingerprint.clone(),
+                    compiler.lang_tag(),
+                    id.variant,
+                )
+            })
+            .map(crate::aot::NativeImage::artifact)
     }
 }
 
@@ -152,7 +171,13 @@ impl<C> WgpuArtifactCompiler<C> {
             ModuleSource::resolve(repr, artifact.lang, &artifact.source)?,
             id.kernel.mode(),
         )?;
-        let pipeline = self.create_pipeline(&artifact.entrypoint_name, repr, module, id.variant)?;
+        let pipeline = self.create_pipeline(
+            &artifact.entrypoint_name,
+            repr,
+            module,
+            id.variant,
+            artifact.bindings.as_deref(),
+        )?;
         Ok(WgpuCompiledKernel {
             pipeline,
             compiler_info: artifact.compiler_info,
@@ -274,6 +299,7 @@ impl<C> WgpuArtifactCompiler<C> {
         repr: Option<AutoRepresentationRef<'_>>,
         module: ShaderModule,
         metadata: MetadataLayout,
+        bindings: Option<&[Visibility]>,
     ) -> Result<Arc<ComputePipeline>, CompilationError> {
         let bindings_info = match repr {
             Some(AutoRepresentationRef::Wgsl(repr)) => Some(wgsl::bindings(repr, metadata)),
@@ -281,7 +307,7 @@ impl<C> WgpuArtifactCompiler<C> {
             Some(AutoRepresentationRef::Msl(repr)) => Some(metal::bindings(repr, metadata)),
             #[cfg(feature = "spirv")]
             Some(AutoRepresentationRef::SpirV(repr)) => Some(vulkan::bindings(repr)),
-            _ => None,
+            _ => bindings.map(|layout| (layout.to_vec(), 0)),
         };
 
         let create = || {

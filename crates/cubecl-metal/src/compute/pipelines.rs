@@ -72,6 +72,26 @@ impl CompilationTarget for MetalPipelines {
         self.msl_store.persists()
     }
 
+    fn registered(&self, id: &ArtifactId<()>) -> Result<Option<MetalArtifact>, CompilationError> {
+        let image =
+            crate::aot::IMAGES.lookup(&id.kernel, || self.compiler.device().name().to_string());
+        image
+            .map(|image| {
+                let dim = id.kernel.cube_dim();
+                let pipeline = self.compiler.build_native(&image, dim.into())?;
+                Ok(MetalArtifact {
+                    entry: MslCacheEntry {
+                        entrypoint_name: image.entrypoint_name.clone(),
+                        cube_dim: (dim.x, dim.y, dim.z),
+                        source: String::new(),
+                        io: image.io.clone(),
+                    },
+                    pipeline: Some(pipeline),
+                })
+            })
+            .transpose()
+    }
+
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<MetalArtifact> {
         let entry = self.msl_store.take(&id.kernel)?;
         Some(MetalArtifact {

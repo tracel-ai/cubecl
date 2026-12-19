@@ -845,7 +845,14 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
 
     /// Takes what the store holds for the kernel, if it holds anything.
     fn look_up(&mut self, target: &mut T) {
-        if let Some(artifact) = target.stored(&self.id) {
+        let artifact = match target.registered(&self.id) {
+            Ok(image) => image.or_else(|| target.stored(&self.id)),
+            Err(err) => {
+                self.step = Step::Failed(err.into());
+                return;
+            }
+        };
+        if let Some(artifact) = artifact {
             self.step = Step::Ready {
                 artifact,
                 source: None,
@@ -2143,6 +2150,8 @@ mod tests {
     #[derive(Debug, Default)]
     struct Fake {
         compiler: FakeCompiler,
+        registered_image: Option<u32>,
+        cached_image: Option<u32>,
         by_source: alloc::collections::BTreeMap<String, u32>,
         /// Whether it keeps nothing between runs, by source or otherwise.
         storeless: bool,
@@ -2267,6 +2276,23 @@ mod tests {
         }
     }
 
+    #[test]
+    #[serial_test::serial(records)]
+    fn registered_images_take_precedence_and_fail_closed() {
+        let logger = ServerLogger::default();
+        let mut loader = loader(1);
+        loader.target.cached_image = Some(2);
+        loader.target.registered_image = Some(3);
+        assert_eq!(loader.load(&Numbered(1), &id(1), &logger).unwrap(), 3);
+        loader.target.registered_image = Some(0);
+        assert!(loader.load(&Numbered(2), &id(2), &logger).is_err());
+        loader.target.registered_image = None;
+        assert_eq!(loader.load(&Numbered(3), &id(3), &logger).unwrap(), 2);
+        assert_eq!(loader.target.compiler.lowered(), 0);
+        assert_eq!(loader.load(&Numbered(4), &id(4), &logger).unwrap(), 4);
+        assert_eq!(loader.target.compiler.lowered(), 1);
+    }
+
     impl CompilationTarget for Fake {
         type Compiler = FakeCompiler;
         type Loaded = u32;
@@ -2279,8 +2305,18 @@ mod tests {
             !self.storeless
         }
 
+        fn registered(&self, _id: &ArtifactId<()>) -> Result<Option<u32>, CompilationError> {
+            match self.registered_image {
+                Some(0) => Err(CompilationError::Validation {
+                    reason: "invalid registered image".into(),
+                    backtrace: BackTrace::capture(),
+                }),
+                image => Ok(image),
+            }
+        }
+
         fn stored(&mut self, _id: &ArtifactId<()>) -> Option<u32> {
-            None
+            self.cached_image.take()
         }
 
         fn load(

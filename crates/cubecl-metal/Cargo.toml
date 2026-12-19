@@ -46,7 +46,8 @@ serde = { workspace = true }
 [target.'cfg(target_vendor = "apple")'.dependencies]
 libc = { workspace = true }
 objc2 = "0.6"
-objc2-metal = { version = "0.3", features = ["block2", "MTLLibrary", "objc2-core-foundation"] }
+dispatch2 = "0.3"
+objc2-metal = { version = "0.3", features = ["block2", "dispatch2", "MTLLibrary", "objc2-core-foundation"] }
 objc2-foundation = "0.3"
 block2 = "0.6"
 

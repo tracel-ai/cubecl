@@ -157,6 +157,40 @@ impl CompilationTarget for CpuKernelCompiler {
         }
     }
 
+    fn registered(
+        &self,
+        id: &ArtifactId<BufferAlignment>,
+    ) -> Result<Option<<Self::Compiler as ArtifactCompiler>::Artifact>, CompilationError> {
+        let image = crate::aot::IMAGES.lookup(&id.kernel, || {
+            (
+                crate::aot::NativeImage::host_target().to_owned(),
+                id.variant,
+            )
+        });
+        image
+            .map(|image| {
+                // SAFETY: registration requires a matching trusted object and ABI.
+                let engine = unsafe {
+                    cubecl_llvm::PlironEngine::from_object(
+                        &image.binary,
+                        &image.entrypoint_name,
+                        image.requirements.clone(),
+                        image.io.clone(),
+                    )?
+                };
+                Ok(Arc::new(CompiledKernel {
+                    entrypoint_name: image.entrypoint_name.clone(),
+                    debug_name: None,
+                    source: String::new(),
+                    repr: Some(cubecl_llvm::PlironArtifact::Jit(engine)),
+                    cube_dim: id.kernel.cube_dim().into(),
+                    io: Some(image.io.clone()),
+                    debug_info: None,
+                }))
+            })
+            .transpose()
+    }
+
     fn stored(
         &mut self,
         id: &ArtifactId<BufferAlignment>,
