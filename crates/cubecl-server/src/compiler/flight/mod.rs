@@ -3,9 +3,9 @@
 mod coordinator;
 mod follower;
 mod leader;
-mod slot;
+mod publisher;
 
 pub use coordinator::{FlightClaim, FlightCoordinator};
 pub use follower::FlightFollower;
 pub use leader::FlightLeader;
-pub use slot::{FlightKey, FlightOutcome};
+pub use publisher::{FlightKey, FlightOutcome};

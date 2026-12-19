@@ -425,26 +425,18 @@ impl<T: CompilationTarget> KernelLoader<T> {
         // Load, store, and retire every non-follower job before waiting on any cross-batch
         // follower so every leader slot claimed by this batch is published and retired before we
         // block on another loader.
+        let (followers, non_followers): (Vec<_>, Vec<_>) =
+            jobs.into_iter().partition(Job::is_following);
         let refusal = self.spill_refusal;
-        let mut followers = Vec::with_capacity(following_count);
+        let limiter = &self.limiter;
+        let parallelism = self.parallelism;
         let mut outcomes = Vec::with_capacity(jobs_len);
-        for job in jobs {
-            if job.is_following() {
-                followers.push(job);
-            } else {
-                outcomes.push(job.load(&mut self.target, refusal));
-            }
+        for job in non_followers {
+            outcomes.push(job.load(&mut self.target, refusal, limiter, parallelism));
         }
 
-        for job in followers.iter_mut() {
-            job.wait_flight();
-        }
-        if followers.iter().any(Job::is_missing) {
-            self.compile_leaders(&mut followers, logger);
-        }
-        for job in followers {
-            outcomes.push(job.load(&mut self.target, refusal));
-        }
+        let mut threads = threads;
+        outcomes.extend(self.resolve_followers(followers, logger, &mut threads));
 
         batch.close(BatchOutcome {
             kernels: jobs_len,
@@ -452,6 +444,37 @@ impl<T: CompilationTarget> KernelLoader<T> {
             stored: outcomes.iter().any(|outcome| outcome.stored),
         });
         outcomes
+    }
+
+    /// Waits on peer flights, compiles any abandoned followers locally, and loads each follower.
+    fn resolve_followers(
+        &mut self,
+        mut followers: Vec<Job<'_, T>>,
+        logger: &ServerLogger,
+        threads: &mut usize,
+    ) -> Vec<JobOutcome<T>> {
+        for job in followers.iter_mut() {
+            job.wait_flight();
+        }
+        *threads = (*threads).max(self.compile_fallback(&mut followers, logger));
+        let refusal = self.spill_refusal;
+        let limiter = &self.limiter;
+        let parallelism = self.parallelism;
+        followers
+            .into_iter()
+            .map(|job| job.load(&mut self.target, refusal, limiter, parallelism))
+            .collect()
+    }
+
+    /// Compiles followers whose peer flights were abandoned, returning the worker thread count
+    /// used (or `0` when every follower resolved without compiling).
+    fn compile_fallback(&mut self, followers: &mut [Job<'_, T>], logger: &ServerLogger) -> usize {
+        let fallback_count = followers.iter().filter(|job| job.is_missing()).count();
+        if fallback_count == 0 {
+            return 0;
+        }
+        self.compile_leaders(followers, logger);
+        self.parallelism.min(fallback_count).max(1)
     }
 
     /// Coordinates missing jobs with peers sharing the same compilation scope, re-checking the
@@ -472,12 +495,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
             return;
         }
         for job in jobs.iter_mut().filter(|job| job.is_missing()) {
-            job.look_up(&mut self.target);
-            if !job.is_missing() {
-                job.publish_flight();
-                job.flight = None;
-                job.settle();
-            }
+            job.recheck_store(&mut self.target);
         }
     }
 
@@ -544,12 +562,7 @@ impl<T: CompilationTarget> KernelLoader<T> {
             })
             .collect();
         for job in jobs.iter_mut() {
-            if let Step::Waiting { source, .. } = &job.step
-                && let Some(err) = failed.get(source)
-            {
-                job.step = Step::Failed(err.clone());
-                job.publish_flight();
-            }
+            job.fail_waiting(&failed);
         }
     }
 }
@@ -790,6 +803,12 @@ struct Request<'k, V> {
     purpose: LaunchPurpose,
 }
 
+/// Peer flight handle and active environment generation captured when a job started following.
+struct FollowedFlight {
+    pub follower: FlightFollower,
+    pub generation: Option<u32>,
+}
+
 /// One kernel on its way through [`KernelLoader::compile`].
 struct Job<'k, T: CompilationTarget> {
     id: ArtifactId<VariantOf<T>>,
@@ -798,6 +817,9 @@ struct Job<'k, T: CompilationTarget> {
     step: Step<T>,
     /// Leader handle kept until this job's artifact is stored so late peers reuse it.
     flight: Option<FlightLeader>,
+    /// Peer flight handle retained after `wait_flight` succeeds so `load` can persist the artifact
+    /// if the environment switched or the leader retired without storing.
+    followed: Option<FollowedFlight>,
     /// Where it stands in its collector's count.
     count: JobCount,
     /// What the launches asking for it were issued for: a failure is the
@@ -838,7 +860,7 @@ enum Step<T: CompilationTarget> {
     /// The store holds nothing for it: it has to be compiled.
     Missing,
     /// Another loader with the same target scope is already compiling it.
-    Following(FlightFollower),
+    Following(FollowedFlight),
     /// Lowered, with the text its artifact can be reused by.
     Lowered {
         lowered: <T::Compiler as ArtifactCompiler>::Lowered,
@@ -889,6 +911,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
             kernel: request.kernel,
             step: Step::Missing,
             flight: None,
+            followed: None,
             count: match request.registration {
                 Some(registration) => JobCount::Registered(registration),
                 None => JobCount::Uncounted,
@@ -925,7 +948,7 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
     /// Claims leadership of this kernel's compilation or attaches to an active peer flight.
     fn claim_flight(
         &mut self,
-        flights: &FlightCoordinator,
+        flights: &Arc<FlightCoordinator>,
         scope: &str,
         environment_generation: Option<u32>,
         built_by: BuildStamp,
@@ -938,16 +961,37 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
         };
         match flights.coordinate(key) {
             FlightClaim::Lead(leader) => self.flight = Some(leader),
-            FlightClaim::Follow(follower) => self.step = Step::Following(follower),
+            FlightClaim::Follow(follower) => {
+                self.step = Step::Following(FollowedFlight {
+                    follower,
+                    generation: environment_generation,
+                });
+            }
         }
     }
 
-    /// Publishes this job's compiled artifact or error to any waiting peers, if it leads a flight
-    /// and has reached a terminal compilation state.
+    /// Re-checks the store after claiming leadership when a peer retired during initial lookups,
+    /// publishing and retiring the newly claimed slot on a store hit.
+    fn recheck_store(&mut self, target: &mut T) {
+        self.look_up(target);
+        if self.is_missing() {
+            return;
+        }
+        self.publish_flight();
+        self.mark_flight_stored();
+        self.flight = None;
+        self.settle();
+    }
+
+    /// Publishes this job's compiled artifact or error to any waiting peers once it leads a flight
+    /// and reaches a terminal compilation state.
     fn publish_flight(&mut self) {
         let Some(leader) = self.flight.as_mut() else {
             return;
         };
+        if leader.is_published() {
+            return;
+        }
         match &self.step {
             Step::Ready { artifact, .. } => match T::Compiler::share_artifact(artifact) {
                 Some(shared) => leader.publish_artifact(shared),
@@ -958,22 +1002,47 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
         }
     }
 
+    /// Marks the active leader flight as persisted in the compilation store.
+    fn mark_flight_stored(&self) {
+        if let Some(leader) = self.flight.as_ref() {
+            leader.mark_stored();
+        }
+    }
+
+    /// Records the peer flight that produced `artifact` and returns the corresponding `Ready` step.
+    fn accept_followed(&mut self, followed: FollowedFlight, artifact: ArtifactOf<T>) -> Step<T> {
+        self.followed = Some(followed);
+        Step::Ready {
+            artifact,
+            source: None,
+            outcome: CompilationOutcome::Loaded,
+        }
+    }
+
     /// Waits for the peer flight this job follows, turning it into `Ready`, `Failed`, or `Missing`
     /// (for local fallback compilation) when the peer abandoned sharing.
     fn wait_flight(&mut self) {
-        let Step::Following(follower) = core::mem::replace(&mut self.step, Step::Missing) else {
+        let Step::Following(followed) = core::mem::replace(&mut self.step, Step::Missing) else {
             unreachable!("wait_flight is called only on following jobs");
         };
-        self.step = match follower.wait(T::Compiler::share_artifact) {
-            FlightOutcome::Ready(artifact) => Step::Ready {
-                artifact,
-                source: None,
-                outcome: CompilationOutcome::Loaded,
-            },
+        self.step = match followed.follower.wait(T::Compiler::share_artifact) {
+            FlightOutcome::Ready(artifact) => self.accept_followed(followed, artifact),
             FlightOutcome::Failed(err) => Step::Failed(err),
             FlightOutcome::Abandoned => Step::Missing,
         };
         self.settle();
+    }
+
+    /// Propagates a shared-source finalization failure to a job waiting on that source.
+    fn fail_waiting(&mut self, failed: &HashMap<String, LaunchError>) {
+        let Step::Waiting { source, .. } = &self.step else {
+            return;
+        };
+        let Some(err) = failed.get(source) else {
+            return;
+        };
+        self.step = Step::Failed(err.clone());
+        self.publish_flight();
     }
 
     /// Whether it lowered to text an artifact can be reused by.
@@ -1072,47 +1141,101 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
         self.recording.worked(started.elapsed());
     }
 
+    /// Resolves a `Step::Waiting` job by taking the artifact its shared-source leader stored, or
+    /// finalizing locally under `limiter` if no stored artifact is available.
+    fn resolve_waiting(
+        &mut self,
+        target: &mut T,
+        limiter: &CompilationLimiter,
+        parallelism: usize,
+    ) {
+        if !matches!(self.step, Step::Waiting { .. }) {
+            return;
+        }
+        let Step::Waiting { lowered, source } = core::mem::replace(&mut self.step, Step::Missing)
+        else {
+            unreachable!("checked above");
+        };
+        self.step = match target.stored_for_source(&source) {
+            Some(artifact) => Step::Ready {
+                artifact,
+                source: Some(source),
+                outcome: CompilationOutcome::Rekeyed,
+            },
+            None => Step::Lowered {
+                lowered,
+                source: Some(source),
+            },
+        };
+        if self.is_lowered() {
+            limiter.limit(parallelism, || self.finalize(target.compiler()));
+        }
+        self.publish_flight();
+    }
+
+    /// Whether a successfully loaded artifact must be written to `target`'s compilation store.
+    fn needs_store(&self, target: &T, outcome: CompilationOutcome) -> bool {
+        if outcome != CompilationOutcome::Loaded {
+            return true;
+        }
+        let Some(followed) = self.followed.as_ref() else {
+            return false;
+        };
+        let generation_switched = target.persists()
+            && followed
+                .generation
+                .is_some_and(|claimed| claimed != cubecl_environment::environment::generation());
+        generation_switched || followed.follower.retired_without_storing()
+    }
+
+    /// Persists a loaded artifact when needed and notifies both the statistics collector and the
+    /// active leader flight.
+    fn store_loaded(
+        &mut self,
+        target: &mut T,
+        artifact: ArtifactOf<T>,
+        source: Option<&str>,
+        needs_store: bool,
+    ) -> bool {
+        if !needs_store {
+            return false;
+        }
+        let stored = target.store(&self.id, artifact, source);
+        if !stored {
+            return false;
+        }
+        self.count.record(KernelHandling::Stored);
+        self.mark_flight_stored();
+        true
+    }
+
     /// Loads the artifact on the device, keeps it in the store when it was
     /// not read from there, and closes the record.
     ///
     /// A waiting job takes what the kernel it waited for stored, now that the
-    /// batch has stored it, and finalizes its own only when there is no store
-    /// to take it from.
+    /// batch has stored it, and finalizes its own under `limiter` only when
+    /// there is no store to take it from.
     ///
     /// An artifact whose compiler reported a spill, where `refusal` refuses
     /// spills everywhere, fails as one the device refused, before the device
     /// sees it, and is never stored. Elsewhere it loads, and a race's warmup
     /// is refused it once it is loaded.
-    fn load(mut self, target: &mut T, refusal: SpillRefusal) -> JobOutcome<T> {
-        if let Step::Waiting { .. } = self.step {
-            let Step::Waiting { lowered, source } =
-                core::mem::replace(&mut self.step, Step::Missing)
-            else {
-                unreachable!("matched right above");
-            };
-            self.step = match target.stored_for_source(&source) {
-                Some(artifact) => Step::Ready {
-                    artifact,
-                    source: Some(source),
-                    outcome: CompilationOutcome::Rekeyed,
-                },
-                None => Step::Lowered {
-                    lowered,
-                    source: Some(source),
-                },
-            };
-            if self.is_lowered() {
-                self.finalize(target.compiler());
-            }
-            self.publish_flight();
-        }
+    fn load(
+        mut self,
+        target: &mut T,
+        refusal: SpillRefusal,
+        limiter: &CompilationLimiter,
+        parallelism: usize,
+    ) -> JobOutcome<T> {
+        self.resolve_waiting(target, limiter, parallelism);
         // Every job ends here, so none is left unsettled whatever step a
         // batch grows: a waiting one settles now, its source done.
         self.settle();
 
         let mut stored = false;
         let mut spill = None;
-        let result = match self.step {
+        let step = core::mem::replace(&mut self.step, Step::Missing);
+        let result = match step {
             Step::Ready {
                 artifact,
                 source,
@@ -1132,13 +1255,9 @@ impl<'k, T: CompilationTarget> Job<'k, T> {
                 match loaded {
                     Ok(loaded) => {
                         self.recording.worked(started.elapsed());
-                        // What the store gave is in it already.
-                        if outcome != CompilationOutcome::Loaded {
-                            stored = target.store(&self.id, artifact, source.as_deref());
-                        }
-                        if stored {
-                            self.count.record(KernelHandling::Stored);
-                        }
+                        let needs_store = self.needs_store(target, outcome);
+                        stored =
+                            self.store_loaded(target, artifact, source.as_deref(), needs_store);
                         self.recording.close(outcome, stored);
                         Ok(loaded)
                     }
@@ -1233,6 +1352,36 @@ fn log_compilation_batch(
     }
 }
 
+/// Claims and processes the next available job slot under `limiter`, returning `false` once no
+/// slots remain.
+#[cfg(multi_threading)]
+fn run_next_slot<J>(
+    slots: &[std::sync::Mutex<&mut J>],
+    next: &core::sync::atomic::AtomicUsize,
+    parallelism: usize,
+    limiter: &CompilationLimiter,
+    work: &(impl Fn(&mut J) + Sync),
+) -> bool {
+    use core::sync::atomic::Ordering;
+
+    if next.load(Ordering::Relaxed) >= slots.len() {
+        return false;
+    }
+    limiter.limit(parallelism, || {
+        let Some(slot) = slots.get(next.fetch_add(1, Ordering::Relaxed)) else {
+            return false;
+        };
+        // Each slot is taken by exactly one thread, so the lock never waits; it only proves that
+        // to the compiler.
+        work(
+            &mut slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        true
+    })
+}
+
 /// Runs `work` on every job, on up to `parallelism` threads at once, bounded across all loaders
 /// by `limiter`, each taking the next job as it finishes one: kernels differ by orders of
 /// magnitude in how long they take to compile, so a fixed split would leave threads idle behind
@@ -1245,7 +1394,7 @@ fn for_each_at_once<J: Send>(
 ) {
     #[cfg(multi_threading)]
     if jobs.len() > 1 && parallelism > 1 {
-        use core::sync::atomic::{AtomicUsize, Ordering};
+        use core::sync::atomic::AtomicUsize;
 
         let slots: Vec<std::sync::Mutex<&mut J>> =
             jobs.iter_mut().map(std::sync::Mutex::new).collect();
@@ -1255,22 +1404,7 @@ fn for_each_at_once<J: Send>(
                 .map(|_| {
                     scope.spawn(|| {
                         cubecl_common::device_handle::ProcessCpus::get().spread_current_thread();
-                        while next.load(Ordering::Relaxed) < slots.len() {
-                            let ran = limiter.limit(parallelism, || {
-                                let Some(slot) = slots.get(next.fetch_add(1, Ordering::Relaxed))
-                                else {
-                                    return false;
-                                };
-                                // Each slot is taken by exactly one thread, so the
-                                // lock never waits; it only proves that to the
-                                // compiler.
-                                work(&mut slot.lock().unwrap_or_else(|err| err.into_inner()));
-                                true
-                            });
-                            if !ran {
-                                break;
-                            }
-                        }
+                        while run_next_slot(&slots, &next, parallelism, limiter, &work) {}
                     })
                 })
                 .collect();
@@ -2304,7 +2438,7 @@ mod tests {
         (loader, store())
     }
 
-    fn id(number: u32) -> ArtifactId<()> {
+    pub(super) fn id(number: u32) -> ArtifactId<()> {
         ArtifactId {
             kernel: Numbered(number).id(),
             variant: (),
@@ -2314,7 +2448,7 @@ mod tests {
     /// A kernel the fake compiler tells apart by its number, and never
     /// expands.
     #[derive(Debug)]
-    struct Numbered(u32);
+    pub(super) struct Numbered(pub(super) u32);
 
     impl KernelMetadata for Numbered {
         fn id(&self) -> KernelId {
@@ -2502,646 +2636,8 @@ mod tests {
             source.is_some()
         }
     }
-
-    #[cfg(multi_threading)]
-    mod concurrency_tests {
-        use super::*;
-        use std::sync::Barrier;
-        use std::time::Duration;
-
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        struct SharedArtifact {
-            number: u32,
-            shareable: bool,
-        }
-
-        #[derive(Debug)]
-        struct SharedCounters {
-            lowered: AtomicUsize,
-            finalized: AtomicUsize,
-            stored: AtomicUsize,
-            active: AtomicUsize,
-            peak_active: AtomicUsize,
-        }
-
-        impl SharedCounters {
-            fn new() -> Arc<Self> {
-                Arc::new(Self {
-                    lowered: AtomicUsize::new(0),
-                    finalized: AtomicUsize::new(0),
-                    stored: AtomicUsize::new(0),
-                    active: AtomicUsize::new(0),
-                    peak_active: AtomicUsize::new(0),
-                })
-            }
-
-            fn enter_active(&self) {
-                let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-                self.peak_active.fetch_max(now, Ordering::SeqCst);
-            }
-
-            fn exit_active(&self) {
-                self.active.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-
-        #[derive(Debug, Default)]
-        struct SharedStore {
-            by_kernel: Mutex<HashMap<u32, SharedArtifact>>,
-            by_source: Mutex<HashMap<String, SharedArtifact>>,
-        }
-
-        #[derive(Debug)]
-        struct SharedCompiler {
-            counters: Arc<SharedCounters>,
-            delay: Duration,
-            slow_kernel: Option<(u32, Duration)>,
-            on_kernel_finished: Option<(u32, Arc<Barrier>)>,
-            failing: Option<u32>,
-            shared_source: bool,
-            shareable: bool,
-        }
-
-        impl ArtifactCompiler for SharedCompiler {
-            type Variant = ();
-            type Lowered = (u32, Option<String>);
-            type Artifact = SharedArtifact;
-
-            fn lower(
-                &self,
-                _kernel: &dyn CubeKernel,
-                id: &ArtifactId<()>,
-                _recording: &mut CompilationRecording,
-                _logger: &ServerLogger,
-            ) -> Result<(u32, Option<String>), LaunchError> {
-                self.counters.enter_active();
-                self.counters.lowered.fetch_add(1, Ordering::SeqCst);
-                let number = (0..64)
-                    .find(|number| Numbered(*number).id() == id.kernel)
-                    .expect("kernel number should match a Numbered id");
-                let sleep_for = match self.slow_kernel {
-                    Some((slow, duration)) if slow == number => duration,
-                    _ => self.delay,
-                };
-                if !sleep_for.is_zero() {
-                    std::thread::sleep(sleep_for);
-                }
-                self.counters.exit_active();
-
-                if self.failing == Some(number) {
-                    return Err(LaunchError::Unknown {
-                        reason: alloc::format!("kernel {number} failed"),
-                        backtrace: BackTrace::capture(),
-                    });
-                }
-                let source = self
-                    .shared_source
-                    .then(|| alloc::string::String::from("shared"));
-                Ok((number, source))
-            }
-
-            fn source(lowered: &(u32, Option<String>)) -> Option<&str> {
-                lowered.1.as_deref()
-            }
-
-            fn finalize(
-                &self,
-                _id: &ArtifactId<()>,
-                lowered: (u32, Option<String>),
-            ) -> Result<SharedArtifact, LaunchError> {
-                self.counters.enter_active();
-                self.counters.finalized.fetch_add(1, Ordering::SeqCst);
-                if !self.delay.is_zero() {
-                    std::thread::sleep(self.delay / 2);
-                }
-                self.counters.exit_active();
-                if let Some((target, barrier)) = &self.on_kernel_finished
-                    && *target == lowered.0
-                {
-                    barrier.wait();
-                }
-                Ok(SharedArtifact {
-                    number: lowered.0,
-                    shareable: self.shareable,
-                })
-            }
-
-            fn share_artifact(artifact: &SharedArtifact) -> Option<SharedArtifact> {
-                artifact.shareable.then(|| artifact.clone())
-            }
-        }
-
-        #[derive(Debug)]
-        struct SharedTarget {
-            compiler: SharedCompiler,
-            scope: String,
-            store: Arc<SharedStore>,
-        }
-
-        impl CompilationTarget for SharedTarget {
-            type Compiler = SharedCompiler;
-            type Loaded = u32;
-
-            fn compiler(&self) -> &SharedCompiler {
-                &self.compiler
-            }
-
-            fn persists(&self) -> bool {
-                true
-            }
-
-            fn compilation_scope(&self) -> Option<&str> {
-                Some(&self.scope)
-            }
-
-            fn stored(&mut self, id: &ArtifactId<()>) -> Option<SharedArtifact> {
-                let number = (0..64).find(|number| Numbered(*number).id() == id.kernel)?;
-                self.store
-                    .by_kernel
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .get(&number)
-                    .cloned()
-            }
-
-            fn stored_for_source(&mut self, source: &str) -> Option<SharedArtifact> {
-                self.store
-                    .by_source
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .get(source)
-                    .cloned()
-            }
-
-            fn load(
-                &mut self,
-                _id: &ArtifactId<()>,
-                artifact: &SharedArtifact,
-            ) -> Result<u32, CompilationError> {
-                Ok(artifact.number)
-            }
-
-            fn store(
-                &mut self,
-                id: &ArtifactId<()>,
-                artifact: SharedArtifact,
-                source: Option<&str>,
-            ) -> bool {
-                self.compiler.counters.stored.fetch_add(1, Ordering::SeqCst);
-                if let Some(number) = (0..64).find(|number| Numbered(*number).id() == id.kernel) {
-                    self.store
-                        .by_kernel
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .insert(number, artifact.clone());
-                }
-                if let Some(source) = source {
-                    self.store
-                        .by_source
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .insert(String::from(source), artifact);
-                }
-                true
-            }
-        }
-
-        fn shared_loader(
-            scope: &str,
-            parallelism: usize,
-            counters: Arc<SharedCounters>,
-            store: Arc<SharedStore>,
-            flights: Arc<FlightCoordinator>,
-            limiter: Arc<CompilationLimiter>,
-            delay: Duration,
-        ) -> KernelLoader<SharedTarget> {
-            let mut loader = KernelLoader::new(SharedTarget {
-                compiler: SharedCompiler {
-                    counters,
-                    delay,
-                    slow_kernel: None,
-                    on_kernel_finished: None,
-                    failing: None,
-                    shared_source: false,
-                    shareable: true,
-                },
-                scope: String::from(scope),
-                store,
-            });
-            loader.set_parallelism_count(parallelism);
-            loader.set_coordinators(flights, limiter);
-            loader.spill_refusal = SpillRefusal {
-                everywhere: false,
-                in_races: false,
-            };
-            loader.work = None;
-            loader
-        }
-
-        /// Four loaders sharing a target scope compile an identical batch once with zero thread
-        /// oversubscription and a single store write per kernel.
-        #[test]
-        #[serial_test::serial(records)]
-        fn concurrent_loaders_same_scope_compile_each_kernel_once() {
-            let counters = SharedCounters::new();
-            let store = Arc::new(SharedStore::default());
-            let flights = Arc::new(FlightCoordinator::new());
-            let limiter = Arc::new(CompilationLimiter::new());
-            let barrier = Arc::new(Barrier::new(4));
-            let kernel_count = 16u32;
-            let parallelism = 4usize;
-
-            let mut loaders: Vec<_> = (0..4)
-                .map(|_| {
-                    let mut loader = shared_loader(
-                        "hip/gfx1201-llvm",
-                        parallelism,
-                        Arc::clone(&counters),
-                        Arc::clone(&store),
-                        Arc::clone(&flights),
-                        Arc::clone(&limiter),
-                        Duration::from_millis(15),
-                    );
-                    for number in 0..kernel_count {
-                        loader.enqueue(Box::new(Numbered(number)), ());
-                    }
-                    loader
-                })
-                .collect();
-
-            std::thread::scope(|scope| {
-                for loader in loaders.iter_mut() {
-                    let barrier = Arc::clone(&barrier);
-                    scope.spawn(move || {
-                        let logger = ServerLogger::default();
-                        barrier.wait();
-                        loader.compile_queued(&logger);
-                    });
-                }
-            });
-
-            for loader in loaders.iter_mut() {
-                for number in 0..kernel_count {
-                    assert_eq!(loader.get(&id(number)), Some(&number));
-                }
-            }
-            assert_eq!(
-                counters.lowered.load(Ordering::SeqCst),
-                kernel_count as usize,
-                "each unique kernel should lower exactly once across all four devices"
-            );
-            assert_eq!(
-                counters.finalized.load(Ordering::SeqCst),
-                kernel_count as usize,
-                "each unique kernel should finalize exactly once across all four devices"
-            );
-            assert_eq!(
-                counters.stored.load(Ordering::SeqCst),
-                kernel_count as usize,
-                "only the leader should store each compiled kernel"
-            );
-            assert!(
-                counters.peak_active.load(Ordering::SeqCst) <= parallelism,
-                "peak active compilations {} exceeded parallelism {parallelism}",
-                counters.peak_active.load(Ordering::SeqCst)
-            );
-        }
-
-        /// Loaders targeting distinct hardware scopes compile independently without sharing
-        /// incompatible artifacts, while still respecting the global concurrency cap.
-        #[test]
-        #[serial_test::serial(records)]
-        fn concurrent_loaders_different_scopes_compile_independently_under_shared_limit() {
-            let counters = SharedCounters::new();
-            let flights = Arc::new(FlightCoordinator::new());
-            let limiter = Arc::new(CompilationLimiter::new());
-            let barrier = Arc::new(Barrier::new(2));
-            let kernel_count = 8u32;
-            let parallelism = 2usize;
-
-            let mut first = shared_loader(
-                "hip/gfx1201-llvm",
-                parallelism,
-                Arc::clone(&counters),
-                Arc::new(SharedStore::default()),
-                Arc::clone(&flights),
-                Arc::clone(&limiter),
-                Duration::from_millis(15),
-            );
-            let mut second = shared_loader(
-                "hip/gfx1100-llvm",
-                parallelism,
-                Arc::clone(&counters),
-                Arc::new(SharedStore::default()),
-                Arc::clone(&flights),
-                Arc::clone(&limiter),
-                Duration::from_millis(15),
-            );
-            for number in 0..kernel_count {
-                first.enqueue(Box::new(Numbered(number)), ());
-                second.enqueue(Box::new(Numbered(number)), ());
-            }
-
-            std::thread::scope(|scope| {
-                for loader in [&mut first, &mut second] {
-                    let barrier = Arc::clone(&barrier);
-                    scope.spawn(move || {
-                        let logger = ServerLogger::default();
-                        barrier.wait();
-                        loader.compile_queued(&logger);
-                    });
-                }
-            });
-
-            assert_eq!(
-                counters.lowered.load(Ordering::SeqCst),
-                (kernel_count * 2) as usize,
-                "distinct scopes must not share artifacts"
-            );
-            assert!(
-                counters.peak_active.load(Ordering::SeqCst) <= parallelism,
-                "peak active compilations {} exceeded global cap {parallelism}",
-                counters.peak_active.load(Ordering::SeqCst)
-            );
-        }
-
-        /// Two loaders claiming overlapping subsets in opposite order never deadlock and compile
-        /// each kernel once.
-        #[test]
-        #[serial_test::serial(records)]
-        fn concurrent_loaders_overlapping_opposite_order_do_not_deadlock() {
-            let counters = SharedCounters::new();
-            let store = Arc::new(SharedStore::default());
-            let flights = Arc::new(FlightCoordinator::new());
-            let limiter = Arc::new(CompilationLimiter::new());
-            let barrier = Arc::new(Barrier::new(2));
-            let kernel_count = 8u32;
-
-            let mut forward = shared_loader(
-                "hip/gfx1201-llvm",
-                2,
-                Arc::clone(&counters),
-                Arc::clone(&store),
-                Arc::clone(&flights),
-                Arc::clone(&limiter),
-                Duration::from_millis(10),
-            );
-            let mut reverse = shared_loader(
-                "hip/gfx1201-llvm",
-                2,
-                Arc::clone(&counters),
-                Arc::clone(&store),
-                Arc::clone(&flights),
-                Arc::clone(&limiter),
-                Duration::from_millis(10),
-            );
-            for number in 0..kernel_count {
-                forward.enqueue(Box::new(Numbered(number)), ());
-                reverse.enqueue(Box::new(Numbered(kernel_count - 1 - number)), ());
-            }
-
-            std::thread::scope(|scope| {
-                for loader in [&mut forward, &mut reverse] {
-                    let barrier = Arc::clone(&barrier);
-                    scope.spawn(move || {
-                        let logger = ServerLogger::default();
-                        barrier.wait();
-                        loader.compile_queued(&logger);
-                    });
-                }
-            });
-
-            for loader in [&mut forward, &mut reverse] {
-                for number in 0..kernel_count {
-                    assert_eq!(loader.get(&id(number)), Some(&number));
-                }
-            }
-            assert_eq!(
-                counters.lowered.load(Ordering::SeqCst),
-                kernel_count as usize
-            );
-        }
-
-        /// A compilation failure propagates to waiting peers without running the failing compiler
-        /// again, and a later batch retries cleanly once the flight retires.
-        #[test]
-        #[serial_test::serial(records)]
-        fn concurrent_loaders_share_compilation_failure() {
-            let counters = SharedCounters::new();
-            let store = Arc::new(SharedStore::default());
-            let flights = Arc::new(FlightCoordinator::new());
-            let limiter = Arc::new(CompilationLimiter::new());
-            let barrier = Arc::new(Barrier::new(2));
-
-            let mut loaders: Vec<_> = (0..2)
-                .map(|_| {
-                    let mut loader = shared_loader(
-                        "hip/gfx1201-llvm",
-                        2,
-                        Arc::clone(&counters),
-                        Arc::clone(&store),
-                        Arc::clone(&flights),
-                        Arc::clone(&limiter),
-                        Duration::from_millis(20),
-                    );
-                    loader.target.compiler.failing = Some(3);
-                    loader
-                })
-                .collect();
-
-            let results: Vec<_> = std::thread::scope(|scope| {
-                let handles: Vec<_> = loaders
-                    .iter_mut()
-                    .map(|loader| {
-                        let barrier = Arc::clone(&barrier);
-                        scope.spawn(move || {
-                            let logger = ServerLogger::default();
-                            barrier.wait();
-                            loader.load(&Numbered(3), &id(3), &logger)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().expect("thread should not panic"))
-                    .collect()
-            });
-
-            assert!(results.iter().all(Result::is_err));
-            assert_eq!(
-                counters.lowered.load(Ordering::SeqCst),
-                1,
-                "concurrent failure should compile only once"
-            );
-
-            // Once the flight has retired, a subsequent retry compiles fresh.
-            loaders[0].target.compiler.failing = None;
-            let logger = ServerLogger::default();
-            assert_eq!(loaders[0].load(&Numbered(3), &id(3), &logger).unwrap(), 3);
-            assert_eq!(counters.lowered.load(Ordering::SeqCst), 2);
-        }
-
-        /// When a compiler reports an artifact as unshareable, followers fall back to local
-        /// compilation instead of hanging.
-        #[test]
-        #[serial_test::serial(records)]
-        fn concurrent_loaders_unshareable_artifact_falls_back_cleanly() {
-            let counters = SharedCounters::new();
-            let store = Arc::new(SharedStore::default());
-            let flights = Arc::new(FlightCoordinator::new());
-            let limiter = Arc::new(CompilationLimiter::new());
-            let barrier = Arc::new(Barrier::new(2));
-
-            let mut loaders: Vec<_> = (0..2)
-                .map(|_| {
-                    let mut loader = shared_loader(
-                        "wgpu/wgsl",
-                        2,
-                        Arc::clone(&counters),
-                        Arc::clone(&store),
-                        Arc::clone(&flights),
-                        Arc::clone(&limiter),
-                        Duration::from_millis(15),
-                    );
-                    loader.target.compiler.shareable = false;
-                    loader.enqueue(Box::new(Numbered(0)), ());
-                    loader.enqueue(Box::new(Numbered(1)), ());
-                    loader
-                })
-                .collect();
-
-            std::thread::scope(|scope| {
-                for loader in loaders.iter_mut() {
-                    let barrier = Arc::clone(&barrier);
-                    scope.spawn(move || {
-                        let logger = ServerLogger::default();
-                        barrier.wait();
-                        loader.compile_queued(&logger);
-                    });
-                }
-            });
-
-            for loader in loaders.iter_mut() {
-                assert_eq!(loader.get(&id(0)), Some(&0));
-                assert_eq!(loader.get(&id(1)), Some(&1));
-            }
-            assert_eq!(counters.lowered.load(Ordering::SeqCst), 4);
-        }
-
-        /// Multiple kernels expanding to a shared source deduplicate both intra-batch and across
-        /// concurrent loaders.
-        #[test]
-        #[serial_test::serial(records)]
-        fn concurrent_loaders_shared_source_deduplicates_across_devices() {
-            let counters = SharedCounters::new();
-            let store = Arc::new(SharedStore::default());
-            let flights = Arc::new(FlightCoordinator::new());
-            let limiter = Arc::new(CompilationLimiter::new());
-            let barrier = Arc::new(Barrier::new(2));
-            let kernel_count = 4u32;
-
-            let mut loaders: Vec<_> = (0..2)
-                .map(|_| {
-                    let mut loader = shared_loader(
-                        "hip/gfx1201-cpp",
-                        4,
-                        Arc::clone(&counters),
-                        Arc::clone(&store),
-                        Arc::clone(&flights),
-                        Arc::clone(&limiter),
-                        Duration::from_millis(15),
-                    );
-                    loader.target.compiler.shared_source = true;
-                    for number in 0..kernel_count {
-                        loader.enqueue(Box::new(Numbered(number)), ());
-                    }
-                    loader
-                })
-                .collect();
-
-            std::thread::scope(|scope| {
-                for loader in loaders.iter_mut() {
-                    let barrier = Arc::clone(&barrier);
-                    scope.spawn(move || {
-                        let logger = ServerLogger::default();
-                        barrier.wait();
-                        loader.compile_queued(&logger);
-                    });
-                }
-            });
-
-            for loader in loaders.iter_mut() {
-                for number in 0..kernel_count {
-                    assert!(loader.get(&id(number)).is_some());
-                }
-            }
-            assert_eq!(
-                counters.lowered.load(Ordering::SeqCst),
-                kernel_count as usize
-            );
-            assert_eq!(
-                counters.finalized.load(Ordering::SeqCst),
-                1,
-                "shared source should finalize exactly once across both devices"
-            );
-        }
-
-        /// A peer arriving after a fast kernel finished compiling on the leader, but before the
-        /// leader's batch has reached the store phase, still reuses the published flight slot.
-        #[test]
-        #[serial_test::serial(records)]
-        fn concurrent_loaders_late_peer_reuses_finished_unretired_artifact() {
-            let counters = SharedCounters::new();
-            let store = Arc::new(SharedStore::default());
-            let flights = Arc::new(FlightCoordinator::new());
-            let limiter = Arc::new(CompilationLimiter::new());
-            let kernel0_done = Arc::new(Barrier::new(2));
-
-            let mut leader = shared_loader(
-                "hip/gfx1201-llvm",
-                2,
-                Arc::clone(&counters),
-                Arc::clone(&store),
-                Arc::clone(&flights),
-                Arc::clone(&limiter),
-                Duration::ZERO,
-            );
-            leader.target.compiler.slow_kernel = Some((1, Duration::from_millis(80)));
-            leader.target.compiler.on_kernel_finished = Some((0, Arc::clone(&kernel0_done)));
-            leader.enqueue(Box::new(Numbered(0)), ());
-            leader.enqueue(Box::new(Numbered(1)), ());
-
-            let mut late_peer = shared_loader(
-                "hip/gfx1201-llvm",
-                2,
-                Arc::clone(&counters),
-                Arc::clone(&store),
-                Arc::clone(&flights),
-                Arc::clone(&limiter),
-                Duration::ZERO,
-            );
-
-            std::thread::scope(|scope| {
-                let leader_handle = scope.spawn(|| {
-                    let logger = ServerLogger::default();
-                    leader.compile_queued(&logger);
-                });
-                // Wait until kernel 0 has finished finalizing on the leader while kernel 1 is
-                // still compiling (so nothing has been written to the store yet).
-                kernel0_done.wait();
-                let logger = ServerLogger::default();
-                assert_eq!(late_peer.load(&Numbered(0), &id(0), &logger).unwrap(), 0);
-                leader_handle
-                    .join()
-                    .expect("leader thread should not panic");
-            });
-
-            assert_eq!(
-                counters.lowered.load(Ordering::SeqCst),
-                2,
-                "late peer must reuse kernel 0's published slot rather than recompiling it"
-            );
-            assert_eq!(counters.finalized.load(Ordering::SeqCst), 2);
-        }
-    }
 }
+
+#[cfg(all(test, multi_threading))]
+#[path = "loader_concurrency_tests.rs"]
+mod concurrency_tests;

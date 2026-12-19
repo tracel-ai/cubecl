@@ -96,6 +96,12 @@ pub trait ArtifactCompiler: Sync {
     /// artifact cannot be shared across devices.
     ///
     /// `None`, the default, disables cross-device in-flight sharing for this artifact.
+    ///
+    /// # Guarantees
+    ///
+    /// Any `Some(copy)` returned carries no device-bound handles, is valid to pass to
+    /// [`CompilationTarget::load`] on any device with the same compilation scope, and remains
+    /// shareable when `share_artifact` is called again on `copy`.
     fn share_artifact(artifact: &Self::Artifact) -> Option<Self::Artifact> {
         let _ = artifact;
         None
@@ -124,11 +130,14 @@ pub trait CompilationTarget {
     /// they mirror, so the [`KernelLoader`](super::KernelLoader) drops them.
     fn persists(&self) -> bool;
 
-    /// Stable scope identifying this target's hardware, compiler backend, and compilation options.
+    /// Scope identifying this target's hardware, compiler backend, and compilation options.
     ///
-    /// Two loaders whose targets return the same scope compile interchangeable artifacts for the
-    /// same [`ArtifactId`], allowing concurrent compilations to share a single compilation.
     /// `None`, the default, disables cross-loader deduplication for this target.
+    ///
+    /// # Guarantees
+    ///
+    /// The returned scope is stable for the lifetime of this target, and any two targets returning
+    /// equal `Some(scope)` values compile interchangeable artifacts for equal [`ArtifactId`]s.
     fn compilation_scope(&self) -> Option<&str> {
         None
     }

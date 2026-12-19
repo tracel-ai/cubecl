@@ -7,15 +7,17 @@
 
 use alloc::sync::Arc;
 #[cfg(multi_threading)]
-use std::sync::{Condvar, LazyLock, Mutex};
+use core::num::NonZeroUsize;
+#[cfg(multi_threading)]
+use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 
 /// Caps how many kernel compilations run concurrently across all loaders sharing it.
 ///
 /// # Guarantees
 ///
-/// At most `max_concurrency.max(1)` closures passed to [`limit`](Self::limit) execute
-/// simultaneously when every caller passes the same `max_concurrency`. A panicking closure still
-/// releases its slot so waiting threads make progress.
+/// For any call to [`limit`](Self::limit), `work` enters only while fewer than
+/// `max_concurrency.max(1)` closures are active across all callers sharing this limiter. A
+/// panicking closure still releases its slot so waiting threads make progress.
 #[derive(Debug)]
 pub struct CompilationLimiter {
     #[cfg(multi_threading)]
@@ -54,7 +56,8 @@ impl CompilationLimiter {
     pub fn limit<R>(&self, max_concurrency: usize, work: impl FnOnce() -> R) -> R {
         #[cfg(multi_threading)]
         {
-            let _guard = self.acquire(max_concurrency.max(1));
+            let cap = NonZeroUsize::new(max_concurrency).unwrap_or(NonZeroUsize::MIN);
+            let _guard = self.acquire(cap);
             work()
         }
         #[cfg(not(multi_threading))]
@@ -68,29 +71,40 @@ impl CompilationLimiter {
 #[cfg(multi_threading)]
 impl CompilationLimiter {
     /// Blocks until fewer than `cap` slots are held, then claims one until the guard drops.
-    fn acquire(&self, cap: usize) -> PermitGuard<'_> {
+    fn acquire(&self, cap: NonZeroUsize) -> PermitGuard<'_> {
+        let limit = cap.get();
         let mut active = self
             .active_count
             .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        while *active >= cap {
+            .unwrap_or_else(PoisonError::into_inner);
+        while *active >= limit {
             active = self
                 .released
                 .wait(active)
-                .unwrap_or_else(|err| err.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
         }
         *active += 1;
         PermitGuard(self)
     }
 
-    /// Releases one slot and wakes a waiting thread.
+    /// Releases one acquired slot and wakes waiting threads.
+    ///
+    /// # Assumptions
+    ///
+    /// At least one slot is currently active.
     fn release(&self) {
         let mut active = self
             .active_count
             .lock()
-            .unwrap_or_else(|err| err.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
+        debug_assert!(
+            *active >= 1,
+            "release should only run for an acquired permit"
+        );
         *active -= 1;
-        self.released.notify_one();
+        // Wake all waiters because callers may wait on different concurrency caps; waking only a
+        // lower-cap waiter could leave a higher-cap waiter blocked despite available capacity.
+        self.released.notify_all();
     }
 }
 
@@ -107,7 +121,8 @@ impl Drop for PermitGuard<'_> {
 #[cfg(all(test, multi_threading))]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Barrier;
     use std::time::Duration;
 
     #[test]
@@ -153,5 +168,92 @@ mod tests {
 
         let result = limiter.limit(1, || 42usize);
         assert_eq!(result, 42);
+    }
+
+    #[test]
+    fn limit_clamps_zero_concurrency_to_one() {
+        let limiter = CompilationLimiter::new();
+        let result = limiter.limit(0, || 7usize);
+        assert_eq!(result, 7);
+    }
+
+    #[test]
+    fn global_returns_shared_limiter() {
+        assert!(Arc::ptr_eq(
+            &CompilationLimiter::global(),
+            &CompilationLimiter::global()
+        ));
+    }
+
+    #[test]
+    fn release_wakes_higher_cap_waiter_past_lower_cap_waiter() {
+        let limiter = Arc::new(CompilationLimiter::new());
+        let two_held = Arc::new(Barrier::new(3));
+        let release_first = Arc::new(Barrier::new(2));
+        let high_cap_entered = Arc::new(Barrier::new(2));
+        let release_second = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            // Holder 1 & 2 fill active_count to 2 under cap 2.
+            let h1 = {
+                let limiter = Arc::clone(&limiter);
+                let two_held = Arc::clone(&two_held);
+                let release_first = Arc::clone(&release_first);
+                scope.spawn(move || {
+                    limiter.limit(2, || {
+                        two_held.wait();
+                        release_first.wait();
+                    });
+                })
+            };
+            let h2 = {
+                let limiter = Arc::clone(&limiter);
+                let two_held = Arc::clone(&two_held);
+                let release_second = Arc::clone(&release_second);
+                scope.spawn(move || {
+                    limiter.limit(2, || {
+                        two_held.wait();
+                        while !release_second.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    });
+                })
+            };
+
+            two_held.wait();
+
+            // Low-cap waiter (cap 1) blocks while active == 2 (and stays blocked at active == 1).
+            let low_cap = {
+                let limiter = Arc::clone(&limiter);
+                scope.spawn(move || limiter.limit(1, || 1usize))
+            };
+            // High-cap waiter (cap 2) blocks while active == 2, then must wake at active == 1.
+            let high_cap = {
+                let limiter = Arc::clone(&limiter);
+                let high_cap_entered = Arc::clone(&high_cap_entered);
+                scope.spawn(move || {
+                    limiter.limit(2, || {
+                        high_cap_entered.wait();
+                        2usize
+                    })
+                })
+            };
+
+            // Give both waiters a moment to enter the condvar wait queue, then release Holder 1.
+            std::thread::sleep(Duration::from_millis(20));
+            release_first.wait();
+            h1.join().expect("holder 1 should not panic");
+
+            // High-cap waiter must make progress while Holder 2 still holds a slot (active == 1).
+            high_cap_entered.wait();
+            assert_eq!(
+                high_cap.join().expect("high-cap waiter should not panic"),
+                2
+            );
+
+            release_second.store(true, Ordering::Release);
+            h2.join().expect("holder 2 should not panic");
+            assert_eq!(low_cap.join().expect("low-cap waiter should not panic"), 1);
+        });
     }
 }

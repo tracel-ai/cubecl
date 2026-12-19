@@ -59,6 +59,17 @@ impl<C> WgpuArtifactCompiler<C> {
             _compiler: PhantomData,
         }
     }
+
+    /// Whether `C` compiles to SPIR-V for this device's backend and compilation options.
+    #[cfg(feature = "spirv")]
+    pub(crate) fn uses_spirv(&self) -> bool
+    where
+        C: WgpuCompiler,
+    {
+        use cubecl_core::Compiler;
+
+        C::init(self.backend, &self.options).lang_tag() == cubecl_spirv::SpirvCompiler.lang_tag()
+    }
 }
 
 /// A compiled shader and what building and launching its pipeline needs.

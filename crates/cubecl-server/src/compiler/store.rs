@@ -140,7 +140,11 @@ impl<A: StoreValue> ArtifactStore<A> {
         }
     }
 
-    /// Stable target scope naming the root and fingerprint this store addresses, even when
+    /// Target scope naming the scoped namespace this store addresses.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns the same scoped namespace string for the lifetime of this store even when
     /// compilation caching is disabled.
     pub fn scope(&self) -> &str {
         self.namespace.as_str()
@@ -319,5 +323,24 @@ mod tests {
             hash: StableHasher::hash_one(&"an earlier build"),
         };
         assert_eq!(store.take(&kernel), None, "moved out");
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_returns_root_and_fingerprint_even_without_store() {
+        let expected = Namespace::scoped(ArtifactRoot::Hip.as_str(), "gfx1201-llvm");
+        let store: ArtifactStore<u32> = ArtifactStore {
+            namespace: expected.clone(),
+            by_kernel: None,
+            by_source: None,
+            built_by: BuildStamp::current(),
+        };
+
+        assert!(!store.persists());
+        assert_eq!(store.scope(), expected.as_str());
     }
 }
