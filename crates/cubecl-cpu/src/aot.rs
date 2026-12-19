@@ -1,4 +1,4 @@
-//! Register host object files compiled with CubeCL's CPU ABI.
+//! Register host object files compiled with `CubeCL`'s CPU ABI.
 
 use crate::compute::kernel_compiler::BufferAlignment;
 use cubecl_server::compiler::ImageRegistry;
