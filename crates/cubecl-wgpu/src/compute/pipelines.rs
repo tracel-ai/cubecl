@@ -94,11 +94,11 @@ impl<C: WgpuCompiler> CompilationTarget for WgpuPipelines<C> {
         return false;
     }
 
-    fn registered(
+    fn imported(
         &self,
         id: &ArtifactId<MetadataLayout>,
     ) -> Result<Option<WgpuArtifact>, CompilationError> {
-        Ok(self.compiler.registered(id))
+        Ok(self.compiler.imported(id))
     }
 
     #[allow(unused_variables)]
@@ -140,10 +140,12 @@ impl<C: WgpuCompiler> CompilationTarget for WgpuPipelines<C> {
         id: &ArtifactId<MetadataLayout>,
         artifact: &WgpuArtifact,
     ) -> Result<WgpuCompiledKernel, CompilationError> {
-        match &artifact.pipeline {
+        let loaded = match &artifact.pipeline {
             Some(pipeline) => Ok(pipeline.clone()),
             None => self.compiler.build(id, artifact),
-        }
+        }?;
+        self.compiler.capture(id, artifact);
+        Ok(loaded)
     }
 
     /// Only a SPIR-V kernel is stored: any other build changes nothing.

@@ -1,16 +1,17 @@
-//! Register shaders for the active wgpu API and compiler. The driver still builds the pipeline.
+//! Exchange shaders for the active wgpu API and compiler. The driver still builds the pipeline.
 
 use crate::CompilerInfo;
 use crate::compute::artifact::WgpuArtifact;
 use cubecl_core::prelude::Visibility;
-use cubecl_server::compiler::ImageRegistry;
-use cubecl_server::kernel::{BufferIOAttr, CubeKernel};
+use cubecl_server::compiler::ArtifactCache;
+use cubecl_server::kernel::BufferIOAttr;
 
 pub use crate::compute::pipelines::MetadataLayout;
 
 /// Text backends require the final binding layout including the metadata buffer.
 /// The SPIR-V representation already contains the bindings and immediate size.
-#[derive(Clone)]
+#[derive(Clone, cubecl_server::serde::Serialize, cubecl_server::serde::Deserialize)]
+#[serde(crate = "cubecl_server::serde")]
 pub enum Shader {
     Wgsl(String, Vec<Visibility>),
     #[cfg(all(feature = "msl", target_os = "macos"))]
@@ -20,39 +21,20 @@ pub enum Shader {
 }
 
 /// A shader and the buffer access modes in launch order.
-#[derive(Clone)]
-pub struct NativeImage {
+#[derive(Clone, cubecl_server::serde::Serialize, cubecl_server::serde::Deserialize)]
+#[serde(crate = "cubecl_server::serde")]
+pub struct ShaderArtifact {
     pub entrypoint_name: String,
     pub shader: Shader,
     pub io: Option<Vec<BufferIOAttr>>,
 }
 
-type Target = (wgpu::Backend, String, &'static str, MetadataLayout);
-pub(crate) static IMAGES: ImageRegistry<Target, NativeImage> = ImageRegistry::new();
+/// Graphics API, adapter fingerprint, shader language and launch metadata.
+pub type Target = (wgpu::Backend, String, &'static str, MetadataLayout);
+/// Shader artifacts, excluding process-local pipeline handles.
+pub static CACHE: ArtifactCache<Target, ShaderArtifact> = ArtifactCache::new();
 
-impl NativeImage {
-    /// Use the adapter API and the fingerprint from the client's device properties.
-    ///
-    /// # Safety
-    /// The shader must be trusted and match the kernel, target features, binding
-    /// layout, access modes and execution mode. Native shaders bypass validation.
-    pub unsafe fn register(
-        self,
-        kernel: &dyn CubeKernel,
-        backend: wgpu::Backend,
-        fingerprint: String,
-        layout: MetadataLayout,
-    ) {
-        let lang = match &self.shader {
-            Shader::Wgsl(..) => "wgsl",
-            #[cfg(all(feature = "msl", target_os = "macos"))]
-            Shader::Msl(..) => "msl",
-            #[cfg(feature = "spirv")]
-            Shader::SpirV(_) => "spirv",
-        };
-        IMAGES.insert(kernel.id(), (backend, fingerprint, lang, layout), self);
-    }
-
+impl ShaderArtifact {
     pub(crate) fn artifact(self) -> WgpuArtifact {
         let (source, bindings, lang, compiler_info, repr) = match self.shader {
             Shader::Wgsl(text, bindings) => {
@@ -91,7 +73,7 @@ impl NativeImage {
 
 #[cfg(test)]
 mod tests {
-    use crate::aot::{MetadataLayout, NativeImage, Shader};
+    use crate::artifacts::{CACHE, MetadataLayout, Shader, ShaderArtifact};
     use crate::{WgpuBackend, WgpuDevice, WgpuRuntime, WgslCompiler};
     use cubecl_core::prelude::*;
     use cubecl_ir::UIntKind;
@@ -118,24 +100,30 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan adapter"]
-    fn registered_wgsl_launches_without_lowering() {
+    fn imported_wgsl_launches_without_lowering() {
         let device = WgpuDevice::default().on(WgpuBackend::Vulkan);
         let client = WgpuRuntime::<WgslCompiler>::client(&device);
         let shader = "@group(0) @binding(0) var<storage, read_write> data: array<u32>;
                       @compute @workgroup_size(1) fn write_value() { data[0] = 42u; }";
-        let image = NativeImage {
+        let image = ShaderArtifact {
             entrypoint_name: "write_value".into(),
             shader: Shader::Wgsl(shader.to_owned(), vec![Visibility::ReadWrite]),
             io: None,
         };
+        let target = (
+            wgpu::Backend::Vulkan,
+            client.properties().identity.fingerprint.clone(),
+            "wgsl",
+            MetadataLayout::Absent,
+        );
+        let bytes = CACHE
+            .export_artifact(&Registered.id(), &target, &image)
+            .unwrap();
         // SAFETY: the only launch below binds one writable u32 and no metadata.
         unsafe {
-            image.register(
-                &Registered,
-                wgpu::Backend::Vulkan,
-                client.properties().identity.fingerprint.clone(),
-                MetadataLayout::Absent,
-            )
+            CACHE
+                .import_artifact(&Registered.id(), target, &bytes)
+                .unwrap()
         };
         let handle = client.create_from_slice(&[0u8; 4]);
         client.launch(

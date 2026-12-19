@@ -193,7 +193,7 @@ impl MetalArtifactCompiler {
 
     pub(crate) fn build_native(
         &self,
-        image: &crate::aot::NativeImage,
+        image: &crate::artifacts::Library,
         cube_dim: CubeDim,
     ) -> Result<MetalCompiledKernel, CompilationError> {
         objc2::rc::autoreleasepool(|_| {

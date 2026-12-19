@@ -1,55 +1,28 @@
-//! Register host object files compiled with `CubeCL`'s CPU ABI.
+//! Exchange CPU objects together with their launch requirements.
+pub use crate::compute::cache::CpuCacheEntry;
+pub use crate::compute::kernel_compiler::BufferAlignment;
+use cubecl_server::compiler::ArtifactCache;
+use std::sync::OnceLock;
 
-use crate::compute::kernel_compiler::BufferAlignment;
-use cubecl_server::compiler::ImageRegistry;
-use cubecl_server::kernel::{BufferIOAttr, CubeKernel};
-use std::sync::{Arc, OnceLock};
+/// Keyed by host CPU features and exact buffer alignment.
+pub static CACHE: ArtifactCache<(String, BufferAlignment), CpuCacheEntry> = ArtifactCache::new();
 
-pub use cubecl_llvm::KernelRequirements;
-
-/// An LLVM object and its launch requirements, before linking into the host process.
-pub struct NativeImage {
-    pub binary: Vec<u8>,
-    pub entrypoint_name: String,
-    pub requirements: KernelRequirements,
-    pub io: Vec<BufferIOAttr>,
-}
-
-pub(crate) static IMAGES: ImageRegistry<(String, BufferAlignment), Arc<NativeImage>> =
-    ImageRegistry::new();
-
-impl NativeImage {
-    /// Record this on the build host for objects compiled with LLVM's native target.
-    pub fn host_target() -> &'static str {
-        static HOST: OnceLock<String> = OnceLock::new();
-        HOST.get_or_init(|| {
-            let (cpu, features) = cubecl_llvm::host_cpu_target();
-            format!(
-                "{}-{}-{cpu}-{features}",
-                std::env::consts::ARCH,
-                std::env::consts::OS
-            )
-        })
-    }
-
-    /// Install for a specific host target and exact buffer alignment in bytes.
-    ///
-    /// # Safety
-    /// The object must be trusted and compiled for this kernel, platform ABI, CPU
-    /// features, alignment, buffer access modes and launch requirements.
-    pub unsafe fn register(self, kernel: &dyn CubeKernel, target: String, alignment: u32) {
-        assert!(alignment.is_power_of_two());
-        IMAGES.insert(
-            kernel.id(),
-            (target, BufferAlignment(alignment)),
-            Arc::new(self),
-        );
-    }
+/// Record this on the build host for objects compiled with LLVM's native target.
+pub fn host_target() -> &'static str {
+    static HOST: OnceLock<String> = OnceLock::new();
+    HOST.get_or_init(|| {
+        let (cpu, features) = cubecl_llvm::host_cpu_target();
+        format!(
+            "{}-{}-{cpu}-{features}",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        )
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::aot::NativeImage;
+    use crate::artifacts::{CACHE, CpuCacheEntry, host_target};
     use crate::compute::kernel_compiler::{BufferAlignment, CpuKernelCompiler};
     use cubecl_core::ir::settings::DebugInfo;
     use cubecl_core::prelude::{BufferArg, CubeCount, CubeDim};
@@ -61,7 +34,7 @@ mod tests {
     use cubecl_server::runtime::Runtime;
 
     #[test]
-    fn registered_object_links_only_at_its_alignment() {
+    fn imported_object_links_only_at_its_alignment() {
         let kernel = nested_calls_kernel(offline_device_properties(1).into(), DebugInfo::None);
         let options = PlironOptions {
             cpu_buffer_alignment: Some(64),
@@ -76,14 +49,20 @@ mod tests {
         )
         .unwrap();
         let engine = compiled.repr.unwrap().expect_jit();
-        let image = NativeImage {
-            binary: engine.take_object_bytes().unwrap().to_vec(),
+        let entry = CpuCacheEntry {
+            object: engine.take_object_bytes().unwrap(),
             entrypoint_name: compiled.entrypoint_name,
-            requirements: engine.requirements().clone(),
-            io: engine.buffer_io().to_vec(),
+            cube_dim: compiled.cube_dim,
+            shared_memories: (&engine.requirements().shared_memories).into(),
+            needs_parallelism: engine.requirements().needs_parallelism,
+            io: Some(engine.buffer_io().to_vec()),
         };
-        // SAFETY: the object and metadata were just produced for this host and alignment.
-        unsafe { image.register(&kernel, NativeImage::host_target().to_owned(), 64) };
+        let target = (host_target().to_owned(), BufferAlignment(64));
+        let bytes = CACHE
+            .export_artifact(&kernel.id(), &target, &entry)
+            .unwrap();
+        // SAFETY: the object was compiled above for this host, kernel and alignment.
+        unsafe { CACHE.import_artifact(&kernel.id(), target, &bytes).unwrap() };
         let compiler = CpuKernelCompiler::new(
             options,
             #[cfg(compilation_cache)]
@@ -96,8 +75,8 @@ mod tests {
             kernel: kernel.id(),
             variant: BufferAlignment(alignment),
         };
-        assert!(compiler.registered(&id(32)).unwrap().is_none());
-        let artifact = compiler.registered(&id(64)).unwrap().unwrap();
+        assert!(compiler.imported(&id(32)).unwrap().is_none());
+        let artifact = compiler.imported(&id(64)).unwrap().unwrap();
         assert_eq!(artifact.io.as_deref(), Some(engine.buffer_io()));
 
         let client = crate::CpuRuntime::client(&Default::default());

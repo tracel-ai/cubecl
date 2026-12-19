@@ -16,7 +16,7 @@ use cubecl_server::logging::ServerLogger;
 use cubecl_server::storage::BytesStorage;
 
 use crate::CpuCompiler;
-#[cfg(compilation_cache)]
+use crate::artifacts::{CACHE, host_target};
 use crate::compute::cache::CpuCacheEntry;
 use crate::compute::cpu_kernel::CpuCompiledKernel;
 
@@ -82,6 +82,8 @@ impl ArtifactCompiler for CpuArtifactCompiler {
     ) -> Result<Self::Lowered, LaunchError> {
         let options = PlironOptions {
             cpu_buffer_alignment: Some(id.variant.0),
+            keep_object: self.options.keep_object
+                || CACHE.requested(&id.kernel, || (host_target().to_owned(), id.variant)),
             ..self.options.clone()
         };
         let compiled = CompiledKernel::lower(kernel, recording, |definition| {
@@ -138,6 +140,35 @@ impl CpuKernelCompiler {
     }
 }
 
+impl CpuKernelCompiler {
+    fn link(
+        entry: &CpuCacheEntry,
+    ) -> Result<Arc<CompiledKernel<PlironCompiler>>, CompilationError> {
+        let requirements = cubecl_llvm::KernelRequirements {
+            needs_parallelism: entry.needs_parallelism,
+            shared_memories: entry.shared_memories.clone().into(),
+        };
+        // SAFETY: only trusted imports or the compiler's own store supply objects.
+        let engine = unsafe {
+            cubecl_llvm::PlironEngine::from_object(
+                &entry.object,
+                &entry.entrypoint_name,
+                requirements,
+                entry.io.clone().unwrap_or_default(),
+            )?
+        };
+        Ok(Arc::new(CompiledKernel {
+            entrypoint_name: entry.entrypoint_name.clone(),
+            debug_name: None,
+            source: String::new(),
+            repr: Some(cubecl_llvm::PlironArtifact::Jit(engine)),
+            cube_dim: entry.cube_dim,
+            io: entry.io.clone(),
+            debug_info: None,
+        }))
+    }
+}
+
 impl CompilationTarget for CpuKernelCompiler {
     type Compiler = CpuArtifactCompiler;
     type Loaded = CpuCompiledKernel;
@@ -157,37 +188,14 @@ impl CompilationTarget for CpuKernelCompiler {
         }
     }
 
-    fn registered(
+    fn imported(
         &self,
         id: &ArtifactId<BufferAlignment>,
     ) -> Result<Option<<Self::Compiler as ArtifactCompiler>::Artifact>, CompilationError> {
-        let image = crate::aot::IMAGES.lookup(&id.kernel, || {
-            (
-                crate::aot::NativeImage::host_target().to_owned(),
-                id.variant,
-            )
-        });
-        image
-            .map(|image| {
-                // SAFETY: registration requires a matching trusted object and ABI.
-                let engine = unsafe {
-                    cubecl_llvm::PlironEngine::from_object(
-                        &image.binary,
-                        &image.entrypoint_name,
-                        image.requirements.clone(),
-                        image.io.clone(),
-                    )?
-                };
-                Ok(Arc::new(CompiledKernel {
-                    entrypoint_name: image.entrypoint_name.clone(),
-                    debug_name: None,
-                    source: String::new(),
-                    repr: Some(cubecl_llvm::PlironArtifact::Jit(engine)),
-                    cube_dim: id.kernel.cube_dim().into(),
-                    io: Some(image.io.clone()),
-                    debug_info: None,
-                }))
-            })
+        CACHE
+            .lookup(&id.kernel, || (host_target().to_owned(), id.variant))
+            .as_ref()
+            .map(Self::link)
             .transpose()
     }
 
@@ -199,33 +207,14 @@ impl CompilationTarget for CpuKernelCompiler {
         {
             let entry = self.store.take_variant(id)?;
 
-            let requirements = cubecl_llvm::KernelRequirements {
-                needs_parallelism: entry.needs_parallelism,
-                shared_memories: entry.shared_memories.clone().into(),
-            };
-
-            // SAFETY: the store holds only objects this compiler emitted for the entry's
-            // requirements and io, under a namespace that names the LLVM build and opt level.
-            match unsafe {
-                cubecl_llvm::PlironEngine::from_object(
-                    &entry.object,
-                    &entry.entrypoint_name,
-                    requirements,
-                    entry.io.clone().unwrap_or_default(),
-                )
-            } {
-                Ok(engine) => {
-                    log::trace!("Using the compilation store for CPU kernel {:?}", id.kernel);
-                    let compiled = CompiledKernel {
-                        entrypoint_name: entry.entrypoint_name.clone(),
-                        debug_name: None,
-                        source: String::new(),
-                        repr: Some(cubecl_llvm::PlironArtifact::Jit(engine)),
-                        cube_dim: entry.cube_dim,
-                        io: entry.io.clone(),
-                        debug_info: None,
-                    };
-                    Some(Arc::new(compiled))
+            match Self::link(&entry) {
+                Ok(compiled) => {
+                    CACHE.capture(
+                        &id.kernel,
+                        || (host_target().to_owned(), id.variant),
+                        || entry,
+                    );
+                    Some(compiled)
                 }
                 Err(err) => {
                     log::warn!(
@@ -259,35 +248,35 @@ impl CompilationTarget for CpuKernelCompiler {
         _source: Option<&str>,
     ) -> bool {
         #[cfg(compilation_cache)]
-        {
-            if !self.store.is_enabled() {
-                return false;
-            }
-
-            let Some(cubecl_llvm::PlironArtifact::Jit(engine)) = artifact.repr.as_ref() else {
-                return false;
-            };
-
-            let Some(object) = engine.take_object_bytes() else {
-                return false;
-            };
-
-            let entry = CpuCacheEntry {
-                object,
-                entrypoint_name: artifact.entrypoint_name.clone(),
-                cube_dim: artifact.cube_dim,
-                io: artifact.io.clone(),
-                shared_memories: (&engine.requirements().shared_memories).into(),
-                needs_parallelism: engine.requirements().needs_parallelism,
-            };
-
-            self.store.store_variant(id, entry)
-        }
+        let persist = self.store.is_enabled();
         #[cfg(not(compilation_cache))]
-        {
-            let _ = (id, artifact);
-            false
+        let persist = false;
+        let target = || (host_target().to_owned(), id.variant);
+        if !persist && !CACHE.requested(&id.kernel, target) {
+            return false;
         }
+        let Some(cubecl_llvm::PlironArtifact::Jit(engine)) = artifact.repr.as_ref() else {
+            return false;
+        };
+
+        let Some(object) = engine.take_object_bytes() else {
+            return false;
+        };
+
+        let entry = CpuCacheEntry {
+            object,
+            entrypoint_name: artifact.entrypoint_name.clone(),
+            cube_dim: artifact.cube_dim,
+            io: artifact.io.clone(),
+            shared_memories: (&engine.requirements().shared_memories).into(),
+            needs_parallelism: engine.requirements().needs_parallelism,
+        };
+
+        CACHE.capture(&id.kernel, target, || entry.clone());
+        #[cfg(compilation_cache)]
+        return self.store.store_variant(id, entry);
+        #[cfg(not(compilation_cache))]
+        false
     }
 }
 

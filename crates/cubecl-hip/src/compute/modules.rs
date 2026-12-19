@@ -83,15 +83,8 @@ impl CompilationTarget for HipModules {
         self.store.persists()
     }
 
-    fn registered(&self, id: &ArtifactId<()>) -> Result<Option<HipArtifact>, CompilationError> {
-        Ok(crate::aot::IMAGES
-            .lookup(&id.kernel, || self.compiler.options().target.clone())
-            .map(|image| HipArtifact {
-                entrypoint_name: image.entrypoint_name,
-                shared_mem_bytes: image.shared_mem_bytes,
-                io: image.io,
-                binary: image.binary,
-            }))
+    fn imported(&self, id: &ArtifactId<()>) -> Result<Option<HipArtifact>, CompilationError> {
+        Ok(crate::artifacts::CACHE.lookup(&id.kernel, || self.compiler.options().target.clone()))
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<HipArtifact> {
@@ -128,6 +121,11 @@ impl CompilationTarget for HipModules {
             checked("hipModuleGetFunction", status)?;
         }
 
+        crate::artifacts::CACHE.capture(
+            &id.kernel,
+            || self.compiler.options().target.clone(),
+            || artifact.clone(),
+        );
         Ok(HipCompiledKernel {
             module,
             func,

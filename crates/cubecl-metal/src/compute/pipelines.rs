@@ -72,11 +72,20 @@ impl CompilationTarget for MetalPipelines {
         self.msl_store.persists()
     }
 
-    fn registered(&self, id: &ArtifactId<()>) -> Result<Option<MetalArtifact>, CompilationError> {
-        let image =
-            crate::aot::IMAGES.lookup(&id.kernel, || self.compiler.device().name().to_string());
+    fn imported(&self, id: &ArtifactId<()>) -> Result<Option<MetalArtifact>, CompilationError> {
+        let image = crate::artifacts::CACHE
+            .lookup(&id.kernel, || self.compiler.device().name().to_string());
         image
             .map(|image| {
+                let image = match image {
+                    crate::artifacts::MetalArtifact::Source(entry) => {
+                        return Ok(MetalArtifact {
+                            entry,
+                            pipeline: None,
+                        });
+                    }
+                    crate::artifacts::MetalArtifact::Library(library) => library,
+                };
                 let dim = id.kernel.cube_dim();
                 let pipeline = self.compiler.build_native(&image, dim.into())?;
                 Ok(MetalArtifact {
@@ -104,13 +113,19 @@ impl CompilationTarget for MetalPipelines {
     /// one the driver builds now.
     fn load(
         &mut self,
-        _id: &ArtifactId<()>,
+        id: &ArtifactId<()>,
         artifact: &MetalArtifact,
     ) -> Result<MetalCompiledKernel, CompilationError> {
-        match &artifact.pipeline {
+        let loaded = match &artifact.pipeline {
             Some(pipeline) => Ok(pipeline.clone()),
             None => self.compiler.build(&artifact.entry),
-        }
+        }?;
+        crate::artifacts::CACHE.capture(
+            &id.kernel,
+            || self.compiler.device().name().to_string(),
+            || crate::artifacts::MetalArtifact::Source(artifact.entry.clone()),
+        );
+        Ok(loaded)
     }
 
     fn store(

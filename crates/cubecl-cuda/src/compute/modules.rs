@@ -77,17 +77,8 @@ impl CompilationTarget for CudaModules {
         self.ptx_store.persists()
     }
 
-    fn registered(&self, id: &ArtifactId<()>) -> Result<Option<CudaArtifact>, CompilationError> {
-        Ok(crate::aot::IMAGES
-            .lookup(&id.kernel, || self.compiler.target().arch.version())
-            .map(|image| CudaArtifact {
-                entrypoint_name: image.entrypoint_name,
-                shared_mem_bytes: image.shared_mem_bytes,
-                io: image.io,
-                cubin: image.binary,
-                ptx: Vec::new(),
-                assembler_log: String::new(),
-            }))
+    fn imported(&self, id: &ArtifactId<()>) -> Result<Option<CudaArtifact>, CompilationError> {
+        Ok(crate::artifacts::CACHE.lookup(&id.kernel, || self.compiler.target().arch.version()))
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<CudaArtifact> {
@@ -131,6 +122,11 @@ impl CompilationTarget for CudaModules {
                 backtrace: BackTrace::capture(),
             })?;
 
+        crate::artifacts::CACHE.capture(
+            &id.kernel,
+            || self.compiler.target().arch.version(),
+            || artifact.clone(),
+        );
         Ok(CudaCompiledKernel {
             cube_dim: id.kernel.cube_dim().into(),
             shared_mem_bytes: artifact.shared_mem_bytes,

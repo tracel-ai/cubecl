@@ -4,17 +4,17 @@
 //! compilation. The [`Compiler`](cubecl_runtime::compiler::Compiler) contract
 //! itself lives in `cubecl-runtime` and is re-exported here.
 
+mod artifact_cache;
 mod base;
 mod cache_key;
-mod image_registry;
 mod loader;
 mod record;
 mod store;
 mod target;
 
+pub use artifact_cache::*;
 pub use base::*;
 pub use cache_key::*;
-pub use image_registry::*;
 pub use loader::*;
 pub use record::*;
 pub use store::*;

@@ -571,7 +571,7 @@ mod tests {
     }
 }
 
-pub mod aot;
+pub mod artifacts;
 pub mod compute;
 pub mod device;
 pub mod frontend;

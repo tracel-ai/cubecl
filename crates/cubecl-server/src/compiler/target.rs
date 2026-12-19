@@ -114,9 +114,9 @@ pub trait CompilationTarget {
     /// they mirror, so the [`KernelLoader`](super::KernelLoader) drops them.
     fn persists(&self) -> bool;
 
-    /// An explicitly registered image takes precedence over persistent artifacts.
-    /// A target miss falls through. An invalid matching image fails the launch.
-    fn registered(
+    /// An explicitly imported artifact takes precedence over persistent artifacts.
+    /// A target miss falls through. An invalid matching artifact fails the launch.
+    fn imported(
         &self,
         _id: &ArtifactId<VariantOf<Self>>,
     ) -> Result<Option<ArtifactOf<Self>>, CompilationError> {

@@ -3,7 +3,7 @@ extern crate derive_new;
 
 extern crate alloc;
 
-pub mod aot;
+pub mod artifacts;
 mod backend;
 mod compiler;
 mod compute;
