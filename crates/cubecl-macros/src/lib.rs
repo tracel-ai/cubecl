@@ -31,8 +31,8 @@ mod statement;
 /// * `launch` - generates a function to launch the kernel
 /// * `launch_unchecked` - generates a launch function without checks
 /// * `debug` - panics after generation to print the output to console
-/// * `create_dummy_kernel` - Generates a function to create a kernel without launching it. Used for
-///   testing.
+/// * `create_dummy_kernel` - Generates a constructor taking compilation arguments instead of
+///   device buffers. Suitable for offline compilation of device-independent kernels.
 ///
 /// # Trait arguments
 /// * `expand_base_traits` - base traits for the expanded "second half" of a trait with methods.

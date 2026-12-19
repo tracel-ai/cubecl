@@ -78,3 +78,6 @@ mod tests {
     cubecl_std::testgen_tensor_identity!([f16, bf16, f32, u32]);
     cubecl_std::testgen_quantized_view!(f16);
 }
+
+/// Offline compilation and direct module registration.
+pub mod aot;

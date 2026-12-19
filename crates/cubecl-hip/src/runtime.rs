@@ -170,7 +170,7 @@ impl DeviceState for HipServer {
                 ..Default::default()
             },
         };
-        let hip_ctx = HipContext::new(comp_opts);
+        let hip_ctx = HipContext::new(comp_opts, normalized_arch_name.to_owned());
         let logger = Arc::new(ServerLogger::default());
         let utilities = ServerUtilities::new(device_props, logger, ());
         let options = RuntimeOptions::default();

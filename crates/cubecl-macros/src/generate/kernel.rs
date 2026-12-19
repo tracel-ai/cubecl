@@ -259,7 +259,7 @@ impl Launch {
         quote! {
             let mut builder = #kernel_builder::default();
             builder.runtime_properties(__R::target_properties());
-            builder.device_properties(self.client.properties());
+            if let Some(client) = &self.client { builder.device_properties(client.properties()); }
 
             #register_type
             self.settings.address_type.register(&mut builder.scope);
@@ -399,7 +399,7 @@ impl Launch {
                 #[doc = #kernel_doc]
                 pub struct #kernel_name #generics #where_clause {
                     settings: #kernel_settings,
-                    client: #compute_client<__R>,
+                    client: Option<#compute_client<__R>>,
                     #(#compilation_args,)*
                     #(#const_params,)*
                     #phantom_data
@@ -411,12 +411,12 @@ impl Launch {
                 impl #generics #kernel_name #generic_names #where_clause {
                     pub fn new(
                         settings: #kernel_settings,
-                        client: #compute_client<__R>,
+                        client: impl Into<Option<#compute_client<__R>>>,
                         #(#compilation_args,)*
                         #(#const_params),*) -> Self {
                         Self {
                             settings: #settings,
-                            client,
+                            client: client.into(),
                             #(#args,)*
                             #(#param_names,)*
                             #phantom_data_init

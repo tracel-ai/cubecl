@@ -80,13 +80,26 @@ impl CudaContext {
         mode: ExecutionMode,
         logger: Arc<ServerLogger>,
     ) -> Result<(), CompilationError> {
+        // A registered image takes precedence over both disk caching and JIT.
+        if let Some(image) = crate::aot::lookup(kernel_id) {
+            if image.target == self.arch.version.to_string() {
+                log::trace!("Loading embedded CUDA module {}", image.entrypoint);
+                return self.load_module(
+                    image.bytes.iter().map(|&b| b as _).collect(),
+                    kernel_id.clone(),
+                    image.entrypoint.to_owned(),
+                    image.cube_dim,
+                    image.shared_mem_bytes,
+                );
+            }
+        }
         let name = if let Some(cache) = &self.ptx_cache {
             let name = kernel_id.stable_format();
 
             if let Some(entry) = cache.get(&name) {
                 log::trace!("Using PTX cache");
 
-                return self.load_ptx(
+                return self.load_module(
                     entry.ptx.clone(),
                     kernel_id.clone(),
                     entry.entrypoint_name.clone(),
@@ -122,71 +135,9 @@ impl CudaContext {
 
         let compute_kernel = kernel_compiled.repr.as_ref().unwrap();
         let cube_dim = kernel_compiled.cube_dim;
-        let arch = if self.arch.version >= 90 {
-            format!("--gpu-architecture=sm_{}a", self.arch)
-        } else {
-            format!("--gpu-architecture=sm_{}", self.arch)
-        };
-
-        let include_path = include_path();
-        let include_option = format!("--include-path={}", include_path.to_str().unwrap());
-        let cccl_include_path = cccl_include_path();
-        let cccl_include_option = format!("--include-path={}", cccl_include_path.to_str().unwrap());
-        let mut options = vec![arch.as_str(), include_option.as_str(), "-lineinfo"];
-        if cccl_include_path.exists() {
-            options.push(&cccl_include_option);
-        }
-
         let cluster_dim = compute_kernel.cluster_dim;
-
         logger.log_compilation(&kernel_compiled);
-
-        let ptx = unsafe {
-            // I'd like to set the name to the kernel name, but keep getting UTF-8 errors so let's
-            // leave it `None` for now
-            let source = CString::from_str(&kernel_compiled.source).unwrap();
-            let program =
-                cudarc::nvrtc::result::create_program(source.as_c_str(), None).map_err(|err| {
-                    CompilationError::Generic {
-                        reason: format!("{err:?}"),
-                        backtrace: BackTrace::capture(),
-                    }
-                })?;
-            if cudarc::nvrtc::result::compile_program(program, &options).is_err() {
-                let log_raw = cudarc::nvrtc::result::get_program_log(program).map_err(|err| {
-                    CompilationError::Generic {
-                        reason: format!("{err:?}"),
-                        backtrace: BackTrace::capture(),
-                    }
-                })?;
-
-                let log_ptr = log_raw.as_ptr();
-                let log = CStr::from_ptr(log_ptr).to_str().unwrap();
-                let mut message = "[Compilation Error] ".to_string();
-                for line in log.split('\n') {
-                    if !line.is_empty() {
-                        message += format!("\n    {line}").as_str();
-                    }
-                }
-                let source = kernel
-                    .compile(
-                        &mut Default::default(),
-                        &self.compilation_options,
-                        mode,
-                        kernel.address_type(),
-                    )?
-                    .source;
-                return Err(CompilationError::Generic {
-                    reason: format!("{message}\n[Source]  \n{source}"),
-                    backtrace: BackTrace::capture(),
-                });
-            };
-            cudarc::nvrtc::result::get_ptx(program).map_err(|err| CompilationError::Generic {
-                reason: format!("{err:?}"),
-                backtrace: BackTrace::capture(),
-            })?
-        };
-
+        let ptx = compile_source(&kernel_compiled.source, &self.arch, false)?;
         let repr = kernel_compiled.repr.unwrap();
 
         if let Some(cache) = &mut self.ptx_cache {
@@ -205,7 +156,7 @@ impl CudaContext {
             }
         }
 
-        self.load_ptx(
+        self.load_module(
             ptx,
             kernel_id.clone(),
             kernel_compiled.entrypoint_name,
@@ -214,7 +165,7 @@ impl CudaContext {
         )
     }
 
-    fn load_ptx(
+    fn load_module(
         &mut self,
         ptx: Vec<c_char>,
         kernel_id: KernelId,
@@ -226,7 +177,7 @@ impl CudaContext {
         let func = unsafe {
             let module = cudarc::driver::result::module::load_data(ptx.as_ptr() as *const _)
                 .map_err(|err| CompilationError::Generic {
-                    reason: format!("Unable to load the PTX: {err:?}"),
+                    reason: format!("Unable to load the CUDA module: {err:?}"),
                     backtrace: BackTrace::capture(),
                 })?;
 
@@ -290,4 +241,99 @@ impl CudaContext {
 
         Ok(())
     }
+}
+
+pub(crate) fn compile_source(
+    source: &str,
+    target: &CudaArchitecture,
+    native: bool,
+) -> Result<Vec<std::ffi::c_char>, CompilationError> {
+    let arch = if target.version >= 90 {
+        format!("--gpu-architecture=sm_{}a", target)
+    } else {
+        format!("--gpu-architecture=sm_{}", target)
+    };
+
+    let include_path = include_path();
+    let include_option = format!("--include-path={}", include_path.to_str().unwrap());
+    let cccl_include_path = cccl_include_path();
+    let cccl_include_option = format!("--include-path={}", cccl_include_path.to_str().unwrap());
+    let mut options = vec![arch.as_str(), include_option.as_str(), "-lineinfo"];
+    if cccl_include_path.exists() {
+        options.push(&cccl_include_option);
+    }
+
+    let binary = unsafe {
+        // I'd like to set the name to the kernel name, but keep getting UTF-8 errors so let's
+        // leave it `None` for now
+        let input = CString::from_str(source).unwrap();
+        let program =
+            cudarc::nvrtc::result::create_program(input.as_c_str(), None).map_err(|err| {
+                CompilationError::Generic {
+                    reason: format!("{err:?}"),
+                    backtrace: BackTrace::capture(),
+                }
+            })?;
+        struct Program(cudarc::nvrtc::sys::nvrtcProgram);
+        impl Drop for Program {
+            fn drop(&mut self) {
+                // SAFETY: this guard owns the only live program handle.
+                unsafe {
+                    let _ = cudarc::nvrtc::result::destroy_program(self.0);
+                }
+            }
+        }
+        let _guard = Program(program);
+        if cudarc::nvrtc::result::compile_program(program, &options).is_err() {
+            let log_raw = cudarc::nvrtc::result::get_program_log(program).map_err(|err| {
+                CompilationError::Generic {
+                    reason: format!("{err:?}"),
+                    backtrace: BackTrace::capture(),
+                }
+            })?;
+
+            let log_ptr = log_raw.as_ptr();
+            let log = CStr::from_ptr(log_ptr).to_str().unwrap();
+            let mut message = "[Compilation Error] ".to_string();
+            for line in log.split('\n') {
+                if !line.is_empty() {
+                    message += format!("\n    {line}").as_str();
+                }
+            }
+            return Err(CompilationError::Generic {
+                reason: format!("{message}\n[Source]  \n{source}"),
+                backtrace: BackTrace::capture(),
+            });
+        };
+        // JIT cache entries remain PTX. For an explicit machine target
+        // NVRTC also produces a native image accepted by cuModuleLoadData.
+        if native {
+            use cudarc::nvrtc::sys::{nvrtcGetCUBIN, nvrtcGetCUBINSize};
+            let failure = |err| CompilationError::Generic {
+                reason: format!("NVRTC CUBIN extraction failed: {err:?}"),
+                backtrace: BackTrace::capture(),
+            };
+            let mut size = 0;
+            nvrtcGetCUBINSize(program, &mut size)
+                .result()
+                .map_err(failure)?;
+            if size == 0 {
+                return Err(CompilationError::Generic {
+                    reason: "NVRTC returned an empty native module".into(),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+            let mut data = vec![0; size];
+            nvrtcGetCUBIN(program, data.as_mut_ptr())
+                .result()
+                .map_err(failure)?;
+            return Ok(data);
+        }
+        cudarc::nvrtc::result::get_ptx(program).map_err(|err| CompilationError::Generic {
+            reason: format!("{err:?}"),
+            backtrace: BackTrace::capture(),
+        })?
+    };
+
+    Ok(binary)
 }

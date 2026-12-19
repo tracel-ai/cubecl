@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) struct HipContext {
+    target: String,
     pub module_names: HashMap<KernelId, HipCompiledKernel>,
     pub timestamps: TimestampProfiler,
     pub compilation_options: CompilationOptions,
@@ -43,8 +44,9 @@ pub struct CompilationCacheEntry {
 }
 
 impl HipContext {
-    pub fn new(compilation_options: CompilationOptions) -> Self {
+    pub fn new(compilation_options: CompilationOptions, target: String) -> Self {
         Self {
+            target,
             module_names: HashMap::new(),
             timestamps: TimestampProfiler::default(),
             compilation_options,
@@ -71,6 +73,19 @@ impl HipContext {
         mode: ExecutionMode,
         logger: Arc<ServerLogger>,
     ) -> Result<(), CompilationError> {
+        // A registered image takes precedence over both disk caching and JIT.
+        if let Some(image) = crate::aot::lookup(kernel_id) {
+            if image.target == self.target {
+                log::trace!("Loading embedded HIP module {}", image.entrypoint);
+                return self.load_compiled_binary(
+                    image.bytes.iter().map(|&b| b as _).collect(),
+                    kernel_id.clone(),
+                    image.entrypoint.to_owned(),
+                    image.cube_dim,
+                    image.shared_mem_bytes,
+                );
+            }
+        }
         let name = if let Some(cache) = self.compilation_cache.as_ref() {
             let name = kernel_id.stable_format();
             if let Some(entry) = cache.get(&name) {
@@ -111,117 +126,7 @@ impl HipContext {
         }
         logger.log_compilation(&jitc_kernel);
 
-        // Create HIP Program
-        let program = unsafe {
-            let source = CString::new(jitc_kernel.source.clone()).unwrap();
-            let mut program: cubecl_hip_sys::hiprtcProgram = std::ptr::null_mut();
-            let status = cubecl_hip_sys::hiprtcCreateProgram(
-                &mut program,
-                source.as_ptr(),
-                std::ptr::null(), // program name seems unnecessary
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-
-            if status != hiprtcResult_HIPRTC_SUCCESS {
-                return Err(CompilationError::Generic {
-                    reason: format!(
-                        "Unable to create the program from the source: HIP STATUS: {status}"
-                    ),
-                    backtrace: BackTrace::capture(),
-                });
-            }
-
-            program
-        };
-        // Compile HIP program
-        // options
-        let include_path = get_hip_include_path().unwrap();
-        let include_option = format!("-I{include_path}");
-        let include_option_cstr = CString::new(include_option).unwrap();
-        // needed for rocWMMA extension to compile
-        let cpp_std_option_cstr = CString::new("--std=c++17").unwrap();
-        let optimization_level = CString::new("-O3").unwrap();
-        let mut options = vec![
-            cpp_std_option_cstr.as_ptr(),
-            include_option_cstr.as_ptr(),
-            optimization_level.as_ptr(),
-        ];
-        unsafe {
-            let options_ptr = options.as_mut_ptr();
-            let status =
-                cubecl_hip_sys::hiprtcCompileProgram(program, options.len() as i32, options_ptr);
-
-            if status != hiprtcResult_HIPRTC_SUCCESS {
-                let mut log_size: usize = 0;
-                let status =
-                    cubecl_hip_sys::hiprtcGetProgramLogSize(program, &mut log_size as *mut usize);
-
-                if status != hiprtcResult_HIPRTC_SUCCESS {
-                    return Err(CompilationError::Generic {
-                        reason: format!(
-                            "An error during compilation happened, but we're unable to fetch the error log size. STATUS: {status}"
-                        ),
-                        backtrace: BackTrace::capture(),
-                    });
-                }
-
-                let mut log_buffer = vec![0; log_size];
-                let status = cubecl_hip_sys::hiprtcGetProgramLog(program, log_buffer.as_mut_ptr());
-
-                if status != hiprtcResult_HIPRTC_SUCCESS {
-                    return Err(CompilationError::Generic {
-                        reason: format!(
-                            "An error during compilation happened, but we're unable to fetch the error log content. STATUS: {status}"
-                        ),
-                        backtrace: BackTrace::capture(),
-                    });
-                }
-
-                let log = CStr::from_ptr(log_buffer.as_ptr());
-                let mut message = "[Compilation Error] ".to_string();
-                if log_size > 0 {
-                    for line in log.to_string_lossy().split('\n') {
-                        if !line.is_empty() {
-                            message += format!("\n    {line}").as_str();
-                        }
-                    }
-                } else {
-                    message += "\n No compilation logs found!";
-                }
-                return Err(CompilationError::Generic {
-                    reason: format!("{message}\n[Source]  \n{}", jitc_kernel.source),
-                    backtrace: BackTrace::capture(),
-                });
-            }
-        };
-
-        // Get HIP compiled code from program
-        let mut code_size: usize = 0;
-        unsafe {
-            let status = cubecl_hip_sys::hiprtcGetCodeSize(program, &mut code_size);
-            if status != hiprtcResult_HIPRTC_SUCCESS {
-                return Err(CompilationError::Generic {
-                    reason: format!(
-                        "Unable to get the size of the compiled code. STATUS: {status}"
-                    ),
-                    backtrace: BackTrace::capture(),
-                });
-            }
-        }
-        let mut code = vec![0; code_size];
-        unsafe {
-            let status = cubecl_hip_sys::hiprtcGetCode(program, code.as_mut_ptr());
-
-            if status != hiprtcResult_HIPRTC_SUCCESS {
-                return Err(CompilationError::Generic {
-                    reason: format!("Unable to get the compiled code. STATUS: {status}"),
-                    backtrace: BackTrace::capture(),
-                });
-            }
-        }
-
+        let code = compile_source(&jitc_kernel.source, None)?;
         let repr = jitc_kernel.repr.unwrap();
 
         if let Some(cache) = self.compilation_cache.as_mut() {
@@ -349,4 +254,141 @@ impl HipContext {
             }
         }
     }
+}
+
+pub(crate) fn compile_source(
+    source: &str,
+    target: Option<&str>,
+) -> Result<Vec<std::ffi::c_char>, CompilationError> {
+    // Create HIP Program
+    let program = unsafe {
+        let source = CString::new(source).unwrap();
+        let mut program: cubecl_hip_sys::hiprtcProgram = std::ptr::null_mut();
+        let status = cubecl_hip_sys::hiprtcCreateProgram(
+            &mut program,
+            source.as_ptr(),
+            std::ptr::null(), // program name seems unnecessary
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+
+        if status != hiprtcResult_HIPRTC_SUCCESS {
+            return Err(CompilationError::Generic {
+                reason: format!(
+                    "Unable to create the program from the source: HIP STATUS: {status}"
+                ),
+                backtrace: BackTrace::capture(),
+            });
+        }
+
+        program
+    };
+    struct Program(cubecl_hip_sys::hiprtcProgram);
+    impl Drop for Program {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the only live program handle.
+            unsafe {
+                cubecl_hip_sys::hiprtcDestroyProgram(&mut self.0);
+            }
+        }
+    }
+    let _guard = Program(program);
+    // Compile HIP program
+    // options
+    let include_path = std::env::var("HIP_PATH")
+        .or_else(|_| std::env::var("ROCM_PATH"))
+        .map(|root| format!("{root}/include"))
+        .or_else(|_| get_hip_include_path())
+        .map_err(|e| CompilationError::Generic {
+            reason: e.to_string(),
+            backtrace: BackTrace::capture(),
+        })?;
+    let include_option = format!("-I{include_path}");
+    let include_option_cstr = CString::new(include_option).unwrap();
+    // needed for rocWMMA extension to compile
+    let cpp_std_option_cstr = CString::new("--std=c++17").unwrap();
+    let optimization_level = CString::new("-O3").unwrap();
+    let mut options = vec![
+        cpp_std_option_cstr.as_ptr(),
+        include_option_cstr.as_ptr(),
+        optimization_level.as_ptr(),
+    ];
+    let arch = target.map(|arch| CString::new(format!("--offload-arch={arch}")).unwrap());
+    if let Some(arch) = &arch {
+        options.push(arch.as_ptr());
+    }
+    unsafe {
+        let options_ptr = options.as_mut_ptr();
+        let status =
+            cubecl_hip_sys::hiprtcCompileProgram(program, options.len() as i32, options_ptr);
+
+        if status != hiprtcResult_HIPRTC_SUCCESS {
+            let mut log_size: usize = 0;
+            let status =
+                cubecl_hip_sys::hiprtcGetProgramLogSize(program, &mut log_size as *mut usize);
+
+            if status != hiprtcResult_HIPRTC_SUCCESS {
+                return Err(CompilationError::Generic {
+                    reason: format!(
+                        "An error during compilation happened, but we're unable to fetch the error log size. STATUS: {status}"
+                    ),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+
+            let mut log_buffer = vec![0; log_size];
+            let status = cubecl_hip_sys::hiprtcGetProgramLog(program, log_buffer.as_mut_ptr());
+
+            if status != hiprtcResult_HIPRTC_SUCCESS {
+                return Err(CompilationError::Generic {
+                    reason: format!(
+                        "An error during compilation happened, but we're unable to fetch the error log content. STATUS: {status}"
+                    ),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+
+            let mut message = "[Compilation Error] ".to_string();
+            if log_size > 0 {
+                let log = CStr::from_ptr(log_buffer.as_ptr());
+                for line in log.to_string_lossy().split('\n') {
+                    if !line.is_empty() {
+                        message += format!("\n    {line}").as_str();
+                    }
+                }
+            } else {
+                message += "\n No compilation logs found!";
+            }
+            return Err(CompilationError::Generic {
+                reason: format!("{message}\n[Source]  \n{}", source),
+                backtrace: BackTrace::capture(),
+            });
+        }
+    };
+
+    // Get HIP compiled code from program
+    let mut code_size: usize = 0;
+    unsafe {
+        let status = cubecl_hip_sys::hiprtcGetCodeSize(program, &mut code_size);
+        if status != hiprtcResult_HIPRTC_SUCCESS {
+            return Err(CompilationError::Generic {
+                reason: format!("Unable to get the size of the compiled code. STATUS: {status}"),
+                backtrace: BackTrace::capture(),
+            });
+        }
+    }
+    let mut code = vec![0; code_size];
+    unsafe {
+        let status = cubecl_hip_sys::hiprtcGetCode(program, code.as_mut_ptr());
+
+        if status != hiprtcResult_HIPRTC_SUCCESS {
+            return Err(CompilationError::Generic {
+                reason: format!("Unable to get the compiled code. STATUS: {status}"),
+                backtrace: BackTrace::capture(),
+            });
+        }
+    }
+
+    Ok(code)
 }

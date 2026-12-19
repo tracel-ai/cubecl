@@ -195,24 +195,20 @@ impl Launch {
     }
     fn create_dummy_kernel(&self) -> TokenStream {
         if self.args.create_dummy_kernel.is_present() {
-            let cube_count = prelude_type("CubeCount");
             let cube_dim = prelude_type("CubeDim");
             let address_type = prelude_type("AddressType");
-
-            let kernel_doc = format!(
-                "Launch the kernel [{}()] on the given runtime",
-                self.func.sig.name
-            );
-            let generics = &self.launch_generics;
-            let (_, generic_names, _) = self.kernel_generics.split_for_impl();
-
+            let (generics, generic_names, where_clause) = self.kernel_generics.split_for_impl();
             let settings = self.configure_settings();
             let kernel_name = self.kernel_name();
-            let core_path = core_path();
-            let comptime_args = self.launch_args();
+            let comptime_args = self.comptime_params();
             let comptime_names = self.comptime_params().map(|it| &it.name);
-            let (compilation_args, args) = self.compilation_args();
-
+            let (_, args) = self.compilation_args_def();
+            let launch_arg = prelude_type("LaunchArg");
+            let compilation_args = self.runtime_params().map(|arg| {
+                let name = &arg.name;
+                let ty = arg.ty_owned();
+                quote! { #name: <#ty as #launch_arg>::CompilationArg }
+            });
             let address_type = match self.args.address_type {
                 AddressType::Dynamic => quote![__address_type: #address_type,],
                 _ => quote![],
@@ -220,19 +216,16 @@ impl Launch {
 
             quote! {
                 #[allow(clippy::too_many_arguments)]
-                #[doc = #kernel_doc]
+                /// Specialize from compilation arguments without creating a device or buffers.
+                /// Only kernels independent of runtime device queries can be expanded offline.
                 pub fn create_dummy_kernel #generics(
-                    __cube_count: #cube_count,
                     __cube_dim: #cube_dim,
                     #address_type
+                    #(#compilation_args,)*
                     #(#comptime_args),*
-                ) -> #kernel_name #generic_names {
-                    use #core_path::frontend::ArgSettings as _;
-
+                ) -> #kernel_name #generic_names #where_clause {
                     #settings
-                    #compilation_args
-
-                    #kernel_name::new(__settings, #args #(#comptime_names),*)
+                    #kernel_name::new(__settings, None, #(#args,)* #(#comptime_names),*)
                 }
             }
         } else {

@@ -23,3 +23,6 @@ mod tests {
     cubecl_std::testgen!();
     cubecl_core::testgen_all!(f32: [f16, f32], i32: [i16, i32], u32: [u16, u32]);
 }
+
+/// Offline compilation and direct module registration.
+pub mod aot;
