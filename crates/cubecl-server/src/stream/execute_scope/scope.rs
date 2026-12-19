@@ -408,6 +408,56 @@ mod tests {
         );
     }
 
+    /// A race's launch whose kernel panicked while expanding never ran on the device, so it leaves
+    /// its destinations' claims as they were (allowing later candidates in the race to proceed),
+    /// while still reporting the panic outside a race.
+    #[test]
+    fn an_expansion_panic_in_a_race_claims_nothing_and_returns_the_write_set() {
+        let mut harness = harness();
+        let output = harness.alloc();
+        let mut primed = harness.device.write_set();
+        primed.push(output.clone());
+        let pooled = primed.as_ptr();
+        ExecuteScope::over(&mut harness.device, StreamId::current(), primed)
+            .execute(|_| Ok::<(), ServerError>(()));
+
+        let panic_error = ServerError::Launch(LaunchError::CompilationError(
+            CompilationError::ExpansionPanicked {
+                kernel: "broken_candidate".into(),
+                message: "DimensionMap::get: the map should hold the dimension".into(),
+                backtrace: Default::default(),
+            },
+        ));
+        let mut raced = harness.device.write_set();
+        raced.push(output.clone());
+        IssuedLaunch::new(LaunchPurpose::Race).run(|| {
+            harness
+                .device
+                .fail_writing(StreamId::current(), raced, panic_error.clone())
+        });
+
+        harness
+            .read(&output)
+            .expect("an expansion panic inside a race should claim nothing");
+        let returned = harness.device.write_set();
+        assert_eq!(
+            returned.as_ptr(),
+            pooled,
+            "the race expansion panic should hand the write set back"
+        );
+
+        // Outside a race, an expansion panic still claims its outputs so a read surfaces it.
+        harness
+            .device
+            .fail_writing(StreamId::current(), vec![output.clone()], panic_error);
+        let read = reason(
+            &harness
+                .read(&output)
+                .expect_err("an expansion panic outside a race should claim its outputs"),
+        );
+        assert!(read.contains("broken_candidate"), "got: {read}");
+    }
+
     #[test]
     fn work_that_never_started_claims_its_write_set() {
         let mut harness = harness();
