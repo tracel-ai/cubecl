@@ -5,6 +5,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("DOCS_RS").is_some() {
         return Ok(());
     }
+    println!("cargo::rerun-if-env-changed=LLVM_SYS_231_PREFIX");
+
+    // The install llvm-sys resolves and links. cubecl-llvm emits no link
+    // directives of its own: rustc bundles `static` native libraries into the
+    // rlib of the crate whose build script emitted them, which put the LLVM
+    // archives before the crates (pliron-llvm, llvm-sys) that reference their
+    // symbols, and the linker never scans an archive twice. llvm-sys sits
+    // deepest in the graph, so its rlib is scanned last and everything
+    // resolves there.
+    let prefix = llvm_prefix()?;
 
     // C++ shims for the LLVM APIs that the C API does not bind, and the features that need them.
     let shims: Vec<&str> = [
@@ -33,7 +43,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .collect();
 
     if !shims.is_empty() {
-        let prefix = tracel_llvm_bundler::config::llvm_path()?.into_os_string();
         let mut shim = cc::Build::new();
         shim.cpp(true);
         for file in &shims {
@@ -53,11 +62,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(feature = "amdgpu")]
     {
+        // lld ships in the LLVM install's lib directory; llvm-sys only links
+        // the libraries its own llvm-config reports for LLVM itself.
+        let libdir = tracel_llvm_bundler::config::get_libdir(Some(&prefix))?;
+        println!("cargo:rustc-link-search=native={libdir}");
         println!("cargo:rustc-link-lib=static=lldELF");
         println!("cargo:rustc-link-lib=static=lldCommon");
     }
-
-    tracel_llvm_bundler::llvm_sys::link()?;
 
     // JIT code keeps frame pointers when the host code does, so `perf --call-graph fp` can walk
     // through kernel frames.
@@ -68,6 +79,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// The LLVM install prefix llvm-sys will resolve, in its own order:
+/// `LLVM_SYS_231_PREFIX` (the variable llvm-sys 231 reads), else the
+/// `llvm-config` on `PATH`, else the bundled toolchain. In the last case
+/// llvm-sys cannot find an LLVM on its own, so warn with the exact fix; the
+/// C++ shims are compiled against the bundled headers meanwhile.
+fn llvm_prefix() -> Result<std::ffi::OsString, Box<dyn std::error::Error>> {
+    if let Some(prefix) = std::env::var_os("LLVM_SYS_231_PREFIX") {
+        return Ok(prefix);
+    }
+    let llvm_config = if cfg!(target_os = "windows") {
+        "llvm-config.exe"
+    } else {
+        "llvm-config"
+    };
+    if let Some(prefix) = std::process::Command::new(llvm_config)
+        .arg("--prefix")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+    {
+        return Ok(std::ffi::OsString::from(prefix.trim()));
+    }
+    let bundled = tracel_llvm_bundler::config::llvm_path()?.into_os_string();
+    println!(
+        "cargo:warning=llvm-sys links LLVM itself and found none: set LLVM_SYS_231_PREFIX={} or put its bin/ on PATH",
+        std::path::Path::new(&bundled).display()
+    );
+    Ok(bundled)
 }
 
 include!("build/frame_pointers.rs");

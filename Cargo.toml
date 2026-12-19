@@ -212,14 +212,16 @@ pliron-llvm = { version = "0.20.0", default-features = false }
 # pliron = { git = "https://github.com/pliron-org/pliron.git", rev = "6ff5b3c8a6d5553b8cbee19d58f3c039f10e5a97", default-features = false }
 # pliron-llvm = { git = "https://github.com/pliron-org/pliron.git", rev = "6ff5b3c8a6d5553b8cbee19d58f3c039f10e5a97", default-features = false }
 
-# no-llvm-linking stops llvm-sys from resolving LLVM itself; cubecl-llvm's
-# build.rs links the toolchain instead. disable-alltargets-init is deliberately
-# NOT set: as a negative feature it unifies graph-wide and removes the
-# target-wrapper symbols that pliron-llvm (cubecl-llvm's own dependency)
-# imports — with llvm-sys 231.0.6 that is a compile error (E0432) in pliron-llvm.
-llvm-sys = { version = "231", features = [
-    "no-llvm-linking",
-] }
+# llvm-sys resolves and links LLVM itself (LLVM_SYS_231_PREFIX, else the
+# llvm-config on PATH): it is the deepest crate in the graph, so the static
+# archives rustc bundles into its rlib are scanned after every crate that
+# references their symbols. cubecl-llvm's build.rs only compiles the C++
+# shims against the same install and emits no link directives of its own.
+# disable-alltargets-init stays unset: as a negative feature it unifies
+# graph-wide and removes the target-wrapper symbols that pliron-llvm
+# (cubecl-llvm's own dependency) imports — with llvm-sys 231.0.6 that is a
+# compile error (E0432) in pliron-llvm.
+llvm-sys = "231"
 tracel-llvm-bundler = "23.1.0-5"
 # tracel-llvm-bundler = { git = "https://github.com/tracel-ai/tracel-llvm.git", rev = "6071e49d1582f9eb1d05d3c56dfcd41d419639b0" }
 # tracel-llvm-bundler = { path = "../tracel-llvm/crates/tracel-llvm-bundler" }

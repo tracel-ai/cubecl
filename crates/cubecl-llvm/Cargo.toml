@@ -11,6 +11,11 @@ repository = "https://github.com/tracel-ai/cubecl/tree/main/crates/cubecl-llvm"
 rust-version.workspace = true
 version.workspace = true
 
+# docs.rs has no LLVM installed: build llvm-sys without linking so its build
+# script and compile_error stay quiet, while normal builds keep resolving and
+# linking LLVM themselves.
+[package.metadata.docs.rs]
+features = ["llvm-sys/no-llvm-linking"]
 
 [lints]
 workspace = true
