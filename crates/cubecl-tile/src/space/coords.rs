@@ -286,8 +286,14 @@ impl<C: Int> CoordsExpand<C> {
         CoordsExpand { values }
     }
 
-    /// The comptime constant value of the entry at `i`, or `None` when runtime.
+    /// The non-negative comptime constant value of the entry at `i`, or `None` when runtime or
+    /// negative.
     pub(crate) fn constant_at(&self, scope: &Scope, i: usize) -> Option<u64> {
+        assert!(
+            i < self.values.len(),
+            "Coords::constant_at: position {i} should be below the length {}",
+            self.values.len()
+        );
         self.values[i].__expand_constant_method(scope)
     }
 

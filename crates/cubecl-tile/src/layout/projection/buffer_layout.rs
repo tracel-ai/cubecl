@@ -192,10 +192,13 @@ impl BufferLayout {
     /// steps when a load coordinate along `dimension` increments inside a contiguous tile (finer
     /// carriers consumed whole by one load have extent `1` and may truncate their load stride to
     /// `0`).
-    pub(crate) fn stepping_carrier(
-        &self,
-        #[comptime] dimension: Dimension,
-    ) -> comptime_type!(usize) {
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` is carried by `self.projection`, every carrier of `dimension` is in bounds of
+    /// `self.physical_shape`, and every non-coarsest carrier of `dimension` has either a
+    /// comptime-constant extent or a runtime extent greater than `1`.
+    pub fn stepping_carrier(&self, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
         intrinsic!(|scope| {
             let carriers = self.projection.carriers(dimension);
             carriers
@@ -203,11 +206,7 @@ impl BufferLayout {
                 .rev()
                 .copied()
                 .find(|&pa| self.physical_shape.constant_at(scope, pa) != Some(1))
-                .unwrap_or_else(|| {
-                    *carriers.last().expect(
-                        "BufferLayout: a logical dimension should be carried by a physical axis",
-                    )
-                })
+                .unwrap_or(carriers[carriers.len() - 1])
         })
     }
 
@@ -538,11 +537,7 @@ mod tests {
         );
     }
 
-    fn layout_with_carriers(
-        scope: &Scope,
-        extents: &[Option<u32>],
-        strides: &[u32],
-    ) -> BufferLayoutExpand {
+    fn layout_with_carriers(scope: &Scope, extents: &[Option<u32>]) -> BufferLayoutExpand {
         use crate::layout::projection::axis_map::PhysicalAxisMap;
         use cubecl::prelude::NativeExpand;
 
@@ -552,16 +547,14 @@ mod tests {
         }
         let projection = builder.build().positional();
         let mut physical_shape = Coords::__expand_new(scope);
+        let mut physical_strides = Coords::__expand_new(scope);
         for &extent in extents {
             let value: NativeExpand<u32> = match extent {
                 Some(v) => v.into_expand(scope),
                 None => 0u32.into_expand(scope).create_mut_place(scope),
             };
             physical_shape.__expand_push_method(scope, value);
-        }
-        let mut physical_strides = Coords::__expand_new(scope);
-        for &stride in strides {
-            physical_strides.__expand_push_method(scope, stride.into_expand(scope));
+            physical_strides.__expand_push_method(scope, 1u32.into_expand(scope));
         }
         BufferLayoutExpand {
             physical_shape,
@@ -576,11 +569,7 @@ mod tests {
     #[test]
     fn stepping_carrier_skips_trailing_unit_extent_carriers() {
         let scope = crate::test_scope::test_scope();
-        let layout = layout_with_carriers(
-            &scope,
-            &[Some(8), Some(2), Some(1), Some(1)],
-            &[32, 1, 1, 0],
-        );
+        let layout = layout_with_carriers(&scope, &[Some(8), Some(2), Some(1), Some(1)]);
         assert_eq!(
             layout.__expand_stepping_carrier_method(&scope, Dimension(0)),
             1
@@ -590,17 +579,17 @@ mod tests {
     #[test]
     fn stepping_carrier_keeps_runtime_extent_carrier() {
         let scope = crate::test_scope::test_scope();
-        let layout = layout_with_carriers(&scope, &[Some(8), None, Some(1)], &[32, 1, 0]);
+        let layout = layout_with_carriers(&scope, &[None, Some(1)]);
         assert_eq!(
             layout.__expand_stepping_carrier_method(&scope, Dimension(0)),
-            1
+            0
         );
     }
 
     #[test]
     fn stepping_carrier_falls_back_to_innermost_when_every_carrier_is_unit() {
         let scope = crate::test_scope::test_scope();
-        let layout = layout_with_carriers(&scope, &[Some(1), Some(1)], &[1, 0]);
+        let layout = layout_with_carriers(&scope, &[Some(1), Some(1)]);
         assert_eq!(
             layout.__expand_stepping_carrier_method(&scope, Dimension(0)),
             1
