@@ -83,6 +83,10 @@ impl CompilationTarget for HipModules {
         self.store.persists()
     }
 
+    fn compilation_scope(&self) -> Option<&str> {
+        Some(self.store.scope())
+    }
+
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<HipArtifact> {
         self.store.take(&id.kernel)
     }

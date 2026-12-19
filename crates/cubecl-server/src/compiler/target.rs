@@ -39,7 +39,7 @@ pub trait ArtifactCompiler: Sync {
     /// What the device loads. The compilation store keeps it, or the part of
     /// it that outlives the process: a pipeline the driver built is rebuilt
     /// from the kept source.
-    type Artifact: Send;
+    type Artifact: Send + 'static;
 
     /// Validates `kernel` against the device, expands it to IR and lowers it
     /// with cubecl's compiler for this backend, telling `recording` its IR and
@@ -90,6 +90,22 @@ pub trait ArtifactCompiler: Sync {
         let _ = artifact;
         None
     }
+
+    /// Returns a device-independent copy of `artifact` that another device sharing the same
+    /// [`CompilationTarget::compilation_scope`] can load without recompiling, or `None` when the
+    /// artifact cannot be shared across devices.
+    ///
+    /// `None`, the default, disables cross-device in-flight sharing for this artifact.
+    ///
+    /// # Guarantees
+    ///
+    /// Any `Some(copy)` returned carries no device-bound handles, is valid to pass to
+    /// [`CompilationTarget::load`] on any device with the same compilation scope, and remains
+    /// shareable when `share_artifact` is called again on `copy`.
+    fn share_artifact(artifact: &Self::Artifact) -> Option<Self::Artifact> {
+        let _ = artifact;
+        None
+    }
 }
 
 /// The variant an [`ArtifactCompiler`] keys its artifacts by.
@@ -113,6 +129,18 @@ pub trait CompilationTarget {
     /// loaded kernels to the active environment: a switch replaces the store
     /// they mirror, so the [`KernelLoader`](super::KernelLoader) drops them.
     fn persists(&self) -> bool;
+
+    /// Scope identifying this target's hardware, compiler backend, and compilation options.
+    ///
+    /// `None`, the default, disables cross-loader deduplication for this target.
+    ///
+    /// # Guarantees
+    ///
+    /// The returned scope is stable for the lifetime of this target, and any two targets returning
+    /// equal `Some(scope)` values compile interchangeable artifacts for equal [`ArtifactId`]s.
+    fn compilation_scope(&self) -> Option<&str> {
+        None
+    }
 
     /// Takes the artifact the compilation store holds for `id` out of it, to
     /// be loaded; `None` when there is no store or it holds nothing for `id`.

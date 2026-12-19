@@ -109,6 +109,10 @@ impl ArtifactCompiler for CpuArtifactCompiler {
     ) -> Result<Self::Artifact, LaunchError> {
         Ok(Arc::new(lowered))
     }
+
+    fn share_artifact(artifact: &Self::Artifact) -> Option<Self::Artifact> {
+        Some(Arc::clone(artifact))
+    }
 }
 
 /// Compiles kernels for the CPU and loads them.
@@ -154,6 +158,17 @@ impl CompilationTarget for CpuKernelCompiler {
         #[cfg(not(compilation_cache))]
         {
             false
+        }
+    }
+
+    fn compilation_scope(&self) -> Option<&str> {
+        #[cfg(compilation_cache)]
+        {
+            Some(self.store.scope())
+        }
+        #[cfg(not(compilation_cache))]
+        {
+            None
         }
     }
 

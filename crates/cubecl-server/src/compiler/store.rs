@@ -103,6 +103,7 @@ pub struct StoreNames {
 /// nowhere durable to put it: every take then misses and every keep refuses.
 #[derive(Debug)]
 pub struct ArtifactStore<A> {
+    namespace: Namespace,
     by_kernel: Option<Store<KernelCacheKey, A>>,
     /// Maps a source's hash to the key of the kernel that first finalized it.
     by_source: Option<Store<StableHash, KernelCacheKey>>,
@@ -113,7 +114,9 @@ impl<A: StoreValue> ArtifactStore<A> {
     /// The artifacts compiled for `fingerprint`, kept by kernel only, under
     /// `root`. See [`compilation_store`] for what the two name.
     pub fn new(root: ArtifactRoot, fingerprint: impl AsRef<str>) -> Self {
+        let namespace = Namespace::scoped(root.as_str(), fingerprint.as_ref());
         Self {
+            namespace,
             by_kernel: compilation_store(root, fingerprint),
             by_source: None,
             built_by: BuildStamp::current(),
@@ -123,16 +126,28 @@ impl<A: StoreValue> ArtifactStore<A> {
     /// The artifacts compiled for `fingerprint`, kept by kernel and by
     /// source, each map under its name in `names`.
     pub fn with_sources(names: StoreNames, fingerprint: impl AsRef<str>) -> Self {
+        let namespace = Namespace::scoped(names.kernels.as_str(), fingerprint.as_ref());
         let by_kernel = compilation_store(names.kernels, fingerprint.as_ref());
         let by_source = by_kernel
             .is_some()
             .then(|| compilation_store(names.sources, fingerprint))
             .flatten();
         Self {
+            namespace,
             by_kernel,
             by_source,
             built_by: BuildStamp::current(),
         }
+    }
+
+    /// Target scope naming the scoped namespace this store addresses.
+    ///
+    /// # Guarantees
+    ///
+    /// Returns the same scoped namespace string for the lifetime of this store even when
+    /// compilation caching is disabled.
+    pub fn scope(&self) -> &str {
+        self.namespace.as_str()
     }
 
     /// Whether anything is kept between runs, which is what binds a backend's
@@ -259,6 +274,7 @@ mod tests {
 
         cubecl_environment::environment::set_root(root);
         ArtifactStore {
+            namespace: Namespace::new("kernels"),
             by_kernel: Some(lazy("kernels")),
             by_source: Some(lazy("sources")),
             built_by: BuildStamp::current(),
@@ -307,5 +323,24 @@ mod tests {
             hash: StableHasher::hash_one(&"an earlier build"),
         };
         assert_eq!(store.take(&kernel), None, "moved out");
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn scope_returns_root_and_fingerprint_even_without_store() {
+        let expected = Namespace::scoped(ArtifactRoot::Hip.as_str(), "gfx1201-llvm");
+        let store: ArtifactStore<u32> = ArtifactStore {
+            namespace: expected.clone(),
+            by_kernel: None,
+            by_source: None,
+            built_by: BuildStamp::current(),
+        };
+
+        assert!(!store.persists());
+        assert_eq!(store.scope(), expected.as_str());
     }
 }

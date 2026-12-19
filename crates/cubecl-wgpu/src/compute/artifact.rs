@@ -59,6 +59,17 @@ impl<C> WgpuArtifactCompiler<C> {
             _compiler: PhantomData,
         }
     }
+
+    /// Whether `C` compiles to SPIR-V for this device's backend and compilation options.
+    #[cfg(feature = "spirv")]
+    pub(crate) fn uses_spirv(&self) -> bool
+    where
+        C: WgpuCompiler,
+    {
+        use cubecl_core::Compiler;
+
+        C::init(self.backend, &self.options).lang_tag() == cubecl_spirv::SpirvCompiler.lang_tag()
+    }
 }
 
 /// A compiled shader and what building and launching its pipeline needs.
@@ -134,6 +145,23 @@ impl<C: WgpuCompiler> ArtifactCompiler for WgpuArtifactCompiler<C> {
         };
         artifact.pipeline = Some(self.build(id, &artifact)?);
         Ok(artifact)
+    }
+
+    fn share_artifact(artifact: &WgpuArtifact) -> Option<WgpuArtifact> {
+        #[cfg(feature = "spirv")]
+        if let Some(AutoRepresentation::SpirV(kernel)) = &artifact.repr {
+            return Some(WgpuArtifact {
+                entrypoint_name: artifact.entrypoint_name.clone(),
+                source: artifact.source.clone(),
+                lang: artifact.lang,
+                repr: Some(AutoRepresentation::SpirV(kernel.clone())),
+                compiler_info: artifact.compiler_info,
+                io: artifact.io.clone(),
+                pipeline: None,
+            });
+        }
+        let _ = artifact;
+        None
     }
 }
 
