@@ -314,17 +314,20 @@ fn contiguous_layout(this: &Memory) -> BufferLayout {
         "Memory: a window inside one storage tile reads unmasked; a storage-tiled tensor is \
          padded to whole storage tiles"
     ));
-    comptime!(this.layout().rows.assert_in_order(
-        "Memory::contiguous_layout",
-        "a window inside one storage tile is addressed as one run"
-    ));
+    comptime!({
+        const CALLER: &str = "Memory::contiguous_layout";
+        this.layout().rows.assert_in_order(
+            CALLER,
+            "a window inside one storage tile is addressed as one run",
+        );
+    });
     let positional = comptime!(this.layout().projection.clone());
     let rank = positional.coordinate_rank();
     let mut strides = Coords::<u32>::new();
     #[unroll]
     for c in 0..rank {
         let dimension = comptime!(positional.dimensions()[c]);
-        let inner = comptime!(*positional.carriers(dimension).last().unwrap());
+        let inner = this.layout().stepping_carrier(dimension);
         strides.push(this.layout().physical_strides.at(inner));
     }
     BufferLayout {
@@ -417,40 +420,66 @@ fn window_offset(this: &Memory) -> usize {
 
 #[cube]
 pub fn row_stride_at(this: &Memory, #[comptime] row: usize) -> u32 {
-    let rank = comptime!(this.layout().projection.physical_rank());
-    let row = comptime!(row_axis(
-        &this.layout().projection,
-        this.projection().is_direct(),
-        row,
-        rank
-    ));
+    let axis = if comptime!(this.projection().is_direct()) {
+        direct_row_axis(this, row)
+    } else {
+        comptime!(
+            this.layout()
+                .projection
+                .physical_rank()
+                .checked_sub(2)
+                .expect(
+                    "Memory::row_stride_at: a gathered window should have at least two physical \
+                     axes"
+                )
+        )
+    };
     this.layout()
         .physical_strides
-        .at(row)
+        .at(axis)
         .times(comptime!(this.store().vector_size() as u32).runtime())
 }
 
-/// The physical axis `row` steps along over a `rank`-axis buffer laid by `positional`: its own
-/// where the mapping is `direct`, else the next to innermost.
-fn row_axis(positional: &Projection, direct: bool, row: usize, rank: usize) -> usize {
-    if direct {
-        direct_row_axis(positional, row)
-    } else {
-        rank - 2
-    }
+/// The physical axis a direct window's rows step along, checking that one load spans a single
+/// element along `row`.
+#[cube]
+fn direct_row_axis(this: &Memory, #[comptime] row: usize) -> comptime_type!(usize) {
+    comptime!(assert_unvectorized_row(
+        &this.store().stored_tiles(),
+        this.projection().dimensions(),
+        this.store().vector_size(),
+        row,
+    ));
+    let dimension = comptime!(this.layout().projection.dimensions()[row]);
+    this.layout().stepping_carrier(dimension)
 }
 
-/// [`row_axis`] under the direct mapping: the outermost carrier of `row` where `positional` tiles
-/// it.
-fn direct_row_axis(positional: &Projection, row: usize) -> usize {
-    if positional.is_tiled() {
-        *positional
-            .carriers(positional.dimensions()[row])
-            .last()
-            .unwrap()
-    } else {
-        row
-    }
+/// Checks that `row` is in bounds of `dimensions` and that one `width`-wide load over
+/// `stored_tiles` spans a single element along `dimensions[row]`.
+fn assert_unvectorized_row(
+    stored_tiles: &[(Dimension, usize)],
+    dimensions: &[Dimension],
+    width: usize,
+    row: usize,
+) {
+    assert!(
+        row < dimensions.len(),
+        "Memory::row_stride_at: row axis {row} should be below rank {}",
+        dimensions.len()
+    );
+    let innermost = *dimensions
+        .last()
+        .expect("Memory::row_stride_at: a direct window should have at least one dimension");
+    let load = VectorTile::new(stored_tiles, innermost, width).unwrap_or_else(|why| {
+        panic!("Memory::row_stride_at: {width} values a load should form a vector tile: {why}")
+    });
+    let row_dim = dimensions[row];
+    let extent = load.extent_along(row_dim);
+    assert!(
+        extent == 1,
+        "Memory::row_stride_at: one load should span 1 element along row dimension {row_dim:?}, \
+         not {extent}"
+    );
 }
 
 #[cube]
@@ -866,7 +895,7 @@ fn direct_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
 /// [`at`](Memory::at) under a gathering mapping.
 #[cube]
 fn gathered_at(this: &Memory, step: &Step, #[comptime] space: &Space) -> Memory {
-    let descent = gathered_descent(this, step);
+    let descent = gathered_descent(this, step, space);
     // A gathered window's origin moves by runtime amounts, so a paged one resolves its pages anew.
     descended_to(this, step, space, descent, comptime!(WindowCut::Shifted))
 }
@@ -1119,7 +1148,7 @@ fn tiled_advance(
 
 /// [`direct_descent`](Memory::direct_descent) under a gathering mapping.
 #[cube]
-fn gathered_descent(this: &Memory, step: &Step) -> WindowDescent {
+fn gathered_descent(this: &Memory, step: &Step, #[comptime] space: &Space) -> WindowDescent {
     let mut origin = Coords::<i32>::new();
     let mut extent = Coords::<u32>::new();
     let mut advances = Coords::<u32>::new();
@@ -1130,7 +1159,15 @@ fn gathered_descent(this: &Memory, step: &Step) -> WindowDescent {
 
     #[unroll]
     for pa in 0..rank {
-        let descent = gathered_dimension_descent(&projection, step, this.map(), w, pa);
+        let descent = gathered_dimension_descent(
+            &projection,
+            step,
+            space,
+            this.map(),
+            w,
+            pa,
+            this.window().extent.at(pa),
+        );
         origin.push(
             this.window()
                 .origin
@@ -2289,22 +2326,109 @@ fn digit_starts_descent(
     #[unroll]
     for i in 0..dimensions.len() {
         let dimension = comptime!(dimensions[i]);
-        let edge = comptime!(cut.level.extent_in(&cut.space, dimension).get() as u32);
-        starts.push(
-            map.digit_starts
-                .at(i)
-                .plus(cut.coord(dimension).cast::<u32>().times(edge.runtime())),
-        );
+        let start = match comptime!(cut.level.tile(dimension)) {
+            Some(edge) => map.digit_starts.at(i).plus(
+                cut.coord(dimension)
+                    .cast::<u32>()
+                    .times(comptime!(edge as u32).runtime()),
+            ),
+            None => map.digit_starts.at(i),
+        };
+        starts.push(start);
     }
     starts
 }
 
 /// One gathered physical axis's descent: its window move, leftover phase and receptive field.
 /// A digit term moves no window and spans the whole digit ([`digit_starts_descent`]).
+/// A term carrying an uncut dynamic dimension moves nothing; when every term on the axis is
+/// dynamic, the whole axis carries through unmoved, matching [`direct_descent`].
 #[cube]
 fn gathered_dimension_descent(
     #[comptime] projection: &Projection,
     cut: &Step,
+    #[comptime] space: &Space,
+    map: &RuntimeMap,
+    #[comptime] vector_size: usize,
+    #[comptime] pa: usize,
+    parent_extent: u32,
+) -> AxisDescent {
+    let axis_map = projection.physical_axis(pa);
+    let (all_dynamic, any_dynamic) = comptime!({
+        let terms = axis_map.as_stated().terms;
+        let all = !terms.is_empty()
+            && terms
+                .iter()
+                .all(|term| matches!(cut.level.extent_in(space, term.dimension), Extent::Dynamic));
+        let any = terms
+            .iter()
+            .any(|term| matches!(cut.level.extent_in(space, term.dimension), Extent::Dynamic));
+        (all, any)
+    });
+    match comptime!((all_dynamic, any_dynamic)) {
+        (true, _) => AxisDescent {
+            moved: 0u32.runtime(),
+            residue: map.residues.at(pa),
+            span: parent_extent,
+        },
+        (false, true) => gathered_dynamic_axis_descent(
+            projection,
+            cut,
+            space,
+            map,
+            vector_size,
+            pa,
+            parent_extent,
+        ),
+        (false, false) => {
+            gathered_static_dimension_descent(projection, cut, space, map, vector_size, pa)
+        }
+    }
+}
+
+/// [`gathered_dimension_descent`] when axis `pa` mixes at least one uncut dynamic term with at
+/// least one static-extent term: sums only the static terms' moves and keeps `parent_extent` as
+/// the receptive-field span.
+#[cube]
+fn gathered_dynamic_axis_descent(
+    #[comptime] projection: &Projection,
+    cut: &Step,
+    #[comptime] space: &Space,
+    map: &RuntimeMap,
+    #[comptime] vector_size: usize,
+    #[comptime] pa: usize,
+    parent_extent: u32,
+) -> AxisDescent {
+    let axis_map = projection.physical_axis(pa);
+    let n = axis_map.as_stated().terms.len();
+    let picks = comptime!((0..n).collect::<Vec<_>>());
+    let lined = pa == projection.physical_rank() - 1;
+    let mut terms = Coords::<u32>::new();
+    #[unroll]
+    for t in 0..n {
+        let term = comptime!(axis_map.as_stated().terms[t]);
+        terms.push(term_move(
+            cut,
+            space,
+            map,
+            projection,
+            term,
+            lined,
+            vector_size,
+            pa,
+            t,
+        ));
+    }
+    dynamic_span_descent(projection, map, terms.sum(picks), pa, parent_extent)
+}
+
+/// [`gathered_dimension_descent`] when every term on axis `pa` has a static cut extent in `space`,
+/// including broadcast axes with no terms.
+#[cube]
+fn gathered_static_dimension_descent(
+    #[comptime] projection: &Projection,
+    cut: &Step,
+    #[comptime] space: &Space,
     map: &RuntimeMap,
     #[comptime] vector_size: usize,
     #[comptime] pa: usize,
@@ -2320,18 +2444,118 @@ fn gathered_dimension_descent(
     #[unroll]
     for t in 0..n {
         let term = comptime!(axis_map.as_stated().terms[t]);
-        let edge = comptime!(cut.level.extent_in(&cut.space, term.dimension).get());
-        let (moved, span) =
-            term_descent(cut, map, projection, term, edge, lined, vector_size, pa, t);
+        let edge = comptime!(cut.level.extent_in(space, term.dimension).get());
+        let (moved, span) = term_descent(
+            cut,
+            space,
+            map,
+            projection,
+            term,
+            edge,
+            lined,
+            vector_size,
+            pa,
+            t,
+        );
         terms.push(moved);
         spans.push(span);
     }
-    let advance = terms.sum(picks.clone());
+    let advance = terms.sum(picks);
 
     if !axis_map.as_stated().is_rational() {
-        whole_descent(projection, cut, &spans, advance, lined, vector_size, pa)
+        whole_descent(
+            projection,
+            cut,
+            space,
+            &spans,
+            advance,
+            lined,
+            vector_size,
+            pa,
+        )
     } else {
         rational_descent(projection, map, &spans, advance, pa)
+    }
+}
+
+/// The descent of gathered axis `pa` when at least one of its terms carries an uncut dynamic
+/// dimension: `advance` still moves the static terms, and the receptive-field span stays
+/// `parent_extent`.
+#[cube]
+fn dynamic_span_descent(
+    #[comptime] projection: &Projection,
+    map: &RuntimeMap,
+    advance: u32,
+    #[comptime] pa: usize,
+    parent_extent: u32,
+) -> AxisDescent {
+    let axis_map = projection.physical_axis(pa);
+    if !axis_map.as_stated().is_rational() {
+        AxisDescent {
+            moved: advance,
+            residue: 0u32,
+            span: parent_extent,
+        }
+    } else {
+        divided_descent_with_span(
+            advance.plus(map.residues.at(pa)),
+            axis_divisor(projection, map, pa),
+            parent_extent,
+        )
+    }
+}
+
+/// The divisor of rational gathered axis `pa`, read from `projection` when static or from
+/// `map.coefficients` when dynamic.
+///
+/// # Assumptions
+///
+/// Axis `pa` of `projection` has a divisor, and when dynamic its divisor index is in bounds of
+/// `map.coefficients`.
+#[cube]
+fn axis_divisor(
+    #[comptime] projection: &Projection,
+    map: &RuntimeMap,
+    #[comptime] pa: usize,
+) -> u32 {
+    let axis_map = projection.physical_axis(pa);
+    match axis_map.as_stated().divisor {
+        Divisor::Static(d) => comptime!(d as u32).runtime(),
+        Divisor::Dynamic { .. } => map.coefficients.at(projection
+            .dynamic_divisor_index(pa)
+            .expect("Projection: a dynamic-divisor axis should have a dynamic divisor index")),
+    }
+}
+
+/// Window move of term `t` on gathered axis `pa` when its cut extent in `space` is static, or `0`
+/// when dynamic or a digit term.
+#[cube]
+fn term_move(
+    cut: &Step,
+    #[comptime] space: &Space,
+    map: &RuntimeMap,
+    #[comptime] projection: &Projection,
+    #[comptime] term: DimensionTerm,
+    #[comptime] lined: bool,
+    #[comptime] vector_size: usize,
+    #[comptime] pa: usize,
+    #[comptime] t: usize,
+) -> u32 {
+    match comptime!((
+        cut.level.extent_in(space, term.dimension),
+        term.scale,
+        term.digit
+    )) {
+        (Extent::Dynamic, _, _) | (_, Scale::Static(_), Some(_)) => 0u32.runtime(),
+        (Extent::Static(edge), Scale::Static(s), None) => {
+            static_term_move(cut, space, term, edge, s, lined, vector_size)
+        }
+        (Extent::Static(edge), Scale::Dynamic { .. }, _) => dynamic_term_move(
+            cut,
+            term,
+            edge,
+            dynamic_scale_coefficient(projection, map, pa, t),
+        ),
     }
 }
 
@@ -2340,6 +2564,7 @@ fn gathered_dimension_descent(
 #[cube]
 fn term_descent(
     cut: &Step,
+    #[comptime] space: &Space,
     map: &RuntimeMap,
     #[comptime] projection: &Projection,
     #[comptime] term: DimensionTerm,
@@ -2351,7 +2576,7 @@ fn term_descent(
 ) -> (u32, u32) {
     match (term.scale, term.digit) {
         (Scale::Static(s), Some(_)) => digit_term(term, edge, s),
-        (Scale::Static(s), None) => static_term(cut, term, edge, s, lined, vector_size),
+        (Scale::Static(s), None) => static_term(cut, space, term, edge, s, lined, vector_size),
         // No line division: `Projection::validate` keeps the innermost dimension a static
         // identity.
         (Scale::Dynamic { .. }, _) => dynamic_term(cut, map, projection, term, edge, pa, t),
@@ -2374,15 +2599,7 @@ fn rational_descent(
     // dimension.
     let numerator = advance.plus(map.residues.at(pa));
     let field = spans.sum(picks);
-    match axis_map.as_stated().divisor {
-        Divisor::Static(d) => divided_descent(numerator, field, comptime!(d as u32)),
-        Divisor::Dynamic { .. } => divided_descent(
-            numerator,
-            field,
-            map.coefficients
-                .at(projection.dynamic_divisor_index(pa).unwrap()),
-        ),
-    }
+    divided_descent(numerator, field, axis_divisor(projection, map, pa))
 }
 
 /// A digit term's move and receptive-field span over a cut `edge` wide, under static `scale`: no
@@ -2399,26 +2616,74 @@ fn digit_term(
     )
 }
 
+/// A non-digit term's window move under static `scale` over a cut `edge` wide, in lines of
+/// `vector_size` where it is `lined`.
+#[cube]
+fn static_term_move(
+    cut: &Step,
+    #[comptime] space: &Space,
+    #[comptime] term: DimensionTerm,
+    #[comptime] edge: usize,
+    #[comptime] scale: isize,
+    #[comptime] lined: bool,
+    #[comptime] vector_size: usize,
+) -> u32 {
+    let step_sign = scale.signum();
+    let s = scale.unsigned_abs();
+    let step = comptime!(term_step(space, term, edge, s, lined, vector_size));
+    // A backward step wraps to its two's complement, so the sum subtracts it.
+    let step = comptime!((step as isize * step_sign) as u32);
+    cut.coord(term.dimension).cast::<u32>().times(step)
+}
+
 /// A term's move under static `scale` and its receptive-field span over a cut `edge` wide, in
 /// lines of `vector_size` where it is `lined`.
 #[cube]
 fn static_term(
     cut: &Step,
+    #[comptime] space: &Space,
     #[comptime] term: DimensionTerm,
     #[comptime] edge: usize,
     #[comptime] scale: isize,
     #[comptime] lined: bool,
     #[comptime] vector_size: usize,
 ) -> (u32, u32) {
-    let step_sign = scale.signum();
-    let s = scale.unsigned_abs();
-    let step = comptime!(term_step(&cut.space, term, edge, s, lined, vector_size));
-    // A backward step wraps to its two's complement, so the sum subtracts it.
-    let step = comptime!((step as isize * step_sign) as u32);
     (
-        cut.coord(term.dimension).cast::<u32>().times(step),
-        comptime!(((edge - 1) * s) as u32).runtime(),
+        static_term_move(cut, space, term, edge, scale, lined, vector_size),
+        comptime!(((edge - 1) * scale.unsigned_abs()) as u32).runtime(),
     )
+}
+
+/// Dynamic scale coefficient of term `t` on gathered axis `pa`.
+///
+/// # Assumptions
+///
+/// Term `t` on axis `pa` of `projection` has a dynamic scale, and its coefficient index is in
+/// bounds of `map.coefficients`.
+#[cube]
+fn dynamic_scale_coefficient(
+    #[comptime] projection: &Projection,
+    map: &RuntimeMap,
+    #[comptime] pa: usize,
+    #[comptime] t: usize,
+) -> u32 {
+    map.coefficients.at(projection
+        .dynamic_scale_index(pa, t)
+        .expect("Projection: a dynamic-scale term should have a dynamic scale index"))
+}
+
+/// A term's window move under its dynamic `coefficient` over a cut `edge` wide.
+#[cube]
+fn dynamic_term_move(
+    cut: &Step,
+    #[comptime] term: DimensionTerm,
+    #[comptime] edge: usize,
+    coefficient: u32,
+) -> u32 {
+    cut.coord(term.dimension)
+        .cast::<u32>()
+        .times(comptime!(edge as u32).runtime())
+        .times(coefficient)
 }
 
 /// A term's move under its dynamic scale, coefficient `t` of axis `pa`, and its receptive-field
@@ -2433,14 +2698,9 @@ fn dynamic_term(
     #[comptime] pa: usize,
     #[comptime] t: usize,
 ) -> (u32, u32) {
-    let coefficient = map
-        .coefficients
-        .at(projection.dynamic_scale_index(pa, t).unwrap());
+    let coefficient = dynamic_scale_coefficient(projection, map, pa, t);
     (
-        cut.coord(term.dimension)
-            .cast::<u32>()
-            .times(comptime!(edge as u32).runtime())
-            .times(coefficient),
+        dynamic_term_move(cut, term, edge, coefficient),
         comptime!((edge - 1) as u32).runtime().times(coefficient),
     )
 }
@@ -2451,6 +2711,7 @@ fn dynamic_term(
 fn whole_descent(
     #[comptime] projection: &Projection,
     cut: &Step,
+    #[comptime] space: &Space,
     spans: &Coords<u32>,
     advance: u32,
     #[comptime] lined: bool,
@@ -2463,7 +2724,7 @@ fn whole_descent(
         comptime!(static_span(
             projection,
             &cut.level,
-            &cut.space,
+            space,
             lined,
             vector_size,
             pa
@@ -2501,6 +2762,17 @@ fn divided_descent(numerator: u32, field: u32, divisor: u32) -> AxisDescent {
         moved: numerator.divided_by(divisor),
         residue,
         span: field.plus(residue).divided_by(divisor).plus(1),
+    }
+}
+
+/// The descent of an axis `divisor` divides while keeping `span`: the window move and leftover
+/// phase of `numerator`, with `span` unchanged.
+#[cube(harness)]
+fn divided_descent_with_span(numerator: u32, divisor: u32, span: u32) -> AxisDescent {
+    AxisDescent {
+        moved: numerator.divided_by(divisor),
+        residue: numerator.remainder(divisor),
+        span,
     }
 }
 
@@ -2551,7 +2823,7 @@ fn static_span(
     pa: usize,
 ) -> u32 {
     let s = projection.span(pa, |a| level.extent_in(space, a).get());
-    let span = if lined { s / vector_size } else { s };
+    let span = if lined { s.div_ceil(vector_size) } else { s };
     span as u32
 }
 
@@ -3489,5 +3761,435 @@ mod tests {
             WidenedPlan::choose(&window, Some(&device)),
             Err(WideningRefusal::NoDividingWidth)
         );
+    }
+
+    fn coords_const_u32(scope: &Scope, values: &[u32]) -> crate::space::CoordsExpand<u32> {
+        let mut coords = Coords::__expand_new(scope);
+        for &v in values {
+            coords.__expand_push_method(scope, v.into_expand(scope));
+        }
+        coords
+    }
+
+    fn tiled_memory_with_unit_carriers(scope: &Scope) -> MemoryExpand {
+        use crate::layout::projection::buffer_layout::BufferLayoutExpand;
+
+        let stage = SmemStage {
+            space: Space::new(&[(A, 16), (B, 64)]),
+            vector_size: 4,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<u32>(scope, &stage);
+        let TileKindExpand::Memory(base) = tile.kind() else {
+            panic!("smem_owned should produce a memory tile");
+        };
+        let positional = Projection::axes()
+            .axis(PhysicalAxisMap::piece_of(Dimension(0), 0))
+            .axis(PhysicalAxisMap::piece_of(Dimension(1), 0))
+            .axis(PhysicalAxisMap::piece_of(Dimension(0), 1))
+            .axis(PhysicalAxisMap::piece_of(Dimension(0), 2))
+            .axis(PhysicalAxisMap::piece_of(Dimension(1), 1))
+            .axis(PhysicalAxisMap::piece_of(Dimension(1), 2))
+            .axis(PhysicalAxisMap::piece_of(Dimension(1), 3))
+            .build()
+            .positional();
+        let layout = BufferLayoutExpand {
+            physical_shape: coords_const_u32(scope, &[2, 2, 8, 1, 2, 1, 1]),
+            physical_strides: coords_const_u32(scope, &[32, 64, 2, 0, 1, 1, 0]),
+            projection: positional,
+            rows: RowArrangement::InOrder,
+            order: StageOrder::AsSource,
+            paging: ComptimeOptionExpand::None,
+        };
+        base.__expand_relaid_method(
+            scope,
+            layout,
+            base.__expand_window_method(scope).clone(),
+            0u32.into_expand(scope),
+            base.__expand_map_method(scope).clone(),
+            base.__expand_access_method(scope),
+            base.__expand_unit_share_method(scope),
+            base.__expand_split_share_method(scope),
+        )
+    }
+
+    #[test]
+    fn contiguous_layout_skips_consumed_unit_carriers() {
+        let scope = crate::test_scope::test_scope();
+        let tiled = tiled_memory_with_unit_carriers(&scope);
+        let contiguous = contiguous_layout::expand(&scope, &tiled);
+        assert_eq!(contiguous.physical_strides.constant_at(&scope, 0), Some(2));
+        assert_eq!(contiguous.physical_strides.constant_at(&scope, 1), Some(1));
+    }
+
+    #[test]
+    fn row_stride_at_skips_consumed_unit_carriers() {
+        let scope = crate::test_scope::test_scope();
+        let tiled = tiled_memory_with_unit_carriers(&scope);
+        let row_stride = row_stride_at::expand(&scope, &tiled, 0);
+        assert_eq!(row_stride.__expand_constant_method(&scope), Some(8));
+    }
+
+    #[test]
+    fn row_stride_at_reads_direct_untiled_stride() {
+        let scope = crate::test_scope::test_scope();
+        let stage = SmemStage {
+            space: Space::new(&[(A, 4), (B, 16)]),
+            vector_size: 4,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<u32>(&scope, &stage);
+        let TileKindExpand::Memory(mem) = tile.kind() else {
+            panic!("smem_owned should produce a memory tile");
+        };
+        let row_stride = row_stride_at::expand(&scope, mem, 0);
+        assert_eq!(row_stride.__expand_constant_method(&scope), Some(16));
+    }
+
+    #[test]
+    fn row_stride_at_reads_gathered_second_to_last_axis() {
+        let scope = crate::test_scope::test_scope();
+        let stage = SmemStage {
+            space: Space::new(&[(B, 16), (S, 8)]),
+            vector_size: 2,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<u32>(&scope, &stage);
+        let TileKindExpand::Memory(base) = tile.kind() else {
+            panic!("smem_owned should produce a memory tile");
+        };
+        let gathered_proj = Projection::new(
+            &[A, S, B],
+            &[PhysicalAxisMap::of(B), PhysicalAxisMap::of(S)],
+        );
+        let gathered = base.__expand_rebased_method(
+            &scope,
+            base.__expand_store_method(&scope).clone(),
+            base.__expand_layout_method(&scope).clone(),
+            base.__expand_window_method(&scope).clone(),
+            gathered_proj,
+            0u32.into_expand(&scope),
+            RuntimeMap::__expand_integral(&scope, 2),
+            base.__expand_access_method(&scope),
+            base.__expand_unit_share_method(&scope),
+            base.__expand_split_share_method(&scope),
+        );
+        let row_stride = row_stride_at::expand(&scope, &gathered, 1);
+        assert_eq!(row_stride.__expand_constant_method(&scope), Some(8));
+    }
+
+    #[test]
+    #[should_panic(expected = "should")]
+    fn row_stride_at_panics_when_row_is_vectorized() {
+        let scope = crate::test_scope::test_scope();
+        let tiled = tiled_memory_with_unit_carriers(&scope);
+        let _ = row_stride_at::expand(&scope, &tiled, 1);
+    }
+
+    fn gathered_swapped_memory_and_step(
+        scope: &Scope,
+    ) -> (MemoryExpand, crate::space::step::StepExpand) {
+        use crate::space::partition::{Count, Coverage, Level, Spread};
+        use crate::space::step::Step;
+
+        let stage = SmemStage {
+            space: Space::new(&[(B, 16), (S, 4)]),
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<u32>(scope, &stage);
+        let TileKindExpand::Memory(base) = tile.kind() else {
+            panic!("smem_owned should produce a memory tile");
+        };
+        let gathered_proj = Projection::new(
+            &[A, S, B],
+            &[PhysicalAxisMap::of(B), PhysicalAxisMap::of(S)],
+        );
+        assert!(!gathered_proj.is_direct());
+        let gathered = base.__expand_rebased_method(
+            scope,
+            base.__expand_store_method(scope).clone(),
+            base.__expand_layout_method(scope).clone(),
+            base.__expand_window_method(scope).clone(),
+            gathered_proj,
+            0u32.into_expand(scope),
+            RuntimeMap::__expand_integral(scope, 2),
+            base.__expand_access_method(scope),
+            base.__expand_unit_share_method(scope),
+            base.__expand_split_share_method(scope),
+        );
+        let acc_space = Space::new(&[(A, 8), (B, 16)]);
+        let level = Level::new(
+            Coverage::Walk,
+            &[
+                (A, 4, Count::All, Spread::Contiguous),
+                (B, 8, Count::All, Spread::Contiguous),
+            ],
+        );
+        let step = Step::__expand_new(scope, coords_const_u32(scope, &[1, 1]), acc_space, level, 0);
+        (gathered, step)
+    }
+
+    #[test]
+    fn gathered_at_descends_with_static_uncut_dimension() {
+        let scope = crate::test_scope::test_scope();
+        let (gathered, step) = gathered_swapped_memory_and_step(&scope);
+        let static_operand = Space::new(&[(A, 8), (S, 4), (B, 16)]);
+        let descended = at::expand(&scope, &gathered, &step, &static_operand);
+        let win = descended.__expand_window_method(&scope);
+        assert_eq!(win.origin.constant_at(&scope, 0), Some(8));
+        assert_eq!(win.origin.constant_at(&scope, 1), Some(0));
+        assert_eq!(win.extent.constant_at(&scope, 0), Some(8));
+        assert_eq!(win.extent.constant_at(&scope, 1), Some(4));
+    }
+
+    #[test]
+    fn gathered_at_carries_all_dynamic_axis_unmoved() {
+        let scope = crate::test_scope::test_scope();
+        let (gathered, step) = gathered_swapped_memory_and_step(&scope);
+        let dynamic_operand = Space::from_extents(&[
+            (A, Extent::Static(8)),
+            (S, Extent::Dynamic),
+            (B, Extent::Static(16)),
+        ]);
+        let descended = at::expand(&scope, &gathered, &step, &dynamic_operand);
+        let win = descended.__expand_window_method(&scope);
+        assert_eq!(win.origin.constant_at(&scope, 0), Some(8));
+        assert_eq!(win.origin.constant_at(&scope, 1), Some(0));
+        assert_eq!(win.extent.constant_at(&scope, 0), Some(8));
+        assert_eq!(win.extent.constant_at(&scope, 1), Some(4));
+    }
+
+    #[test]
+    fn divided_descent_with_span_keeps_parent_span() {
+        let descent = divided_descent_with_span::harness::<TestRuntime>(7, 3, 19);
+        let want = AxisDescent {
+            moved: 2,
+            residue: 1,
+            span: 19,
+        };
+        assert_eq!(descent, want);
+    }
+
+    fn mixed_axis_step(scope: &Scope, coord_a: u32) -> (Space, crate::space::step::StepExpand) {
+        use crate::space::partition::{Count, Coverage, Level, Spread};
+        use crate::space::step::Step;
+
+        let space = Space::from_extents(&[(A, Extent::Static(16)), (S, Extent::Dynamic)]);
+        let level = Level::new(Coverage::Walk, &[(A, 4, Count::All, Spread::Contiguous)]);
+        let step = Step::__expand_new(
+            scope,
+            coords_const_u32(scope, &[coord_a]),
+            Space::new(&[(A, 16)]),
+            level,
+            0,
+        );
+        (space, step)
+    }
+
+    #[test]
+    fn gathered_dimension_descent_moves_static_term_on_mixed_integral_axis() {
+        let scope = crate::test_scope::test_scope();
+        let (space, step) = mixed_axis_step(&scope, 3);
+        let projection = Projection::new(&[A, S], &[PhysicalAxisMap::affine(&[(A, 2), (S, 1)])]);
+        let map = RuntimeMap::__expand_integral(&scope, 1);
+        let descent = gathered_dimension_descent::expand(
+            &scope,
+            &projection,
+            &step,
+            &space,
+            &map,
+            1,
+            0,
+            50u32.into_expand(&scope),
+        );
+        assert_eq!(descent.moved.__expand_constant_method(&scope), Some(24));
+        assert_eq!(descent.residue.__expand_constant_method(&scope), Some(0));
+        assert_eq!(descent.span.__expand_constant_method(&scope), Some(50));
+    }
+
+    #[test]
+    fn gathered_dimension_descent_divides_mixed_axis_with_static_divisor() {
+        use crate::layout::projection::runtime_map::RuntimeMapExpand;
+
+        let scope = crate::test_scope::test_scope();
+        let (space, step) = mixed_axis_step(&scope, 2);
+        let projection = Projection::new(
+            &[A, S],
+            &[PhysicalAxisMap::affine(&[(A, 2), (S, 1)]).over(Divisor::Static(5))],
+        );
+        let map = RuntimeMapExpand {
+            coefficients: Coords::__expand_new(&scope),
+            residues: coords_const_u32(&scope, &[2]),
+            digit_starts: Coords::__expand_new(&scope),
+            digit_radices: Coords::__expand_new(&scope),
+        };
+        let descent = gathered_dimension_descent::expand(
+            &scope,
+            &projection,
+            &step,
+            &space,
+            &map,
+            1,
+            0,
+            50u32.into_expand(&scope),
+        );
+        assert_eq!(descent.moved.__expand_constant_method(&scope), Some(3));
+        assert_eq!(descent.residue.__expand_constant_method(&scope), Some(3));
+        assert_eq!(descent.span.__expand_constant_method(&scope), Some(50));
+    }
+
+    #[test]
+    fn gathered_dimension_descent_divides_mixed_axis_with_dynamic_divisor() {
+        use crate::layout::projection::runtime_map::RuntimeMapExpand;
+
+        let scope = crate::test_scope::test_scope();
+        let (space, step) = mixed_axis_step(&scope, 2);
+        let projection = Projection::new(
+            &[A, S],
+            &[PhysicalAxisMap::affine(&[(A, 2), (S, 1)]).over(Divisor::Dynamic { min: 2 })],
+        );
+        let map = RuntimeMapExpand {
+            coefficients: coords_const_u32(&scope, &[3]),
+            residues: coords_const_u32(&scope, &[1]),
+            digit_starts: Coords::__expand_new(&scope),
+            digit_radices: Coords::__expand_new(&scope),
+        };
+        let descent = gathered_dimension_descent::expand(
+            &scope,
+            &projection,
+            &step,
+            &space,
+            &map,
+            1,
+            0,
+            50u32.into_expand(&scope),
+        );
+        assert_eq!(descent.moved.__expand_constant_method(&scope), Some(5));
+        assert_eq!(descent.residue.__expand_constant_method(&scope), Some(2));
+        assert_eq!(descent.span.__expand_constant_method(&scope), Some(50));
+    }
+
+    #[test]
+    fn digit_starts_descent_carries_uncut_dynamic_digit_dimension() {
+        use crate::layout::projection::axis_map::{Digit, Quotient, Radix};
+        use crate::layout::projection::runtime_map::RuntimeMapExpand;
+        use crate::space::partition::{Count, Coverage, Level, Spread};
+        use crate::space::step::Step;
+
+        let scope = crate::test_scope::test_scope();
+        let projection = Projection::new(
+            &[A, S],
+            &[
+                PhysicalAxisMap::of(A),
+                PhysicalAxisMap::digit_of(
+                    S,
+                    Digit {
+                        place_value: Radix::Dynamic,
+                        extent: Radix::Dynamic,
+                        quotient: Quotient::Whole,
+                    },
+                ),
+            ],
+        );
+        let level = Level::new(Coverage::Walk, &[(A, 4, Count::All, Spread::Contiguous)]);
+        let step = Step::__expand_new(
+            &scope,
+            coords_const_u32(&scope, &[2]),
+            Space::new(&[(A, 16)]),
+            level,
+            0,
+        );
+        let map = RuntimeMapExpand {
+            coefficients: Coords::__expand_new(&scope),
+            residues: coords_const_u32(&scope, &[0, 0]),
+            digit_starts: coords_const_u32(&scope, &[11]),
+            digit_radices: Coords::__expand_new(&scope),
+        };
+        let starts = digit_starts_descent::expand(&scope, &projection, &step, &map);
+        assert_eq!(starts.constant_at(&scope, 0), Some(11));
+    }
+
+    #[test]
+    fn static_span_rounds_sub_vector_innermost_extent_up_to_one_line() {
+        use crate::space::partition::{Count, Coverage, Level, Spread};
+
+        let projection = Projection::direct(&[A, B]);
+        let space = Space::new(&[(A, 8), (B, 2)]);
+        let level = Level::new(Coverage::Walk, &[(A, 4, Count::All, Spread::Contiguous)]);
+        assert_eq!(static_span(&projection, &level, &space, true, 4, 1), 1);
+    }
+
+    #[test]
+    fn gathered_at_keeps_broadcast_axis_constant_span_one() {
+        use crate::space::partition::{Count, Coverage, Level, Spread};
+        use crate::space::step::Step;
+
+        let scope = crate::test_scope::test_scope();
+        let stage = SmemStage {
+            space: Space::new(&[(A, 8), (B, 1)]),
+            vector_size: 1,
+            storage: StageStorage::STRIDED,
+            units: None,
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let tile = Memory::__expand_smem_owned::<f32>(&scope, &stage);
+        let TileKindExpand::Memory(base) = tile.kind() else {
+            panic!("smem_owned should produce a memory tile");
+        };
+        // Global broadcast tensors start with a runtime window extent; a broadcast axis has
+        // zero terms and must still fold its descended span to comptime constant `1`.
+        let mut runtime_extent = Coords::__expand_new(&scope);
+        runtime_extent.__expand_push_method(&scope, 8u32.into_expand(&scope));
+        runtime_extent
+            .__expand_push_method(&scope, 1u32.into_expand(&scope).create_mut_place(&scope));
+        let mut runtime_window = base.__expand_window_method(&scope).clone();
+        runtime_window.extent = runtime_extent;
+        let broadcast_proj = Projection::new(
+            &[A, B],
+            &[PhysicalAxisMap::of(A), PhysicalAxisMap::broadcast()],
+        );
+        let gathered = base.__expand_rebased_method(
+            &scope,
+            base.__expand_store_method(&scope).clone(),
+            base.__expand_layout_method(&scope).clone(),
+            runtime_window,
+            broadcast_proj,
+            0u32.into_expand(&scope),
+            RuntimeMap::__expand_integral(&scope, 2),
+            base.__expand_access_method(&scope),
+            base.__expand_unit_share_method(&scope),
+            base.__expand_split_share_method(&scope),
+        );
+
+        let space = Space::new(&[(A, 8), (B, 16)]);
+        let level = Level::new(Coverage::Walk, &[(A, 4, Count::All, Spread::Contiguous)]);
+        let step = Step::__expand_new(
+            &scope,
+            coords_const_u32(&scope, &[1, 0]),
+            space.clone(),
+            level,
+            0,
+        );
+
+        let descended = at::expand(&scope, &gathered, &step, &space);
+        let win = descended.__expand_window_method(&scope);
+        assert_eq!(win.origin.constant_at(&scope, 0), Some(4));
+        assert_eq!(win.origin.constant_at(&scope, 1), Some(0));
+        assert_eq!(win.extent.constant_at(&scope, 0), Some(4));
+        assert_eq!(win.extent.constant_at(&scope, 1), Some(1));
     }
 }

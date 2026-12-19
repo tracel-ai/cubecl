@@ -16,6 +16,7 @@ use crate::layout::row_arrangement::base::RowArrangement;
 use crate::layout::row_arrangement::stage_order::StageOrder;
 use crate::layout::row_arrangement::swizzle::{ChunkSwizzle, swizzled_line};
 use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
 
 /// In-kernel twin of cubecl's `TiledViewLayout` over a buffer's physical coordinates, one per
 /// buffer axis: their offset once paged, placed and dotted with the strides, with no division.
@@ -184,6 +185,29 @@ impl BufferLayout {
     /// buffer's box, rather than a window over it, reads it at.
     pub fn coordinate_offset(&self, coords: CoordsDyn) -> usize {
         self.to_source_pos(self.split().to_source_pos(coords))
+    }
+
+    /// The finest physical carrier of `dimension` whose extent in loads is not statically `1`,
+    /// falling back to the innermost carrier when every carrier is unit-extent: the axis that
+    /// steps when a load coordinate along `dimension` increments inside a contiguous tile (finer
+    /// carriers consumed whole by one load have extent `1` and may truncate their load stride to
+    /// `0`).
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` is carried by `self.projection`, every carrier of `dimension` is in bounds of
+    /// `self.physical_shape`, and every non-coarsest carrier of `dimension` has either a
+    /// comptime-constant extent or a runtime extent greater than `1`.
+    pub fn stepping_carrier(&self, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
+        intrinsic!(|scope| {
+            let carriers = self.projection.carriers(dimension);
+            carriers
+                .iter()
+                .rev()
+                .copied()
+                .find(|&pa| self.physical_shape.constant_at(scope, pa) != Some(1))
+                .unwrap_or(carriers[carriers.len() - 1])
+        })
     }
 
     /// The cells from one value of a `width`-wide line along this buffer's last logical dimension
@@ -510,6 +534,65 @@ mod tests {
         assert_eq!(
             dotted_grouped::harness::<TestRuntime>(projection, physical.clone(), strides.clone()),
             dotted::harness::<TestRuntime>(physical, strides),
+        );
+    }
+
+    fn layout_with_carriers(scope: &Scope, extents: &[Option<u32>]) -> BufferLayoutExpand {
+        use crate::layout::projection::axis_map::PhysicalAxisMap;
+        use cubecl::prelude::NativeExpand;
+
+        let mut builder = Projection::axes();
+        for piece in 0..extents.len() {
+            builder = builder.axis(PhysicalAxisMap::piece_of(Dimension(0), piece));
+        }
+        let projection = builder.build().positional();
+        let mut physical_shape = Coords::__expand_new(scope);
+        let mut physical_strides = Coords::__expand_new(scope);
+        for &extent in extents {
+            let value: NativeExpand<u32> = match extent {
+                Some(v) => v.into_expand(scope),
+                None => 0u32.into_expand(scope).create_mut_place(scope),
+            };
+            physical_shape.__expand_push_method(scope, value);
+            physical_strides.__expand_push_method(scope, 1u32.into_expand(scope));
+        }
+        BufferLayoutExpand {
+            physical_shape,
+            physical_strides,
+            projection,
+            rows: RowArrangement::InOrder,
+            order: StageOrder::AsSource,
+            paging: ComptimeOptionExpand::None,
+        }
+    }
+
+    #[test]
+    fn stepping_carrier_skips_trailing_unit_extent_carriers() {
+        let scope = crate::test_scope::test_scope();
+        let layout = layout_with_carriers(&scope, &[Some(8), Some(2), Some(1), Some(1)]);
+        assert_eq!(
+            layout.__expand_stepping_carrier_method(&scope, Dimension(0)),
+            1
+        );
+    }
+
+    #[test]
+    fn stepping_carrier_keeps_runtime_extent_carrier() {
+        let scope = crate::test_scope::test_scope();
+        let layout = layout_with_carriers(&scope, &[None, Some(1)]);
+        assert_eq!(
+            layout.__expand_stepping_carrier_method(&scope, Dimension(0)),
+            0
+        );
+    }
+
+    #[test]
+    fn stepping_carrier_falls_back_to_innermost_when_every_carrier_is_unit() {
+        let scope = crate::test_scope::test_scope();
+        let layout = layout_with_carriers(&scope, &[Some(1), Some(1)]);
+        assert_eq!(
+            layout.__expand_stepping_carrier_method(&scope, Dimension(0)),
+            1
         );
     }
 }
