@@ -153,43 +153,45 @@ impl<C: WgpuCompiler> WgpuArtifactCompiler<C> {
 
     pub(crate) fn imported(&self, id: &ArtifactId<MetadataLayout>) -> Option<WgpuArtifact> {
         crate::artifacts::CACHE
-            .lookup(&id.kernel, || self.target(id.variant))
+            .lookup(&id.kernel, &self.target(id.variant))
             .map(crate::artifacts::ShaderArtifact::artifact)
     }
 
     pub(crate) fn capture(&self, id: &ArtifactId<MetadataLayout>, artifact: &WgpuArtifact) {
         use crate::artifacts::{CACHE, Shader, ShaderArtifact};
+        let target = self.target(id.variant);
+        if !CACHE.requested(&id.kernel, &target) {
+            return;
+        }
+        let shader = match artifact.repr.as_ref() {
+            Some(AutoRepresentation::Wgsl(repr)) => {
+                Shader::Wgsl(artifact.source.clone(), wgsl::bindings(repr, id.variant).0)
+            }
+            #[cfg(all(feature = "msl", target_os = "macos"))]
+            Some(AutoRepresentation::Msl(repr)) => {
+                Shader::Msl(artifact.source.clone(), metal::bindings(repr, id.variant).0)
+            }
+            #[cfg(feature = "spirv")]
+            Some(AutoRepresentation::SpirV(repr)) => Shader::SpirV(repr.clone()),
+            None => {
+                let bindings = artifact.bindings.clone().unwrap_or_default();
+                #[cfg(all(feature = "msl", target_os = "macos"))]
+                if artifact.lang == "msl" {
+                    Shader::Msl(artifact.source.clone(), bindings)
+                } else {
+                    Shader::Wgsl(artifact.source.clone(), bindings)
+                }
+                #[cfg(not(all(feature = "msl", target_os = "macos")))]
+                Shader::Wgsl(artifact.source.clone(), bindings)
+            }
+        };
         CACHE.capture(
             &id.kernel,
-            || self.target(id.variant),
-            || {
-                let shader = match artifact.repr.as_ref() {
-                    Some(AutoRepresentation::Wgsl(repr)) => {
-                        Shader::Wgsl(artifact.source.clone(), wgsl::bindings(repr, id.variant).0)
-                    }
-                    #[cfg(all(feature = "msl", target_os = "macos"))]
-                    Some(AutoRepresentation::Msl(repr)) => {
-                        Shader::Msl(artifact.source.clone(), metal::bindings(repr, id.variant).0)
-                    }
-                    #[cfg(feature = "spirv")]
-                    Some(AutoRepresentation::SpirV(repr)) => Shader::SpirV(repr.clone()),
-                    None => {
-                        let bindings = artifact.bindings.clone().unwrap_or_default();
-                        #[cfg(all(feature = "msl", target_os = "macos"))]
-                        if artifact.lang == "msl" {
-                            Shader::Msl(artifact.source.clone(), bindings)
-                        } else {
-                            Shader::Wgsl(artifact.source.clone(), bindings)
-                        }
-                        #[cfg(not(all(feature = "msl", target_os = "macos")))]
-                        Shader::Wgsl(artifact.source.clone(), bindings)
-                    }
-                };
-                ShaderArtifact {
-                    shader,
-                    entrypoint_name: artifact.entrypoint_name.clone(),
-                    io: artifact.io.as_deref().map(Vec::from),
-                }
+            &target,
+            &ShaderArtifact {
+                shader,
+                entrypoint_name: artifact.entrypoint_name.clone(),
+                io: artifact.io.as_deref().map(Vec::from),
             },
         );
     }

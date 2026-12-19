@@ -78,7 +78,7 @@ impl CompilationTarget for CudaModules {
     }
 
     fn imported(&self, id: &ArtifactId<()>) -> Result<Option<CudaArtifact>, CompilationError> {
-        Ok(crate::artifacts::CACHE.lookup(&id.kernel, || self.compiler.target().arch.version()))
+        Ok(crate::artifacts::CACHE.lookup(&id.kernel, &self.compiler.target().arch.version()))
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<CudaArtifact> {
@@ -124,8 +124,8 @@ impl CompilationTarget for CudaModules {
 
         crate::artifacts::CACHE.capture(
             &id.kernel,
-            || self.compiler.target().arch.version(),
-            || artifact.clone(),
+            &self.compiler.target().arch.version(),
+            artifact,
         );
         Ok(CudaCompiledKernel {
             cube_dim: id.kernel.cube_dim().into(),

@@ -2,7 +2,7 @@
 
 use crate::id::KernelId;
 use alloc::vec::Vec;
-use core::hash::Hash;
+use core::{borrow::Borrow, hash::Hash};
 use cubecl_common::hash::StableHasher;
 use cubecl_common::sync::RwLock;
 use hashbrown::HashMap;
@@ -31,12 +31,12 @@ pub struct ArtifactCache<T, A> {
     entries: RwLock<Option<Entries<T, A>>>,
 }
 
-type Entries<T, A> = HashMap<(KernelId, T), Entry<A>>;
+type Entries<T, A> = HashMap<KernelId, HashMap<T, Entry<A>>>;
 
 enum Entry<A> {
     Imported(A),
     Requested,
-    Captured(A),
+    Captured(Result<Vec<u8>, ArtifactError>),
 }
 
 impl<T, A> Default for ArtifactCache<T, A> {
@@ -55,7 +55,7 @@ impl<T, A> ArtifactCache<T, A> {
 }
 
 impl<T: Hash + Eq, A: Clone + Serialize + DeserializeOwned> ArtifactCache<T, A> {
-    fn key(kernel: &KernelId, target: &T) -> [u8; 16] {
+    fn key<Q: Hash + ?Sized>(kernel: &KernelId, target: &Q) -> [u8; 16] {
         StableHasher::hash_one(&(core::any::type_name::<A>(), kernel.stable_hash(), target))
             .to_le_bytes()
     }
@@ -63,12 +63,15 @@ impl<T: Hash + Eq, A: Clone + Serialize + DeserializeOwned> ArtifactCache<T, A> 
     /// Encode a compiler output for an offline build, without loading a device.
     /// Include a source revision in the kernel's comptime arguments when sharing
     /// between builds. Kernel IDs alone do not identify changes to the body.
-    pub fn export_artifact(
+    pub fn export_artifact<Q: Hash + Eq + ?Sized>(
         &self,
         kernel: &KernelId,
-        target: &T,
+        target: &Q,
         artifact: &A,
-    ) -> Result<Vec<u8>, ArtifactError> {
+    ) -> Result<Vec<u8>, ArtifactError>
+    where
+        T: Borrow<Q>,
+    {
         let mut bytes = FORMAT.to_vec();
         bytes.extend_from_slice(&Self::key(kernel, target));
         ciborium::into_writer(artifact, &mut bytes).map_err(|_| ArtifactError::Invalid)?;
@@ -109,7 +112,9 @@ impl<T: Hash + Eq, A: Clone + Serialize + DeserializeOwned> ArtifactCache<T, A> 
         self.entries
             .write()
             .get_or_insert_with(HashMap::new)
-            .insert((kernel.clone(), target), Entry::Imported(artifact));
+            .entry(kernel.clone())
+            .or_default()
+            .insert(target, Entry::Imported(artifact));
         Ok(())
     }
 
@@ -118,78 +123,90 @@ impl<T: Hash + Eq, A: Clone + Serialize + DeserializeOwned> ArtifactCache<T, A> 
         self.entries
             .write()
             .get_or_insert_with(HashMap::new)
-            .entry((kernel.clone(), target))
+            .entry(kernel.clone())
+            .or_default()
+            .entry(target)
             .or_insert(Entry::Requested);
     }
 
     /// Return a requested compiler output once. Synchronize the client first.
     /// An imported artifact may be re-exported without consuming it.
-    pub fn take_export(
+    pub fn take_export<Q: Hash + Eq + ?Sized>(
         &self,
         kernel: &KernelId,
-        target: T,
-    ) -> Result<Option<Vec<u8>>, ArtifactError> {
-        let key = (kernel.clone(), target);
+        target: &Q,
+    ) -> Result<Option<Vec<u8>>, ArtifactError>
+    where
+        T: Borrow<Q>,
+    {
         let artifact = {
             let mut guard = self.entries.write();
             let Some(entries) = guard.as_mut() else {
                 return Ok(None);
             };
-            match entries.get(&key) {
+            let Some(targets) = entries.get_mut(kernel) else {
+                return Ok(None);
+            };
+            match targets.get(target) {
                 Some(Entry::Imported(a)) => a.clone(),
-                Some(Entry::Captured(_)) => match entries.remove(&key) {
-                    Some(Entry::Captured(a)) => a,
-                    _ => unreachable!(),
-                },
+                Some(Entry::Captured(_)) => {
+                    let Some(Entry::Captured(bytes)) = targets.remove(target) else {
+                        unreachable!()
+                    };
+                    if targets.is_empty() {
+                        entries.remove(kernel);
+                    }
+                    return bytes.map(Some);
+                }
                 _ => return Ok(None),
             }
         };
-        self.export_artifact(kernel, &key.1, &artifact).map(Some)
+        self.export_artifact(kernel, target, &artifact).map(Some)
     }
 
-    /// Backend hook. A captured value is never executable until explicitly imported.
-    pub fn capture(
-        &self,
-        kernel: &KernelId,
-        target: impl FnOnce() -> T,
-        artifact: impl FnOnce() -> A,
-    ) {
-        if self.entries.read().is_none() {
+    /// Serialize the borrowed compiler output only for an explicit request.
+    /// The captured bytes are never executable until explicitly imported.
+    pub fn capture<Q: Hash + Eq + ?Sized>(&self, kernel: &KernelId, target: &Q, artifact: &A)
+    where
+        T: Borrow<Q>,
+    {
+        if !self.requested(kernel, target) {
             return;
         }
-        let key = (kernel.clone(), target());
-        if !matches!(
-            self.entries.read().as_ref().and_then(|m| m.get(&key)),
-            Some(Entry::Requested)
-        ) {
-            return;
-        }
-        // Building the export can allocate or re-enter the runtime. Never do that under the lock.
-        let value = artifact();
-        if let Some(slot @ Entry::Requested) =
-            self.entries.write().as_mut().and_then(|m| m.get_mut(&key))
+        // Serialization may allocate or re-enter the runtime. Leave the lock free.
+        let bytes = self.export_artifact(kernel, target, artifact);
+        if let Some(slot @ Entry::Requested) = self
+            .entries
+            .write()
+            .as_mut()
+            .and_then(|entries| entries.get_mut(kernel))
+            .and_then(|targets| targets.get_mut(target))
         {
-            *slot = Entry::Captured(value);
+            *slot = Entry::Captured(bytes);
         }
     }
 
     /// Whether the compiler should retain a requested object.
-    pub fn requested(&self, kernel: &KernelId, target: impl FnOnce() -> T) -> bool {
-        if self.entries.read().is_none() {
-            return false;
-        }
-        let key = (kernel.clone(), target());
-        self.entries
-            .read()
-            .as_ref()
-            .is_some_and(|m| matches!(m.get(&key), Some(Entry::Requested)))
+    pub fn requested<Q: Hash + Eq + ?Sized>(&self, kernel: &KernelId, target: &Q) -> bool
+    where
+        T: Borrow<Q>,
+    {
+        matches!(
+            self.entries
+                .read()
+                .as_ref()
+                .and_then(|entries| entries.get(kernel))
+                .and_then(|targets| targets.get(target)),
+            Some(Entry::Requested)
+        )
     }
 
     /// Backend lookup for an exact launch.
-    pub fn lookup(&self, kernel: &KernelId, target: impl FnOnce() -> T) -> Option<A> {
-        self.entries.read().as_ref()?;
-        let key = (kernel.clone(), target());
-        match self.entries.read().as_ref()?.get(&key)? {
+    pub fn lookup<Q: Hash + Eq + ?Sized>(&self, kernel: &KernelId, target: &Q) -> Option<A>
+    where
+        T: Borrow<Q>,
+    {
+        match self.entries.read().as_ref()?.get(kernel)?.get(target)? {
             Entry::Imported(a) => Some(a.clone()),
             _ => None,
         }
@@ -203,16 +220,34 @@ mod tests {
     use cubecl_ir::AddressType;
 
     #[test]
+    fn borrowed_target_matches_owned_target() {
+        let cache = ArtifactCache::<alloc::string::String, u32>::new();
+        let id = KernelId::new::<u32>();
+        cache.request_export(&id, "gfx942".into());
+        let mut value = 7;
+        cache.capture(&id, "gfx942", &value);
+        value += 1;
+        cache.capture(&id, "gfx942", &value);
+        let bytes = cache.take_export(&id, "gfx942").unwrap().unwrap();
+        // SAFETY: this cache contains only integer test data.
+        unsafe { cache.import_artifact(&id, "gfx942".into(), &bytes).unwrap() };
+        assert_eq!(cache.lookup(&id, "gfx942"), Some(7));
+        assert_eq!(cache.lookup(&id, "gfx1100"), None);
+    }
+
+    #[test]
     fn capture_and_import_are_separate() {
         let cache = ArtifactCache::<u32, u32>::new();
         let id = KernelId::new::<u32>().with_address_type(AddressType::U32);
         let wide = id.clone().with_address_type(AddressType::U64);
-        cache.capture(&id, || unreachable!(), || unreachable!());
+        cache.capture(&id, &80, &41);
+        assert!(cache.take_export(&id, &80).unwrap().is_none());
         cache.request_export(&id, 80);
-        cache.capture(&id, || 80, || 42);
-        let mut bytes = cache.take_export(&id, 80).unwrap().unwrap();
-        assert!(cache.take_export(&id, 80).unwrap().is_none());
-        assert_eq!(cache.lookup(&id, || 80), None);
+        assert!(cache.requested(&id, &80));
+        cache.capture(&id, &80, &42);
+        let mut bytes = cache.take_export(&id, &80).unwrap().unwrap();
+        assert!(cache.take_export(&id, &80).unwrap().is_none());
+        assert_eq!(cache.lookup(&id, &80), None);
         // SAFETY: this test cache contains only integer test data.
         let import = |id: &KernelId, target, bytes: &[u8]| unsafe {
             cache.import_artifact(id, target, bytes)
@@ -220,8 +255,8 @@ mod tests {
         assert_eq!(import(&wide, 80, &bytes), Err(ArtifactError::Incompatible));
         assert_eq!(import(&id, 90, &bytes), Err(ArtifactError::Incompatible));
         import(&id, 80, &bytes).unwrap();
-        assert_eq!(cache.lookup(&id, || 90), None);
-        assert_eq!(cache.lookup(&wide, || 80), None);
+        assert_eq!(cache.lookup(&id, &90), None);
+        assert_eq!(cache.lookup(&wide, &80), None);
         for end in 0..bytes.len() {
             assert!(import(&id, 80, &bytes[..end]).is_err());
         }
@@ -229,6 +264,6 @@ mod tests {
         assert_eq!(import(&id, 80, &bytes), Err(ArtifactError::Invalid));
         bytes[0] ^= 1;
         assert_eq!(import(&id, 80, &bytes), Err(ArtifactError::Version));
-        assert_eq!(cache.lookup(&id, || 80), Some(42));
+        assert_eq!(cache.lookup(&id, &80), Some(42));
     }
 }

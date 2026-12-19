@@ -83,7 +83,7 @@ impl ArtifactCompiler for CpuArtifactCompiler {
         let options = PlironOptions {
             cpu_buffer_alignment: Some(id.variant.0),
             keep_object: self.options.keep_object
-                || CACHE.requested(&id.kernel, || (host_target().to_owned(), id.variant)),
+                || CACHE.requested(&id.kernel, &(host_target().to_owned(), id.variant)),
             ..self.options.clone()
         };
         let compiled = CompiledKernel::lower(kernel, recording, |definition| {
@@ -193,7 +193,7 @@ impl CompilationTarget for CpuKernelCompiler {
         id: &ArtifactId<BufferAlignment>,
     ) -> Result<Option<<Self::Compiler as ArtifactCompiler>::Artifact>, CompilationError> {
         CACHE
-            .lookup(&id.kernel, || (host_target().to_owned(), id.variant))
+            .lookup(&id.kernel, &(host_target().to_owned(), id.variant))
             .as_ref()
             .map(Self::link)
             .transpose()
@@ -209,11 +209,7 @@ impl CompilationTarget for CpuKernelCompiler {
 
             match Self::link(&entry) {
                 Ok(compiled) => {
-                    CACHE.capture(
-                        &id.kernel,
-                        || (host_target().to_owned(), id.variant),
-                        || entry,
-                    );
+                    CACHE.capture(&id.kernel, &(host_target().to_owned(), id.variant), &entry);
                     Some(compiled)
                 }
                 Err(err) => {
@@ -251,7 +247,7 @@ impl CompilationTarget for CpuKernelCompiler {
         let persist = self.store.is_enabled();
         #[cfg(not(compilation_cache))]
         let persist = false;
-        let target = || (host_target().to_owned(), id.variant);
+        let target = &(host_target().to_owned(), id.variant);
         if !persist && !CACHE.requested(&id.kernel, target) {
             return false;
         }
@@ -272,7 +268,7 @@ impl CompilationTarget for CpuKernelCompiler {
             needs_parallelism: engine.requirements().needs_parallelism,
         };
 
-        CACHE.capture(&id.kernel, target, || entry.clone());
+        CACHE.capture(&id.kernel, target, &entry);
         #[cfg(compilation_cache)]
         return self.store.store_variant(id, entry);
         #[cfg(not(compilation_cache))]

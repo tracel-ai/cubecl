@@ -31,7 +31,7 @@
 //! let sm = 80;
 //! CACHE.request_export(&id, sm);
 //! launch_and_sync();
-//! let bytes = CACHE.take_export(&id, sm)?.expect("kernel was loaded");
+//! let bytes = CACHE.take_export(&id, &sm)?.expect("kernel was loaded");
 //! // At startup in a fresh process, before launching that kernel:
 //! // SAFETY: use only trusted output for this exact body, target and ABI.
 //! unsafe { CACHE.import_artifact(&id, sm, &bytes)? };

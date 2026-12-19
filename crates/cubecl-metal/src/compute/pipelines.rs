@@ -73,8 +73,8 @@ impl CompilationTarget for MetalPipelines {
     }
 
     fn imported(&self, id: &ArtifactId<()>) -> Result<Option<MetalArtifact>, CompilationError> {
-        let image = crate::artifacts::CACHE
-            .lookup(&id.kernel, || self.compiler.device().name().to_string());
+        let image =
+            crate::artifacts::CACHE.lookup(&id.kernel, &self.compiler.device().name().to_string());
         image
             .map(|image| {
                 let image = match image {
@@ -120,11 +120,14 @@ impl CompilationTarget for MetalPipelines {
             Some(pipeline) => Ok(pipeline.clone()),
             None => self.compiler.build(&artifact.entry),
         }?;
-        crate::artifacts::CACHE.capture(
-            &id.kernel,
-            || self.compiler.device().name().to_string(),
-            || crate::artifacts::MetalArtifact::Source(artifact.entry.clone()),
-        );
+        let target = self.compiler.device().name().to_string();
+        if crate::artifacts::CACHE.requested(&id.kernel, target.as_str()) {
+            crate::artifacts::CACHE.capture(
+                &id.kernel,
+                &target,
+                &crate::artifacts::MetalArtifact::Source(artifact.entry.clone()),
+            );
+        }
         Ok(loaded)
     }
 

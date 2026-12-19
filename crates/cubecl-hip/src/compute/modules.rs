@@ -84,7 +84,7 @@ impl CompilationTarget for HipModules {
     }
 
     fn imported(&self, id: &ArtifactId<()>) -> Result<Option<HipArtifact>, CompilationError> {
-        Ok(crate::artifacts::CACHE.lookup(&id.kernel, || self.compiler.options().target.clone()))
+        Ok(crate::artifacts::CACHE.lookup(&id.kernel, &self.compiler.options().target))
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<HipArtifact> {
@@ -121,11 +121,7 @@ impl CompilationTarget for HipModules {
             checked("hipModuleGetFunction", status)?;
         }
 
-        crate::artifacts::CACHE.capture(
-            &id.kernel,
-            || self.compiler.options().target.clone(),
-            || artifact.clone(),
-        );
+        crate::artifacts::CACHE.capture(&id.kernel, &self.compiler.options().target, artifact);
         Ok(HipCompiledKernel {
             module,
             func,
