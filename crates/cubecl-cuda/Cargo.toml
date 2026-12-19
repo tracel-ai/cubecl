@@ -37,6 +37,7 @@ std = [
 
 
 [dependencies]
+tempfile.workspace = true
 # Runtime Deps
 log = { workspace = true }
 

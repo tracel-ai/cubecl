@@ -78,7 +78,8 @@ impl CompilationTarget for CudaModules {
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<CudaArtifact> {
-        self.ptx_store.take(&id.kernel)
+        crate::aot::lookup(&id.kernel, self.compiler.target().arch.version())
+            .or_else(|| self.ptx_store.take(&id.kernel))
     }
 
     fn stored_for_source(&mut self, source: &str) -> Option<CudaArtifact> {

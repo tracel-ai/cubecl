@@ -84,7 +84,8 @@ impl CompilationTarget for HipModules {
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<HipArtifact> {
-        self.store.take(&id.kernel)
+        crate::aot::lookup(&id.kernel, self.compiler.options().target.clone())
+            .or_else(|| self.store.take(&id.kernel))
     }
 
     fn stored_for_source(&mut self, source: &str) -> Option<HipArtifact> {
