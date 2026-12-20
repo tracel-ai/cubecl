@@ -43,7 +43,7 @@ use core::{
 /// # Examples
 ///
 /// ```
-/// use cubecl_environment::bytes::{Bytes, Reader};
+/// use cubecl_common::bytes::{Bytes, Reader};
 ///
 /// // Clones and views of shared bytes share their memory until one of them is written.
 /// let shared = Bytes::from_elems(vec![1u8, 2, 3, 4]).into_shared();
@@ -197,6 +197,31 @@ impl Bytes {
         let provider = super::shared_bytes::SharedBytesMemoryProvider::new(bytes, property);
         Self {
             accessor: Accessor::from_whole_provider(Box::new(provider)),
+        }
+    }
+
+    /// The bytes of a static slice.
+    ///
+    /// With the `shared-bytes` feature the static slice is adopted in place without copying
+    /// until written. Without it, the bytes are copied into an allocation at 16-byte
+    /// alignment as [`from_bytes_vec`](Self::from_bytes_vec) does.
+    ///
+    /// # Assumptions
+    ///
+    /// - `bytes.len()` rounded up to a multiple of 16 is at most `isize::MAX`.
+    ///
+    /// # Panics
+    ///
+    /// Without `shared-bytes`, when the rounded length is past `isize::MAX`, which breaks the
+    /// Assumption above.
+    pub fn from_static(bytes: &'static [u8]) -> Self {
+        #[cfg(feature = "shared-bytes")]
+        {
+            Self::from_shared(bytes::Bytes::from_static(bytes), AllocationProperty::Other)
+        }
+        #[cfg(not(feature = "shared-bytes"))]
+        {
+            Self::from_bytes_vec(bytes.to_vec())
         }
     }
 
@@ -381,6 +406,38 @@ impl Bytes {
     /// Assumptions above.
     pub fn extend_from_byte_slice_aligned(&mut self, bytes: &[u8], align: usize) {
         self.accessor.extend(bytes, align);
+    }
+
+    /// The file path to open in place while these bytes are still unread from it
+    /// and span the entire regular file currently at that path.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns `Some(path)` only without reading or materializing the bytes,
+    ///   and only when these bytes begin at offset `0` and span the entire
+    ///   regular file at `path`; returns `None` otherwise.
+    /// - The path is checked when `whole_file` is called, not when the caller
+    ///   opens it; a file replaced at `path` in between is not prevented.
+    /// - For [`OpenedFile`](super::OpenedFile)-backed bytes, path identity is
+    ///   verified only on Unix; other platforms return `None`.
+    #[cfg(feature = "std")]
+    pub fn whole_file(&self) -> Option<&std::path::Path> {
+        self.accessor.whole_file()
+    }
+
+    /// The open file handle and `(offset, size)` byte window backing these lazy file bytes while
+    /// they remain unread on disk; `None` for in-memory or already-materialized bytes.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns `Some(Ok((file, offset, size)))` only without reading or materializing the
+    ///   bytes, and only while they remain backed by an unread file window on disk; returns
+    ///   `None` for in-memory or already-materialized bytes.
+    /// - Returns `Some(Err(err))` when the bytes are backed by an unread file window whose
+    ///   underlying file descriptor could not be opened or duplicated.
+    #[cfg(feature = "std")]
+    pub fn file_window(&self) -> Option<std::io::Result<(std::fs::File, u64, u64)>> {
+        self.accessor.file_window()
     }
 }
 
@@ -671,13 +728,6 @@ impl Bytes {
     pub(crate) fn facts(&self) -> MemoryFacts {
         self.accessor.facts()
     }
-
-    /// The file to open in place, while these bytes are still read from it and are the whole
-    /// of the one at its path; see [`FileMemoryProvider`](super::file::FileMemoryProvider).
-    #[cfg(native_cache)]
-    pub(crate) fn whole_file(&self) -> Option<&std::path::Path> {
-        self.accessor.whole_file()
-    }
 }
 
 impl Deref for Bytes {
@@ -940,12 +990,21 @@ impl Accessor {
     }
 
     /// [`Bytes::whole_file`].
-    #[cfg(native_cache)]
+    #[cfg(feature = "std")]
     fn whole_file(&self) -> Option<&std::path::Path> {
         let provider: &dyn core::any::Any = &*self.provider;
         provider
             .downcast_ref::<super::file::FileMemoryProvider>()?
             .whole_file()
+    }
+
+    /// [`Bytes::file_window`].
+    #[cfg(feature = "std")]
+    fn file_window(&self) -> Option<std::io::Result<(std::fs::File, u64, u64)>> {
+        let provider: &dyn core::any::Any = &*self.provider;
+        provider
+            .downcast_ref::<super::file::FileMemoryProvider>()?
+            .file_window()
     }
 
     /// A copy of `data` in the global allocator, its first byte aligned to `align`.
@@ -1187,12 +1246,33 @@ mod tests {
             Bytes::from_elems::<i32>(vec![]),
             Bytes::from_elems(vec![0xdead, 0xbeaf]),
         ] {
-            let mut serialized = Vec::new();
-            ciborium::ser::into_writer(&bytes, &mut serialized).expect("bytes should serialize");
-            let deserialized: Bytes = ciborium::de::from_reader(&mut serialized.as_slice())
-                .expect("serialized bytes should deserialize");
+            let serialized = rmp_serde::to_vec(&bytes).expect("bytes should serialize");
+            let deserialized: Bytes =
+                rmp_serde::from_slice(&serialized).expect("serialized bytes should deserialize");
             assert_eq!(bytes, deserialized);
         }
+    }
+
+    #[test_log::test]
+    fn whole_file_returns_none_for_heap_bytes() {
+        let bytes = Bytes::from_elems(vec![1u8, 2, 3, 4]);
+        assert!(bytes.whole_file().is_none());
+    }
+
+    #[test_log::test]
+    fn from_static_reads_the_static_bytes() {
+        static DATA: &[u8] = &[1, 2, 3, 4];
+        let bytes = Bytes::from_static(DATA);
+        assert_eq!(&bytes[..], DATA);
+    }
+
+    #[test_log::test]
+    fn writing_from_static_bytes_does_not_affect_clones() {
+        static DATA: &[u8] = &[1, 2, 3, 4];
+        let bytes = Bytes::from_static(DATA);
+        let mut clone = bytes.clone();
+        clone[0] = 9;
+        assert_eq!((&bytes[..], &clone[..]), (DATA, &[9, 2, 3, 4][..]));
     }
 
     #[test_log::test]

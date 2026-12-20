@@ -4,8 +4,10 @@ use cubecl::prelude::*;
 
 use super::super::registers;
 use super::super::scale::Side;
+use super::base::{can_read_raw_packed_rhs, rhs_step_width};
 use super::shape::ContractShape;
 use crate::algebra::semiring::Semiring;
+use crate::operand::packing::Packing;
 use crate::ops::matmul::leaf::registers::RegisterBlock;
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
 use crate::space::base::Space;
@@ -36,7 +38,12 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
 
     let lw = lhs.vector_size();
     let rhs_load = rhs.vector_tile();
-    let rw = comptime!(rhs_load.as_stated().run_length());
+    let rw = comptime!(rhs_step_width(
+        &rhs_load,
+        &lhs.placement().space,
+        &rhs.placement().space,
+        space
+    ));
     let aw = comptime!(acc.store().vector_size());
     comptime!(assert!(
         rw == aw || contracted_per_step > 1,
@@ -82,10 +89,11 @@ fn summing_nest<E: Numeric, EL: Numeric, ER: Numeric>(
     #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
 ) {
-    let size!(W) = shape.contracted_per_step;
+    let size!(L) = shape.lw;
+    let size!(V) = shape.contracted_per_step;
     let size!(A) = 1usize;
     let size!(RL) = rhs_values;
-    nest::<E, EL, W, ER, W, A, RL>(acc, lhs, rhs, shape, columns, config, semiring);
+    nest::<E, EL, L, ER, V, A, RL>(acc, lhs, rhs, shape, columns, config, semiring);
 }
 
 /// [`nest`] where a step takes one contracted value: the rhs and the block lined as the
@@ -126,9 +134,19 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
     // Every value this nest reads is read under its factor, so an `e2m1` operand is read placed,
     // its lift carried by the factor.
     let (lhs, rhs) = (lhs.placed(), rhs.placed());
+    let rhs_load = rhs.vector_tile();
+    let rhs_packing = rhs.packing();
+    let rhs_placed = rhs.is_placed();
+    let rhs_overhangs = rhs.overhangs();
+    let rhs_boundaries = rhs.window_boundaries();
+    let raw_packed_rhs = comptime!(can_read_raw_packed_rhs(
+        shape.contracted_per_step > 1,
+        rhs_packing,
+        rhs_overhangs,
+        &rhs_boundaries,
+    ));
     for mat in 0..matrices {
         let lhs_mat = lhs.matrix_packed::<EL, L>(lhs_dimensions, mat);
-        let rhs_mat = rhs.matrix_packed::<ER, RL>(rhs_dimensions, mat);
         let lhs_scales = lhs.reader(
             lhs_dimensions,
             mat,
@@ -146,64 +164,198 @@ fn nest<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Siz
         let mut acc_view =
             acc.matrix_accumulate::<E, A>(mat, shape.acc_dimensions, &shape.space, semiring.add());
 
-        // Split into an in-bounds body kept in registers and a checked edge body.
-        let lhs_check = comptime!(lhs_mat.check());
-        let rhs_check = comptime!(rhs_mat.check());
-        let acc_check = acc_view.check();
-        let eligible = shape.scalars() <= config.budget_register_count;
-        let split_edge =
-            comptime!(eligible && config.split_edge && (lhs_check || rhs_check || acc_check));
-        let unroll = comptime!(eligible && !lhs_check && !rhs_check && !acc_check);
-        let inside = block_in_bounds(&acc_view, &lhs_mat, &rhs_mat, &shape, columns, split_edge);
-        let at = comptime!(registers::AccumulatedBlock {
-            block: RegisterBlock {
-                mr: shape.mr,
-                nr: shape.nr,
-                contracted_per_step: shape.contracted_per_step,
-                unroll,
-            },
-            spread: 1,
-            accumulator_width: shape.aw,
-            cols: shape.cols,
-        });
-        let unit_share = acc_view.unit_share();
-        let in_bounds_block = at.in_bounds_block();
-        let edge_block = comptime!(at.edge_block(split_edge, unit_share.reduces()));
-        registers::accumulate_split::<E, V, A>(
-            &mut acc_view,
-            at,
-            split_edge,
-            inside,
-            |c| {
-                contract_block::<E, EL, L, ER, V, RL>(
-                    &lhs_mat,
-                    &lhs_scales,
-                    &rhs_mat,
-                    &rhs_scales,
-                    c,
-                    &shape,
-                    columns,
-                    component_fanout,
-                    in_bounds_block,
-                    semiring,
-                )
-            },
-            |c| {
-                contract_block::<E, EL, L, ER, V, RL>(
-                    &lhs_mat,
-                    &lhs_scales,
-                    &rhs_mat,
-                    &rhs_scales,
-                    c,
-                    &shape,
-                    columns,
-                    component_fanout,
-                    edge_block,
-                    semiring,
-                )
-            },
-        );
+        if raw_packed_rhs {
+            run_matrix_raw_packed_rhs::<E, EL, L, V, A>(
+                &mut acc_view,
+                &lhs_mat,
+                &lhs_scales,
+                &rhs,
+                &rhs_scales,
+                rhs_dimensions,
+                mat,
+                &shape,
+                columns,
+                component_fanout,
+                config,
+                semiring,
+                rhs_packing,
+                rhs_placed,
+                comptime!(rhs_load.values()),
+            );
+        } else {
+            run_matrix_plain_rhs::<E, EL, L, ER, V, A, RL>(
+                &mut acc_view,
+                &lhs_mat,
+                &lhs_scales,
+                &rhs,
+                &rhs_scales,
+                rhs_dimensions,
+                mat,
+                &shape,
+                columns,
+                component_fanout,
+                config,
+                semiring,
+            );
+        }
     }
+}
+
+/// Run [`run_matrix`] reading packed `rhs` values as raw `u32` words to decode in registers.
+#[cube]
+fn run_matrix_raw_packed_rhs<E: Numeric, EL: Numeric, L: Size, V: Size, A: Size>(
+    acc_view: &mut AccumulateView<'_, E, A>,
+    lhs_mat: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &Tile,
+    rhs_scales: &FactorReader,
+    #[comptime] rhs_dimensions: crate::space::matrix::MatrixDimensions,
+    mat: usize,
+    #[comptime] shape: &ContractShape,
+    #[comptime] columns: usize,
+    #[comptime] component_fanout: bool,
+    #[comptime] config: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
+    #[comptime] rhs_load_values: usize,
+) {
+    let size!(WP) = rhs_packing.physical(rhs_load_values);
+    let rhs_words = rhs.matrix_words::<WP>(rhs_dimensions, mat);
+    run_matrix::<E, EL, L, u32, V, A, WP>(
+        acc_view,
+        lhs_mat,
+        lhs_scales,
+        &rhs_words,
+        rhs_scales,
+        shape,
+        columns,
+        component_fanout,
+        config,
+        semiring,
+        rhs_packing,
+        rhs_placed,
+    );
+}
+
+/// Run [`run_matrix`] reading `rhs` as decoded `ER` vectors.
+#[cube]
+fn run_matrix_plain_rhs<
+    E: Numeric,
+    EL: Numeric,
+    L: Size,
+    ER: Numeric,
+    V: Size,
+    A: Size,
+    RL: Size,
+>(
+    acc_view: &mut AccumulateView<'_, E, A>,
+    lhs_mat: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs: &Tile,
+    rhs_scales: &FactorReader,
+    #[comptime] rhs_dimensions: crate::space::matrix::MatrixDimensions,
+    mat: usize,
+    #[comptime] shape: &ContractShape,
+    #[comptime] columns: usize,
+    #[comptime] component_fanout: bool,
+    #[comptime] config: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+) {
+    let rhs_mat = rhs.matrix_packed::<ER, RL>(rhs_dimensions, mat);
+    run_matrix::<E, EL, L, ER, V, A, RL>(
+        acc_view,
+        lhs_mat,
+        lhs_scales,
+        &rhs_mat,
+        rhs_scales,
+        shape,
+        columns,
+        component_fanout,
+        config,
+        semiring,
+        comptime!(Packing::Plain),
+        false,
+    );
+}
+
+/// Run the split in-bounds / edge contraction for one batch matrix into `acc_view`.
+#[cube]
+fn run_matrix<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, A: Size, RL: Size>(
+    acc_view: &mut AccumulateView<'_, E, A>,
+    lhs_mat: &MatrixView<'_, Vector<EL, L>>,
+    lhs_scales: &FactorReader,
+    rhs_mat: &MatrixView<'_, Vector<ER, RL>>,
+    rhs_scales: &FactorReader,
+    #[comptime] shape: &ContractShape,
+    #[comptime] columns: usize,
+    #[comptime] component_fanout: bool,
+    #[comptime] config: SoftwareMatmul,
+    #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
+) {
+    // Split into an in-bounds body kept in registers and a checked edge body.
+    let lhs_check = comptime!(lhs_mat.check());
+    let rhs_check = comptime!(rhs_mat.check());
+    let acc_check = acc_view.check();
+    let eligible = shape.scalars() <= config.budget_register_count;
+    let split_edge =
+        comptime!(eligible && config.split_edge && (lhs_check || rhs_check || acc_check));
+    let unroll = comptime!(eligible && !lhs_check && !rhs_check && !acc_check);
+    let inside = block_in_bounds(&*acc_view, lhs_mat, rhs_mat, shape, columns, split_edge);
+    let at = comptime!(registers::AccumulatedBlock {
+        block: RegisterBlock {
+            mr: shape.mr,
+            nr: shape.nr,
+            contracted_per_step: shape.contracted_per_step,
+            unroll,
+        },
+        spread: 1,
+        accumulator_width: shape.aw,
+        cols: shape.cols,
+    });
+    let unit_share = acc_view.unit_share();
+    let in_bounds_block = at.in_bounds_block();
+    let edge_block = comptime!(at.edge_block(split_edge, unit_share.reduces()));
+    registers::accumulate_split::<E, V, A>(
+        acc_view,
+        at,
+        split_edge,
+        inside,
+        |c| {
+            contract_block::<E, EL, L, ER, V, RL>(
+                lhs_mat,
+                lhs_scales,
+                rhs_mat,
+                rhs_scales,
+                c,
+                shape,
+                columns,
+                component_fanout,
+                in_bounds_block,
+                semiring,
+                rhs_packing,
+                rhs_placed,
+            )
+        },
+        |c| {
+            contract_block::<E, EL, L, ER, V, RL>(
+                lhs_mat,
+                lhs_scales,
+                rhs_mat,
+                rhs_scales,
+                c,
+                shape,
+                columns,
+                component_fanout,
+                edge_block,
+                semiring,
+                rhs_packing,
+                rhs_placed,
+            )
+        },
+    );
 }
 
 /// [`registers::contract`] of this matrix's `lhs` and `rhs` into `c`, a block of `block`'s shape.
@@ -219,6 +371,8 @@ fn contract_block<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Si
     #[comptime] component_fanout: bool,
     #[comptime] block: RegisterBlock,
     #[comptime] semiring: Semiring,
+    #[comptime] rhs_packing: Packing,
+    #[comptime] rhs_placed: bool,
 ) {
     registers::contract::<E, EL, L, ER, V, RL>(
         lhs,
@@ -233,6 +387,8 @@ fn contract_block<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size, RL: Si
         component_fanout,
         block,
         semiring,
+        rhs_packing,
+        rhs_placed,
     );
 }
 

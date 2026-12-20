@@ -1,11 +1,16 @@
 //! The contraction nest's entry point: routes to the 2-D or the N-D nest.
 
+use cubecl::ir::types::Fp8Format;
 use cubecl::prelude::*;
 
 use super::direct;
 use super::gather;
 use super::shape::ContractShape;
+use crate::algebra::monoid::Monoid;
 use crate::algebra::semiring::Semiring;
+use crate::layout::storage::vector_tile::VectorTile;
+use crate::operand::boundary::Boundary;
+use crate::operand::packing::{Field, Packing};
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
 use crate::space::base::Space;
 use crate::space::dimension::Dimension;
@@ -26,15 +31,26 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     let rhs_scaled = rhs.quantized();
     let scaled = comptime!(lhs_scaled || rhs_scaled);
 
-    let lhs_gathered = lhs.gathered();
-    let rhs_gathered = rhs.gathered();
-    let lhs_procedural = lhs.is_procedural();
-    let rhs_procedural = rhs.is_procedural();
+    let gathers = gather::needs_gather(lhs, rhs);
     let lw = lhs.vector_size();
-    // One column's run of a rhs load: the whole load unless it is stored across columns.
+    // One column's run of a rhs load: all contracted dimensions spanned by the load when lined
+    // along the contraction, else the load's run along the accumulator.
     let rhs_load = rhs.vector_tile();
-    let rw = comptime!(rhs_load.as_stated().run_length());
+    let rw = comptime!(rhs_step_width(
+        &rhs_load,
+        &lhs.placement().space,
+        &rhs.placement().space,
+        space
+    ));
     let aw = comptime!(acc.store().vector_size());
+    let contracted_per_step = comptime!(contracted_per_step(
+        &lhs.placement().space,
+        &rhs.placement().space,
+        space,
+        lw,
+        rw,
+        aw
+    ));
     // One value at a time along the contraction, the rhs reads as no matrix: the N-D nest
     // addresses it at the cell.
     let rhs_along_k = comptime!(
@@ -44,14 +60,6 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
                 .dimension_at(rhs.placement().space.rank() - 1)
         )
     );
-    let contracted_per_step = comptime!(contracted_per_step(
-        &lhs.placement().space,
-        &rhs.placement().space,
-        space,
-        lw,
-        rw,
-        aw
-    ));
     // Several contracted dimensions still form one `k` edge when an operand carries them as one
     // run.
     let shape = comptime!(ContractShape::new(
@@ -70,10 +78,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     );
     let nd = comptime!(
         !flat
-            || lhs_gathered
-            || rhs_gathered
-            || lhs_procedural
-            || rhs_procedural
+            || gathers
             || (contracted_per_step == 1 && rw != aw)
             || (contracted_per_step == 1 && rhs_along_k)
     );
@@ -87,6 +92,45 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
         gather::contract::<E, EL, ER>(acc, lhs, rhs, space, contracted_per_step, config, semiring);
     } else {
         direct::contract::<E, EL, ER>(acc, lhs, rhs, space, contracted_per_step, config, semiring);
+    }
+}
+
+/// Whether a packed `rhs` lined along the contraction can be read as raw `u32` words and decoded
+/// in registers: requires `lined_along_k`, `Packing::Packed`, and — when `rhs_overhangs` is true —
+/// only sum-identity boundaries and a field whose zero bits decode to `0.0`.
+pub(crate) fn can_read_raw_packed_rhs(
+    lined_along_k: bool,
+    rhs_packing: Packing,
+    rhs_overhangs: bool,
+    rhs_boundaries: &[Option<Boundary>],
+) -> bool {
+    let Packing::Packed { field } = rhs_packing else {
+        return false;
+    };
+    let zero_bits_are_zero = field != Field::Fp8(Fp8Format::UE8M0);
+    let zero_fill_ok = !rhs_overhangs
+        || (zero_bits_are_zero
+            && !rhs_boundaries
+                .iter()
+                .any(|b| matches!(b, Some(Boundary::Identity(m)) if *m != Monoid::Sum)));
+    lined_along_k && zero_fill_ok
+}
+
+/// Values one column's run of `rhs_load` carries: the product of every contracted dimension the
+/// load spans when `rhs` lines along the contraction, or its innermost run along the accumulator
+/// otherwise.
+pub fn rhs_step_width(rhs_load: &VectorTile, lhs: &Space, rhs: &Space, out: &Space) -> usize {
+    let lined = rhs.dimension_at(rhs.rank() - 1);
+    let along_k = lhs.contains(lined) && !out.contains(lined);
+    if along_k {
+        rhs_load
+            .extents()
+            .iter()
+            .filter(|&&(d, _)| lhs.contains(d) && !out.contains(d))
+            .map(|&(_, e)| e)
+            .product()
+    } else {
+        rhs_load.as_stated().run_length()
     }
 }
 
@@ -141,11 +185,12 @@ fn step_along_contraction(
          its width {rw} must divide the dimension's extent {:?}",
         rhs.shape().extent_raw(k)
     );
-    assert_eq!(
-        lhs.shape().contracted_per_step(contracted, lw),
-        contracted_per_step,
+    let lhs_step = lhs.shape().contracted_per_step(contracted, lw);
+    assert!(
+        lhs_step == contracted_per_step
+            || (lhs_step > 1 && contracted_per_step.is_multiple_of(lhs_step)),
         "contract: the rhs serves {contracted_per_step} contracted values a step; line the lhs along {k:?} at \
-         the same width (it is {lw} wide)"
+         a width that divides it (it is {lw} wide)"
     );
     assert_eq!(
         aw, 1,
@@ -228,5 +273,31 @@ mod tests {
     fn an_rhs_lined_along_the_accumulator_shares_its_width() {
         let (lhs, rhs, acc) = spaces(&[M, K], &[K, N]);
         contracted_per_step(&lhs, &rhs, &acc, 4, 1, 2);
+    }
+
+    /// A multi-load lhs width that divides the rhs step is accepted along `k`.
+    #[test]
+    fn a_narrower_lhs_width_dividing_rhs_step_is_accepted() {
+        let lhs = Space::new(&[(M, 4), (K, 64)]);
+        let rhs = Space::new(&[(N, 8), (K, 64)]);
+        let acc = Space::new(&[(M, 4), (N, 8)]);
+        assert_eq!(contracted_per_step(&lhs, &rhs, &acc, 8, 32, 1), 32);
+        assert_eq!(contracted_per_step(&lhs, &rhs, &acc, 16, 32, 1), 32);
+    }
+
+    /// A multi-dim block-quantized rhs load spanning two blocks along `k` pairs with a narrower
+    /// lhs load along the inner block dimension.
+    #[test]
+    fn multi_dim_rhs_step_pairs_with_narrower_lhs() {
+        let kb = Dimension(10);
+        let ki = Dimension(11);
+        let lhs = Space::new(&[(M, 4), (kb, 4), (ki, 16)]);
+        let rhs = Space::new(&[(N, 8), (kb, 4), (ki, 16)]);
+        let acc = Space::new(&[(M, 4), (N, 8)]);
+        let rhs_load = VectorTile::new(&[(ki, 16), (kb, 2)], ki, 32)
+            .expect("32-value load should span ki and two blocks of kb");
+        let rw = rhs_step_width(&rhs_load, &lhs, &rhs, &acc);
+        assert_eq!(rw, 32);
+        assert_eq!(contracted_per_step(&lhs, &rhs, &acc, 8, rw, 1), 32);
     }
 }

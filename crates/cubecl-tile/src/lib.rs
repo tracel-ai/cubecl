@@ -141,5 +141,6 @@ pub use stage::base::{FactorStage, StageSource, StageStorage};
 pub use stage::pipeline::base::Stages;
 pub use tile::accumulator::base::Scratch;
 pub use tile::base::{Tile, TileExpand};
+pub use tile::kind::memory::access::{Widening, WideningRefusal};
 pub use tile::kind::plane::mma::lane_runs::LaneMap;
 pub use tile::slices::{DimensionSlices, DimensionSlicesExpand};

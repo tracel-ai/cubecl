@@ -3,8 +3,8 @@
 
 use crate::MetalCompiler;
 use crate::compute::pipelines::MetalCompiledKernel;
+use cubecl_common::backtrace::BackTrace;
 use cubecl_core::{ir::DeviceProperties, prelude::*};
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::compiler::CompilationError;
 use cubecl_server::compiler::{ArtifactCompiler, ArtifactId, CompilationRecording};
 use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInformation};
@@ -24,7 +24,7 @@ use objc2_metal::{
 /// The device is shared by every thread compiling at once: Metal's device
 /// and the pipeline states it creates are thread-safe.
 #[derive(Debug)]
-pub(crate) struct MetalArtifactCompiler {
+pub struct MetalArtifactCompiler {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     properties: DeviceProperties,
     options: cubecl_cpp::shared::CompilationOptions,
@@ -149,6 +149,17 @@ impl MetalArtifactCompiler {
 
     /// Creates a compute pipeline from MSL source code.
     fn create_pipeline(
+        &self,
+        source: &str,
+        entrypoint_name: &str,
+        cube_dim: CubeDim,
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, CompilationError> {
+        objc2::rc::autoreleasepool(|_| {
+            self.create_pipeline_inner(source, entrypoint_name, cube_dim)
+        })
+    }
+
+    fn create_pipeline_inner(
         &self,
         source: &str,
         entrypoint_name: &str,

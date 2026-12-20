@@ -132,7 +132,7 @@ type DatabaseResult = Result<Arc<sql::Database>, String>;
 /// Where one location of the registry stands.
 enum DatabaseState {
     /// An opener is at work; each sender waits on its result, an Arrival Usage.
-    Opening(Vec<async_channel::Sender<DatabaseResult>>),
+    Opening(Vec<crate::future::channel::Sender<DatabaseResult>>),
     /// Open, and served to every keeper of the location.
     Ready(Arc<sql::Database>),
 }
@@ -985,7 +985,7 @@ enum Registration {
     /// Open.
     Ready(Arc<sql::Database>),
     /// Being opened by another caller, whose result arrives here.
-    Waiting(async_channel::Receiver<DatabaseResult>),
+    Waiting(crate::future::channel::Receiver<DatabaseResult>),
     /// Registered as opening, by this caller.
     Opening,
 }
@@ -1001,9 +1001,9 @@ fn register_opening(
 
 /// A receiver of the result an opener at work hands `waiters`, registered among them.
 fn waiter_of(
-    waiters: &mut Vec<async_channel::Sender<DatabaseResult>>,
-) -> async_channel::Receiver<DatabaseResult> {
-    let (sender, receiver) = async_channel::bounded(1);
+    waiters: &mut Vec<crate::future::channel::Sender<DatabaseResult>>,
+) -> crate::future::channel::Receiver<DatabaseResult> {
+    let (sender, receiver) = crate::future::channel::bounded(1);
     waiters.push(sender);
     receiver
 }

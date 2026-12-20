@@ -10,6 +10,7 @@ use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
 };
+use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
 use cudarc::driver::sys::CUfunc_st;
 use std::ffi::{CStr, CString, c_char};
@@ -18,7 +19,7 @@ use std::sync::Arc;
 /// Loads CUDA modules for one device, from the PTX store when it holds the
 /// kernel and from [`CudaArtifactCompiler`] when it does not.
 #[derive(Debug)]
-pub(crate) struct CudaModules {
+pub struct CudaModules {
     compiler: CudaArtifactCompiler,
     /// PTX kept by kernel and by C++ source, so a kernel expanding to text
     /// already compiled skips NVRTC. The LLVM backend emits PTX directly, so
@@ -43,10 +44,12 @@ pub struct CudaCompiledKernel {
 impl CudaModules {
     /// `backend` is which one compiles here; see [`cache_namespace`].
     pub fn new(compiler: CudaArtifactCompiler, backend: CudaBackend) -> Self {
+        let target = compiler.target();
         let fingerprint = cache_namespace(
-            &format!("ptx_sm{}", compiler.arch().version),
+            &format!("ptx_sm{}", target.arch.version()),
             backend,
-            compiler.options().ptx_version,
+            target.options.ptx_version,
+            target.options.opt_level,
         );
 
         Self {
@@ -131,17 +134,22 @@ impl CompilationTarget for CudaModules {
 /// Both backends emit PTX, so without the backend in the key a stale artifact from one would
 /// load and run happily under the other -- tests passing while measuring nothing. The LLVM
 /// backend's PTX version follows the driver, so it is in the key too: after a driver downgrade,
-/// PTX newer than the driver loads would otherwise be read back and refused.
+/// PTX newer than the driver loads would otherwise be read back and refused. Non-default LLVM
+/// optimization levels get their own namespace so lower-optimization binaries never serve
+/// default `O3` runs.
 fn cache_namespace(
     fingerprint: &str,
     backend: CudaBackend,
     ptx_version: Option<PtxVersion>,
+    opt_level: OptimizationLevel,
 ) -> String {
-    match (backend, ptx_version) {
-        (CudaBackend::Cpp, _) => format!("{fingerprint}-cpp"),
+    let base = match (backend, ptx_version) {
+        #[cfg(feature = "cpp")]
+        (CudaBackend::Cpp, _) => return format!("{fingerprint}-cpp"),
         (CudaBackend::Llvm, None) => format!("{fingerprint}-llvm"),
         (CudaBackend::Llvm, Some(ptx_version)) => format!("{fingerprint}-llvm-{ptx_version}"),
-    }
+    };
+    opt_level.tag_namespace(&base, '-')
 }
 
 /// Loads the module of the machine code `cubin`. A driver older than the one that assembled it
@@ -226,13 +234,15 @@ mod tests {
     use crate::compiler::CudaBackend;
     use cubecl_core::prelude::KernelId;
     use cubecl_llvm::nvptx::ptx_version::PtxVersion;
+    use cubecl_server::config::compilation::OptimizationLevel;
 
     /// See [`super::cache_namespace`] for why this must hold.
+    #[cfg(feature = "cpp")]
     #[test]
     fn cache_namespace_separates_backends() {
         assert_ne!(
-            cache_namespace("ptx_sm86", CudaBackend::Cpp, None),
-            cache_namespace("ptx_sm86", CudaBackend::Llvm, None),
+            cache_namespace("ptx_sm86", CudaBackend::Cpp, None, OptimizationLevel::O3),
+            cache_namespace("ptx_sm86", CudaBackend::Llvm, None, OptimizationLevel::O3),
         );
     }
 
@@ -240,9 +250,48 @@ mod tests {
     #[test]
     fn cache_namespace_separates_the_llvm_backends_ptx_versions() {
         assert_ne!(
-            cache_namespace("ptx_sm86", CudaBackend::Llvm, PtxVersion::for_driver(12080)),
-            cache_namespace("ptx_sm86", CudaBackend::Llvm, PtxVersion::for_driver(12090)),
+            cache_namespace(
+                "ptx_sm86",
+                CudaBackend::Llvm,
+                PtxVersion::for_driver(12080),
+                OptimizationLevel::O3,
+            ),
+            cache_namespace(
+                "ptx_sm86",
+                CudaBackend::Llvm,
+                PtxVersion::for_driver(12090),
+                OptimizationLevel::O3,
+            ),
         );
+    }
+
+    #[test]
+    fn cache_namespace_separates_opt_levels() {
+        assert_eq!(
+            cache_namespace("ptx_sm86", CudaBackend::Llvm, None, OptimizationLevel::O3),
+            "ptx_sm86-llvm"
+        );
+        assert_ne!(
+            cache_namespace("ptx_sm86", CudaBackend::Llvm, None, OptimizationLevel::O3),
+            cache_namespace("ptx_sm86", CudaBackend::Llvm, None, OptimizationLevel::O1),
+        );
+    }
+
+    #[cfg(feature = "cpp")]
+    #[test]
+    fn cpp_cache_namespace_ignores_opt_level() {
+        let base = cache_namespace("ptx_sm86", CudaBackend::Cpp, None, OptimizationLevel::O3);
+        for level in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+        ] {
+            assert_eq!(
+                cache_namespace("ptx_sm86", CudaBackend::Cpp, None, level),
+                base,
+                "{level}"
+            );
+        }
     }
 
     /// Comptime variants of one kernel share the id's runtime argument names; their dumps must

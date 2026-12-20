@@ -11,13 +11,10 @@ use crate::layout::paging::page_table::PageTable;
 use crate::layout::paging::window::WindowCut;
 use crate::layout::projection::axis_map::Radix;
 use crate::layout::projection::base::Projection;
-use crate::layout::projection::in_kernel::ProjectionInKernel;
 use crate::layout::projection::piece_split::PieceSplit;
-use crate::layout::projection::runtime_map::RuntimeMap;
 use crate::layout::row_arrangement::base::RowArrangement;
 use crate::layout::row_arrangement::stage_order::StageOrder;
 use crate::layout::row_arrangement::swizzle::{ChunkSwizzle, swizzled_line};
-use crate::space::base::Space;
 use crate::space::coords::Coords;
 use crate::space::dimension::Dimension;
 
@@ -65,9 +62,13 @@ impl Layout for BufferLayout {
         }
         let (physical, base) = self.paged(physical);
         let physical = self.placed(&physical);
-        dotted(physical, self.physical_strides.clone())
-            .plus(base)
-            .cast::<usize>()
+        dotted_grouped(
+            self.projection.clone(),
+            physical,
+            self.physical_strides.clone(),
+        )
+        .plus(base)
+        .cast::<usize>()
     }
 
     fn to_source_pos_checked(&self, pos: Self::Coordinates) -> (Self::SourceCoordinates, bool) {
@@ -87,35 +88,16 @@ impl Layout for BufferLayout {
 #[cube]
 impl BufferLayout {
     /// The split of a coordinate of this buffer into the pieces it stores it as ([`PieceSplit`]):
-    /// each piece the digit of its coordinate ([`Projection::pieces_as_digits`]) its axis holds,
-    /// a coordinate stored whole the coordinate itself. What every reader holding a coordinate
-    /// composes this layout under; for an untiled buffer, the identity.
+    /// each piece the digit of its coordinate its axis holds, a coordinate stored whole the
+    /// coordinate itself. What every reader holding a coordinate composes this layout under; for
+    /// an untiled buffer, the identity.
     pub fn split(&self) -> PieceSplit {
         let positional = comptime!(self.projection.clone());
-        let rank = positional.coordinate_rank();
-        let radices = self.radices();
-        let split = comptime!(positional.untiled().pieces_as_digits(&positional, &radices));
-        let space = comptime!(
-            Space::new(
-                &(0..rank)
-                    .map(|c| (Dimension(c as u8), 1usize))
-                    .collect::<Vec<_>>()
-            )
-            .all_dynamic()
-        );
-        let map = RuntimeMap {
-            coefficients: Coords::<u32>::new(),
-            residues: Coords::constant(comptime!(vec![0; positional.physical_rank()])),
-            digit_starts: Coords::constant(comptime!(vec![0; split.digit_dimensions().len()])),
-            digit_radices: self.digit_radices(&split.clone()),
-        };
-        PieceSplit::new(ProjectionInKernel::new(
+        PieceSplit::new(
             logical_extent(&positional, &self.physical_shape),
-            map,
-            space,
-            split,
-            1usize,
-        ))
+            self.physical_shape.clone(),
+            positional,
+        )
     }
 
     /// Each buffer axis's place value and extent in loads: [`Radix::Static`] where the extent is a
@@ -203,6 +185,29 @@ impl BufferLayout {
     /// buffer's box, rather than a window over it, reads it at.
     pub fn coordinate_offset(&self, coords: CoordsDyn) -> usize {
         self.to_source_pos(self.split().to_source_pos(coords))
+    }
+
+    /// The finest physical carrier of `dimension` whose extent in loads is not statically `1`,
+    /// falling back to the innermost carrier when every carrier is unit-extent: the axis that
+    /// steps when a load coordinate along `dimension` increments inside a contiguous tile (finer
+    /// carriers consumed whole by one load have extent `1` and may truncate their load stride to
+    /// `0`).
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` is carried by `self.projection`, every carrier of `dimension` is in bounds of
+    /// `self.physical_shape`, and every non-coarsest carrier of `dimension` has either a
+    /// comptime-constant extent or a runtime extent greater than `1`.
+    pub fn stepping_carrier(&self, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
+        intrinsic!(|scope| {
+            let carriers = self.projection.carriers(dimension);
+            carriers
+                .iter()
+                .rev()
+                .copied()
+                .find(|&pa| self.physical_shape.constant_at(scope, pa) != Some(1))
+                .unwrap_or(carriers[carriers.len() - 1])
+        })
     }
 
     /// The cells from one value of a `width`-wide line along this buffer's last logical dimension
@@ -418,6 +423,34 @@ fn dotted(physical: Coords<u32>, strides: Coords<u32>) -> u32 {
     terms.sum(comptime!((0..rank).collect::<Vec<_>>()))
 }
 
+/// [`dotted`] grouped by logical dimension of `projection`: every physical carrier of one logical
+/// coordinate is summed together before combining dimensions, so loop-invariant dimensions fold
+/// into a single register across walks along another dimension.
+#[cube(harness)]
+fn dotted_grouped(
+    #[comptime] projection: Projection,
+    physical: Coords<u32>,
+    strides: Coords<u32>,
+) -> u32 {
+    let dim_count = projection.logical_rank();
+    let mut by_dim = Coords::<u32>::new();
+    #[unroll]
+    for d in 0..dim_count {
+        let dimension = comptime!(projection.dimensions()[d]);
+        let carriers = projection.carriers(dimension);
+        let mut parts = Coords::<u32>::new();
+        #[unroll]
+        for c in 0..carriers.len() {
+            let pa = comptime!(carriers[c]);
+            parts.push(physical.at(pa).times(strides.at(pa)));
+        }
+        let n = parts.len();
+        by_dim.push(parts.sum(comptime!((0..n).collect::<Vec<_>>())));
+    }
+    let n = by_dim.len();
+    by_dim.sum(comptime!((0..n).collect::<Vec<_>>()))
+}
+
 /// `physical` in a stage swizzled as `swizzle` says, its line `XORed` by its row's key.
 #[cube]
 fn swizzled(physical: &Coords<u32>, #[comptime] swizzle: ChunkSwizzle) -> Coords<u32> {
@@ -482,5 +515,84 @@ mod tests {
     #[test]
     fn a_single_axis_scales_by_its_stride() {
         assert_eq!(dotted::harness::<TestRuntime>(vec![5], vec![4]), 20);
+    }
+
+    #[test]
+    fn dotted_grouped_matches_dotted_across_multi_carrier_dimensions() {
+        use crate::layout::projection::axis_map::PhysicalAxisMap;
+        use crate::space::dimension::Dimension;
+
+        let projection = Projection::axes()
+            .axis(PhysicalAxisMap::piece_of(Dimension(0), 0))
+            .axis(PhysicalAxisMap::piece_of(Dimension(1), 0))
+            .axis(PhysicalAxisMap::piece_of(Dimension(0), 1))
+            .axis(PhysicalAxisMap::piece_of(Dimension(1), 1))
+            .build()
+            .positional();
+        let physical = vec![2, 3, 5, 7];
+        let strides = vec![100, 20, 4, 1];
+        assert_eq!(
+            dotted_grouped::harness::<TestRuntime>(projection, physical.clone(), strides.clone()),
+            dotted::harness::<TestRuntime>(physical, strides),
+        );
+    }
+
+    fn layout_with_carriers(scope: &Scope, extents: &[Option<u32>]) -> BufferLayoutExpand {
+        use crate::layout::projection::axis_map::PhysicalAxisMap;
+        use cubecl::prelude::NativeExpand;
+
+        let mut builder = Projection::axes();
+        for piece in 0..extents.len() {
+            builder = builder.axis(PhysicalAxisMap::piece_of(Dimension(0), piece));
+        }
+        let projection = builder.build().positional();
+        let mut physical_shape = Coords::__expand_new(scope);
+        let mut physical_strides = Coords::__expand_new(scope);
+        for &extent in extents {
+            let value: NativeExpand<u32> = match extent {
+                Some(v) => v.into_expand(scope),
+                None => 0u32.into_expand(scope).create_mut_place(scope),
+            };
+            physical_shape.__expand_push_method(scope, value);
+            physical_strides.__expand_push_method(scope, 1u32.into_expand(scope));
+        }
+        BufferLayoutExpand {
+            physical_shape,
+            physical_strides,
+            projection,
+            rows: RowArrangement::InOrder,
+            order: StageOrder::AsSource,
+            paging: ComptimeOptionExpand::None,
+        }
+    }
+
+    #[test]
+    fn stepping_carrier_skips_trailing_unit_extent_carriers() {
+        let scope = crate::test_scope::test_scope();
+        let layout = layout_with_carriers(&scope, &[Some(8), Some(2), Some(1), Some(1)]);
+        assert_eq!(
+            layout.__expand_stepping_carrier_method(&scope, Dimension(0)),
+            1
+        );
+    }
+
+    #[test]
+    fn stepping_carrier_keeps_runtime_extent_carrier() {
+        let scope = crate::test_scope::test_scope();
+        let layout = layout_with_carriers(&scope, &[None, Some(1)]);
+        assert_eq!(
+            layout.__expand_stepping_carrier_method(&scope, Dimension(0)),
+            0
+        );
+    }
+
+    #[test]
+    fn stepping_carrier_falls_back_to_innermost_when_every_carrier_is_unit() {
+        let scope = crate::test_scope::test_scope();
+        let layout = layout_with_carriers(&scope, &[Some(1), Some(1)]);
+        assert_eq!(
+            layout.__expand_stepping_carrier_method(&scope, Dimension(0)),
+            1
+        );
     }
 }

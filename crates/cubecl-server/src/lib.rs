@@ -38,11 +38,17 @@
 //! `memory_management::drop_queue::PendingDropQueue` until the device is done
 //! with it.
 //!
+//! # Deferred compilation
+//!
+//! [`deferral::DeferredServer`] wraps an eager [`deferral::DeferredRunner`] so work launches
+//! waiting for unloaded kernels compile together in one parallel batch across streams while reads
+//! and syncs park behind them.
+//!
 //! # Host memory
 //!
 //! A runtime imports host memory through its [`storage::HostMemoryApi`], the driver's pinning
 //! calls: a [`storage::HostImports`] in each stream's storage imports a
-//! [`storage::HostRange`] for its device, and the runtime's [`storage::HostPins`] pins each
+//! [`storage::HostImport`] for its device, and the runtime's [`storage::HostPins`] pins each
 //! memory once for all of them.
 
 #[cfg(feature = "std")]
@@ -90,10 +96,15 @@ pub mod device_events;
 /// Compiler trait, and the compilation caches in front of one.
 pub mod compiler;
 
+/// Cross-stream deferred batch JIT compilation for compute servers.
+pub mod deferral;
+
 pub mod prune;
 
 /// Simple system profiling using timestamps.
 pub mod timestamp_profiler;
+
+mod profile_windows;
 
 /// Validation utils for shared properties
 pub mod validation;

@@ -38,7 +38,6 @@ std = [
 bitflags = { workspace = true }
 cubecl-common = { workspace = true }
 cubecl-core = { workspace = true }
-cubecl-environment = { workspace = true }
 cubecl-ir = { workspace = true, features = [
     "spirv",
 ] }

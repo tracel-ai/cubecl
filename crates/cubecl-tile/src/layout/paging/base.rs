@@ -2,6 +2,7 @@
 //! through one owes.
 
 use crate::layout::projection::base::Projection;
+use crate::layout::projection::witness::Witness;
 use crate::operand::decline::Decline;
 use crate::space::dimension::Dimension;
 
@@ -66,13 +67,8 @@ impl Paging {
     /// by coordinate.
     pub fn axes(&self, projection: &Projection) -> Result<(usize, usize), Decline> {
         let axis = |dimension: Dimension| {
-            (0..projection.physical_rank())
-                .find(|&pa| {
-                    projection
-                        .physical_axis(pa)
-                        .as_stated()
-                        .is_identity(dimension)
-                })
+            Witness::new(projection, dimension)
+                .map(|witness| witness.axis())
                 .ok_or(Decline::PagingOfAnUnlabelledDimension(dimension))
         };
         let (sequence, position) = (axis(self.sequence)?, axis(self.position)?);
@@ -83,8 +79,8 @@ impl Paging {
     }
 
     /// What an operand read through a table owes, checked once for the build and the kernel both:
-    /// a direct, untiled mapping over a pool of pages, its lines never
-    /// along the pages. A line is whole within a page because the binding serves it whole within
+    /// each paged dimension alone on an axis of its own, no storage tiles, and its lines never
+    /// along the pages. The other dimensions may be split or gathered. A line is whole within a page because the binding serves it whole within
     /// the axis a page spans. A packed pool is paged like a plain one: its words lie along the
     /// innermost axis, as its lines do.
     ///
@@ -96,7 +92,7 @@ impl Paging {
         projection: &Projection,
         stored_tiles: &[(Dimension, usize)],
     ) -> Result<(), Decline> {
-        if !projection.is_direct() || projection.is_tiled() || !stored_tiles.is_empty() {
+        if !stored_tiles.is_empty() {
             return Err(Decline::PagingOfAStatedLayout);
         }
         let (sequence, _) = self.axes(projection)?;
@@ -113,6 +109,7 @@ impl Paging {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
 
     const S: Dimension = Dimension(0);
     const P: Dimension = Dimension(1);
@@ -126,6 +123,22 @@ mod tests {
     #[test]
     fn a_pool_pages_its_sequence_axis() {
         let paging = pool(&[4, 16, 8], &[]).unwrap();
+        assert_eq!(paging.page_position_count, 16);
+    }
+
+    /// Positions split into blocks leave the paged axes as they are.
+    #[test]
+    fn a_pool_splitting_an_unpaged_dim_pages_its_sequence_axis() {
+        const B: Dimension = Dimension(3);
+        let split = Projection::new(
+            &[S, P, B, C],
+            &[
+                PhysicalAxisMap::of(S),
+                PhysicalAxisMap::of(P),
+                PhysicalAxisMap::split(&[(B, 4), (C, 8)]),
+            ],
+        );
+        let paging = Paging::of_pool(S, P, &[4, 16, 32], &split, &[]).unwrap();
         assert_eq!(paging.page_position_count, 16);
     }
 

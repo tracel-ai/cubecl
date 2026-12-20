@@ -1,7 +1,7 @@
 use crate::{
     compiler::{CudaBackend, CudaCompilationOptions},
     compute::{
-        CudaServer,
+        CudaComputeServer, CudaServer,
         communication::Nccl,
         context::{CudaContext, RetainedContext},
     },
@@ -21,24 +21,16 @@ use cubecl_core::{
         ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
         MemoryDeviceProperties, MmaLanes, MmaProperties, OpaqueType, PciVendor, PhysicalDevice,
         TargetProperties, Type, VectorSize,
-        features::{AtomicUsage, CmmaAccumulatorCast, ComplexUsage, Plane, Tma, TypeUsage},
-        nvidia::SmArch,
+        features::{
+            AtomicUsage, CmmaAccumulatorCast, ComplexUsage, Features, Plane, Tma, TypeUsage, Types,
+        },
+        nvidia::{CudaToolkitVersion, SmArch},
     },
     server::ServerUtilities,
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
 };
-use cubecl_cpp::{
-    cuda::{
-        self,
-        arch::{CudaArchitecture, CudaToolkitVersion},
-        mma::CudaCmmaCompiler,
-    },
-    register_supported_types,
-    shared::{
-        CompilationOptions, CppSupportedFeatures, register_mma_features,
-        register_scaled_mma_features, register_wmma_features,
-    },
-};
+#[cfg(feature = "cpp")]
+use cubecl_cpp::shared::{CompilationOptions, CppSupportedFeatures};
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_llvm::shared::lowered_features::{GpuTarget, restrict_features};
 use cubecl_monitoring::{
@@ -70,7 +62,7 @@ pub struct RuntimeOptions {
 #[derive(Debug, Clone)]
 pub struct CudaRuntime;
 
-impl DeviceService for CudaServer {
+impl DeviceService for CudaComputeServer {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
         let options = RuntimeOptions::default();
         let device = CudaDevice::from_id(device_id);
@@ -99,9 +91,9 @@ impl DeviceService for CudaServer {
         // SAFETY: `cuDriverGetVersion` writes the version into `version`, which outlives the call.
         let driver_version = unsafe {
             let mut version = 0;
-            cuDriverGetVersion(&mut version)
-                .result()
-                .expect("the PTX version is chosen from the driver's");
+            cuDriverGetVersion(&mut version).result().expect(
+                "the driver should report its version, which the PTX version is chosen from",
+            );
             version
         };
 
@@ -112,15 +104,15 @@ impl DeviceService for CudaServer {
 
         let probe = DeviceProbe::of(device_ptr);
 
-        // Ask the wmma compiler for its supported combinations
-        let arch = CudaArchitecture {
-            version: arch_version,
-            tensor_cores: CudaArchitecture::has_tensor_cores(arch_version, &probe.name),
-        };
-        let supported_cmma_combinations = CudaCmmaCompiler::Cpp.supported_cmma_combinations(&arch);
-        let supported_mma_combinations = cuda::supported_mma_combinations(&arch);
+        // Determine supported tensor-core combinations for this architecture.
+        let arch = SmArch::new(
+            arch_version,
+            SmArch::has_tensor_cores(arch_version, &probe.name),
+        );
+        let supported_cmma_combinations = arch.supported_cmma_combinations();
+        let supported_mma_combinations = arch.supported_mma_combinations();
         let supported_scaled_mma_combinations =
-            cuda::supported_scaled_mma_combinations(&arch, CudaToolkitVersion(CUDA_VERSION));
+            arch.supported_scaled_mma_combinations(CudaToolkitVersion(CUDA_VERSION));
 
         let retained = Arc::new(
             RetainedContext::retain(device_ptr)
@@ -137,7 +129,7 @@ impl DeviceService for CudaServer {
             let status = cuDeviceTotalMem_v2(bytes.as_mut_ptr(), device_ptr);
             status
                 .result()
-                .expect("the memory pools are sized against the device's capacity");
+                .expect("the device should report its total memory, which sizes the pools");
             bytes.assume_init() as u64
         };
         // Pages are a quarter of the device by policy; `cuMemAlloc` itself
@@ -146,9 +138,9 @@ impl DeviceService for CudaServer {
             .with_max_memory(max_memory)
             .with_max_allocation_size(max_memory);
 
+        #[cfg(feature = "cpp")]
         let mut comp_opts = CompilationOptions {
             supports_features: CppSupportedFeatures {
-                info_by_value: true,
                 fast_math: true,
                 dp4a: arch_version >= 61,
                 ..Default::default()
@@ -193,7 +185,10 @@ impl DeviceService for CudaServer {
                     .and_then(|bytes| usize::try_from(bytes).ok())
                     .filter(|&bytes| bytes > 0);
 
-            comp_opts.warp_size = warp_size as usize;
+            #[cfg(feature = "cpp")]
+            {
+                comp_opts.warp_size = warp_size as usize;
+            }
 
             HardwareProperties {
                 load_width: 128,
@@ -227,7 +222,10 @@ impl DeviceService for CudaServer {
         let fingerprint = format!("ptx_sm{arch_version}");
 
         let mut device_props = DeviceProperties::new(
-            Default::default(),
+            Features {
+                types: Types::gpu_baseline(),
+                ..Default::default()
+            },
             mem_properties.clone(),
             hardware_props,
             TimingMethod::Device,
@@ -237,7 +235,6 @@ impl DeviceService for CudaServer {
                 physical: Some(probe.physical),
             },
         );
-        register_supported_types(&mut device_props);
         // SAFETY: as above, read-only queries of a valid device.
         device_props.features.host_memory_import = unsafe {
             use cudarc::driver::{result::device::get_attribute, sys::CUdevice_attribute::*};
@@ -287,7 +284,10 @@ impl DeviceService for CudaServer {
             );
             device_props.register_opaque_type(OpaqueType::Barrier);
             device_props.features.plane.insert(Plane::Sync);
-            comp_opts.supports_features.grid_constants = true;
+            #[cfg(feature = "cpp")]
+            {
+                comp_opts.supports_features.grid_constants = true;
+            }
         }
 
         device_props.features.matmul.cmma_accumulator_cast = cmma_accumulator_cast(arch_version);
@@ -307,7 +307,10 @@ impl DeviceService for CudaServer {
                 .matmul
                 .ldmatrix_forms
                 .insert(LdMatrixForm::M8N8B16);
-            comp_opts.supports_features.fast_tanh = CUDA_VERSION >= 12080;
+            #[cfg(feature = "cpp")]
+            {
+                comp_opts.supports_features.fast_tanh = CUDA_VERSION >= 12080;
+            }
         }
 
         if arch_version >= 80 {
@@ -320,8 +323,11 @@ impl DeviceService for CudaServer {
             device_props.features.tma.insert(Tma::Base);
             device_props.register_opaque_type(OpaqueType::TensorMap);
             device_props.features.cube_cluster = true;
-            comp_opts.supports_features.clusters = true;
-            comp_opts.supports_features.elect_sync = true;
+            #[cfg(feature = "cpp")]
+            {
+                comp_opts.supports_features.clusters = true;
+                comp_opts.supports_features.elect_sync = true;
+            }
             device_props
                 .features
                 .matmul
@@ -406,7 +412,10 @@ impl DeviceService for CudaServer {
         // major version. Try to keep this up to date with new arch major revisions if they also
         // implement it.
         if arch_major == 10 || arch_major == 11 || arch_major == 12 {
-            comp_opts.supports_features.byte_pair_conversion = true;
+            #[cfg(feature = "cpp")]
+            {
+                comp_opts.supports_features.byte_pair_conversion = true;
+            }
             device_props
                 .register_type_usage(ElemType::Float(FloatKind::E2M1), TypeUsage::Conversion);
             device_props.register_type_usage(
@@ -446,33 +455,48 @@ impl DeviceService for CudaServer {
             .plane
             .insert(Plane::NonUniformControlFlow);
 
-        register_wmma_features(supported_cmma_combinations, &mut device_props);
-        register_mma_features(supported_mma_combinations, &mut device_props);
-        register_scaled_mma_features(supported_scaled_mma_combinations, &mut device_props);
+        device_props
+            .features
+            .matmul
+            .cmma
+            .extend(supported_cmma_combinations);
+        device_props
+            .features
+            .matmul
+            .mma
+            .extend(supported_mma_combinations);
+        device_props
+            .features
+            .matmul
+            .scaled_mma
+            .extend(supported_scaled_mma_combinations);
 
         // Which backend compiles here decides what may be advertised: the two are not at the
         // same point, and a feature the selected one cannot honour is a kernel that fails to
         // compile rather than a slower one.
         let backend = CudaBackend::default();
         if backend == CudaBackend::Llvm {
-            let sm_arch = SmArch::new(arch_version, arch.tensor_cores);
-            restrict_features(&mut device_props, GpuTarget::Nvptx { arch: sm_arch });
+            restrict_features(&mut device_props, GpuTarget::Nvptx { arch });
         }
 
         let comp_opts = CudaCompilationOptions {
+            #[cfg(feature = "cpp")]
             cpp: comp_opts,
-            arch: Some(SmArch::new(arch_version, arch.tensor_cores)),
+            info_by_value: true,
+            arch: Some(arch),
             ptx_version: PtxVersion::for_driver(driver_version),
+            opt_level: CubeClRuntimeConfig::get().compilation.opt_level,
+            keep_ir: false,
         };
         // The context is current (set above), so the stream lands on it.
         let comm_stream = crate::compute::stream::create_cuda_stream(
             CubeClRuntimeConfig::get().streaming.priority,
         )
-        .expect("Can create the communication stream.");
+        .expect("the communication stream should be created");
         let transfer_stream = crate::compute::stream::create_cuda_stream(
             CubeClRuntimeConfig::get().streaming.priority,
         )
-        .expect("Can create the transfer stream.");
+        .expect("the transfer stream should be created");
         let cuda_ctx = CudaContext::new(
             comp_opts,
             device_props.clone(),
@@ -485,7 +509,7 @@ impl DeviceService for CudaServer {
         let logger = Arc::new(ServerLogger::default());
         let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
         let (mut utilities, captures) = ServerUtilities::init(
-            cubecl_common::device::ServiceId::of::<Self>(device_id),
+            cubecl_common::device::ServiceId::of::<CudaServer>(device_id),
             "cuda",
             device_props,
             CudaRuntime::target_properties(),
@@ -498,7 +522,7 @@ impl DeviceService for CudaServer {
             })
         });
 
-        CudaServer::new(
+        CudaComputeServer::new(
             cuda_ctx,
             mem_properties,
             options.memory_config,
@@ -525,11 +549,11 @@ fn cmma_accumulator_cast(arch_version: u32) -> CmmaAccumulatorCast {
     }
 }
 
-fn tensor_cores_per_sm(arch: &CudaArchitecture) -> Option<u32> {
-    if !arch.tensor_cores {
+fn tensor_cores_per_sm(arch: &SmArch) -> Option<u32> {
+    if !arch.tensor_cores() {
         return None;
     }
-    match arch.version {
+    match arch.version() {
         70 | 75 => Some(8),  // Volta, Turing
         80..=130 => Some(4), // Ampere, Ada, Hopper, Blackwell (B200 sm_100, B300 sm_103, RTX 50 sm_120)
         _ => None,           // Unknown or unsupported architecture

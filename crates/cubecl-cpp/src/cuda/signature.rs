@@ -12,11 +12,11 @@ use pliron::{
         types::FunctionType,
     },
     context::Context,
-    dict_key,
     r#type::Typed,
     value::Value,
 };
 
+use crate::shared::signature::ATTR_GRID_CONSTANT;
 use crate::{
     cuda::cuda_op,
     shared::{
@@ -28,8 +28,6 @@ use crate::{
         type_definitions,
     },
 };
-
-dict_key!(ATTR_GRID_CONSTANT, "grid_constant");
 
 cuda_op!(ModuleOp, |op, ctx| {
     let mut out = contraction_pragma(ctx).to_string();

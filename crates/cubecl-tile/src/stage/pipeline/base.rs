@@ -7,7 +7,7 @@ use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
 use super::payload::base::{Payload, PayloadExpand, StageRequest, StageSpec};
-use super::payload::pair::OperandPair;
+use super::payload::pair::{OperandPair, share_page_table};
 use super::plan::StagePlan;
 use crate::layout::row_arrangement::stage_order::StageOrder;
 use crate::operand::copy_engine::CopyEngine;
@@ -1054,22 +1054,34 @@ impl Stages<OperandPair> {
         let staged = self.slots.index(slot);
         let operands = comptime!(staged.data().staged);
         let (lhs_staged, rhs_staged) = comptime!((operands.lhs(), operands.rhs()));
-        register_fetch_staged(
-            lhs_staged,
-            &staged.data().lhs,
-            &sources.lhs,
-            region,
-            lhs,
-            lhs_scales,
-        );
-        register_fetch_staged(
-            rhs_staged,
-            &staged.data().rhs,
-            &sources.rhs,
-            region,
-            rhs,
-            rhs_scales,
-        );
+        let shared = share_page_table(&sources.lhs, &sources.rhs);
+        if comptime!(lhs_staged && rhs_staged && shared) {
+            register_fetch_shared_pair(
+                &staged.data().lhs,
+                &staged.data().rhs,
+                &sources.lhs,
+                &sources.rhs,
+                region,
+                lhs,
+                rhs,
+                lhs_scales,
+                rhs_scales,
+            );
+        } else {
+            register_fetch_separate_pair(
+                lhs_staged,
+                rhs_staged,
+                &staged.data().lhs,
+                &staged.data().rhs,
+                &sources.lhs,
+                &sources.rhs,
+                region,
+                lhs,
+                rhs,
+                lhs_scales,
+                rhs_scales,
+            );
+        }
     }
 
     /// Write what [`fetch`](Stages::fetch) read of `sources` at `region` into slot `slot`; the
@@ -1227,6 +1239,50 @@ impl<T: CubeType> StagesExpand<T> {
     pub(crate) fn sources(&self) -> &<T as CubeType>::ExpandType {
         &self.sources
     }
+}
+
+/// Fetch both operands of a pair sharing one global page table into register buffers, reusing
+/// `lhs`'s pinned entry on `rhs`.
+#[cube]
+fn register_fetch_shared_pair<Lhs: Numeric, Rhs: Numeric>(
+    dst_lhs: &Tile,
+    dst_rhs: &Tile,
+    src_lhs: &Tile,
+    src_rhs: &Tile,
+    region: &Region,
+    lhs: &mut Array<Vector<Lhs, FL>>,
+    rhs: &mut Array<Vector<Rhs, FR>>,
+    lhs_scales: &mut Array<u32>,
+    rhs_scales: &mut Array<u32>,
+) {
+    let lhs_cut = src_lhs.at(region);
+    let entry = lhs_cut.pinned_page_entry();
+    register_fetch_from(dst_lhs, &lhs_cut, lhs, lhs_scales);
+    register_fetch_from(
+        dst_rhs,
+        &src_rhs.with_page_entry(&entry).at(region),
+        rhs,
+        rhs_scales,
+    );
+}
+
+/// Fetch each staged operand of a pair into its register buffers independently.
+#[cube]
+fn register_fetch_separate_pair<Lhs: Numeric, Rhs: Numeric>(
+    #[comptime] lhs_staged: bool,
+    #[comptime] rhs_staged: bool,
+    dst_lhs: &Tile,
+    dst_rhs: &Tile,
+    src_lhs: &Tile,
+    src_rhs: &Tile,
+    region: &Region,
+    lhs: &mut Array<Vector<Lhs, FL>>,
+    rhs: &mut Array<Vector<Rhs, FR>>,
+    lhs_scales: &mut Array<u32>,
+    rhs_scales: &mut Array<u32>,
+) {
+    register_fetch_staged(lhs_staged, dst_lhs, src_lhs, region, lhs, lhs_scales);
+    register_fetch_staged(rhs_staged, dst_rhs, src_rhs, region, rhs, rhs_scales);
 }
 
 #[cfg(test)]

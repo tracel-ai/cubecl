@@ -170,7 +170,7 @@ impl<T: CubePrimitive> ViewOperationsMutExpand<T, Coords1d> for SliceExpand<T> {
     ) {
         let len = <Self as ListExpand<T>>::__expand_len_method(self, scope);
         let in_bounds = pos.__expand_lt_method(scope, &len);
-        if_expand(scope, in_bounds, |scope| {
+        if_expand(scope, in_bounds, false, |scope| {
             self.__expand_as_mut_unchecked_method(scope)
                 .__expand_index_mut_method(scope, pos)
                 .__expand_assign_method(scope, value)

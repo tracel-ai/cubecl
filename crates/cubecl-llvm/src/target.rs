@@ -3,8 +3,10 @@
 use crate::prelude::{Context, ContextExt, SyncScopeAttr};
 use cubecl_core::ir::dialect::synchronization::SyncScope;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "cpu", derive(Default))]
 pub enum LlvmTarget {
+    #[cfg(feature = "cpu")]
     #[default]
     Cpu,
     #[cfg(feature = "amdgpu")]
@@ -16,7 +18,14 @@ pub enum LlvmTarget {
 impl LlvmTarget {
     /// Whether the target provides a hardware launch grid.
     pub fn is_gpu(self) -> bool {
-        !matches!(self, LlvmTarget::Cpu)
+        match self {
+            #[cfg(feature = "cpu")]
+            LlvmTarget::Cpu => false,
+            #[cfg(feature = "amdgpu")]
+            LlvmTarget::AmdGpu => true,
+            #[cfg(feature = "nvptx")]
+            LlvmTarget::Nvptx => true,
+        }
     }
 
     /// LLVM's syncscope for `scope` on this target. A scope the target has no name for takes the
@@ -24,7 +33,9 @@ impl LlvmTarget {
     pub fn sync_scope(self, scope: SyncScope) -> SyncScopeAttr {
         match (self, scope) {
             (_, SyncScope::Unit) => SyncScopeAttr::SingleThread,
-            (_, SyncScope::System) | (LlvmTarget::Cpu, _) => SyncScopeAttr::System,
+            (_, SyncScope::System) => SyncScopeAttr::System,
+            #[cfg(feature = "cpu")]
+            (LlvmTarget::Cpu, _) => SyncScopeAttr::System,
             #[cfg(feature = "amdgpu")]
             (LlvmTarget::AmdGpu, SyncScope::Plane) => SyncScopeAttr::NamedScope("wavefront".into()),
             #[cfg(feature = "amdgpu")]
@@ -44,6 +55,7 @@ impl LlvmTarget {
 impl CtxTarget for Context {}
 
 /// Minimum CPU buffer alignment, including view offsets.
+#[cfg(feature = "cpu")]
 pub(crate) struct CpuBufferAlignment(pub u32);
 
 pub trait CtxTarget: ContextExt {

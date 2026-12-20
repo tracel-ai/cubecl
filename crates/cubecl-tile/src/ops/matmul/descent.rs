@@ -6,7 +6,8 @@ use cubecl::prelude::*;
 
 use super::base::plane_tile_mma;
 use super::leaf::{Side, deep_load, memory};
-use crate::ops::matmul::instruction::Instruction;
+use crate::ops::matmul::instruction::{FragmentSource, Instruction};
+use crate::ops::matmul::mma_io::LoadMethod;
 use crate::space::base::Space;
 use crate::space::partition::level::Level;
 use crate::space::region::Region;
@@ -15,9 +16,12 @@ use crate::tile::base::Tile;
 use crate::tile::kind::base::TileKind;
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::plane::base::PlanePartition;
+use crate::tile::kind::plane::mma::base::DeepLoad;
 use crate::tile::kind::plane::mma::lane_runs::LaneMap;
 use crate::tile::navigation::witnessed_space;
 use crate::tile::placement::Placement;
+use cubecl::cmma::MatrixIdent;
+use cubecl::ir::TargetProperties;
 
 /// Where `acc += lhs · rhs` runs, from the accumulator it is called on and the level below it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -138,23 +142,54 @@ fn walks_contraction(level: &Level, acc: &Placement, operands: &Space) -> bool {
         .any(|dimension| operands.contains(dimension) && !acc.space.contains(dimension))
 }
 
+/// Whether one fragment of `fragment` takes factors of `element` deeper than its instruction on
+/// `target` when sourced from `lhs_source` and `rhs_source`.
+///
+/// A factor already held as accumulators (`FragmentSource::Fragments`) rereads one instruction
+/// deep (`MmaDrainer::reread_as_a`), never in lane runs, so a single manual-mma fragment steps
+/// `K` instead of loading deep.
+fn fragment_loads_deep_for(
+    target: &TargetProperties,
+    fragment: Instruction,
+    element: ElemType,
+    lhs_source: FragmentSource,
+    rhs_source: FragmentSource,
+) -> bool {
+    let held_fragments = matches!(lhs_source, FragmentSource::Fragments { .. })
+        || matches!(rhs_source, FragmentSource::Fragments { .. });
+    match fragment {
+        Instruction::Cmma => false,
+        Instruction::Mma { .. } => {
+            !held_fragments && LaneMap::try_from(target).is_ok() && element.size_bits() == 16
+        }
+        Instruction::Registers { .. } | Instruction::Wgmma => true,
+    }
+}
+
 /// Whether one fragment of `fragment` takes factors of `element` deeper than its instruction
 /// itself, as the device compiled for lays it out: a register block and the plane group MMA
-/// always, the crate's transport in lane runs, for 16-bit factors on a target whose instruction
-/// lane runs read, and the fragment API never.
+/// always, the crate's transport in lane runs for 16-bit memory factors on a target whose
+/// instruction lane runs read, and the fragment API or a factor already held in fragments never.
 #[cube]
 fn fragment_loads_deep(
     #[comptime] fragment: Instruction,
     #[comptime] element: ElemType,
+    #[comptime] lhs_source: FragmentSource,
+    #[comptime] rhs_source: FragmentSource,
 ) -> comptime_type!(bool) {
     let target = comptime::target_properties().comptime();
-    comptime!(match fragment {
-        Instruction::Cmma => false,
-        Instruction::Mma { .. } => {
-            LaneMap::try_from(&target).is_ok() && element.size_bits() == 16
-        }
-        Instruction::Registers { .. } | Instruction::Wgmma => true,
-    })
+    comptime!(fragment_loads_deep_for(
+        &target, fragment, element, lhs_source, rhs_source
+    ))
+}
+
+/// The `(m_tiles, n_tiles)` grid shape of an accumulator tile, `(1, 1)` when not a partition.
+#[cube]
+fn acc_grid_tiles(acc: &Tile) -> comptime_type!((usize, usize)) {
+    match &acc.kind() {
+        TileKind::PlanePartition(p) => comptime!(p.tiles()),
+        _ => comptime!((1, 1)),
+    }
 }
 
 /// Whether the level below `acc` steps only dimensions the sum does not hold: the contraction.
@@ -195,7 +230,7 @@ impl Descent {
         let rhs_source = rhs.fragment_source();
         let raw = lhs.element();
         let element = comptime!(lhs_source.element(rhs_source).unwrap_or(raw));
-        let loads_deep = fragment_loads_deep(fragment, element);
+        let loads_deep = fragment_loads_deep(fragment, element, lhs_source, rhs_source);
         comptime!(Descent::of(
             grid,
             fragment,
@@ -265,21 +300,54 @@ impl Descent {
         }
     }
 
-    /// [`Descent::Cells`]: each operand's fragments loaded once, then every cell of the grid.
+    /// Loads `operand`'s fragments once into registers when `preload` holds, or returns `operand`
+    /// unchanged so each cell streams its own fragment.
+    fn maybe_load_operand<T: Numeric>(
+        operand: &Tile,
+        acc: &Tile,
+        #[comptime] instruction: Instruction,
+        #[comptime] load: DeepLoad,
+        #[comptime] preload: bool,
+    ) -> Tile {
+        if preload {
+            PlanePartition::operand::<T>(operand, acc, instruction, load)
+        } else {
+            operand.clone()
+        }
+    }
+
+    /// [`Descent::Cells`]: each operand's fragments loaded once where more than one cell reuses
+    /// them, then every cell of the grid. On manual-mma grids with a single fragment row (`m == 1`)
+    /// or column (`n == 1`), streaming the non-reused side per cell avoids holding up to `n` or `m`
+    /// single-use fragments live simultaneously (e.g., 32 value tiles in `O += P · V` attention or
+    /// 16 key tiles in recurrent chunk scan) while keeping `ldmatrix` paired loads intact.
     fn cells<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
         acc: &Tile,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] instruction: Instruction,
     ) {
+        let (m_tiles, n_tiles) = acc_grid_tiles(acc);
+        let manual_mma = comptime!(matches!(instruction, Instruction::Mma { .. }));
+        let loads_b_pairs = comptime!(matches!(
+            instruction,
+            Instruction::Mma { io, .. } if io.load_method(MatrixIdent::B) == LoadMethod::LoadMatrix
+        ));
         let load = deep_load(lhs, rhs);
         let keys = lhs.rhs_keys();
-        let lhs = PlanePartition::operand::<Lhs>(lhs, acc, instruction, load);
-        let rhs = PlanePartition::operand::<Rhs>(
+        let lhs = Self::maybe_load_operand::<Lhs>(
+            lhs,
+            acc,
+            instruction,
+            load,
+            comptime!(!manual_mma || n_tiles > 1),
+        );
+        let rhs = Self::maybe_load_operand::<Rhs>(
             rhs,
             acc,
             comptime!(instruction.reading_keys(keys)),
             load,
+            comptime!(!manual_mma || m_tiles > 1 || loads_b_pairs),
         );
         for cell in acc.walk().unrolled() {
             let mut acc_cell = acc.at(&cell);
@@ -370,6 +438,7 @@ mod tests {
     use crate::ops::matmul::mma_io::MmaIo;
     use crate::space::dimension::Dimension;
     use crate::space::partition::levels::Levels;
+    use cubecl::ir::FloatKind;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -461,6 +530,48 @@ mod tests {
         assert_eq!(
             descent(Some(Instruction::Cmma), below),
             Descent::Steps(Instruction::Cmma)
+        );
+    }
+
+    fn rdna3_target() -> TargetProperties {
+        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+        TargetProperties {
+            mma: AmdMatrixCore::Wmma(AmdWmma::Rdna3).mma_properties(),
+        }
+    }
+
+    /// A 16-bit memory contraction on a lane-map target loads deep in one manual-mma fragment.
+    #[test]
+    fn one_manual_mma_fragment_from_memory_loads_deep_on_lane_map_target() {
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let mem = FragmentSource::Values(bf16);
+        assert!(fragment_loads_deep_for(
+            &rdna3_target(),
+            mma(),
+            bf16,
+            mem,
+            mem
+        ));
+    }
+
+    /// Accumulators reread as the `A` operand are one instruction deep, so a single manual-mma
+    /// fragment over a `K`-walking level must step `K` rather than loading deep in lane runs.
+    #[test]
+    fn one_manual_mma_fragment_rereading_accumulators_steps_contraction() {
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        let held = FragmentSource::Fragments {
+            instruction: mma(),
+            cell: [16, 16],
+        };
+        let mem = FragmentSource::Values(bf16);
+        let loads_deep = fragment_loads_deep_for(&rdna3_target(), mma(), bf16, held, mem);
+        assert!(!loads_deep);
+        let below = Levels::leaf(&[(M, 16), (N, 16), (K, 16)])
+            .walk(&[(K, 4)])
+            .level();
+        assert_eq!(
+            descent_of(None, mma(), loads_deep, below),
+            Descent::Steps(mma())
         );
     }
 }

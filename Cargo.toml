@@ -202,7 +202,7 @@ nvml-wrapper = "0.13"
 windows-sys = "0.61"
 
 # Optimizer
-hi_sparse_bitset = "0.9"
+hi_sparse_bitset = "0.10"
 
 # Crates.io
 pliron = { version = "0.20.0", default-features = false }
@@ -222,8 +222,8 @@ llvm-sys = { version = "231", features = [
     "no-llvm-linking",
     "disable-alltargets-init",
 ] }
-tracel-llvm-bundler = "23.1.0-4"
-# tracel-llvm-bundler = { git = "https://github.com/tracel-ai/tracel-llvm.git", rev = "4769fd52f2205435134d6a3c606f94aad6876155" }
+# tracel-llvm-bundler = "23.1.0-4"
+tracel-llvm-bundler = { git = "https://github.com/tracel-ai/tracel-llvm.git", rev = "6071e49d1582f9eb1d05d3c56dfcd41d419639b0" }
 # tracel-llvm-bundler = { path = "../tracel-llvm/crates/tracel-llvm-bundler" }
 
 cudarc = { version = "0.19.6", features = [
@@ -264,8 +264,11 @@ cc = "1.2"
 cfg_aliases = "0.2.2"
 
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.build-override]
-opt-level = 3
+opt-level = 1
 
 # The kernel compilers run on every cold launch, tests included, and unoptimized they dominate a
 # test suite's time.

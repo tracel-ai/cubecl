@@ -334,7 +334,7 @@ const_eval!(FSubOp, {
     FloatAttr(f16, bf16, f32, f64): |lhs, rhs| lhs - rhs,
 });
 simplify!(FSubOp, {
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Float(val) if val.to_bits() == 0 => Some(self.lhs(ctx)),
         _ => None?,
     }
@@ -373,13 +373,13 @@ const_eval!(IMulOp, {
     }
 });
 simplify!(IMulOp, {
-    |lhs, _| match lhs?.as_const_val(ctx) {
+    |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Int(1) | ConstantValue::UInt(1) => {
             Some(self.rhs(ctx))
         }
         _ => None?,
     },
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Int(1) | ConstantValue::UInt(1) => {
             Some(self.lhs(ctx))
         }
@@ -437,7 +437,7 @@ const_eval!(SDivOp, {
     }
 });
 simplify!(SDivOp, {
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Int(1) => Some(self.lhs(ctx)),
         _ => None?,
     }
@@ -488,7 +488,7 @@ const_eval!(UDivOp, {
     }
 });
 simplify!(UDivOp, {
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::UInt(1) => Some(self.lhs(ctx)),
         _ => None?,
     }
@@ -609,12 +609,12 @@ pub struct SRemOp {
 const_eval!(SRemOp, {
     [IntegerAttr(i8, i16, i32, i64)]: |lhs, rhs| lhs % rhs,
     // 0 % x -> 0
-    custom: |lhs, _| match lhs?.as_const_val(ctx) {
+    custom: |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Int(0) => Some(int_attr(ctx, lhs?.get_type(ctx), 0)),
         _ => None
     },
     // x % 1 -> 0; x % -1 -> 0, so no `MIN % -1` is left to run
-    custom: |_, rhs| match rhs?.as_const_val(ctx) {
+    custom: |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Int(1 | -1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
         _ => None
     }
@@ -650,12 +650,12 @@ pub struct URemOp {
 const_eval!(URemOp, {
     [IndexAttr, IntegerAttr(u8, u16, u32, u64)]: |lhs, rhs| lhs % rhs,
     // 0 % x -> 0
-    custom: |lhs, _| match lhs?.as_const_val(ctx) {
+    custom: |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::UInt(0) => Some(int_attr(ctx, lhs?.get_type(ctx), 0)),
         _ => None
     },
     // x % 1 -> 0
-    custom: |_, rhs| match rhs?.as_const_val(ctx) {
+    custom: |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::UInt(1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
         _ => None
     }
@@ -699,12 +699,12 @@ pub struct SModFloorOp {
 const_eval!(SModFloorOp, {
     IntegerAttr(i8, i16, i32, i64): |lhs, rhs| lhs.mod_floor(&rhs),
     // 0 % x -> 0
-    custom: |lhs, _| match lhs?.as_const_val(ctx) {
+    custom: |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Int(0) => Some(int_attr(ctx, lhs?.get_type(ctx), 0)),
         _ => None?
     },
     // x % 1 -> 0; x % -1 -> 0, so no `MIN mod_floor -1` is left to run
-    custom: |_, rhs| match rhs?.as_const_val(ctx) {
+    custom: |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Int(1 | -1) => Some(int_attr(ctx, rhs?.get_type(ctx), 0)),
         _ => None?
     }
@@ -727,7 +727,11 @@ impl ConditionallySpeculatable for SModFloorOp {
 pure_binop!("math.f_mod_floor", FModFloorOp);
 const_eval!(FModFloorOp, {
     // As for `FRemOp`: a zero dividend does not decide the result.
-    FloatAttr(f16, bf16, f32, f64): |lhs, rhs| lhs - (lhs / rhs).floor() * rhs,
+    FloatAttr(f32): |lhs, rhs| {
+        let r = lhs % rhs;
+        if r != 0.0 && (r < 0.0) != (rhs < 0.0) { r + rhs } else { r }
+    },
+    FloatAttr(f16, bf16, f64): |lhs, rhs| lhs - (lhs / rhs).floor() * rhs,
 });
 
 pure_binop!("math.s_mul_hi", SMulHiOp);
@@ -738,7 +742,7 @@ const_eval!(SMulHiOp, {
     // 0 * x -> 0; x * 0 -> 0
     // No rule for a factor of one: the high half of `x * 1` is the sign of `x` (0 or -1), a
     // shift of `x` and no operand of this op.
-    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx) {
+    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx)? {
         ConstantValue::Int(0) => Some(int_attr(ctx, self.result_type(ctx), 0)),
         _ => None?
     }
@@ -751,12 +755,12 @@ const_eval!(UMulHiOp, {
     IntegerAttr(u64): |lhs, rhs| ((lhs as u128 * rhs as u128) >> 64) as u64,
     IntegerAttr(u32): |lhs, rhs| ((lhs as u64 * rhs as u64) >> 32) as u32,
     // 0 * x -> 0; x * 0 -> 0
-    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx) {
+    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx)? {
         ConstantValue::UInt(0) => Some(int_attr(ctx, self.result_type(ctx), 0)),
         _ => None?
     },
     // 1 * x -> 0; x * 1 -> 0: the product fits in the low half
-    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx) {
+    custom: |lhs, rhs| match lhs.or(rhs)?.as_const_val(ctx)? {
         ConstantValue::UInt(1) => Some(int_attr(ctx, self.result_type(ctx), 0)),
         _ => None?
     }
@@ -850,8 +854,33 @@ fn dp4a_const(a: i32, b: i32, c: i32) -> i32 {
 }
 
 #[cfg(test)]
-mod dp4a_tests {
-    use super::dp4a_const;
+mod tests {
+    use super::*;
+    use crate::types::scalar::Float32Type;
+    use alloc::boxed::Box;
+    use pliron::builtin::ops::ConstantOp;
+
+    #[test]
+    fn f32_mod_floor_folds_without_rounding_the_quotient() {
+        let mut ctx = Context::default();
+        let ty = Float32Type::get(&ctx).to_handle();
+        // Five copies of the f32 divisor overshoot 2 by one ulp of the divisor.
+        let y = 0.4f32;
+        for (x, expected) in [(2.0, y.next_down()), (-2.0, y - y.next_down())] {
+            let attrs = [x, f64::from(y)].map(|v| FloatAttr::from_f64(&ctx, ty, v));
+            let [lhs, rhs] = attrs
+                .each_ref()
+                .map(|attr| ConstantOp::new(&mut ctx, Box::new(attr.clone())).get_result(&ctx));
+            let op = FModFloorOp::new(&mut ctx, lhs, rhs);
+            let folded = op.check_fold(&ctx, &attrs.map(|attr| Some(attr.into())));
+            let result = folded[0]
+                .as_ref()
+                .unwrap()
+                .downcast_ref::<FloatAttr>()
+                .unwrap();
+            assert_eq!(result.as_value::<f32>(&ctx), Some(expected));
+        }
+    }
 
     #[test]
     fn evaluates_signed_bytes_and_wraps_accumulator() {

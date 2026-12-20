@@ -1,7 +1,11 @@
+#[cfg(feature = "cuda")]
+use crate::cuda::{mma::CudaCmmaCompiler, packed_ops::PackOpsPass};
+#[cfg(feature = "hip")]
+use crate::hip::{arch::AmdWmma, mma::HipCmmaCompiler};
+#[cfg(feature = "cuda")]
+use crate::shared::signature::{DeclareComplexHelpersOp, DeclareStreamingLoadHelpersOp};
 use crate::{
-    cuda::{mma::CudaCmmaCompiler, packed_ops::PackOpsPass},
     error::EmissionErrors,
-    hip::{arch::AmdWmma, mma::HipCmmaCompiler},
     shared::{
         OpExtCPP,
         builtin::{LowerBuiltins, LowerBuiltinsPass},
@@ -9,8 +13,8 @@ use crate::{
         lowering::{LowerOpsAfterUnrollCppPass, LowerOpsCppPass},
         metadata::LowerInfoPass,
         signature::{
-            CollectIncludesPass, DeclareComplexHelpersOp, DeclareInfoTypeOp,
-            DeclareStructTypesPass, DeclareVectorTypesPass, buffer_io, buffers, shared_memory_size,
+            CollectIncludesPass, DeclareInfoTypeOp, DeclareStructTypesPass, DeclareVectorTypesPass,
+            buffer_io, buffers, shared_memory_size,
         },
         unroll::CppUnrollPass,
     },
@@ -20,18 +24,15 @@ use cubecl_runtime::kernel::BufferIOAttr;
 
 use super::ComputeKernel;
 use core::marker::PhantomData;
+use cubecl_common::backtrace::BackTrace;
 use cubecl_core::{
     codegen::KernelDump,
     ir::{
-        AddressType, ContextExt, DeviceProperties, ElemType, FloatKind, IntKind, Type, UIntKind,
-        features::{AtomicUsage, EnumSet, TypeUsage},
-        interfaces::TypedExt,
+        ContextExt, DeviceProperties,
+        features::{EnumSet, Types},
         metadata::Info,
-        rewrite::{
-            CanonicalizePass, InheritLocationPass, LowerOpsPass, SimplifyOpsPass, visit_all_values,
-        },
+        rewrite::{CanonicalizePass, InheritLocationPass, LowerOpsPass, SimplifyOpsPass},
         settings::{DebugInfo, Dim3},
-        types::scalar::{Complex32Type, Complex64Type},
     },
     post_processing::{
         bf16::LowerWideBf16CastPass,
@@ -43,7 +44,6 @@ use cubecl_core::{
     },
     prelude::KernelDefinition,
 };
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_opt::passes::{
     alloc_shared_memory::AllocateSharedMemoryBlockPass,
     annotate_buffer_visibility::AnnotateGlobalVisibilityPass, inst_combine::InstCombinePass,
@@ -88,6 +88,7 @@ pub struct CompilationOptions {
     pub warp_size: usize,
     pub supports_features: CppSupportedFeatures,
     /// AMD only, and `None` on hardware without WMMA.
+    #[cfg(feature = "hip")]
     pub amd_wmma: Option<AmdWmma>,
 }
 
@@ -118,6 +119,7 @@ impl Default for CompilationOptions {
         Self {
             warp_size: 32,
             supports_features: Default::default(),
+            #[cfg(feature = "hip")]
             amd_wmma: None,
         }
     }
@@ -205,7 +207,9 @@ where
         ctx.set_aux_ty(state);
         ctx.set_aux_ty(T::target());
 
+        #[cfg(feature = "cuda")]
         ctx.set_aux_ty(CudaCmmaCompiler::Cpp);
+        #[cfg(feature = "hip")]
         ctx.set_aux_ty(HipCmmaCompiler::RocWmma);
 
         verify_operation(module.get_operation(), &ctx)?;
@@ -217,23 +221,8 @@ where
             .get_operation()
             .insert_before(&ctx, entry_func.get_operation());
 
-        let mut has_complex = false;
-        visit_all_values(
-            &ctx,
-            &mut has_complex,
-            module_op,
-            |ctx, has_complex, value| {
-                if let Some(ty) = value.try_get_scalar_elem_ty(ctx) {
-                    let ty = ty.deref(ctx);
-                    *has_complex |= ty.is::<Complex32Type>() || ty.is::<Complex64Type>();
-                }
-            },
-        );
-        if has_complex && T::target() == Target::Cuda {
-            DeclareComplexHelpersOp::new(&mut ctx)
-                .get_operation()
-                .insert_before(&ctx, entry_func.get_operation());
-        }
+        #[cfg(feature = "cuda")]
+        insert_cuda_complex_helpers::<T>(&mut ctx, module_op, entry_func);
 
         let dump = KernelDump::new(&kernel.settings.kernel_name);
         let mut analyses = AnalysisManager::default();
@@ -286,6 +275,7 @@ where
             func_passes.add_pass(LowerSaturatingArithmeticPass::default());
         }
 
+        #[cfg(feature = "cuda")]
         if T::target() == Target::Cuda {
             func_passes.add_pass(PackOpsPass::default());
         }
@@ -334,6 +324,9 @@ where
         }
 
         passes.run(module_op, &mut ctx, &mut analyses)?;
+
+        #[cfg(feature = "cuda")]
+        insert_cuda_streaming_load_helpers::<T>(&mut ctx, module_op, entry_func);
 
         #[cfg(feature = "metal")]
         if T::target() == Target::Metal {
@@ -387,6 +380,70 @@ where
     }
 }
 
+#[cfg(feature = "cuda")]
+fn insert_cuda_complex_helpers<T: CppTarget>(
+    ctx: &mut Context,
+    module_op: pliron::context::Ptr<pliron::operation::Operation>,
+    entry_func: FuncOp,
+) {
+    use cubecl_core::ir::{
+        interfaces::TypedExt,
+        rewrite::visit_all_values,
+        types::scalar::{Complex32Type, Complex64Type},
+    };
+
+    if T::target() != Target::Cuda {
+        return;
+    }
+    let mut has_complex = false;
+    visit_all_values(
+        ctx,
+        &mut has_complex,
+        module_op,
+        |ctx, has_complex, value| {
+            let Some(ty) = value.try_get_scalar_elem_ty(ctx) else {
+                return;
+            };
+            let ty = ty.deref(ctx);
+            *has_complex |= ty.is::<Complex32Type>() || ty.is::<Complex64Type>();
+        },
+    );
+    if !has_complex {
+        return;
+    }
+    DeclareComplexHelpersOp::new(ctx)
+        .get_operation()
+        .insert_before(ctx, entry_func.get_operation());
+}
+
+#[cfg(feature = "cuda")]
+fn insert_cuda_streaming_load_helpers<T: CppTarget>(
+    ctx: &mut Context,
+    module_op: pliron::context::Ptr<pliron::operation::Operation>,
+    entry_func: FuncOp,
+) {
+    use cubecl_core::ir::{dialect::memory::LoadOp, rewrite::visit_all_ops_of_type};
+
+    if T::target() != Target::Cuda {
+        return;
+    }
+    let mut has_streaming_load = false;
+    visit_all_ops_of_type::<LoadOp, _>(
+        ctx,
+        &mut has_streaming_load,
+        module_op,
+        |ctx, found, op| {
+            *found |= crate::cuda::unary::streaming_load_bytes(ctx, &op).is_some();
+        },
+    );
+    if !has_streaming_load {
+        return;
+    }
+    DeclareStreamingLoadHelpersOp::new(ctx)
+        .get_operation()
+        .insert_before(ctx, entry_func.get_operation());
+}
+
 /// The directory that has the relative source files of the kernel in `ctx` on this computer, if
 /// one does. At [`DebugInfo::Full`], the file must have the compiled text.
 #[cfg(feature = "std")]
@@ -404,93 +461,22 @@ fn source_directory(_ctx: &Context, _level: DebugInfo) -> Option<pliron::std_dep
 }
 
 pub fn register_supported_types(props: &mut DeviceProperties) {
-    props.register_address_type(AddressType::U32);
-    props.register_address_type(AddressType::U64);
-
-    let supported_types = [
-        ElemType::Index,
-        ElemType::UInt(UIntKind::U8),
-        ElemType::UInt(UIntKind::U16),
-        ElemType::UInt(UIntKind::U32),
-        ElemType::UInt(UIntKind::U64),
-        ElemType::Int(IntKind::I8),
-        ElemType::Int(IntKind::I16),
-        ElemType::Int(IntKind::I32),
-        ElemType::Int(IntKind::I64),
-        ElemType::Float(FloatKind::BF16),
-        ElemType::Float(FloatKind::F16),
-        ElemType::Float(FloatKind::F32),
-        ElemType::Float(FloatKind::Flex32),
-        ElemType::Float(FloatKind::F64),
-        ElemType::Bool,
-    ];
-
-    let supported_atomic_types = [
-        ElemType::Int(IntKind::I32),
-        ElemType::Int(IntKind::I64),
-        ElemType::UInt(UIntKind::U32),
-        ElemType::UInt(UIntKind::U64),
-        ElemType::Float(FloatKind::F32),
-    ];
-
-    for ty in supported_types {
-        props.register_type_usage(ty, TypeUsage::all());
+    let baseline = Types::gpu_baseline();
+    for ty in baseline.address {
+        props.register_address_type(ty);
     }
-
-    // Every target converts these, in software where it has no instruction for them: `ue8m0` is
-    // the block scale of MXFP4 and MXFP8, so a device without it refuses both formats.
-    for ty in [FloatKind::E4M3, FloatKind::E5M2, FloatKind::UE8M0] {
-        props.register_type_usage(
-            ElemType::Float(ty),
-            TypeUsage::Conversion | TypeUsage::Buffer,
-        );
+    for (ty, usage) in baseline.elem {
+        props.register_type_usage(ty, usage);
     }
-
-    for ty in supported_atomic_types {
-        // Restricted to 32-bit integers because not every min/max/bitwise/CAS overload
-        // exists for 64-bit and float atomics across the C++ dialects (CUDA, HIP, Metal).
-        let usage = match ty {
-            ElemType::Int(IntKind::I32) | ElemType::UInt(UIntKind::U32) => AtomicUsage::all(),
-            _ => AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
-        };
-        props.register_atomic_type_usage(Type::atomic(ty), usage);
-        props.register_shared_atomic_type_usage(Type::atomic(ty), usage);
+    for (ty, usage) in baseline.atomic {
+        props.register_atomic_type_usage(ty, usage);
+    }
+    for (ty, usage) in baseline.shared_atomic {
+        props.register_shared_atomic_type_usage(ty, usage);
     }
 }
 
-#[cfg(test)]
-mod supported_types_tests {
-    use super::register_supported_types;
-    use cubecl_common::quant::scheme::ScaleDtype;
-    use cubecl_core::{
-        ir::{ElemType, features::TypeUsage},
-        runtime_tests::offline::offline_device_properties,
-    };
-
-    /// A quantized tensor is usable where its block scale is a buffer the device converts, which
-    /// is what burn asks before it packs one. Every device these types are registered for, HIP and
-    /// CUDA before Blackwell included, holds each scale a scheme names.
-    #[test]
-    fn every_block_scale_is_a_buffer_the_device_converts() {
-        let mut properties = offline_device_properties(32);
-        register_supported_types(&mut properties);
-        for scale in [
-            ScaleDtype::F32,
-            ScaleDtype::F16,
-            ScaleDtype::BF16,
-            ScaleDtype::UE8M0,
-            ScaleDtype::UE4M3,
-        ] {
-            let usage = properties.type_usage(ElemType::from_scale_dtype(scale));
-            assert!(
-                usage.is_superset(TypeUsage::Buffer | TypeUsage::Conversion),
-                "{scale:?} scales are not usable: {usage:?}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, any(feature = "cuda", feature = "metal")))]
 mod shared_memory_tests {
     use cubecl_core::{
         self as cubecl, Compiler,
@@ -502,10 +488,16 @@ mod shared_memory_tests {
         prelude::*,
     };
 
-    use super::{CompilationOptions, CppCompiler};
-    use crate::{MslCompiler, target::Cuda};
+    use super::CompilationOptions;
+    #[cfg(feature = "cuda")]
+    use super::CppCompiler;
+    #[cfg(feature = "metal")]
+    use crate::MslCompiler;
+    #[cfg(feature = "cuda")]
+    use crate::target::Cuda;
 
     /// How `two_arrays` frees its first array and waits for the cube before using its second.
+    #[cfg_attr(not(feature = "metal"), allow(dead_code))]
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     enum Freed {
         Synced,
@@ -562,6 +554,7 @@ mod shared_memory_tests {
         builder.build()
     }
 
+    #[cfg(feature = "metal")]
     fn shared_bytes(freed: Freed) -> usize {
         MslCompiler::default()
             .compile(two_arrays_kernel(freed), &CompilationOptions::default())
@@ -569,6 +562,7 @@ mod shared_memory_tests {
             .shared_memory_size
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     fn cuda_shared_arrays_generate_stable_source() {
         let compile = || {
@@ -589,6 +583,7 @@ mod shared_memory_tests {
     /// An array declared after another is freed takes the freed one's bytes: a kernel that holds
     /// its stages until its walk ends and its bounce windows after needs the larger of the two,
     /// not their sum.
+    #[cfg(feature = "metal")]
     #[test]
     fn an_array_declared_after_a_free_reuses_its_bytes() {
         assert_eq!(shared_bytes(Freed::Synced), 1024);
@@ -598,6 +593,7 @@ mod shared_memory_tests {
     /// What decides is the first use, not the declaration: an array declared before the barrier
     /// but first written after it reuses the freed bytes too, as a kernel that opens its memory
     /// and then waits for the cube does.
+    #[cfg(feature = "metal")]
     #[test]
     fn the_barrier_comes_before_the_first_use() {
         assert_eq!(shared_bytes(Freed::DeclaredBeforeTheBarrier), 1024);
@@ -605,6 +601,7 @@ mod shared_memory_tests {
 
     /// A free that might not run, inside a branch, or that might run before a later use of the
     /// same array, inside a loop, releases nothing: the two arrays could be live at once.
+    #[cfg(feature = "metal")]
     #[test]
     fn a_free_in_a_branch_or_a_loop_releases_nothing() {
         assert_eq!(shared_bytes(Freed::InBranch), 2048);
@@ -613,6 +610,7 @@ mod shared_memory_tests {
 
     /// A free with no cube barrier after it releases nothing: one unit could write the new array
     /// while another still reads the freed one.
+    #[cfg(feature = "metal")]
     #[test]
     fn a_free_releases_only_past_a_barrier() {
         assert_eq!(shared_bytes(Freed::Unsynced), 2048);

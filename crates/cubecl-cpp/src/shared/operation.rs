@@ -76,6 +76,30 @@ macro_rules! shared_op_with_out {
 }
 pub(crate) use shared_op_with_out;
 
+#[cfg(feature = "cuda")]
+macro_rules! packable {
+    ($ty: ty) => {
+        crate::cuda::packed_ops::packable!($ty);
+    };
+}
+#[cfg(not(feature = "cuda"))]
+macro_rules! packable {
+    ($ty: ty) => {};
+}
+pub(crate) use packable;
+
+#[cfg(feature = "cuda")]
+macro_rules! packable_half {
+    ($ty: ty) => {
+        crate::cuda::packed_ops::packable_half!($ty);
+    };
+}
+#[cfg(not(feature = "cuda"))]
+macro_rules! packable_half {
+    ($ty: ty) => {};
+}
+pub(crate) use packable_half;
+
 pub trait OpExtCPP {
     fn to_cpp(&self, ctx: &Context) -> Result<String>;
 }
@@ -296,8 +320,10 @@ shared_op_with_out!(FmaOp, |op, ctx| {
     format!("{f}({a}, {b}, {c})")
 });
 // `fma` has no vector overloads in CUDA/HIP headers, so a vector fma must be
-// scalarized lane by lane like the other math functions.
+// scalarized lane by lane like the other math functions. Even-width half/bf16
+// vectors pack to `__hfma2` on CUDA before unrolling.
 unrolling!(FmaOp);
+packable_half!(FmaOp);
 no_msl_bfloat!(FmaOp);
 
 shared_op!(CommentOp, |op, ctx| {

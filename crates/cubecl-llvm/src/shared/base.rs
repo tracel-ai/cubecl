@@ -1,43 +1,51 @@
 #[cfg(feature = "amdgpu")]
 use crate::amdgpu::{abi::AmdGpuLowering, matrix::set_matrix_core};
+#[cfg(feature = "cpu")]
+use crate::cpu::{
+    abi::CpuLowering,
+    jit::engine::{KernelRequirements, PlironEngine},
+    shared_memory::SharedMemories,
+    synchronization::uses_cube_barrier,
+};
 #[cfg(feature = "nvptx")]
 use crate::nvptx::{
     abi::NvptxLowering,
     codegen::{MetadataParams, NvptxEntry},
     ptx_version::PtxVersion,
 };
+use crate::prelude::ContextExt;
 use crate::shared::native_decode::NativeDecode;
+#[cfg(feature = "cpu")]
+use crate::shared::shared_memory::declares_shared_memory;
 #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
 use crate::shared::{
     buffer_params::AtomicReads, plane::CtxPlaneDim, shared_memory::CtxSharedMemory,
 };
 use crate::{
-    cpu::{
-        abi::CpuLowering,
-        jit::engine::{KernelRequirements, PlironEngine},
-        shared_memory::SharedMemories,
-        synchronization::uses_cube_barrier,
-    },
     prelude::{
-        AnalysisManager, Context, ContextExt, CtxTarget, FuncOp, LlvmTarget, ModuleOp,
-        NestedOpsPass, Op, OpPass, Operation, Pass, Passes, Printable, Ptr, TargetLowering,
+        AnalysisManager, Context, CtxTarget, FuncOp, LlvmTarget, ModuleOp, NestedOpsPass, Op,
+        OpPass, Operation, Pass, Passes, Printable, Ptr, TargetLowering,
     },
     shared::{
         branch::SCFToLlvmCf,
         metadata::{CtxGridConstants, LowerEntryAbiPass},
         polyfill::LowerComplexOpPass,
-        shared_memory::declares_shared_memory,
         to_llvm::CubeToLLVMPass,
     },
 };
+#[cfg(feature = "cpu")]
 use core::cell::RefCell;
+use cubecl_common::backtrace::BackTrace;
+#[cfg(feature = "amdgpu")]
+use cubecl_common::bytes::Bytes;
+#[cfg(feature = "amdgpu")]
+use cubecl_core::ir::amd::GfxArch;
 #[cfg(feature = "nvptx")]
 use cubecl_core::ir::nvidia::SmArch;
 use cubecl_core::{
     Compiler,
     codegen::KernelDump,
     ir::{
-        amd::GfxArch,
         dialect::scf::BranchToSCFPass,
         metadata::Info,
         rewrite::{CanonicalizePass, InheritLocationPass, LowerOpsPass, SimplifyOpsPass},
@@ -48,25 +56,26 @@ use cubecl_core::{
     },
     prelude::*,
 };
-use cubecl_environment::backtrace::BackTrace;
-#[cfg(feature = "amdgpu")]
-use cubecl_environment::bytes::Bytes;
 use cubecl_opt::passes::{
     annotate_buffer_visibility::AnnotateGlobalVisibilityPass, inst_combine::InstCombinePass,
     mem2reg::Mem2RegPass, resolve_pending::ResolvePendingPass, sccp::SCCPPass,
     simple_cse::SimpleCSEPass, sroa::SROAPass, stack_move::RemoveStackMoves,
 };
 use cubecl_runtime::{
-    compiler::CompilationError, config::compilation::F16Evaluation, kernel::BufferIOAttr,
+    compiler::CompilationError,
+    config::compilation::{F16Evaluation, OptimizationLevel},
+    kernel::BufferIOAttr,
 };
 use pliron::{
     operation::verify_operation,
     opts::{dce::DCEPass, simplify_cfg::SimplifyCFGPass},
 };
 use pliron_llvm::builtin_to_llvm::builtin_to_llvm_pass;
+#[cfg(feature = "cpu")]
 use std::rc::Rc;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "cpu", derive(Default))]
 pub struct PlironCompiler {
     pub target: LlvmTarget,
 }
@@ -77,6 +86,7 @@ pub struct PlironOptions {
     /// `None` makes no alignment promise.
     pub cpu_buffer_alignment: Option<u32>,
     /// AMDGPU architecture, or `None` for other targets.
+    #[cfg(feature = "amdgpu")]
     pub arch: Option<GfxArch>,
     /// CPU f16 evaluation precision.
     pub f16_evaluation: F16Evaluation,
@@ -91,6 +101,10 @@ pub struct PlironOptions {
     pub grid_constants: bool,
     /// Whether to retain compiled object bytes in the resulting engine for caching.
     pub keep_object: bool,
+    /// LLVM JIT optimization level (`O0` through `O3`). Defaults to `O3`.
+    pub opt_level: OptimizationLevel,
+    /// Whether to retain textual LLVM IR on compiled GPU modules even when kernel dumps are off.
+    pub keep_ir: bool,
 }
 
 #[cfg(feature = "amdgpu")]
@@ -101,8 +115,8 @@ pub struct AmdGpuModule {
     pub code_object: Bytes,
     /// Kernel entry point symbol.
     pub entrypoint: String,
-    /// IR for logging and cache keys.
-    pub ir: String,
+    /// Textual LLVM IR, populated when `keep_ir` is true or kernel dumps are enabled.
+    pub ir: Option<String>,
     /// Assembly available when `CUBECL_DEBUG_PLIRON` is set.
     pub asm: Option<String>,
     /// Shared memory required per launch, in bytes.
@@ -119,17 +133,37 @@ pub struct NvptxModule {
     pub ptx: Vec<core::ffi::c_char>,
     /// Kernel entry point symbol.
     pub entrypoint: String,
-    /// IR for logging and cache keys.
-    pub ir: String,
+    /// Textual LLVM IR, populated when `keep_ir` is true or kernel dumps are enabled.
+    pub ir: Option<String>,
     /// Shared memory required per launch, in bytes.
     pub shared_memory_size: usize,
     /// Buffer access modes in binding order.
     pub io: Vec<BufferIOAttr>,
 }
 
+#[cfg(any(feature = "amdgpu", feature = "nvptx"))]
+fn write_optional_ir(f: &mut core::fmt::Formatter<'_>, ir: Option<&str>) -> core::fmt::Result {
+    f.write_str(ir.unwrap_or(""))
+}
+
+#[cfg(feature = "amdgpu")]
+impl core::fmt::Display for AmdGpuModule {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write_optional_ir(f, self.ir.as_deref())
+    }
+}
+
+#[cfg(feature = "nvptx")]
+impl core::fmt::Display for NvptxModule {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write_optional_ir(f, self.ir.as_deref())
+    }
+}
+
 /// Compiled kernel artifact.
 #[derive(Clone)]
 pub enum PlironArtifact {
+    #[cfg(feature = "cpu")]
     Jit(PlironEngine),
     #[cfg(feature = "amdgpu")]
     AmdGpuCode(AmdGpuModule),
@@ -137,6 +171,7 @@ pub enum PlironArtifact {
     NvptxCode(NvptxModule),
 }
 
+#[cfg(feature = "cpu")]
 impl PlironArtifact {
     pub fn expect_jit(self) -> PlironEngine {
         match self {
@@ -154,11 +189,12 @@ impl PlironArtifact {
 impl core::fmt::Display for PlironArtifact {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            #[cfg(feature = "cpu")]
             PlironArtifact::Jit(engine) => write!(f, "{engine}"),
             #[cfg(feature = "amdgpu")]
-            PlironArtifact::AmdGpuCode(module) => write!(f, "{}", module.ir),
+            PlironArtifact::AmdGpuCode(module) => write!(f, "{module}"),
             #[cfg(feature = "nvptx")]
-            PlironArtifact::NvptxCode(module) => write!(f, "{}", module.ir),
+            PlironArtifact::NvptxCode(module) => write!(f, "{module}"),
         }
     }
 }
@@ -170,6 +206,7 @@ impl Compiler for PlironCompiler {
 
     fn buffer_io(repr: &Self::Representation) -> Option<Vec<BufferIOAttr>> {
         match repr {
+            #[cfg(feature = "cpu")]
             PlironArtifact::Jit(engine) => Some(engine.buffer_io().to_vec()),
             #[cfg(feature = "amdgpu")]
             PlironArtifact::AmdGpuCode(module) => Some(module.io.clone()),
@@ -202,6 +239,7 @@ impl Compiler for PlironCompiler {
 
     fn extension(&self) -> &'static str {
         match self.target {
+            #[cfg(feature = "cpu")]
             LlvmTarget::Cpu => "plir",
             #[cfg(feature = "amdgpu")]
             LlvmTarget::AmdGpu => "ll",
@@ -212,6 +250,7 @@ impl Compiler for PlironCompiler {
 
     fn lang_tag(&self) -> &'static str {
         match self.target {
+            #[cfg(feature = "cpu")]
             LlvmTarget::Cpu => "mlir",
             #[cfg(feature = "amdgpu")]
             LlvmTarget::AmdGpu => "llvm",
@@ -228,15 +267,19 @@ impl PlironCompiler {
         options: &PlironOptions,
     ) -> Result<PlironArtifact, CompilationError> {
         match self.target {
+            #[cfg(feature = "cpu")]
             LlvmTarget::Cpu => Ok(PlironArtifact::Jit(self.compile_cpu(kernel, options)?)),
             #[cfg(feature = "amdgpu")]
             LlvmTarget::AmdGpu => {
                 let arch = options.arch.as_ref().ok_or_else(|| {
                     generic("the AMDGPU target needs the device it compiles for".to_string())
                 })?;
-                Ok(PlironArtifact::AmdGpuCode(
-                    self.compile_amdgpu(kernel, arch)?,
-                ))
+                Ok(PlironArtifact::AmdGpuCode(self.compile_amdgpu(
+                    kernel,
+                    arch,
+                    options.opt_level,
+                    options.keep_ir,
+                )?))
             }
             #[cfg(feature = "nvptx")]
             LlvmTarget::Nvptx => {
@@ -248,11 +291,14 @@ impl PlironCompiler {
                     arch,
                     options.ptx_version,
                     options.grid_constants,
+                    options.opt_level,
+                    options.keep_ir,
                 )?))
             }
         }
     }
 
+    #[cfg(feature = "cpu")]
     fn compile_cpu(
         self,
         kernel: KernelDefinition,
@@ -267,8 +313,8 @@ impl PlironCompiler {
             lowered.io,
             lowered.debug_info,
             options.keep_object,
+            options.opt_level,
         )
-        .map_err(|err| generic(format!("converting to LLVM IR: {err}")))
     }
 
     #[cfg(feature = "amdgpu")]
@@ -276,6 +322,8 @@ impl PlironCompiler {
         self,
         kernel: KernelDefinition,
         arch: &GfxArch,
+        opt_level: OptimizationLevel,
+        keep_ir: bool,
     ) -> Result<AmdGpuModule, CompilationError> {
         let module = kernel.body.state().module;
         let ir = KernelIr::of(&kernel);
@@ -303,27 +351,32 @@ impl PlironCompiler {
 
         let shared_memory_size = ctx.shared_memory_size();
 
-        crate::amdgpu::codegen::emit_code_object(
-            &ctx,
-            module,
-            &kernel.settings.kernel_name,
-            arch,
-            crate::amdgpu::codegen::AmdGpuEntry {
-                cube_dim: kernel.settings.cube_dim,
-                shared_memory_size,
-                io,
-                atomic_reads,
-                peers,
-            },
-            kernel.settings.debug_info,
-        )
-        .map_err(|err| {
-            generic(format!(
-                "compiling '{}' for {}: {err}",
-                kernel.settings.kernel_name,
-                arch.name()
-            ))
-        })
+        crate::amdgpu::codegen::AmdGpuEmitter
+            .emit(
+                &ctx,
+                module,
+                &kernel.settings.kernel_name,
+                arch,
+                crate::amdgpu::codegen::AmdGpuEntry {
+                    cube_dim: kernel.settings.cube_dim,
+                    shared_memory_size,
+                    io,
+                    atomic_reads,
+                    peers,
+                },
+                crate::shared::llvm_module::EmitOptions {
+                    debug_info: kernel.settings.debug_info,
+                    opt_level,
+                    keep_ir,
+                },
+            )
+            .map_err(|err| {
+                generic(format!(
+                    "compiling '{}' for {}: {err}",
+                    kernel.settings.kernel_name,
+                    arch.name()
+                ))
+            })
     }
 
     #[cfg(feature = "nvptx")]
@@ -333,6 +386,8 @@ impl PlironCompiler {
         arch: SmArch,
         ptx_version: Option<PtxVersion>,
         grid_constants: bool,
+        opt_level: OptimizationLevel,
+        keep_ir: bool,
     ) -> Result<NvptxModule, CompilationError> {
         let module = kernel.body.state().module;
         let ir = KernelIr::of(&kernel);
@@ -343,6 +398,7 @@ impl PlironCompiler {
         ctx.set_grid_constants(grid_constants);
         let plane_dim = arch.plane_dim();
         ctx.set_plane_dim(plane_dim);
+        ctx.set_aux_ty(ptx_version);
 
         let tensor_maps = crate::nvptx::tensor_map::TensorMapParams::new(&ctx, ir.entry_func);
         let Lowered {
@@ -362,30 +418,34 @@ impl PlironCompiler {
             MetadataParams::Buffer
         };
 
-        crate::nvptx::codegen::emit_ptx(
-            &ctx,
-            module,
-            &kernel.settings.kernel_name,
-            &arch,
-            ptx_version,
-            NvptxEntry {
-                cube_dim: kernel.settings.cube_dim,
-                shared_memory_size,
-                io,
-                atomic_reads,
-                peers,
-                metadata,
-                tensor_maps,
-            },
-            kernel.settings.debug_info,
-        )
-        .map_err(|err| {
-            generic(format!(
-                "compiling '{}' for sm_{}: {err}",
-                kernel.settings.kernel_name,
-                arch.version()
-            ))
-        })
+        crate::nvptx::codegen::NvptxEmitter
+            .emit(
+                &ctx,
+                module,
+                &kernel.settings.kernel_name,
+                crate::nvptx::codegen::NvptxTarget { arch, ptx_version },
+                NvptxEntry {
+                    cube_dim: kernel.settings.cube_dim,
+                    shared_memory_size,
+                    io,
+                    atomic_reads,
+                    peers,
+                    metadata,
+                    tensor_maps,
+                },
+                crate::shared::llvm_module::EmitOptions {
+                    debug_info: kernel.settings.debug_info,
+                    opt_level,
+                    keep_ir,
+                },
+            )
+            .map_err(|err| {
+                generic(format!(
+                    "compiling '{}' for sm_{}: {err}",
+                    kernel.settings.kernel_name,
+                    arch.version()
+                ))
+            })
     }
 }
 
@@ -409,6 +469,7 @@ impl KernelIr {
 }
 
 /// A kernel lowered to the LLVM dialect for the CPU target.
+#[cfg(feature = "cpu")]
 pub(crate) struct LoweredCpu {
     pub ctx: Context,
     pub module: ModuleOp,
@@ -418,6 +479,7 @@ pub(crate) struct LoweredCpu {
     pub debug_info: cubecl_core::ir::settings::DebugInfo,
 }
 
+#[cfg(feature = "cpu")]
 pub(crate) fn lower_cpu(
     kernel: KernelDefinition,
     options: &PlironOptions,
@@ -453,6 +515,30 @@ pub(crate) fn lower_cpu(
         io,
         debug_info: kernel.settings.debug_info,
     })
+}
+
+/// Buffer positions whose read-only non-peer global loads carry LLVM `!nontemporal` metadata.
+///
+/// The inner `Vec<usize>` is scanned linearly for membership (membership usage), since a kernel
+/// binds at most a handful of streaming buffers.
+pub(crate) struct StreamingBindings(Vec<usize>);
+
+impl StreamingBindings {
+    pub(crate) fn contains(&self, position: usize) -> bool {
+        self.0.contains(&position)
+    }
+}
+
+impl StreamingBindings {
+    fn of(ctx: &Context, entry_func: FuncOp, io: &[BufferIOAttr], peers: &[usize]) -> Self {
+        let positions = cubecl_core::ir::attributes::streaming_buffer_positions(ctx, entry_func)
+            .into_iter()
+            .filter(|&pos| {
+                !peers.contains(&pos) && io.get(pos).is_some_and(|attr| !attr.is_writable())
+            })
+            .collect();
+        Self(positions)
+    }
 }
 
 /// What a lowering read off the cube dialect before it was gone.
@@ -536,8 +622,8 @@ fn lower(
     let io = cubecl_core::ir::attributes::buffer_io_by_position(ctx, entry_func);
     #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
     let atomic_reads = AtomicReads::of(ctx, module_op);
-    #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
     let peers = cubecl_core::ir::attributes::peer_buffer_positions(ctx, entry_func);
+    ctx.set_aux_ty(StreamingBindings::of(ctx, entry_func, &io, &peers));
 
     let mut passes = OpPass::<ModuleOp, Passes>::default();
     passes.add_pass(NestedOpsPass::new(lowering_passes));

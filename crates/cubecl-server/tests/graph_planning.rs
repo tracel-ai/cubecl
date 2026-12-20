@@ -10,11 +10,11 @@ use cubecl_server::{
     id::GraphId,
     logging::ServerLogger,
     memory_management::{
-        MemoryLocation,
+        AllocationFailure, MemoryLocation,
         relocation::{DeviceRelocator, RelocationReason, RelocationScope},
     },
     server::{Handle, IoError, ServerError},
-    stream::MultiStream,
+    stream::{MultiStream, Placement},
 };
 use fake::{Fake, FakeEventStreamSyncer, REFUSALS};
 use std::sync::Arc;
@@ -537,4 +537,81 @@ fn a_relocation_asked_for_while_recording_moves_nothing() {
         .relocate_memory(RelocationScope::Device, RelocationReason::Explicit);
 
     assert_eq!(location(&small), before);
+}
+
+/// An allocation the device refuses while pages may update comes back for its caller to retry
+/// once it made room, unbound, rather than retried at once.
+#[test]
+fn an_allocation_short_of_memory_comes_back_unreserved() {
+    let mut server = FakeServer::new();
+    let handle = Handle::new(server.service, OWNER, MIB);
+    REFUSALS.set(1);
+
+    let refused = server
+        .command(OWNER)
+        .try_initialize_memory(handle.memory.clone(), MIB);
+
+    let Err(AllocationFailure::Reclaimable(retry)) = refused else {
+        panic!("the refusal should be one making room may fix: {refused:?}");
+    };
+    assert_eq!(retry.size_bytes, MIB);
+    assert_eq!(retry.placement, Placement::Pools);
+}
+
+/// A planning run's output the device refused is retried where the plan placed it, once room is
+/// made, and planned once: the run allocates as the one before it did.
+#[test]
+fn reclaiming_reserves_at_the_planned_placement() {
+    let mut server = FakeServer::new();
+    server.prepare(OWNER);
+    let first = server.work(OWNER).unwrap();
+    assert!(!server.end_run(OWNER).unwrap(), "a first run");
+    drop(first);
+    server.start_run(OWNER).unwrap();
+    let output = Handle::new(server.service, OWNER, MIB);
+    REFUSALS.set(1);
+
+    let refused = server
+        .command(OWNER)
+        .try_initialize_memory(output.memory.clone(), MIB);
+    let Err(AllocationFailure::Reclaimable(retry)) = refused else {
+        panic!("the refusal should be one making room may fix: {refused:?}");
+    };
+    assert_eq!(retry.placement, Placement::Output);
+    server
+        .command(OWNER)
+        .reclaim_and_initialize(retry)
+        .expect("the retry after making room should succeed");
+
+    assert!(
+        server.end_run(OWNER).unwrap(),
+        "the retried output should be planned once, as the first run's was"
+    );
+    drop(output);
+}
+
+/// An allocation the recording cannot place without a page it is not allowed to add answers
+/// `Ok`, unbound: the recording already failed on it, and refuses to seal.
+#[test]
+fn an_allocation_a_recording_refused_a_page_for_answers_ok() {
+    let mut server = FakeServer::new();
+    server.prepare(OWNER);
+    server.plan(OWNER);
+    server.begin(OWNER);
+    let output = server.work(OWNER).unwrap();
+    let unplanned = Handle::new(server.service, OWNER, 64 * MIB);
+
+    server
+        .command(OWNER)
+        .try_initialize_memory(unplanned.memory.clone(), 64 * MIB)
+        .expect("a refused page update should answer Ok, the recording carrying the failure");
+
+    let Err(refused) = server.seal(OWNER) else {
+        panic!("the recording missing the allocation should not seal");
+    };
+    assert!(
+        refused.to_string().contains("no page may be added"),
+        "the recording should fail on the refused page update: {refused}"
+    );
+    drop((output, unplanned));
 }

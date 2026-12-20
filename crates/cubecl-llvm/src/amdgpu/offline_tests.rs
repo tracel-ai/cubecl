@@ -68,10 +68,10 @@ fn a_narrow_binding_loads_from_a_scalar_base() {
 fn an_unmarked_binding_keeps_its_element_index() {
     let arch = GfxArch::parse("gfx1201");
     let module = module_of(scale_kernel(AddressType::U32), &arch);
+    let ir = module.ir.as_deref().expect("module_of should retain IR");
     assert!(
-        !module.ir.contains("getelementptr inbounds nuw i8"),
-        "no byte offset:\n{}",
-        module.ir
+        !ir.contains("getelementptr inbounds nuw i8"),
+        "no byte offset:\n{ir}"
     );
     let asm = asm_of(scale_kernel(AddressType::U32), "gfx1201");
     let load = asm
@@ -642,8 +642,8 @@ fn a_peer_buffer_is_promised_nothing() {
         "the output is written, so it is promised nothing:\n{params:#?}"
     );
     let module = module_of(peer_tally_kernel(), &GfxArch::parse("gfx1151"));
-    let add = module
-        .ir
+    let ir = module.ir.as_deref().expect("module_of should retain IR");
+    let add = ir
         .lines()
         .find(|line| line.contains("atomicrmw add"))
         .expect("the kernel counts into the tally");
@@ -652,9 +652,8 @@ fn a_peer_buffer_is_promised_nothing() {
         "an atomic on a peer buffer synchronizes at system scope: {add}"
     );
     assert!(
-        !module.ir.contains("amdgpu.no.remote.memory"),
-        "an atomic of a peer kernel may touch remote memory:\n{}",
-        module.ir
+        !ir.contains("amdgpu.no.remote.memory"),
+        "an atomic of a peer kernel may touch remote memory:\n{ir}"
     );
 }
 
@@ -724,19 +723,18 @@ fn a_unit_fence_lowers_to_the_syncscope_of_its_scope() {
     ];
     fn check(kernel: impl CubeKernel, sync: SyncScope, name: Option<&str>, order: &str) {
         let module = module_of(kernel, &GfxArch::parse("gfx1201"));
-        let fenced = module
-            .ir
+        let ir = module.ir.as_deref().expect("module_of should retain IR");
+        let fenced = ir
             .lines()
             .any(|line| line.trim_start().starts_with("fence "));
         match name {
             Some(name) => assert!(
-                module.ir.contains(&format!("fence {name}{order}")),
-                "{sync:?} {order}:\n{}",
-                module.ir
+                ir.contains(&format!("fence {name}{order}")),
+                "{sync:?} {order}:\n{ir}"
             ),
-            None => assert!(!fenced, "{sync:?} {order}:\n{}", module.ir),
+            None => assert!(!fenced, "{sync:?} {order}:\n{ir}"),
         }
-        assert!(!module.ir.contains("s.barrier"), "{}", module.ir);
+        assert!(!ir.contains("s.barrier"), "{ir}");
     }
     for (sync, name) in table {
         check(
@@ -796,7 +794,8 @@ fn fp4_casts_compile_to_the_software_codec() {
 fn asm_of(kernel: impl CubeKernel, arch: &str) -> String {
     let arch = GfxArch::parse(arch);
     let module = module_of(kernel, &arch);
-    compile_to_object(&module.ir, &arch, Assembly::Keep)
+    let ir = module.ir.as_deref().expect("module_of should retain IR");
+    compile_to_object(ir, &arch, Assembly::Keep)
         .unwrap()
         .1
         .unwrap()
@@ -805,8 +804,8 @@ fn asm_of(kernel: impl CubeKernel, arch: &str) -> String {
 /// The attributes on each parameter of the entry point `kernel` finalizes to for `arch`.
 fn entry_params(kernel: impl CubeKernel, arch: &str) -> Vec<String> {
     let module = module_of(kernel, &GfxArch::parse(arch));
-    let signature = module
-        .ir
+    let ir = module.ir.as_deref().expect("module_of should retain IR");
+    let signature = ir
         .lines()
         .find(|line| line.starts_with("define"))
         .expect("the module defines its entry point");
@@ -825,11 +824,90 @@ fn module_of(kernel: impl CubeKernel, arch: &GfxArch) -> AmdGpuModule {
     };
     let options = PlironOptions {
         arch: Some(arch.clone()),
+        keep_ir: true,
         ..Default::default()
     };
-    let PlironArtifact::AmdGpuCode(module) = compiler.compile(kernel.define(), &options).unwrap()
-    else {
-        unreachable!("the AMDGPU target produces a code object");
+    match compiler.compile(kernel.define(), &options).unwrap() {
+        PlironArtifact::AmdGpuCode(module) => module,
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("the AMDGPU target produces a code object"),
+    }
+}
+
+/// A read-only streaming buffer attaches `!nontemporal` to its LLVM load on AMDGPU, while a
+/// non-streaming buffer beside it does not.
+#[test]
+fn streaming_buffer_attaches_nontemporal_load_metadata() {
+    use cubecl_core::{
+        compute::KernelBuilder,
+        ir::{
+            dialect::memory::{IndexOp, LoadOp, StoreOp},
+            settings::{Dim3, ExecutionMode, KernelSettings},
+            types::{VectorType, scalar::Float32Type},
+        },
     };
-    module
+
+    let mut settings =
+        KernelSettings::new(Dim3::new_1d(32), ExecutionMode::Unchecked, AddressType::U32);
+    settings.kernel_name = "streaming_test".to_string();
+    let mut builder = KernelBuilder::new(settings);
+    let f32_ty = Float32Type::get(builder.scope.ctx()).to_handle();
+    let vec_ty = VectorType::get(builder.scope.ctx(), f32_ty, 4).into();
+    let streamed = builder.streaming_buffer(vec_ty);
+    let regular = builder.buffer(vec_ty);
+    let out = builder.buffer(vec_ty);
+    let zero = builder.scope.const_usize(0);
+    let one = builder.scope.const_usize(1);
+
+    let ptr_s = {
+        let op = IndexOp::new(builder.scope.ctx_mut(), streamed, zero, None);
+        builder.scope.register_with_result(&op)
+    };
+    let ptr_r = {
+        let op = IndexOp::new(builder.scope.ctx_mut(), regular, zero, None);
+        builder.scope.register_with_result(&op)
+    };
+    let ptr_o0 = {
+        let op = IndexOp::new(builder.scope.ctx_mut(), out, zero, None);
+        builder.scope.register_with_result(&op)
+    };
+    let ptr_o1 = {
+        let op = IndexOp::new(builder.scope.ctx_mut(), out, one, None);
+        builder.scope.register_with_result(&op)
+    };
+    let val_s = {
+        let op = LoadOp::new(builder.scope.ctx_mut(), ptr_s);
+        builder.scope.register_with_result(&op)
+    };
+    let val_r = {
+        let op = LoadOp::new(builder.scope.ctx_mut(), ptr_r);
+        builder.scope.register_with_result(&op)
+    };
+    let store_s = StoreOp::new(builder.scope.ctx_mut(), ptr_o0, val_s);
+    builder.scope.register(&store_s);
+    let store_r = StoreOp::new(builder.scope.ctx_mut(), ptr_o1, val_r);
+    builder.scope.register(&store_r);
+
+    let mut compiler = PlironCompiler {
+        target: LlvmTarget::AmdGpu,
+    };
+    let options = PlironOptions {
+        arch: Some(GfxArch::parse("gfx1201")),
+        keep_ir: true,
+        ..Default::default()
+    };
+    let module = match compiler
+        .compile(builder.build(), &options)
+        .expect("streaming kernel should compile")
+    {
+        PlironArtifact::AmdGpuCode(module) => module,
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("the AMDGPU target produces a code object"),
+    };
+    let ir = module.ir.as_deref().expect("keep_ir should retain LLVM IR");
+    assert_eq!(
+        ir.matches("!nontemporal").count(),
+        1,
+        "only the streaming load should carry !nontemporal:\n{ir}"
+    );
 }

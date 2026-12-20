@@ -69,7 +69,7 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
         options: SchedulerMultiStreamOptions,
     ) -> Self {
         let creator = ScheduledStreamCreator::new(backend);
-        let pool = StreamPool::new(creator, options.max_stream_count, 0);
+        let pool = StreamPool::new(creator, options.max_stream_count);
         Self {
             tainter: PoolTainter::new(pool, logger),
             scheduler: Scheduler::new(options.strategy, options.max_task_count),
@@ -131,6 +131,12 @@ impl<B: TaskEnqueuer> SchedulerMultiStream<B> {
     /// Run the queued tasks of `stream_ids`.
     pub fn execute_streams(&mut self, stream_ids: &[StreamId]) {
         self.scheduler.execute(&mut self.tainter, stream_ids);
+    }
+
+    /// Run every stream's queued tasks, then flush each stream with the backend, so the memory
+    /// those tasks were the last to use can be freed.
+    pub fn flush_all(&mut self) {
+        self.scheduler.flush_all(&mut self.tainter);
     }
 
     /// Fails when the bytes `handles` name carry a failure: a read of them would hand back

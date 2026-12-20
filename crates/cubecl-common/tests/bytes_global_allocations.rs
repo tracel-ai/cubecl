@@ -9,7 +9,7 @@ use std::{
     cell::Cell,
 };
 
-use cubecl_environment::bytes::{Bytes, FromGlobalAlloc};
+use cubecl_common::bytes::{Bytes, FromGlobalAlloc};
 
 /// Counts the global allocations of the current thread, so tests on other threads don't count.
 struct Counting;

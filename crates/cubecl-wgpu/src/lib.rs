@@ -210,6 +210,16 @@ mod tests_spirv {
     cubecl_std::testgen_quantized_view!(f16);
     cubecl_core::testgen_profiling!();
 
+    /// The GLSL.std.450 math that is not defined for f64 is emulated.
+    mod f64_math {
+        use super::*;
+        type FloatType = f64;
+
+        cubecl_core::testgen_unary!();
+        cubecl_core::testgen_binary!();
+        cubecl_core::testgen_f64_math!();
+    }
+
     /// The kernels above run on `flex32` whether or not the backend declares it; what the
     /// declaration decides is whether a caller may *select* it (`supports_type`), which is
     /// what a device's default float type is checked against.

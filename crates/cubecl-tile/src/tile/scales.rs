@@ -16,6 +16,7 @@ use crate::space::dimension::Dimension;
 use crate::space::matrix::MatrixDimensions;
 use crate::stage::pipeline::payload::base::{StageOperand, StageSpec};
 use crate::stage::rendezvous::base::Meeting;
+use crate::stage::staged::StageElement;
 use crate::tile::base::{Tile, TileExpand};
 use crate::tile::factor::{FactorExpand, FactorReader, FactorReaderExpand};
 use crate::tile::kind::base::{TileKind, TileKindExpand};
@@ -121,9 +122,11 @@ pub fn reader(
     intrinsic!(|scope| {
         refuse_codebook(this, "a leaf's read");
         let values = this.placement().space.clone();
-        // A line is the run of a load along the innermost dimension; a load stored across several
-        // columns is read as their runs, each placed at its own column.
-        let vector_size = this.clone().__expand_vector_tile_method(scope).extents()[0].1;
+        let load = this.clone().__expand_vector_tile_method(scope);
+        // A line is the run of a load along the column dimensions (`col_split..rank`).
+        let vector_size: usize = (dimensions.col_split..values.rank())
+            .map(|p| load.extent_along(values.dimension_at(p)))
+            .product();
         let factor = this.carried_scales().clone();
         let (per_line, once) = factor.split_over(scope, &values);
         for scale in per_line.each_alone() {
@@ -153,6 +156,7 @@ pub fn reader(
             values,
             dimensions,
             vector_size,
+            load,
             matrix,
         }
     })
@@ -273,6 +277,21 @@ pub fn scales_beside(this: &Tile) -> comptime_type!(bool) {
     intrinsic!(|scope| !looks_up(this) && this.carried_scales().staged_beside(scope))
 }
 
+/// [`Tile::staged_fragment_source`].
+#[cube]
+pub fn staged_fragment_source(
+    this: &Tile,
+    #[comptime] decoded: Option<ElemType>,
+) -> comptime_type!(FragmentSource) {
+    let memory = this.is_memory();
+    let staged = this.stage_element_for(decoded);
+    let source = this.fragment_source();
+    comptime!(match (memory, staged, decoded) {
+        (true, StageElement::Decoded, Some(element)) => FragmentSource::Values(element),
+        _ => source,
+    })
+}
+
 /// [`Tile::fragment_source`].
 #[cube]
 pub fn fragment_source(this: &Tile) -> comptime_type!(FragmentSource) {
@@ -349,10 +368,16 @@ pub fn with_scales_staged(this: &Tile, operand: &Tile, #[comptime] spec: StageSp
 
 /// [`Tile::with_operand_scales`].
 #[cube]
-pub fn with_operand_scales(sum: &Tile, lhs: &Tile, rhs: &Tile) -> Tile {
+pub fn with_operand_scales(
+    sum: &Tile,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] lhs_source: FragmentSource,
+    #[comptime] rhs_source: FragmentSource,
+) -> Tile {
     intrinsic!(|scope| {
-        let lhs_split = opened_split(scope, sum, lhs, rhs);
-        let rhs_split = opened_split(scope, sum, rhs, lhs);
+        let lhs_split = opened_split(scope, sum, lhs, lhs_source, rhs_source);
+        let rhs_split = opened_split(scope, sum, rhs, rhs_source, lhs_source);
         let lift_log2 = lhs_split.sum.and(rhs_split.sum).lift_log2;
         let levels =
             [(lhs, lhs_split), (rhs, rhs_split)]
@@ -384,14 +409,14 @@ fn opened_split(
     scope: &Scope,
     sum: &TileExpand,
     operand: &TileExpand,
-    other: &TileExpand,
+    source: FragmentSource,
+    other: FragmentSource,
 ) -> ScaleSplit {
-    let source = fragment_source::expand(scope, operand);
     let takes = decodes_codes_as_loaded::expand(scope, sum) && source.decodes_as_loaded();
     ScaleSplit::of(
         operand.clone().__expand_packing_method(scope),
         &operand.carried_scales().scale_levels(scope),
-        source.element(fragment_source::expand(scope, other)),
+        source.element(other),
         takes.then(|| sum.element()),
         DecodeFacts::of_scope(scope),
     )
@@ -649,6 +674,19 @@ pub fn position_in_load(this: &Tile, coords: &Coords<u32>) -> u32 {
     position
 }
 
+/// Where the packed field at `coords` sits within its `u32` word (in fields, `0..per_word`).
+#[cube]
+pub fn position_in_word(this: &Tile, coords: &Coords<u32>) -> u32 {
+    let packing = this.packing();
+    let per_word = comptime!(match packing {
+        Packing::Packed { field } => field.per_word() as u32,
+        Packing::Plain | Packing::Words { .. } => {
+            panic!("Tile::position_in_word: only a packed tile packs fields in a word")
+        }
+    });
+    position_in_load(this, coords).remainder(per_word)
+}
+
 #[cube]
 pub fn scale_word_at(this: &Tile, coords: &Coords<u32>, #[comptime] guard: Guard) -> u32 {
     let packing = this.packing();
@@ -707,6 +745,41 @@ pub fn scale_in_word<S: Numeric>(this: &Tile, word: u32, coords: &Coords<u32>) -
             panic!("Tile::scale_in_word: a tile holding whole words is read as its words")
         }
     }
+}
+
+/// The raw 8-bit scale field at `coords` out of `word`, in its low byte (`0..=255`).
+///
+/// # Assumptions
+///
+/// - `this` stores 8-bit scales, packed four to a word or plain one byte each.
+#[cube]
+pub fn scale_byte_in_word(this: &Tile, word: u32, coords: &Coords<u32>) -> u32 {
+    let packing = this.packing();
+    match comptime!(packing) {
+        Packing::Packed { field } => packed_scale_byte_in_word(this, word, coords, field),
+        Packing::Plain => word & 0xFFu32,
+        Packing::Words { .. } => {
+            panic!("Tile::scale_byte_in_word: a tile holding whole words is read as its words")
+        }
+    }
+}
+
+/// [`scale_byte_in_word`] of a tile packing its 8-bit scales into words as `field`.
+#[cube]
+fn packed_scale_byte_in_word(
+    this: &Tile,
+    word: u32,
+    coords: &Coords<u32>,
+    #[comptime] field: Field,
+) -> u32 {
+    let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word() as u32));
+    let position = position_in_load(this, coords);
+    let shift = if per_word.is_power_of_two() && bits.is_power_of_two() {
+        (position & (per_word - 1)) << bits.trailing_zeros()
+    } else {
+        (position % per_word) * bits
+    };
+    (word >> shift) & 0xFFu32
 }
 
 /// [`scale_in_word`] of a tile packing its values into words as `field`: the field at `coords`.
@@ -833,6 +906,144 @@ mod tests {
 
     fn shared(scope: &Scope, space: &[(Dimension, usize)]) -> TileExpand {
         Tile::__expand_shared::<f32>(scope, Space::new(space), StageStorage::STRIDED)
+    }
+
+    fn packed(scope: &Scope, space: &[(Dimension, usize)], field: Field) -> TileExpand {
+        Tile::__expand_smem::<u32>(
+            scope,
+            Space::new(space),
+            field.per_word(),
+            StageStorage::STRIDED,
+            0,
+        )
+        .__expand_served_as_method(scope, Packing::Packed { field })
+    }
+
+    #[test]
+    fn two_decoded_inputs_select_a_tf32_instruction() {
+        use crate::ops::matmul::instruction::{
+            Instruction,
+            tests::{plain, shape},
+        };
+        use cubecl::ir::{ElemType, FloatKind};
+
+        let scope = test_scope();
+        let tf32 = ElemType::Float(FloatKind::TF32);
+        let mut device = plain();
+        let mut call = shape(16, 16, 8);
+        call.a_type = tf32;
+        call.b_type = tf32;
+        device.features.matmul.cmma.insert(call);
+        scope.device_properties(std::sync::Arc::new(device));
+
+        let out = shared(&scope, &[(M, 16), (N, 16)]);
+        let words = Field::Float(FloatKind::F32);
+        let lhs = packed(&scope, &[(M, 16), (K, 8)], words);
+        let rhs = packed(&scope, &[(N, 16), (K, 8)], words);
+        let sum = out.__expand_accumulator_with_decoded_method::<f32>(
+            &scope,
+            &lhs,
+            &rhs,
+            crate::Semiring::SumProd,
+            Some(tf32),
+        );
+        assert_eq!(
+            sum.__expand_sum_instruction_method(&scope),
+            Instruction::Cmma
+        );
+    }
+
+    #[test]
+    fn a_scaled_plain_input_selects_its_decoded_stage_element() {
+        use crate::ops::matmul::instruction::{
+            Instruction,
+            tests::{F16, plain, shape},
+        };
+
+        let scope = test_scope();
+        let mut device = plain();
+        device.features.matmul.cmma.insert(shape(16, 16, 16));
+        scope.device_properties(std::sync::Arc::new(device));
+
+        let out = shared(&scope, &[(M, 16), (N, 16)]);
+        let scale = Procedural::__expand_constant_tile::<f32>(&scope, 0.5);
+        let lhs = shared(&scope, &[(M, 16), (K, 16)]).__expand_mul_method(&scope, &scale);
+        let rhs = Tile::__expand_shared::<half::f16>(
+            &scope,
+            Space::new(&[(N, 16), (K, 16)]),
+            StageStorage::STRIDED,
+        );
+
+        let sum = out.__expand_accumulator_with_decoded_method::<f32>(
+            &scope,
+            &lhs,
+            &rhs,
+            crate::Semiring::SumProd,
+            Some(F16),
+        );
+        assert_eq!(
+            sum.__expand_sum_instruction_method(&scope),
+            Instruction::Cmma
+        );
+    }
+
+    #[test]
+    fn a_decoded_partner_leaves_the_outer_scale_on_the_sum() {
+        // On RDNA4 a lane run is optional for one instruction and required for a deeper fragment.
+        contract_with_decoded_partner(16);
+        contract_with_decoded_partner(32);
+    }
+
+    fn contract_with_decoded_partner(k: usize) {
+        use crate::Levels;
+        use crate::ops::matmul::instruction::tests::{F16, rdna};
+        use crate::stage::pipeline::payload::base::{StageRequest, stage_one};
+        use crate::stage::rendezvous::base::MeetingExpand;
+        use cubecl::ir::FloatKind;
+        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+        use cubecl::quant::scheme::QuantValue;
+
+        let scope = test_scope();
+        scope.device_properties(std::sync::Arc::new(rdna()));
+        scope.state_mut().target_properties.mma =
+            AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties();
+        let out = shared(&scope, &[(M, 16), (N, 16)]);
+        let blocks = packed(&scope, &[(M, 16)], Field::Fp8(Fp8Format::E4M3));
+        let global = Procedural::__expand_constant_tile::<f32>(&scope, 0.5);
+        let codes = packed(&scope, &[(M, 16), (K, k)], Field::Quant(QuantValue::E2M1))
+            .__expand_mul_method(&scope, &blocks)
+            .__expand_mul_method(&scope, &global)
+            .__expand_scales_kept_beside_method(&scope);
+        let rhs = packed(&scope, &[(N, 16), (K, k)], Field::Float(FloatKind::F32));
+
+        let decoded = Some(F16);
+        let mut sum = out.__expand_accumulator_with_decoded_method::<f32>(
+            &scope,
+            &codes,
+            &rhs,
+            crate::Semiring::SumProd,
+            decoded,
+        );
+        let split = sum.carried_scales().taken_on(Side::Lhs);
+        assert_eq!(split.sum.outer_level_count, 1);
+
+        let spec = StageSpec {
+            level: Levels::leaf(&[(K, k)]).walk_every(&[K]).level(),
+            owner: StageOwner::CUBE,
+            depth: 0,
+            request: StageRequest {
+                storage: StageStorage::STRIDED,
+                width: None,
+                contracted: Some(K),
+                decoded,
+            },
+        };
+        let mut left = stage_one::expand(&scope, &codes, spec.clone());
+        let mut right = stage_one::expand(&scope, &rhs, spec);
+        let meeting = MeetingExpand::Cube;
+        meeting.__expand_fill_method(&scope, &mut left, &codes);
+        meeting.__expand_fill_method(&scope, &mut right, &rhs);
+        sum.__expand_mma_method(&scope, &left, &right);
     }
 
     /// A `4 × 8` sum over `M × N` that decided `TAKEN` for its `lhs` over `M × K`.

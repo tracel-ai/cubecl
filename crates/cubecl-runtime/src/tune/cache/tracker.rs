@@ -111,12 +111,12 @@ impl<K: AutotuneKey> TuneTracker<K> {
             use crate::config::RuntimeConfig;
             use alloc::string::ToString;
 
+            let compilation = &crate::config::CubeClRuntimeConfig::get().compilation;
             Self::open(TuneTableName {
                 hardware: &hardware.to_string(),
                 tuner: name,
-                refuses_register_spills: crate::config::CubeClRuntimeConfig::get()
-                    .compilation
-                    .refuse_register_spills,
+                refuses_register_spills: compilation.refuse_register_spills,
+                opt_level: compilation.opt_level,
             })
         }
 
@@ -211,6 +211,31 @@ impl<K: AutotuneKey> TuneTracker<K> {
     pub fn track_tune(&mut self, key: K, winner_index: usize) -> TuneAnswer {
         self.keys.insert(key, TrackedKey::Tuned { winner_index });
         TuneAnswer::Hit { winner_index }
+    }
+
+    /// Track `winner_index` as the in-memory tune of `key` when `key` is still untracked, without
+    /// writing to the persistent store. With persistence enabled, ignores an election started in an
+    /// earlier environment than the table or the active environment.
+    ///
+    /// # Assumptions
+    ///
+    /// - `winner_index` is a valid index into the candidate list.
+    pub fn track_unmeasured_tune(
+        &mut self,
+        key: K,
+        winner_index: usize,
+        #[cfg(persistence)] generation: u32,
+    ) {
+        #[cfg(persistence)]
+        if self.persistent_cache.is_some()
+            && (self.table.generation != generation
+                || cubecl_environment::environment::generation() != generation)
+        {
+            return;
+        }
+        self.keys
+            .entry(key)
+            .or_insert(TrackedKey::Tuned { winner_index });
     }
 }
 
@@ -577,6 +602,41 @@ mod small_tests {
         };
 
         assert!(!tracker().store_tune(key(), "checksum".into(), value));
+    }
+
+    #[test]
+    fn an_unmeasured_tune_preserves_an_existing_tune() {
+        let mut tracker = tracker();
+        tracker.track_tune(key(), 1);
+        tracker.track_unmeasured_tune(
+            key(),
+            2,
+            #[cfg(persistence)]
+            cubecl_environment::environment::generation(),
+        );
+
+        assert!(matches!(
+            tracker.decided(&key()),
+            TuneAnswer::Hit { winner_index: 1 }
+        ));
+    }
+
+    #[test]
+    fn an_unmeasured_tune_without_a_store_records_regardless_of_generation() {
+        let mut tracker = tracker();
+        #[cfg(persistence)]
+        let stale = tracker.table.generation.wrapping_add(1);
+        tracker.track_unmeasured_tune(
+            key(),
+            2,
+            #[cfg(persistence)]
+            stale,
+        );
+
+        assert!(matches!(
+            tracker.decided(&key()),
+            TuneAnswer::Hit { winner_index: 2 }
+        ));
     }
 }
 

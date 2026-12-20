@@ -1,6 +1,8 @@
 use cubecl_core::{
     self as cubecl, define_scalar, define_size,
-    frontend::polyfills::{expand_byte_permute_polyfill, expand_dp4a_polyfill, powi_int},
+    frontend::polyfills::{
+        expand_byte_permute_polyfill, expand_dp4a_polyfill, float_mod_floor, powi_int,
+    },
     ir::{
         dialect::{
             bitwise::*,
@@ -18,12 +20,11 @@ use cubecl_core::{
 use itertools::Itertools;
 
 use crate::{
-    cuda::packed_ops::packable,
     shared::{
         CppValue,
         convert::{no_half, no_msl_bfloat, promotes_int},
         lowering::LowerOp,
-        shared_op, shared_op_with_out,
+        packable, packable_half, shared_op, shared_op_with_out,
         ty::TypedExtCPP,
         unroll::unrolling,
     },
@@ -73,13 +74,16 @@ macro_rules! operator {
 
 operator!(IAddOp, "+");
 operator!(FAddOp, "+");
+packable_half!(FAddOp);
 operator!(ISubOp, "-");
 operator!(FSubOp, "-");
+packable_half!(FSubOp);
 operator!(SDivOp, "/");
 operator!(UDivOp, "/");
 operator!(FDivOp, "/");
 operator!(IMulOp, "*");
 operator!(FMulOp, "*");
+packable_half!(FMulOp);
 operator!(IEqualOp, "==");
 operator!(FEqualOp, "==");
 operator!(BoolEqualOp, "==");
@@ -141,6 +145,11 @@ impl LowerOp for SModFloorOp {
         )]
     }
 }
+
+self::lower_binop!(FModFloorOp, float_mod_floor, |op, ctx| op
+    .lhs(ctx)
+    .scalar_ty(ctx)
+    .is_float32(ctx));
 
 shared_op_with_out!(FModFloorOp, |op, ctx| {
     let lhs = op.lhs(ctx).name(ctx);

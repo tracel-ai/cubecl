@@ -1,6 +1,8 @@
 //! Where a backend keeps the artifacts it compiled, between runs.
 
 use super::{ArtifactRoot, KernelCacheKey};
+#[cfg(std_io)]
+use crate::config::{CubeClRuntimeConfig, RuntimeConfig};
 use crate::id::KernelId;
 use cubecl_common::hash::{StableHash, StableHasher};
 use cubecl_environment::environment::BuildStamp;
@@ -30,14 +32,13 @@ pub fn compilation_store<K: StoreKey, V: StoreValue>(
 pub(crate) fn persistent_store<K: StoreKey, V: StoreValue>(
     namespace: Namespace,
 ) -> Option<Store<K, V>> {
+    #[cfg(std_io)]
+    if !CubeClRuntimeConfig::get().compilation.cache {
+        return None;
+    }
+
     #[cfg(compilation_cache)]
     {
-        use crate::config::RuntimeConfig;
-
-        if !crate::config::CubeClRuntimeConfig::get().compilation.cache {
-            return None;
-        }
-
         Some(Store::new(
             StoreOptions::new()
                 .storage(namespace)
@@ -45,9 +46,19 @@ pub(crate) fn persistent_store<K: StoreKey, V: StoreValue>(
         ))
     }
 
-    // No file system to persist to; the caller keeps its in-memory map.
     #[cfg(not(compilation_cache))]
     {
+        #[cfg(std_io)]
+        {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                log::warn!(
+                    "Ignoring compilation.cache = true because cubecl-server was built without \
+                     the 'persistence' feature. Enable 'cubecl/persistence' to cache compiled \
+                     kernels between runs."
+                );
+            });
+        }
         let _ = namespace;
         None
     }

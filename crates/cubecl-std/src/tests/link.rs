@@ -1,7 +1,7 @@
 use alloc::{vec, vec::Vec};
 use cubecl_common::device::Device;
+use cubecl_common::future::block_on;
 use cubecl_core::prelude::*;
-use cubecl_environment::future::block_on;
 use cubecl_runtime::{client::Client, runtime::Runtime, server::PeerAccess};
 
 use crate::throughput::link_peer::{PeerCopier, VECTOR_BYTES, launch_peer_load, launch_peer_store};

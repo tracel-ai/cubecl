@@ -1,4 +1,7 @@
-use crate::{MetalDevice, compute::MetalServer};
+use crate::{
+    MetalDevice,
+    compute::{MetalServer, server::MetalComputeServer},
+};
 use cubecl_common::device::{Device, DeviceService};
 use cubecl_core::{
     device::{DeviceId, ServerUtilitiesHandle},
@@ -22,7 +25,7 @@ use objc2_metal::{MTLDevice, MTLGPUFamily};
 #[derive(Debug, Clone)]
 pub struct MetalRuntime;
 
-impl DeviceService for MetalServer {
+impl DeviceService for MetalComputeServer {
     fn init(device_id: DeviceId) -> Self {
         let device = MetalDevice::from_id(device_id);
         let metal_device = resolve(&device).unwrap_or_else(|missing| panic!("{missing}"));
@@ -34,8 +37,18 @@ impl DeviceService for MetalServer {
         // Metal states no total, only the working set it recommends a device
         // stay under before it starts paging, around two thirds of unified
         // memory on Apple silicon. That is the budget `max_memory` asks for.
-        let mem_props = MemoryDeviceProperties::new((*metal_device).maxBufferLength() as u64, 256)
-            .with_max_memory((*metal_device).recommendedMaxWorkingSetSize());
+        // Apple silicon GPUs (`Apple7` and later) require only 4-byte buffer
+        // offset alignment, so 32 bytes covers the widest vectorized loads
+        // (`vec4<f64>`) while letting narrow tensor slices stay zero-copy;
+        // older Metal families keep the 256-byte constant-buffer alignment.
+        let alignment = if metal_device.supportsFamily(MTLGPUFamily::Apple7) {
+            32
+        } else {
+            256
+        };
+        let mem_props =
+            MemoryDeviceProperties::new((*metal_device).maxBufferLength() as u64, alignment)
+                .with_max_memory((*metal_device).recommendedMaxWorkingSetSize());
 
         let hardware_props = HardwareProperties {
             load_width: 128,
@@ -91,11 +104,13 @@ impl DeviceService for MetalServer {
         );
 
         cubecl_cpp::metal::register_metal_features(&mut device_props);
+        device_props.features.host_memory_import = true;
+        device_props.features.file_memory_import = metal_device.hasUnifiedMemory();
 
         let logger = std::sync::Arc::new(cubecl_server::logging::ServerLogger::default());
         let allocator = ContiguousMemoryLayoutPolicy::new(mem_props.alignment as usize);
         let (utilities, captures) = cubecl_core::server::ServerUtilities::init(
-            cubecl_common::device::ServiceId::of::<Self>(device_id),
+            cubecl_common::device::ServiceId::of::<MetalServer>(device_id),
             "metal",
             device_props.clone(),
             MetalRuntime::target_properties(),
@@ -106,7 +121,7 @@ impl DeviceService for MetalServer {
 
         let mem_config = cubecl_core::MemoryConfiguration::default();
 
-        MetalServer::new(
+        MetalComputeServer::new(
             metal_device,
             mem_props.clone(),
             mem_config,

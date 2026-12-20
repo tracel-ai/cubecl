@@ -1,12 +1,12 @@
 //! Data types for recorded and sealed CPU software graphs.
 
 use core::ffi::c_void;
+use cubecl_common::backtrace::BackTrace;
 use cubecl_common::bytes::Bytes;
 use cubecl_core::{
     CubeDim,
     server::{BufferBinding, IoError},
 };
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::{PlironData, PlironEngine, SharedMemoryBlock};
 use cubecl_server::{
     memory_management::{ManagedMemoryBinding, PageGuard, SharedMemoryBindings},

@@ -19,9 +19,8 @@ pub mod io;
 
 pub mod post_processing;
 
-/// Some future utilities that work across environments.
+/// Environment compatibility, persistence and bundles.
 pub use cubecl_environment as environment;
-pub use cubecl_environment::future;
 
 use cubecl_ir::VectorSize;
 use cubecl_runtime::client::Client;
@@ -72,6 +71,7 @@ pub use id::*;
 // Private utils for macros
 #[doc(hidden)]
 pub mod __private {
+    pub use crate::{__cube_debug_local, __cube_debug_stmt, __cube_debug_then_pos};
     pub use alloc::sync::Arc;
     pub use alloc::{format, vec};
     pub use cubecl_runtime::runtime::Runtime;
