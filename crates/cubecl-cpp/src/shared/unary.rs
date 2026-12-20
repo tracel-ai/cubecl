@@ -485,6 +485,34 @@ mod tests {
     }
 
     #[test]
+    fn exp2_flex32_uses_raw_hardware_instruction_on_cuda() {
+        let mut ctx = Context::new();
+        ctx.set_target(Target::Cuda);
+        let flex_attr =
+            ConstantValue::Float(0.5).as_attribute(&ctx, ElemType::Float(FloatKind::Flex32));
+        let flex_input =
+            ConstantOp::new(&mut ctx, boxed_attr_cast(flex_attr).unwrap()).get_result(&ctx);
+        let flex_cpp = OpToCPP::<Shared>::to_cpp(&Exp2Op::new(&mut ctx, flex_input), &ctx);
+        assert!(
+            flex_cpp.contains("ex2.approx.ftz.f32"),
+            "expected the raw instruction for flex32, got {flex_cpp}"
+        );
+
+        #[cfg(feature = "cuda")]
+        {
+            let f16_attr =
+                ConstantValue::Float(0.5).as_attribute(&ctx, ElemType::Float(FloatKind::F16));
+            let f16_input =
+                ConstantOp::new(&mut ctx, boxed_attr_cast(f16_attr).unwrap()).get_result(&ctx);
+            let f16_cpp = OpToCPP::<Shared>::to_cpp(&Exp2Op::new(&mut ctx, f16_input), &ctx);
+            assert!(
+                f16_cpp.contains("hexp2("),
+                "expected hexp2 negative control for f16, got {f16_cpp}"
+            );
+        }
+    }
+
+    #[test]
     fn exp2_is_the_native_function_elsewhere() {
         for target in [Target::Hip, Target::Metal] {
             let cpp = exp2(target);

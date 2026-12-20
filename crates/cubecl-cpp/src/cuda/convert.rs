@@ -311,6 +311,7 @@ fn e8m0_source_prefix(ctx: &Context, input: Value) -> &'static str {
     match_ty!((ty.deref(ctx)) {
         BFloat16Type => "bfloat16raw",
         Float32Type => "float",
+        FloatFlex32Type => "float",
         Float64Type => "double",;
         _ => panic!(
             "e8m0 converts from a bf16, f32 or f64 scalar, got {}",
@@ -334,6 +335,7 @@ fn fp8_source_prefix(ctx: &Context, input: Value) -> &'static str {
         BFloat16Type => "bfloat16raw",
         BFloat16x2Type => "bfloat16raw2",
         Float32Type => "float",
+        FloatFlex32Type => "float",
         Float64Type => "double",;
         _ => unsupported()
     })
@@ -381,6 +383,33 @@ mod tests {
         assert_eq!(
             cast(ConstantValue::Float(2.0), FloatKind::BF16.into(), e8m0()),
             "__nv_cvt_bfloat16raw_to_e8m0(input, __NV_NOSAT, cudaRoundPosInf);\n"
+        );
+        assert_eq!(
+            cast(ConstantValue::Float(2.0), FloatKind::Flex32.into(), e8m0()),
+            "__nv_cvt_float_to_e8m0(input, __NV_NOSAT, cudaRoundPosInf);\n"
+        );
+    }
+
+    #[test]
+    fn flex32_encodes_directly_to_fp8_and_e8m0() {
+        let mut ctx = Context::new();
+        ctx.set_target(Target::Cuda);
+        let flex32_attr = boxed_attr_cast(
+            ConstantValue::Float(1.5).as_attribute(&ctx, ElemType::Float(FloatKind::Flex32)),
+        )
+        .unwrap();
+        let input = ConstantOp::new(&mut ctx, flex32_attr).get_result(&ctx);
+        let e4m3 = Float8E4M3Type::get(&ctx).to_handle();
+        let e8m0 = Float8E8M0Type::get(&ctx).to_handle();
+        assert!(encodes_directly(&ctx, input, e4m3));
+        assert!(encodes_directly(&ctx, input, e8m0));
+        assert_eq!(
+            cast(
+                ConstantValue::Float(1.5),
+                FloatKind::Flex32.into(),
+                FloatKind::E4M3.into()
+            ),
+            "__nv_cvt_float_to_fp8(input, __NV_SATFINITE, __NV_E4M3);\n"
         );
     }
 
