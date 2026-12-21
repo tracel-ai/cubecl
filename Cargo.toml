@@ -218,8 +218,8 @@ llvm-sys = { version = "231", features = [
     "no-llvm-linking",
     "disable-alltargets-init",
 ] }
-# tracel-llvm-bundler = "23.1.0-5"
-tracel-llvm-bundler = { git = "https://github.com/tracel-ai/tracel-llvm.git", rev = "6071e49d1582f9eb1d05d3c56dfcd41d419639b0" }
+tracel-llvm-bundler = "23.1.0-5"
+# tracel-llvm-bundler = { git = "https://github.com/tracel-ai/tracel-llvm.git", rev = "6071e49d1582f9eb1d05d3c56dfcd41d419639b0" }
 # tracel-llvm-bundler = { path = "../tracel-llvm/crates/tracel-llvm-bundler" }
 
 cudarc = { version = "0.19.6", features = [

@@ -5111,8 +5111,9 @@ dependencies = [
 
 [[package]]
 name = "tracel-llvm-bundler"
-version = "23.1.0-4"
-source = "git+https://github.com/tracel-ai/tracel-llvm.git?rev=6071e49d1582f9eb1d05d3c56dfcd41d419639b0#6071e49d1582f9eb1d05d3c56dfcd41d419639b0"
+version = "23.1.0-5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a328ce70c259faa8cba2600bd6e0836d1aa3b1e49f6ac773b37557eb620ded57"
 dependencies = [
  "anyhow",
  "cc",
