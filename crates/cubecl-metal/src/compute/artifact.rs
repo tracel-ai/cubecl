@@ -3,9 +3,8 @@
 
 use crate::MetalCompiler;
 use crate::compute::pipelines::MetalCompiledKernel;
+use cubecl_common::backtrace::BackTrace;
 use cubecl_core::{ir::DeviceProperties, prelude::*};
-use cubecl_cpp::shared::signature::source_forbids_contraction;
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::compiler::CompilationError;
 use cubecl_server::compiler::{ArtifactCompiler, ArtifactId, CompilationRecording};
 use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInformation};
@@ -16,7 +15,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLCompileOptions, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice,
-    MTLLibrary, MTLPipelineOption,
+    MTLLibrary, MTLMathFloatingPointFunctions, MTLMathMode, MTLPipelineOption,
 };
 
 /// Compiles kernels to MSL for one Metal device, and has the device build
@@ -25,7 +24,7 @@ use objc2_metal::{
 /// The device is shared by every thread compiling at once: Metal's device
 /// and the pipeline states it creates are thread-safe.
 #[derive(Debug)]
-pub(crate) struct MetalArtifactCompiler {
+pub struct MetalArtifactCompiler {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     properties: DeviceProperties,
     options: cubecl_cpp::shared::CompilationOptions,
@@ -134,6 +133,15 @@ impl ArtifactCompiler for MetalArtifactCompiler {
             pipeline: Some(pipeline),
         })
     }
+
+    /// Shares only the device-independent MSL entry; each peer builds its own pipeline on its own
+    /// Metal device during [`CompilationTarget::load`](cubecl_server::compiler::CompilationTarget::load).
+    fn share_artifact(artifact: &MetalArtifact) -> Option<MetalArtifact> {
+        Some(MetalArtifact {
+            entry: artifact.entry.clone(),
+            pipeline: None,
+        })
+    }
 }
 
 impl MetalArtifactCompiler {
@@ -155,17 +163,32 @@ impl MetalArtifactCompiler {
         entrypoint_name: &str,
         cube_dim: CubeDim,
     ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, CompilationError> {
+        objc2::rc::autoreleasepool(|_| {
+            self.create_pipeline_inner(source, entrypoint_name, cube_dim)
+        })
+    }
+
+    fn create_pipeline_inner(
+        &self,
+        source: &str,
+        entrypoint_name: &str,
+        cube_dim: CubeDim,
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, CompilationError> {
         use objc2_metal::MTLDevice;
 
         let source_ns = NSString::from_str(source);
 
-        // The driver's default options, as wgpu-msl compiles the same MSL with: its newest
-        // language version and fast math, so the two Metal runtimes give the same results. Fast
-        // math contracts whatever the source's pragma says, so a kernel that turned contraction
-        // off compiles without it.
+        // Safe math with precise functions, as CUDA, HIP and the CPU runtime compile: a product
+        // fuses where the source calls `fma`, not wherever the driver finds one, and NaN and Inf
+        // are kept. Fast math is the driver's default.
         let options = MTLCompileOptions::new();
-        #[allow(deprecated)]
-        options.setFastMathEnabled(!source_forbids_contraction(source));
+        if objc2::available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0) {
+            options.setMathMode(MTLMathMode::Safe);
+            options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
+        } else {
+            #[allow(deprecated)]
+            options.setFastMathEnabled(false);
+        }
         let library = self
             .device
             .newLibraryWithSource_options_error(&source_ns, Some(&options))

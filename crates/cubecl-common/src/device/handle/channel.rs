@@ -4,9 +4,9 @@ use crate::device::{
         CallError, DeviceHandleSpec, ServiceCloseError, ServiceCreationError, SpawnedCall, exit,
     },
 };
+use crate::future::channel::oneshot;
+use crate::stream::StreamId;
 use core::time::Duration;
-use cubecl_environment::future::channel::oneshot;
-use cubecl_environment::stream::StreamId;
 use hashbrown::{HashMap, HashSet};
 use std::{
     any::{Any, TypeId},
@@ -56,6 +56,22 @@ impl DeviceHandleSpec for ChannelDeviceHandle {
         let state = ChannelDeviceState::init::<S>(device_id, None).unwrap();
 
         Self { state }
+    }
+
+    fn try_get<S: DeviceService>(device_id: DeviceId) -> Option<Self> {
+        let key = (
+            RunnerId {
+                device: device_id,
+                stage: S::stage(),
+            },
+            TypeId::of::<S>(),
+        );
+        let guard = CHANNELS.lock();
+        guard
+            .as_ref()
+            .and_then(|registry| registry.channels.get(&key))
+            .cloned()
+            .map(|state| Self { state })
     }
 
     fn device_id(&self) -> DeviceId {

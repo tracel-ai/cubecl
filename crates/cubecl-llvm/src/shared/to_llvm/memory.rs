@@ -249,6 +249,117 @@ impl ToLLVMDialect for StructFieldOp {
     }
 }
 
+/// Whether `ptr_ty` points into a read-only non-peer streaming global binding.
+pub(crate) fn is_streaming_load(ctx: &Context, ptr_ty: TypeHandle) -> bool {
+    let ptr_ty = ptr_ty.deref(ctx);
+    let Some(CubePointerType {
+        address_space: AddressSpace::Global(position),
+        ..
+    }) = ptr_ty.downcast_ref::<CubePointerType>()
+    else {
+        return false;
+    };
+    ctx.try_aux_ty::<crate::shared::StreamingBindings>()
+        .is_some_and(|bindings| bindings.contains(*position))
+}
+
+/// Attach `!nontemporal !{i32 1}` metadata to `load` so backends emit streaming cache hints.
+fn attach_nontemporal(ctx: &mut Context, load: Ptr<Operation>) {
+    use pliron_llvm::metadata::{MdNodeAttr, MdOperandAttr, attach_new_metadata};
+
+    let i32_ty = IntegerType::get(ctx, 32, Signedness::Signless);
+    let one = IntegerAttr::new(i32_ty, APInt::from_u64(1, bw(32)));
+    let node = MdNodeAttr::new_tuple(vec![MdOperandAttr::Constant(Box::new(one))]);
+    attach_new_metadata(ctx, load, "nontemporal", node).expect("a load should be inside a module");
+}
+
+#[cfg(feature = "nvptx")]
+fn trunc_to_i8(ctx: &mut Context, rewriter: &mut DialectConversionRewriter, value: Value) -> Value {
+    let i8_ty = IntegerType::get(ctx, 8, Signedness::Signless).into();
+    let op = llvm::TruncOp::new(ctx, value, i8_ty);
+    insert(ctx, rewriter, &op)
+}
+
+#[cfg(feature = "nvptx")]
+fn pack_i32_lanes(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    raw: Value,
+    count: usize,
+) -> Value {
+    use crate::nvptx::registers::{insert_lane, poison, unpack_registers};
+
+    let lanes = unpack_registers(ctx, rewriter, raw, count);
+    let elem_ty = i32_ty(ctx);
+    let vec_ty = LlvmVectorType::get(ctx, elem_ty, count as u32, VectorTypeKind::Fixed).into();
+    let mut vec = poison(ctx, rewriter, vec_ty);
+    for (i, lane) in lanes.into_iter().enumerate() {
+        vec = insert_lane(ctx, rewriter, vec, lane, i);
+    }
+    vec
+}
+
+/// Emit an evict-first PTX load (`ld.global.cs`) on NVPTX for a read-only non-peer streaming
+/// binding, since LLVM's NVPTX backend lowers read-only loads with `!nontemporal` to `ld.global.nc`
+/// instead of `ld.global.cs`.
+#[cfg(feature = "nvptx")]
+fn try_nvptx_streaming_load(
+    ctx: &mut Context,
+    rewriter: &mut DialectConversionRewriter,
+    ptr: Value,
+    res_cube_ty: TypeHandle,
+    res_ty: TypeHandle,
+) -> Option<Value> {
+    use crate::{
+        nvptx::{address::NvptxSpace, registers::registers_result_ty},
+        shared::plane::bitcast,
+    };
+
+    if ctx.target() != LlvmTarget::Nvptx {
+        return None;
+    }
+    let size = res_cube_ty.try_size(ctx)?;
+    if res_cube_ty.align(ctx) != size || whole_bytes(ctx, res_ty) != Some(size as u32) {
+        return None;
+    }
+    let i16_ty: TypeHandle = IntegerType::get(ctx, 16, Signedness::Signless).into();
+    let i32_ty = i32_ty(ctx);
+    let i64_ty = i64_ty(ctx);
+    let (template, constraints, reg_tys) = match size {
+        1 => ("ld.global.cs.u8 $0, [$1];", "=h,l", vec![i16_ty]),
+        2 => ("ld.global.cs.b16 $0, [$1];", "=h,l", vec![i16_ty]),
+        4 => ("ld.global.cs.b32 $0, [$1];", "=r,l", vec![i32_ty]),
+        8 => (
+            "ld.global.cs.v2.b32 {$0, $1}, [$2];",
+            "=r,=r,l",
+            vec![i32_ty, i32_ty],
+        ),
+        16 => (
+            "ld.global.cs.v4.b32 {$0, $1, $2, $3}, [$4];",
+            "=r,=r,=r,=r,l",
+            vec![i32_ty, i32_ty, i32_ty, i32_ty],
+        ),
+        _ => return None,
+    };
+
+    let global_ptr = NvptxSpace::Global.cast(ctx, rewriter, ptr);
+    let ptr_to_int = llvm::PtrToIntOp::new(ctx, global_ptr, i64_ty);
+    let addr = insert(ctx, rewriter, &ptr_to_int);
+    let count = reg_tys.len();
+    let asm_ty = registers_result_ty(ctx, reg_tys);
+    // Keep `has_side_effects = true` so LLVM never speculatively hoists a guarded `ld.global.cs`
+    // past an overhang bounds check (which would fault with illegal memory access).
+    let asm = llvm::InlineAsmOp::new(ctx, asm_ty, vec![addr], template, constraints, true);
+    let raw = insert(ctx, rewriter, &asm);
+    let bits = match size {
+        1 => trunc_to_i8(ctx, rewriter, raw),
+        2 | 4 => raw,
+        8 | 16 => pack_i32_lanes(ctx, rewriter, raw, count),
+        _ => unreachable!("streaming load size should be 1, 2, 4, 8, or 16"),
+    };
+    Some(bitcast(ctx, rewriter, bits, res_ty))
+}
+
 #[op_interface_impl]
 impl ToLLVMDialect for LoadOp {
     fn rewrite(
@@ -258,6 +369,10 @@ impl ToLLVMDialect for LoadOp {
         operands_info: &OperandsInfo,
     ) -> Result<()> {
         let ptr = self.ptr(ctx);
+        let ptr_cube_ty = operands_info
+            .lookup_most_recent_type(ptr)
+            .unwrap_or_else(|| ptr.get_type(ctx));
+        let streaming = is_streaming_load(ctx, ptr_cube_ty);
         let result = self.get_result(ctx);
         let res_cube_ty = operands_info
             .lookup_most_recent_type(result)
@@ -265,9 +380,20 @@ impl ToLLVMDialect for LoadOp {
         let align = type_alignment(ctx, res_cube_ty);
         let res_ty = cube_type_to_llvm(ctx, res_cube_ty);
 
+        #[cfg(feature = "nvptx")]
+        if streaming
+            && let Some(loaded) = try_nvptx_streaming_load(ctx, rewriter, ptr, res_cube_ty, res_ty)
+        {
+            rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![loaded]);
+            return Ok(());
+        }
+
         let load = llvm::LoadOp::new(ctx, ptr, res_ty);
         load.set_alignment(ctx, align);
         rewriter.insert_op(ctx, &load);
+        if streaming {
+            attach_nontemporal(ctx, load.get_operation());
+        }
         rewriter.replace_operation_with_values(
             ctx,
             self.get_operation(),

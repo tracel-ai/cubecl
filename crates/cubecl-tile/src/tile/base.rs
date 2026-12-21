@@ -68,6 +68,7 @@ use crate::tile::index::IndexTable;
 use crate::tile::init;
 use crate::tile::kind::base::{TileKind, TileKindExpand};
 use crate::tile::kind::memory::access;
+use crate::tile::kind::memory::access::Widening;
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
 use crate::tile::kind::memory::view::decoded;
@@ -158,7 +159,7 @@ impl Tile {
     /// The factor of `lhs · rhs` on `side`, loaded into the fragments this accumulator's
     /// [`mma`](Tile::mma) of them loads it into: what a kernel loads ahead of the contraction,
     /// handing `mma` both factors' fragments after. The factor as it is where the contraction
-    /// loads no grid of its own.
+    /// loads neither a fragment grid nor a single manual-MMA fragment of its own.
     ///
     /// # Assumptions
     ///
@@ -198,6 +199,10 @@ impl Tile {
     /// - An operand packed under scales is the one this sum was opened over, a window of it, a
     ///   stage of it filled for this sum, or fragments [`factor_fragments`](Tile::factor_fragments)
     ///   loaded of it for this sum.
+    /// - Into a [register sum](Tile::register_accumulator), a gathered or computed operand is
+    ///   unscaled, such an `lhs` is a buffer or a recipe evaluated whole at each coordinate, and
+    ///   the walk fills the block the sum was opened with: the same rows, columns, line width and
+    ///   contracted values a step, and one matrix.
     ///
     /// # Guarantees
     ///
@@ -209,6 +214,9 @@ impl Tile {
     ///
     /// - Expansion panics when an operand is decoded under another split than the one this sum
     ///   decided for it, which breaks the Assumption.
+    /// - Expansion panics where a register sum is handed a gathered or computed operand that is
+    ///   scaled, a factorized `lhs`, or operands whose walk does not fill its block: its rows,
+    ///   columns, line width, contracted values a step and one matrix.
     pub fn mma(&mut self, lhs: &Tile, rhs: &Tile) {
         matmul::mma(self, lhs, rhs, FragmentLoads::Whole)
     }
@@ -295,6 +303,14 @@ impl Tile {
     ///
     /// - Every operand contracted into the sum is `lhs` or `rhs`, a window of one, a stage of
     ///   one, or fragments of one loaded for this sum ([`mma`](Tile::mma)).
+    /// - `semiring` is [`Semiring::SumProd`] and the device supports the product.
+    /// - If the tile layer must walk the leaf in steps along the contraction, exactly one
+    ///   contracted dimension has extent greater than one.
+    /// - If the tile layer must subdivide the output leaf into instruction cells, its rows
+    ///   and columns each span one dimension. For other layouts, specify the steps or cells
+    ///   explicitly as a level below the leaf.
+    /// - With plane group MMA, each group owns a distinct output box. Plane groups split
+    ///   only dimensions present in the output.
     ///
     /// # Guarantees
     ///
@@ -302,15 +318,44 @@ impl Tile {
     ///
     /// # Panics
     ///
-    /// - Expansion panics in [`mma`](Tile::mma) when the Assumption is broken by a read under
-    ///   another split.
+    /// - Opening the sum panics during expansion if no instruction matches, the semiring
+    ///   differs from [`Semiring::SumProd`], or the placement violates the restrictions on
+    ///   implicit steps, cell subdivision or plane group ownership.
+    /// - [`mma`](Tile::mma) panics during expansion if a read uses a different scale split.
     pub fn accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] semiring: Semiring,
     ) -> Tile {
-        accumulator::accumulator::<EA>(self, lhs, rhs, semiring)
+        self.accumulator_with_decoded::<EA>(lhs, rhs, semiring, comptime!(None))
+    }
+
+    /// Open an [`accumulator`](Self::accumulator) before staging, declaring the element
+    /// the fill decodes operands into. A plain operand can also be decoded when the
+    /// fill applies its scales.
+    ///
+    /// # Assumptions
+    ///
+    /// - The assumptions of [`accumulator`](Self::accumulator) apply. Each decoded stage
+    ///   holds the declared element when one is supplied.
+    ///
+    /// # Guarantees
+    ///
+    /// - Instruction selection and scale splitting use `decoded` only for operands decoded
+    ///   by the fill. With `None`, this is equivalent to [`accumulator`](Self::accumulator).
+    ///
+    /// # Panics
+    ///
+    /// - As for [`accumulator`](Self::accumulator).
+    pub fn accumulator_with_decoded<EA: Numeric>(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] semiring: Semiring,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Tile {
+        accumulator::accumulator::<EA>(self, lhs, rhs, semiring, decoded)
     }
 
     /// [`accumulator`](Tile::accumulator) for a sum whose rows are scaled between its products, as
@@ -344,7 +389,14 @@ impl Tile {
 
     /// What this output sums `lhs · rhs` into under `semiring`, at the element `EA`, opened at
     /// the semiring's identity: a register block run under `config`, each unit holding its own
-    /// cells. Asks nothing of the hardware.
+    /// cells. Asks nothing of the hardware. An operand gathered through its projection or computed
+    /// from its coordinates is read a cell at a time. A sum opened against one, whose step
+    /// contracts more than one value, holds partials of each cell, so it can only be drained.
+    ///
+    /// # Guarantees
+    ///
+    /// - The block holds the sum, at `EA`, of every [`mma`](Tile::mma) since it was opened, and
+    ///   nothing is written before it drains.
     pub fn register_accumulator<EA: Numeric>(
         &self,
         lhs: &Tile,
@@ -458,7 +510,33 @@ impl Tile {
         &self,
         #[comptime] writers: usize,
     ) -> SmemSlotsAccumulation<A> {
-        smem_slots::smem_slots_accumulation::<A>(self, writers)
+        smem_slots::smem_slots_accumulation::<A>(self, writers, true)
+    }
+
+    /// [`smem_slots_accumulation`](Tile::smem_slots_accumulation), eliding the entry cube barrier
+    /// when `reused` is `false`.
+    ///
+    /// # Assumptions
+    ///
+    /// - `writers >= 1`.
+    /// - When `reused` is `false`, this accumulator is opened at most once per cube and no shared
+    ///   memory was allocated and freed earlier in the same cube.
+    ///
+    /// # Guarantees
+    ///
+    /// - When `reused` is `true`, synchronizes the cube before declaring the slot buffer so prior
+    ///   iterations and freed shared allocations finish before reuse.
+    /// - When `reused` is `false`, issues no entry cube barrier.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, when `writers == 0` or when `self` has a dynamic extent.
+    pub fn smem_slots_accumulation_reused<A: Numeric>(
+        &self,
+        #[comptime] writers: usize,
+        #[comptime] reused: bool,
+    ) -> SmemSlotsAccumulation<A> {
+        smem_slots::smem_slots_accumulation::<A>(self, writers, reused)
     }
 
     /// This tile's own box at this depth.
@@ -507,6 +585,12 @@ impl Tile {
         queries::is_shared(self)
     }
 
+    /// Whether reads of this tile must mask an overhanging window, underflowing signed origin, or
+    /// clamping boundary.
+    pub fn overhangs(&self) -> comptime_type!(bool) {
+        queries::overhangs(self)
+    }
+
     /// This operand's window at `from` on `dimension`, reading zero past `until` (both in
     /// elements), and the scales it carries that span `dimension` windowed with it. A `from` known
     /// at expansion to be 0 moves neither.
@@ -521,6 +605,38 @@ impl Tile {
     /// As the kernel expands, where another dimension breaks that Assumption.
     pub fn within(&self, #[comptime] dimension: Dimension, from: usize, until: usize) -> Tile {
         navigation::within(self, dimension, from, until)
+    }
+
+    /// This operand's run of a buffer packed with several: the window as if the buffer started
+    /// `from` elements on along the axis `dimension` reads, its origin there moved by `shift`.
+    ///
+    /// # Assumptions
+    ///
+    /// - This tile is a window of a strided buffer holding unpacked, unscaled values, addressed
+    ///   from one start by its strides and, in shared memory, laid in its Space's order.
+    /// - `dimension` reads exactly one axis of the buffer, outside a load where a load holds more
+    ///   than one value.
+    /// - Past its edge every other axis is unchecked, clamps or reads zero: a window reads one
+    ///   fill.
+    /// - The values are read through the tile's operations: [`values`](Tile::values) ignores a
+    ///   window.
+    ///
+    /// # Guarantees
+    ///
+    /// The tile reads zero and skips writes outside `[0, extent)` along that axis, and past the
+    /// buffer's end, whether its operand is direct or gathered.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where one of the first three Assumptions is broken.
+    pub fn rebased_along(
+        &self,
+        #[comptime] dimension: Dimension,
+        from: usize,
+        shift: i32,
+        extent: usize,
+    ) -> Tile {
+        navigation::rebased_along_parts(self, dimension, from, shift, extent)
     }
 
     /// The Restriction of this tile: its values at `index` along `dimension`, as a tile on the
@@ -555,9 +671,54 @@ impl Tile {
     /// As the kernel expands, where this tile breaks an Assumption a kernel can see: on a
     /// `dimension` not in its Space, on a kind that is not memory, naming it, on a backing reached
     /// through a call, on scales, on an `index` past a static extent, and on a window or a
-    /// `dimension` the third and fourth Assumptions exclude.
+    /// `dimension` the third and fourth Assumptions exclude. A window [`widened`](Self::widened)
+    /// past one value a load is refused along its innermost dimension, which the third Assumption
+    /// excludes.
     pub fn restricted(&self, #[comptime] dimension: Dimension, #[comptime] index: usize) -> Tile {
         navigation::restricted_parts(self, dimension, index)
+    }
+
+    /// Re-view this tile at the widest vector width the scope's device properties, buffer
+    /// alignment, and layout allow, without copying.
+    ///
+    /// # Assumptions
+    ///
+    /// - None: any tile may be passed.
+    ///
+    /// # Guarantees
+    ///
+    /// - The result has the same Space, placement, element, and scales as `self`, aliasing the
+    ///   same values at a vector width greater than or equal to `self`'s.
+    /// - Leaves `self` unchanged at its current vector width exactly when
+    ///   [`widening`](Self::widening) is [`Widening::Refused`], which names why.
+    /// - Where it widens a tile of one value a load, a load of the result spans several values
+    ///   along the innermost dimension, so [`restricted`](Self::restricted) along that dimension
+    ///   panics on the result though it served `self`.
+    /// - Allocates, copies, and synchronizes nothing.
+    pub fn widened(&self) -> Tile {
+        navigation::widened_parts(self)
+    }
+
+    /// What [`widened`](Self::widened) makes of this tile: the vector width it re-views the tile
+    /// at, or why it leaves the tile at its own.
+    ///
+    /// # Assumptions
+    ///
+    /// - None: any tile may be passed.
+    ///
+    /// # Guarantees
+    ///
+    /// - It is [`Widening::Wider`] with the vector size [`widened`](Self::widened) re-views this
+    ///   tile at exactly when `widened` widens it, and otherwise [`Widening::Refused`] with the
+    ///   first condition this tile fails.
+    pub fn widening(&self) -> comptime_type!(Widening) {
+        navigation::widening_parts(self)
+    }
+
+    /// The page table entry this already-cut tile's window was pinned with, or
+    /// [`PageEntry::unlisted`] if it is not read through a page table.
+    pub(crate) fn pinned_page_entry(&self) -> PageEntry {
+        navigation::pinned_page_entry(self)
     }
 
     /// Cuts `region` and returns the page table entry that window was cut with, loaded from the
@@ -567,11 +728,10 @@ impl Tile {
         navigation::read_page_entry(self, region)
     }
 
-    /// This tile, its cuts taking their page from `entry` where they name its sequence and column,
-    /// and from the table otherwise. `entry` must come from a tile reading the same table, keys
-    /// handing theirs to values included: it is neither checked nor clamped to the pool, so an
-    /// entry from another table reads the page that table lists. A tile not read through a page
-    /// table is unchanged.
+    /// This tile, its cuts taking their page from `entry` (clamped to this pool) where they name
+    /// its sequence and column, and from the table otherwise. `entry` should come from a tile
+    /// reading the same table, keys handing theirs to values included. A tile not read through a
+    /// page table is unchanged.
     pub fn with_page_entry(&self, entry: &PageEntry) -> Tile {
         navigation::with_page_entry(self, entry)
     }
@@ -1440,6 +1600,17 @@ impl Tile {
         scales::scale_in_word::<S>(self, word, coords)
     }
 
+    /// Where the packed field at `coords` sits within its `u32` word (in fields).
+    pub(crate) fn position_in_word(&self, coords: &Coords<u32>) -> u32 {
+        scales::position_in_word(self, coords)
+    }
+
+    /// The raw 8-bit scale field at `coords` out of `word`, in its low byte (`0..=255`).
+    #[allow(dead_code)] // Reached through its expand, from `scaled.rs`.
+    pub(crate) fn scale_byte_in_word(&self, word: u32, coords: &Coords<u32>) -> u32 {
+        scales::scale_byte_in_word(self, word, coords)
+    }
+
     /// The load of these scales holding the one covering the value at `coords` of a tile spanning
     /// `values` written as `scales`, the mirror of [`scale_for`](Tile::scale_for)
     /// ([`Factor::write_at`]).
@@ -1516,6 +1687,16 @@ impl Tile {
         matrix::matrix_packed::<T, W>(self, dimensions, i)
     }
 
+    /// The `i`-th batch matrix of a packed tile as its raw stored `u32` words (`WP` words a load),
+    /// unmasked where the tile does not overhang its buffer.
+    pub(crate) fn matrix_words<WP: Size>(
+        &self,
+        #[comptime] dimensions: MatrixDimensions,
+        i: usize,
+    ) -> MatrixView<'_, Vector<u32, WP>> {
+        matrix::matrix_words::<WP>(self, dimensions, i)
+    }
+
     /// The fragment's grouped matrix, unpacked if packed; `cols` is in scalars.
     pub(crate) fn fragment_matrix_packed<T: Numeric, W: Size>(
         &self,
@@ -1588,6 +1769,11 @@ impl Tile {
         #[comptime] dimension: Dimension,
     ) -> comptime_type!(usize) {
         slices::slices_per_unit(self, dimension)
+    }
+
+    /// Slices along `dimension` the tile holds in all, whichever unit keeps them.
+    pub(crate) fn slices_along(&self, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
+        comptime!(self.placement().space.shape().slices_along(dimension))
     }
 }
 
@@ -1667,6 +1853,16 @@ impl Tile {
         scales::unscaled(self)
     }
 
+    /// This tile stripped of its carried scales, together with the one whole scale every value
+    /// shared (`1` when unscaled).
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, when any carried scale varies along a dimension.
+    pub(crate) fn take_whole_scale(&self) -> (Tile, f32) {
+        scales::take_whole_scale(self)
+    }
+
     /// The innermost level of the scales these values carry, alone: what a block-scaled
     /// instruction reads a scale of per block.
     pub(crate) fn innermost_factor(&self) -> Factor {
@@ -1696,6 +1892,15 @@ impl Tile {
         scales::fragment_source(self)
     }
 
+    /// What fragments will load after staging. A memory operand decoded by the fill
+    /// takes the declared element. With no declaration, keep the usual inference.
+    pub(crate) fn staged_fragment_source(
+        &self,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> comptime_type!(FragmentSource) {
+        scales::staged_fragment_source(self, decoded)
+    }
+
     /// This stage of `operand` with `operand`'s scales staged beside it as `spec` shapes it,
     /// where a stage keeps them beside it ([`decodes`](Tile::decodes)); itself otherwise.
     pub(crate) fn with_scales_staged(&self, operand: &Tile, #[comptime] spec: StageSpec) -> Tile {
@@ -1706,8 +1911,14 @@ impl Tile {
     /// Split of each operand, decided here and recorded on the sum, which every read of the
     /// operand into it and its drain follow ([`ScaleSplit`]). The drain applies what it takes
     /// once a cell.
-    pub(crate) fn with_operand_scales(&self, lhs: &Tile, rhs: &Tile) -> Tile {
-        scales::with_operand_scales(self, lhs, rhs)
+    pub(crate) fn with_operand_scales(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] lhs_source: FragmentSource,
+        #[comptime] rhs_source: FragmentSource,
+    ) -> Tile {
+        scales::with_operand_scales(self, lhs, rhs, lhs_source, rhs_source)
     }
 
     /// `operand` as a contraction into this sum reads it, marked with the split its decode
@@ -1890,11 +2101,20 @@ impl Iterable for TileExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
         let walk = self.__expand_walk_method(scope);
         if walk.const_len() == Some(1) {
             walk.expand_unroll(scope, body)
         } else {
-            walk.expand(scope, body)
+            walk.expand_with_likely_uniform(scope, likely_uniform, body)
         }
     }
 
@@ -1908,7 +2128,17 @@ impl Iterable for &TileExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.clone().expand(scope, body)
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
+        self.clone()
+            .expand_with_likely_uniform(scope, likely_uniform, body)
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
@@ -1923,6 +2153,7 @@ mod tests {
     use crate::space::base::Space;
     use crate::space::dimension::Dimension;
     use crate::stage::base::StageStorage;
+    use crate::tile::kind::memory::access::WideningRefusal;
     use crate::tile::kind::plane::base::PlaneTile;
     use crate::tile::kind::plane::registers::{Accumulation, RegisterData};
     use cubecl::ir::Scope;
@@ -2058,6 +2289,32 @@ mod tests {
     }
 
     #[test]
+    fn a_scaled_tile_is_not_widened() {
+        let scope = test_scope();
+        let values = shared(&scope, &[(ROW, 4), (COL, 8)]);
+        let scale = shared(&scope, &[(ROW, 4), (COL, 8)]);
+
+        let scaled = values.__expand_mul_method(&scope, &scale);
+
+        assert_eq!(
+            scaled.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::Scaled)
+        );
+    }
+
+    #[test]
+    fn a_recipe_is_not_widened() {
+        let scope = test_scope();
+        let recipe = Procedural::__expand_zero::<f32>(&scope, Space::new(&[(ROW, 4), (COL, 8)]))
+            .__expand_tile_method::<f32>(&scope);
+
+        assert_eq!(
+            recipe.__expand_widening_method(&scope),
+            Widening::Refused(WideningRefusal::NotMemory)
+        );
+    }
+
+    #[test]
     #[should_panic(expected = "a scale is looked up at the value's coordinates")]
     fn mul_refuses_a_scale_varying_where_the_values_do_not() {
         let scope = test_scope();
@@ -2065,5 +2322,36 @@ mod tests {
         let scale = shared(&scope, &[(COL, 8)]);
 
         values.__expand_mul_method(&scope, &scale);
+    }
+
+    #[test]
+    fn a_scaled_tile_stays_at_its_width_when_widened() {
+        use std::sync::Arc;
+        let scope = test_scope();
+        let mut device = crate::test_scope::bare_device();
+        device.features.memory_reinterpret = true;
+        device.features.alignment = true;
+        scope.state_mut().device_properties = Some(Arc::new(device));
+        let values = shared(&scope, &[(ROW, 4), (COL, 16)]);
+        let scale = shared(&scope, &[(ROW, 4), (COL, 16)]);
+        let scaled = values.__expand_mul_method(&scope, &scale);
+
+        let widened = scaled.__expand_widened_method(&scope);
+        assert_eq!(widened.__expand_vector_size_method(&scope), 1);
+    }
+
+    #[test]
+    fn a_non_memory_tile_stays_unchanged_when_widened() {
+        use std::sync::Arc;
+        let scope = test_scope();
+        let mut device = crate::test_scope::bare_device();
+        device.features.memory_reinterpret = true;
+        device.features.alignment = true;
+        scope.state_mut().device_properties = Some(Arc::new(device));
+        let recipe = Procedural::__expand_zero::<f32>(&scope, Space::new(&[(ROW, 4), (COL, 16)]))
+            .__expand_tile_method::<f32>(&scope);
+
+        let widened = recipe.__expand_widened_method(&scope);
+        assert_eq!(widened.place.space, recipe.place.space);
     }
 }

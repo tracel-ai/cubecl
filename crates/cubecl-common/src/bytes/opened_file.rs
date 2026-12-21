@@ -19,7 +19,7 @@ use std::{fs::File, path::PathBuf, sync::Arc};
 /// # Examples
 ///
 /// ```no_run
-/// use cubecl_environment::bytes::{Bytes, OpenedFile};
+/// use cubecl_common::bytes::{Bytes, OpenedFile};
 ///
 /// let path = "weights.bin";
 /// let opened = OpenedFile::new(std::fs::File::open(path).unwrap(), path);

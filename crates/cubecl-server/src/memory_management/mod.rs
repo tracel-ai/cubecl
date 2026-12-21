@@ -7,6 +7,7 @@ pub use cubecl_runtime::memory_management::*;
 
 pub(crate) mod memory_pool;
 
+mod allocation;
 mod error_graph;
 mod failure_id;
 mod taint;
@@ -15,6 +16,7 @@ mod taint;
 #[cfg(multi_threading)]
 pub mod drop_queue;
 
+pub use allocation::*;
 pub use error_graph::*;
 pub use failure_id::*;
 pub use taint::*;

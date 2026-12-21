@@ -1,13 +1,38 @@
 use super::*;
 use crate::tensor::layout::*;
 use cubecl::prelude::*;
-use cubecl_core::{self as cubecl, prelude::barrier::Barrier};
+use cubecl_core::{self as cubecl, prelude::barrier::Barrier, unexpanded};
 
 // We don't know the linear layout, so only implement TMA loads/stores
 macro_rules! impl_tensor_map {
     ($dim: literal, $coords: ty, $($val: ident),*) => {
         paste::paste! {
-            impl<T: CubePrimitive> ViewOperations<T, $coords> for TensorMap<T, Tiled> {}
+            impl<T: CubePrimitive> ViewOperations<T, $coords> for TensorMap<T, Tiled> {
+                fn read(&self, _: $coords) -> T {
+                    unexpanded!()
+                }
+                fn read_checked(&self, _: $coords) -> T {
+                    unexpanded!()
+                }
+                fn read_masked(&self, _: $coords, _: T) -> T {
+                    unexpanded!()
+                }
+                fn read_unchecked(&self, _: $coords) -> T {
+                    unexpanded!()
+                }
+                fn as_linear_slice(&self, _: $coords, _: $coords) -> &[T] {
+                    unexpanded!()
+                }
+                fn tensor_map_load(&self, _: &Barrier, _: &mut [T], _: $coords) {
+                    unexpanded!()
+                }
+                fn shape(&self) -> $coords {
+                    unexpanded!()
+                }
+                fn is_in_bounds(&self, _: $coords) -> bool {
+                    unexpanded!()
+                }
+            }
             impl<T: CubePrimitive> ViewOperationsExpand<T, $coords> for NativeExpand<TensorMap<T, Tiled>> {
                 fn __expand_read_method(
                     &self,
@@ -79,7 +104,20 @@ macro_rules! impl_tensor_map {
                 }
             }
 
-            impl<T: CubePrimitive> ViewOperationsMut<T, $coords> for TensorMap<T, Tiled> {}
+            impl<T: CubePrimitive> ViewOperationsMut<T, $coords> for TensorMap<T, Tiled> {
+                fn write(&self, _: $coords, _: T) {
+                    unexpanded!()
+                }
+                fn write_checked(&self, _: $coords, _: T) {
+                    unexpanded!()
+                }
+                fn as_linear_slice_mut(&self, _: $coords, _: $coords) -> &mut [T] {
+                    unexpanded!()
+                }
+                fn tensor_map_store(&self, _: &[T], _: $coords) -> Pending<()> {
+                    unexpanded!()
+                }
+            }
             impl<T: CubePrimitive> ViewOperationsMutExpand<T, $coords> for NativeExpand<TensorMap<T, Tiled>> {
                 fn __expand_write_method(
                     &self,
@@ -142,7 +180,32 @@ impl_tensor_map!(5, Coords5i, x, y, z, v, w);
 macro_rules! impl_tensor_map_im2col {
     ($dim: literal, $coords: ty, $($pos: ident),*; $($offs: ident),*) => {
         paste::paste! {
-            impl<T: CubePrimitive> ViewOperations<T, $coords> for TensorMap<T, Im2col> {}
+            impl<T: CubePrimitive> ViewOperations<T, $coords> for TensorMap<T, Im2col> {
+                fn read(&self, _: $coords) -> T {
+                    unexpanded!()
+                }
+                fn read_checked(&self, _: $coords) -> T {
+                    unexpanded!()
+                }
+                fn read_masked(&self, _: $coords, _: T) -> T {
+                    unexpanded!()
+                }
+                fn read_unchecked(&self, _: $coords) -> T {
+                    unexpanded!()
+                }
+                fn as_linear_slice(&self, _: $coords, _: $coords) -> &[T] {
+                    unexpanded!()
+                }
+                fn tensor_map_load(&self, _: &Barrier, _: &mut [T], _: $coords) {
+                    unexpanded!()
+                }
+                fn shape(&self) -> $coords {
+                    unexpanded!()
+                }
+                fn is_in_bounds(&self, _: $coords) -> bool {
+                    unexpanded!()
+                }
+            }
             impl<T: CubePrimitive> ViewOperationsExpand<T, $coords> for NativeExpand<TensorMap<T, Im2col>> {
                 fn __expand_read_method(
                     &self,
@@ -249,6 +312,30 @@ fn as_u16<T: CubePrimitive>(
 impl<T: CubePrimitive, N: CubePrimitive + Coordinates> ViewOperations<T, Sequence<N>>
     for TensorMap<T, Tiled>
 {
+    fn read(&self, _: Sequence<N>) -> T {
+        unexpanded!()
+    }
+    fn read_checked(&self, _: Sequence<N>) -> T {
+        unexpanded!()
+    }
+    fn read_masked(&self, _: Sequence<N>, _: T) -> T {
+        unexpanded!()
+    }
+    fn read_unchecked(&self, _: Sequence<N>) -> T {
+        unexpanded!()
+    }
+    fn as_linear_slice(&self, _: Sequence<N>, _: Sequence<N>) -> &[T] {
+        unexpanded!()
+    }
+    fn tensor_map_load(&self, _: &Barrier, _: &mut [T], _: Sequence<N>) {
+        unexpanded!()
+    }
+    fn shape(&self) -> Sequence<N> {
+        unexpanded!()
+    }
+    fn is_in_bounds(&self, _: Sequence<N>) -> bool {
+        unexpanded!()
+    }
 }
 impl<T: CubePrimitive, N: CubePrimitive + Coordinates> ViewOperationsExpand<T, Sequence<N>>
     for NativeExpand<TensorMap<T, Tiled>>
@@ -357,6 +444,18 @@ impl<T: CubePrimitive, N: CubePrimitive + Coordinates> ViewOperationsExpand<T, S
 impl<T: CubePrimitive, N: CubePrimitive + Coordinates> ViewOperationsMut<T, Sequence<N>>
     for TensorMap<T, Tiled>
 {
+    fn write(&self, _: Sequence<N>, _: T) {
+        unexpanded!()
+    }
+    fn write_checked(&self, _: Sequence<N>, _: T) {
+        unexpanded!()
+    }
+    fn as_linear_slice_mut(&self, _: Sequence<N>, _: Sequence<N>) -> &mut [T] {
+        unexpanded!()
+    }
+    fn tensor_map_store(&self, _: &[T], _: Sequence<N>) -> Pending<()> {
+        unexpanded!()
+    }
 }
 impl<T: CubePrimitive, N: CubePrimitive + Coordinates> ViewOperationsMutExpand<T, Sequence<N>>
     for NativeExpand<TensorMap<T, Tiled>>
@@ -437,6 +536,34 @@ impl<T: CubePrimitive, N: CubePrimitive + Coordinates> ViewOperationsMutExpand<T
 impl<T: CubePrimitive, P: CubePrimitive + Coordinates, O: CubePrimitive + Coordinates>
     ViewOperations<T, (Sequence<P>, Sequence<O>)> for TensorMap<T, Im2col>
 {
+    fn read(&self, _: (Sequence<P>, Sequence<O>)) -> T {
+        unexpanded!()
+    }
+    fn read_checked(&self, _: (Sequence<P>, Sequence<O>)) -> T {
+        unexpanded!()
+    }
+    fn read_masked(&self, _: (Sequence<P>, Sequence<O>), _: T) -> T {
+        unexpanded!()
+    }
+    fn read_unchecked(&self, _: (Sequence<P>, Sequence<O>)) -> T {
+        unexpanded!()
+    }
+    fn as_linear_slice(
+        &self,
+        _: (Sequence<P>, Sequence<O>),
+        _: (Sequence<P>, Sequence<O>),
+    ) -> &[T] {
+        unexpanded!()
+    }
+    fn tensor_map_load(&self, _: &Barrier, _: &mut [T], _: (Sequence<P>, Sequence<O>)) {
+        unexpanded!()
+    }
+    fn shape(&self) -> (Sequence<P>, Sequence<O>) {
+        unexpanded!()
+    }
+    fn is_in_bounds(&self, _: (Sequence<P>, Sequence<O>)) -> bool {
+        unexpanded!()
+    }
 }
 impl<T: CubePrimitive, P: CubePrimitive + Coordinates, O: CubePrimitive + Coordinates>
     ViewOperationsExpand<T, (Sequence<P>, Sequence<O>)> for NativeExpand<TensorMap<T, Im2col>>

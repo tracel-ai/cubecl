@@ -297,3 +297,200 @@ impl SlotWalker {
         compute(stages.placed_slot(j, &region), &region);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    extern crate cubecl as cubecl_runtime;
+    use cubecl::ir::TargetProperties;
+
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::base::Partitioning;
+    use crate::space::partition::levels::Levels;
+    use crate::stage::base::StageStorage;
+    use crate::stage::pipeline::pipelining::Pipelining;
+    use crate::{Grid, Launcher, Space, TileTensor};
+
+    const Q: Dimension = Dimension(0);
+    const S: Dimension = Dimension(1);
+
+    const TILE_S: usize = 16;
+    const CUBES_S: usize = 4;
+    const CAPACITY_S: usize = 256;
+    const POISON: f32 = 10_000.0;
+
+    #[cube(launch, create_dummy_kernel)]
+    fn interleaved_staged_sum(
+        input: &TileTensor<'_>,
+        partials: &mut [f32],
+        space: Partitioning,
+        attended: usize,
+        #[comptime] pipelining: Pipelining,
+        #[comptime] over_run: bool,
+    ) {
+        let input = input.tile(&space).within(S, 0usize, attended);
+        let root_walk = space.walk();
+        let walk = match over_run {
+            true => root_walk.over_run(S),
+            false => root_walk,
+        };
+        let total_tiles = attended.div_ceil(TILE_S);
+        let slot = CUBE_POS_Y as usize;
+        let visible_steps = if slot < total_tiles {
+            (total_tiles - 1 - slot) / CUBES_S + 1
+        } else {
+            0usize
+        };
+        let walk = walk.range(0usize, visible_steps);
+        let mut stages =
+            Stages::smem_single(&walk, &input, StageStorage::STRIDED, pipelining, None);
+        let mut sum = 0.0f32;
+        stages.walk(walk, |slot, _region| {
+            let staged = slot.data();
+            let view = staged.fragment_matrix_packed::<f32, Const<1>>(1usize, TILE_S);
+            if UNIT_POS == 0 {
+                for i in 0..TILE_S {
+                    sum += view.read((0u32, i as u32)).extract(0usize);
+                }
+            }
+        });
+        if UNIT_POS == 0 {
+            let q = CUBE_POS_X as usize;
+            partials[q * CUBES_S + slot] = sum;
+        }
+    }
+
+    fn interleaved_launcher(client: &Client, rows: usize, units: u32) -> Launcher {
+        let space = Space::new(&[(Q, rows), (S, CAPACITY_S)]);
+        let levels = Levels::leaf(&[(Q, 1), (S, TILE_S)])
+            .cubes(&[Q, S])
+            .across(S, CUBES_S)
+            .interleaved(S)
+            .build();
+        let partitioning = Partitioning::new(space.clone(), levels);
+        let grid = Grid::Stated {
+            cube_count: partitioning.cube_count(),
+            cube_dim: CubeDim::new_1d(units),
+        };
+        Launcher::new(client, partitioning, &space, grid).unwrap()
+    }
+
+    fn run_interleaved_case(attended: usize, pipelining: Pipelining, over_run: bool) -> Vec<f32> {
+        let client = cubecl_runtime::test_device().client();
+        let rows = 2usize;
+        let mut host = vec![POISON; rows * CAPACITY_S];
+        for q in 0..rows {
+            for s in 0..attended {
+                host[q * CAPACITY_S + s] = ((q + 1) * 1000 + s + 1) as f32;
+            }
+        }
+        let input = cubecl_runtime::std::tensor::TensorHandle::new(
+            client.create_from_slice(f32::as_bytes(&host)),
+            vec![rows, CAPACITY_S],
+            vec![CAPACITY_S, 1],
+            f32::elem_type_native(),
+        );
+        let out_handle = client.empty(rows * CUBES_S * core::mem::size_of::<f32>());
+
+        let launcher = interleaved_launcher(&client, rows, 16);
+        let input_arg = launcher
+            .arg(input.binding(), f32::elem_type_native())
+            .dimensions(&[Q, S])
+            .vectorize(1)
+            .build()
+            .unwrap()
+            .arg();
+
+        interleaved_staged_sum::launch(
+            &client,
+            launcher.cube_count(),
+            launcher.cube_dim(),
+            input_arg,
+            unsafe { BufferArg::from_raw_parts(out_handle.clone(), rows * CUBES_S) },
+            launcher.partitioning_arg(),
+            attended,
+            pipelining,
+            over_run,
+        );
+
+        let bytes = client.read_one(out_handle).expect("read output");
+        f32::from_bytes(&bytes).to_vec()
+    }
+
+    fn expected_interleaved_partials(rows: usize, attended: usize) -> Vec<f32> {
+        let mut expected = vec![0.0f32; rows * CUBES_S];
+        for q in 0..rows {
+            for s in 0..attended {
+                let tile = s / TILE_S;
+                let slot = tile % CUBES_S;
+                expected[q * CUBES_S + slot] += ((q + 1) * 1000 + s + 1) as f32;
+            }
+        }
+        expected
+    }
+
+    #[test]
+    fn interleaved_over_run_matches_exact_sums_for_multiple_and_tail_extents() {
+        let extents = [0, 5, 16, 21, 64, 70, 128, 135, 256];
+        for pipelining in [Pipelining::SINGLE, Pipelining::DOUBLE, Pipelining::TRIPLE] {
+            for attended in extents {
+                let actual = run_interleaved_case(attended, pipelining, true);
+                let expected = expected_interleaved_partials(2, attended);
+                assert_eq!(
+                    actual, expected,
+                    "interleaved over_run mismatch for attended={attended}, pipelining={pipelining:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_over_run_emits_unchecked_steady_fill_and_checked_tail() {
+        let client = cubecl_runtime::test_device().client();
+        let rows = 2usize;
+        let input = cubecl_runtime::std::tensor::TensorHandle::new(
+            client.empty(rows * CAPACITY_S * core::mem::size_of::<f32>()),
+            vec![rows, CAPACITY_S],
+            vec![CAPACITY_S, 1],
+            f32::elem_type_native(),
+        );
+        let out_handle = client.empty(rows * CUBES_S * core::mem::size_of::<f32>());
+        let launcher = interleaved_launcher(&client, rows, 16);
+
+        let expand = |over_run: bool| {
+            let input_arg = launcher
+                .arg(input.clone().binding(), f32::elem_type_native())
+                .dimensions(&[Q, S])
+                .vectorize(1)
+                .build()
+                .unwrap()
+                .arg();
+            let kernel = interleaved_staged_sum::create_dummy_kernel(
+                Arc::new(client.properties().clone()),
+                Arc::new(TargetProperties::default()),
+                launcher.cube_count(),
+                launcher.cube_dim(),
+                input_arg,
+                unsafe { BufferArg::from_raw_parts(out_handle.clone(), rows * CUBES_S) },
+                launcher.partitioning_arg(),
+                135usize,
+                Pipelining::DOUBLE,
+                over_run,
+            );
+            kernel.define().body.to_string()
+        };
+
+        let walked_ir = expand(false);
+        let over_run_ir = expand(true);
+        // `over_run` holds back the last step to the checked tail and removes the `Boundary::Zero`
+        // guard (`select`) from the steady-lap fills.
+        assert_ne!(walked_ir, over_run_ir);
+        assert!(
+            over_run_ir.matches("select").count() < walked_ir.matches("select").count(),
+            "expected over_run to drop steady-lap bounds checks: over_run={}, walked={}",
+            over_run_ir.matches("select").count(),
+            walked_ir.matches("select").count(),
+        );
+    }
+}

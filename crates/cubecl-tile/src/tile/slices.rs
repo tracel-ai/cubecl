@@ -91,7 +91,7 @@ fn window_slices(window: &Memory, #[comptime] holder: ComputeScope) -> Dimension
 #[cube]
 pub fn slices_per_unit(this: &Tile, #[comptime] dimension: Dimension) -> comptime_type!(usize) {
     let define!(Served) = this.element();
-    let every = comptime!(this.placement().space.shape().slices_along(dimension));
+    let every = this.slices_along(dimension);
     match &this.kind() {
         TileKind::PlanePartition(partition) => match partition.at(0usize, 0usize) {
             PlaneTile::Mma(fragment) => fragments_slices_per_unit::<Served>(partition, &fragment),
@@ -376,6 +376,22 @@ impl DimensionSlices {
             | TileKind::Procedural(_)
             | TileKind::Lines(_) => panic!(
                 "DimensionSlices::store_held: the slices' state lands in a window of shared memory"
+            ),
+        }
+    }
+
+    /// `every`, one value a slice in slice order held by every unit, cut down to the slots a unit
+    /// of a manual-mma grid keeps for the rows it holds cells of ([`Tile::slices_per_unit`]): the
+    /// read [`store_held`](Self::store_held) writes back.
+    pub(crate) fn held<E: Float>(&self, every: &Array<E>) -> Array<E> {
+        match &self.kind {
+            DimensionSlicesKind::Fragments(partition) => partition.held_along::<E>(every),
+            DimensionSlicesKind::Fragment(tile) => {
+                tile.manual_fragment().held_rows::<E>(every, 0usize)
+            }
+            DimensionSlicesKind::Registers(_) | DimensionSlicesKind::Window(_) => panic!(
+                "DimensionSlices::held: a unit's block and a plane's window keep every slice's \
+                 slot alike; only a manual-mma grid's units keep their own rows"
             ),
         }
     }

@@ -41,13 +41,19 @@ impl HeldFile {
     }
 
     /// The held file's metadata.
-    // Read only by the bundle readers, which the native cache builds.
-    #[cfg_attr(not(native_cache), allow(dead_code))]
     pub fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
         #[cfg(any(unix, windows))]
         return self.file.metadata();
         #[cfg(not(any(unix, windows)))]
         return self.locked().metadata();
+    }
+
+    /// A new handle to the same open file description.
+    pub fn try_clone(&self) -> std::io::Result<File> {
+        #[cfg(any(unix, windows))]
+        return self.file.try_clone();
+        #[cfg(not(any(unix, windows)))]
+        return self.locked().try_clone();
     }
 }
 

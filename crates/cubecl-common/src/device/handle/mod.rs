@@ -80,6 +80,20 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
         }
     }
 
+    /// Returns a handle to an already-initialized `S` on `device_id`, or `None` when none is
+    /// registered.
+    ///
+    /// # Guarantees
+    ///
+    /// Never initializes `S`, spawns a runner, or panics when the service is closed or exiting.
+    pub fn try_get(device_id: DeviceId) -> Option<Self> {
+        I::try_get::<S>(device_id).map(|handle| Self {
+            handle,
+            service: ServiceId::of::<S>(device_id),
+            cast: downcast::<S>,
+        })
+    }
+
     /// Stops serving `S` on `device_id` now, though handles to it remain, and drops it on its
     /// runner.
     ///

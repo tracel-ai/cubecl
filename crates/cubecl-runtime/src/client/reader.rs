@@ -90,12 +90,15 @@ impl<'a> Reader<'a> {
     pub fn read_lazy_async(
         &self,
         source: CopyDescriptor<Handle>,
-    ) -> core::future::Ready<Result<Bytes, ServerError>> {
-        let checked = self.check_source(&source);
-        core::future::ready(
-            checked
-                .map(|()| LazyDeviceMemoryProvider::new(self.client.clone(), source).into_bytes()),
-        )
+    ) -> impl Future<Output = Result<Bytes, ServerError>> + Send + use<> {
+        let client = self.client.clone();
+        let checked = self.check_source_async(&source);
+        async move {
+            if let Some(pending) = checked? {
+                pending.await?;
+            }
+            Ok(LazyDeviceMemoryProvider::new(client, source).into_bytes())
+        }
     }
 
     /// `source` read at once: on `wasm` the deferred copy cannot run inside the synchronous
@@ -164,13 +167,17 @@ impl Reader<'_> {
         TypeId::of::<S>() == self.client.service_id().service
     }
 
-    /// The failures `source` carries when queued.
+    /// Checks the failures `source` carries, parking behind deferred launches when the server
+    /// batches compilation.
     #[cfg(not(target_family = "wasm"))]
-    fn check_source(&self, source: &CopyDescriptor<Handle>) -> Result<(), ServerError> {
+    fn check_source_async(
+        &self,
+        source: &CopyDescriptor<Handle>,
+    ) -> Result<Option<DynFut<Result<(), ServerError>>>, ServerError> {
         let binding = source.handle.to_binding();
         local(self.client.service_id(), &binding)?;
         on_stream(self.client, move |server, stream_id| {
-            server.check(vec![binding], stream_id)
+            server.check_async(vec![binding], stream_id)
         })
     }
 }

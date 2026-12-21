@@ -27,7 +27,7 @@ pub use solver::*;
 pub mod control_flow_uniformity;
 pub mod dead_code;
 pub mod dense;
-pub mod pointer_liveness;
+pub(crate) mod pointer_liveness;
 pub mod pre;
 pub mod sccp;
 pub mod sparse;

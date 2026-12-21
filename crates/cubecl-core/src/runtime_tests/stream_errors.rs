@@ -22,7 +22,7 @@ use crate::{self as cubecl};
 use alloc::string::{String, ToString};
 use cubecl::prelude::*;
 use cubecl_common::bytes::Bytes;
-use cubecl_environment::stream::StreamId;
+use cubecl_common::stream::StreamId;
 use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig};
 use cubecl_runtime::runtime::Runtime;
 use cubecl_runtime::server::{CopyDescriptor, Handle};
@@ -630,7 +630,7 @@ pub fn lazy_read_of_stale_buffer_fails_at_read<R: Runtime>(client: Client) {
         core::mem::size_of::<u32>(),
     );
 
-    let err = cubecl_environment::future::block_on(client.read_lazy_async(descriptor))
+    let err = cubecl_common::future::block_on(client.read_lazy_async(descriptor))
         .expect_err("the buffer's writer was refused, the lazy read must say so")
         .to_string();
     assert!(

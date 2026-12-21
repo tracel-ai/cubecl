@@ -7,7 +7,7 @@
 
 use crate::{self as cubecl};
 use cubecl::prelude::*;
-use cubecl_environment::stream::StreamId;
+use cubecl_common::stream::StreamId;
 use cubecl_runtime::runtime::Runtime;
 
 #[cube(launch)]

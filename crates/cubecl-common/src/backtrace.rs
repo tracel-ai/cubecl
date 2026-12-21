@@ -1,14 +1,12 @@
-#[cfg(backtrace)]
+#[cfg(feature = "backtrace")]
 type BacktraceState = backtrace_std::BacktraceState;
-#[cfg(not(backtrace))]
+#[cfg(not(feature = "backtrace"))]
 type BacktraceState = alloc::string::String;
 
 /// Contains the backtrace information if available.
 ///
-/// # Notes
-///
-/// We chose `BackTrace` for the name since Backtrace is often confused with the nightly-only backtrace
-/// feature by `thiserror`.
+/// Named `BackTrace` rather than `Backtrace` to avoid colliding with the
+/// nightly-only backtrace detection in `thiserror`.
 #[derive(Clone, Default)]
 pub struct BackTrace {
     state: Option<BacktraceState>,
@@ -32,12 +30,10 @@ impl core::fmt::Display for BackTrace {
 impl BackTrace {
     /// Creates a new backtrace from the current thread.
     ///
-    /// # Notes
-    ///
-    /// It is quite cheap to create a backtrace, but quite expensive to display.
+    /// Capturing is cheap because symbols are resolved lazily when the backtrace is displayed.
     pub fn capture() -> Self {
         Self {
-            #[cfg(backtrace)]
+            #[cfg(feature = "backtrace")]
             state: {
                 // We only resolve the backtrace when displaying the result.
                 //
@@ -47,19 +43,19 @@ impl BackTrace {
                 let backtrace = backtrace::Backtrace::new_unresolved();
                 Some(BacktraceState::new(backtrace))
             },
-            #[cfg(not(backtrace))]
+            #[cfg(not(feature = "backtrace"))]
             state: None,
         }
     }
 }
 
-#[cfg(backtrace)]
+#[cfg(feature = "backtrace")]
 mod backtrace_std {
+    use crate::sync::{Arc, Mutex};
     use backtrace::BytesOrWideString;
     use core::fmt::Display;
-    use std::sync::{Arc, Mutex};
 
-    /// A modified version of [backtrace::BacktraceFmt] to skip the first capture.
+    /// A modified version of [`backtrace::BacktraceFmt`] to skip the first capture.
     #[derive(Clone)]
     pub struct BacktraceState {
         backtrace: Arc<Mutex<backtrace::Backtrace>>,
@@ -101,5 +97,28 @@ mod backtrace_std {
             fmt.finish()?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BackTrace;
+    use alloc::format;
+
+    #[cfg(feature = "backtrace")]
+    #[test]
+    fn capture_formats_resolved_trace() {
+        let rendered = format!("{}", BackTrace::capture());
+        assert!(!rendered.is_empty());
+        assert_ne!(rendered, "No backtrace available");
+    }
+
+    #[cfg(not(feature = "backtrace"))]
+    #[test]
+    fn capture_without_feature_formats_unavailable() {
+        assert_eq!(
+            format!("{}", BackTrace::capture()),
+            "No backtrace available"
+        );
     }
 }

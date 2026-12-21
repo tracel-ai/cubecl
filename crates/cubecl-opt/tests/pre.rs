@@ -1,6 +1,6 @@
 use cubecl_ir::{
     CanMaterialize, HasSideEffects, NoSideEffects,
-    dialect::memory::MemoryScopeAttr,
+    dialect::{memory::MemoryScopeAttr, scf::BranchToSCFPass},
     interfaces::{
         Deterministic,
         side_effects::{MemoryEffect, MemoryEffectsOp},
@@ -13,8 +13,8 @@ use cubecl_opt::{
 };
 use expect_test::expect;
 use pliron::{
-    basic_block::BasicBlock, common_traits::Named,
-    graph::walkers::uninterruptible::immutable::walk_op, init_env_logger_for_tests,
+    basic_block::BasicBlock, builtin::attributes::UnitAttr, common_traits::Named,
+    graph::walkers::uninterruptible::immutable::walk_op, ident, init_env_logger_for_tests,
     irfmt::parsers::spaced, operation::verify_operation, parsable::parse_from_str,
     result::ExpectOk,
 };
@@ -852,6 +852,143 @@ fn pre_divergent_branch_requires_speculative_mode() -> Result<()> {
             find_single_op(ctx, op, "scf.if").result(ctx),
         );
     })
+}
+
+#[test]
+fn pre_likely_uniform_branch_keeps_shape_conditional() -> Result<()> {
+    let input = r#"
+    builtin.module @module {
+      ^module_block():
+      builtin.func @f: builtin.function <(cube.index) -> (cube.index)>
+          [entry_point: cube.entrypoint_abi <cube_dim: (1, 1, 1)>] {
+        ^entry(dim: cube.index):
+          cond = plane.elect () [] []: <() -> (cube.bool)>;
+          result = scf.if cond : cube.index then {
+            ^then():
+              shape = cube.shape (dim) [] [cube_shape_buffer_idx: cube.index 0]: <(cube.index) -> (cube.index)>;
+              branch.yield (shape)
+          } else {
+            ^else():
+              branch.yield (dim)
+          };
+          branch.return result
+      }
+    }
+    "#;
+
+    for marked in [false, true] {
+        let ctx = &mut Context::new();
+        let root = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect_ok(ctx);
+        let branch = find_single_op(ctx, root, "scf.if");
+        if marked {
+            branch.set_attr(ctx, &ident!("likely_uniform"), UnitAttr::new());
+        }
+
+        verify_operation(root, ctx)?;
+        run_pre(ctx, root, AnticipatedMode::Speculative, InsertMode::Sparse)?;
+        verify_operation(root, ctx)?;
+
+        assert_eq!(find_ops(ctx, root, "cube.shape").len(), 1);
+        assert_eq!(
+            find_ops_in(ctx, root, "entry", "cube.shape").len(),
+            usize::from(!marked),
+            "marked: {marked}",
+        );
+        assert_eq!(
+            find_ops_in(ctx, root, "then", "cube.shape").len(),
+            usize::from(marked),
+            "marked: {marked}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pre_likely_uniform_for_keeps_work_in_loop() -> Result<()> {
+    let input = pre_loop_motion_input(true);
+
+    for marked in [false, true] {
+        let ctx = &mut Context::new();
+        let root =
+            parse_from_str(spaced(Operation::top_level_parser()), ctx, &input).expect_ok(ctx);
+        if marked {
+            find_single_op(ctx, root, "scf.for").set_attr(
+                ctx,
+                &ident!("likely_uniform"),
+                UnitAttr::new(),
+            );
+        }
+
+        verify_operation(root, ctx)?;
+        run_pre(ctx, root, AnticipatedMode::Speculative, InsertMode::Sparse)?;
+        verify_operation(root, ctx)?;
+
+        assert_eq!(find_ops(ctx, root, "math.i_add").len(), 1);
+        assert_eq!(
+            find_ops_in(ctx, root, "entry", "math.i_add").len(),
+            usize::from(!marked),
+            "marked: {marked}",
+        );
+        assert_eq!(
+            find_ops_in(ctx, root, "body", "math.i_add").len(),
+            usize::from(marked),
+            "marked: {marked}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn branch_to_scf_preserves_likely_uniform() -> Result<()> {
+    let input = r#"
+    builtin.module @module {
+      ^module_block():
+      builtin.func @f: builtin.function <(
+          cube.bool, builtin.integer ui32, builtin.integer ui32, builtin.integer ui32
+      ) -> ()> {
+        ^entry(cond: cube.bool, start: builtin.integer ui32, end: builtin.integer ui32, step: builtin.integer ui32):
+          branch.if cond then {
+            ^then():
+              branch.yield ()
+          } else {
+            ^else():
+              branch.yield ()
+          };
+          branch.range_loop (start, end, step) [] []:
+              <(builtin.integer ui32, builtin.integer ui32, builtin.integer ui32) -> ()> {
+            ^body(iv: builtin.integer ui32):
+              branch.yield ()
+          };
+          branch.while while {
+            ^before():
+              branch.condition (cond)
+          } do {
+            ^after():
+              branch.yield ()
+          };
+          branch.return
+      }
+    }
+    "#;
+    let ctx = &mut Context::new();
+    let root = parse_from_str(spaced(Operation::top_level_parser()), ctx, input).expect_ok(ctx);
+    let marker = ident!("likely_uniform");
+    for name in ["branch.if", "branch.range_loop", "branch.while"] {
+        find_single_op(ctx, root, name).set_attr(ctx, &marker, UnitAttr::new());
+    }
+
+    BranchToSCFPass::default().run(root, ctx, &mut AnalysisManager::default())?;
+    verify_operation(root, ctx)?;
+
+    for name in ["scf.if", "scf.for", "scf.while"] {
+        assert!(
+            find_single_op(ctx, root, name)
+                .get_attr::<UnitAttr>(ctx, &marker)
+                .is_some(),
+            "{name}",
+        );
+    }
+    Ok(())
 }
 
 #[test]

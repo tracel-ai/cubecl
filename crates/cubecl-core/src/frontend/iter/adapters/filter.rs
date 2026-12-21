@@ -14,17 +14,27 @@ where
 {
     type Item = I::Item;
 
-    fn expand(mut self, scope: &Scope, body: &mut dyn FnMut(&Scope, I::Item)) {
-        self.iter.expand(scope, &mut |scope, item| {
-            let keep = (self.predicate)(scope, &item);
-            if_expand(scope, keep, |scope| body(scope, item));
-        });
+    fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, I::Item)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        mut self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, I::Item),
+    ) {
+        self.iter
+            .expand_with_likely_uniform(scope, likely_uniform, &mut |scope, item| {
+                let keep = (self.predicate)(scope, &item);
+                if_expand(scope, keep, false, |scope| body(scope, item));
+            });
     }
 
     fn expand_unroll(mut self, scope: &Scope, body: &mut dyn FnMut(&Scope, I::Item)) {
         self.iter.expand_unroll(scope, &mut |scope, item| {
             let keep = (self.predicate)(scope, &item);
-            if_expand(scope, keep, |scope| body(scope, item));
+            if_expand(scope, keep, false, |scope| body(scope, item));
         });
     }
 }

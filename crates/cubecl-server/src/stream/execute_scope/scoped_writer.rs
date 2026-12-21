@@ -1,5 +1,7 @@
 use super::ExecuteScope;
-use crate::server::{BufferBinding, ServerError};
+use crate::kernel::BufferIOAttr;
+use crate::memory_management::ManagedMemoryHandle;
+use crate::server::{BufferBinding, KernelArguments, ServerError};
 use crate::stream::{StreamCapture, TainterLender};
 use alloc::vec::Vec;
 use cubecl_environment::stream::StreamId;
@@ -58,10 +60,11 @@ pub trait ScopedWriter: Sized {
     /// Settle `written` for work on `stream` that never started, failing with `error`: a read
     /// of one of its buffers fails on that error.
     ///
-    /// A race's launch refused before it ran claims nothing: its destinations keep the claims
-    /// they carried, and the race's next candidate writes them again. Claiming them would make
-    /// every later candidate that reads one skip and report this refusal as its own. A
-    /// measurement in flight and a recording window still hear of it.
+    /// A race's launch refused before it ran — or whose kernel panicked while expanding — claims
+    /// nothing: its destinations keep the claims they carried, and the race's next candidate writes
+    /// them again. Claiming them would make every later candidate that shares a buffer skip and
+    /// report this failure as its own. A measurement in flight and a recording window still hear of
+    /// it.
     ///
     /// # Guarantees
     ///
@@ -72,9 +75,47 @@ pub trait ScopedWriter: Sized {
         }
         let _ = ExecuteScope::over(self, stream, written).execute(|_| Err::<(), _>(error));
     }
+
+    /// Collects the local buffers `bindings` writes into a pooled write set.
+    ///
+    /// # Guarantees
+    ///
+    /// Uses `io` when provided and falls back to the caller-declared IO otherwise, returning a
+    /// vector lent from [`write_set`](Self::write_set) that contains only those written local
+    /// buffers.
+    fn written_buffers(
+        &mut self,
+        bindings: &KernelArguments,
+        io: Option<&[BufferIOAttr]>,
+    ) -> Vec<BufferBinding> {
+        let mut written = self.write_set();
+        written.extend(bindings.buffers_written(io).cloned());
+        written
+    }
+
+    /// [`fail_writing`](Self::fail_writing) the outputs `bindings` declares: a launch on `stream`
+    /// whose kernel never loaded, which has no compiled IO, so the caller's declared IO decides.
+    /// Only the declared outputs carry the failure, never the buffers the kernel was only going
+    /// to read, which would refuse every later launch sharing them, an autotune sweep above all.
+    fn fail_outputs(&mut self, stream: StreamId, bindings: &KernelArguments, error: ServerError) {
+        let written = self.written_buffers(bindings, None);
+        self.fail_writing(stream, written, error);
+    }
+
+    /// Record `error` as the reason the memory `handle` names was never allocated, so a read of
+    /// it reports that error, and hand it back for the caller to report.
+    fn fail_unallocated(
+        &mut self,
+        handle: &ManagedMemoryHandle,
+        error: ServerError,
+    ) -> ServerError {
+        let (_, failures, _) = self.write_streams().lend_tainter().parts_mut();
+        failures.fail_handle_unallocated(handle, error)
+    }
 }
 
-/// Whether `error` refused a race's launch before it ran.
+/// Whether `error` stopped a race's launch before it ran without tainting shared buffers: a
+/// refusal or an expansion panic drops only that candidate from its race.
 fn refused_by_race(error: &ServerError) -> bool {
-    error.is_refusal() && LaunchPurpose::running().is_race()
+    (error.is_refusal() || error.is_expansion_panic()) && LaunchPurpose::running().is_race()
 }

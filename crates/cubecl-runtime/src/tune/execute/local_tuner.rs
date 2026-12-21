@@ -136,6 +136,12 @@ where
     ///   fixed-count pass there resolves its samples on the browser event loop, and commits that
     ///   batch without reaching a later one.
     /// - The winner serves `inputs`, or `inputs` have a [spare](TuneInputs::spare).
+    /// - When
+    ///   [`AutotuneConfig::disable_races`](crate::config::autotune::AutotuneConfig::disable_races)
+    ///   is enabled, the first planned candidate returning `Ok` compiles and launches on the
+    ///   target device without asynchronous server compilation or register-spill failure: no
+    ///   warmup or race runs to catch such failures, so a failing candidate is otherwise cached as
+    ///   the winner, taints the output, and counts as a work compilation failure.
     /// - Under `autotune-checks`, every candidate that serves `inputs` matches the others' output.
     ///
     /// # Guarantees

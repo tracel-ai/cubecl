@@ -1,6 +1,6 @@
 use super::{CaptureStatus, DeviceCaptures, Handle};
 use crate::kernel::BufferIOAttr;
-use crate::storage::HostRange;
+use crate::storage::HostImport;
 use crate::{
     client::Client,
     compiler::CompilationError,
@@ -871,10 +871,10 @@ pub trait Server:
     /// # Errors
     ///
     /// [`IoError::HostMemoryRefused`] when the device imports no host memory, which is the
-    /// default, a stream records a graph, or the driver refuses it.
+    /// default, or no atomic range, a stream records a graph, or the driver refuses it.
     fn import_host_memory(
         &mut self,
-        host: HostRange,
+        host: HostImport,
         stream_id: StreamId,
     ) -> Result<Handle, ServerError> {
         let _ = stream_id;
@@ -943,6 +943,34 @@ pub trait Server:
         handles: Vec<BufferBinding>,
         stream_id: StreamId,
     ) -> Result<(), ServerError>;
+
+    /// Like [`check`](Self::check), parking behind deferred launches when the server batches
+    /// compilation instead of resolving them on arrival.
+    ///
+    /// Returns `Ok(None)` when the check completed immediately with no failures,
+    /// `Ok(Some(future))` whenever pending launches were queued ahead of the check (including
+    /// when this call triggers their resolution) so the outcome surfaces through `future`, or
+    /// `Err` when an immediate check found failures. By default, runs [`check`](Self::check)
+    /// immediately and returns `Ok(None)`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Performs no device barrier.
+    /// - Checks `handles` against all launches issued before this call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error immediately or through the returned future for buffer failures on
+    /// `handles` ([`ServerError::Several`], or another [`ServerError`] from the server), or a
+    /// [`ServerError`] when awaiting a returned future whose server dropped or whose preceding
+    /// batch panicked while waiting.
+    fn check_async(
+        &mut self,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> Result<Option<DynFut<Result<(), ServerError>>>, ServerError> {
+        self.check(handles, stream_id).map(|()| None)
+    }
 
     /// Executes the `kernel` over the given memory `handles`.
     ///
@@ -1140,7 +1168,8 @@ pub trait Server:
     /// # Errors
     ///
     /// Refused while a stream records a graph: releasing memory waits on the
-    /// device, and a wait on a stream that records aborts its capture.
+    /// device, and a wait on a stream that records aborts its capture. The
+    /// driver's failure to wait for the work before a host memory import's release.
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError>;
 
     /// Bytes the device could still allocate for the buffers of `stream_id`
@@ -1219,6 +1248,12 @@ pub trait ServerStorage: Server {
     /// launch never filled reports the failure rather than handing back a
     /// pointer to whatever was there before. It costs a field read on a slice
     /// the resolution walks anyway.
+    ///
+    /// # Errors
+    ///
+    /// An implementation refuses a binding the device may not write, such as
+    /// read-only [imported](crate::client::Client::import_host_memory) host
+    /// memory, since whoever holds the raw resource could write it.
     fn get_resource(
         &mut self,
         binding: BufferBinding,

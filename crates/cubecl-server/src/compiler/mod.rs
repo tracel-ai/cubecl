@@ -6,8 +6,10 @@
 
 mod base;
 mod cache_key;
+mod limiter;
 mod loader;
 mod record;
+mod sharing;
 mod store;
 mod target;
 

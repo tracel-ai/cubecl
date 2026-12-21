@@ -5,6 +5,7 @@ use cubecl::prelude::*;
 
 use super::{nd, separable};
 
+use super::super::base::contracted_per_step as reconciled_step;
 use super::super::shape::ContractShape;
 use crate::algebra::semiring::Semiring;
 use crate::layout::projection::base::Projection;
@@ -13,10 +14,12 @@ use crate::operand::decline::{Decline, LhsVectorMisfit};
 use crate::ops::matmul::leaf::Side;
 use crate::ops::matmul::software_matmul::SoftwareMatmul;
 use crate::space::base::Space;
+use crate::space::coords::Coords;
 use crate::space::dimension::Dimension;
 use crate::space::matrix::MatrixDimensions;
 use crate::tile::base::Tile;
-use crate::tile::kind::memory::base::Memory;
+use crate::tile::kind::memory::base::{Guard, Memory};
+use crate::tile::kind::plane::registers::{RA, RegisterData, register_line_width};
 use crate::tile::kind::procedural::normalization::{Normalization, TapSupport};
 
 /// Where the gathered lhs's vectors run, which decides what one read serves.
@@ -467,7 +470,6 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
     #[comptime] config: SoftwareMatmul,
     #[comptime] semiring: Semiring,
 ) {
-    let lw = lhs.vector_size();
     let rw = rhs.vector_size();
     let aw = comptime!(acc.store().vector_size());
     // Anything but a matched pair or a scalar sink is refused, so this divides exactly.
@@ -476,6 +478,38 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
         "contract gather: a rhs staged wider than its sink spreads its units across scalar cells, \
          so the accumulator must be served scalar (rhs {rw}, accumulator {aw})"
     ));
+    let factors = lhs.factors();
+    let problem = gather_problem(lhs, rhs, space, contracted_per_step, aw);
+
+    if comptime!(factors.is_some()) {
+        separable_contract::<E, EL, ER>(acc, lhs, rhs, problem, config, semiring);
+    } else {
+        nd_contract::<E, EL, ER>(acc, lhs, rhs, problem, config, semiring);
+    }
+}
+
+/// Whether `lhs · rhs` is read a cell at a time: an operand is gathered through its projection or
+/// computed from its coordinates.
+#[cube]
+pub fn needs_gather(lhs: &Tile, rhs: &Tile) -> comptime_type!(bool) {
+    let lhs_gathered = lhs.gathered();
+    let rhs_gathered = rhs.gathered();
+    let lhs_procedural = lhs.is_procedural();
+    let rhs_procedural = rhs.is_procedural();
+    comptime!(lhs_gathered || rhs_gathered || lhs_procedural || rhs_procedural)
+}
+
+/// The geometry of gathering `lhs · rhs` over `space` into cells `aw` wide.
+#[cube]
+fn gather_problem(
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] space: &Space,
+    #[comptime] contracted_per_step: usize,
+    #[comptime] aw: usize,
+) -> comptime_type!(GatherProblem) {
+    let lw = lhs.vector_size();
+    let rw = rhs.vector_size();
     let factors = lhs.factors();
     let normalization = lhs.factor_normalization();
     let rhs_projection = rhs.projection();
@@ -487,7 +521,7 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
         space.dimension_at(rank - 1),
     );
 
-    let problem = comptime!(GatherProblem::new(
+    comptime!(GatherProblem::new(
         &lhs.placement().space,
         &rhs.placement().space,
         &rhs_projection,
@@ -504,13 +538,109 @@ pub fn contract<E: Numeric, EL: Numeric, ER: Numeric>(
         factor_dependencies,
         normalization,
         &rhs_boundaries,
-    ));
+    ))
+}
 
-    if comptime!(factors.is_some()) {
-        separable_contract::<E, EL, ER>(acc, lhs, rhs, problem, config, semiring);
-    } else {
-        nd_contract::<E, EL, ER>(acc, lhs, rhs, problem, config, semiring);
-    }
+/// [`contract`] into the lines of the register block `held`, a sum over `space` that is neither
+/// seeded from memory nor stored.
+///
+/// # Assumptions
+///
+/// - `lhs` and `rhs` are unscaled.
+/// - `lhs` is a buffer or a recipe evaluated whole at each coordinate.
+/// - Their walk fills the block: its rows, its columns, its line width, the values a step sums,
+///   and one matrix.
+#[cube]
+pub fn contract_held<E: Numeric, EL: Numeric, ER: Numeric>(
+    held: &mut RegisterData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] space: &Space,
+) {
+    let lhs_scaled = lhs.quantized();
+    let rhs_scaled = rhs.quantized();
+    comptime!(assert!(
+        !lhs_scaled && !rhs_scaled,
+        "mma: a gathered operand reaches a register block unscaled; contract a scaled one into a \
+         memory window's stage, decoded"
+    ));
+    let factors = lhs.factors();
+    comptime!(assert!(
+        factors.is_none(),
+        "mma: a register block gathers a lhs evaluated whole; contract a factorized one, on its \
+         separable schedule, into a memory window"
+    ));
+    let (width, step) = (held.vector_size(), held.contracted_per_step());
+    // A block summing runs drains each into one value.
+    let aw = comptime!(if step > 1 { 1 } else { width });
+    let lw = lhs.vector_size();
+    let rw = rhs.vector_size();
+    let contracted_per_step = comptime!(reconciled_step(
+        &lhs.placement().space,
+        &rhs.placement().space,
+        space,
+        lw,
+        rw,
+        aw
+    ));
+    let problem = gather_problem(lhs, rhs, space, contracted_per_step, aw);
+    let (mr, nr) = (held.mr(), held.nr());
+    comptime!(assert_block_filled(&problem.block, [mr, nr], width, step));
+    walk_held::<E, EL, ER>(held, lhs, rhs, problem);
+}
+
+/// The walk of `problem` into the lines of `held`.
+#[cube]
+fn walk_held<E: Numeric, EL: Numeric, ER: Numeric>(
+    held: &mut RegisterData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] problem: GatherProblem,
+) {
+    let config = held.config();
+    let semiring = comptime!(held.accumulation().semiring("RegisterData::mma"));
+    register_line_width(held.vector_size());
+    let size!(L) = problem.block.lw;
+    let lhs_view = lhs.nd_packed::<EL, L>(comptime!(Guard::Checked));
+    let rhs_view = rhs.nd_packed::<ER, RA>(comptime!(Guard::Checked));
+    // The block outlives the call, so it is never indexed at runtime where it fits in registers.
+    let unroll = comptime!(problem.block.scalars() <= config.budget_register_count);
+    let batch_extents = problem.block.batch_extents();
+    let batch = Coords::constant(batch_extents.clone()).unravel(0u32.runtime());
+
+    nd::walk::<E, EL, L, ER, RA>(
+        lhs,
+        &lhs_view,
+        &rhs_view,
+        held.lines_mut::<E>(),
+        &batch,
+        problem.clone(),
+        config,
+        unroll,
+        semiring,
+    );
+}
+
+/// Panics where a walk over `shape` does not fill a register block of `edges` rows and columns, in
+/// lines `width` wide summing `contracted_per_step` values a step.
+fn assert_block_filled(
+    shape: &ContractShape,
+    edges: [usize; 2],
+    width: usize,
+    contracted_per_step: usize,
+) {
+    let walked = (
+        [shape.mr, shape.nr],
+        shape.line_width(),
+        shape.contracted_per_step,
+    );
+    assert!(
+        walked == (edges, width, contracted_per_step) && shape.matrices() == 1,
+        "mma: a gathered contraction of {} matrices, {walked:?} as edges, line width and values a \
+         step, does not fill the held block of {:?}; open the sum against operands of this shape",
+        shape.matrices(),
+        (edges, width, contracted_per_step)
+    );
 }
 
 /// [`contract`] through the separable schedule.
@@ -603,7 +733,16 @@ fn assert_separable_shapes(rhs: &Projection, acc: &Space, rhs_spans_col: bool) {
 mod tests {
     use super::*;
     use crate::layout::projection::axis_map::PhysicalAxisMap;
+    use crate::ops::matmul::software_matmul::SoftwareMatmul;
+    use crate::stage::base::StageStorage;
+    use crate::test_scope::test_scope;
+    use crate::tile::base::TileExpand;
+    use crate::tile::kind::plane::registers::{Accumulation, RegisterDataExpand};
+    use crate::tile::kind::procedural::constant::Constant;
+    use crate::tile::kind::procedural::kind::Procedural;
     use crate::tile::kind::procedural::normalization::DivGuard;
+    use crate::tile::kind::procedural::separable::Factors;
+    use cubecl::ir::Scope;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -889,5 +1028,77 @@ mod tests {
                 why: LhsVectorMisfit::DimensionNotServed
             })
         ));
+    }
+
+    /// A zero operand over `space`, computed from its coordinates.
+    fn computed(scope: &Scope, space: Space) -> TileExpand {
+        Procedural::__expand_zero::<f32>(scope, space).__expand_tile_method::<f32>(scope)
+    }
+
+    /// A `rows × cols` block over `[M, N]`.
+    fn held(scope: &Scope, rows: usize, cols: usize) -> RegisterDataExpand {
+        // A line of one value, and a step contracting one.
+        let scalar = 1;
+        let out = Space::new(&[(M, rows), (N, cols)]);
+        RegisterData::__expand_alloc::<f32>(
+            scope,
+            rows,
+            cols,
+            MatrixDimensions::trailing(&out),
+            scalar,
+            scalar,
+            SoftwareMatmul::with_register_budget(64),
+            Accumulation::Contraction(Semiring::SumProd),
+        )
+    }
+
+    /// A one computed at each coordinate of `space`, stated as one factor.
+    #[cube]
+    fn factorized<T: Numeric>(#[comptime] space: Space) -> Tile {
+        let mut factors = Sequence::<Constant<T>>::new();
+        factors.push(Constant::<T> {
+            value: T::from_int(1),
+        });
+        let recipe = Factors::<Constant<T>>::new(factors);
+        Procedural::separable::<T, Factors<Constant<T>>>(space, recipe).tile::<T>()
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fill the held block")]
+    fn opening_one_shape_then_contracting_another_panics() {
+        let scope = test_scope();
+        let mut held = held(&scope, 4, 6);
+        let lhs = computed(&scope, Space::new(&[(M, 4), (K0, 2)]));
+        let rhs = computed(&scope, Space::new(&[(K0, 2), (N, 8)]));
+        let out = Space::new(&[(M, 4), (N, 8)]);
+
+        contract_held::expand::<f32, f32, f32>(&scope, &mut held, &lhs, &rhs, &out);
+    }
+
+    #[test]
+    #[should_panic(expected = "reaches a register block unscaled")]
+    fn a_gathered_scaled_operand_is_refused() {
+        let scope = test_scope();
+        let mut held = held(&scope, 4, 8);
+        let buffer = |space| Tile::__expand_shared::<f32>(&scope, space, StageStorage::STRIDED);
+        let values = buffer(Space::new(&[(M, 4), (K0, 2)]));
+        let scale = buffer(Space::new(&[(M, 4), (K0, 2)]));
+        let lhs = values.__expand_mul_method(&scope, &scale);
+        let rhs = computed(&scope, Space::new(&[(K0, 2), (N, 8)]));
+        let out = Space::new(&[(M, 4), (N, 8)]);
+
+        contract_held::expand::<f32, f32, f32>(&scope, &mut held, &lhs, &rhs, &out);
+    }
+
+    #[test]
+    #[should_panic(expected = "gathers a lhs evaluated whole")]
+    fn a_factorized_lhs_is_refused() {
+        let scope = test_scope();
+        let mut held = held(&scope, 4, 8);
+        let lhs = factorized::expand::<f32>(&scope, Space::new(&[(M, 4), (K0, 2)]));
+        let rhs = computed(&scope, Space::new(&[(K0, 2), (N, 8)]));
+        let out = Space::new(&[(M, 4), (N, 8)]);
+
+        contract_held::expand::<f32, f32, f32>(&scope, &mut held, &lhs, &rhs, &out);
     }
 }

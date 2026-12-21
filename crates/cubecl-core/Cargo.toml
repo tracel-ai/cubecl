@@ -31,6 +31,7 @@ export_tests = [
 nvidia = ["cubecl-ir/nvidia"]
 persistence = ["cubecl-runtime/persistence"]
 std = [
+    "cubecl-common/std",
     "cubecl-runtime/std",
     "pliron/std",
     "cubecl-environment/std",

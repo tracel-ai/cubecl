@@ -1,9 +1,8 @@
 use alloc::boxed::Box;
 use core::fmt::Display;
 
-pub use cubecl_environment::time::{Duration, Instant};
-
-use cubecl_environment::future::DynFut;
+use crate::future::DynFut;
+use crate::time::{Duration, Instant};
 
 /// How a benchmark's execution times are measured.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

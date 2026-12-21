@@ -15,8 +15,7 @@ use cubecl_server::{
     info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
     memory_management::{
-        ErrorGraph, FailureId, MemoryAllocationMode, MemoryManagement, MemoryManagementOptions,
-        drop_queue,
+        ErrorGraph, FailureId, MemoryManagement, MemoryManagementOptions, drop_queue,
     },
     stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
@@ -147,18 +146,15 @@ impl EventStreamSyncer for CudaEventStreamSyncer {
             self.logger.clone(),
             MemoryManagementOptions::new("Main GPU Memory"),
         );
-        // We use the same page size and memory pools configuration for CPU pinned memory, since we
-        // expect the CPU to have at least the same amount of RAM as GPU memory.
         // The host was never measured, so this pool states no capacity.
-        let memory_management_cpu = MemoryManagement::from_configuration(
+        let memory_management_cpu = MemoryManagement::staging(
             PinnedMemoryStorage::new(self.context.clone()),
             &MemoryDeviceProperties::new(
                 self.mem_props.max_page_size,
                 PINNED_MEMORY_ALIGNMENT as u64,
             ),
-            self.mem_config.clone(),
             self.logger.clone(),
-            MemoryManagementOptions::new("Pinned CPU Memory").mode(MemoryAllocationMode::Auto),
+            "Pinned CPU Memory",
         );
 
         Ok(Stream {
