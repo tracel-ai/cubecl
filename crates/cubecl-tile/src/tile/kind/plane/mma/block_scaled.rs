@@ -515,12 +515,14 @@ fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
     }
 }
 
-/// The four `e2m1` codes in the low 16 bits of `half`, one `e4m3` byte each, in order. Every `e2m1`
+/// The four `e2m1` codes in the low 16 bits of `word`, one `e4m3` byte each, in order. Every `e2m1`
 /// value is an `e4m3` one: a code's exponent and mantissa bits are `e4m3`'s two exponent and top
 /// mantissa bits under a bias of six more, and only the subnormal pair (`0`, `0.5`) is set apart.
 #[cube(harness)]
-pub fn e2m1_codes_to_e4m3(half: u32) -> u32 {
-    // Spread the four nibbles to the low nibble of each byte.
+pub fn e2m1_codes_to_e4m3(word: u32) -> u32 {
+    // Spread the four low nibbles to the low nibble of each byte; the upper half is another
+    // register's codes.
+    let half = word & 0xFFFFu32;
     let pairs = (half | (half << 8u32)) & 0x00FF00FFu32;
     let bytes = (pairs | (pairs << 4u32)) & 0x0F0F0F0Fu32;
     let magnitude = bytes & 0x07070707u32;
@@ -742,6 +744,8 @@ mod tests {
     fn e2m1_codes_widen_to_the_e4m3_of_their_value() {
         let single = (0..16u32).flat_map(|code| (0..4).map(move |j| code << (4 * j)));
         for half in single.chain((0..=u16::MAX as u32).step_by(251)) {
+            // The other half of the word holds the neighbouring register's codes.
+            let half = half | 0xA5C3u32 << 16;
             let expected = (0..4).fold(0u32, |word, j| {
                 word | e4m3_of(half >> (4 * j) & 0xF) << (8 * j)
             });
