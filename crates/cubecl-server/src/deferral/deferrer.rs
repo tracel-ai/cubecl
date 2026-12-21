@@ -462,9 +462,7 @@ impl<S: DeferredRunner> LaunchDeferrer<S> {
         stream: StreamId,
     ) -> PendingLaunchOf<S> {
         let kernel = SharedKernel::from(kernel);
-        inner
-            .kernels()
-            .enqueue_with_id(kernel.to_boxed(), id.clone());
+        inner.kernels().enqueue_shared(kernel.clone(), id.clone());
         PendingLaunch {
             kernel,
             id,
@@ -589,7 +587,7 @@ impl<S: DeferredRunner> LaunchDeferrer<S> {
                 stream,
             } = launch;
             work.run(|| {
-                let loaded = inner.load_kernel(kernel.as_kernel(), &id);
+                let loaded = inner.load_owned_kernel(kernel, &id);
                 // SAFETY: every launch in `launches` entered through `defer_or_launch` or
                 // `defer`, whose caller upheld `Server::launch`'s contract, and its bindings kept
                 // every buffer it names alive while it waited.

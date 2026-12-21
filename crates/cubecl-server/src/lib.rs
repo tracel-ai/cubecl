@@ -38,6 +38,17 @@
 //! `memory_management::drop_queue::PendingDropQueue` until the device is done
 //! with it.
 //!
+//! # Compilation
+//!
+//! A device caches its loaded kernels in a [`compiler::KernelLoader`] backed by a process-wide
+//! [`compiler::CompilationService`] (or an inline service on single-threaded targets). Backends
+//! separate device-independent compilation ([`compiler::ArtifactCompiler`]), thread-safe
+//! per-device preparation ([`compiler::DevicePreparer`], defaulting to
+//! [`compiler::DirectPreparation`]), and device-thread loading ([`compiler::DeviceLoader`]),
+//! coordinated across compatible devices by [`compiler::CompilationScope`], tracked by
+//! [`compiler::CompilationRecording`], and shared between queues and deferred launches via
+//! [`compiler::SharedKernel`].
+//!
 //! # Deferred compilation
 //!
 //! [`deferral::DeferredServer`] wraps an eager [`deferral::DeferredRunner`] so work launches

@@ -1,18 +1,16 @@
-//! The half of wgpu's compilation that needs the server: the SPIR-V store,
-//! and the pipelines it hands out.
+//! Device-thread loader for wgpu compute pipelines, metadata layout specialization, and SPIR-V
+//! target descriptor construction.
 
-#[cfg(feature = "spirv")]
-use alloc::sync::Arc;
+use core::marker::PhantomData;
 
 use crate::{WgpuCompiledKernel, WgpuCompiler};
 use cubecl_core::server::MetadataBindingInfo;
+use cubecl_server::compiler::{ArtifactId, CompilationError, DeviceLoader, TargetDescriptor};
 #[cfg(feature = "spirv")]
-use cubecl_environment::persistence::Store;
-use cubecl_server::compiler::{ArtifactId, CompilationError, CompilationTarget, TargetInfo};
-#[cfg(feature = "spirv")]
-use cubecl_server::compiler::{KernelCacheKey, store_compiled};
+use cubecl_server::compiler::{ArtifactRoot, CompilationScope, PersistenceSpec};
 
-use super::artifact::{WgpuArtifact, WgpuArtifactCompiler};
+use super::artifact::{WgpuArtifactCompiler, WgpuShader};
+use super::preparer::WgpuPipelinePreparer;
 
 /// What a launch's metadata binding is, as far as the pipeline layout that
 /// receives it is concerned: the part of a launch, beyond its kernel, that a
@@ -41,146 +39,67 @@ impl From<&MetadataBindingInfo> for MetadataLayout {
     }
 }
 
-/// Builds wgpu pipelines for one device, from the SPIR-V store when it holds
-/// the kernel and from [`WgpuArtifactCompiler`] when it does not.
+/// Device-thread loader receiving wgpu compute pipelines prepared by [`WgpuPipelinePreparer`].
 #[derive(Debug)]
-pub struct WgpuPipelines<C> {
-    compiler: WgpuArtifactCompiler<C>,
-    #[cfg(feature = "spirv")]
-    spirv_store: Option<Store<KernelCacheKey, cubecl_spirv::SpirvCacheEntry>>,
-    /// What the SPIR-V store's keys are scoped by beside the kernel: SPIR-V
-    /// compiled for one set of device properties is not valid for another.
-    #[cfg(feature = "spirv")]
-    properties_hash: u64,
-    #[cfg(feature = "spirv")]
-    built_by: cubecl_environment::environment::BuildStamp,
-    /// Stable scope identifying compatible SPIR-V targets across devices, or `None` when the
-    /// compiler does not emit SPIR-V.
-    #[cfg(feature = "spirv")]
-    scope: Option<alloc::string::String>,
+pub struct WgpuDeviceLoader<C> {
+    _compiler: PhantomData<fn() -> C>,
 }
 
-impl<C: WgpuCompiler> WgpuPipelines<C> {
-    /// Pipelines built by `compiler`'s device, with nothing built yet.
+impl<C: WgpuCompiler> WgpuDeviceLoader<C> {
+    /// Creates a new wgpu device loader.
+    pub fn new() -> Self {
+        Self {
+            _compiler: PhantomData,
+        }
+    }
+
+    /// Builds the compilation target descriptor for `compiler`.
     ///
-    /// # Assumptions
-    ///
-    /// When SPIR-V is enabled, `fingerprint` and `properties_hash` describe `compiler`'s adapter
-    /// and device properties.
-    pub fn new(
-        compiler: WgpuArtifactCompiler<C>,
-        #[cfg(feature = "spirv")] spirv_store: Option<
-            Store<KernelCacheKey, cubecl_spirv::SpirvCacheEntry>,
-        >,
+    /// Targets emitting SPIR-V share a compilation scope keyed on adapter identity, device
+    /// properties, and Vulkan compilation options and persist under [`ArtifactRoot::Vulkan`].
+    /// All other targets run in an isolated unshared scope with persistence disabled.
+    #[allow(unused_variables)]
+    pub fn target_descriptor(
+        compiler: &WgpuArtifactCompiler<C>,
         #[cfg(feature = "spirv")] fingerprint: alloc::string::String,
         #[cfg(feature = "spirv")] properties_hash: u64,
-    ) -> Self {
+    ) -> TargetDescriptor {
         #[cfg(feature = "spirv")]
-        let scope = compiler
-            .spirv_options()
-            .map(|vulkan| spirv_scope(&fingerprint, properties_hash, vulkan));
-        Self {
-            compiler,
-            #[cfg(feature = "spirv")]
-            spirv_store,
-            #[cfg(feature = "spirv")]
-            properties_hash,
-            #[cfg(feature = "spirv")]
-            built_by: cubecl_environment::environment::BuildStamp::current(),
-            #[cfg(feature = "spirv")]
-            scope,
+        if let Some(vulkan_options) = compiler.spirv_options() {
+            return TargetDescriptor {
+                scope: Some(CompilationScope::new(spirv_scope(
+                    &fingerprint,
+                    properties_hash,
+                    vulkan_options,
+                ))),
+                persistence: PersistenceSpec::ByKernel {
+                    root: ArtifactRoot::Vulkan,
+                    fingerprint,
+                },
+            };
         }
+        TargetDescriptor::unshared()
     }
 }
 
-impl<C: WgpuCompiler> CompilationTarget for WgpuPipelines<C> {
+impl<C: WgpuCompiler> Default for WgpuDeviceLoader<C> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<C: WgpuCompiler> DeviceLoader for WgpuDeviceLoader<C> {
     type Compiler = WgpuArtifactCompiler<C>;
+    type Preparer = WgpuPipelinePreparer;
     type Loaded = WgpuCompiledKernel;
 
-    /// WGSL is compiled by the driver on every run, so without the SPIR-V
-    /// store there is nothing persisted for a switch to invalidate.
-    fn info(&self) -> TargetInfo<'_, WgpuArtifactCompiler<C>> {
-        #[cfg(feature = "spirv")]
-        let (persists, compilation_scope) = (self.spirv_store.is_some(), self.scope.as_deref());
-        #[cfg(not(feature = "spirv"))]
-        let (persists, compilation_scope) = (false, None);
-        TargetInfo {
-            compiler: &self.compiler,
-            persists,
-            compilation_scope,
-        }
-    }
-
-    #[allow(unused_variables)]
-    fn stored(&mut self, id: &ArtifactId<MetadataLayout>) -> Option<WgpuArtifact> {
-        #[cfg(not(feature = "spirv"))]
-        return None;
-
-        #[cfg(feature = "spirv")]
-        {
-            use crate::{AutoRepresentation, CompilerInfo, ParamsTransfer};
-
-            let key = KernelCacheKey::new(&id.kernel, self.built_by)
-                .in_variant(self.properties_hash.into());
-            let entry = self.spirv_store.as_mut()?.remove(&key)?;
-            log::trace!("Using SPIR-V cache");
-
-            let params_transfer = match entry.kernel.immediate_size {
-                Some(_) => ParamsTransfer::Immediate,
-                None => ParamsTransfer::Uniform,
-            };
-            Some(WgpuArtifact {
-                entrypoint_name: entry.entrypoint_name,
-                // SPIR-V reaches the device as an assembled module, never as text.
-                source: String::new(),
-                lang: "spv",
-                io: entry.kernel.io.clone().map(Arc::from),
-                repr: Some(AutoRepresentation::SpirV(entry.kernel)),
-                compiler_info: CompilerInfo::Vulkan { params_transfer },
-                pipeline: None,
-            })
-        }
-    }
-
-    /// The pipeline finalizing built, or, for an artifact read from the
-    /// store, the one built now.
     fn load(
         &mut self,
-        id: &ArtifactId<MetadataLayout>,
-        artifact: &WgpuArtifact,
+        _id: &ArtifactId<MetadataLayout>,
+        prepared: WgpuCompiledKernel,
+        _artifact: &WgpuShader,
     ) -> Result<WgpuCompiledKernel, CompilationError> {
-        match &artifact.pipeline {
-            Some(pipeline) => Ok(pipeline.clone()),
-            None => self.compiler.build(id, artifact),
-        }
-    }
-
-    /// Only a SPIR-V kernel is stored: any other build changes nothing.
-    #[allow(unused_variables)]
-    fn store(
-        &mut self,
-        id: &ArtifactId<MetadataLayout>,
-        artifact: WgpuArtifact,
-        _source: Option<&str>,
-    ) -> bool {
-        #[cfg(not(feature = "spirv"))]
-        return false;
-
-        #[cfg(feature = "spirv")]
-        {
-            let (Some(store), Some(crate::AutoRepresentation::SpirV(kernel))) =
-                (self.spirv_store.as_mut(), artifact.repr)
-            else {
-                return false;
-            };
-            let key = KernelCacheKey::new(&id.kernel, self.built_by)
-                .in_variant(self.properties_hash.into());
-            store_compiled(
-                store,
-                key,
-                cubecl_spirv::SpirvCacheEntry::new(artifact.entrypoint_name, kernel),
-            )
-        }
+        Ok(prepared)
     }
 }
 
@@ -193,7 +112,6 @@ fn spirv_scope(
     vulkan: &cubecl_core::VulkanCompilationOptions,
 ) -> alloc::string::String {
     use cubecl_environment::persistence::Namespace;
-    use cubecl_server::compiler::ArtifactRoot;
 
     let options_hash = vulkan_options_hash(vulkan);
     let namespace = Namespace::scoped(ArtifactRoot::Vulkan.as_str(), fingerprint);

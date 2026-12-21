@@ -7,7 +7,8 @@ use super::graph::WgpuGraph;
 use super::storage::{WgpuResource, WgpuStorage};
 use crate::WgpuCompiler;
 use crate::compute::artifact::WgpuArtifactCompiler;
-use crate::compute::pipelines::{MetadataLayout, WgpuPipelines};
+use crate::compute::pipelines::{MetadataLayout, WgpuDeviceLoader};
+use crate::compute::preparer::WgpuPipelinePreparer;
 use crate::schedule::{BindingsResource, ScheduleTask, WgpuTaskEnqueuer};
 use alloc::sync::Arc;
 use cubecl_common::pool::LeasePool;
@@ -31,9 +32,7 @@ use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::command::PeerLaunch;
-use cubecl_server::compiler::{ArtifactId, KernelLoader};
-#[cfg(feature = "spirv")]
-use cubecl_server::compiler::{ArtifactRoot, compilation_store};
+use cubecl_server::compiler::{ArtifactId, KernelLoader, SharedKernel};
 use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::memory_management::{
     AllocationFailure, AllocationRetry, Cleanup, ManagedMemoryHandle, PageUpdate,
@@ -92,7 +91,7 @@ pub struct WgpuComputeServer<C: WgpuCompiler> {
     streams_pool: Vec<StreamId>,
     written_pool: Vec<BufferBinding>,
     /// The pipelines built so far, and how to build another.
-    pipelines: KernelLoader<WgpuPipelines<C>>,
+    pipelines: KernelLoader<WgpuDeviceLoader<C>>,
     scheduler: SchedulerMultiStream<WgpuTaskEnqueuer>,
     pub(crate) utilities: Arc<ServerUtilities>,
     /// Reusable buffers for the cross-stream input bindings of each launch.
@@ -169,26 +168,33 @@ impl<C: WgpuCompiler> WgpuComputeServer<C> {
 
         #[cfg(feature = "spirv")]
         let fingerprint = format!("spirv_{}_{}", adapter_info.vendor, adapter_info.device);
-        let compiler = WgpuArtifactCompiler::new(
-            device,
+        let compiler = Arc::new(WgpuArtifactCompiler::new(
             (*utilities.properties).clone(),
             compilation_options,
             backend,
-        );
-        let pipelines = WgpuPipelines::new(
-            compiler,
             #[cfg(feature = "spirv")]
-            compilation_store(ArtifactRoot::Vulkan, &fingerprint),
+            utilities.properties_hash,
+        ));
+        let preparer = Arc::new(WgpuPipelinePreparer::new(device));
+        let target = WgpuDeviceLoader::target_descriptor(
+            &compiler,
             #[cfg(feature = "spirv")]
             fingerprint,
             #[cfg(feature = "spirv")]
             utilities.properties_hash,
         );
+        let pipelines = KernelLoader::open(
+            compiler,
+            preparer,
+            WgpuDeviceLoader::new(),
+            target,
+            utilities.logger.clone(),
+        );
 
         Self {
             streams_pool: Vec::new(),
             written_pool: Vec::new(),
-            pipelines: KernelLoader::new(pipelines),
+            pipelines,
             scheduler: SchedulerMultiStream::new(
                 utilities.logger.clone(),
                 backend_scheduler,
@@ -521,7 +527,7 @@ impl<C: WgpuCompiler> Server for WgpuComputeServer<C> {
     }
 
     fn compile_queued(&mut self) {
-        self.pipelines.compile_queued(self.scheduler.logger());
+        self.pipelines.compile_queued();
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -858,9 +864,9 @@ pub(crate) fn contiguous_strides(shape: &Shape) -> Strides {
 }
 
 impl<C: WgpuCompiler> DeferredRunner for WgpuComputeServer<C> {
-    type Target = WgpuPipelines<C>;
+    type Target = WgpuDeviceLoader<C>;
 
-    fn kernels(&mut self) -> &mut KernelLoader<WgpuPipelines<C>> {
+    fn kernels(&mut self) -> &mut KernelLoader<WgpuDeviceLoader<C>> {
         &mut self.pipelines
     }
 
@@ -874,7 +880,15 @@ impl<C: WgpuCompiler> DeferredRunner for WgpuComputeServer<C> {
         kernel: &dyn CubeKernel,
         id: &ArtifactId<MetadataLayout>,
     ) -> Result<WgpuCompiledKernel, LaunchError> {
-        self.pipelines.load(kernel, id, self.scheduler.logger())
+        self.pipelines.load(kernel, id)
+    }
+
+    fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<MetadataLayout>,
+    ) -> Result<WgpuCompiledKernel, LaunchError> {
+        self.pipelines.load_owned(kernel, id)
     }
 
     unsafe fn dispatch_loaded(

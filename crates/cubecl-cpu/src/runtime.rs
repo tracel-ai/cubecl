@@ -19,10 +19,7 @@ use cubecl_core::{
 use cubecl_llvm::PlironCompiler;
 use cubecl_server::{
     allocator::ContiguousMemoryLayoutPolicy,
-    config::{
-        CubeClRuntimeConfig, RuntimeConfig,
-        compilation::{F16Evaluation, OptimizationLevel},
-    },
+    config::{CubeClRuntimeConfig, RuntimeConfig, compilation::F16Evaluation},
     logging::ServerLogger,
     runtime::{DeviceDescription, DeviceKind, DeviceUtilization, Runtime, UtilizationUnavailable},
 };
@@ -278,12 +275,6 @@ impl DeviceService for CpuComputeServer {
             logger,
             ContiguousMemoryLayoutPolicy::new(ALIGNMENT as usize),
         );
-        #[cfg(compilation_cache)]
-        let store = cubecl_server::compiler::ArtifactStore::new(
-            cubecl_server::compiler::ArtifactRoot::Cpu,
-            cache_namespace(&fingerprint, opt_level),
-        );
-
         CpuComputeServer::new(
             mem_properties,
             options.memory_config,
@@ -291,8 +282,7 @@ impl DeviceService for CpuComputeServer {
             opt_level,
             Arc::new(utilities),
             captures,
-            #[cfg(compilation_cache)]
-            store,
+            fingerprint,
         )
     }
 
@@ -340,13 +330,6 @@ impl Runtime for CpuRuntime {
     }
 }
 
-/// The persistent cache namespace for CPU compiled objects. Non-default LLVM optimization levels
-/// get their own namespace so lower-optimization binaries never serve default `O3` runs.
-#[cfg(compilation_cache)]
-fn cache_namespace(fingerprint: &str, opt_level: OptimizationLevel) -> String {
-    opt_level.tag_namespace(fingerprint, '-')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,19 +368,6 @@ mod tests {
         assert_eq!(
             description.name,
             CpuRuntime::client(&CpuDevice).properties().identity.name
-        );
-    }
-
-    #[cfg(compilation_cache)]
-    #[test]
-    fn cache_namespace_separates_opt_levels() {
-        assert_eq!(
-            super::cache_namespace("cpu-x86_64", OptimizationLevel::O3),
-            "cpu-x86_64"
-        );
-        assert_ne!(
-            super::cache_namespace("cpu-x86_64", OptimizationLevel::O3),
-            super::cache_namespace("cpu-x86_64", OptimizationLevel::O1),
         );
     }
 }

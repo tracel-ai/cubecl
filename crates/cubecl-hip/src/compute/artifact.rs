@@ -62,8 +62,9 @@ impl ArtifactCompiler for HipArtifactCompiler {
     type Variant = ();
     type Lowered = CompiledKernel<HipCompiler>;
     type Artifact = HipArtifact;
+    type Stored = HipArtifact;
 
-    fn lower(
+    fn compile_ir(
         &self,
         kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
@@ -106,7 +107,7 @@ impl ArtifactCompiler for HipArtifactCompiler {
     /// The C++ source HIP RTC compiles, which is slow enough that a code
     /// object already compiled from the same text is worth reusing. The LLVM
     /// backend's output is already the code object, so it has none.
-    fn source(lowered: &Self::Lowered) -> Option<&str> {
+    fn reusable_source(lowered: &Self::Lowered) -> Option<&str> {
         match backend_of(lowered) {
             #[cfg(feature = "cpp")]
             HipBackend::Cpp => Some(&lowered.source),
@@ -114,7 +115,7 @@ impl ArtifactCompiler for HipArtifactCompiler {
         }
     }
 
-    fn finalize(
+    fn compile_artifact(
         &self,
         #[cfg_attr(not(feature = "cpp"), allow(unused_variables))] id: &ArtifactId<Self::Variant>,
         mut lowered: Self::Lowered,
@@ -163,8 +164,12 @@ impl ArtifactCompiler for HipArtifactCompiler {
         CodeObject::from_bytes(&artifact.binary).spill_report()
     }
 
-    fn share_artifact(artifact: &HipArtifact) -> Option<HipArtifact> {
+    fn encode_stored(&self, artifact: &HipArtifact) -> Option<HipArtifact> {
         Some(artifact.clone())
+    }
+
+    fn decode_stored(&self, _id: &ArtifactId<()>, stored: HipArtifact) -> Option<HipArtifact> {
+        Some(stored)
     }
 }
 

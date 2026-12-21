@@ -250,8 +250,14 @@ impl DeviceService for HipComputeServer {
             opt_level: CubeClRuntimeConfig::get().compilation.opt_level,
             keep_ir: false,
         };
-        let hip_ctx = HipContext::new(comp_opts, device_props.clone(), fingerprint, backend);
         let logger = Arc::new(ServerLogger::default());
+        let hip_ctx = HipContext::new(
+            comp_opts,
+            device_props.clone(),
+            fingerprint,
+            backend,
+            Arc::clone(&logger),
+        );
         let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
         let (mut utilities, captures) = ServerUtilities::init(
             cubecl_common::device::ServiceId::of::<HipServer>(device_id),
