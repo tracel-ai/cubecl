@@ -80,7 +80,7 @@ pub(super) fn supported_wmma_combinations_rocwmma(
                 )
                 .collect()
         }
-        AMDArchitecture::GFX103 | AMDArchitecture::GFX11 => {
+        AMDArchitecture::GFX11 => {
             // For gfx11 the supported tile dimensions are always the same
             //                                   m   n   k
             let tdims = vec![(16, 16, 16), (16, 16, 32)];
@@ -339,7 +339,10 @@ pub(super) fn supported_wmma_combinations_rocwmma(
             ]
         }
         // RDNA1 has no WMMA instructions; they arrive with RDNA3.
-        AMDArchitecture::GFX9 | AMDArchitecture::GFX101 | AMDArchitecture::Other => vec![],
+        AMDArchitecture::GFX9
+        | AMDArchitecture::GFX101
+        | AMDArchitecture::GFX103
+        | AMDArchitecture::Other => vec![],
     };
     combinations
         .into_iter()
