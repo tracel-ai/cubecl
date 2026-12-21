@@ -9,6 +9,7 @@ use cubecl_ir::{
             SLessThanOrEqualOp, UGreaterThanOp, UGreaterThanOrEqualOp, ULessThanOp,
             ULessThanOrEqualOp,
         },
+        general::BoolNotOp,
         math::{SRemOp, URemOp},
         scf,
     },
@@ -157,7 +158,9 @@ impl PredicateKind {
         }
         .normalize()
     }
+}
 
+impl PredicateKind {
     fn allowed(&self, subject: &IntDomain, bound: &IntDomain) -> IntRange {
         let (min, max) = (subject.type_min(), subject.type_max());
         match self {
@@ -231,21 +234,27 @@ impl Predicate {
 }
 
 impl PredicateRefiner {
-    /// Gathers the conditions of every `if`, conditional branch and loop under `root`.
-    pub fn collect(&mut self, ctx: &Context, root: Ptr<Operation>) {
-        let mut found = Vec::new();
+    /// Gathers the conditions of every `if`, conditional branch and loop under `root`. A loop
+    /// only contributes when `domains` shows its step is positive.
+    pub fn collect(
+        &mut self,
+        ctx: &Context,
+        root: Ptr<Operation>,
+        domains: &dyn Fn(Value) -> Option<IntDomain>,
+    ) {
+        let mut state = (Vec::new(), domains);
         walk_op(
             ctx,
-            &mut found,
+            &mut state,
             &WALKCONFIG_ANY,
             root,
-            |ctx, found, node| {
+            |ctx, (found, domains), node| {
                 if let IRNode::Operation(op) = node {
-                    found.extend(Self::facts_of(ctx, op));
+                    found.extend(Self::facts_of(ctx, op, *domains));
                 }
             },
         );
-        self.facts.extend(found);
+        self.facts.extend(state.0);
     }
 
     /// `domain`, the range of `value`, narrowed by the facts that hold at `at`. `domains`
@@ -277,26 +286,59 @@ impl PredicateRefiner {
         bound: Value,
         at: Ptr<Operation>,
     ) -> bool {
-        let Self { facts, dom_info } = self;
-        facts.iter().any(|fact| {
-            let states_lt = fact.predicate.constraint_on(value) == Some((PredicateKind::Lt, bound));
-            states_lt && Self::holds_at(dom_info, ctx, fact.scope, at)
-        })
+        self.proves(ctx, value, PredicateKind::Lt, bound, at)
+    }
+
+    /// Whether a fact states `value >= bound` at `at`.
+    pub fn proves_ge(
+        &mut self,
+        ctx: &Context,
+        value: Value,
+        bound: Value,
+        at: Ptr<Operation>,
+    ) -> bool {
+        self.proves(ctx, value, PredicateKind::Ge, bound, at)
     }
 }
 
 impl PredicateRefiner {
-    fn facts_of(ctx: &Context, op: Ptr<Operation>) -> Vec<Fact> {
-        let mut facts = Self::loop_facts(ctx, op);
+    fn proves(
+        &mut self,
+        ctx: &Context,
+        value: Value,
+        kind: PredicateKind,
+        bound: Value,
+        at: Ptr<Operation>,
+    ) -> bool {
+        let Self { facts, dom_info } = self;
+        facts.iter().any(|fact| {
+            let states = fact.predicate.constraint_on(value) == Some((kind, bound));
+            states && Self::holds_at(dom_info, ctx, fact.scope, at)
+        })
+    }
+
+    fn facts_of(
+        ctx: &Context,
+        op: Ptr<Operation>,
+        domains: &dyn Fn(Value) -> Option<IntDomain>,
+    ) -> Vec<Fact> {
+        let mut facts = Self::loop_facts(ctx, op, domains);
         facts.extend(Self::if_facts(ctx, op));
         facts.extend(Self::branch_facts(ctx, op));
         facts
     }
 
-    fn loop_facts(ctx: &Context, op: Ptr<Operation>) -> Vec<Fact> {
+    fn loop_facts(
+        ctx: &Context,
+        op: Ptr<Operation>,
+        domains: &dyn Fn(Value) -> Option<IntDomain>,
+    ) -> Vec<Fact> {
         let Some(bounds) = op.cast::<dyn LoopBoundsInterface>(ctx) else {
             return Vec::new();
         };
+        if !Self::is_positive(domains(bounds.step(ctx)).as_ref()) {
+            return Vec::new();
+        }
         let induction = bounds.induction_var(ctx);
         let DefiningEntity::Block(body) = induction.defining_entity() else {
             return Vec::new();
@@ -317,6 +359,10 @@ impl PredicateRefiner {
             },
         ];
         Self::facts_for(&predicates, true, Scope::Region(region))
+    }
+
+    fn is_positive(step: Option<&IntDomain>) -> bool {
+        step.is_some_and(|step| step.range.min > 0)
     }
 
     fn if_facts(ctx: &Context, op: Ptr<Operation>) -> Vec<Fact> {
@@ -352,13 +398,6 @@ impl PredicateRefiner {
                 true => Self::facts_for(&predicates, holds_in_successor, Scope::Subtree(successor)),
                 false => Vec::new(),
             });
-            let survives = Self::exits(ctx, successor);
-            facts.extend(Self::guard_facts(
-                &predicates,
-                survives,
-                holds_in_successor,
-                op,
-            ));
         }
         facts
     }
@@ -417,6 +456,12 @@ impl PredicateRefiner {
         let Some(def) = condition.defining_op() else {
             return Vec::new();
         };
+        if def.is_op::<BoolNotOp>(ctx) {
+            return Self::predicates_of(ctx, def.operand(ctx, 0))
+                .iter()
+                .filter_map(Predicate::negate)
+                .collect();
+        }
         let Some(kind) = PredicateKind::of_op(ctx, def) else {
             return Vec::new();
         };
@@ -455,7 +500,9 @@ impl PredicateRefiner {
     fn holds_at(dom_info: &mut DomInfo, ctx: &Context, scope: Scope, at: Ptr<Operation>) -> bool {
         match scope {
             Scope::Region(region) => find_ancestor_op_of_op_in_region(ctx, at, region).is_some(),
-            Scope::StrictlyAfter(op) => dom_info.op_strictly_dominates_op(ctx, op, at),
+            Scope::StrictlyAfter(op) => {
+                !op.is_ancestor_of(ctx, at) && dom_info.op_strictly_dominates_op(ctx, op, at)
+            }
             Scope::Subtree(block) => Self::in_subtree(dom_info, ctx, block, at),
         }
     }
@@ -528,6 +575,13 @@ mod tests {
         assert_eq!(PredicateKind::Divisible.negate(), None);
         let guarded = PredicateKind::Lt.negate().and_then(|kind| kind.negate());
         assert_eq!(guarded, Some(PredicateKind::Lt));
+    }
+
+    #[test]
+    fn loop_facts_need_a_positive_step() {
+        assert!(PredicateRefiner::is_positive(Some(&u32_domain(1, 4))));
+        assert!(!PredicateRefiner::is_positive(Some(&u32_domain(0, 4))));
+        assert!(!PredicateRefiner::is_positive(None));
     }
 
     #[test]

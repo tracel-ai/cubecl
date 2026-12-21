@@ -14,7 +14,6 @@ use cubecl_ir::{
     },
     prelude::*,
     settings::Dim3,
-    types::ArrayType,
 };
 use pliron::{
     attribute::attr_cast,
@@ -90,7 +89,9 @@ impl IntRangeValue {
             false => self.updated(joined),
         }
     }
+}
 
+impl IntRangeValue {
     fn updated(&self, joined: IntDomainState) -> Self {
         let updates = self.updates.saturating_add(1);
         let state = match updates > WIDEN_THRESHOLD {
@@ -130,28 +131,40 @@ impl LatticeValue for IntRangeValue {
 }
 
 impl IntegerRangeAnalyzer {
-    /// The length of the static array behind `base`, or `None` for a runtime buffer.
-    pub fn static_array_len(ctx: &Context, base: Value) -> Option<usize> {
-        let ty = base.unwrap_ptr(ctx).deref(ctx);
-        ty.downcast_ref::<ArrayType>().map(|array| array.length)
+    /// The domain `solver` computed for `value`, or `None` for a non-integer or unreached value.
+    pub fn domain_of(solver: &DataflowSolver, ctx: &Context, value: Value) -> Option<IntDomain> {
+        let info = Self::int_info(ctx, value)?;
+        let state = solver
+            .lookup_state::<IntegerRangeLattice>(value)?
+            .deref()
+            .value()
+            .state;
+        state.as_domain(info.bit_width, info.signed)
     }
 
     /// Inclusive bounds of a builtin for a cube of `cube_dim` units, when they are known.
     pub fn builtin_bounds(builtin: Builtin, cube_dim: Dim3) -> Option<(u64, u64)> {
-        let units = u64::from(cube_dim.x) * u64::from(cube_dim.y) * u64::from(cube_dim.z);
-        let extent = |dim: u32| (0, u64::from(dim) - 1);
+        let extent = |dim: u32| u64::from(dim).checked_sub(1).map(|max| (0, max));
+        let units = || {
+            let count = u64::from(cube_dim.x)
+                .checked_mul(u64::from(cube_dim.y))?
+                .checked_mul(u64::from(cube_dim.z))?;
+            count.checked_sub(1).map(|max| (0, max))
+        };
         match builtin {
             Builtin::CubeDimX => Some((cube_dim.x.into(), cube_dim.x.into())),
             Builtin::CubeDimY => Some((cube_dim.y.into(), cube_dim.y.into())),
             Builtin::CubeDimZ => Some((cube_dim.z.into(), cube_dim.z.into())),
-            Builtin::UnitPosX => Some(extent(cube_dim.x)),
-            Builtin::UnitPosY => Some(extent(cube_dim.y)),
-            Builtin::UnitPosZ => Some(extent(cube_dim.z)),
-            Builtin::UnitPos | Builtin::UnitPosPlane => Some((0, units - 1)),
+            Builtin::UnitPosX => extent(cube_dim.x),
+            Builtin::UnitPosY => extent(cube_dim.y),
+            Builtin::UnitPosZ => extent(cube_dim.z),
+            Builtin::UnitPos | Builtin::UnitPosPlane => units(),
             _ => None,
         }
     }
+}
 
+impl IntegerRangeAnalyzer {
     /// The domain of `result` given the domains of the operands of an operation of `kind`.
     fn apply(
         kind: IntOpKind,
@@ -241,14 +254,18 @@ impl IntegerRangeAnalyzer {
     fn constant(ctx: &Context, op: Ptr<Operation>, result: IntInfo) -> Option<IntDomain> {
         let constant = op.as_op::<ConstantOp>(ctx)?;
         let attr = constant.get_attr_builtin_constant_value(ctx)?;
-        let value = match attr_cast::<dyn ConstantAttr>(&**attr)?.as_const_val(ctx)? {
-            cubecl_ir::ConstantValue::Int(value) => i128::from(value),
-            cubecl_ir::ConstantValue::UInt(value) => i128::from(value),
-            cubecl_ir::ConstantValue::Bool(value) => i128::from(value),
+        let value = attr_cast::<dyn ConstantAttr>(&**attr)?.as_const_val(ctx)?;
+        Self::constant_domain(value, result)
+    }
+
+    fn constant_domain(value: cubecl_ir::ConstantValue, result: IntInfo) -> Option<IntDomain> {
+        let (value, signed) = match value {
+            cubecl_ir::ConstantValue::Int(value) => (i128::from(value), true),
+            cubecl_ir::ConstantValue::UInt(value) => (i128::from(value), false),
+            cubecl_ir::ConstantValue::Bool(value) => (i128::from(value), false),
             _ => return None,
         };
-        let domain = IntDomain::singleton(value, 64, true);
-        Some(domain.to_type(result.bit_width, result.signed))
+        Some(IntDomain::singleton(value, 64, signed).to_type(result.bit_width, result.signed))
     }
 
     fn builtin(ctx: &Context, op: Ptr<Operation>, result: IntInfo) -> Option<IntDomain> {
@@ -490,6 +507,33 @@ mod tests {
         assert_eq!(
             IntegerRangeAnalyzer::builtin_bounds(Builtin::CubePosX, dim),
             None
+        );
+    }
+
+    #[test]
+    fn builtin_zero_extent_is_unknown() {
+        let dim = Dim3::new_3d(0, 4, 2);
+        assert_eq!(
+            IntegerRangeAnalyzer::builtin_bounds(Builtin::UnitPosX, dim),
+            None
+        );
+        assert_eq!(
+            IntegerRangeAnalyzer::builtin_bounds(Builtin::UnitPos, dim),
+            None
+        );
+    }
+
+    #[test]
+    fn constant_above_i64_max_keeps_its_value() {
+        let u64_result = IntInfo {
+            bit_width: 64,
+            signed: false,
+        };
+        let value = cubecl_ir::ConstantValue::UInt(u64::MAX);
+        let domain = IntegerRangeAnalyzer::constant_domain(value, u64_result);
+        assert_eq!(
+            domain,
+            Some(IntDomain::singleton(u64::MAX as i128, 64, false))
         );
     }
 

@@ -1,5 +1,6 @@
 pub mod alloc_shared_memory;
 pub mod annotate_buffer_visibility;
+pub mod bounds_elider;
 pub mod inst_combine;
 pub mod mem2reg;
 pub mod pre;
