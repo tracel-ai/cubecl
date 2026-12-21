@@ -1,6 +1,10 @@
 use alloc::{string::String, vec::Vec};
-use cubecl_ir::{dialect::memory::IndexOp, prelude::*};
-use pliron::graph::walkers::{IRNode, uninterruptible::immutable::walk_op};
+use cubecl_ir::{dialect::memory::IndexOp, prelude::*, settings::ExecutionMode};
+use pliron::{
+    builtin::ops::FuncOp,
+    graph::walkers::{IRNode, uninterruptible::immutable::walk_op},
+    pass::{OpPass, Passes},
+};
 
 use crate::analyses::integer_range::{BoundsDiagnostic, BoundsProver, BoundsVerdict};
 
@@ -25,6 +29,14 @@ impl BoundsElider {
 
     pub fn diagnostics(&self) -> &[BoundsDiagnostic] {
         &self.diagnostics
+    }
+
+    /// Registers the elider in `passes`, to be followed by the pass that inserts bounds checks;
+    /// it only runs for `Checked` and `Validate` since `Unchecked` inserts none.
+    pub fn add_to(passes: &mut OpPass<FuncOp, Passes>, mode: ExecutionMode, kernel_name: String) {
+        if mode != ExecutionMode::Unchecked {
+            passes.add_pass(Self::new(kernel_name));
+        }
     }
 }
 

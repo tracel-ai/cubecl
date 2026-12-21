@@ -42,6 +42,7 @@ use cubecl_ir::{
 use cubecl_opt::passes::{
     alloc_shared_memory::AllocateSharedMemoryBlockPass,
     annotate_buffer_visibility::AnnotateGlobalVisibilityPass,
+    bounds_elider::BoundsElider,
     inst_combine::InstCombinePass,
     mem2reg::Mem2RegPass,
     pre::SSCMPre,
@@ -211,6 +212,11 @@ impl SpirvCompiler {
         let mut func_passes = OpPass::<FuncOp, Passes>::default();
         func_passes.add_pass(LowerOpsPass::default());
         func_passes.add_pass(SROAPass);
+        BoundsElider::add_to(
+            &mut func_passes,
+            settings.execution_mode,
+            settings.kernel_name.clone(),
+        );
         func_passes.add_pass(CheckedIoPass::new(CheckedIo::new(
             settings.execution_mode,
             settings.kernel_name,

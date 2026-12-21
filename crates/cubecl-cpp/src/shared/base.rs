@@ -46,9 +46,10 @@ use cubecl_core::{
 };
 use cubecl_opt::passes::{
     alloc_shared_memory::AllocateSharedMemoryBlockPass,
-    annotate_buffer_visibility::AnnotateGlobalVisibilityPass, inst_combine::InstCombinePass,
-    mem2reg::Mem2RegPass, resolve_pending::ResolvePendingPass, scalar_extract::ScalarExtractPass,
-    sccp::SCCPPass, simple_cse::SimpleCSEPass, sroa::SROAPass, stack_move::RemoveStackMoves,
+    annotate_buffer_visibility::AnnotateGlobalVisibilityPass, bounds_elider::BoundsElider,
+    inst_combine::InstCombinePass, mem2reg::Mem2RegPass, resolve_pending::ResolvePendingPass,
+    scalar_extract::ScalarExtractPass, sccp::SCCPPass, simple_cse::SimpleCSEPass, sroa::SROAPass,
+    stack_move::RemoveStackMoves,
 };
 use cubecl_runtime::compiler::{CompilationError, Compiler};
 use pliron::{
@@ -235,6 +236,11 @@ where
         func_passes.add_pass(LowerInfoPass);
         func_passes.add_pass(SROAPass);
         func_passes.add_pass(ResolvePendingPass);
+        BoundsElider::add_to(
+            &mut func_passes,
+            kernel.settings.execution_mode,
+            kernel.settings.kernel_name.clone(),
+        );
         func_passes.add_pass(CheckedIoPass::new(CheckedIo::new(
             kernel.settings.execution_mode,
             kernel.settings.kernel_name,
