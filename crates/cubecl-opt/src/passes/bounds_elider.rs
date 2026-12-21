@@ -38,14 +38,18 @@ impl BoundsElider {
     /// promoted first, because the analysis cannot see through stack slots.
     pub fn add_to(passes: &mut OpPass<FuncOp, Passes>, mode: ExecutionMode, kernel_name: String) {
         if mode != ExecutionMode::Unchecked {
-            passes.add_pass(Mem2RegPass);
-            passes.add_pass(DCEPass);
-            passes.add_pass(Self::new(kernel_name));
+            Self::add_promoted(passes, kernel_name)
         }
     }
 }
 
 impl BoundsElider {
+    fn add_promoted(passes: &mut OpPass<FuncOp, Passes>, kernel_name: String) {
+        passes.add_pass(Mem2RegPass);
+        passes.add_pass(DCEPass);
+        passes.add_pass(Self::new(kernel_name));
+    }
+
     fn elide(ctx: &Context, prover: &mut BoundsProver, index_op: Ptr<Operation>) -> IRStatus {
         let index = index_op.as_op::<IndexOp>(ctx).expect("should be an index");
         let provable = prover.prove(ctx, index_op) == BoundsVerdict::InBounds
