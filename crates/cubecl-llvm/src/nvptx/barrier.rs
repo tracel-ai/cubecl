@@ -11,9 +11,12 @@
 //! nothing to wait for and its operations are dropped.
 
 use crate::{
-    nvptx::{address::NvptxSpace, inline_asm::InlineAsm, tma::no_multicast_or_cache_hint},
+    nvptx::{
+        address::NvptxSpace, inline_asm::InlineAsm, ptx_version::PtxVersion,
+        tma::no_multicast_or_cache_hint,
+    },
     prelude::*,
-    shared::to_llvm::ty::pointee_size,
+    shared::to_llvm::{memory::is_streaming_load, ty::pointee_size},
 };
 use cubecl_core::ir::{
     dialect::barrier::{
@@ -291,17 +294,50 @@ pub(crate) fn memcpy_async_tx(
 /// A unit's copy of `copy_length` bytes from global to shared memory on the copy engine
 /// (`cp.async`), as the C++ backend issues it: through L2 alone (`cg`) for 16 bytes, through L1
 /// (`ca`) for 4 and 8. A checked copy reads `source_length` bytes and fills the rest with zeros.
+/// Streaming read-only sources add an `L2::evict_first` cache policy hint when PTX >= 7.4.
 /// It completes on a barrier through [`commit_copy_async`].
 pub(crate) fn copy_async(
     op: &CopyAsyncOp,
     ctx: &mut Context,
     rw: &mut DialectConversionRewriter,
-    _info: &OperandsInfo,
+    info: &OperandsInfo,
 ) -> Result<()> {
     let bytes = op.copy_length(ctx).0;
     let cache = if bytes == 16 { "cg" } else { "ca" };
     let destination = NvptxSpace::Shared.cast(ctx, rw, op.destination(ctx));
     let source = NvptxSpace::Global.cast(ctx, rw, op.source(ctx));
+    if is_streaming_copy_async(ctx, info, op.source(ctx)) {
+        emit_streaming_copy_async(op, ctx, rw, destination, source, cache, bytes);
+    } else {
+        emit_plain_copy_async(op, ctx, rw, destination, source, cache, bytes);
+    }
+
+    rw.erase_operation(ctx, op.get_operation());
+    Ok(())
+}
+
+/// Whether `source` points into a read-only streaming global binding on a PTX ISA that supports
+/// `createpolicy.fractional` and `cp.async ... L2::cache_hint` (PTX 7.4+).
+fn is_streaming_copy_async(ctx: &Context, info: &OperandsInfo, source: Value) -> bool {
+    let ptx_supported = ctx
+        .try_aux_ty::<Option<PtxVersion>>()
+        .and_then(|version| *version)
+        .is_some_and(|version| version.number() >= 74);
+    let ty = info
+        .lookup_most_recent_type(source)
+        .unwrap_or_else(|| source.get_type(ctx));
+    ptx_supported && is_streaming_load(ctx, ty)
+}
+
+fn emit_plain_copy_async(
+    op: &CopyAsyncOp,
+    ctx: &mut Context,
+    rw: &mut DialectConversionRewriter,
+    destination: Value,
+    source: Value,
+    cache: &str,
+    bytes: usize,
+) {
     let mut args = vec![destination, source];
     let read = if op.checked(ctx).0 {
         args.push(u32_operand(ctx, rw, op.source_length(ctx)));
@@ -311,9 +347,76 @@ pub(crate) fn copy_async(
     };
     let name = format!("llvm.nvvm.cp.async.{cache}.shared.global.{bytes}{read}");
     call_void(ctx, rw, &name, args);
+}
 
-    rw.erase_operation(ctx, op.get_operation());
-    Ok(())
+fn emit_streaming_copy_async(
+    op: &CopyAsyncOp,
+    ctx: &mut Context,
+    rw: &mut DialectConversionRewriter,
+    destination: Value,
+    source: Value,
+    cache: &str,
+    bytes: usize,
+) {
+    let i32_ty = i32_ty(ctx);
+    let i64_ty = i64_ty(ctx);
+    let dst_op = llvm::PtrToIntOp::new(ctx, destination, i32_ty);
+    let dst_addr = insert(ctx, rw, &dst_op);
+    let src_op = llvm::PtrToIntOp::new(ctx, source, i64_ty);
+    let src_addr = insert(ctx, rw, &src_op);
+    let policy_op = llvm::InlineAsmOp::new(
+        ctx,
+        i64_ty,
+        Vec::new(),
+        "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
+        "=l",
+        false,
+    );
+    let policy = insert(ctx, rw, &policy_op);
+
+    let mut asm = InlineAsm::new(Vec::new()).clobbers_memory();
+    let dst = asm.input(dst_addr);
+    let src = asm.input(src_addr);
+    let template = if op.checked(ctx).0 {
+        streaming_copy_async_checked_template(op, ctx, rw, &mut asm, dst, src, policy, cache, bytes)
+    } else {
+        streaming_copy_async_unchecked_template(&mut asm, dst, src, policy, cache, bytes)
+    };
+    asm.emit(ctx, rw, &template);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn streaming_copy_async_checked_template(
+    op: &CopyAsyncOp,
+    ctx: &mut Context,
+    rw: &mut DialectConversionRewriter,
+    asm: &mut InlineAsm,
+    dst: String,
+    src: String,
+    policy: Value,
+    cache: &str,
+    bytes: usize,
+) -> String {
+    let len = u32_operand(ctx, rw, op.source_length(ctx));
+    let len = asm.input(len);
+    let policy = asm.input(policy);
+    format!(
+        "cp.async.{cache}.shared::cta.global.L2::cache_hint [{dst}], [{src}], {bytes}, {len}, {policy};"
+    )
+}
+
+fn streaming_copy_async_unchecked_template(
+    asm: &mut InlineAsm,
+    dst: String,
+    src: String,
+    policy: Value,
+    cache: &str,
+    bytes: usize,
+) -> String {
+    let policy = asm.input(policy);
+    format!(
+        "cp.async.{cache}.shared::cta.global.L2::cache_hint [{dst}], [{src}], {bytes}, {policy};"
+    )
 }
 
 /// Completes the unit's earlier [`copy_async`] copies on the barrier. A cube barrier's phase

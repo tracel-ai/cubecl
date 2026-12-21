@@ -100,6 +100,11 @@ pub fn supported_cmma_combinations_metal(_arch: &MetalArchitecture) -> Supported
             ElemType::Float(FloatKind::BF16),
         ),
         (
+            ElemType::Float(FloatKind::BF16),
+            ElemType::Float(FloatKind::BF16),
+            ElemType::Float(FloatKind::F32),
+        ),
+        (
             ElemType::Float(FloatKind::F32),
             ElemType::Float(FloatKind::F32),
             ElemType::Float(FloatKind::F32),

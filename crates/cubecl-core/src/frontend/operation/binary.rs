@@ -609,3 +609,7 @@ impl_binary_func_mixed_types!(
     Powi, powi, i32, PowiOp, f16, bf16, flex32, tf32, f32, f64, i8, i16, i32, i64, u8, u16, u32,
     u64, usize, isize
 );
+
+impl_binary_func_mixed_types!(
+    Ldexp, ldexp, i32, LdexpOp, f16, bf16, flex32, tf32, f32, f64
+);

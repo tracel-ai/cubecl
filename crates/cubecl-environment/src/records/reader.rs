@@ -67,7 +67,7 @@ impl<'a> Records<'a> {
     fn remove_all(&self) {
         for namespace in self.database.namespaces() {
             if holds_records(&namespace) {
-                self.database.purge(&namespace);
+                self.database.purge_namespace(&namespace);
             }
         }
     }
@@ -78,7 +78,7 @@ impl<'a> Records<'a> {
         // A count the database refuses tallies nothing; the database logs why.
         for summary in self.database.summary().unwrap_or_default() {
             if holds_records(&summary.namespace) {
-                total.entries += summary.entries;
+                total.entries += summary.entry_count;
                 total.bytes += summary.bytes;
             }
         }
@@ -134,5 +134,5 @@ struct RecordSize {
 /// Whether `namespace` holds records or sessions, of this layout or an earlier
 /// one.
 fn holds_records(namespace: &str) -> bool {
-    NamespaceRoot::new(namespace).content() == NamespaceContent::Records
+    NamespaceRoot::of_namespace(namespace).content() == NamespaceContent::Records
 }

@@ -8,13 +8,14 @@ use crate::{
 use alloc::{boxed::Box, format, rc::Rc, string::String, sync::Arc, vec, vec::Vec};
 use core::{
     any::{TypeId, type_name},
-    cell::{Ref, RefCell, RefMut, UnsafeCell},
+    cell::{Cell, Ref, RefCell, RefMut, UnsafeCell},
     fmt::{Debug, Display},
     sync::atomic::Ordering,
 };
+use cubecl_common::collections::HashMap;
 use cubecl_common::format::type_name_sanitized;
-use cubecl_environment::collections::HashMap;
 use derive_more::{Eq, PartialEq};
+use derive_new::new;
 use pliron::{
     attribute::AttrObj,
     basic_block::BasicBlock,
@@ -26,7 +27,7 @@ use pliron::{
         type_interfaces::FunctionTypeInterface,
         types::{FunctionType, UnitType},
     },
-    context::{AuxDataIndex, Context},
+    context::{AuxDataIndex, Context, Ptr},
     dict_key,
     identifier::Identifier,
     irbuild::inserter::{IRInserter, Inserter, OpInsertionPoint},
@@ -42,9 +43,10 @@ use crate::{
     AddressSpace, AddressType, DeviceProperties, ElemType, FastMath, TargetProperties, TypeHash,
     arena::DropBump,
     attributes::{
-        ATTR_BUFFER_BINDING, ATTR_KEY_ARG_ATTRS, ATTR_PEER_BINDING, ATTR_TENSOR_MAP_BINDING,
-        BoolAttr, BufferBindingAttr, EntrypointAbiAttr, EntrypointInterface, FuncInterface,
-        IndexAttr, peer_buffer_positions,
+        ATTR_BUFFER_BINDING, ATTR_KEY_ARG_ATTRS, ATTR_PEER_BINDING, ATTR_STREAMING_BINDING,
+        ATTR_TENSOR_MAP_BINDING, BoolAttr, BufferBindingAttr, EntrypointAbiAttr,
+        EntrypointInterface, FuncInterface, IndexAttr, peer_buffer_positions,
+        streaming_buffer_positions,
     },
     debug::{DebugState, LocationListener},
     dialect::{
@@ -101,6 +103,10 @@ impl InserterHandle {
         Self::Owned(Box::new(UnsafeCell::new(inserter)))
     }
 
+    pub fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
+    }
+
     #[allow(clippy::mut_from_ref)]
     pub fn borrow_mut(&self) -> &mut dyn Inserter {
         match self {
@@ -124,20 +130,59 @@ pub struct Scope {
     expand_state: RefCell<ExpandState>,
 }
 
-#[derive(Clone, Copy, Default)]
+/// A boolean local control-flow flag declared lazily at the start of its owning block on first use.
+#[derive(Clone)]
+pub struct ControlFlag(Rc<ControlFlagSlot>);
+
+struct ControlFlagSlot {
+    block: Ptr<BasicBlock>,
+    name: &'static str,
+    value: Cell<Option<Value>>,
+}
+
+impl ControlFlag {
+    fn new(block: Ptr<BasicBlock>, name: &'static str) -> Self {
+        Self(Rc::new(ControlFlagSlot {
+            block,
+            name,
+            value: Cell::new(None),
+        }))
+    }
+
+    fn get_or_init(&self, ctx: &mut Context) -> Value {
+        if let Some(value) = self.0.value.get() {
+            return value;
+        }
+        let prev_flag = ctx
+            .try_aux_ty::<GlobalState>()
+            .and_then(|state| state.last_control_flag.get(&self.0.block).copied());
+        let mut inserter = match prev_flag {
+            Some(op) => OpInserter::new_after_operation(op),
+            None => OpInserter::new_at_block_start(self.0.block),
+        };
+        let (op, value) = init_bool_flag(ctx, &mut inserter, self.0.name);
+        if let Some(state) = ctx.try_aux_ty_mut::<GlobalState>() {
+            state.last_control_flag.insert(self.0.block, op);
+        }
+        self.0.value.set(Some(value));
+        value
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct ExpandState {
     pub may_terminate: bool,
     pub may_return: bool,
     pub may_break: bool,
     pub may_continue: bool,
     // Whether the kernel has *not* terminated. Inverted to save a not on the loop condition.
-    pub inv_terminate_flag: Option<Value>,
+    pub inv_terminate_flag: Option<ControlFlag>,
     // Whether the current function has *not* returned. Inverted to save a not on the loop condition.
-    pub inv_return_flag: Option<Value>,
+    pub inv_return_flag: Option<ControlFlag>,
     /// Whether the loop is *not* broken. Inverted to save a not on the loop condition.
-    pub inv_break_flag: Option<Value>,
+    pub inv_break_flag: Option<ControlFlag>,
     /// Whether the loop is *not* continued. Inverted to save a not on the loop condition.
-    pub inv_continue_flag: Option<Value>,
+    pub inv_continue_flag: Option<ControlFlag>,
     /// The return value, if early return is used.
     pub return_value: Option<Value>,
 }
@@ -153,20 +198,36 @@ pub fn ident(name: impl Into<String>) -> Identifier {
     Identifier::try_new(name.into()).unwrap()
 }
 
+#[derive(new)]
 pub struct GlobalState {
+    #[new(default)]
     pub reference_arena: DropBump,
+    #[new(default)]
     pub errors: Vec<String>,
+    #[new(default)]
     pub warnings: Vec<String>,
 
     pub module: ModuleOp,
     pub module_inserter: OpInserter,
     pub entry_func: FuncOp,
+    #[new(default)]
     pub ident_unique_id: AtomicUsize,
+    #[new(default)]
     pub typemap: Types,
+    #[new(default)]
     pub sizemap: Sizes,
+    #[new(default)]
     pub modes: InstructionModes,
+    #[new(default)]
     pub target_properties: TargetProperties,
+    #[new(default)]
     pub device_properties: Option<Arc<DeviceProperties>>,
+    #[new(default)]
+    pub before_call_args_pos: Vec<OpInsertionPoint>,
+    /// Last lazy control-flag declaration inserted at the front of each block, so cursors parked
+    /// at `AtBlockStart` advance past materialized flags before inserting subsequent ops.
+    #[new(default)]
+    pub last_control_flag: HashMap<Ptr<BasicBlock>, Ptr<Operation>>,
 }
 
 unsafe impl Send for GlobalState {}
@@ -353,20 +414,7 @@ fn new_context(settings: KernelSettings) -> Rc<UnsafeCell<Context>> {
     entry_func.set_entrypoint_abi(&mut ctx, abi);
     module_inserter.append_op(&ctx, &entry_func);
 
-    let mut state = GlobalState {
-        reference_arena: Default::default(),
-        module,
-        module_inserter,
-        entry_func,
-        ident_unique_id: Default::default(),
-        typemap: Default::default(),
-        sizemap: Default::default(),
-        modes: Default::default(),
-        target_properties: Default::default(),
-        device_properties: Default::default(),
-        errors: Default::default(),
-        warnings: Default::default(),
-    };
+    let mut state = GlobalState::new(module, module_inserter, entry_func);
     settings.address_type.register(&mut state);
 
     ctx.set_aux_ty(state);
@@ -389,20 +437,7 @@ fn dummy_context() -> Rc<UnsafeCell<Context>> {
     let entry_func = FuncOp::new(&mut ctx, entry_name, entry_func_ty);
     module_inserter.append_op(&ctx, &entry_func);
 
-    let state = GlobalState {
-        reference_arena: Default::default(),
-        module,
-        module_inserter,
-        entry_func,
-        ident_unique_id: Default::default(),
-        typemap: Default::default(),
-        sizemap: Default::default(),
-        modes: Default::default(),
-        target_properties: Default::default(),
-        device_properties: Default::default(),
-        errors: Default::default(),
-        warnings: Default::default(),
-    };
+    let state = GlobalState::new(module, module_inserter, entry_func);
 
     ctx.set_aux_ty(state);
     Rc::new(UnsafeCell::new(ctx))
@@ -481,20 +516,17 @@ impl Scope {
 
     /// Create a parse scope that is at the root of a kernel definition.
     ///
-    /// A local scope can be created with the [child](Self::child) method.
+    /// Child scopes can be created with [`branch_child`](Self::branch_child),
+    /// [`loop_child`](Self::loop_child), or [`func_child`](Self::func_child).
     pub fn root(settings: KernelSettings) -> Self {
         let ctx = new_context(settings);
-        let mut inserter = {
+        let (entry_block, inserter) = {
             let ctx = unsafe { &*ctx.get() };
             let state = ctx.aux_ty::<GlobalState>();
             let entry_block = state.entry_func.get_entry_block(ctx);
-            OpInserter::new_at_block_end(entry_block)
+            (entry_block, OpInserter::new_at_block_end(entry_block))
         };
-        let terminate_flag = init_bool_flag(
-            unsafe { &mut *ctx.get() },
-            &mut inserter,
-            "inv_terminate_flag",
-        );
+        let terminate_flag = ControlFlag::new(entry_block, "inv_terminate_flag");
         Self {
             ctx: CtxHandle::Rc(ctx),
             inserter: InserterHandle::owned(inserter),
@@ -549,7 +581,7 @@ impl Scope {
         let align = value_ty.align(ctx);
         let op = DeclareVariableOp::new(ctx, value_ty, AddressSpace::Local, align, init);
         let out = op.get_result(ctx);
-        self.inserter().append_op(ctx, &op);
+        self.register(&op);
         out
     }
 
@@ -564,7 +596,7 @@ impl Scope {
         let align = alignment.unwrap_or_else(|| value_ty.align(ctx));
         let op = DeclareVariableOp::new(ctx, value_ty, AddressSpace::Shared, align, None);
         let out = op.get_result(ctx);
-        self.inserter().append_op(ctx, &op);
+        self.register(&op);
         out
     }
 
@@ -584,13 +616,23 @@ impl Scope {
         state.module_inserter.append_op(ctx, &func);
     }
 
-    /// Register an [`Instruction`] into the scope.
+    /// Register an [`Op`] into the scope.
     pub fn register(&self, op: &dyn Op) {
         let ctx = self.ctx();
-        self.inserter().append_op(ctx, op);
+        let is_owned = self.inserter.is_owned();
+        let inserter = self.inserter();
+        if is_owned
+            && let OpInsertionPoint::AtBlockStart(block) = inserter.get_insertion_point()
+            && let Some(flag_op) = ctx
+                .try_aux_ty::<GlobalState>()
+                .and_then(|state| state.last_control_flag.get(&block).copied())
+        {
+            inserter.set_insertion_point_after_operation(flag_op);
+        }
+        inserter.append_op(ctx, op);
     }
 
-    /// Register an [`Instruction`] into the scope and return its result.
+    /// Register a [`OneResultInterface`] op into the scope and return its result.
     pub fn register_with_result(&self, op: &dyn OneResultInterface) -> Value {
         self.register(op);
         op.get_result(self.ctx())
@@ -630,7 +672,9 @@ impl Scope {
 
         // Reset continue to initial state
         if self.expand_state().may_continue {
-            let flag = self.expand_state().inv_continue_flag.unwrap();
+            let flag = self
+                .continue_flag()
+                .expect("loop should have continue flag");
             self.register(&StoreOp::new(self.ctx_mut(), flag, self.const_bool(true)));
             self.expand_state_mut().may_continue = false;
         }
@@ -657,13 +701,57 @@ impl Scope {
         )
     }
 
+    /// Materializes and returns the active terminate flag, if this scope can terminate.
+    ///
+    /// # Guarantees
+    ///
+    /// Declares `inv_terminate_flag` at the start of its owning block at most once and returns the
+    /// same local pointer on every subsequent call.
+    pub fn terminate_flag(&self) -> Option<Value> {
+        let flag = self.expand_state().inv_terminate_flag.clone()?;
+        Some(flag.get_or_init(self.ctx_mut()))
+    }
+
+    /// Materializes and returns the active early-return flag, if this scope has one.
+    ///
+    /// # Guarantees
+    ///
+    /// Declares `inv_return_flag` at the start of its owning block at most once and returns the
+    /// same local pointer on every subsequent call.
+    pub fn return_flag(&self) -> Option<Value> {
+        let flag = self.expand_state().inv_return_flag.clone()?;
+        Some(flag.get_or_init(self.ctx_mut()))
+    }
+
+    /// Materializes and returns the active loop break flag, if this scope is inside a loop.
+    ///
+    /// # Guarantees
+    ///
+    /// Declares `inv_break_flag` at the start of its owning block at most once and returns the
+    /// same local pointer on every subsequent call.
+    pub fn break_flag(&self) -> Option<Value> {
+        let flag = self.expand_state().inv_break_flag.clone()?;
+        Some(flag.get_or_init(self.ctx_mut()))
+    }
+
+    /// Materializes and returns the active loop continue flag, if this scope is inside a loop.
+    ///
+    /// # Guarantees
+    ///
+    /// Declares `inv_continue_flag` at the start of its owning block at most once and returns the
+    /// same local pointer on every subsequent call.
+    pub fn continue_flag(&self) -> Option<Value> {
+        let flag = self.expand_state().inv_continue_flag.clone()?;
+        Some(flag.get_or_init(self.ctx_mut()))
+    }
+
     pub fn set_may_terminate(&self, children: &[Scope]) {
         let child_may_terminate = children
             .iter()
             .any(|scope| scope.expand_state().may_terminate);
         if child_may_terminate {
             self.expand_state_mut().may_terminate = true;
-            let flag = self.expand_state().inv_terminate_flag;
+            let flag = self.terminate_flag();
             self.predicate_on_flag(flag.expect("Can't terminate in rewrite context"));
         }
     }
@@ -672,7 +760,7 @@ impl Scope {
         let child_may_return = children.iter().any(|scope| scope.expand_state().may_return);
         if child_may_return {
             self.expand_state_mut().may_return = true;
-            let flag = self.expand_state().inv_return_flag;
+            let flag = self.return_flag();
             self.predicate_on_flag(flag.expect("Can't return in rewrite context"));
         }
     }
@@ -681,7 +769,7 @@ impl Scope {
         let child_may_break = children.iter().any(|scope| scope.expand_state().may_break);
         if child_may_break {
             self.expand_state_mut().may_break = true;
-            let flag = self.expand_state().inv_break_flag;
+            let flag = self.break_flag();
             self.predicate_on_flag(flag.expect("Should have break flag"));
         }
     }
@@ -692,7 +780,7 @@ impl Scope {
             .any(|scope| scope.expand_state().may_continue);
         if child_may_continue {
             self.expand_state_mut().may_continue = true;
-            let flag = self.expand_state().inv_continue_flag;
+            let flag = self.continue_flag();
             self.predicate_on_flag(flag.expect("Should have continue flag"));
         }
     }
@@ -703,10 +791,10 @@ impl Scope {
         let predication = IfOp::new(ctx, cond);
         let then_block = predication.then_block(ctx);
         let else_block = predication.else_block(ctx);
-        let yield_ = YieldOp::new(ctx).get_operation();
-        yield_.insert_at_back(then_block, ctx);
-        let yield_ = YieldOp::new(ctx).get_operation();
-        yield_.insert_at_back(else_block, ctx);
+        let then_yield = YieldOp::new(ctx).get_operation();
+        then_yield.insert_at_back(then_block, ctx);
+        let else_yield = YieldOp::new(ctx).get_operation();
+        else_yield.insert_at_back(else_block, ctx);
         self.register(&predication);
         // The insertion cursor can sit inside a block that already ends with a
         // terminator — e.g. the then-block of an earlier predication, whose
@@ -810,19 +898,31 @@ impl Scope {
                 may_break: false,
                 may_return: false,
                 may_terminate: false,
-                inv_terminate_flag: self.expand_state().inv_terminate_flag,
-                inv_return_flag: self.expand_state().inv_return_flag,
-                inv_break_flag: self.expand_state().inv_break_flag,
-                inv_continue_flag: self.expand_state().inv_continue_flag,
+                inv_terminate_flag: self.expand_state().inv_terminate_flag.clone(),
+                inv_return_flag: self.expand_state().inv_return_flag.clone(),
+                inv_break_flag: self.expand_state().inv_break_flag.clone(),
+                inv_continue_flag: self.expand_state().inv_continue_flag.clone(),
                 return_value: self.expand_state().return_value,
             }),
         }
     }
 
-    /// Create a child scope with a new break condition.
-    pub fn loop_child(&self, mut inserter: impl Inserter + 'static) -> Self {
-        let break_flag = init_bool_flag(self.ctx_mut(), self.inserter(), "inv_break_flag");
-        let continue_flag = init_bool_flag(self.ctx_mut(), &mut inserter, "inv_continue_flag");
+    /// Create a child scope with lazy break and continue flags.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either `self` or `inserter` has no insertion block.
+    pub fn loop_child(&self, inserter: impl Inserter + 'static) -> Self {
+        let parent_block = self
+            .inserter()
+            .get_insertion_block(self.ctx())
+            .expect("parent scope should have an insertion block");
+        let body_block = inserter
+            .get_insertion_block(self.ctx())
+            .expect("loop body should have an insertion block");
+        let break_flag = ControlFlag::new(parent_block, "inv_break_flag");
+        let continue_flag = ControlFlag::new(body_block, "inv_continue_flag");
+        let state = self.expand_state();
         Self {
             ctx: self.ctx.clone(),
             inserter: InserterHandle::owned(inserter),
@@ -831,20 +931,29 @@ impl Scope {
                 may_return: false,
                 may_break: false,
                 may_continue: false,
-                inv_terminate_flag: self.expand_state().inv_terminate_flag,
-                inv_return_flag: self.expand_state().inv_return_flag,
+                inv_terminate_flag: state.inv_terminate_flag.clone(),
+                inv_return_flag: state.inv_return_flag.clone(),
                 inv_break_flag: Some(break_flag),
                 inv_continue_flag: Some(continue_flag),
-                return_value: self.expand_state().return_value,
+                return_value: state.return_value,
             }),
         }
     }
 
-    /// Create a child scope with a new break condition.
+    /// Create a child scope for an unrolled loop with lazy break and continue flags.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` has no insertion block.
     pub fn unrolled_loop_child(&self) -> Self {
-        let break_flag = init_bool_flag(self.ctx_mut(), self.inserter(), "inv_break_flag");
-        let continue_flag = init_bool_flag(self.ctx_mut(), self.inserter(), "inv_continue_flag");
+        let parent_block = self
+            .inserter()
+            .get_insertion_block(self.ctx())
+            .expect("parent scope should have an insertion block");
+        let break_flag = ControlFlag::new(parent_block, "inv_break_flag");
+        let continue_flag = ControlFlag::new(parent_block, "inv_continue_flag");
         let inserter = OpInserter::new(self.inserter().get_insertion_point());
+        let state = self.expand_state();
         Self {
             ctx: self.ctx.clone(),
             inserter: InserterHandle::owned(inserter),
@@ -853,22 +962,30 @@ impl Scope {
                 may_return: false,
                 may_break: false,
                 may_continue: false,
-                inv_terminate_flag: self.expand_state().inv_terminate_flag,
-                inv_return_flag: self.expand_state().inv_return_flag,
+                inv_terminate_flag: state.inv_terminate_flag.clone(),
+                inv_return_flag: state.inv_return_flag.clone(),
                 inv_break_flag: Some(break_flag),
                 inv_continue_flag: Some(continue_flag),
-                return_value: self.expand_state().return_value,
+                return_value: state.return_value,
             }),
         }
     }
 
-    /// Create a child that's at the root of a new inlined function and sets up a new early return flag.
+    /// Create a child at the root of an inlined function with a lazy early-return flag.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `inserter` has no insertion block.
     pub fn inlined_func_child(
         &self,
-        mut inserter: impl Inserter + 'static,
+        inserter: impl Inserter + 'static,
         return_value: Option<Value>,
     ) -> Self {
-        let return_flag = init_bool_flag(self.ctx_mut(), &mut inserter, "inv_return_flag");
+        let block = inserter
+            .get_insertion_block(self.ctx())
+            .expect("inlined function should have an insertion block");
+        let return_flag = ControlFlag::new(block, "inv_return_flag");
+        let terminate_flag = self.expand_state().inv_terminate_flag.clone();
         Self {
             ctx: self.ctx.clone(),
             inserter: InserterHandle::owned(inserter),
@@ -877,20 +994,27 @@ impl Scope {
                 may_break: false,
                 may_return: false,
                 may_terminate: false,
-                inv_terminate_flag: self.expand_state().inv_terminate_flag,
+                inv_terminate_flag: terminate_flag,
                 inv_return_flag: Some(return_flag),
                 inv_break_flag: None,
                 inv_continue_flag: None,
-                return_value: return_value,
+                return_value,
             }),
         }
     }
 
-    /// Create a child that's at the root of a new non-inlined function.
-    /// `terminate!()` won't work for now so if non-inlined functions are ever made user accessible
-    /// we need to deal with that.
-    pub fn func_child(&self, mut inserter: impl Inserter + 'static) -> Self {
-        let terminate_flag = init_bool_flag(self.ctx_mut(), &mut inserter, "inv_terminate_flag");
+    /// Create a child at the root of a non-inlined function with a lazy terminate flag.
+    ///
+    /// `terminate!()` is not yet supported across non-inlined functions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `inserter` has no insertion block.
+    pub fn func_child(&self, inserter: impl Inserter + 'static) -> Self {
+        let block = inserter
+            .get_insertion_block(self.ctx())
+            .expect("function should have an insertion block");
+        let terminate_flag = ControlFlag::new(block, "inv_terminate_flag");
         Self {
             ctx: self.ctx.clone(),
             inserter: InserterHandle::owned(inserter),
@@ -906,6 +1030,23 @@ impl Scope {
                 return_value: None,
             }),
         }
+    }
+
+    pub fn start_call_args(&self) {
+        let point = self.inserter().get_insertion_point();
+        self.state_mut().before_call_args_pos.push(point);
+    }
+
+    pub fn end_call_args(&self) {
+        self.state_mut().before_call_args_pos.pop();
+    }
+
+    pub fn before_call_args_pos(&self) -> OpInsertionPoint {
+        self.state_mut()
+            .before_call_args_pos
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.inserter().get_insertion_point())
     }
 
     // Adds a validation error.
@@ -955,28 +1096,35 @@ impl Scope {
     /// Obtain the index-th buffer, in memory shared with peers (see [`ATTR_PEER_BINDING`]).
     pub fn peer_global(&self, buffer_pos: usize, value_ty: TypeHandle) -> Value {
         let value = self.global(buffer_pos, None, value_ty);
-        let entry_func = self.state().entry_func;
-        let ctx = self.ctx_mut();
-        let id = entry_func
-            .get_entry_block(ctx)
-            .deref(ctx)
-            .get_num_arguments()
-            - 1;
-        entry_func.set_arg_attr_unit(ctx, id, &ATTR_PEER_BINDING);
+        self.set_last_arg_attr(&ATTR_PEER_BINDING);
+        value
+    }
+
+    /// Obtain the index-th buffer, marked for evict-first streaming global loads (see
+    /// [`ATTR_STREAMING_BINDING`]).
+    pub fn streaming_global(
+        &self,
+        buffer_pos: usize,
+        ext_meta_pos: Option<usize>,
+        value_ty: TypeHandle,
+    ) -> Value {
+        let value = self.global(buffer_pos, ext_meta_pos, value_ty);
+        self.set_last_arg_attr(&ATTR_STREAMING_BINDING);
         value
     }
 
     /// Whether `ptr` points into a buffer in memory shared with peers.
     pub fn is_peer_pointer(&self, ptr: Value) -> bool {
-        let ctx = self.ctx();
-        let binding = match ptr.get_type(ctx).deref(ctx).downcast_ref::<PointerType>() {
-            Some(PointerType {
-                address_space: AddressSpace::Global(binding),
-                ..
-            }) => *binding,
-            _ => return false,
-        };
-        peer_buffer_positions(ctx, self.state().entry_func).contains(&binding)
+        self.pointer_global_binding(ptr).is_some_and(|binding| {
+            peer_buffer_positions(self.ctx(), self.state().entry_func).contains(&binding)
+        })
+    }
+
+    /// Whether `ptr` points into a buffer marked for streaming global loads.
+    pub fn is_streaming_pointer(&self, ptr: Value) -> bool {
+        self.pointer_global_binding(ptr).is_some_and(|binding| {
+            streaming_buffer_positions(self.ctx(), self.state().entry_func).contains(&binding)
+        })
     }
 
     /// Obtain the index-th tensor map
@@ -1031,6 +1179,7 @@ impl Scope {
             self.inserter().set_insertion_point_to_block_end(entry);
             self.register(&ReturnOp::new(self.ctx_mut()));
         }
+        self.state_mut().last_control_flag.clear();
         match self.ctx {
             CtxHandle::Rc(ctx) => Some(Rc::into_inner(ctx)?.into_inner()),
             CtxHandle::Ref(_) => None,
@@ -1046,13 +1195,18 @@ impl Display for Scope {
     }
 }
 
-fn init_bool_flag(ctx: &mut Context, inserter: &mut dyn Inserter, name: &str) -> Value {
+fn init_bool_flag(
+    ctx: &mut Context,
+    inserter: &mut dyn Inserter,
+    name: &str,
+) -> (Ptr<Operation>, Value) {
     let bool = TypeAttr::new(BoolType::get(ctx).to_handle());
     let r#true = BoolAttr::new(true).into();
     let flag = DeclareVariableOp::new(ctx, bool, AddressSpace::Local, 1, Some(r#true));
     inserter.append_op(ctx, &flag);
-    set_operation_result_name(ctx, flag.get_operation(), 0, Some(ident(name)));
-    flag.get_result(ctx)
+    let op = flag.get_operation();
+    set_operation_result_name(ctx, op, 0, Some(ident(name)));
+    (op, flag.get_result(ctx))
 }
 
 /// A type's definition for a block, made by [`Scope::define_type`].
@@ -1082,5 +1236,166 @@ impl Drop for SizeDefinition<'_> {
         if let Some(before) = self.before {
             self.scope.state_mut().sizemap.insert(self.size, before);
         }
+    }
+}
+
+impl Scope {
+    fn set_last_arg_attr(&self, key: &Identifier) {
+        let entry_func = self.state().entry_func;
+        let ctx = self.ctx_mut();
+        let id = entry_func
+            .get_entry_block(ctx)
+            .deref(ctx)
+            .get_num_arguments()
+            - 1;
+        entry_func.set_arg_attr_unit(ctx, id, key);
+    }
+
+    fn pointer_global_binding(&self, ptr: Value) -> Option<usize> {
+        let ctx = self.ctx();
+        match ptr.get_type(ctx).deref(ctx).downcast_ref::<PointerType>() {
+            Some(PointerType {
+                address_space: AddressSpace::Global(binding),
+                ..
+            }) => Some(*binding),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{Dim3, ExecutionMode};
+    use pliron::linked_list::ContainsLinkedList;
+
+    #[test]
+    fn unrolled_loop_child_emits_no_flags_until_used() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let child = scope.unrolled_loop_child();
+        let entry = scope.state().entry_func.get_entry_block(scope.ctx());
+        assert_eq!(entry.deref(scope.ctx()).iter(scope.ctx()).count(), 0);
+
+        let first = child.break_flag().expect("loop should have break flag");
+        let second = child.break_flag().expect("loop should reuse break flag");
+        assert_eq!(first, second);
+        assert_eq!(entry.deref(scope.ctx()).iter(scope.ctx()).count(), 1);
+    }
+
+    #[test]
+    fn lazy_flag_dominates_ops_inserted_from_block_start() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let entry = scope.state().entry_func.get_entry_block(scope.ctx());
+        let child = scope.loop_child(OpInserter::new_at_block_start(entry));
+        let flag = child
+            .continue_flag()
+            .expect("loop should have continue flag");
+        let val = child.const_bool(false);
+        child.register(&StoreOp::new(child.ctx_mut(), flag, val));
+        child.terminate_yield();
+
+        pliron::operation::verify_operation(scope.state().entry_func.get_operation(), scope.ctx())
+            .expect("lazy flag declaration should dominate store in block");
+    }
+
+    #[test]
+    fn lazy_flag_dominates_after_predication_at_block_start() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let outer = scope.unrolled_loop_child();
+        let outer_flag = outer
+            .break_flag()
+            .expect("outer loop should have break flag");
+        outer.predicate_on_flag(outer_flag);
+
+        let inner = outer.unrolled_loop_child();
+        let inner_flag = inner
+            .break_flag()
+            .expect("inner loop should have break flag");
+        let val = inner.const_bool(false);
+        inner.register(&StoreOp::new(inner.ctx_mut(), inner_flag, val));
+        scope.terminate_yield();
+
+        pliron::operation::verify_operation(scope.state().entry_func.get_operation(), scope.ctx())
+            .expect("inner lazy flag declaration should dominate store after predication");
+    }
+
+    #[test]
+    fn a_kernel_ref_drops_with_its_root_scope() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let value = alloc::rc::Rc::new(());
+        let scope = Scope::root(settings);
+        scope.create_kernel_ref(value.clone());
+
+        drop(scope);
+
+        assert_eq!(alloc::rc::Rc::strong_count(&value), 1);
+    }
+
+    #[test]
+    fn rewrite_scope_at_block_start_ignores_erased_and_live_control_flags() {
+        use pliron::irbuild::{listener::DummyListener, rewriter::IRRewriter};
+
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let entry = scope.state().entry_func.get_entry_block(scope.ctx());
+        let _flag = scope
+            .terminate_flag()
+            .expect("root scope should have terminate flag");
+        let flag_op = entry
+            .deref(scope.ctx())
+            .get_head()
+            .expect("terminate flag should be inserted at entry start");
+
+        // Before `into_context`, a rewrite scope parked at `AtBlockStart` inserts before the flag.
+        {
+            let mut rewriter = IRRewriter::<DummyListener>::default();
+            rewriter.set_insertion_point_to_block_start(entry);
+            let rewrite_scope = Scope::from_context_and_inserter(scope.ctx_mut(), &mut rewriter);
+            let _val = rewrite_scope.const_bool(false);
+        }
+        assert_ne!(
+            entry.deref(scope.ctx()).get_head(),
+            Some(flag_op),
+            "rewrite scope should insert at block start rather than after expansion control flags"
+        );
+
+        // After `into_context` and erasing the flag (as mem2reg/DCE do), inserting at block start
+        // must not dereference a stale `last_control_flag` pointer.
+        let mut ctx = scope
+            .into_context()
+            .expect("root scope should convert into context");
+        Operation::erase(flag_op, &mut ctx);
+        let mut rewriter = IRRewriter::<DummyListener>::default();
+        rewriter.set_insertion_point_to_block_start(entry);
+        let rewrite_scope = Scope::from_context_and_inserter(&mut ctx, &mut rewriter);
+        let _val = rewrite_scope.const_bool(true);
+    }
+
+    #[test]
+    fn streaming_global_marks_only_streaming_bindings() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let f32_ty = crate::types::scalar::Float32Type::get(scope.ctx()).to_handle();
+
+        let regular = scope.global(0, Some(0), f32_ty);
+        let streamed = scope.streaming_global(1, Some(1), f32_ty);
+        let peer = scope.peer_global(2, f32_ty);
+
+        assert!(!scope.is_streaming_pointer(regular));
+        assert!(scope.is_streaming_pointer(streamed));
+        assert!(!scope.is_streaming_pointer(peer));
+        assert_eq!(
+            streaming_buffer_positions(scope.ctx(), scope.state().entry_func),
+            vec![1]
+        );
     }
 }

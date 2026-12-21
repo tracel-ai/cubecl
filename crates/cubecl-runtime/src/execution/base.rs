@@ -1,4 +1,5 @@
 use super::{ProcessMode, STREAM_MODES, ServiceStream, StreamMode};
+use crate::tune::CandidateGathering;
 
 /// What a server does with one launch: the verdict its stream's mode and the
 /// process mode resolve to.
@@ -44,14 +45,10 @@ impl LaunchMode {
 impl LaunchMode {
     /// What a launch issued on `stream` does now.
     pub(crate) fn new(stream: ServiceStream) -> Self {
-        let mode = ProcessMode::current();
-        match (STREAM_MODES.mode(stream, mode.stream_mode()), mode) {
-            (StreamMode::Execute, _) => Self::Execute,
-            // A stream discarding its launches while the process executes
-            // queues them: they compile with the next launch that loads a
-            // kernel.
-            (StreamMode::Discard, ProcessMode::CompileOnly | ProcessMode::Execute) => Self::Queue,
-            (StreamMode::Discard, ProcessMode::CompileAndAutotune) => Self::Compile,
+        let process = ProcessMode::current();
+        match STREAM_MODES.mode(stream, process.stream_mode()) {
+            StreamMode::Execute => Self::Execute,
+            StreamMode::Discard => Self::discarded(process),
         }
     }
 
@@ -62,13 +59,26 @@ impl LaunchMode {
     /// Under a process mode that discards every launch, it follows that mode instead: such a
     /// pass compiles in batches and maps pages lazily, and a resolving launch would compile on
     /// its own and give its buffers device backing. Its recording runs nothing either.
+    ///
+    /// A launch a [`CandidateGathering`] gathers queues rather than resolves, so the buffers it
+    /// would allocate are not put in the pools: the recorded run finds only those of the launches
+    /// that resolved.
     pub(crate) fn planning(stream: ServiceStream) -> Self {
         let process = ProcessMode::current();
-        match (STREAM_MODES.mode(stream, StreamMode::Discard), process) {
-            (StreamMode::Execute, _) => Self::Execute,
-            (StreamMode::Discard, ProcessMode::Execute) => Self::Resolve,
-            (StreamMode::Discard, ProcessMode::CompileOnly) => Self::Queue,
-            (StreamMode::Discard, ProcessMode::CompileAndAutotune) => Self::Compile,
+        let stream_mode = STREAM_MODES.mode(stream, StreamMode::Discard);
+        match (stream_mode, process, CandidateGathering::is_open()) {
+            (StreamMode::Execute, _, _) => Self::Execute,
+            (StreamMode::Discard, ProcessMode::Execute, false) => Self::Resolve,
+            (StreamMode::Discard, _, _) => Self::discarded(process),
+        }
+    }
+
+    /// What a launch discarded under `process` does.
+    fn discarded(process: ProcessMode) -> Self {
+        match (process, CandidateGathering::is_open()) {
+            (_, true) => Self::Queue,
+            (ProcessMode::CompileOnly | ProcessMode::Execute, false) => Self::Queue,
+            (ProcessMode::CompileAndAutotune, false) => Self::Compile,
         }
     }
 }

@@ -58,11 +58,26 @@ impl KernelBuilder {
         self.scope.peer_global(id, value_ty)
     }
 
+    /// Register a buffer marked for evict-first streaming global loads, and return the
+    /// [element](Value) to be used for kernel expansion.
+    pub fn streaming_buffer(&mut self, value_ty: TypeHandle) -> Value {
+        let id = self.inc_buffer_id();
+        self.scope.streaming_global(id, None, value_ty)
+    }
+
     /// Register a tensor and return the [element](Value) to be used for kernel expansion.
     pub fn tensor(&mut self, value_ty: TypeHandle) -> Value {
         let id = self.inc_buffer_id();
         let ext_id = self.inc_ext_meta_id();
         self.scope.global(id, Some(ext_id), value_ty)
+    }
+
+    /// Register a tensor marked for evict-first streaming global loads, and return the
+    /// [element](Value) to be used for kernel expansion.
+    pub fn streaming_tensor(&mut self, value_ty: TypeHandle) -> Value {
+        let id = self.inc_buffer_id();
+        let ext_id = self.inc_ext_meta_id();
+        self.scope.streaming_global(id, Some(ext_id), value_ty)
     }
 
     /// Register a tensor map and return the [element](Value) to be used for kernel expansion.
@@ -98,6 +113,10 @@ impl KernelBuilder {
         self.scope
             .ctx_mut()
             .set_aux_ty(self.settings.float_contraction);
+        // Read by the backends that address narrow bindings with 32-bit byte offsets.
+        self.scope
+            .ctx_mut()
+            .set_aux_ty(self.settings.narrow_bindings);
         KernelIntegrator::new(KernelExpansion {
             scope: self.scope,
             info,

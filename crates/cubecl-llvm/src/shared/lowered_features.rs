@@ -4,7 +4,7 @@
 //! features as they shipped. The LLVM backend runs ordinary kernels: arithmetic, memory, shared
 //! memory, the plane operations, the two barriers and the matrix instructions it has register
 //! shapes for, plus the copy engine's unit copies (`cp.async`), Hopper's TMA and plane group MMA
-//! and Blackwell's block-scaled fp4 MMA on NVPTX. Everything else is taken away here rather than
+//! and Blackwell's block-scaled fp4 and fp8 MMA on NVPTX. Everything else is taken away here rather than
 //! left to fail at compile time, because a consumer picks its algorithm off these properties —
 //! cubek's matmul selectors ask for `mma` before they ask anything else — and an advertisement that
 //! cannot be honoured is a launch that fails rather than one that falls back.
@@ -44,6 +44,8 @@ pub fn restrict_features(props: &mut DeviceProperties, target: GpuTarget) {
     props.features.matmul.wgmma.clear();
     // The quantized MMA lowers through AMDGPU's plain one alone, so only that target offers it.
     props.features.matmul.quantized_mma.clear();
+    // 32-bit byte offsets into narrow bindings lower on AMDGPU alone.
+    props.features.narrow_bindings = false;
     match target {
         #[cfg(feature = "nvptx")]
         GpuTarget::Nvptx { arch } => {
@@ -61,6 +63,8 @@ pub fn restrict_features(props: &mut DeviceProperties, target: GpuTarget) {
             props.features.matmul.scaled_mma = Default::default();
             // `copy_async` lowers to NVPTX's `cp.async` alone.
             props.features.copy_async = false;
+            // A narrow binding's loads take their base from scalar registers.
+            props.features.narrow_bindings = true;
             remove_tma(props);
         }
     }
@@ -98,6 +102,15 @@ fn is_half_or_single(ty: ElemType) -> bool {
     )
 }
 
+/// Whether `ty` is an FP8 element the NVPTX backend lowers in matrix instructions.
+#[cfg(feature = "nvptx")]
+fn is_fp8(ty: ElemType) -> bool {
+    matches!(
+        ty,
+        ElemType::Float(FloatKind::E4M3) | ElemType::Float(FloatKind::E5M2)
+    )
+}
+
 /// Keeps the matrix forms NVPTX has register shapes for.
 #[cfg(feature = "nvptx")]
 fn keep_nvptx_matrix_forms(props: &mut DeviceProperties) {
@@ -110,12 +123,6 @@ fn keep_nvptx_matrix_forms(props: &mut DeviceProperties) {
         matches!(
             ty,
             ElemType::Int(IntKind::I8) | ElemType::UInt(UIntKind::U8)
-        )
-    };
-    let fp8 = |ty: ElemType| {
-        matches!(
-            ty,
-            ElemType::Float(FloatKind::E4M3) | ElemType::Float(FloatKind::E5M2)
         )
     };
 
@@ -149,8 +156,8 @@ fn keep_nvptx_matrix_forms(props: &mut DeviceProperties) {
             && matches!(config.k, 4 | 8);
         // The FP8 forms of `m16n8k32` into `f32`, any pairing of `e4m3` and `e5m2`, which the
         // runtime advertises from Ada on.
-        let fp8 = fp8(config.a_type)
-            && fp8(config.b_type)
+        let fp8 = is_fp8(config.a_type)
+            && is_fp8(config.b_type)
             && config.cd_type == f32
             && (config.m, config.n, config.k) == (16, 8, 32);
         floats || integers || tf32 || fp8
@@ -167,24 +174,33 @@ fn keep_nvptx_matrix_forms(props: &mut DeviceProperties) {
         .retain(|form| *form == StMatrixForm::M8N8B16);
 }
 
-/// Keeps the block-scaled `mma` forms NVPTX lowers: `e2m1x2` pairs into `f32`, scaled two times
-/// along `k` by `ue8m0` (MXFP4) or four times by `ue4m3` or `ue8m0` (NVFP4). The `mxf8f6f4`
-/// forms, a scale for all of `k`, have no lowering.
+/// Keeps the block-scaled `mma` forms NVPTX lowers into `f32`: `e2m1x2` pairs scaled two times
+/// along `k` by `ue8m0` (MXFP4) or four times by `ue4m3` or `ue8m0` (NVFP4), and any pairing of
+/// `e4m3` and `e5m2` (`16×8×32`) scaled once along `k` by `ue8m0` (MXFP8).
 #[cfg(feature = "nvptx")]
 fn keep_nvptx_scaled_forms(props: &mut DeviceProperties) {
     let pairs = ElemType::Float(FloatKind::E2M1x2);
     let ue8m0 = ElemType::Float(FloatKind::UE8M0);
     let e4m3 = ElemType::Float(FloatKind::E4M3);
+    let f32 = ElemType::Float(FloatKind::F32);
     props.features.matmul.scaled_mma.retain(|config| {
-        let operands = config.a_type == pairs
+        if config.cd_type != f32 {
+            return false;
+        }
+        let fp4 = config.a_type == pairs
             && config.b_type == pairs
-            && config.cd_type == ElemType::Float(FloatKind::F32);
-        let scales = match config.scales_factor {
-            2 => config.scales_type == ue8m0,
-            4 => config.scales_type == ue8m0 || config.scales_type == e4m3,
-            _ => false,
-        };
-        operands && scales
+            && (config.m, config.n, config.k) == (16, 8, 64)
+            && match config.scales_factor {
+                2 => config.scales_type == ue8m0,
+                4 => config.scales_type == ue8m0 || config.scales_type == e4m3,
+                _ => false,
+            };
+        let fp8 = is_fp8(config.a_type)
+            && is_fp8(config.b_type)
+            && (config.m, config.n, config.k) == (16, 8, 32)
+            && config.scales_factor == 1
+            && config.scales_type == ue8m0;
+        fp4 || fp8
     });
 }
 
@@ -412,6 +428,14 @@ mod tests {
         );
     }
 
+    /// AMDGPU addresses a narrow binding's loads from a scalar base, so it offers narrow bindings.
+    #[test]
+    fn amdgpu_offers_narrow_bindings() {
+        let mut props = (*device_properties(32)).clone();
+        restrict_features(&mut props, GpuTarget::AmdGpu { matrix: None });
+        assert!(props.features.narrow_bindings);
+    }
+
     fn restricted_for(arch: &str) -> DeviceProperties {
         let mut props = advertising_every_matrix_form();
         let matrix = GfxArch::parse(arch).matrix_core();
@@ -456,6 +480,20 @@ mod nvptx_tests {
     use super::*;
     use crate::shared::offline_kernels::device_properties;
     use cubecl_core::ir::features::MmaConfig;
+
+    /// NVPTX keeps element-indexed addresses, so a property claiming otherwise is taken away.
+    #[test]
+    fn nvptx_offers_no_narrow_bindings() {
+        let mut props = (*device_properties(32)).clone();
+        props.features.narrow_bindings = true;
+        restrict_features(
+            &mut props,
+            GpuTarget::Nvptx {
+                arch: SmArch::new(80, true),
+            },
+        );
+        assert!(!props.features.narrow_bindings);
+    }
 
     #[test]
     fn tf32_keeps_only_supported_matrix_shapes() {
@@ -644,5 +682,58 @@ mod nvptx_tma_tests {
                 "{kind:?}"
             );
         }
+    }
+
+    /// A Blackwell part keeps `mxf4nvf4` (`2x`/`4x`) and `mxf8f6f4` FP8 (`e4m3`/`e5m2`, `1x`
+    /// `ue8m0`) scaled MMA forms on NVPTX, and strips FP6 and unpacked `e2m1` pairings that have no
+    /// lowering.
+    #[test]
+    fn blackwell_keeps_fp4_and_fp8_scaled_mma_only() {
+        use cubecl_core::ir::nvidia::CudaToolkitVersion;
+
+        let arch = SmArch::new(120, true);
+        let mut props = (*device_properties(32)).clone();
+        props.features.matmul.scaled_mma.extend(
+            arch.supported_scaled_mma_combinations(CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1),
+        );
+        restrict_features(&mut props, GpuTarget::Nvptx { arch });
+        let kept = &props.features.matmul.scaled_mma;
+        let has = |a, b, scales, factor, k| {
+            kept.iter().any(|c| {
+                c.a_type == ElemType::Float(a)
+                    && c.b_type == ElemType::Float(b)
+                    && c.scales_type == ElemType::Float(scales)
+                    && c.scales_factor == factor
+                    && c.k == k
+            })
+        };
+        const EXPECTED: &[(FloatKind, FloatKind, FloatKind, u32, u32)] = &[
+            (FloatKind::E4M3, FloatKind::E4M3, FloatKind::UE8M0, 1, 32),
+            (FloatKind::E4M3, FloatKind::E5M2, FloatKind::UE8M0, 1, 32),
+            (FloatKind::E5M2, FloatKind::E4M3, FloatKind::UE8M0, 1, 32),
+            (FloatKind::E5M2, FloatKind::E5M2, FloatKind::UE8M0, 1, 32),
+            (
+                FloatKind::E2M1x2,
+                FloatKind::E2M1x2,
+                FloatKind::UE8M0,
+                2,
+                64,
+            ),
+            (FloatKind::E2M1x2, FloatKind::E2M1x2, FloatKind::E4M3, 4, 64),
+            (
+                FloatKind::E2M1x2,
+                FloatKind::E2M1x2,
+                FloatKind::UE8M0,
+                4,
+                64,
+            ),
+        ];
+        for &(a, b, scales, factor, k) in EXPECTED {
+            assert!(
+                has(a, b, scales, factor, k),
+                "missing {a:?} x {b:?} ({scales:?} {factor}x, k={k})"
+            );
+        }
+        assert_eq!(kept.len(), EXPECTED.len());
     }
 }

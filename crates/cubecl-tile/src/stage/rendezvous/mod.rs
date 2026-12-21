@@ -3,5 +3,3 @@
 pub(crate) mod base;
 #[cfg(test)]
 pub(crate) mod protocol;
-
-pub(crate) use base::*;

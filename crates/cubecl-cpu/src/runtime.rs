@@ -1,5 +1,9 @@
 use crate::processor_times::ProcessorTimes;
-use crate::{compute::affinity, compute::server::CpuServer, device::CpuDevice};
+use crate::{
+    compute::affinity,
+    compute::server::{CpuComputeServer, CpuServer},
+    device::CpuDevice,
+};
 use cubecl_common::{device::DeviceService, profile::TimingMethod};
 use cubecl_core::{
     MemoryConfiguration,
@@ -7,7 +11,7 @@ use cubecl_core::{
     ir::{
         AddressType, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
         IntKind, MemoryDeviceProperties, TargetProperties, Type, UIntKind, VectorSize,
-        features::{AtomicUsage, Features, TypeUsage},
+        features::{AtomicUsage, EmulatedInstruction, Features, TypeUsage},
     },
     server::ServerUtilities,
     zspace::{Shape, Strides},
@@ -15,7 +19,10 @@ use cubecl_core::{
 use cubecl_llvm::PlironCompiler;
 use cubecl_server::{
     allocator::ContiguousMemoryLayoutPolicy,
-    config::{CubeClRuntimeConfig, RuntimeConfig, compilation::F16Evaluation},
+    config::{
+        CubeClRuntimeConfig, RuntimeConfig,
+        compilation::{F16Evaluation, OptimizationLevel},
+    },
     logging::ServerLogger,
     runtime::{DeviceDescription, DeviceKind, DeviceUtilization, Runtime, UtilizationUnavailable},
 };
@@ -163,7 +170,7 @@ fn host_vector_registers() -> HostVectorRegisters {
     }
 }
 
-impl DeviceService for CpuServer {
+impl DeviceService for CpuComputeServer {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
         let options = RuntimeOptions::default();
         let mut system = System::new();
@@ -175,10 +182,10 @@ impl DeviceService for CpuServer {
             .cgroup_limits()
             .map(|g| g.total_memory)
             .unwrap_or(system.total_memory()) as usize;
-        let logger = cubecl_environment::sync::Arc::new(ServerLogger::default());
+        let logger = cubecl_common::sync::Arc::new(ServerLogger::default());
 
         let available_parallelism = std::thread::available_parallelism()
-            .expect("Can't get available parallelism on this platform")
+            .expect("the platform should report its available parallelism")
             .get();
         let available_parallelism = available_parallelism as u32;
         let max_cube_dim = (
@@ -195,15 +202,18 @@ impl DeviceService for CpuServer {
         // resident. GPU-like floor when the topology cannot be read.
         let max_shared_memory_size = affinity::l1d_cache_size().unwrap_or(64 * 1024);
         let native_f16 = host_has_f16_arithmetic();
-        let f16_evaluation = CubeClRuntimeConfig::get()
+        let runtime_config = CubeClRuntimeConfig::get();
+        let f16_evaluation = runtime_config
             .compilation
             .f16_evaluation
             .unwrap_or_else(|| F16Evaluation::for_native_f16(native_f16));
+        let opt_level = runtime_config.compilation.opt_level;
         let vector_registers = host_vector_registers();
         let load_width = vector_registers.width;
         let topology = HardwareProperties {
             load_width,
             vector_register_count: vector_registers.count,
+            max_unit_register_count: None,
             plane_size_min: 1,
             plane_size_max: 1,
             max_bindings: u32::MAX,
@@ -249,15 +259,19 @@ impl DeviceService for CpuServer {
         // Past one register, a wider vector still amortizes each IO iteration's index math.
         device_props.io_width_override = Some(512);
         register_supported_types(&mut device_props);
+        // The CPU target lowers a byte permute to shifts and masks.
+        device_props.register_emulated_instruction(EmulatedInstruction::BytePermute);
         // f16 runs everywhere, but without native instructions LLVM computes it in f32 and
         // converts around each operation, so f32 is the faster choice for a caller that has one.
         if !native_f16 {
             device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::F16));
         }
+        // CPUs have no general scalar or vector bf16 arithmetic instructions, so LLVM emulates
+        // bf16 arithmetic via f32 conversions.
+        device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::BF16));
 
-        // No graph capture on this backend: nothing updates the captures.
-        let (utilities, _captures) = ServerUtilities::init(
-            cubecl_common::device::ServiceId::of::<Self>(device_id),
+        let (utilities, captures) = ServerUtilities::init(
+            cubecl_common::device::ServiceId::of::<CpuServer>(device_id),
             "cpu",
             device_props,
             CpuRuntime::target_properties(),
@@ -267,14 +281,16 @@ impl DeviceService for CpuServer {
         #[cfg(compilation_cache)]
         let store = cubecl_server::compiler::ArtifactStore::new(
             cubecl_server::compiler::ArtifactRoot::Cpu,
-            &fingerprint,
+            cache_namespace(&fingerprint, opt_level),
         );
 
-        CpuServer::new(
+        CpuComputeServer::new(
             mem_properties,
             options.memory_config,
             f16_evaluation,
+            opt_level,
             Arc::new(utilities),
+            captures,
             #[cfg(compilation_cache)]
             store,
         )
@@ -324,6 +340,13 @@ impl Runtime for CpuRuntime {
     }
 }
 
+/// The persistent cache namespace for CPU compiled objects. Non-default LLVM optimization levels
+/// get their own namespace so lower-optimization binaries never serve default `O3` runs.
+#[cfg(compilation_cache)]
+fn cache_namespace(fingerprint: &str, opt_level: OptimizationLevel) -> String {
+    opt_level.tag_namespace(fingerprint, '-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +363,15 @@ mod tests {
         assert_eq!(client.properties().type_usage(f16), TypeUsage::all());
     }
 
+    #[test]
+    fn test_bf16_arithmetic_is_emulated() {
+        let client = CpuRuntime::client(&CpuDevice);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        assert!(client.properties().features.arithmetic_is_emulated(bf16));
+        // Emulated or not, bf16 keeps every usage: kernels in bf16 still run.
+        assert_eq!(client.properties().type_usage(bf16), TypeUsage::all());
+    }
+
     /// The host is described from what the system and LLVM report, the same name the server
     /// reports once it starts.
     #[test]
@@ -353,6 +385,19 @@ mod tests {
         assert_eq!(
             description.name,
             CpuRuntime::client(&CpuDevice).properties().identity.name
+        );
+    }
+
+    #[cfg(compilation_cache)]
+    #[test]
+    fn cache_namespace_separates_opt_levels() {
+        assert_eq!(
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O3),
+            "cpu-x86_64"
+        );
+        assert_ne!(
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O3),
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O1),
         );
     }
 }

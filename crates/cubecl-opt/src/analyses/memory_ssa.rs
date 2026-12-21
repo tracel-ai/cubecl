@@ -5,7 +5,7 @@ use alloc::{
     format,
     string::{String, ToString},
 };
-use cubecl_environment::collections::HashMap;
+use cubecl_common::collections::HashMap;
 use cubecl_ir::{
     dialect::{RegionPtrExt, UniquedExt},
     interfaces::{

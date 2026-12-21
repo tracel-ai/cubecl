@@ -39,6 +39,13 @@ dict_key!(
     ATTR_PEER_BINDING,
     "peer_binding"
 );
+dict_key!(
+    /// Marks a global buffer binding whose elements are read once without temporal reuse:
+    /// backends emit evict-first / non-temporal global loads (`ld.global.cs` on CUDA,
+    /// `!nontemporal` on LLVM) so streamed data does not displace cached working sets.
+    ATTR_STREAMING_BINDING,
+    "streaming_binding"
+);
 
 /// What a compiled kernel does with one buffer binding, stamped on the entry
 /// function's arguments by the visibility analysis and carried to the launch
@@ -255,9 +262,23 @@ pub trait FuncInterface: Op {
 /// The binding positions of `func`'s buffers in memory shared with peers (see
 /// [`ATTR_PEER_BINDING`]).
 pub fn peer_buffer_positions(ctx: &Context, func: FuncOp) -> alloc::vec::Vec<usize> {
+    buffer_positions_with_attr(ctx, func, &ATTR_PEER_BINDING)
+}
+
+/// The binding positions of `func`'s buffers marked for streaming loads (see
+/// [`ATTR_STREAMING_BINDING`]).
+pub fn streaming_buffer_positions(ctx: &Context, func: FuncOp) -> alloc::vec::Vec<usize> {
+    buffer_positions_with_attr(ctx, func, &ATTR_STREAMING_BINDING)
+}
+
+fn buffer_positions_with_attr(
+    ctx: &Context,
+    func: FuncOp,
+    key: &Identifier,
+) -> alloc::vec::Vec<usize> {
     let num_args = func.get_entry_block(ctx).deref(ctx).get_num_arguments();
     (0..num_args)
-        .filter(|arg| func.has_arg_attr(ctx, *arg, &ATTR_PEER_BINDING))
+        .filter(|arg| func.has_arg_attr(ctx, *arg, key))
         .filter_map(|arg| {
             func.get_arg_attr::<BufferBindingAttr>(ctx, arg, &ATTR_BUFFER_BINDING)
                 .map(|binding| binding.buffer_pos)

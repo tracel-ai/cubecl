@@ -46,7 +46,8 @@
 //! }
 //! ```
 
-use super::{CubeDebug, CubePrimitive, CubeType, IntoMut, NativeExpand, SliceExpand};
+use super::element_positions::expand_position;
+use super::{CubeDebug, CubePrimitive, CubeType, NativeExpand, PlaceExpand, SliceExpand};
 use crate::unexpanded;
 use crate::{self as cubecl, prelude::*};
 use core::marker::PhantomData;
@@ -54,13 +55,13 @@ use cubecl_macros::{comptime_type, cube, intrinsic};
 
 use alloc::format;
 use cubecl_ir::{
-    ExpandValue, Scope, VectorSize,
+    ElemType, ElementPositions, ExpandValue, FragmentPositions, Scope, VectorSize,
     attributes::ZeroAttr,
     dialect::matrix::{
-        ColIndexOp, LdMatrixOp, MmaManualOp, MmaManualScaledOp, RowIndexOp, StMatrixOp,
+        LdMatrixOp, LoadOp, MmaManualOp, MmaManualScaledOp, RegistersOp, StMatrixOp,
     },
     ident,
-    interfaces::TypedExt,
+    interfaces::{ScalarType, TypedExt},
     pliron::value::Value,
     types,
 };
@@ -68,7 +69,7 @@ use cubecl_ir::{
 pub use cubecl_ir::types::matrix::{
     LdMatrixForm, MatrixIdent, MatrixLayout, MatrixShape, MatrixType, StMatrixForm,
 };
-use pliron::r#type::TypeHandle;
+use pliron::r#type::{TypeHandle, type_cast};
 
 #[derive(Clone, Copy)]
 pub struct Plane;
@@ -97,6 +98,15 @@ pub struct Matrix<C: CubeType, S: MatrixScope = Plane> {
     _s: PhantomData<S>,
 }
 
+/// A tile of `A` or `B` where it lies in memory, `stride` elements apart along its layout's
+/// leading dimension, which [`execute()`] multiplies in place of a loaded [`Matrix`]. A device may
+/// read it as the multiply runs rather than copy it ahead, so the tile must not change until the
+/// multiply returns.
+#[derive(Copy, Clone)]
+pub struct MatrixView<C: CubeType> {
+    _c: PhantomData<C>,
+}
+
 /// Defines a matrix multiplication operation, including the input and output type, and the shape.
 #[derive(Copy, Clone)]
 pub struct MmaDefinition<A: CubeType, B: CubeType, CD: CubeType> {
@@ -111,6 +121,118 @@ pub struct MatrixExpand<C: CubeType, S: MatrixScope> {
     ident: MatrixIdent,
     _c: PhantomData<C>,
     _s: PhantomData<S>,
+}
+
+/// Expand type of [`MatrixView`].
+pub struct MatrixViewExpand<C: CubeType> {
+    ptr: Value,
+    stride: Value,
+    layout: MatrixLayout,
+    _c: PhantomData<C>,
+}
+
+impl<C: CubeType> Clone for MatrixViewExpand<C> {
+    fn clone(&self) -> Self {
+        Self {
+            ptr: self.ptr,
+            stride: self.stride,
+            layout: self.layout,
+            _c: PhantomData,
+        }
+    }
+}
+
+impl<C: CubeType> ExpandTypeClone for MatrixViewExpand<C> {
+    fn clone_unchecked(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl<C: CubeType> AsRefExpand for MatrixViewExpand<C> {
+    fn __expand_ref_method(&self, _scope: &Scope) -> &Self {
+        self
+    }
+}
+
+impl<C: CubeType> AsMutExpand for MatrixViewExpand<C> {
+    fn __expand_ref_mut_method(&mut self, _scope: &Scope) -> &mut Self {
+        self
+    }
+}
+
+impl<C: CubeType> CubeType for MatrixView<C> {
+    type ExpandType = MatrixViewExpand<C>;
+}
+
+impl<C: CubeType> IntoExpand for MatrixViewExpand<C> {
+    type Expand = Self;
+
+    fn into_expand(self, _: &Scope) -> Self::Expand {
+        self
+    }
+}
+
+impl<C: CubeType> PlaceExpand for MatrixViewExpand<C> {
+    fn create_mut_place(self, _scope: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _scope: &Scope) -> Self {
+        self
+    }
+}
+
+impl<C: CubeType> CubeDebug for MatrixViewExpand<C> {}
+
+#[cube]
+impl<C: CubePrimitive> MatrixView<C> {
+    /// The tile starting at `tile`'s first element.
+    pub fn new(tile: &[C], stride: u32, #[comptime] layout: MatrixLayout) -> Self {
+        intrinsic!(|scope| MatrixViewExpand {
+            ptr: unsafe { *tile.__expand_as_ptr_method(scope) }.value(scope),
+            stride: stride.read_value(scope),
+            layout,
+            _c: PhantomData,
+        })
+    }
+}
+
+/// An operand of [`execute()`]: a loaded [`Matrix`] or a [`MatrixView`].
+pub trait MatrixOperandExpand<S: MatrixScope> {
+    fn matrix(&self, scope: &Scope, ident: MatrixIdent, shape: MatrixShape) -> Value;
+    fn view(&self) -> Option<(Value, Value, MatrixLayout)> {
+        None
+    }
+}
+
+impl<C: CubePrimitive, S: MatrixScope> MatrixOperandExpand<S> for MatrixExpand<C, S> {
+    fn matrix(&self, _scope: &Scope, _ident: MatrixIdent, _shape: MatrixShape) -> Value {
+        self.elem
+    }
+}
+
+impl<C: CubePrimitive, S: MatrixScope> MatrixOperandExpand<S> for MatrixViewExpand<C> {
+    fn matrix(&self, scope: &Scope, ident: MatrixIdent, shape: MatrixShape) -> Value {
+        let mat = Matrix::<C, S>::__expand_uninitialized(
+            scope,
+            ident,
+            shape.m,
+            shape.n,
+            shape.k,
+            self.layout,
+        );
+        let load = LoadOp::new(
+            scope.ctx_mut(),
+            mat.elem,
+            self.ptr,
+            self.stride,
+            self.layout,
+        );
+        scope.register(&load);
+        mat.elem
+    }
+    fn view(&self) -> Option<(Value, Value, MatrixLayout)> {
+        Some((self.ptr, self.stride, self.layout))
+    }
 }
 
 /// Expand type of [`MmaDefinition`].
@@ -156,6 +278,33 @@ impl<C: CubePrimitive, S: MatrixScope> Matrix<C, S> {
     pub unsafe fn downcast_unchecked<O: CubePrimitive>(&self) -> Matrix<O, S> {
         unexpanded!()
     }
+
+    /// The cells this lane holds of the fragment, `N` to a register, in the order
+    /// [`MmaDefinition::position_of_nth`] numbers a lane's elements of the manual MMA of the
+    /// fragment's role, shape and element.
+    ///
+    /// # Assumptions
+    ///
+    /// - The target states which lane holds which cell of a fragment
+    ///   ([`FragmentPositions::AsElementPositions`]).
+    /// - The target has element positions for the fragment's role, shape and element
+    ///   ([`MmaProperties::lanes`](cubecl_ir::MmaProperties::lanes)); on AMD, the fragment's
+    ///   tile is `16 × 16`.
+    /// - `N` divides the cells a lane holds.
+    ///
+    /// # Guarantees
+    ///
+    /// - Cell `i` of the registers, counted across them, is the fragment's cell at
+    ///   `position_of_nth(lane, i)`.
+    /// - The fragment is left as it is.
+    ///
+    /// # Panics
+    ///
+    /// - At expansion, where the target hides its fragments' positions or `N` does not divide the
+    ///   cells a lane holds.
+    pub fn to_registers<N: Size>(&self) -> Array<Vector<C::Scalar, N>> {
+        unexpanded!()
+    }
 }
 
 impl<C: CubeType, S: MatrixScope> MatrixExpand<C, S> {
@@ -174,6 +323,50 @@ impl<C: CubeType, S: MatrixScope> MatrixExpand<C, S> {
             "Matrix::downcast: the fragment holds {held:?}, not {named:?}"
         );
         self.__expand_downcast_unchecked_method(scope)
+    }
+
+    #[doc(hidden)]
+    pub fn __expand_to_registers_method<N: Size>(
+        &self,
+        scope: &Scope,
+    ) -> NativeExpand<Array<Vector<C::Scalar, N>>>
+    where
+        C: CubePrimitive,
+    {
+        let mma = &scope.state().target_properties.mma;
+        assert_eq!(
+            mma.fragment_positions,
+            FragmentPositions::AsElementPositions,
+            "Matrix::to_registers: the target should state which lane holds which cell of a \
+             fragment"
+        );
+        let matrix = {
+            let ctx = scope.ctx();
+            *self
+                .elem
+                .unwrap_ptr(ctx)
+                .deref(ctx)
+                .downcast_ref::<MatrixType>()
+                .expect("Matrix::to_registers: a fragment should point at a matrix")
+        };
+        let shape = matrix.shape;
+        let cells = match matrix.ident {
+            MatrixIdent::A => shape.m * shape.k,
+            MatrixIdent::B => shape.k * shape.n,
+            MatrixIdent::Accumulator => shape.m * shape.n,
+        };
+        let packing = matrix.elem_ty.packing_factor(scope.ctx());
+        let held = mma.elems_per_lane(matrix.ident, cells / packing);
+        let width = N::__expand_value(scope);
+        assert!(
+            held.is_multiple_of(width),
+            "Matrix::to_registers: {width}-wide registers should divide the {held} cells a lane \
+             holds"
+        );
+        let registers = Array::__expand_new(scope, held / width);
+        let out = registers.__extract_list(scope);
+        scope.register(&RegistersOp::new(scope.ctx_mut(), self.elem, out));
+        registers
     }
 
     #[doc(hidden)]
@@ -247,8 +440,11 @@ impl<C: CubeType, S: MatrixScope> IntoExpand for MatrixExpand<C, S> {
     }
 }
 
-impl<C: CubeType, S: MatrixScope> IntoMut for MatrixExpand<C, S> {
-    fn into_mut(self, _scope: &Scope) -> Self {
+impl<C: CubeType, S: MatrixScope> PlaceExpand for MatrixExpand<C, S> {
+    fn create_mut_place(self, _scope: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _scope: &Scope) -> Self {
         self
     }
 }
@@ -267,13 +463,33 @@ impl<A: CubeType, B: CubeType, CD: CubeType> IntoExpand for MmaDefinitionExpand<
     }
 }
 
-impl<A: CubeType, B: CubeType, CD: CubeType> IntoMut for MmaDefinitionExpand<A, B, CD> {
-    fn into_mut(self, _scope: &Scope) -> Self {
+impl<A: CubeType, B: CubeType, CD: CubeType> PlaceExpand for MmaDefinitionExpand<A, B, CD> {
+    fn create_mut_place(self, _scope: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _scope: &Scope) -> Self {
         self
     }
 }
 
 impl<A: CubeType, B: CubeType, CD: CubeType> CubeDebug for MmaDefinitionExpand<A, B, CD> {}
+
+impl<A: CubeType, B: CubeType, CD: CubeType> MmaDefinitionExpand<A, B, CD> {
+    /// The element the operand of role `ident` is stored in, which the target's facts of it are
+    /// asked of.
+    fn operand_elem(&self, scope: &Scope, ident: MatrixIdent) -> ElemType {
+        let storage = match ident {
+            MatrixIdent::A => self.a_type,
+            MatrixIdent::B => self.b_type,
+            MatrixIdent::Accumulator => self.cd_type,
+        };
+        let ctx = scope.ctx();
+        let storage = storage.deref(ctx);
+        type_cast::<dyn ScalarType>(&*storage)
+            .expect("a matrix operand should be stored in a scalar type")
+            .elem_type(ctx)
+    }
+}
 
 #[cube]
 impl<C: CubePrimitive, S: MatrixScope> Matrix<C, S> {
@@ -542,15 +758,11 @@ impl<A: Scalar, B: Scalar, CD: Scalar> MmaDefinition<A, B, CD> {
     pub fn elems_per_lane(&self, #[comptime] ident: MatrixIdent) -> comptime_type!(usize) {
         intrinsic!(|scope| {
             let elems = self.__expand_num_elems_method(scope, ident);
-            let plane_dim = scope.state().target_properties.mma.const_plane_size as usize;
-            let duplication = match ident {
-                MatrixIdent::A => scope.state().target_properties.mma.register_duplication_a,
-                MatrixIdent::B => scope.state().target_properties.mma.register_duplication_b,
-                MatrixIdent::Accumulator => {
-                    scope.state().target_properties.mma.register_duplication_acc
-                }
-            };
-            (elems * duplication) / plane_dim
+            scope
+                .state()
+                .target_properties
+                .mma
+                .elems_per_lane(ident, elems)
         })
     }
 
@@ -584,35 +796,21 @@ impl<A: Scalar, B: Scalar, CD: Scalar> MmaDefinition<A, B, CD> {
     /// number of contiguous elements held by the thread.
     pub fn vector_size(&self, #[comptime] ident: MatrixIdent) -> comptime_type!(VectorSize) {
         intrinsic!(|scope| {
-            let storage = match ident {
-                MatrixIdent::A => self.a_type,
-                MatrixIdent::B => self.b_type,
-                MatrixIdent::Accumulator => self.cd_type,
-            };
-            let matrix_ty = MatrixType::get(
-                scope.ctx(),
-                ident,
-                self.shape,
-                storage,
-                MatrixLayout::ColMajor,
-                types::MatrixScope::Plane,
-            );
-            scope
-                .state()
-                .target_properties
-                .mma
-                .contiguous_elements
-                .apply(scope.ctx(), ident, matrix_ty)
+            let elem = self.operand_elem(scope, ident);
+            let mma = &scope.state().target_properties.mma;
+            mma.vector_size(ident, self.shape, elem)
         })
     }
 
-    /// Returns the coordinates of the `nth` element handled by the `lane_id`
+    /// Returns the coordinates of the `nth` element handled by the `lane_id`, the unit's index in
+    /// its plane rather than in its cube.
     /// Each lane contains `elems_per_lane` elements in `vector_size` chunks.
     /// Returns (`row_idx`, `col_idx`)
     ///
-    /// # Note
-    /// "Lane" here refers to the unit relative to a plane, to distinguish it from a unit relative
-    /// to a cube.
+    /// # Panics
+    ///
+    /// Panics on a device that states no element positions, one with no manual matrix
+    /// instruction.
     pub fn position_of_nth(
         &self,
         lane_id: u32,
@@ -620,35 +818,24 @@ impl<A: Scalar, B: Scalar, CD: Scalar> MmaDefinition<A, B, CD> {
         #[comptime] ident: MatrixIdent,
     ) -> (u32, u32) {
         intrinsic!(|scope| {
-            let lane_id = lane_id.read_value(scope);
-            let elem_idx = elem_idx.read_value(scope);
+            let positions = self
+                .__expand_element_positions_method(scope, ident)
+                .expect("a device with a manual mma should state where its lanes hold elements");
+            expand_position(scope, &positions, lane_id, elem_idx)
+        })
+    }
 
-            let ty = match ident {
-                MatrixIdent::A => self.a_type,
-                MatrixIdent::B => self.b_type,
-                MatrixIdent::Accumulator => self.cd_type,
-            };
-            let layout = match ident {
-                MatrixIdent::A => scope.state().target_properties.mma.register_layout_a,
-                MatrixIdent::B => scope.state().target_properties.mma.register_layout_b,
-                MatrixIdent::Accumulator => scope.state().target_properties.mma.register_layout_acc,
-            };
-            let matrix_ty = MatrixType::get(
-                scope.ctx(),
-                ident,
-                self.shape,
-                ty,
-                layout,
-                types::MatrixScope::Plane,
-            );
-
-            let row_idx = RowIndexOp::new(scope.ctx_mut(), lane_id, elem_idx, matrix_ty);
-            let col_idx = ColIndexOp::new(scope.ctx_mut(), lane_id, elem_idx, matrix_ty);
-
-            let row = scope.register_with_result(&row_idx);
-            let col = scope.register_with_result(&col_idx);
-
-            (row.into(), col.into())
+    /// What [`position_of_nth`](Self::position_of_nth) answers, for any lane and element, while the
+    /// kernel is built. `None` on a device with no manual matrix instruction.
+    #[allow(unused_variables)]
+    pub fn element_positions(
+        &self,
+        #[comptime] ident: MatrixIdent,
+    ) -> comptime_type!(Option<ElementPositions>) {
+        intrinsic!(|scope| {
+            let elem = self.operand_elem(scope, ident);
+            let mma = &scope.state().target_properties.mma;
+            mma.element_positions_of(ident, self.shape, elem)
         })
     }
 
@@ -1191,17 +1378,12 @@ pub mod store_tensor {
     }
 }
 
-/// Execute the matrix-multiply and accumulate operation on the given [matrices](Matrix).
+/// Execute the matrix-multiply and accumulate operation `mat_d = mat_a · mat_b + mat_c`. `mat_a`
+/// and `mat_b` are each a loaded [`Matrix`] or a [`MatrixView`].
 #[allow(unused_variables)]
-pub fn execute<
-    A: CubePrimitive,
-    B: CubePrimitive,
-    C: CubePrimitive,
-    D: CubePrimitive,
-    S: MatrixScope,
->(
-    mat_a: &Matrix<A, S>,
-    mat_b: &Matrix<B, S>,
+pub fn execute<OA: CubeType, OB: CubeType, C: CubePrimitive, D: CubePrimitive, S: MatrixScope>(
+    mat_a: &OA,
+    mat_b: &OB,
     mat_c: &Matrix<C, S>,
     mat_d: &Matrix<D, S>,
 ) {
@@ -1210,28 +1392,61 @@ pub fn execute<
 
 /// Module containing the expand function for [`execute()`].
 pub mod execute {
-    use cubecl_ir::dialect::matrix::MultiplyAccumulateOp;
+    use cubecl_ir::dialect::matrix::{MultiplyAccumulateFromOp, MultiplyAccumulateOp};
 
     use super::*;
 
     /// Expand method of [`execute()`].
     pub fn expand<
-        A: CubePrimitive,
-        B: CubePrimitive,
+        OA: MatrixOperandExpand<S>,
+        OB: MatrixOperandExpand<S>,
         C: CubePrimitive,
         D: CubePrimitive,
         S: MatrixScope,
     >(
         scope: &Scope,
-        mat_a: &MatrixExpand<A, S>,
-        mat_b: &MatrixExpand<B, S>,
+        mat_a: &OA,
+        mat_b: &OB,
         mat_c: &MatrixExpand<C, S>,
         mat_d: &MatrixExpand<D, S>,
     ) {
+        let in_place = S::SCOPE == types::MatrixScope::Cube
+            && scope
+                .state()
+                .device_properties
+                .as_ref()
+                .is_some_and(|props| props.features.matmul.cube_mma_in_place);
+        if in_place
+            && let (Some((lhs, lhs_stride, lhs_layout)), Some((rhs, rhs_stride, rhs_layout))) =
+                (mat_a.view(), mat_b.view())
+        {
+            assert_eq!(
+                mat_c.elem, mat_d.elem,
+                "A multiply that reads its operands in place accumulates: pass the same matrix as `mat_c` and `mat_d`"
+            );
+            scope.register(&MultiplyAccumulateFromOp::new(
+                scope.ctx_mut(),
+                lhs,
+                lhs_stride,
+                rhs,
+                rhs_stride,
+                mat_d.elem,
+                lhs_layout,
+                rhs_layout,
+            ));
+            return;
+        }
+        let shape = {
+            let ctx = scope.ctx();
+            let ty = mat_d.elem.unwrap_ptr(ctx).deref(ctx);
+            ty.downcast_ref::<MatrixType>().unwrap().shape
+        };
+        let a = mat_a.matrix(scope, MatrixIdent::A, shape);
+        let b = mat_b.matrix(scope, MatrixIdent::B, shape);
         scope.register(&MultiplyAccumulateOp::new(
             scope.ctx_mut(),
-            mat_a.elem,
-            mat_b.elem,
+            a,
+            b,
             mat_c.elem,
             mat_d.elem,
         ));
@@ -1361,8 +1576,11 @@ impl ExpandTypeClone for MatrixLayout {
     }
 }
 
-impl IntoMut for MatrixLayout {
-    fn into_mut(self, _scope: &Scope) -> Self {
+impl PlaceExpand for MatrixLayout {
+    fn create_mut_place(self, _scope: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _scope: &Scope) -> Self {
         self
     }
 }

@@ -1,9 +1,9 @@
 use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
 use syn::{
-    Attribute, FnArg, Generics, Ident, ImplItem, ItemImpl, ItemTrait, Path, Signature, Token,
-    TraitItem, Type, TypeParamBound, Visibility, parse_quote, punctuated::Punctuated,
-    spanned::Spanned, visit_mut::VisitMut,
+    Attribute, FnArg, Generics, Ident, ImplItem, ItemImpl, ItemTrait, Path, Receiver, ReceiverKind,
+    Signature, Token, TraitItem, Type, TypeParamBound, Visibility, parse_quote,
+    punctuated::Punctuated, spanned::Spanned, visit_mut::VisitMut,
 };
 
 use crate::{
@@ -33,11 +33,14 @@ pub struct CubeTraitImpl {
     pub generics: Generics,
     pub items: Vec<CubeTraitImplItem>,
     pub original_items: Vec<ImplItem>,
+    pub force_expand: bool,
 }
 
 pub enum CubeTraitItem {
     Fn(KernelSignature),
+    DefaultFn(KernelFn),
     Method(KernelSignature),
+    DefaultMethod(KernelFn),
     Other(Option<Ident>, TokenStream),
 }
 
@@ -48,17 +51,45 @@ pub enum CubeTraitImplItem {
 }
 
 impl CubeTraitItem {
-    pub fn from_trait_item(item: TraitItem, args: &KernelArgs) -> syn::Result<Self> {
+    pub fn from_trait_item(
+        trait_ty: &Ident,
+        item: TraitItem,
+        args: &KernelArgs,
+    ) -> syn::Result<Self> {
         let res = match item {
-            TraitItem::Fn(func) if has_receiver(&func.sig) => {
-                let mut func = KernelSignature::from_trait_fn(func, args)?;
-                func.name = format_ident!("__expand_{}_method", func.name);
-                CubeTraitItem::Method(func)
-            }
             TraitItem::Fn(func) => {
-                let mut func = KernelSignature::from_trait_fn(func, args)?;
-                func.name = format_ident!("__expand_{}", func.name);
-                CubeTraitItem::Fn(func)
+                let is_method = has_receiver(&func.sig);
+                let name = func.sig.ident.clone();
+                let full_name = quote!(#trait_ty::#name).to_string();
+                let vis = Visibility::Inherited;
+                if let Some(body) = func.default {
+                    let mut func = KernelFn::from_sig_and_block(
+                        func.attrs, vis, func.sig, body, full_name, args,
+                    )?;
+
+                    match is_method {
+                        true => {
+                            func.sig.name = format_ident!("__expand_{}_method", func.sig.name);
+                            CubeTraitItem::DefaultMethod(func)
+                        }
+                        false => {
+                            func.sig.name = format_ident!("__expand_{}", func.sig.name);
+                            CubeTraitItem::DefaultFn(func)
+                        }
+                    }
+                } else {
+                    let mut func = KernelSignature::from_trait_fn(func, args)?;
+                    match is_method {
+                        true => {
+                            func.name = format_ident!("__expand_{}_method", func.name);
+                            CubeTraitItem::Method(func)
+                        }
+                        false => {
+                            func.name = format_ident!("__expand_{}", func.name);
+                            CubeTraitItem::Fn(func)
+                        }
+                    }
+                }
             }
             TraitItem::Type(t) => CubeTraitItem::Other(Some(t.ident.clone()), t.to_token_stream()),
             TraitItem::Const(c) => CubeTraitItem::Other(Some(c.ident.clone()), c.to_token_stream()),
@@ -70,34 +101,48 @@ impl CubeTraitItem {
     pub fn func(&self) -> Option<&KernelSignature> {
         match self {
             CubeTraitItem::Fn(func) => Some(func),
-            CubeTraitItem::Method(_) | CubeTraitItem::Other(..) => None,
+            _ => None,
+        }
+    }
+
+    pub fn default_func(&mut self) -> Option<&mut KernelFn> {
+        match self {
+            CubeTraitItem::DefaultFn(func) => Some(func),
+            _ => None,
         }
     }
 
     pub fn method(&self) -> Option<&KernelSignature> {
         match self {
             CubeTraitItem::Method(method) => Some(method),
-            CubeTraitItem::Fn(_) | CubeTraitItem::Other(..) => None,
+            _ => None,
+        }
+    }
+
+    pub fn default_method(&self) -> Option<&KernelFn> {
+        match self {
+            CubeTraitItem::DefaultMethod(method) => Some(method),
+            _ => None,
         }
     }
 
     pub fn other(&self) -> Option<&TokenStream> {
         match self {
-            CubeTraitItem::Fn(_) | CubeTraitItem::Method(_) => None,
             CubeTraitItem::Other(_, tokens) => Some(tokens),
+            _ => None,
         }
     }
 
     pub fn other_ident(&self) -> Option<&Ident> {
         match self {
-            CubeTraitItem::Fn(_) | CubeTraitItem::Method(_) => None,
             CubeTraitItem::Other(ident, _) => ident.as_ref(),
+            _ => None,
         }
     }
 
     pub fn associated_method(&self) -> Option<TokenStream> {
         match self {
-            CubeTraitItem::Method(sig) => {
+            CubeTraitItem::Method(sig) | CubeTraitItem::DefaultMethod(KernelFn { sig, .. }) => {
                 let method_name = sig.name.clone();
                 let param_names = sig.parameters.iter().skip(1).map(|it| &it.name);
 
@@ -118,7 +163,24 @@ impl CubeTraitItem {
                     }
                 })
             }
-            CubeTraitItem::Fn(_) | CubeTraitItem::Other(..) => None,
+            CubeTraitItem::Fn(_) | CubeTraitItem::DefaultFn(_) | CubeTraitItem::Other(..) => None,
+        }
+    }
+
+    pub fn has_owned_self(&self) -> bool {
+        match self {
+            CubeTraitItem::Method(sig) | CubeTraitItem::DefaultMethod(KernelFn { sig, .. }) => {
+                matches!(
+                    sig.receiver_arg,
+                    Some(FnArg::Receiver(Receiver {
+                        kind: ReceiverKind::Value,
+                        ..
+                    }))
+                )
+            }
+            CubeTraitItem::Fn(..) | CubeTraitItem::DefaultFn(..) | CubeTraitItem::Other(..) => {
+                false
+            }
         }
     }
 }
@@ -203,7 +265,7 @@ impl CubeTrait {
             .items
             .clone()
             .into_iter()
-            .map(|it| CubeTraitItem::from_trait_item(it, &args))
+            .map(|it| CubeTraitItem::from_trait_item(&original_trait.ident, it, &args))
             .collect::<Result<_, _>>()?;
         let mut expand_supertraits = Punctuated::new();
         if let Some(base_traits) = &args.expand_base_traits {
@@ -259,6 +321,7 @@ impl CubeTraitImpl {
         let unsafety = item_impl.unsafety;
 
         let generics = item_impl.generics;
+        let force_expand = args.force_expand.is_present();
 
         Ok(Self {
             unsafety,
@@ -267,6 +330,7 @@ impl CubeTraitImpl {
             generics,
             items,
             original_items: item_impl.items,
+            force_expand,
         })
     }
 }

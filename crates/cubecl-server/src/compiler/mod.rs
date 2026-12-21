@@ -6,11 +6,12 @@
 
 mod base;
 mod cache_key;
+mod limiter;
 mod loader;
 mod record;
+mod sharing;
 mod store;
 mod target;
-mod work_launch;
 
 pub use base::*;
 pub use cache_key::*;
@@ -18,6 +19,5 @@ pub use loader::*;
 pub use record::*;
 pub use store::*;
 pub use target::*;
-pub use work_launch::*;
 
 pub use cubecl_environment::persistence::{ArtifactRoot, NamespaceRoot};

@@ -2,37 +2,46 @@
 //! code object `hipModuleLoadData` reads.
 
 use crate::compiler::{HipBackend, HipCompilationOptions, HipCompiler, HipRepresentation};
+#[cfg(feature = "cpp")]
 use crate::compute::status::checked;
-use cubecl_core::{
-    ir::{DeviceProperties, settings::DebugInfo},
-    prelude::*,
-};
+#[cfg(feature = "cpp")]
+use cubecl_core::ir::settings::DebugInfo;
+use cubecl_core::{ir::DeviceProperties, prelude::*};
+#[cfg(feature = "cpp")]
 use cubecl_cpp::{formatter::format_cpp, shared::signature::source_forbids_contraction};
 use cubecl_environment::backtrace::BackTrace;
+#[cfg(feature = "cpp")]
 use cubecl_hip_sys::get_hip_include_path;
+use cubecl_llvm::amdgpu::code_object::CodeObject;
 use cubecl_server::compiler::{
-    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording,
+    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording, SpillReport,
 };
 use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInformation};
 use cubecl_server::logging::ServerLogger;
 use cubecl_server::validation::{validate_cube_dim, validate_shared_memory, validate_units};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "cpp")]
 use std::ffi::{CStr, CString};
 
 /// Compiles kernels for one HIP device, through whichever backend the build
 /// selected: C++ through HIP RTC, or LLVM straight to a linked code object.
 #[derive(Debug)]
-pub(crate) struct HipArtifactCompiler {
+pub struct HipArtifactCompiler {
     properties: DeviceProperties,
     options: HipCompilationOptions,
 }
 
 impl HipArtifactCompiler {
-    pub(crate) fn new(properties: DeviceProperties, options: HipCompilationOptions) -> Self {
+    pub fn new(properties: DeviceProperties, options: HipCompilationOptions) -> Self {
         Self {
             properties,
             options,
         }
+    }
+
+    /// The options kernels are compiled with.
+    pub fn options(&self) -> &HipCompilationOptions {
+        &self.options
     }
 }
 
@@ -64,13 +73,11 @@ impl ArtifactCompiler for HipArtifactCompiler {
         validate_cube_dim(&self.properties, &id.kernel)?;
         validate_units(&self.properties, &id.kernel)?;
 
+        let mut options = self.options.clone();
+        options.keep_ir |= logger.compilation_source_activated() || recording.keeps_source();
+
         let mut lowered = CompiledKernel::lower(kernel, recording, |definition| {
-            CompiledKernel::compile(
-                kernel,
-                definition,
-                &mut HipCompiler::default(),
-                &self.options,
-            )
+            CompiledKernel::compile(kernel, definition, &mut HipCompiler::default(), &options)
         })?;
 
         validate_shared_memory(
@@ -84,6 +91,7 @@ impl ArtifactCompiler for HipArtifactCompiler {
                 _ => "cpp",
             };
             lowered.debug_info = Some(DebugInformation::new(extension, id.kernel.clone()));
+            #[cfg(feature = "cpp")]
             if extension == "cpp"
                 && let Ok(formatted) = format_cpp(&lowered.source)
             {
@@ -100,6 +108,7 @@ impl ArtifactCompiler for HipArtifactCompiler {
     /// backend's output is already the code object, so it has none.
     fn source(lowered: &Self::Lowered) -> Option<&str> {
         match backend_of(lowered) {
+            #[cfg(feature = "cpp")]
             HipBackend::Cpp => Some(&lowered.source),
             HipBackend::Llvm => None,
         }
@@ -107,7 +116,7 @@ impl ArtifactCompiler for HipArtifactCompiler {
 
     fn finalize(
         &self,
-        id: &ArtifactId<Self::Variant>,
+        #[cfg_attr(not(feature = "cpp"), allow(unused_variables))] id: &ArtifactId<Self::Variant>,
         mut lowered: Self::Lowered,
     ) -> Result<Self::Artifact, LaunchError> {
         let io = lowered.io.take();
@@ -120,6 +129,7 @@ impl ArtifactCompiler for HipArtifactCompiler {
             // A precompiled kernel has no representation to read the size
             // from: it declares its shared memory statically, so the launch
             // reserves none.
+            #[cfg(feature = "cpp")]
             (HipBackend::Cpp, repr) => (
                 compile_to_binary(
                     &lowered.source,
@@ -147,6 +157,15 @@ impl ArtifactCompiler for HipArtifactCompiler {
             io,
         })
     }
+
+    /// What the code object's HSA metadata reports, which both backends' code objects carry.
+    fn spill_report(artifact: &HipArtifact) -> Option<SpillReport> {
+        CodeObject::from_bytes(&artifact.binary).spill_report()
+    }
+
+    fn share_artifact(artifact: &HipArtifact) -> Option<HipArtifact> {
+        Some(artifact.clone())
+    }
 }
 
 /// Which backend finalizes `lowered`: the one that compiled it, or, for a
@@ -155,6 +174,7 @@ impl ArtifactCompiler for HipArtifactCompiler {
 /// RTC like a transpiled kernel, and the LLVM backend has no route for text.
 fn backend_of(lowered: &CompiledKernel<HipCompiler>) -> HipBackend {
     match &lowered.repr {
+        #[cfg(feature = "cpp")]
         Some(HipRepresentation::Cpp(_)) => HipBackend::Cpp,
         Some(HipRepresentation::Llvm(_)) => HipBackend::Llvm,
         None => HipBackend::default(),
@@ -168,8 +188,10 @@ fn backend_of(lowered: &CompiledKernel<HipCompiler>) -> HipBackend {
 /// been copied out. A guard rather than a call at the end because every step
 /// of the compilation below returns early on failure, and each one of those
 /// paths used to leak the program.
+#[cfg(feature = "cpp")]
 struct RtcProgram(cubecl_hip_sys::hiprtcProgram);
 
+#[cfg(feature = "cpp")]
 impl Drop for RtcProgram {
     fn drop(&mut self) {
         // SAFETY: created by `hiprtcCreateProgram` below and destroyed exactly
@@ -188,6 +210,7 @@ impl Drop for RtcProgram {
 ///
 /// [`CompilationError::Generic`] carrying the compiler's own log, and the
 /// source that produced it, so a kernel the driver refuses says why.
+#[cfg(feature = "cpp")]
 fn compile_to_binary(
     source: &str,
     target: &str,
@@ -280,6 +303,7 @@ fn compile_to_binary(
 /// Reports why the log itself is missing rather than failing on it: this runs
 /// on a path that already has an error to report, and losing that error to a
 /// second one would leave the caller with nothing.
+#[cfg(feature = "cpp")]
 fn compilation_log(program: &RtcProgram) -> String {
     let mut message = "[Compilation Error] ".to_string();
     // SAFETY: `program.0` is a valid handle; the log buffer is sized by the

@@ -54,7 +54,8 @@ impl Drop for ClearsRefusedProfiles {
 }
 
 /// Makes the server behave as a lost device while set: syncs report the poisoning and nothing
-/// can be profiled. Process-wide, so tests that flip it run `serial`.
+/// can be profiled. Process-wide, so tests that flip it run `serial`, and every other test on
+/// the dummy server is `serial` or `parallel`: an unmarked test runs beside a `serial` one.
 pub static POISONED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn poisoned() -> Option<ServerError> {
@@ -345,8 +346,7 @@ impl<M: Marker> Server for DummyServer<M> {
             .reserve(size, PageUpdate::Allow, &mut self.failures)
             .map_err(ServerError::from)?;
         self.memory_management
-            .bind(reserved, memory, 0, &mut self.failures)
-            .map_err(ServerError::from)?;
+            .bind(reserved, memory, 0, &mut self.failures);
         Ok(())
     }
 
@@ -574,6 +574,7 @@ impl<M: Marker> DummyServer<M> {
         let hardware = HardwareProperties {
             load_width: 128,
             vector_register_count: None,
+            max_unit_register_count: None,
             plane_size_min: 32,
             plane_size_max: 32,
             max_bindings: 32,
@@ -629,9 +630,9 @@ impl<M: Marker> DummyServer<M> {
 
     /// Fails when the buffers `handles` name carry a failure — the claim check
     /// a read makes, through the same [`ErrorGraph::reports`] a real server's
-    /// [`StreamPool::ensure_written`] goes through.
+    /// [`MultiStream::ensure_written`] goes through.
     ///
-    /// [`StreamPool::ensure_written`]: cubecl_server::stream::StreamPool::ensure_written
+    /// [`MultiStream::ensure_written`]: cubecl_server::stream::MultiStream::ensure_written
     fn ensure_written<'a>(
         &self,
         handles: impl Iterator<Item = &'a BufferBinding>,

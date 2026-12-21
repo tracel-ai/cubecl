@@ -8,9 +8,9 @@ pub(crate) mod monoid;
 pub(crate) mod semiring;
 pub(crate) mod top_k;
 pub(crate) mod top_values;
+pub(crate) mod unit_share;
 
 pub(crate) use constant::Integer;
-pub(crate) use constant::{
-    IntegerExpand, IntegerSeq, IntegerSeqExpand, constant, simplified_add, simplified_mul,
-};
-pub(crate) use division::{floor_div_rem, gcd};
+pub(crate) use constant::{IntegerExpand, constant, simplified_add, simplified_mul};
+pub(crate) use division::gcd;
+pub(crate) use unit_share::UnitShare;

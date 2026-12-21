@@ -5,7 +5,7 @@
 
 use crate::{self as cubecl};
 use cubecl::prelude::*;
-use cubecl_environment::stream::StreamId;
+use cubecl_common::stream::StreamId;
 use cubecl_runtime::runtime::Runtime;
 use cubecl_runtime::server::Handle;
 use std::time::{Duration, Instant};
@@ -59,7 +59,7 @@ pub fn a_graph_holds_another_streams_input_until_it_drops<R: Runtime>() {
         assert!(input.memory.is_bound(), "the graph holds the input");
 
         drop(graph);
-        cubecl_environment::future::block_on(client.sync()).unwrap();
+        cubecl_common::future::block_on(client.sync()).unwrap();
     });
 
     let start = Instant::now();

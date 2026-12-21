@@ -4,17 +4,21 @@ use crate::{Dimension, Projection};
 
 /// The one physical axis carrying `dimension` alone at coefficient `1`, whose bound is its extent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Witness {
+pub struct Witness {
     axis: usize,
 }
 
 impl Witness {
-    pub(crate) fn new(projection: &Projection, dimension: Dimension) -> Option<Self> {
+    pub fn new(projection: &Projection, dimension: Dimension) -> Option<Self> {
         if !projection.addresses(dimension) {
             return None;
         }
         match projection.carriers(dimension)[..] {
-            [pa] if projection.physical_axis(pa).is_identity(dimension) => {
+            [pa] if projection
+                .physical_axis(pa)
+                .as_stated()
+                .is_identity(dimension) =>
+            {
                 Some(Witness { axis: pa })
             }
             _ => None,
@@ -22,7 +26,7 @@ impl Witness {
     }
 
     /// The physical axis whose bound is the extent.
-    pub(crate) fn axis(&self) -> usize {
+    pub fn axis(&self) -> usize {
         self.axis
     }
 }
@@ -30,7 +34,8 @@ impl Witness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PhysicalAxisMap, Projection};
+    use crate::Projection;
+    use crate::layout::projection::axis_map::PhysicalAxisMap;
 
     const A: Dimension = Dimension(0);
     const B: Dimension = Dimension(1);
@@ -46,7 +51,7 @@ mod tests {
         assert_eq!(Witness::new(&gathered, A), None);
         assert_eq!(Witness::new(&gathered, B), None);
 
-        let tiled = Projection::tiled(&[A, B], &[A, B, B]);
+        let tiled = Projection::tiled(&[A, B], &[(A, 0), (B, 0), (B, 1)]);
         assert_eq!(Witness::new(&tiled, A).map(|w| w.axis()), Some(0));
         assert_eq!(Witness::new(&tiled, B), None);
     }
