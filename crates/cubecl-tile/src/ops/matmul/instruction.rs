@@ -175,14 +175,11 @@ impl BlockScaledOperands {
         }
     }
 
-    /// Whether an operand in role `ident` stored as `stored` codes is widened as its fragment
-    /// loads: packed `e2m1` weights under an instruction that holds both operands as `e4m3` bytes. Every
-    /// `e2m1` value is an `e4m3` one, so the product is exact.
-    pub fn widens(&self, ident: MatrixIdent, stored: Option<QuantValue>) -> bool {
-        ident != MatrixIdent::A
-            && self.lhs == FloatKind::E4M3
-            && self.rhs == FloatKind::E4M3
-            && stored == Some(QuantValue::E2M1)
+    /// Whether an operand in role `ident` stored as `stored` codes is spread as its fragment
+    /// loads: packed `e2m1` weights, two codes a byte, under an instruction whose `B` holds `e2m1`
+    /// one code a byte (`mxf8f6f4`).
+    pub fn spreads(&self, ident: MatrixIdent, stored: Option<QuantValue>) -> bool {
+        ident == MatrixIdent::B && self.rhs == FloatKind::E2M1 && stored == Some(QuantValue::E2M1)
     }
 
     /// The codes a register of the instruction holds in role `lhs` (or `rhs`), counted in values:
@@ -907,7 +904,7 @@ fn block_scaled(
             })
     };
     // The instruction that holds both as stored comes first; otherwise packed `e2m1` weights
-    // widen to the `e4m3` bytes of an instruction that holds them so.
+    // spread to the one code a byte of an instruction that holds them so.
     forms()
         .find(|form| {
             reads(lhs_code, lhs_scales, form, form.lhs)
@@ -915,7 +912,7 @@ fn block_scaled(
         })
         .or_else(|| {
             forms().find(|form| {
-                form.widens(MatrixIdent::B, Some(rhs_code))
+                form.spreads(MatrixIdent::B, Some(rhs_code))
                     && reads(lhs_code, lhs_scales, form, form.lhs)
                     && rhs_scales.is_none_or(|field| field == Field::of_float(form.scales))
             })
@@ -1517,11 +1514,11 @@ pub(crate) mod tests {
         assert_eq!(pick.map(|call| call.instruction), Some(mma()));
     }
 
-    /// Packed `e4m3` rows against packed `e2m1` weights read through the `e4m3` instruction, the
-    /// weights widened as they load, on a device that also declares the `e4m3` by `e2m1` form,
-    /// whose `e2m1` register would hold its codes four bits each.
+    /// Packed `e4m3` rows against packed `e2m1` weights read through the device's `e4m3` by `e2m1`
+    /// instruction, the weights spread one code a byte as they load, on a device that also
+    /// declares the `e4m3` by `e4m3` form.
     #[test]
-    fn e4m3_codes_against_e2m1_codes_widen_to_the_e4m3_instruction() {
+    fn e4m3_codes_against_e2m1_codes_take_the_mixed_instruction() {
         let ue8m0 = FloatKind::UE8M0;
         let mut device = plain();
         for b in [FloatKind::E4M3, FloatKind::E2M1] {
@@ -1550,9 +1547,9 @@ pub(crate) mod tests {
             [16, 8, 32],
         )
         .map(|call| call.instruction);
-        let widened = BlockScaledOperands {
+        let mixed = BlockScaledOperands {
             lhs: FloatKind::E4M3,
-            rhs: FloatKind::E4M3,
+            rhs: FloatKind::E2M1,
             scales: ue8m0,
             block_value_count: 32,
         };
@@ -1560,7 +1557,7 @@ pub(crate) mod tests {
             pick,
             Some(Instruction::Mma {
                 io: MmaIo::default(),
-                operands: MmaOperands::BlockScaled(widened),
+                operands: MmaOperands::BlockScaled(mixed),
             })
         );
     }

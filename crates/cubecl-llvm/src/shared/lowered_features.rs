@@ -175,8 +175,9 @@ fn keep_nvptx_matrix_forms(props: &mut DeviceProperties) {
 }
 
 /// Keeps the block-scaled `mma` forms NVPTX lowers into `f32`: `e2m1x2` pairs scaled two times
-/// along `k` by `ue8m0` (MXFP4) or four times by `ue4m3` or `ue8m0` (NVFP4), and any pairing of
-/// `e4m3` and `e5m2` (`16×8×32`) scaled once along `k` by `ue8m0` (MXFP8).
+/// along `k` by `ue8m0` (MXFP4) or four times by `ue4m3` or `ue8m0` (NVFP4), and an `e4m3` or
+/// `e5m2` `A` by an `e4m3`, `e5m2` or `e2m1` `B` (`16×8×32`) scaled once along `k` by `ue8m0`
+/// (MXFP8).
 #[cfg(feature = "nvptx")]
 fn keep_nvptx_scaled_forms(props: &mut DeviceProperties) {
     let pairs = ElemType::Float(FloatKind::E2M1x2);
@@ -196,7 +197,7 @@ fn keep_nvptx_scaled_forms(props: &mut DeviceProperties) {
                 _ => false,
             };
         let fp8 = is_fp8(config.a_type)
-            && is_fp8(config.b_type)
+            && (is_fp8(config.b_type) || config.b_type == ElemType::Float(FloatKind::E2M1))
             && (config.m, config.n, config.k) == (16, 8, 32)
             && config.scales_factor == 1
             && config.scales_type == ue8m0;
@@ -685,8 +686,8 @@ mod nvptx_tma_tests {
     }
 
     /// A Blackwell part keeps `mxf4nvf4` (`2x`/`4x`) and `mxf8f6f4` FP8 (`e4m3`/`e5m2`, `1x`
-    /// `ue8m0`) scaled MMA forms on NVPTX, and strips FP6 and unpacked `e2m1` pairings that have no
-    /// lowering.
+    /// `ue8m0`) scaled MMA forms on NVPTX, FP8 by an unpacked `e2m1` `B` among them, and strips
+    /// FP6 and the other unpacked `e2m1` pairings, which have no lowering.
     #[test]
     fn blackwell_keeps_fp4_and_fp8_scaled_mma_only() {
         use cubecl_core::ir::nvidia::CudaToolkitVersion;
@@ -712,6 +713,8 @@ mod nvptx_tma_tests {
             (FloatKind::E4M3, FloatKind::E5M2, FloatKind::UE8M0, 1, 32),
             (FloatKind::E5M2, FloatKind::E4M3, FloatKind::UE8M0, 1, 32),
             (FloatKind::E5M2, FloatKind::E5M2, FloatKind::UE8M0, 1, 32),
+            (FloatKind::E4M3, FloatKind::E2M1, FloatKind::UE8M0, 1, 32),
+            (FloatKind::E5M2, FloatKind::E2M1, FloatKind::UE8M0, 1, 32),
             (
                 FloatKind::E2M1x2,
                 FloatKind::E2M1x2,

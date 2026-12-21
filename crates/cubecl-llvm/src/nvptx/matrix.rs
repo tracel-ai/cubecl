@@ -27,7 +27,9 @@ use cubecl_core::ir::{
     types::{
         LdMatrixForm, MatrixIdent, MatrixLayout, MatrixShape, StMatrixForm,
         matrix::MatrixType,
-        scalar::{Float4E2M1x2Type, Float8E4M3Type, Float8E5M2Type, Float8E8M0Type},
+        scalar::{
+            Float4E2M1Type, Float4E2M1x2Type, Float8E4M3Type, Float8E5M2Type, Float8E8M0Type,
+        },
     },
 };
 
@@ -618,13 +620,15 @@ pub(crate) fn mma_manual(
 #[derive(Debug, Error)]
 #[error(
     "the NVPTX backend lowers the block-scaled `mma` on `e2m1x2` pairs scaled two or four times \
-     along `k` (MXFP4, NVFP4) or `e4m3`/`e5m2` `16×8×32` scaled once by `ue8m0` (MXFP8) only, not {0}"
+     along `k` (MXFP4, NVFP4) or `e4m3`/`e5m2` by `e4m3`/`e5m2`/`e2m1` `16×8×32` scaled once by \
+     `ue8m0` (MXFP8) only, not {0}"
 )]
 pub struct ScaledMmaUnsupported(String);
 
 /// The block-scaled `mma` of Blackwell's consumer parts into an `f32` accumulator: `e2m1` pairs
 /// (`mxf4nvf4`, two `ue8m0` scales for MXFP4 or four `ue4m3`/`ue8m0` ones for NVFP4) and
-/// `e4m3`/`e5m2` (`mxf8f6f4`, one `ue8m0` scale for MXFP8). Each unit's scales are one 32-bit
+/// `e4m3`/`e5m2` by `e4m3`/`e5m2`/`e2m1` (`mxf8f6f4`, one `ue8m0` scale for MXFP8, an `e2m1` one
+/// code a byte). Each unit's scales are one 32-bit
 /// register; the byte and thread selectors are zero (`{0, 0}`), matching the C++ backend: callers
 /// shift sub-word scales into the low byte(s) before calling.
 pub(crate) fn mma_manual_scaled(
@@ -715,10 +719,13 @@ fn scaled_mma_form(
             .then_some("e4m3")
             .or_else(|| elem.is::<Float8E5M2Type>().then_some("e5m2"))
     };
+    let byte_e2m1 = |elem: TypeHandle| elem.deref(ctx).is::<Float4E2M1Type>().then_some("e2m1");
     match factor {
-        1 if shape == (16, 8, 32) && scale == "ue8m0" => {
-            Some(("mxf8f6f4", fp8(a_elem)?, fp8(b_elem)?))
-        }
+        1 if shape == (16, 8, 32) && scale == "ue8m0" => Some((
+            "mxf8f6f4",
+            fp8(a_elem)?,
+            fp8(b_elem).or_else(|| byte_e2m1(b_elem))?,
+        )),
         2 if shape == (16, 8, 64) && pairs(a_elem) && pairs(b_elem) && scale == "ue8m0" => {
             Some(("mxf4nvf4", "e2m1", "e2m1"))
         }

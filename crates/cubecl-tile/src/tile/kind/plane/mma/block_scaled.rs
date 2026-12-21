@@ -9,7 +9,6 @@ use crate::tile::kind::memory::base::Guard;
 use crate::tile::kind::plane::mma::base::{
     engine_under_io, fragment_move_engine, memory_of_window,
 };
-use cubecl::quant::scheme::QuantValue;
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MmaDefinition},
     ir::{ElemType, FloatKind},
@@ -139,15 +138,15 @@ fn refuse_unless_block_scaled<T: Numeric>(
     let offered = offers_block_scaled(form, shape);
     let as_stored = served_as_stored::<T>();
     let registers = codes_per_register(form, ident, shape);
-    // Packed `e2m1` widens to one byte a code: two registers' codes to a stored word.
-    let widens = comptime!(form.widens(
+    // Packed `e2m1` spreads to one code a byte: two registers' codes to a stored word.
+    let spreads = comptime!(form.spreads(
         ident,
         match packing {
             Packing::Packed { field } => field.code(),
             Packing::Plain | Packing::Words { .. } => None,
         }
     ));
-    let widening = comptime!(1 + usize::from(widens));
+    let spreading = comptime!(1 + usize::from(spreads));
     let scale_field = comptime!(Field::of_float(form.scales));
     let invalid_word_divisor = src.innermost_factor().invalid_word_divisor(
         comptime!(contraction_dims(&src.placement().space, k).unwrap_or_default()),
@@ -174,23 +173,15 @@ fn refuse_unless_block_scaled<T: Numeric>(
                      packed word stores"
                 )
             }),
+            (&|| stored.map(|(code, _)| code) != code_of(held), &|| {
+                format!("the operand is stored as {packing:?}, not packed {held:?} codes")
+            }),
             (
-                &|| {
-                    stored.map(|(code, _)| code)
-                        != if widens {
-                            Some(QuantValue::E2M1)
-                        } else {
-                            code_of(held)
-                        }
-                },
-                &|| format!("the operand is stored as {packing:?}, not packed {held:?} codes"),
-            ),
-            (
-                &|| stored.map(|(_, per_word)| per_word) != Some(registers * widening),
+                &|| stored.map(|(_, per_word)| per_word) != Some(registers * spreading),
                 &|| {
                     format!(
                         "the operand stores {packing:?} words, and a register of the instruction \
-                     holds {registers} {held:?} codes, widened {widening} to a stored word"
+                     holds {registers} {held:?} codes, spread {spreading} to a stored word"
                     )
                 },
             ),
@@ -366,7 +357,7 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
             panic!("MmaData::load_block_scaled: a block-scaled operand is packed codes")
         }
     });
-    let widens = comptime!(form.widens(
+    let spreads = comptime!(form.spreads(
         ident,
         match packing {
             Packing::Packed { field } => field.code(),
@@ -397,9 +388,9 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
             element: WORD_CELL,
         }),
     );
-    // `ldmatrix` hands a unit eight consecutive codes, where a widened register holds four from
+    // `ldmatrix` hands a unit eight consecutive codes, where a spread register holds four from
     // each half of the unit's run.
-    let engine = comptime!(if widens {
+    let engine = comptime!(if spreads {
         CopyEngine::Units
     } else {
         engine_under_io(chosen, io, ident)
@@ -411,7 +402,7 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
         transposed,
         line_words,
         per_word,
-        widens,
+        spreads,
     });
     match engine {
         CopyEngine::LoadMatrix => load_block_scaled_ldmatrix(src, &words, values, &def, window),
@@ -438,8 +429,8 @@ struct CodesWindow {
     pub line_words: usize,
     /// The codes one word holds, in codes.
     pub per_word: usize,
-    /// Whether the codes widen to `e4m3` bytes as they load.
-    pub widens: bool,
+    /// Whether the codes spread to one a byte as they load.
+    pub spreads: bool,
 }
 
 /// The cell a block-scaled operand's words move through `ldmatrix` as: pairs of 16-bit cells.
@@ -508,7 +499,7 @@ fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
         transposed,
         line_words,
         per_word,
-        widens,
+        spreads,
     } = window;
     let space = comptime!(src.placement().space.clone());
     let load = src.vector_tile();
@@ -530,9 +521,9 @@ fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
         let line = words.read(load.index(&at, &space));
         let word = window_col / comptime!(per_word as u32) % comptime!(line_words as u32);
         let stored = line.extract_dynamic(word.cast::<usize>());
-        // A widened register's four codes are the low or high 16 bits of its word.
-        let register = if comptime!(widens) {
-            e2m1_codes_to_e4m3(stored >> (window_col % comptime!(per_word as u32) / 4u32 * 16u32))
+        // A spread register's four codes are the low or high 16 bits of its word.
+        let register = if comptime!(spreads) {
+            e2m1_codes_to_bytes(stored >> (window_col % comptime!(per_word as u32) / 4u32 * 16u32))
         } else {
             stored
         };
@@ -540,25 +531,14 @@ fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
     }
 }
 
-/// The four `e2m1` codes in the low 16 bits of `word`, one `e4m3` byte each, in order. Every `e2m1`
-/// value is an `e4m3` one: a code's exponent and mantissa bits are `e4m3`'s two exponent and top
-/// mantissa bits under a bias of six more, and only the subnormal pair (`0`, `0.5`) is set apart.
+/// The four `e2m1` codes in the low 16 bits of `word`, one a byte in order, each in bits 2 to 5
+/// of its byte, where `mxf8f6f4` reads an `e2m1` held in a byte.
 #[cube(harness)]
-pub fn e2m1_codes_to_e4m3(word: u32) -> u32 {
-    // Spread the four low nibbles to the low nibble of each byte; the upper half is another
-    // register's codes.
+pub fn e2m1_codes_to_bytes(word: u32) -> u32 {
     let half = word & 0xFFFFu32;
     let pairs = (half | (half << 8u32)) & 0x00FF00FFu32;
-    let bytes = (pairs | (pairs << 4u32)) & 0x0F0F0F0Fu32;
-    let magnitude = bytes & 0x07070707u32;
-    let sign = (bytes & 0x08080808u32) << 4u32;
-    // Exponent bits 1 or 2 set: a normal code, `0x30 + magnitude * 4`; no carry leaves a byte.
-    let normal = ((magnitude >> 1u32) | (magnitude >> 2u32)) & 0x01010101u32;
-    let kept = normal * 0xFFu32;
-    let shifted = ((magnitude << 2u32) + 0x30303030u32) & kept;
-    // Magnitude one is `0.5`, `0x30`.
-    let half_value = (magnitude & (normal ^ 0x01010101u32)) * 0x30u32;
-    shifted | half_value | sign
+    let nibbles = (pairs | (pairs << 4u32)) & 0x0F0F0F0Fu32;
+    nibbles << 2u32
 }
 
 /// The trailing dimensions of `space` forming the contraction of extent `k`, including any
@@ -748,35 +728,19 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    /// The `e4m3` byte of an `e2m1` code, from the values the two formats name.
-    fn e4m3_of(code: u32) -> u32 {
-        let sign = (code & 8) << 4;
-        let magnitude = match code & 7 {
-            0 => 0x00,
-            1 => 0x30, // 0.5
-            2 => 0x38, // 1
-            3 => 0x3C, // 1.5
-            4 => 0x40, // 2
-            5 => 0x44, // 3
-            6 => 0x48, // 4
-            _ => 0x4C, // 6
-        };
-        sign | magnitude
-    }
-
-    /// Each code in each position, and a stride across the rest of the half-words, widen to the
-    /// four `e4m3` bytes of their codes, in order.
+    /// Each code in each position, and a stride across the rest of the half-words, spread to
+    /// bits 2 to 5 of four bytes, in order.
     #[test]
-    fn e2m1_codes_widen_to_the_e4m3_of_their_value() {
+    fn e2m1_codes_spread_one_a_byte() {
         let single = (0..16u32).flat_map(|code| (0..4).map(move |j| code << (4 * j)));
         for half in single.chain((0..=u16::MAX as u32).step_by(251)) {
             // The other half of the word holds the neighbouring register's codes.
             let half = half | 0xA5C3u32 << 16;
             let expected = (0..4).fold(0u32, |word, j| {
-                word | e4m3_of(half >> (4 * j) & 0xF) << (8 * j)
+                word | (half >> (4 * j) & 0xF) << (8 * j + 2)
             });
             assert_eq!(
-                e2m1_codes_to_e4m3::harness::<TestRuntime>(half),
+                e2m1_codes_to_bytes::harness::<TestRuntime>(half),
                 expected,
                 "half {half:#06x}"
             );
