@@ -107,7 +107,7 @@ fn cross_thread_producer_consumer_dependency() {
 fn large_buffer_repeated_launch_and_read_one_completes() {
     let client = client();
     let big_words = (48 * 1024 * 1024) / core::mem::size_of::<u32>();
-    let input = client.empty(big_words * core::mem::size_of::<u32>());
+    let input = client.create_from_slice(u32::as_bytes(&vec![41; big_words]));
     let out_words = 64usize;
     let output = client.empty(out_words * core::mem::size_of::<u32>());
 
@@ -123,11 +123,11 @@ fn large_buffer_repeated_launch_and_read_one_completes() {
         }
         if iter % 25 == 24 {
             let bytes = client.read_one_unchecked(output.clone());
-            assert_eq!(bytes.len(), out_words * core::mem::size_of::<u32>());
+            assert_eq!(u32::from_bytes(&bytes), &[42; 64]);
         }
     }
     let bytes = client.read_one_unchecked(output);
-    assert_eq!(bytes.len(), out_words * core::mem::size_of::<u32>());
+    assert_eq!(u32::from_bytes(&bytes), &[42; 64]);
 }
 
 /// Cross-stream dynamic dispatch: the indirect cube-count buffer is produced on a
