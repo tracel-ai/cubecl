@@ -179,7 +179,10 @@ impl BlockScaledOperands {
     /// loads: packed `e2m1` weights under an instruction that holds both operands as `e4m3` bytes. Every
     /// `e2m1` value is an `e4m3` one, so the product is exact.
     pub fn widens(&self, ident: MatrixIdent, stored: Option<QuantValue>) -> bool {
-        ident != MatrixIdent::A && self.rhs == FloatKind::E4M3 && stored == Some(QuantValue::E2M1)
+        ident != MatrixIdent::A
+            && self.lhs == FloatKind::E4M3
+            && self.rhs == FloatKind::E4M3
+            && stored == Some(QuantValue::E2M1)
     }
 
     /// The codes a register of the instruction holds in role `lhs` (or `rhs`), counted in values:
