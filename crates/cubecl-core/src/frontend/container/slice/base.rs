@@ -838,7 +838,11 @@ impl<E: SliceElement> IndexMutExpand<NativeExpand<usize>> for SliceExpand<E> {
 
 impl_slice_ranges!([E: CubePrimitive] SliceExpand<E>);
 
-impl<E: CubePrimitive> List<E> for [E] {}
+impl<E: CubePrimitive> List<E> for [E] {
+    fn len(&self) -> usize {
+        unexpanded!()
+    }
+}
 impl<E: CubePrimitive> ListExpand<E> for SliceExpand<E> {
     fn __expand_len_method(&self, scope: &Scope) -> NativeExpand<usize> {
         self.__expand_len_method(scope)
