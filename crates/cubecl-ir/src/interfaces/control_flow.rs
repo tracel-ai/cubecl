@@ -520,3 +520,19 @@ pub trait MutableRegionBranchTerminatorOpInterface: RegionBranchTerminatorOpInte
 pub trait LoopLikeOpInterface {
     verify_op_succ!();
 }
+
+/// A loop that visits `start`, `start + step`, ... while the induction variable is below `end`,
+/// exposing it so analyses can bound it without matching on the concrete op.
+///
+/// # Guarantees
+/// `end` is exclusive and the loop is only meaningful for a positive `step`. `induction_var` is the
+/// first argument of the loop body block.
+#[op_interface]
+pub trait LoopBoundsInterface {
+    verify_op_succ!();
+
+    fn start(&self, ctx: &Context) -> Value;
+    fn end(&self, ctx: &Context) -> Value;
+    fn step(&self, ctx: &Context) -> Value;
+    fn induction_var(&self, ctx: &Context) -> Value;
+}

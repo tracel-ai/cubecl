@@ -43,8 +43,9 @@ use crate::{
     interfaces::{
         CanonicalizeInterface,
         control_flow::{
-            InvocationBounds, LoopLikeOpInterface, MutableRegionBranchOpInterface,
-            RegionBranchOpInterface, RegionPredecessor, RegionSuccessor,
+            InvocationBounds, LoopBoundsInterface, LoopLikeOpInterface,
+            MutableRegionBranchOpInterface, RegionBranchOpInterface, RegionPredecessor,
+            RegionSuccessor,
         },
         memory_slot::{
             MemoryRegionPredecessor, MemorySSAContext, MemorySSARegionOpInterface, MemoryValue,
@@ -1114,7 +1115,6 @@ impl RegionBranchOpInterface for ForOp {
     }
 
     fn successor_regions(&self, ctx: &Context, _pred: RegionPredecessor) -> Vec<RegionSuccessor> {
-        // TODO: Loop interface for constant trip count
         vec![self.loop_region(ctx).into(), RegionSuccessor::AfterOp]
     }
 
@@ -1128,6 +1128,25 @@ impl RegionBranchOpInterface for ForOp {
 
 #[op_interface_impl]
 impl LoopLikeOpInterface for ForOp {}
+
+#[op_interface_impl]
+impl LoopBoundsInterface for ForOp {
+    fn start(&self, ctx: &Context) -> Value {
+        Self::start(self, ctx)
+    }
+
+    fn end(&self, ctx: &Context) -> Value {
+        Self::end(self, ctx)
+    }
+
+    fn step(&self, ctx: &Context) -> Value {
+        Self::step(self, ctx)
+    }
+
+    fn induction_var(&self, ctx: &Context) -> Value {
+        self.iter_var(ctx)
+    }
+}
 
 #[op_interface_impl]
 impl ConditionallySpeculatable for ForOp {
