@@ -464,6 +464,108 @@ fn run_paged_read_table(
     HostData::from_tensor_handle(&client, out_handle, HostDataType::F32)
 }
 
+/// The features split in two along the pool's innermost axis, so every cut of it gathers.
+#[test]
+fn a_gathered_cut_of_a_paged_pool_reads_each_sequence_through_its_table() {
+    const FI: Dimension = Dimension(3);
+    const INNER: usize = 2;
+    const BLOCK: usize = 2;
+    let lens = [6, 3, 5];
+    let client = cubecl::test_device().client();
+    let f32_ty = f32::elem_type_native();
+    let width = FEATURES_READ * INNER;
+
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[
+                (B, SEQUENCES),
+                (S, PAGES_EACH * PAGE_LEN),
+                (F, FEATURES_READ),
+                (FI, INNER),
+            ]),
+            Levels::leaf(&[(B, 1), (S, BLOCK)])
+                .walk_every(&[S])
+                .walk_every(&[B])
+                .build(),
+        ),
+        Form::Static,
+    );
+
+    let value = |page: usize, row: usize, f: usize| (page * 100 + row * 10 + f) as f32;
+    let (pool_handle, _) = TestInput::builder(client.clone(), Shape::new([POOL, PAGE_LEN, width]))
+        .dtype(f32_ty)
+        .custom(
+            (0..POOL * PAGE_LEN * width)
+                .map(|i| value(i / (PAGE_LEN * width), (i / width) % PAGE_LEN, i % width))
+                .collect(),
+        )
+        .generate_with_f32_host_data();
+    let table_handle = TestInput::builder(client.clone(), Shape::new([SEQUENCES, PAGES_EACH]))
+        .dtype(u32::elem_type_native())
+        .custom(PAGES.iter().flatten().map(|&p| p as f32).collect())
+        .generate_without_host_data();
+    let lens_handle = TestInput::builder(client.clone(), Shape::new([SEQUENCES]))
+        .dtype(u32::elem_type_native())
+        .custom(lens.iter().map(|&l| l as f32).collect())
+        .generate_without_host_data();
+    let out_handle = TestInput::builder(
+        client.clone(),
+        Shape::new([SEQUENCES, FEATURES_READ, INNER]),
+    )
+    .dtype(f32_ty)
+    .custom(vec![-1.0; SEQUENCES * width])
+    .generate_without_host_data();
+
+    let pool = TileTensorLaunch::new(
+        pool_handle.binding().into_tensor_arg(),
+        f32_ty,
+        1,
+        TileSpec::new(Projection::new(
+            &[B, S, F, FI],
+            &[
+                PhysicalAxisMap::of(B),
+                PhysicalAxisMap::of(S),
+                PhysicalAxisMap::split(&[(F, FEATURES_READ), (FI, INNER)]),
+            ],
+        )),
+    )
+    .indexed(page_table(table_handle, &[B, S]), Indexing::Coordinate(B))
+    .unwrap();
+
+    paged_read_sum_kernel::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        pool,
+        lens_handle.binding().into_tensor_arg(),
+        TileTensorLaunch::new(
+            out_handle.clone().binding().into_tensor_arg(),
+            f32_ty,
+            1,
+            TileSpec::direct(&[B, F, FI]),
+        ),
+        0,
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        launcher.partitioning().level(1),
+        BLOCK,
+        Handing::Nothing,
+        f32_ty,
+    );
+
+    let got = HostData::from_tensor_handle(&client, out_handle, HostDataType::F32);
+    for (b, row) in PAGES.iter().enumerate() {
+        for f in 0..width {
+            let want: f32 = (0..lens[b] as usize)
+                .map(|s| value(row[s / PAGE_LEN] as usize, s % PAGE_LEN, f))
+                .sum();
+            let have = got.get_f32(&[b, f / INNER, f % INNER]);
+            assert_eq!(have, want, "sequence {b} feature {f}");
+        }
+    }
+}
+
 /// [`paged_read_sum_kernel`] walking each sequence a page at a time and the page's positions
 /// `step` at a time inside it: each page's window is held and its steps cut from it. A `from` of
 /// 0 keeps the alignment the levels prove; any other is a runtime shift that loses it.
@@ -936,6 +1038,8 @@ fn paged_dequantize_kernel(pool: &TileTensor<'_>, out: &mut TileTensor<'_>, spac
 struct PagedPools {
     packed: bool,
     scaled: bool,
+    /// The scales arrive unplaced, for the values' table to page.
+    unplaced: bool,
 }
 
 /// `value(page, row, feature)`: distinct, inside a signed byte.
@@ -1029,9 +1133,13 @@ fn run_packed_paged(pools: PagedPools) -> Option<HostData> {
                 .dimensions(&[B, S])
                 .build()
                 .unwrap()
-                .arg()
-                .indexed(page_table(table.clone(), &[B, S]), Indexing::Coordinate(B))
-                .unwrap();
+                .arg();
+            let scales = match pools.unplaced {
+                true => scales,
+                false => scales
+                    .indexed(page_table(table.clone(), &[B, S]), Indexing::Coordinate(B))
+                    .unwrap(),
+            };
             values.scales(scales)
         }
         false => values,
@@ -1097,6 +1205,7 @@ fn a_packed_pool_reads_each_sequence_through_its_table() {
     check_packed_paged(PagedPools {
         packed: true,
         scaled: false,
+        unplaced: false,
     });
 }
 
@@ -1107,5 +1216,16 @@ fn a_packed_pool_under_paged_scales_reads_each_sequence_through_its_table() {
     check_packed_paged(PagedPools {
         packed: true,
         scaled: true,
+        unplaced: false,
+    });
+}
+
+/// Scales stated unplaced are pools all the same, paged by the table that pages their values.
+#[test]
+fn a_pool_pages_the_scales_it_is_under_with_it() {
+    check_packed_paged(PagedPools {
+        packed: true,
+        scaled: true,
+        unplaced: true,
     });
 }

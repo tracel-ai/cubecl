@@ -4,8 +4,10 @@ use crate::compute::events::{EventProfiler, driver_error, poisons_device};
 use crate::compute::modules::{CudaCompiledKernel, CudaModules};
 use crate::compute::storage::gpu::GpuResource;
 use crate::compute::stream::Stream;
-use cubecl_core::{ir::DeviceProperties, prelude::*};
-use cubecl_cpp::cuda::arch::CudaArchitecture;
+use cubecl_core::{
+    ir::{DeviceProperties, nvidia::SmArch},
+    prelude::*,
+};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::command::CONNECT_ELEMENT_SIZE;
 use cubecl_server::compiler::{ArtifactId, KernelLoader};
@@ -52,7 +54,7 @@ impl CudaContext {
         compilation_options: CudaCompilationOptions,
         properties: DeviceProperties,
         retained: Arc<RetainedContext>,
-        arch: CudaArchitecture,
+        arch: SmArch,
         backend: CudaBackend,
         comm_stream: CUstream,
         transfer_stream: CUstream,
@@ -92,10 +94,23 @@ impl CudaContext {
         self.retained.clone()
     }
 
-    /// Switches the current CUDA context to this context.
+    /// Makes this context the calling thread's current CUDA context.
+    ///
+    /// The server calls it before every command, so a thread already on it
+    /// skips the switch. The driver is asked rather than a flag kept here:
+    /// code outside the runtime can change the thread's context between two
+    /// commands.
     pub fn unsafe_set_current(&self) -> Result<(), DriverError> {
+        if cudarc::driver::result::ctx::get_current()? == Some(self.retained.context()) {
+            return Ok(());
+        }
         // SAFETY: `self.retained` keeps the context alive for as long as `self` is.
         unsafe { cudarc::driver::result::ctx::set_current(self.retained.context()) }
+    }
+
+    /// The loader every kernel of the device loads through.
+    pub fn kernels_mut(&mut self) -> &mut KernelLoader<CudaModules> {
+        &mut self.kernels
     }
 
     /// Loads `kernel`, whose id is `id`, on the device, compiling it first
@@ -112,12 +127,6 @@ impl CudaContext {
     /// Compiles every queued kernel now, rather than inside the next launch.
     pub fn compile_queued(&mut self, logger: &ServerLogger) {
         self.kernels.compile_queued(logger);
-    }
-
-    /// Queues `kernel` to be compiled with others, by the next kernel
-    /// loaded for a launch.
-    pub fn queue_kernel(&mut self, kernel: Box<dyn CubeKernel>) {
-        self.kernels.enqueue(kernel, ());
     }
 
     pub fn execute_task(

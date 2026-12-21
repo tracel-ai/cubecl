@@ -491,6 +491,7 @@ impl PhysicalAxisMap {
     /// One `digit` of `dimension`'s coordinate at coefficient `1`: a buffer axis storing a piece
     /// of the coordinate, read as the digit it is
     /// ([`Projection::pieces_as_digits`](crate::Projection::pieces_as_digits)).
+    #[cfg(test)]
     pub(crate) fn digit_of(dimension: Dimension, digit: Digit) -> Self {
         PhysicalAxisMap {
             terms: SmallVec::from_slice(&[DimensionTerm {

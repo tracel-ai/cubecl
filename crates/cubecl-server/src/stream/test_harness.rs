@@ -198,10 +198,7 @@ mod storage_harness {
             };
             Self {
                 device: Device {
-                    tainter: PoolTainter::new(
-                        StreamPool::new(factory, MAX_STREAM_COUNT, 0),
-                        logger,
-                    ),
+                    tainter: PoolTainter::new(StreamPool::new(factory, MAX_STREAM_COUNT), logger),
                     capture: StreamCapture::new(&DeviceCaptures::default()),
                 },
                 buffers: Vec::new(),

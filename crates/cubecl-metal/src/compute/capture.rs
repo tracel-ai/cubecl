@@ -21,12 +21,17 @@ use objc2_metal::{
     MTLIndirectComputeCommand, MTLResource, MTLResourceOptions, MTLResourceUsage, MTLSize,
 };
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::ptr::NonNull;
 
 /// Where each recorded dispatch's metadata starts in the graph's metadata
 /// buffer. Metal binds a buffer at an offset aligned this far whatever the
 /// address space the kernel reads it from.
 const INFO_ALIGNMENT: usize = 256;
+
+/// Indirect dispatch arguments (`MTLDispatchThreadgroupsIndirectArguments`) for
+/// a zero-threadgroup dispatch used to prime the compute encoder.
+const ZERO_GRID_ARGUMENTS: [u32; 3] = [0; 3];
 
 /// A dispatch a capture window recorded instead of encoding.
 pub struct RecordedDispatch {
@@ -65,6 +70,60 @@ impl RecordedDispatch {
     fn info_span(&self) -> usize {
         size_of_val(self.bindings.info.as_slice()).next_multiple_of(INFO_ALIGNMENT)
     }
+
+    /// Identity of the `(pipeline, threads_per_threadgroup)` configuration
+    /// that must be primed on the compute encoder before replay.
+    fn primer_key(
+        &self,
+    ) -> (
+        *const ProtocolObject<dyn MTLComputePipelineState>,
+        usize,
+        usize,
+        usize,
+    ) {
+        (
+            Retained::as_ptr(&self.pipeline),
+            self.threads_per_threadgroup.width,
+            self.threads_per_threadgroup.height,
+            self.threads_per_threadgroup.depth,
+        )
+    }
+}
+
+/// A zero-grid indirect dispatch that primes the compute encoder for one
+/// `(pipeline, threads_per_threadgroup)` pair before the indirect command
+/// buffer runs.
+struct PrimingDispatch {
+    pub pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pub threads_per_threadgroup: MTLSize,
+    /// Representative buffer bindings `(buffer, byte_offset)` indexed by
+    /// kernel buffer slot (position usage), bound on the zero-grid dispatch so
+    /// Metal API validation sees every slot populated.
+    pub buffers: Vec<(Retained<ProtocolObject<dyn MTLBuffer>>, usize)>,
+}
+
+impl PrimingDispatch {
+    /// Build a priming dispatch from `dispatch` and its optional metadata
+    /// buffer binding.
+    fn from_dispatch(
+        dispatch: &RecordedDispatch,
+        info: Option<(&Retained<ProtocolObject<dyn MTLBuffer>>, usize)>,
+    ) -> Self {
+        let mut buffers: Vec<_> = dispatch
+            .bindings
+            .buffers
+            .iter()
+            .map(|resource| (resource.retained(), resource.offset()))
+            .collect();
+        if let Some((buffer, offset)) = info {
+            buffers.push((buffer.clone(), offset));
+        }
+        Self {
+            pipeline: dispatch.pipeline.clone(),
+            threads_per_threadgroup: dispatch.threads_per_threadgroup,
+            buffers,
+        }
+    }
 }
 
 /// An instantiated graph: its commands, or `None` for a window that recorded
@@ -100,8 +159,13 @@ struct Commands {
     /// that executes an indirect command buffer sees none of the buffers in
     /// it. Built once; `_resident` keeps every pointer valid.
     declared: Vec<NonNull<ProtocolObject<dyn MTLResource>>>,
-    /// The pipelines the commands run, alive for as long as they can run.
-    _pipelines: Vec<Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
+    /// One zero-grid priming dispatch per unique
+    /// `(pipeline, threads_per_threadgroup)` in the graph (arrival usage);
+    /// also keeps every pipeline alive for as long as the commands can run.
+    primers: Vec<PrimingDispatch>,
+    /// Shared buffer holding [`ZERO_GRID_ARGUMENTS`] for zero-grid indirect
+    /// priming dispatches.
+    zero_grid: Retained<ProtocolObject<dyn MTLBuffer>>,
 }
 
 impl Commands {
@@ -120,8 +184,16 @@ impl Commands {
         device: &ProtocolObject<dyn MTLDevice>,
         recording: Vec<RecordedDispatch>,
     ) -> Result<Self, ServerError> {
+        objc2::rc::autoreleasepool(|_| Self::encode_inner(device, recording))
+    }
+
+    fn encode_inner(
+        device: &ProtocolObject<dyn MTLDevice>,
+        recording: Vec<RecordedDispatch>,
+    ) -> Result<Self, ServerError> {
         let dispatches = recording.len();
         let info = Self::info_buffer(device, &recording)?;
+        let zero_grid = Self::zero_grid_buffer(device)?;
         let descriptor = MTLIndirectCommandBufferDescriptor::new();
         descriptor.setCommandTypes(MTLIndirectCommandType::ConcurrentDispatch);
         descriptor.setInheritPipelineState(false);
@@ -154,6 +226,8 @@ impl Commands {
 
         let mut bytes = 0;
         let mut resident = Vec::new();
+        let mut seen_primers = HashSet::new();
+        let mut primers = Vec::new();
         let mut info_offset = 0;
         for (index, dispatch) in recording.iter().enumerate() {
             // SAFETY: `index` is below the command count the buffer was made
@@ -173,25 +247,33 @@ impl Commands {
                 bytes += resource.size();
                 resident.push(resource.retained());
             }
-            if let Some(info) = &info
-                && !dispatch.bindings.info.is_empty()
-            {
+            let info_binding = info
+                .as_ref()
+                .filter(|_| !dispatch.bindings.info.is_empty())
+                .map(|buffer| {
+                    let offset = info_offset;
+                    info_offset += dispatch.info_span();
+                    (buffer, offset)
+                });
+            if let Some((buffer, offset)) = info_binding {
                 // SAFETY: the offset is where `info_buffer` wrote this
                 // dispatch's metadata, and `resident` retains the buffer.
                 unsafe {
                     command.setKernelBuffer_offset_atIndex(
-                        info,
-                        info_offset,
+                        buffer,
+                        offset,
                         dispatch.bindings.buffers.len(),
                     )
                 };
-                info_offset += dispatch.info_span();
             }
             command.concurrentDispatchThreadgroups_threadsPerThreadgroup(
                 dispatch.threadgroups,
                 dispatch.threads_per_threadgroup,
             );
             command.setBarrier();
+            if seen_primers.insert(dispatch.primer_key()) {
+                primers.push(PrimingDispatch::from_dispatch(dispatch, info_binding));
+            }
         }
 
         resident.extend(info);
@@ -201,12 +283,6 @@ impl Commands {
             .iter()
             .map(|buffer| NonNull::from(ProtocolObject::<dyn MTLResource>::from_ref(&**buffer)))
             .collect();
-        let mut pipelines: Vec<_> = recording
-            .into_iter()
-            .map(|dispatch| dispatch.pipeline)
-            .collect();
-        pipelines.sort_unstable_by_key(Retained::as_ptr);
-        pipelines.dedup_by_key(|pipeline| Retained::as_ptr(pipeline));
         Ok(Self {
             encoded,
             replayed,
@@ -215,7 +291,68 @@ impl Commands {
             bytes,
             _resident: resident,
             declared,
-            _pipelines: pipelines,
+            primers,
+            zero_grid,
+        })
+    }
+
+    /// Prime `encoder` with one zero-grid indirect dispatch per unique
+    /// `(pipeline, threads_per_threadgroup)` before executing the indirect
+    /// command buffer.
+    ///
+    /// Because the indirect command buffer sets `inheritPipelineState = false`,
+    /// the compute command encoder never observes the pipelines or threadgroup
+    /// dimensions encoded inside it. On Apple Silicon, high-register-pressure
+    /// kernels dispatched at large threadgroup sizes inside an indirect command
+    /// buffer can fault with `kIOGPUCommandBufferCallbackErrorHang` unless the
+    /// encoder has first seen each `(pipeline, threads_per_threadgroup)` pair
+    /// on the current command buffer. An indirect dispatch over
+    /// [`ZERO_GRID_ARGUMENTS`] runs zero threadgroups while still passing Metal
+    /// API validation.
+    fn prime(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        for primer in &self.primers {
+            encoder.setComputePipelineState(&primer.pipeline);
+            for (slot, (buffer, offset)) in primer.buffers.iter().enumerate() {
+                // SAFETY: `buffer` is retained by `primer` and `offset` is the
+                // same valid slice offset encoded into the indirect command
+                // buffer.
+                unsafe {
+                    encoder.setBuffer_offset_atIndex(Some(buffer), *offset, slot);
+                }
+            }
+            // SAFETY: `zero_grid` holds `ZERO_GRID_ARGUMENTS` (`[0, 0, 0]`),
+            // and every buffer slot required by `primer.pipeline` is bound
+            // above.
+            unsafe {
+                encoder.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                    &self.zero_grid,
+                    0,
+                    primer.threads_per_threadgroup,
+                );
+            }
+        }
+    }
+
+    /// A buffer holding [`ZERO_GRID_ARGUMENTS`] for zero-grid indirect priming
+    /// dispatches.
+    fn zero_grid_buffer(
+        device: &ProtocolObject<dyn MTLDevice>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, ServerError> {
+        let bytes: &[u8] = bytemuck::cast_slice(&ZERO_GRID_ARGUMENTS);
+        // SAFETY: the pointer and length are a live slice, which the device
+        // copies into the new buffer.
+        unsafe {
+            device.newBufferWithBytes_length_options(
+                NonNull::from(bytes).cast(),
+                bytes.len(),
+                MTLResourceOptions::StorageModeShared,
+            )
+        }
+        .ok_or_else(|| {
+            ServerError::graph_state(format!(
+                "Metal refused a {} B buffer for indirect command buffer priming",
+                bytes.len()
+            ))
         })
     }
 
@@ -305,6 +442,7 @@ impl GraphDriver for Metal {
                 )
         };
         let encoder = batch.compute();
+        commands.prime(encoder);
         // SAFETY: every pointer is a buffer the commands retain, and the count
         // is the list's length.
         unsafe {

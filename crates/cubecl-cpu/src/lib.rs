@@ -8,11 +8,10 @@ mod tests {
     pub use half::bf16;
     pub use half::f16;
 
+    use cubecl_common::stream::StreamId;
     use cubecl_core as cubecl;
     use cubecl_core::prelude::*;
-    use cubecl_environment::config::RuntimeConfig;
-    use cubecl_environment::stream::StreamId;
-    use cubecl_server::config::CubeClRuntimeConfig;
+    use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig};
 
     cubecl_core::testgen_all!(f32: [f16, bf16, f32, f64], i32: [i8, i16, i32, i64], u32: [u8, u16, u32, u64]);
     cubecl_core::testgen_stream_untyped!();
@@ -69,7 +68,7 @@ mod tests {
         let written = [1, 2, 3];
         let handle = client.create_from_slice(&[FILL; BINDING_BYTES]);
         client.write(&handle, Bytes::from_bytes_vec(written.to_vec()));
-        cubecl_environment::future::block_on(client.sync()).unwrap();
+        cubecl_common::future::block_on(client.sync()).unwrap();
 
         let mut expected = [FILL; BINDING_BYTES];
         expected[..written.len()].copy_from_slice(&written);
@@ -108,7 +107,7 @@ mod tests {
         );
         assert!(bytes.may_alias_mutable_storage());
         client.write(&handle, Bytes::from_bytes_vec(vec![5, 6, 7, 8]));
-        cubecl_environment::future::block_on(client.sync()).unwrap();
+        cubecl_common::future::block_on(client.sync()).unwrap();
         assert_eq!(&*bytes, &[5, 6, 7, 8], "eager reads remain live aliases");
 
         let mut shared = bytes.into_shared();
@@ -134,6 +133,8 @@ mod tests {
         sin: &mut [Vector<f32, N>],
         cos: &mut [Vector<f32, N>],
         tanh: &mut [Vector<f32, N>],
+        exp2: &mut [Vector<f32, N>],
+        atan: &mut [Vector<f32, N>],
     ) {
         if ABSOLUTE_POS < input.len() {
             let x = input[ABSOLUTE_POS];
@@ -142,13 +143,15 @@ mod tests {
             sin[ABSOLUTE_POS] = x.sin();
             cos[ABSOLUTE_POS] = x.cos();
             tanh[ABSOLUTE_POS] = x.tanh();
+            exp2[ABSOLUTE_POS] = x.exp2();
+            atan[ABSOLUTE_POS] = x.atan();
         }
     }
 
-    /// `[exp, ln, sin, cos, tanh]` of `input`, at `width` lanes to a vector.
+    /// `[exp, ln, sin, cos, tanh, exp2, atan]` of `input`, at `width` lanes to a vector.
     ///
     /// A width above one is what selects the polyfill over the target's own intrinsic.
-    fn transcendentals_of(input: &[f32], width: usize) -> [Vec<f32>; 5] {
+    fn transcendentals_of(input: &[f32], width: usize) -> [Vec<f32>; 7] {
         assert_eq!(
             input.len() % width,
             0,
@@ -160,7 +163,7 @@ mod tests {
         let client = TestRuntime::client(&Default::default());
         let n = input.len();
         let handle = client.create_from_slice(f32::as_bytes(input));
-        let out: Vec<_> = (0..5)
+        let out: Vec<_> = (0..7)
             .map(|_| client.empty(core::mem::size_of_val(input)))
             .collect();
 
@@ -176,6 +179,8 @@ mod tests {
                 BufferArg::from_raw_parts(out[2].clone(), n),
                 BufferArg::from_raw_parts(out[3].clone(), n),
                 BufferArg::from_raw_parts(out[4].clone(), n),
+                BufferArg::from_raw_parts(out[5].clone(), n),
+                BufferArg::from_raw_parts(out[6].clone(), n),
             )
         }
 
@@ -188,7 +193,82 @@ mod tests {
             read(&out[2]),
             read(&out[3]),
             read(&out[4]),
+            read(&out[5]),
+            read(&out[6]),
         ]
+    }
+
+    #[cube(launch_unchecked)]
+    fn binary_transcendentals<N: Size>(
+        lhs: &[Vector<f32, N>],
+        rhs: &[Vector<f32, N>],
+        atan2: &mut [Vector<f32, N>],
+        powf: &mut [Vector<f32, N>],
+    ) {
+        if ABSOLUTE_POS < lhs.len() {
+            let a = lhs[ABSOLUTE_POS];
+            let b = rhs[ABSOLUTE_POS];
+            atan2[ABSOLUTE_POS] = a.atan2(b);
+            powf[ABSOLUTE_POS] = a.powf(b);
+        }
+    }
+
+    /// `[atan2, powf]` of every pair of `lhs` and `rhs`, at `width` lanes to a vector.
+    fn binary_transcendentals_of(lhs: &[f32], rhs: &[f32], width: usize) -> [Vec<f32>; 2] {
+        assert_eq!(lhs.len(), rhs.len());
+        let n = lhs.len();
+        assert_eq!(
+            n % width,
+            0,
+            "a {width}-wide launch would leave a tail unwritten"
+        );
+
+        let client = TestRuntime::client(&Default::default());
+        let lhs_handle = client.create_from_slice(f32::as_bytes(lhs));
+        let rhs_handle = client.create_from_slice(f32::as_bytes(rhs));
+        let out: Vec<_> = (0..2)
+            .map(|_| client.empty(core::mem::size_of_val(lhs)))
+            .collect();
+
+        unsafe {
+            binary_transcendentals::launch_unchecked(
+                &client,
+                CubeCount::new_single(),
+                CubeDim::new_1d((n / width) as u32),
+                width,
+                BufferArg::from_raw_parts(lhs_handle, n),
+                BufferArg::from_raw_parts(rhs_handle, n),
+                BufferArg::from_raw_parts(out[0].clone(), n),
+                BufferArg::from_raw_parts(out[1].clone(), n),
+            )
+        }
+
+        let read = |handle: &cubecl_server::server::Handle| {
+            f32::from_bytes(&client.read_one_unchecked(handle.clone())).to_vec()
+        };
+        [read(&out[0]), read(&out[1])]
+    }
+
+    /// The binary transcendentals of every pair of edge values, against the library.
+    #[test]
+    fn binary_transcendentals_match_the_library_at_the_edges() {
+        let values = [0.0, -0.0, 1.0, -1.0, 2.0, -3.0, f32::INFINITY, f32::NAN];
+        let mut lhs = Vec::new();
+        let mut rhs = Vec::new();
+        for &a in &values {
+            for &b in &values {
+                lhs.push(a);
+                rhs.push(b);
+            }
+        }
+
+        for width in [1, 2, 4, 8] {
+            let [atan2, powf] = binary_transcendentals_of(&lhs, &rhs, width);
+            for (i, (&a, &b)) in lhs.iter().zip(&rhs).enumerate() {
+                assert_matches_library("atan2", a, atan2[i], a.atan2(b));
+                assert_matches_library("powf", a, powf[i], a.powf(b));
+            }
+        }
     }
 
     /// A NaN must arrive as a NaN, an infinity and a zero with their sign. A tolerance sees
@@ -259,14 +339,16 @@ mod tests {
         ];
 
         for width in [1, 2, 4, 8] {
-            let [exp, ln, _, _, tanh] = transcendentals_of(&magnitudes, width);
+            let [exp, ln, _, _, tanh, exp2, atan] = transcendentals_of(&magnitudes, width);
             for (i, &x) in magnitudes.iter().enumerate() {
                 assert_matches_library("exp", x, exp[i], x.exp());
                 assert_matches_library("ln", x, ln[i], x.ln());
                 assert_matches_library("tanh", x, tanh[i], x.tanh());
+                assert_matches_library("exp2", x, exp2[i], x.exp2());
+                assert_matches_library("atan", x, atan[i], x.atan());
             }
 
-            let [_, _, sin, cos, _] = transcendentals_of(&finite_angles, width);
+            let [_, _, sin, cos, _, _, _] = transcendentals_of(&finite_angles, width);
             for (i, &x) in finite_angles.iter().enumerate() {
                 assert_matches_library("sin", x, sin[i], x.sin());
                 assert_matches_library("cos", x, cos[i], x.cos());
@@ -283,7 +365,7 @@ mod tests {
         let beyond = [2.0 * REDUCTION_LIMIT, -2.0 * REDUCTION_LIMIT, 1e7, 1e30];
 
         for width in [2, 4] {
-            let [_, _, sin, cos, _] = transcendentals_of(&beyond, width);
+            let [_, _, sin, cos, _, _, _] = transcendentals_of(&beyond, width);
             for (i, &x) in beyond.iter().enumerate() {
                 assert!(
                     sin[i].is_nan(),
@@ -298,7 +380,7 @@ mod tests {
             }
         }
 
-        let [_, _, sin, cos, _] = transcendentals_of(&beyond, 1);
+        let [_, _, sin, cos, _, _, _] = transcendentals_of(&beyond, 1);
         for (i, &x) in beyond.iter().enumerate() {
             assert!(sin[i].is_finite(), "scalar sin({x:e}) gave {:e}", sin[i]);
             assert!(cos[i].is_finite(), "scalar cos({x:e}) gave {:e}", cos[i]);

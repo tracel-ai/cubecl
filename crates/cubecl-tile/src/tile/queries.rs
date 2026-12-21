@@ -467,6 +467,22 @@ pub fn is_shared(this: &Tile) -> comptime_type!(bool) {
 }
 
 #[cube]
+pub fn overhangs(this: &Tile) -> comptime_type!(bool) {
+    match &this.kind() {
+        TileKind::Memory(mem) => comptime!(
+            mem.access().overhang.masks()
+                || mem.window().signed
+                || mem.window().boundaries.contains(&Some(Boundary::Clamp))
+        ),
+        TileKind::Procedural(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Lines(_) => comptime!(false),
+    }
+}
+
+#[cube]
 pub fn rows_step_by_stride(this: &Tile) -> comptime_type!(bool) {
     match &this.kind() {
         TileKind::Memory(m) => m.rows_step_by_stride(&this.placement().space),

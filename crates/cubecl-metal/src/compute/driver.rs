@@ -9,7 +9,9 @@
 use crate::compute::capture::RecordedDispatch;
 use crate::compute::context::MetalContext;
 use crate::compute::pipelines::MetalCompiledKernel;
-use crate::compute::stream::{MetalEvent, MetalEventStreamSyncer, MetalStream, QueueRef};
+use crate::compute::stream::{
+    MetalEvent, MetalEventStreamSyncer, MetalQueue, MetalStream, QueueRef,
+};
 use crate::memory::{MetalResource, MetalStorage};
 use cubecl_common::bytes::Bytes;
 use cubecl_server::command::{CopyLayout, DeviceStream, Driver};
@@ -23,6 +25,68 @@ use cubecl_server::storage::{
 };
 use cubecl_server::stream::StreamCapture;
 use objc2_metal::MTLBlitCommandEncoder;
+
+/// Largest contiguous host-to-device write or device-to-host read staged through a temporary
+/// Metal buffer + blit pass while the stream has in-flight GPU work. Small metadata, table,
+/// token, and sampling transfers stay 100% asynchronous instead of draining the queue; larger
+/// tensor transfers drain once and copy directly in unified memory to avoid duplicating
+/// multi-megabyte buffers.
+const ASYNC_TRANSFER_STAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+fn server_error_to_io(err: cubecl_core::server::ServerError) -> IoError {
+    IoError::Unknown {
+        description: err.to_string(),
+        backtrace: cubecl_common::backtrace::BackTrace::capture(),
+    }
+}
+
+fn can_stage_async_transfer(layout: &CopyLayout<'_>, resource: &MetalResource, len: usize) -> bool {
+    layout.pitch.is_none()
+        && len <= ASYNC_TRANSFER_STAGE_MAX_BYTES
+        && resource.offset().is_multiple_of(4)
+        && len.is_multiple_of(4)
+}
+
+fn stage_or_drain_busy_queue(
+    stream: &MetalStream,
+    mut queue: std::cell::RefMut<'_, MetalQueue>,
+    operation: &str,
+    can_stage: bool,
+    stage: impl FnOnce(&mut MetalQueue) -> Result<(), IoError>,
+) -> Result<bool, IoError> {
+    queue.check_fault().map_err(server_error_to_io)?;
+    if can_stage {
+        stage(&mut queue).map(|()| true)
+    } else {
+        drop(queue);
+        stream.host_access(operation).map(|()| false)
+    }
+}
+
+/// Stages an asynchronous transfer while `stream` has in-flight work, or ensures `stream` is
+/// idle and fault-free so the caller can copy directly in unified memory.
+///
+/// Returns `Ok(true)` when `stage` handled the transfer asynchronously, or `Ok(false)` when the
+/// caller should perform the direct host copy.
+fn stage_or_drain_for_host_copy(
+    stream: &MetalStream,
+    operation: &str,
+    layout: &CopyLayout<'_>,
+    resource: &MetalResource,
+    len: usize,
+    stage: impl FnOnce(&mut MetalQueue) -> Result<(), IoError>,
+) -> Result<bool, IoError> {
+    let mut queue = stream.queue();
+    if queue.is_idle() {
+        queue
+            .check_fault()
+            .map_err(server_error_to_io)
+            .map(|()| false)
+    } else {
+        let can_stage = can_stage_async_transfer(layout, resource, len);
+        stage_or_drain_busy_queue(stream, queue, operation, can_stage, stage)
+    }
+}
 
 impl DeviceStream for MetalStream {
     type Fence = MetalEvent;
@@ -82,7 +146,7 @@ pub struct MetalBindings {
 }
 
 /// Metal, as the shared command sees it.
-pub(crate) struct Metal;
+pub struct Metal;
 
 impl Driver for Metal {
     type Backend = MetalEventStreamSyncer;
@@ -113,13 +177,22 @@ impl Driver for Metal {
         bytes: &mut Bytes,
         stream: &MetalStream,
     ) -> Result<(), IoError> {
-        stream.host_access("read")?;
+        stream
+            .reject_while_recording("read")
+            .map_err(server_error_to_io)?;
         let source = resource.host_ptr(layout, bytes.len())?;
         let target = bytes.as_mut_ptr();
+        if stage_or_drain_for_host_copy(stream, "read", layout, resource, bytes.len(), |queue| {
+            // SAFETY: `resource.host_ptr` validated that `bytes.len()` bytes lie inside
+            // `resource`, and the caller awaits the fence returned by `read_async` before
+            // reading or dropping `bytes`.
+            unsafe { queue.copy_buffer_to_host(resource, target, bytes.len()) }
+        })? {
+            return Ok(());
+        }
         match layout.pitch {
-            // SAFETY: the stream has drained, so nothing writes the source,
-            // `host_ptr` checked the source holds the copy, and the
-            // destination was sized for it.
+            // SAFETY: the stream is idle (or has drained above), so nothing writes the source,
+            // `host_ptr` checked the source holds the copy, and the destination was sized for it.
             None => unsafe { std::ptr::copy_nonoverlapping(source, target, bytes.len()) },
             Some(pitch) => {
                 for row in 0..pitch.height {
@@ -144,10 +217,17 @@ impl Driver for Metal {
         data: &[u8],
         stream: &MetalStream,
     ) -> Result<(), IoError> {
-        stream.host_access("write")?;
+        stream
+            .reject_while_recording("write")
+            .map_err(server_error_to_io)?;
         let target = resource.host_ptr(layout, data.len())?;
+        if stage_or_drain_for_host_copy(stream, "write", layout, resource, data.len(), |queue| {
+            queue.copy_bytes_to_buffer(data, resource)
+        })? {
+            return Ok(());
+        }
         match layout.pitch {
-            // SAFETY: the stream has drained, so nothing reads or writes the
+            // SAFETY: the stream is idle (or has drained above), so nothing reads or writes the
             // target, and `host_ptr` checked it holds the copy.
             None => unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), target, data.len()) },
             Some(pitch) => {

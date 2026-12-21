@@ -109,12 +109,15 @@ fn test_cold_vs_warm_launch() {
     store.scan(|k, v| entries.push((k, v)));
     assert_eq!(entries.len(), 1);
     let (_, entry) = entries.pop().unwrap();
-    let warm_engine = PlironEngine::from_object(
-        &entry.object,
-        &entry.entrypoint_name,
-        cubecl_llvm::KernelRequirements::default(),
-        vec![],
-    )
+    // SAFETY: the entry holds the object the CPU runtime compiled for this kernel.
+    let warm_engine = unsafe {
+        PlironEngine::from_object(
+            &entry.object,
+            &entry.entrypoint_name,
+            cubecl_llvm::KernelRequirements::default(),
+            vec![],
+        )
+    }
     .expect("from_object loads valid engine");
     assert!(
         warm_engine.take_object_bytes().is_none(),
@@ -351,12 +354,15 @@ fn test_object_bytes_not_retained() {
 
     // 1. Simulating warm load (PlironEngine::from_object):
     // Warm-loaded engine must have 0 object bytes retained in memory.
-    let warm_engine = PlironEngine::from_object(
-        &entry.object,
-        &entry.entrypoint_name,
-        cubecl_llvm::KernelRequirements::default(),
-        vec![],
-    )
+    // SAFETY: the entry holds the object the CPU runtime compiled for this kernel.
+    let warm_engine = unsafe {
+        PlironEngine::from_object(
+            &entry.object,
+            &entry.entrypoint_name,
+            cubecl_llvm::KernelRequirements::default(),
+            vec![],
+        )
+    }
     .expect("from_object succeeds");
     assert!(
         warm_engine.take_object_bytes().is_none(),

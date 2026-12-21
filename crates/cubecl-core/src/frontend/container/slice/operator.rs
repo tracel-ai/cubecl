@@ -28,7 +28,9 @@ pub(crate) fn is_flex32_cast<C: CubePrimitive, T: CubePrimitive>(scope: &Scope) 
 
 type ArrayExpand<E> = NativeExpand<Array<E>>;
 
-impl<E: CubePrimitive, T: Deref<Target = SliceExpand<E>> + DerefMut> SliceOperatorExpand<E> for T {
+impl<E: CubePrimitive, T: Deref<Target = SliceExpand<E>> + DerefMut + PlaceExpand>
+    SliceOperatorExpand<E> for T
+{
     fn __expand_slice_method(
         &self,
         scope: &Scope,
@@ -49,10 +51,38 @@ impl<E: CubePrimitive, T: Deref<Target = SliceExpand<E>> + DerefMut> SliceOperat
     }
 }
 
-impl<E: CubePrimitive> SliceOperator<E> for Shared<[E]> {}
-impl<E: CubePrimitive> SliceOperator<E> for Tensor<E> {}
-impl<E: CubePrimitive> SliceOperator<E> for Array<E> {}
-impl<E: CubePrimitive, const N: usize> SliceOperator<E> for [E; N] {}
+impl<E: CubePrimitive> SliceOperator<E> for Shared<[E]> {
+    fn slice(&self, _: usize, _: usize) -> &[E] {
+        unexpanded!()
+    }
+    fn slice_mut(&mut self, _: usize, _: usize) -> &mut [E] {
+        unexpanded!()
+    }
+}
+impl<E: CubePrimitive> SliceOperator<E> for Tensor<E> {
+    fn slice(&self, _: usize, _: usize) -> &[E] {
+        unexpanded!()
+    }
+    fn slice_mut(&mut self, _: usize, _: usize) -> &mut [E] {
+        unexpanded!()
+    }
+}
+impl<E: CubePrimitive> SliceOperator<E> for Array<E> {
+    fn slice(&self, _: usize, _: usize) -> &[E] {
+        unexpanded!()
+    }
+    fn slice_mut(&mut self, _: usize, _: usize) -> &mut [E] {
+        unexpanded!()
+    }
+}
+impl<E: CubePrimitive, const N: usize> SliceOperator<E> for [E; N] {
+    fn slice(&self, _: usize, _: usize) -> &[E] {
+        unexpanded!()
+    }
+    fn slice_mut(&mut self, _: usize, _: usize) -> &mut [E] {
+        unexpanded!()
+    }
+}
 
 #[cube]
 impl<E: CubePrimitive> Array<E> {
@@ -85,7 +115,14 @@ impl<E: CubePrimitive> Shared<[E]> {
     }
 }
 
-impl<E: CubePrimitive> SliceOperator<E> for [E] {}
+impl<E: CubePrimitive> SliceOperator<E> for [E] {
+    fn slice(&self, _: usize, _: usize) -> &[E] {
+        unexpanded!()
+    }
+    fn slice_mut(&mut self, _: usize, _: usize) -> &mut [E] {
+        unexpanded!()
+    }
+}
 impl<E: CubePrimitive> SliceOperatorExpand<E> for SliceExpand<E> {
     fn __expand_slice_method(
         &self,
@@ -123,17 +160,13 @@ pub trait SliceOperator<E: CubePrimitive> {
     /// In `checked` mode, if the `end` index is out-of-bound, it is replaced by
     /// the length of `self`.
     #[allow(unused_variables)]
-    fn slice(&self, start: usize, end: usize) -> &[E] {
-        unexpanded!()
-    }
+    fn slice(&self, start: usize, end: usize) -> &[E];
 
     /// Return a read-write view of all elements comprise between the `start` and `end` indices.
     /// In `checked` mode, if the `end` index is out-of-bound, it is replaced by
     /// the length of `self`.
     #[allow(unused_variables)]
-    fn slice_mut(&mut self, start: usize, end: usize) -> &mut [E] {
-        unexpanded!()
-    }
+    fn slice_mut(&mut self, start: usize, end: usize) -> &mut [E];
 }
 
 // Simple heuristic

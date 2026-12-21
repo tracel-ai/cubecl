@@ -23,6 +23,7 @@ use crate::operand::packing::{Field, Packing};
 use crate::ops::matmul::instruction::code_of;
 use crate::ops::matmul::instruction::{BlockScaledOperands, MmaShape};
 use crate::space::base::Space;
+use crate::space::dimension::Dimension;
 use crate::space::matrix::MatrixDimensions;
 use crate::tile::base::Tile;
 use crate::tile::factor::Factor;
@@ -94,8 +95,13 @@ pub fn block_scaled_definition<CD: Numeric>(
 /// The leaf reads each block's scale at its first value and hands it over as `form.scales`, so
 /// the scales must cover `form.block` values of `k` or a multiple of it, each exact in that type.
 /// Scales stored as [words](Packing::Words) are handed over a word at a time, so a word must be
-/// of the instruction's scale type and hold the scales of one step of it. A per-tensor factor
+/// of the instruction's scale type and hold a whole multiple of one step's scales. A per-tensor factor
 /// above them is the product's to apply: the instruction holds one level.
+///
+/// # Assumptions
+///
+/// Word-packed scales are aligned to `step_scales` (`k / form.block_value_count`): every step's
+/// scales lie within a single `u32` word rather than straddling two words.
 #[cube]
 pub fn assert_block_scaled<T: Numeric>(
     src: &Tile,
@@ -133,16 +139,21 @@ fn refuse_unless_block_scaled<T: Numeric>(
     let offered = offers_block_scaled(form, shape);
     let as_stored = served_as_stored::<T>();
     let registers = codes_per_register(form, ident, shape);
+    let scale_field = comptime!(Field::of_float(form.scales));
+    let invalid_word_divisor = src.innermost_factor().invalid_word_divisor(
+        comptime!(contraction_dims(&src.placement().space, k).unwrap_or_default()),
+        scale_field.per_word(),
+        form.block_value_count,
+    );
     comptime!({
         let held = form.codes(ident);
         let stored = match packing {
             Packing::Packed { field } => field.code().map(|code| (code, field.per_word())),
             Packing::Plain | Packing::Words { .. } => None,
         };
-        let scale_field = Field::of_float(form.scales);
         let step_scales = k / form.block_value_count;
         // Each refusal, in the order they are checked: the first that holds is the one named.
-        let refusals: [Refusal<'_>; 10] = [
+        let refusals: [Refusal<'_>; 11] = [
             (&|| !offered, &|| {
                 format!(
                     "the device offers no block-scaled instruction of {m}x{n}x{k} over {form:?}"
@@ -196,12 +207,24 @@ fn refuse_unless_block_scaled<T: Numeric>(
                 },
             ),
             (
-                &|| word_field.is_some_and(|field| field.per_word() != step_scales),
+                &|| word_field.is_some_and(|field| !field.per_word().is_multiple_of(step_scales)),
                 &|| {
                     format!(
-                        "a word holds {} scales, and one step of the instruction reads \
-                     {step_scales}",
+                        "a word holds {} scales, which is not a whole multiple of one step's \
+                         {step_scales}",
                         scale_field.per_word()
+                    )
+                },
+            ),
+            (
+                &|| word_field.is_some() && invalid_word_divisor.is_some(),
+                &|| {
+                    let (pa, divisor) = invalid_word_divisor.unwrap();
+                    format!(
+                        "the word-packed scales' contraction axis {pa} has divisor {divisor:?}, \
+                         expected static {} or {}",
+                        scale_field.per_word(),
+                        scale_field.per_word() * form.block_value_count,
                     )
                 },
             ),
@@ -272,9 +295,9 @@ fn offers_block_scaled(
 /// through it and a stage in shared memory holds them ([`load_block_scaled_ldmatrix`]); a word at a time
 /// otherwise.
 ///
-/// Scales stored as [words](Packing::Words) of a step's scales, as a checkpoint packs them, are one
-/// load each, straight into the register; scales stored one to a value are read and narrowed one
-/// at a time.
+/// Scales stored as [words](Packing::Words) covering one or more whole steps, as a checkpoint
+/// packs them, are one load each (shifted to byte zero when a step reads fewer than a full word);
+/// scales stored one to a value are read and narrowed one at a time.
 #[cube]
 pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
     src: &Tile,
@@ -421,7 +444,7 @@ fn load_block_scales<NS: Size>(
     let factor = src.innermost_factor();
     let packed_scales = factor.holds_words();
     scales[0] = if comptime!(packed_scales) {
-        scale_word::<NS>(&factor, served, space, dimensions)
+        scale_word::<NS>(&factor, served, form, space, dimensions, k)
     } else {
         block_scales::<NS>(
             &factor,
@@ -476,17 +499,55 @@ fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
     }
 }
 
-/// The step's scales of row `served` as the operand stores them: one word, the register itself
-/// (`assert_block_scaled` holds a word to a step's scales).
+/// The trailing dimensions of `space` forming the contraction of extent `k`, including any
+/// unit-extent block dimension immediately outside the inner block dimension (e.g. `KB = 1` in
+/// MXFP8 `16×8×32`), or `None` when no trailing group has product `k`.
+fn contraction_dims(space: &Space, k: usize) -> Option<Vec<Dimension>> {
+    let rank = space.rank();
+    let mut start = rank;
+    let mut trailing = 1;
+    while start > 0 && trailing < k {
+        start -= 1;
+        trailing *= space.extent_at(start);
+    }
+    if trailing != k {
+        return None;
+    }
+    while start > 0 && space.extent_at(start - 1) == 1 {
+        start -= 1;
+    }
+    Some((start..rank).map(|p| space.dimension_at(p)).collect())
+}
+
+/// The step's scales for row `served`, read straight as stored and shifted right to byte zero when
+/// a step reads fewer scales than a word (`assert_block_scaled` holds a word to a whole multiple
+/// of a step's scales).
+///
+/// # Assumptions
+///
+/// The step's starting scale position is aligned to `step_scales` (`k / form.block_value_count`),
+/// so all `step_scales` scales of this step lie within the single `u32` word read at `served`.
 #[cube]
 fn scale_word<NS: Size>(
     factor: &Factor,
     served: u32,
+    #[comptime] form: BlockScaledOperands,
     #[comptime] space: &Space,
     #[comptime] dimensions: MatrixDimensions,
+    #[comptime] k: usize,
 ) -> Vector<BlockScale, NS> {
     let at = TileMatrix::value_coords(served, 0u32.runtime(), 0usize, space, dimensions, 1usize);
-    let word = factor.word_at(&at, space.clone());
+    let raw = factor.word_at(&at, space.clone());
+    let scale_bits = comptime!(ElemType::Float(form.scales).size_bits());
+    let per_word = comptime!(u32::BITS as usize / scale_bits);
+    let step_scales = k / form.block_value_count;
+    let word = if step_scales == per_word {
+        raw
+    } else {
+        let along = comptime!(contraction_dims(space, k).unwrap_or_default());
+        raw >> (factor.word_residue_modulo(along, per_word, form.block_value_count)
+            * comptime!(scale_bits as u32))
+    };
     Vector::<BlockScale, NS>::reinterpret(word)
 }
 

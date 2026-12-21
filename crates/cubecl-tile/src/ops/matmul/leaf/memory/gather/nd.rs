@@ -161,9 +161,9 @@ fn box_in_bounds<T: Numeric, W: Size>(
     view.is_in_bounds(near) && view.is_in_bounds(far)
 }
 
-/// The `K` walk over one batch matrix: sum `kc` rank-1 updates into `c`.
+/// The `K` walk over one batch matrix: sum `kc` rank-1 updates into `c`, whoever holds it.
 #[cube]
-fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
+pub fn walk<E: Numeric, EL: Numeric, L: Size, ER: Numeric, V: Size>(
     lhs: &Tile,
     lhs_view: &Masked<'_, Vector<EL, L>, CoordsDyn>,
     rhs_view: &Masked<'_, Vector<ER, V>, CoordsDyn>,

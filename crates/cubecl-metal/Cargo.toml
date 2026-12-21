@@ -24,7 +24,6 @@ std = [
 
 [dependencies]
 cubecl-common = { workspace = true }
-cubecl-environment = { workspace = true }
 cubecl-core = { workspace = true }
 cubecl-ir = { workspace = true }
 cubecl-monitoring = { workspace = true, features = [
@@ -45,6 +44,7 @@ serde = { workspace = true }
 # means other platforms never even download them, so workspace-wide builds and
 # clippy work everywhere (the crate itself is empty off-Apple, see lib.rs).
 [target.'cfg(target_vendor = "apple")'.dependencies]
+libc = { workspace = true }
 objc2 = "0.6"
 objc2-metal = { version = "0.3", features = ["block2", "MTLLibrary", "objc2-core-foundation"] }
 objc2-foundation = "0.3"

@@ -29,6 +29,11 @@ impl MetalContext {
         }
     }
 
+    /// The loader every pipeline of the device loads through.
+    pub fn kernels_mut(&mut self) -> &mut KernelLoader<MetalPipelines> {
+        &mut self.kernels
+    }
+
     /// The pipeline for `kernel`, whose id is `id`, compiling it first when
     /// no store holds it.
     pub fn load(
@@ -43,11 +48,5 @@ impl MetalContext {
     /// Compiles every queued kernel now, rather than inside the next launch.
     pub fn compile_queued(&mut self, logger: &ServerLogger) {
         self.kernels.compile_queued(logger);
-    }
-
-    /// Queues `kernel` to be compiled with others, by the next pipeline
-    /// loaded for a launch.
-    pub fn queue(&mut self, kernel: Box<dyn CubeKernel>) {
-        self.kernels.enqueue(kernel, ());
     }
 }

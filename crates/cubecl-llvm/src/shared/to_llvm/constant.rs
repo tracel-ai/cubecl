@@ -1,7 +1,7 @@
 use crate::prelude::*;
 use cubecl_core::ir::{
     attributes::{BoolAttr, FloatAttr},
-    types::Fp8Format,
+    types::{Fp8Format, scalar::FloatFlex32Type},
 };
 use half::{bf16, f16};
 use pliron::{
@@ -25,7 +25,7 @@ pub fn float_attr(ctx: &Context, ty: TypeHandle, value: f64) -> Option<AttrObj> 
     } else if ty.is_bfloat16(ctx) {
         let value = bf16::from_f64(value);
         FPBFloatAttr(apfloat::BFloat::from_bits(value.to_bits() as u128)).into()
-    } else if ty.is_float32(ctx) || ty.is_tfloat32(ctx) {
+    } else if ty.is_float32(ctx) || ty.is_tfloat32(ctx) || ty.deref(ctx).is::<FloatFlex32Type>() {
         FPSingleAttr::from(value as f32).into()
     } else if ty.is_float64(ctx) {
         FPDoubleAttr::from(value).into()
@@ -106,5 +106,22 @@ impl ToLLVMDialect for ConstantOp {
         rewriter.replace_operation(ctx, old_op, llvm_const);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flex32_constants_lower_to_single_precision() {
+        let mut ctx = Context::default();
+        let ty = FloatFlex32Type::get(&ctx).into();
+        let value = FloatAttr::from_f64(&ctx, ty, 1.25);
+        let lowered = convert_attr(&mut ctx, value.into());
+        assert_eq!(
+            lowered.downcast_ref::<FPSingleAttr>(),
+            Some(&FPSingleAttr::from(1.25_f32))
+        );
     }
 }

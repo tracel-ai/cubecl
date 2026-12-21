@@ -9,7 +9,9 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
+    TargetInfo,
 };
+use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
 use cudarc::driver::sys::CUfunc_st;
 use std::ffi::{CStr, CString, c_char};
@@ -18,12 +20,15 @@ use std::sync::Arc;
 /// Loads CUDA modules for one device, from the PTX store when it holds the
 /// kernel and from [`CudaArtifactCompiler`] when it does not.
 #[derive(Debug)]
-pub(crate) struct CudaModules {
+pub struct CudaModules {
     compiler: CudaArtifactCompiler,
     /// PTX kept by kernel and by C++ source, so a kernel expanding to text
     /// already compiled skips NVRTC. The LLVM backend emits PTX directly, so
     /// there is no source to keep it by.
     ptx_store: ArtifactStore<CudaArtifact>,
+    /// Target scope for cross-device in-flight compilation deduplication, including tensor-core
+    /// support and metadata parameter passing mode so incompatible targets never share artifacts.
+    scope: String,
 }
 
 /// A loaded CUDA function and what launching it needs.
@@ -42,21 +47,31 @@ pub struct CudaCompiledKernel {
 
 impl CudaModules {
     /// `backend` is which one compiles here; see [`cache_namespace`].
+    ///
+    /// # Assumptions
+    ///
+    /// `compiler`'s `options.arch` and `options.cpp` match the active device and `backend`.
     pub fn new(compiler: CudaArtifactCompiler, backend: CudaBackend) -> Self {
+        let target = compiler.target();
         let fingerprint = cache_namespace(
-            &format!("ptx_sm{}", compiler.arch().version),
+            &format!("ptx_sm{}", target.arch.version()),
             backend,
-            compiler.options().ptx_version,
+            target.options.ptx_version,
+            target.options.opt_level,
         );
+        let ptx_store = ArtifactStore::with_sources(
+            StoreNames {
+                kernels: ArtifactRoot::Cuda,
+                sources: ArtifactRoot::CudaSources,
+            },
+            fingerprint,
+        );
+        let scope =
+            compilation_scope_for(ptx_store.scope(), target.arch, target.options.info_by_value);
 
         Self {
-            ptx_store: ArtifactStore::with_sources(
-                StoreNames {
-                    kernels: ArtifactRoot::Cuda,
-                    sources: ArtifactRoot::CudaSources,
-                },
-                fingerprint,
-            ),
+            ptx_store,
+            scope,
             compiler,
         }
     }
@@ -66,12 +81,12 @@ impl CompilationTarget for CudaModules {
     type Compiler = CudaArtifactCompiler;
     type Loaded = CudaCompiledKernel;
 
-    fn compiler(&self) -> &CudaArtifactCompiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
-        self.ptx_store.persists()
+    fn info(&self) -> TargetInfo<'_, CudaArtifactCompiler> {
+        TargetInfo {
+            compiler: &self.compiler,
+            persists: self.ptx_store.persists(),
+            compilation_scope: Some(&self.scope),
+        }
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<CudaArtifact> {
@@ -126,22 +141,46 @@ impl CompilationTarget for CudaModules {
     }
 }
 
+/// Builds the cross-device compilation scope from `store_scope`, `arch`, and `info_by_value`,
+/// distinguishing GPUs that share an SM version but differ in tensor-core support (such as
+/// `sm_75` GTX vs RTX/Tesla) or metadata parameter passing layout.
+fn compilation_scope_for(
+    store_scope: &str,
+    arch: cubecl_core::ir::nvidia::SmArch,
+    info_by_value: bool,
+) -> String {
+    let tc = match arch.tensor_cores() {
+        true => "tc",
+        false => "notc",
+    };
+    let info = match info_by_value {
+        true => "ibv",
+        false => "ibuf",
+    };
+    format!("{store_scope}-{tc}-{info}")
+}
+
 /// The namespace a backend's compiled artifacts live under.
 ///
 /// Both backends emit PTX, so without the backend in the key a stale artifact from one would
 /// load and run happily under the other -- tests passing while measuring nothing. The LLVM
 /// backend's PTX version follows the driver, so it is in the key too: after a driver downgrade,
-/// PTX newer than the driver loads would otherwise be read back and refused.
+/// PTX newer than the driver loads would otherwise be read back and refused. Non-default LLVM
+/// optimization levels get their own namespace so lower-optimization binaries never serve
+/// default `O3` runs.
 fn cache_namespace(
     fingerprint: &str,
     backend: CudaBackend,
     ptx_version: Option<PtxVersion>,
+    opt_level: OptimizationLevel,
 ) -> String {
-    match (backend, ptx_version) {
-        (CudaBackend::Cpp, _) => format!("{fingerprint}-cpp"),
+    let base = match (backend, ptx_version) {
+        #[cfg(feature = "cpp")]
+        (CudaBackend::Cpp, _) => return format!("{fingerprint}-cpp"),
         (CudaBackend::Llvm, None) => format!("{fingerprint}-llvm"),
         (CudaBackend::Llvm, Some(ptx_version)) => format!("{fingerprint}-llvm-{ptx_version}"),
-    }
+    };
+    opt_level.tag_namespace(&base, '-')
 }
 
 /// Loads the module of the machine code `cubin`. A driver older than the one that assembled it
@@ -222,17 +261,20 @@ fn dump_file_name(kernel_id: &KernelId, entrypoint: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DUMP_NAME_MAX_BYTES, cache_namespace, dump_file_name};
+    use super::{DUMP_NAME_MAX_BYTES, cache_namespace, compilation_scope_for, dump_file_name};
     use crate::compiler::CudaBackend;
+    use cubecl_core::ir::nvidia::SmArch;
     use cubecl_core::prelude::KernelId;
     use cubecl_llvm::nvptx::ptx_version::PtxVersion;
+    use cubecl_server::config::compilation::OptimizationLevel;
 
     /// See [`super::cache_namespace`] for why this must hold.
+    #[cfg(feature = "cpp")]
     #[test]
     fn cache_namespace_separates_backends() {
         assert_ne!(
-            cache_namespace("ptx_sm86", CudaBackend::Cpp, None),
-            cache_namespace("ptx_sm86", CudaBackend::Llvm, None),
+            cache_namespace("ptx_sm86", CudaBackend::Cpp, None, OptimizationLevel::O3),
+            cache_namespace("ptx_sm86", CudaBackend::Llvm, None, OptimizationLevel::O3),
         );
     }
 
@@ -240,9 +282,48 @@ mod tests {
     #[test]
     fn cache_namespace_separates_the_llvm_backends_ptx_versions() {
         assert_ne!(
-            cache_namespace("ptx_sm86", CudaBackend::Llvm, PtxVersion::for_driver(12080)),
-            cache_namespace("ptx_sm86", CudaBackend::Llvm, PtxVersion::for_driver(12090)),
+            cache_namespace(
+                "ptx_sm86",
+                CudaBackend::Llvm,
+                PtxVersion::for_driver(12080),
+                OptimizationLevel::O3,
+            ),
+            cache_namespace(
+                "ptx_sm86",
+                CudaBackend::Llvm,
+                PtxVersion::for_driver(12090),
+                OptimizationLevel::O3,
+            ),
         );
+    }
+
+    #[test]
+    fn cache_namespace_separates_opt_levels() {
+        assert_eq!(
+            cache_namespace("ptx_sm86", CudaBackend::Llvm, None, OptimizationLevel::O3),
+            "ptx_sm86-llvm"
+        );
+        assert_ne!(
+            cache_namespace("ptx_sm86", CudaBackend::Llvm, None, OptimizationLevel::O3),
+            cache_namespace("ptx_sm86", CudaBackend::Llvm, None, OptimizationLevel::O1),
+        );
+    }
+
+    #[cfg(feature = "cpp")]
+    #[test]
+    fn cpp_cache_namespace_ignores_opt_level() {
+        let base = cache_namespace("ptx_sm86", CudaBackend::Cpp, None, OptimizationLevel::O3);
+        for level in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+        ] {
+            assert_eq!(
+                cache_namespace("ptx_sm86", CudaBackend::Cpp, None, level),
+                base,
+                "{level}"
+            );
+        }
     }
 
     /// Comptime variants of one kernel share the id's runtime argument names; their dumps must
@@ -294,6 +375,22 @@ mod tests {
         assert_eq!(
             dump_file_name(&id, "../dir/kernel.ptx"),
             id.entrypoint_name("___dir_kernel_ptx"),
+        );
+    }
+
+    #[test]
+    fn compilation_scope_separates_tensor_core_support() {
+        assert_ne!(
+            compilation_scope_for("cuda/ptx_sm75-llvm", SmArch::new(75, true), true),
+            compilation_scope_for("cuda/ptx_sm75-llvm", SmArch::new(75, false), true),
+        );
+    }
+
+    #[test]
+    fn compilation_scope_separates_info_by_value() {
+        assert_ne!(
+            compilation_scope_for("cuda/ptx_sm86-llvm", SmArch::new(86, true), true),
+            compilation_scope_for("cuda/ptx_sm86-llvm", SmArch::new(86, true), false),
         );
     }
 }

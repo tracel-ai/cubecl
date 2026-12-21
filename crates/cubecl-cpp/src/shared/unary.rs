@@ -21,13 +21,14 @@ use cubecl_core::{
 };
 use num_traits::{One, Zero};
 
+#[cfg(feature = "cuda")]
+use crate::cuda::packed_ops::PackableOp;
 use crate::{
-    cuda::packed_ops::{PackableOp, packable},
     shared::{
         CppValue, OpToCPP,
         convert::{no_half, no_msl_bfloat, promotes_int},
         lowering::LowerOp,
-        shared_op, shared_op_with_out,
+        packable, shared_op, shared_op_with_out,
         ty::{TypeExtCPP, TypedExtCPP},
         unroll::unrolling,
     },
@@ -244,15 +245,13 @@ shared_op_with_out!(CastOp, |op, ctx| {
 });
 unrolling!(CastOp);
 
-// In and out packability might differ for cast. Also need to exempt bf16<->f16 because CUDA for some
-// reason omits this cast in packed form, even though it allows packed casts to and from minifloats.
+// In and out packability might differ for cast. On CUDA, even-width `f16 <-> bf16` casts pack to
+// `__half2 <-> __nv_bfloat162` and lower through `float2` pair conversions.
+#[cfg(feature = "cuda")]
 #[op_interface_impl]
 impl PackableOp for CastOp {
     fn should_pack(&self, ctx: &Context) -> bool {
-        let is_bf16_to_half = is_bf16(ctx, self.input(ctx)) && is_f16(ctx, self.get_result(ctx));
-        let is_half_to_bf16 = is_f16(ctx, self.input(ctx)) && is_bf16(ctx, self.get_result(ctx));
-        let can_pack_both = self.input(ctx).can_pack(ctx) && self.get_result(ctx).can_pack(ctx);
-        !is_bf16_to_half && !is_half_to_bf16 && can_pack_both
+        self.input(ctx).can_pack(ctx) && self.get_result(ctx).can_pack(ctx)
     }
 }
 
@@ -356,15 +355,20 @@ lower_unop!(ErfOp, erf, |_, ctx| ctx.target() == Target::Metal);
 // call there would go through `double`.
 lower_unop!(CbrtOp, cbrt, |_, ctx| ctx.target() == Target::Metal);
 lower_unop!(RcbrtOp, inverse_cbrt, |_, ctx| ctx.target() != Target::Cuda);
-/// CUDA has no conversion between `f16` and `bf16` and HIP's is ambiguous: both directions go
-/// through the `f32` that holds either exactly.
+/// CUDA has no scalar conversion between `f16` and `bf16` and HIP's is ambiguous: scalar or odd
+/// widths go through the `f32` that holds either exactly, while even-width vectors on CUDA pack to
+/// `__half2 <-> __nv_bfloat162` through `float2` pair conversions.
 #[op_interface_impl]
 impl LowerOp<Shared> for CastOp {
     fn should_lower(&self, ctx: &Context) -> bool {
         let (input, output) = (self.input(ctx), self.get_result(ctx));
         let halves = (is_f16(ctx, input) && is_bf16(ctx, output))
             || (is_bf16(ctx, input) && is_f16(ctx, output));
-        halves && matches!(ctx.target(), Target::Cuda | Target::Hip)
+        let packed_cuda = cfg!(feature = "cuda")
+            && ctx.target() == Target::Cuda
+            && input.can_pack(ctx)
+            && output.can_pack(ctx);
+        halves && matches!(ctx.target(), Target::Cuda | Target::Hip) && !packed_cuda
     }
 
     fn lower(&self, scope: &Scope) -> Vec<Value> {
@@ -494,6 +498,28 @@ mod tests {
         assert!(
             should_lower,
             "MSL has no log1p, so Metal needs the polyfill"
+        );
+    }
+
+    #[test]
+    fn hip_still_lowers_even_f16_to_bf16_cast_through_f32() {
+        use cubecl_core::ir::{
+            dialect::general::PoisonOp,
+            types::{
+                VectorType,
+                scalar::{BFloat16Type, Float16Type},
+            },
+        };
+
+        let mut ctx = Context::new();
+        ctx.set_target(Target::Hip);
+        let f16_vec = VectorType::get(&ctx, Float16Type::get(&ctx).to_handle(), 8).to_handle();
+        let bf16_vec = VectorType::get(&ctx, BFloat16Type::get(&ctx).to_handle(), 8).to_handle();
+        let input = PoisonOp::new(&mut ctx, f16_vec).get_result(&ctx);
+        let op = CastOp::new(&mut ctx, bf16_vec, input);
+        assert!(
+            <CastOp as LowerOp<Shared>>::should_lower(&op, &ctx),
+            "HIP must keep lowering even-width f16 -> bf16 through f32"
         );
     }
 }

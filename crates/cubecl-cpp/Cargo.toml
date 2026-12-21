@@ -17,14 +17,14 @@ workspace = true
 
 
 [features]
-cuda = []
+cuda = ["cubecl-core/nvidia"]
 default = [
     "cubecl-runtime/default",
     "cubecl-common/default",
     "cubecl-core/default",
     "metal",
 ]
-hip = []
+hip = ["cubecl-core/amd"]
 metal = []
 pliron-dump = ["std"]
 std = [
@@ -38,10 +38,7 @@ std = [
 
 [dependencies]
 cubecl-common = { workspace = true }
-cubecl-core = { workspace = true, features = [
-    "amd",
-] }
-cubecl-environment = { workspace = true }
+cubecl-core = { workspace = true }
 # For shared allocation
 cubecl-opt = { workspace = true }
 cubecl-runtime = { workspace = true, features = [

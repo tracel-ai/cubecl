@@ -364,7 +364,11 @@ impl<T: CubePrimitive, const N: usize> DerefMut for NativeExpand<[T; N]> {
     }
 }
 
-impl<T: CubePrimitive> List<T> for Array<T> {}
+impl<T: CubePrimitive> List<T> for Array<T> {
+    fn len(&self) -> usize {
+        unexpanded!()
+    }
+}
 impl<T: CubePrimitive> ListExpand<T> for ArrayExpand<T> {
     fn __expand_len_method(&self, scope: &Scope) -> NativeExpand<usize> {
         Array::<T>::__expand_len(scope, self).into_expand(scope)

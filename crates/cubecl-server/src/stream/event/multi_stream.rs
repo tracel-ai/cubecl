@@ -43,14 +43,13 @@ pub struct MultiStream<B: EventStreamSyncer> {
 }
 
 impl<B: EventStreamSyncer> MultiStream<B> {
-    /// A multi-stream of `backend`'s streams, `max_stream_count` of them plus the stream that
-    /// releases memory shared between them.
+    /// A multi-stream of `max_stream_count` of `backend`'s streams.
     ///
     /// # Panics
     ///
     /// When `max_stream_count` is zero, against the Assumption that it is nonzero.
     pub fn new(logger: Arc<ServerLogger>, backend: B, max_stream_count: u8) -> Self {
-        let pool = StreamPool::new(EventStreamCreator::new(backend), max_stream_count, 1);
+        let pool = StreamPool::new(EventStreamCreator::new(backend), max_stream_count);
         Self {
             gc: GarbageCollector::new(),
             tainter: PoolTainter::new(pool, logger),
@@ -78,9 +77,8 @@ impl<B: EventStreamSyncer> MultiStream<B> {
     ///
     /// # Errors
     ///
-    /// When a stream, or the stream that releases memory shared between streams, has to be
-    /// created and cannot be, e.g. on a poisoned device; or when a wait cannot be honoured,
-    /// because the work its event marks failed.
+    /// When a stream has to be created and cannot be, e.g. on a poisoned device; or when a wait
+    /// cannot be honoured, because the work its event marks failed.
     pub fn resolve<'a>(
         &mut self,
         stream_id: StreamId,

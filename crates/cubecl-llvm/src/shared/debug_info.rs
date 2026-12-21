@@ -81,11 +81,11 @@ pub(crate) fn check_debug_info(module: &LlvmModule, kernel_name: &str, level: De
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 mod tests {
     use super::*;
     use crate::{
-        cpu::jit::engine::to_llvm_module,
+        cpu::jit::engine::PlironEngine,
         shared::{
             PlironOptions,
             base::{LoweredCpu, lower_cpu},
@@ -103,7 +103,8 @@ mod tests {
     /// The LLVM IR of `lowered`, with the debug data of `level`.
     fn ir_at(lowered: &LoweredCpu, level: DebugInfo) -> String {
         let module =
-            to_llvm_module(&lowered.ctx, lowered.module, &lowered.kernel_name, level).unwrap();
+            PlironEngine::to_llvm_module(&lowered.ctx, lowered.module, &lowered.kernel_name, level)
+                .unwrap();
         module.verify().unwrap();
         module.print()
     }
@@ -150,6 +151,9 @@ mod tests {
     /// of the op before it.
     #[test]
     fn lowering_keeps_source_locations() {
+        if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO == DebugInfo::None {
+            return;
+        }
         let lowered = lowered(&nested_calls_kernel(DebugInfo::LineTables));
         let ctx = &lowered.ctx;
         let unlocated = ops(&lowered)
@@ -223,6 +227,9 @@ mod tests {
     /// source and keeps DWARF 4.
     #[test]
     fn line_tables_embed_no_source_text() {
+        if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO == DebugInfo::None {
+            return;
+        }
         let ir = cpu_ir(&nested_calls_kernel(DebugInfo::LineTables));
         assert!(ir.contains("emissionKind: LineTablesOnly"), "{ir}");
         assert!(!ir.contains("source: \""), "{ir}");
@@ -234,10 +241,11 @@ mod tests {
     /// to, is a parent. At both levels, the compile directory is that root.
     #[test]
     fn the_compile_directory_has_the_source_files() {
-        for kernel_ir in [
-            cpu_ir(&nested_calls_with_source_kernel()),
-            cpu_ir(&nested_calls_kernel(DebugInfo::LineTables)),
-        ] {
+        let mut irs = vec![cpu_ir(&nested_calls_with_source_kernel())];
+        if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO != DebugInfo::None {
+            irs.push(cpu_ir(&nested_calls_kernel(DebugInfo::LineTables)));
+        }
+        for kernel_ir in irs {
             let (directory, _) = difile(&kernel_ir, SOURCE_PATH);
             assert!(
                 std::path::Path::new(directory).join(SOURCE_PATH).is_file(),

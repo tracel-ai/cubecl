@@ -1,11 +1,11 @@
 use crate::compute::{cpu_kernel::CpuCompiledKernel, stream::CpuStream};
 use cubecl_common::bytes::Bytes;
+use cubecl_common::stream::StreamId;
 use cubecl_core::{
     CubeDim, MemoryConfiguration,
     ir::MemoryDeviceProperties,
     server::{DeviceCaptures, MetadataBindingInfo},
 };
-use cubecl_environment::stream::StreamId;
 use cubecl_llvm::PlironEngine;
 use cubecl_server::{
     logging::ServerLogger,
