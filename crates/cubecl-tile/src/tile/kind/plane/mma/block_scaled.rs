@@ -504,10 +504,9 @@ fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
         let line = words.read(load.index(&at, &space));
         let word = window_col / comptime!(per_word as u32) % comptime!(line_words as u32);
         let stored = line.extract_dynamic(word.cast::<usize>());
+        // A widened register's four codes are the low or high 16 bits of its word.
         let register = if comptime!(form.unpacks(ident)) {
-            // The register's four codes are half of the word: its low or high 16 bits.
-            let half = window_col % comptime!(per_word as u32) / 4u32;
-            e2m1_codes_to_e4m3(stored >> (half * 16u32))
+            e2m1_codes_to_e4m3(stored >> (window_col % comptime!(per_word as u32) / 4u32 * 16u32))
         } else {
             stored
         };
