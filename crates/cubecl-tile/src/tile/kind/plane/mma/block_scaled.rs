@@ -9,6 +9,7 @@ use crate::tile::kind::memory::base::Guard;
 use crate::tile::kind::plane::mma::base::{
     engine_under_io, fragment_move_engine, memory_of_window,
 };
+use cubecl::quant::scheme::QuantValue;
 use cubecl::{
     cmma::{MatrixIdent, MatrixLayout, MmaDefinition},
     ir::{ElemType, FloatKind},
@@ -20,7 +21,7 @@ use cubecl_std::tensor::layout::CoordsDyn;
 use super::widths::*;
 use crate::operand::copy_engine::{CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource};
 use crate::operand::packing::{Field, Packing};
-use crate::ops::matmul::instruction::{BlockScaledOperands, MmaShape};
+use crate::ops::matmul::instruction::{BlockScaledOperands, MmaShape, code_of};
 use crate::space::base::Space;
 use crate::space::dimension::Dimension;
 use crate::space::matrix::MatrixDimensions;
@@ -139,7 +140,14 @@ fn refuse_unless_block_scaled<T: Numeric>(
     let as_stored = served_as_stored::<T>();
     let registers = codes_per_register(form, ident, shape);
     // Packed `e2m1` widens to one byte a code: two registers' codes to a stored word.
-    let widening = comptime!(if form.unpacks(ident) { 2 } else { 1 });
+    let widens = comptime!(form.widens(
+        ident,
+        match packing {
+            Packing::Packed { field } => field.code(),
+            Packing::Plain | Packing::Words { .. } => None,
+        }
+    ));
+    let widening = comptime!(1 + usize::from(widens));
     let scale_field = comptime!(Field::of_float(form.scales));
     let invalid_word_divisor = src.innermost_factor().invalid_word_divisor(
         comptime!(contraction_dims(&src.placement().space, k).unwrap_or_default()),
@@ -167,7 +175,14 @@ fn refuse_unless_block_scaled<T: Numeric>(
                 )
             }),
             (
-                &|| stored.map(|(code, _)| code) != form.stored_code(ident),
+                &|| {
+                    stored.map(|(code, _)| code)
+                        != if widens {
+                            Some(QuantValue::E2M1)
+                        } else {
+                            code_of(held)
+                        }
+                },
                 &|| format!("the operand is stored as {packing:?}, not packed {held:?} codes"),
             ),
             (
@@ -351,6 +366,13 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
             panic!("MmaData::load_block_scaled: a block-scaled operand is packed codes")
         }
     });
+    let widens = comptime!(form.widens(
+        ident,
+        match packing {
+            Packing::Packed { field } => field.code(),
+            Packing::Plain | Packing::Words { .. } => None,
+        }
+    ));
     let load = src.vector_tile();
     let line_words = comptime!(load.values() / per_word);
     comptime!(assert!(
@@ -377,7 +399,7 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
     );
     // `ldmatrix` hands a unit eight consecutive codes, where a widened register holds four from
     // each half of the unit's run.
-    let engine = comptime!(if form.unpacks(ident) {
+    let engine = comptime!(if widens {
         CopyEngine::Units
     } else {
         engine_under_io(chosen, io, ident)
@@ -389,6 +411,7 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
         transposed,
         line_words,
         per_word,
+        widens,
     });
     match engine {
         CopyEngine::LoadMatrix => load_block_scaled_ldmatrix(src, &words, values, &def, window),
@@ -415,6 +438,8 @@ struct CodesWindow {
     pub line_words: usize,
     /// The codes one word holds, in codes.
     pub per_word: usize,
+    /// Whether the codes widen to `e4m3` bytes as they load.
+    pub widens: bool,
 }
 
 /// The cell a block-scaled operand's words move through `ldmatrix` as: pairs of 16-bit cells.
@@ -483,6 +508,7 @@ fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
         transposed,
         line_words,
         per_word,
+        widens,
     } = window;
     let space = comptime!(src.placement().space.clone());
     let load = src.vector_tile();
@@ -505,7 +531,7 @@ fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
         let word = window_col / comptime!(per_word as u32) % comptime!(line_words as u32);
         let stored = line.extract_dynamic(word.cast::<usize>());
         // A widened register's four codes are the low or high 16 bits of its word.
-        let register = if comptime!(form.unpacks(ident)) {
+        let register = if comptime!(widens) {
             e2m1_codes_to_e4m3(stored >> (window_col % comptime!(per_word as u32) / 4u32 * 16u32))
         } else {
             stored
@@ -647,6 +673,7 @@ fn load_block_scaled_ldmatrix<C: Scalar, WP: Size, NV: Size>(
         transposed,
         line_words,
         per_word,
+        ..
     } = window;
     let space = comptime!(src.placement().space.clone());
     let load = src.vector_tile();
