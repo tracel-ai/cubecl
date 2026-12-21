@@ -10,7 +10,7 @@ use crate::compute::driver::Hip;
 use crate::compute::status::checked;
 use crate::compute::stream::Stream;
 use cubecl_hip_sys::{hipGraph_t, hipGraphExec_t};
-use cubecl_server::command::GraphDriver;
+use cubecl_server::command::{GraphDriver, GraphUpdateResult};
 use cubecl_server::server::ServerError;
 
 /// An instantiated HIP executable graph, destroyed on drop, or a no-op for an
@@ -57,14 +57,35 @@ impl GraphDriver for Hip {
         unsafe { instantiate_recording(stream.sys, doomed) }
     }
 
-    fn update(
-        exec: &Executable,
+    fn prepare_update(
         stream: &mut Stream,
         doomed: Option<ServerError>,
-    ) -> Result<Option<Executable>, ServerError> {
-        // SAFETY: a capture was begun on this stream and `exec` is a live
-        // executable graph owned by the server.
-        unsafe { update_recording(exec, stream.sys, doomed) }
+    ) -> Result<impl FnOnce(&Executable) -> GraphUpdateResult<Executable> + use<>, ServerError>
+    {
+        let sys = stream.sys;
+        let mut graph = std::ptr::null_mut();
+        // SAFETY: the window has an active native recording on this stream.
+        unsafe {
+            checked(
+                "hipStreamEndCapture",
+                cubecl_hip_sys::hipStreamEndCapture(sys, &mut graph),
+            )?;
+        }
+        let recording = Recording(graph);
+        if let Some(error) = doomed {
+            return Err(error);
+        }
+        Ok(move |existing: &Executable| {
+            // SAFETY: The server owns the stream and serializes graph operations.
+            // Existing replays may still read the old host staging and device pages.
+            unsafe {
+                checked(
+                    "hipStreamSynchronize",
+                    cubecl_hip_sys::hipStreamSynchronize(sys),
+                )?;
+                update_recording(existing, recording)
+            }
+        })
     }
 
     fn upload(exec: &Executable, stream: &mut Stream) {
@@ -146,29 +167,28 @@ unsafe fn instantiate_recording(
     }
 }
 
-/// Close the capture recording on `sys` and update `existing` in place via
-/// `hipGraphExecUpdate`, falling back to `hipGraphInstantiate` on the same
-/// captured graph when topology or parameters forbid an in-place update.
-///
+/// An uncommitted recording, including one the planner rejects after capture ends.
+struct Recording(hipGraph_t);
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        // SAFETY: the recording owns the intermediate graph until commit.
+        unsafe {
+            cubecl_hip_sys::hipGraphDestroy(self.0);
+        }
+    }
+}
+
 /// # Safety
-///
-/// `sys` must be a valid HIP stream with a capture begun on it and `existing`
-/// must be a valid instantiated executable graph.
+/// The executable must be live and its last replay complete.
 unsafe fn update_recording(
     existing: &Executable,
-    sys: cubecl_hip_sys::hipStream_t,
-    doomed: Option<ServerError>,
-) -> Result<Option<Executable>, ServerError> {
+    recording: Recording,
+) -> GraphUpdateResult<Executable> {
+    let graph = recording.0;
+    // Every path below consumes the intermediate graph.
+    std::mem::forget(recording);
     unsafe {
-        let mut graph: hipGraph_t = std::ptr::null_mut();
-        checked(
-            "hipStreamEndCapture",
-            cubecl_hip_sys::hipStreamEndCapture(sys, &mut graph),
-        )?;
-        if let Some(doomed) = doomed {
-            cubecl_hip_sys::hipGraphDestroy(graph);
-            return Err(doomed);
-        }
         let Some(num_nodes) = graph_node_count(graph) else {
             return match existing.0 {
                 Some(exec) => try_update_or_instantiate(exec, graph),
@@ -204,7 +224,7 @@ unsafe fn update_recording(
 unsafe fn try_update_or_instantiate(
     exec: hipGraphExec_t,
     graph: hipGraph_t,
-) -> Result<Option<Executable>, ServerError> {
+) -> GraphUpdateResult<Executable> {
     unsafe {
         let mut error_node: cubecl_hip_sys::hipGraphNode_t = std::ptr::null_mut();
         let mut result: cubecl_hip_sys::hipGraphExecUpdateResult =

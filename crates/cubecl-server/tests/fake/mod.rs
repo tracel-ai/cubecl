@@ -7,7 +7,10 @@ use cubecl_common::bytes::Bytes;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
-    command::{CopyLayout, DeviceResource, DeviceStream, Driver, GraphDriver, HostResource},
+    command::{
+        CopyLayout, DeviceResource, DeviceStream, Driver, GraphDriver, GraphUpdateResult,
+        HostResource,
+    },
     id::KernelId,
     info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
@@ -306,22 +309,26 @@ impl GraphDriver for Fake {
         }))
     }
 
-    fn update(
-        _exec: &Self::Executable,
+    fn prepare_update(
         _stream: &mut Self::Stream,
         doomed: Option<ServerError>,
-    ) -> Result<Option<Self::Executable>, ServerError> {
+    ) -> Result<
+        impl FnOnce(&Self::Executable) -> GraphUpdateResult<Self::Executable> + use<>,
+        ServerError,
+    > {
         if let Some(err) = doomed {
             return Err(err);
         }
-        if UPDATE_IN_PLACE.with(Cell::get) {
-            return Ok(None);
-        }
-        Ok(Some(NEXT_EXEC_ID.with(|next| {
-            let id = next.get();
-            next.set(id + 1);
-            id
-        })))
+        Ok(|_: &Self::Executable| {
+            if UPDATE_IN_PLACE.with(Cell::get) {
+                return Ok(None);
+            }
+            Ok(Some(NEXT_EXEC_ID.with(|next| {
+                let id = next.get();
+                next.set(id + 1);
+                id
+            })))
+        })
     }
 
     fn upload(_exec: &Self::Executable, _stream: &mut Self::Stream) {

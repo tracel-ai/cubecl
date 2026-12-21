@@ -24,6 +24,9 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::collections::HashMap;
 use cubecl_environment::stream::StreamId;
 
+/// A committed update returns a replacement, or no value for in-place reuse.
+pub type GraphUpdateResult<E> = Result<Option<E>, ServerError>;
+
 /// A driver that can record a stream's launches into a replayable graph.
 pub trait GraphDriver: Driver {
     /// An instantiated graph, released when it drops.
@@ -67,23 +70,22 @@ pub trait GraphDriver: Driver {
     /// Non-fatal by contract: a replay uploads on demand if this does nothing.
     fn upload(exec: &Self::Executable, stream: &mut Self::Stream);
 
-    /// Close the recording on `stream` and update `exec` in place when the
-    /// driver supports it, returning `None` for an in-place update or
-    /// `Some(new_exec)` when a fresh executable had to be instantiated.
-    ///
-    /// The default always falls back to [`Self::instantiate`].
+    /// Close the native recording now, deferring mutation until the planner accepts it.
+    /// Dropping the returned operation must discard the recording. Before committing
+    /// an update the driver must retire any replays using the old pins.
     ///
     /// # Errors
     ///
-    /// Whatever stopped the recording from closing or updating/instantiating,
-    /// `doomed` included.
-    fn update(
-        exec: &Self::Executable,
+    /// Returns the recording failure or a driver error.
+    fn prepare_update(
         stream: &mut Self::Stream,
         doomed: Option<ServerError>,
-    ) -> Result<Option<Self::Executable>, ServerError> {
-        let _ = exec;
-        Self::instantiate(stream, doomed).map(Some)
+    ) -> Result<
+        impl FnOnce(&Self::Executable) -> GraphUpdateResult<Self::Executable> + use<Self>,
+        ServerError,
+    > {
+        let fresh = Self::instantiate(stream, doomed)?;
+        Ok(move |_: &Self::Executable| Ok(Some(fresh)))
     }
 
     /// Enqueue `exec`'s recorded sequence on `stream`.
@@ -599,7 +601,7 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
                  recording is missing an operation and cannot seal: {reason}"
             ))
         });
-        let updated = D::update(existing, self.stream(), doomed.clone());
+        let prepared = D::prepare_update(self.stream(), doomed.clone());
         let touched: Vec<_> = self.stream().capturing_mut().drain_touched().collect();
         let guards = self.command.guard_pages(&touched);
         let stream = self.stream();
@@ -621,8 +623,8 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         let written = stream.capturing_mut().take_recorded();
         let updated = match (outcome.is_abandoned(), diverged) {
             (true, _) => Err(outcome.abandoned_error(stream_id, doomed)),
-            (false, Some(diverged)) => updated.and(Err(diverged)),
-            (false, None) => updated,
+            (false, Some(diverged)) => prepared.and(Err(diverged)),
+            (false, None) => prepared.and_then(|commit| commit(existing)),
         };
         match updated {
             Ok(replacement) => {

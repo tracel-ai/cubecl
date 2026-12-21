@@ -84,6 +84,7 @@ impl<'a> GraphCapturer<'a> {
     pub fn stop_into(&self, existing: &Graph) -> Result<(), ServerError> {
         let stream_id = self.client.stream_id();
         if existing.stream_id() != stream_id {
+            self.discard();
             return Err(ServerError::graph_state(
                 "cannot update a captured graph from a different stream than the one that owns it",
             ));

@@ -270,13 +270,8 @@ impl Server for HipComputeServer {
         if !self.graphs.contains(graph) {
             // Close any active capture window on this stream so a bad graph id
             // never leaves the HIP stream wedged in capture mode.
-            let closed = {
-                let mut command = self.issue_command(stream_id)?;
-                Window::on(&mut command).instantiate(stream_id, GraphId::new())
-            };
-            if let Err(Refused { error, written }) = closed {
-                self.streams.taint(error, written.iter());
-            }
+            let discarded = self.end_capture(stream_id)?;
+            self.graph_destroy(discarded, stream_id);
             return Err(ServerError::Generic {
                 reason: "end_capture_update was given an unknown or already-destroyed graph".into(),
                 backtrace: cubecl_environment::backtrace::BackTrace::capture(),
@@ -292,15 +287,8 @@ impl Server for HipComputeServer {
         };
         match updated {
             Ok(update) => {
-                let old = self.graphs.apply_update(graph, update);
-                if let Some(old) = old {
-                    // Wait for in-flight replays before dropping the replaced
-                    // executable together with the resources it pins.
-                    let synced =
-                        cubecl_environment::future::block_on(self.sync(Vec::new(), stream_id));
-                    drop(old);
-                    synced?;
-                }
+                // prepare_update retires prior replays before installing either result.
+                drop(self.graphs.apply_update(graph, update));
                 Ok(())
             }
             Err(Refused { error, written }) => {
