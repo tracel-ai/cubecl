@@ -72,11 +72,121 @@ impl Pass for BoundsElider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl_ir::AddressType;
-    use pliron::{
-        irfmt::parsers::spaced, operation::verify_operation, parsable::parse_from_str,
-        result::ExpectOk,
+    use alloc::{boxed::Box, format};
+    use cubecl_ir::{
+        AddressType,
+        attributes::{ATTR_BUFFER_BINDING, BufferBindingAttr, FuncInterface},
     };
+    use pliron::{
+        builtin::ops::FuncOp, irfmt::parsers::spaced, operation::verify_operation,
+        parsable::parse_from_str, result::ExpectOk,
+    };
+
+    const BUFFER: &str = "cube.ptr <cube.runtime_array [cube.f32], Global <0>>";
+    const ELEMENT: &str = "cube.ptr <cube.f32, Global <0>>";
+
+    /// Runs the elider on a function whose first argument is buffer binding 0, with every index
+    /// flagged as checked, and returns whether each index is still checked.
+    fn checked_after(body: &str) -> Result<Vec<bool>> {
+        let input = format!(
+            r#"
+          builtin.func @f: builtin.function <({BUFFER}, cube.index) -> ()> [] {{
+            ^entry(buf: {BUFFER}, idx: cube.index):
+              len = cube.buffer_len buffer_0 : cube.index;
+              {body}
+              branch.return
+          }}
+        "#
+        );
+        let ctx = &mut Context::new();
+        ctx.set_address_type(AddressType::U32);
+        let root =
+            parse_from_str(spaced(Operation::top_level_parser()), ctx, &input).expect_ok(ctx);
+        verify_operation(root, ctx)?;
+        let func = root.as_op::<FuncOp>(ctx).expect("should be a function");
+        func.set_arg_attr(
+            ctx,
+            0,
+            &ATTR_BUFFER_BINDING,
+            Box::new(BufferBindingAttr::new(0, None)),
+        );
+        let indices = BoundsElider::index_ops(ctx, root);
+        for index in &indices {
+            index
+                .as_op::<IndexOp>(ctx)
+                .expect("should be an index")
+                .set_checked(ctx);
+        }
+
+        BoundsElider::new(String::from("k")).run(root, ctx, &mut AnalysisManager::default())?;
+
+        Ok(indices
+            .iter()
+            .map(|index| {
+                index
+                    .as_op::<IndexOp>(ctx)
+                    .expect("should be an index")
+                    .checked(ctx)
+            })
+            .collect())
+    }
+
+    #[test]
+    fn elides_checked_flag_on_range_loop_over_buffer_len() -> Result<()> {
+        let checked = checked_after(&format!(
+            r#"start = builtin.constant <cube.index 0> : cube.index;
+              step = builtin.constant <cube.index 1> : cube.index;
+              scf.for start to len step step iter_args() {{
+                ^body(i: cube.index):
+                  p = memory.index buf[i] : {ELEMENT};
+                  branch.yield ()
+              }};"#
+        ))?;
+        assert_eq!(checked, [false]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_checked_flag_on_index_guarded_by_buffer_len() -> Result<()> {
+        let checked = checked_after(&format!(
+            r#"cond = cmp.u_less_than (idx, len) [] []: <(cube.index, cube.index) -> (cube.bool)>;
+              branch.if cond then {{
+                ^then():
+                  p = memory.index buf[idx] : {ELEMENT};
+                  branch.yield ()
+              }} else {{
+                ^else():
+                  branch.yield ()
+              }};"#
+        ))?;
+        assert_eq!(checked, [false]);
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_unknown_index_checked() -> Result<()> {
+        let checked = checked_after(&format!("p = memory.index buf[idx] : {ELEMENT};"))?;
+        assert_eq!(checked, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn leaves_view_of_binding_checked() -> Result<()> {
+        let checked = checked_after(&format!(
+            r#"view = cube.reinterpret_cast (buf) [] []: <({BUFFER}) -> ({BUFFER})>;
+              cond = cmp.u_less_than (idx, len) [] []: <(cube.index, cube.index) -> (cube.bool)>;
+              branch.if cond then {{
+                ^then():
+                  p = memory.index view[idx] : {ELEMENT};
+                  branch.yield ()
+              }} else {{
+                ^else():
+                  branch.yield ()
+              }};"#
+        ))?;
+        assert_eq!(checked, [true]);
+        Ok(())
+    }
 
     #[test]
     fn records_warning_diagnostic_on_provable_oob() -> Result<()> {

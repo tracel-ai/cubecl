@@ -12,6 +12,8 @@ use cubecl_ir::{
 use pliron::{
     builtin::ops::FuncOp,
     graph::walkers::{IRNode, uninterruptible::immutable::walk_op},
+    location::Location,
+    printable::Printable,
 };
 
 use super::{
@@ -32,11 +34,13 @@ pub enum BoundsVerdict {
 }
 
 /// A provable out-of-bounds index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundsDiagnostic {
     pub index: IntRange,
     /// The length of the array, or `None` when it is only known at runtime.
     pub length: Option<usize>,
+    /// Where the index is in the source, when the kernel carries debug info.
+    pub location: Option<String>,
 }
 
 /// Proves indices of `memory.index` ops against the length of the array they index.
@@ -85,8 +89,12 @@ impl BoundsDiagnostic {
             Some(length) => format!("length {length}"),
             None => String::from("its runtime length"),
         };
+        let location = match &self.location {
+            Some(location) => format!(" at {location}"),
+            None => String::new(),
+        };
         format!(
-            "index in [{}, {}] is out of bounds for an array of {length} in kernel {kernel_name}",
+            "index in [{}, {}] is out of bounds for an array of {length} in kernel {kernel_name}{location}",
             self.index.min, self.index.max
         )
     }
@@ -158,6 +166,7 @@ impl BoundsProver {
         let diagnostic = BoundsDiagnostic {
             index: domain.range,
             length,
+            location: Self::location_of(ctx, op),
         };
         Some((verdict, diagnostic))
     }
@@ -191,16 +200,27 @@ impl BoundsProver {
         domain: &IntDomain,
         length: Value,
     ) -> BoundsVerdict {
-        match (
-            self.refiner.proves_lt(ctx, index, length, op),
-            self.refiner.proves_ge(ctx, index, length, op),
-        ) {
-            (true, _) => BoundsVerdict::InBounds,
-            (_, true) => BoundsVerdict::OutOfBounds,
-            _ => IntegerRangeAnalyzer::domain_of(&self.solver, ctx, length)
+        let proves_lt = self.refiner.proves_lt(ctx, index, length, op);
+        let proves_ge = self.refiner.proves_ge(ctx, index, length, op);
+        Self::symbolic_verdict(proves_lt, proves_ge, domain).unwrap_or_else(|| {
+            IntegerRangeAnalyzer::domain_of(&self.solver, ctx, length)
                 .map_or(BoundsVerdict::Unknown, |length| {
                     BoundsVerdict::of_ranges(&domain.range, &length.range)
-                }),
+                })
+        })
+    }
+
+    /// What facts relating the index to the length prove. `idx < len` only bounds an index that
+    /// cannot be negative.
+    fn symbolic_verdict(
+        proves_lt: bool,
+        proves_ge: bool,
+        index: &IntDomain,
+    ) -> Option<BoundsVerdict> {
+        match (proves_lt && index.range.min >= 0, proves_ge) {
+            (true, _) => Some(BoundsVerdict::InBounds),
+            (_, true) => Some(BoundsVerdict::OutOfBounds),
+            _ => None,
         }
     }
 
@@ -219,6 +239,13 @@ impl BoundsProver {
         }))
     }
 
+    fn location_of(ctx: &Context, op: Ptr<Operation>) -> Option<String> {
+        match op.deref(ctx).loc() {
+            Location::Unknown => None,
+            location => Some(format!("{}", location.disp(ctx))),
+        }
+    }
+
     fn is_reachable(&self, ctx: &Context, op: Ptr<Operation>) -> bool {
         let Some(block) = op.deref(ctx).get_parent_block() else {
             return false;
@@ -234,6 +261,9 @@ impl BoundsProver {
             return Self::is_allocation(ctx, base).then_some(ArrayLength::Static(array.length));
         }
         ty.downcast_ref::<RuntimeArrayType>()?;
+        if base.defining_op().is_some() {
+            return None;
+        }
         Self::binding_of(ctx, base).map(|binding| ArrayLength::Runtime { binding })
     }
 
@@ -359,6 +389,21 @@ mod tests {
     }
 
     #[test]
+    fn signed_possibly_negative_index_is_not_proved_by_lt() {
+        let signed = IntDomain::top(32, true);
+        let unsigned = IntDomain::top(32, false);
+        assert_eq!(BoundsProver::symbolic_verdict(true, false, &signed), None);
+        assert_eq!(
+            BoundsProver::symbolic_verdict(true, false, &unsigned),
+            Some(BoundsVerdict::InBounds)
+        );
+        assert_eq!(
+            BoundsProver::symbolic_verdict(false, true, &signed),
+            Some(BoundsVerdict::OutOfBounds)
+        );
+    }
+
+    #[test]
     fn combine_keeps_agreement_and_drops_conflict() {
         let (inside, outside) = (BoundsVerdict::InBounds, BoundsVerdict::OutOfBounds);
         assert_eq!(BoundsVerdict::Unknown.combine(inside), inside);
@@ -371,10 +416,11 @@ mod tests {
         let diagnostic = BoundsDiagnostic {
             index: range(10, 12),
             length: Some(10),
+            location: Some(String::from("kernel.rs:7")),
         };
         let message = diagnostic.to_message("k");
         assert!(message.contains("[10, 12]") && message.contains("length 10"));
-        assert!(message.contains("kernel k"));
+        assert!(message.contains("kernel k") && message.contains("at kernel.rs:7"));
     }
 
     fn prover_on(input: &str) -> Result<(Context, Ptr<Operation>, BoundsProver)> {
