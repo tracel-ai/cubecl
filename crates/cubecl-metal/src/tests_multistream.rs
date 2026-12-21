@@ -101,6 +101,35 @@ fn cross_thread_producer_consumer_dependency() {
     }
 }
 
+/// Regression test ensuring repeated launches binding a large buffer followed by
+/// `read_one_unchecked` complete cleanly when waiting on the backing command buffer.
+#[test]
+fn large_buffer_repeated_launch_and_read_one_completes() {
+    let client = client();
+    let big_words = (48 * 1024 * 1024) / core::mem::size_of::<u32>();
+    let input = client.empty(big_words * core::mem::size_of::<u32>());
+    let out_words = 64usize;
+    let output = client.empty(out_words * core::mem::size_of::<u32>());
+
+    for iter in 0..200u32 {
+        unsafe {
+            add_one_kernel::launch_unchecked(
+                &client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(64),
+                BufferArg::from_raw_parts(input.clone(), out_words),
+                BufferArg::from_raw_parts(output.clone(), out_words),
+            );
+        }
+        if iter % 25 == 24 {
+            let bytes = client.read_one_unchecked(output.clone());
+            assert_eq!(bytes.len(), out_words * core::mem::size_of::<u32>());
+        }
+    }
+    let bytes = client.read_one_unchecked(output);
+    assert_eq!(bytes.len(), out_words * core::mem::size_of::<u32>());
+}
+
 /// Cross-stream dynamic dispatch: the indirect cube-count buffer is produced on a
 /// different stream than the launch. If its origin stream isn't synced before the GPU
 /// reads it, the dispatch dims are stale.

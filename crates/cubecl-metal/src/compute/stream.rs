@@ -503,7 +503,8 @@ impl MetalQueue {
             self.pending_readback_gates.push(gate);
         }
         self.prune_completed();
-        self.in_flight.push_back((command_buffer, ops_in_batch));
+        self.in_flight
+            .push_back((command_buffer.clone(), ops_in_batch));
 
         self.batch_ops = 0;
         self.batch_bytes = 0;
@@ -513,6 +514,7 @@ impl MetalQueue {
         MetalEvent::with_readbacks(
             self.shared_event.clone(),
             signal_value,
+            Some(command_buffer),
             self.fault.clone(),
             self.pending_readback_gates.clone(),
         )
@@ -540,9 +542,11 @@ impl MetalQueue {
             Some(_) => self.flush(),
             None => {
                 self.prune_completed();
+                let command_buffer = self.in_flight.back().map(|(cmd_buf, _)| cmd_buf.clone());
                 MetalEvent::with_readbacks(
                     self.shared_event.clone(),
                     self.event_counter,
+                    command_buffer,
                     self.fault.clone(),
                     self.pending_readback_gates.clone(),
                 )
@@ -884,11 +888,16 @@ impl MetalStream {
     }
 }
 
-/// Metal event for synchronization using `MTLSharedEvent`.
+/// Metal event for synchronization using `MTLSharedEvent` and the backing
+/// command buffer when available.
 #[derive(Clone)]
 pub struct MetalEvent {
     shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub value: u64,
+    /// The last committed command buffer at or after `value`, if known.
+    /// Waiting on `waitUntilCompleted` avoids `IOSurfaceSharedEvent` wake
+    /// stalls under heavy command-queue pressure on Apple Silicon.
+    command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     /// The stream's sticky fault slot, checked after every wait but
     /// [`wait_signaled`](Self::wait_signaled): a forced event completes the wait,
     /// and this is what fails it.
@@ -899,8 +908,9 @@ pub struct MetalEvent {
     host_readbacks: Vec<Arc<ReadbackGate>>,
 }
 
-// SAFETY: MTLSharedEvent's signaledValue is atomically updated by the GPU, and every
-// ReadbackGate synchronizes host memory writes with a Mutex + Condvar.
+// SAFETY: MTLSharedEvent's signaledValue is atomically updated by the GPU,
+// MTLCommandBuffer::waitUntilCompleted is thread-safe, and every ReadbackGate
+// synchronizes host memory writes with a Mutex + Condvar.
 unsafe impl Send for MetalEvent {}
 
 impl MetalEvent {
@@ -909,7 +919,7 @@ impl MetalEvent {
         value: u64,
         fault: Arc<Mutex<Option<String>>>,
     ) -> Self {
-        Self::with_readbacks(shared_event, value, fault, Vec::new())
+        Self::with_readbacks(shared_event, value, None, fault, Vec::new())
     }
 
     /// Check if the event has been signaled (non-blocking).
@@ -959,12 +969,14 @@ impl MetalEvent {
     fn with_readbacks(
         shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
         value: u64,
+        command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
         fault: Arc<Mutex<Option<String>>>,
         host_readbacks: Vec<Arc<ReadbackGate>>,
     ) -> Self {
         Self {
             shared_event,
             value,
+            command_buffer,
             fault,
             host_readbacks,
         }
@@ -976,13 +988,27 @@ impl MetalEvent {
     ///
     /// A timeout.
     fn wait_signaled(&self) -> Result<(), ServerError> {
-        let timeout_ms = 60_000;
-        let result = (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms);
-        if !result {
-            return Err(ServerError::Generic {
-                reason: "Metal event wait timed out".to_string(),
-                backtrace: cubecl_common::backtrace::BackTrace::capture(),
-            });
+        if (*self.shared_event).signaledValue() < self.value {
+            if let Some(cmd_buf) = &self.command_buffer {
+                objc2::rc::autoreleasepool(|_| {
+                    (*cmd_buf).waitUntilCompleted();
+                });
+                if cmd_buf.status() == MTLCommandBufferStatus::Error {
+                    let signal = (self.shared_event.clone(), self.value);
+                    record_command_buffer_fault(cmd_buf, &signal, &self.fault);
+                }
+            } else {
+                let timeout_ms = 60_000;
+                let result = objc2::rc::autoreleasepool(|_| {
+                    (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms)
+                });
+                if !result {
+                    return Err(ServerError::Generic {
+                        reason: "Metal event wait timed out".to_string(),
+                        backtrace: cubecl_common::backtrace::BackTrace::capture(),
+                    });
+                }
+            }
         }
         for gate in &self.host_readbacks {
             gate.wait();
