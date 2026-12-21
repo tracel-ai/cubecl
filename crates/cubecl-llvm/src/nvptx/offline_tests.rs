@@ -1,20 +1,29 @@
 //! Real kernels compiled to PTX without a device, checked on the assembly.
 
 use crate::shared::offline_kernels::{
-    ProductA, Wait, bf16_math_kernel, carried_sum_around_walk_kernel, counted_walk_kernel,
-    fence_poll_kernel, fence_send_kernel, keep_largest_kernel, keep_largest_rounds_kernel,
-    mma_rounds_kernel, nested_calls_kernel, nested_calls_with_source_kernel, plane_moves_kernel,
-    relay_kernel, scale_kernel, strided_walk_kernel, struct_fields_kernel, tally_kernel,
-    tile_product_kernel,
+    ProductA, Wait, bf16_math_kernel, byte_permutes_kernel, carried_sum_around_walk_kernel,
+    counted_walk_kernel, fence_poll_kernel, fence_send_kernel, fragment_registers_kernel,
+    keep_largest_kernel, keep_largest_rounds_kernel, mma_rounds_kernel, nested_calls_kernel,
+    nested_calls_with_source_kernel, plane_moves_kernel, relay_kernel, scale_kernel,
+    strided_walk_kernel, struct_fields_kernel, tally_kernel, tile_product_kernel,
 };
 use crate::target::LlvmTarget;
 use crate::{PlironArtifact, PlironCompiler, PlironOptions, nvptx::ptx_version::PtxVersion};
 use cubecl_core::Compiler;
-use cubecl_core::ir::{AddressType, nvidia::SmArch, settings::DebugInfo};
+use cubecl_core::ir::{
+    AddressType, FragmentPositions, TargetProperties, nvidia::SmArch, settings::DebugInfo,
+};
 use cubecl_core::prelude::{MemoryOrder, SyncScope};
 use cubecl_core::runtime_tests::offline::SOURCE_PATH;
 use cubecl_runtime::kernel::CubeKernel;
 use std::ffi::CStr;
+
+/// A byte permute is one instruction past the one that packs its selectors into nibbles.
+#[test]
+fn a_byte_permute_is_a_prmt() {
+    let ptx = ptx_of(byte_permutes_kernel(), 60);
+    assert_eq!(ptx.matches("prmt.b32").count(), 2, "{ptx}");
+}
 
 #[test]
 fn a_1d_cube_reads_only_the_x_thread_id() {
@@ -72,6 +81,20 @@ fn e4m3_decodes_on_the_part_where_it_converts() {
         "one conversion per pair of the word:\n{ptx}"
     );
     let ptx = ptx_of(crate::shared::offline_kernels::e4m3_decode_kernel(), 80);
+    assert!(!ptx.contains("e4m3x2"), "the software codec:\n{ptx}");
+}
+
+/// From `sm_89` an `e4m3` encode from `f32` is the part's own conversion too, a pair an
+/// instruction, its pairs joined into the word; before it, the software codec.
+#[test]
+fn e4m3_encodes_on_the_part_where_it_converts() {
+    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_encode_kernel(), 89);
+    assert_eq!(
+        ptx.matches("cvt.rn.satfinite.e4m3x2.f32").count(),
+        2,
+        "one conversion per pair of the word:\n{ptx}"
+    );
+    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_encode_kernel(), 80);
     assert!(!ptx.contains("e4m3x2"), "the software codec:\n{ptx}");
 }
 
@@ -261,10 +284,11 @@ fn loop_body(ptx: &str) -> Option<String> {
 /// NVPTX no text.
 #[test]
 fn debug_data_is_line_directives_only() {
-    for ptx in [
-        ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60),
-        ptx_of(nested_calls_with_source_kernel(), 60),
-    ] {
+    let mut ptxs = vec![ptx_of(nested_calls_with_source_kernel(), 60)];
+    if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO != DebugInfo::None {
+        ptxs.push(ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60));
+    }
+    for ptx in ptxs {
         assert!(ptx.contains(".loc"), "no line table:\n{ptx}");
         let target = ptx
             .lines()
@@ -284,6 +308,9 @@ fn debug_data_is_line_directives_only() {
 /// file on this computer: Nsight Compute and `cuda-gdb` then find it from any directory.
 #[test]
 fn the_file_directive_is_the_absolute_path() {
+    if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO == DebugInfo::None {
+        return;
+    }
     let ptx = ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60);
     let path = ptx
         .lines()
@@ -299,6 +326,9 @@ fn the_file_directive_is_the_absolute_path() {
 /// `ptxas` copies the name to the cubin, and Nsight Compute shows it in the inline frames.
 #[test]
 fn inlined_functions_are_named_inline_frames() {
+    if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO == DebugInfo::None {
+        return;
+    }
     let ptx = ptx_of(nested_calls_kernel(DebugInfo::LineTables), 60);
     let labels: Vec<&str> = ptx
         .lines()
@@ -350,6 +380,7 @@ fn compile(
     let options = PlironOptions {
         sm_arch: Some(SmArch::new(arch, false)),
         ptx_version: PtxVersion::for_driver(12080),
+        keep_ir: true,
         ..Default::default()
     };
     compiler.compile(kernel.define(), &options)
@@ -357,10 +388,11 @@ fn compile(
 
 /// The module `kernel` compiles to for `sm_{arch}`.
 fn module_of(kernel: impl CubeKernel, arch: u32) -> crate::NvptxModule {
-    let PlironArtifact::NvptxCode(module) = compile(kernel, arch).unwrap() else {
-        unreachable!("the NVPTX target produces PTX");
-    };
-    module
+    match compile(kernel, arch).unwrap() {
+        PlironArtifact::NvptxCode(module) => module,
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("the NVPTX target produces PTX"),
+    }
 }
 
 /// The PTX `kernel` compiles to for `sm_{arch}`.
@@ -624,7 +656,8 @@ fn a_tensor_map_is_a_grid_constant_parameter() {
     );
 
     // The map is no buffer, so it gets none of their aliasing promises, while the output does.
-    let ir = module_of(crate::shared::offline_kernels::tma_tile_load_kernel(), 90).ir;
+    let module = module_of(crate::shared::offline_kernels::tma_tile_load_kernel(), 90);
+    let ir = module.ir.as_deref().expect("module_of should retain IR");
     let define = ir
         .lines()
         .find(|line| line.starts_with("define"))
@@ -805,6 +838,18 @@ fn an_mma_of_mismatched_operands_is_a_compile_error() {
     );
 }
 
+/// A fragment copied into registers is refused as a compile error: `wmma` hides which lane holds
+/// a cell, so NVPTX has no lowering for the copy, even where a target claims to state it.
+#[test]
+fn a_fragment_copied_into_registers_is_a_compile_error() {
+    let mut target = TargetProperties::default();
+    target.mma.fragment_positions = FragmentPositions::AsElementPositions;
+    let Err(error) = compile(fragment_registers_kernel::<f32>(target, 32), 80) else {
+        panic!("NVPTX should not lower a fragment's registers");
+    };
+    assert!(format!("{error:?}").contains("RegistersOp"), "{error:?}");
+}
+
 /// `memcpy_async` copies synchronously: on a unit barrier there is nothing to wait for, and a
 /// cooperative copy splits the elements over the cube before its units meet on the `mbarrier`.
 #[test]
@@ -874,4 +919,238 @@ fn a_unit_fence_lowers_to_the_ptx_scope_of_its_scope() {
             );
         }
     }
+}
+
+/// A read-only streaming buffer emits `ld.global.cs` across 1-, 2-, 4-, 8-, and 16-byte widths on
+/// NVPTX, while a non-streaming buffer beside it keeps a regular global load.
+#[test]
+fn streaming_buffer_emits_ld_global_cs_across_widths() {
+    use cubecl_core::{
+        compute::KernelBuilder,
+        ir::{
+            ElemType, FloatKind, UIntKind,
+            dialect::memory::{IndexOp, LoadOp, StoreOp},
+            settings::{Dim3, ExecutionMode, KernelSettings},
+            types::VectorType,
+        },
+    };
+
+    let cases = [
+        (ElemType::UInt(UIntKind::U8), 1, "ld.global.cs.u8"),
+        (ElemType::Float(FloatKind::F16), 1, "ld.global.cs.b16"),
+        (ElemType::Float(FloatKind::F32), 1, "ld.global.cs.b32"),
+        (ElemType::UInt(UIntKind::U32), 2, "ld.global.cs.v2.b32"),
+        (ElemType::Float(FloatKind::F32), 4, "ld.global.cs.v4.b32"),
+        (ElemType::Float(FloatKind::BF16), 8, "ld.global.cs.v4.b32"),
+    ];
+
+    for (elem, width, expected_ptx) in cases {
+        let mut settings =
+            KernelSettings::new(Dim3::new_1d(32), ExecutionMode::Unchecked, AddressType::U32);
+        settings.kernel_name = "streaming_test".to_string();
+        let mut builder = KernelBuilder::new(settings);
+        let scalar_ty = elem.to_type(builder.scope.ctx());
+        let ty = match width {
+            1 => scalar_ty,
+            w => VectorType::get(builder.scope.ctx(), scalar_ty, w).into(),
+        };
+        let streamed = builder.streaming_buffer(ty);
+        let regular = builder.buffer(ty);
+        let out = builder.buffer(ty);
+        let zero = builder.scope.const_usize(0);
+        let one = builder.scope.const_usize(1);
+
+        let ptr_s = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), streamed, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let ptr_r = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), regular, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let ptr_o0 = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), out, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let ptr_o1 = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), out, one, None);
+            builder.scope.register_with_result(&op)
+        };
+        let val_s = {
+            let op = LoadOp::new(builder.scope.ctx_mut(), ptr_s);
+            builder.scope.register_with_result(&op)
+        };
+        let val_r = {
+            let op = LoadOp::new(builder.scope.ctx_mut(), ptr_r);
+            builder.scope.register_with_result(&op)
+        };
+        let store_s = StoreOp::new(builder.scope.ctx_mut(), ptr_o0, val_s);
+        builder.scope.register(&store_s);
+        let store_r = StoreOp::new(builder.scope.ctx_mut(), ptr_o1, val_r);
+        builder.scope.register(&store_r);
+
+        let mut compiler = PlironCompiler {
+            target: LlvmTarget::Nvptx,
+        };
+        let options = PlironOptions {
+            sm_arch: Some(SmArch::new(80, false)),
+            ptx_version: PtxVersion::for_driver(12080),
+            keep_ir: true,
+            ..Default::default()
+        };
+        let module = match compiler
+            .compile(builder.build(), &options)
+            .expect("streaming kernel should compile")
+        {
+            PlironArtifact::NvptxCode(module) => module,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("the NVPTX target produces PTX"),
+        };
+        // SAFETY: the module's PTX is NUL-terminated.
+        let ptx = unsafe { CStr::from_ptr(module.ptx.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            ptx.matches(expected_ptx).count(),
+            1,
+            "{elem}x{width}: expected `{expected_ptx}` once:\n{ptx}"
+        );
+        let regular_loads = ptx
+            .lines()
+            .filter(|line| line.contains("ld.global") && !line.contains("ld.global.cs"))
+            .count();
+        assert!(
+            regular_loads >= 1,
+            "{elem}x{width}: non-streaming buffer should keep a regular global load:\n{ptx}"
+        );
+    }
+}
+
+/// Streaming read-only `CopyAsyncOp` emits `createpolicy.fractional.L2::evict_first.b64` and
+/// `cp.async.{cg,ca}.shared::cta.global.L2::cache_hint` on PTX >= 7.4, while non-streaming copies
+/// and PTX < 7.4 keep the plain `cp.async` instruction.
+#[test]
+fn streaming_copy_async_emits_l2_evict_first_on_nvptx() {
+    use cubecl_core::{
+        compute::KernelBuilder,
+        ir::{
+            ElemType, UIntKind,
+            dialect::{
+                barrier::CopyAsyncOp,
+                memory::{IndexOp, LoadOp, StoreOp},
+            },
+            settings::{Dim3, ExecutionMode, KernelSettings},
+            types::{ArrayType, VectorType},
+        },
+    };
+
+    let build = |copy_bytes: usize, checked: bool, streaming: bool| {
+        let mut settings =
+            KernelSettings::new(Dim3::new_1d(32), ExecutionMode::Unchecked, AddressType::U32);
+        settings.kernel_name = "copy_async_streaming_test".to_string();
+        let mut builder = KernelBuilder::new(settings);
+        let u32_ty = ElemType::UInt(UIntKind::U32).to_type(builder.scope.ctx());
+        let width = copy_bytes / 4;
+        let ty = match width {
+            1 => u32_ty,
+            w => VectorType::get(builder.scope.ctx(), u32_ty, w).into(),
+        };
+        let src = if streaming {
+            builder.streaming_buffer(ty)
+        } else {
+            builder.buffer(ty)
+        };
+        let out = builder.buffer(ty);
+        let smem_ty = ArrayType::get(builder.scope.ctx(), ty, 4);
+        let smem = builder.scope.create_shared(smem_ty, Some(16));
+        let zero = builder.scope.const_usize(0);
+        let src_ptr = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), src, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let smem_ptr = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), smem, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let src_len = builder.scope.const_usize(copy_bytes);
+        let copy = CopyAsyncOp::new(
+            builder.scope.ctx_mut(),
+            src_ptr,
+            smem_ptr,
+            src_len,
+            copy_bytes,
+            checked,
+        );
+        builder.scope.register(&copy);
+        let val = {
+            let op = LoadOp::new(builder.scope.ctx_mut(), smem_ptr);
+            builder.scope.register_with_result(&op)
+        };
+        let out_ptr = {
+            let op = IndexOp::new(builder.scope.ctx_mut(), out, zero, None);
+            builder.scope.register_with_result(&op)
+        };
+        let store = StoreOp::new(builder.scope.ctx_mut(), out_ptr, val);
+        builder.scope.register(&store);
+        builder.build()
+    };
+
+    let compile = |def, driver: i32| {
+        let mut compiler = PlironCompiler {
+            target: LlvmTarget::Nvptx,
+        };
+        let options = PlironOptions {
+            sm_arch: Some(SmArch::new(80, false)),
+            ptx_version: PtxVersion::for_driver(driver),
+            keep_ir: true,
+            ..Default::default()
+        };
+        let module = match compiler
+            .compile(def, &options)
+            .expect("copy_async kernel should compile")
+        {
+            PlironArtifact::NvptxCode(module) => module,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("the NVPTX target produces PTX"),
+        };
+        // SAFETY: the module's PTX is NUL-terminated.
+        unsafe { CStr::from_ptr(module.ptx.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    for (bytes, cache) in [(16, "cg"), (8, "ca"), (4, "ca")] {
+        for checked in [false, true] {
+            let streaming_ptx = compile(build(bytes, checked, true), 12080);
+            assert!(
+                streaming_ptx.contains("createpolicy.fractional.L2::evict_first.b64"),
+                "bytes={bytes}, checked={checked}:\n{streaming_ptx}"
+            );
+            assert!(
+                streaming_ptx.contains(&format!(
+                    "cp.async.{cache}.shared::cta.global.L2::cache_hint"
+                )),
+                "bytes={bytes}, checked={checked}:\n{streaming_ptx}"
+            );
+
+            let plain_ptx = compile(build(bytes, checked, false), 12080);
+            assert!(
+                !plain_ptx.contains("createpolicy"),
+                "bytes={bytes}, checked={checked}:\n{plain_ptx}"
+            );
+            assert!(
+                !plain_ptx.contains("L2::cache_hint"),
+                "bytes={bytes}, checked={checked}:\n{plain_ptx}"
+            );
+            assert!(
+                plain_ptx.contains(&format!("cp.async.{cache}.shared.global")),
+                "bytes={bytes}, checked={checked}:\n{plain_ptx}"
+            );
+        }
+    }
+
+    // Drivers below CUDA 11.4 (PTX < 7.4) fall back to plain cp.async without L2::cache_hint.
+    let old_ptx = compile(build(16, false, true), 11020);
+    assert!(!old_ptx.contains("createpolicy"), "{old_ptx}");
+    assert!(!old_ptx.contains("L2::cache_hint"), "{old_ptx}");
 }

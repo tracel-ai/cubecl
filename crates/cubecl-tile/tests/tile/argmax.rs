@@ -3,6 +3,7 @@
 //! one at a time, a plane's units at once and groups of four units, on two-lane vectors whose
 //! lanes reduce apart.
 
+use crate::support::skip_unless_plane_holds;
 use cubecl::prelude::*;
 use cubecl_tile::space::UnitShare;
 use cubecl_tile::{Carrier, Indexed, Monoid};
@@ -36,6 +37,16 @@ fn fold(input: &[f32], values: &mut [f32], indices: &mut [u32], #[comptime] mono
     let mut acc = Pair::identity(monoid);
     for i in 0..input.len() / 2 {
         acc = monoid.combine::<Pair>(acc, item(input, i));
+    }
+    write(0, acc, values, indices);
+}
+
+/// One unit folds every item from the identity in index order, through `combine_later`.
+#[cube(launch)]
+fn fold_later(input: &[f32], values: &mut [f32], indices: &mut [u32], #[comptime] monoid: Monoid) {
+    let mut acc = Pair::identity(monoid);
+    for i in 0..input.len() / 2 {
+        acc = Pair::combine_later(acc, item(input, i), monoid);
     }
     write(0, acc, values, indices);
 }
@@ -169,14 +180,43 @@ fn a_unit_fold_keeps_the_lowest_index_and_the_first_nan() {
     }
 }
 
+/// Folding in index order through `combine_later` gives what the full order gives.
+#[test]
+fn a_unit_fold_in_index_order_keeps_the_lowest_index_and_the_first_nan() {
+    let client = cubecl::test_device().client();
+    for monoid in [Monoid::Max, Monoid::Min] {
+        for (name, a) in cases(9) {
+            let b: Vec<f32> = a.iter().rev().copied().collect();
+            let (values, indices) = launch(&client, &lanes(&a, &b), 1, |i, v, x| {
+                fold_later::launch(
+                    &client,
+                    CubeCount::new_single(),
+                    CubeDim::new_1d(1),
+                    i,
+                    v,
+                    x,
+                    monoid,
+                )
+            });
+            for (lane, items) in [&a, &b].into_iter().enumerate() {
+                check(
+                    (values[lane], indices[lane]),
+                    expected(items, monoid),
+                    &format!("{monoid:?} {name} lane {lane}"),
+                );
+            }
+        }
+    }
+}
+
 /// A plane's units, and groups of four within it, reduce to what the fold gives over their items.
 #[test]
 fn a_plane_and_its_groups_keep_the_lowest_index_and_the_first_nan() {
     let client = cubecl::test_device().client();
-    let units = client.properties().hardware.plane_size_max as usize;
-    if units < 4 {
+    if skip_unless_plane_holds(&client, 4) {
         return;
     }
+    let units = client.properties().hardware.plane_size_max as usize;
     for (share, group) in [
         (UnitShare::Plane, units),
         (UnitShare::Group { unit_bits: 0b11 }, 4),

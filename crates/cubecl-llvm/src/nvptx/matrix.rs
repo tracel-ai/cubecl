@@ -3,9 +3,10 @@
 use crate::{
     nvptx::{
         address::NvptxSpace,
+        inline_asm::InlineAsm,
         registers::{
-            RegisterForm, call_returning_registers, extract_lane, insert_lane, load_fragment,
-            poison, store_fragment, vector_bits,
+            RegisterForm, call_returning_registers, insert_lane, load_fragment, poison,
+            store_fragment, vector_bits,
         },
     },
     prelude::*,
@@ -15,12 +16,13 @@ use crate::{
             vector_into_array,
         },
         plane::bitcast,
+        to_llvm::vector::extract_lane,
     },
 };
 use cubecl_core::ir::{
     dialect::matrix::{
-        CastOp, ColIndexOp, FillOp, LdMatrixOp, LoadOp, MmaManualOp, MmaManualScaledOp,
-        MultiplyAccumulateOp, RowIndexOp, StMatrixOp, StoreOp,
+        CastOp, FillOp, LdMatrixOp, LoadOp, MmaManualOp, MmaManualScaledOp, MultiplyAccumulateOp,
+        StMatrixOp, StoreOp,
     },
     types::{
         LdMatrixForm, MatrixIdent, MatrixLayout, MatrixShape, StMatrixForm,
@@ -616,16 +618,15 @@ pub(crate) fn mma_manual(
 #[derive(Debug, Error)]
 #[error(
     "the NVPTX backend lowers the block-scaled `mma` on `e2m1x2` pairs scaled two or four times \
-     along `k` (MXFP4, NVFP4) only, not {0}"
+     along `k` (MXFP4, NVFP4) or `e4m3`/`e5m2` `16×8×32` scaled once by `ue8m0` (MXFP8) only, not {0}"
 )]
 pub struct ScaledMmaUnsupported(String);
 
-/// The block-scaled `mma` of Blackwell's consumer parts: `e2m1` operands, a scale for every
-/// `k / scales_factor` of them, an `f32` accumulator. The intrinsic names its scale type, the
-/// scales a register holds and the kind that pairs them: `mxf4nvf4` both for MXFP4, two `ue8m0`
-/// scales, and for NVFP4, four `ue4m3` ones. Each unit's scales are one register; the byte and
-/// unit selectors are zero, as the C++ backend's `{0, 0}`: a unit's register holds the scales of
-/// the rows it owns.
+/// The block-scaled `mma` of Blackwell's consumer parts into an `f32` accumulator: `e2m1` pairs
+/// (`mxf4nvf4`, two `ue8m0` scales for MXFP4 or four `ue4m3`/`ue8m0` ones for NVFP4) and
+/// `e4m3`/`e5m2` (`mxf8f6f4`, one `ue8m0` scale for MXFP8). Each unit's scales are one 32-bit
+/// register; the byte and thread selectors are zero (`{0, 0}`), matching the C++ backend: callers
+/// shift sub-word scales into the low byte(s) before calling.
 pub(crate) fn mma_manual_scaled(
     op: &MmaManualScaledOp,
     ctx: &mut Context,
@@ -649,17 +650,16 @@ pub(crate) fn mma_manual_scaled(
         .lookup_most_recent_type(op.scales_a(ctx))
         .unwrap_or_else(|| op.scales_a(ctx).get_type(ctx))
         .scalar_ty(ctx);
-    let pairs = |elem: TypeHandle| elem.deref(ctx).is::<Float4E2M1x2Type>();
-    let scale = match factor {
-        2 => scale_type_name(ctx, scale_elem).filter(|name| *name == "ue8m0"),
-        4 => scale_type_name(ctx, scale_elem),
-        _ => None,
-    };
-    let (true, true, true, Some(scale)) =
-        (pairs(a_elem), pairs(b_elem), cd_elem.is_float32(ctx), scale)
-    else {
+    let form = scale_type_name(ctx, scale_elem).and_then(|scale| {
+        let (kind, a_name, b_name) = cd_elem
+            .is_float32(ctx)
+            .then(|| scaled_mma_form(ctx, a_elem, b_elem, (m, n, k), factor, scale))
+            .flatten()?;
+        Some((kind, a_name, b_name, scale))
+    });
+    let Some((kind, a_name, b_name, scale)) = form else {
         let config = format!(
-            "{} x {} into {}, {} scales, {factor} along k",
+            "{} x {} into {} ({m}x{n}x{k}), {} scales, {factor} along k",
             a_elem.disp(ctx),
             b_elem.disp(ctx),
             cd_elem.disp(ctx),
@@ -676,13 +676,16 @@ pub(crate) fn mma_manual_scaled(
     let c_regs = RegisterForm::Scalar.split(ctx, rw, c_val);
     let reg_tys: Vec<TypeHandle> = c_regs.iter().map(|reg| reg.get_type(ctx)).collect();
     args.extend(c_regs);
+    const SELECTOR_BITS: u32 = 16;
+    const ZERO_SELECTOR: i128 = 0;
     for scales in [op.scales_a(ctx), op.scales_b(ctx)] {
         args.push(scales_word(ctx, rw, scales));
-        args.extend((0..2).map(|_| insert_int_const(ctx, rw, 16, 0)));
+        args.push(insert_int_const(ctx, rw, SELECTOR_BITS, ZERO_SELECTOR));
+        args.push(insert_int_const(ctx, rw, SELECTOR_BITS, ZERO_SELECTOR));
     }
 
     let name = format!(
-        "llvm.nvvm.mma.block.scale.m{m}n{n}k{k}.row.col.mxf4nvf4.scale.{factor}x.f32.e2m1.e2m1.f32.{scale}"
+        "llvm.nvvm.mma.block.scale.m{m}n{n}k{k}.row.col.{kind}.scale.{factor}x.f32.{a_name}.{b_name}.f32.{scale}"
     );
     let regs = call_returning_registers(ctx, rw, &name, reg_tys, args);
 
@@ -693,6 +696,37 @@ pub(crate) fn mma_manual_scaled(
 
     rw.erase_operation(ctx, old_op);
     Ok(())
+}
+
+/// The NVVM intrinsic family and operand type names for a supported block-scaled `mma` into `f32`,
+/// or `None` when NVPTX has no lowering for it.
+fn scaled_mma_form(
+    ctx: &Context,
+    a_elem: TypeHandle,
+    b_elem: TypeHandle,
+    shape: (usize, usize, usize),
+    factor: usize,
+    scale: &'static str,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let pairs = |elem: TypeHandle| elem.deref(ctx).is::<Float4E2M1x2Type>();
+    let fp8 = |elem: TypeHandle| {
+        let elem = elem.deref(ctx);
+        elem.is::<Float8E4M3Type>()
+            .then_some("e4m3")
+            .or_else(|| elem.is::<Float8E5M2Type>().then_some("e5m2"))
+    };
+    match factor {
+        1 if shape == (16, 8, 32) && scale == "ue8m0" => {
+            Some(("mxf8f6f4", fp8(a_elem)?, fp8(b_elem)?))
+        }
+        2 if shape == (16, 8, 64) && pairs(a_elem) && pairs(b_elem) && scale == "ue8m0" => {
+            Some(("mxf4nvf4", "e2m1", "e2m1"))
+        }
+        4 if shape == (16, 8, 64) && pairs(a_elem) && pairs(b_elem) => {
+            Some(("mxf4nvf4", "e2m1", "e2m1"))
+        }
+        _ => None,
+    }
 }
 
 /// How the block-scaled intrinsics name a scale type: `e4m3` scales are read unsigned.
@@ -736,20 +770,41 @@ pub(crate) fn ld_matrix(
     let factor = op.factor(ctx).0;
     let transpose = op.transpose(ctx).0;
     let form = op.form(ctx).0;
-    if form != LdMatrixForm::M8N8B16 {
-        return input_err!(op.loc(ctx), MatrixMoveFormUnsupported(format!("{form:?}")));
-    }
-
     let (out_vec_ty, _) = registers_as_vector(ctx, operands_info, out_arr);
     let source = NvptxSpace::Shared.cast(ctx, rw, ptr);
     let word = i32_ty(ctx);
-
-    let name = format!(
-        "llvm.nvvm.ldmatrix.sync.aligned.m8n8.x{factor}{}.b16.{}",
-        transpose_name(transpose),
-        llvm_mangled_ty(ctx, source.get_type(ctx)),
-    );
-    let regs = call_returning_registers(ctx, rw, &name, vec![word; factor], vec![source]);
+    let regs = match form {
+        LdMatrixForm::M8N8B16 => {
+            let name = format!(
+                "llvm.nvvm.ldmatrix.sync.aligned.m8n8.x{factor}{}.b16.{}",
+                transpose_name(transpose),
+                llvm_mangled_ty(ctx, source.get_type(ctx)),
+            );
+            call_returning_registers(ctx, rw, &name, vec![word; factor], vec![source])
+        }
+        // The 16×16 byte matrices of the `sm_120f` family, which PTX reads transposed only and
+        // NVVM has no intrinsic for: inline PTX, two registers a matrix, each unit addressing one
+        // of its rows.
+        LdMatrixForm::M16N16B8 => {
+            let zeros = (0..2 * factor)
+                .map(|_| {
+                    let zero = i32_const_op(ctx, 0);
+                    insert(ctx, rw, &zero)
+                })
+                .collect();
+            // A shared-space address is 32 bits wide, the register PTX names it in.
+            let address = llvm::PtrToIntOp::new(ctx, source, word);
+            let address = insert(ctx, rw, &address);
+            let mut asm = InlineAsm::new(zeros).convergent();
+            let address = asm.input(address);
+            let template = format!(
+                "ldmatrix.sync.aligned.m16n16.x{factor}.trans.shared::cta.b8 {}, [{address}];",
+                asm.tied_operands()
+            );
+            asm.emit(ctx, rw, &template)
+        }
+        _ => return input_err!(op.loc(ctx), MatrixMoveFormUnsupported(format!("{form:?}"))),
+    };
 
     let value = RegisterForm::Word.join(ctx, rw, &regs, out_vec_ty);
     let out_array_ty = registers_array_ty(ctx, operands_info, out_arr);
@@ -793,27 +848,6 @@ pub(crate) fn st_matrix(
     rw.erase_operation(ctx, old_op);
     Ok(())
 }
-
-/// Matrix indices must be lowered before dialect conversion.
-macro_rules! lowered_by_the_polyfill {
-    ($fn_name:ident, $cube_op:ty) => {
-        pub(crate) fn $fn_name(
-            _op: &$cube_op,
-            _ctx: &mut Context,
-            _rw: &mut DialectConversionRewriter,
-            _operands_info: &OperandsInfo,
-        ) -> Result<()> {
-            unreachable!(
-                "`{}` is expanded by `LowerComplexOpPass` on the NVPTX target, which runs \
-                 before this conversion",
-                stringify!($cube_op)
-            )
-        }
-    };
-}
-
-lowered_by_the_polyfill!(row_index, RowIndexOp);
-lowered_by_the_polyfill!(col_index, ColIndexOp);
 
 #[cfg(test)]
 mod tests {

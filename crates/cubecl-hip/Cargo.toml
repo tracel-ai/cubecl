@@ -29,25 +29,18 @@ std = [
     "cubecl-server/std",
     "cubecl-common/std",
     "cubecl-core/std",
-    "cubecl-cpp/std",
+    "cubecl-cpp?/std",
 ]
 
-cpp = []
+cpp = ["dep:cubecl-cpp", "cubecl-cpp/hip"]
 
-pliron-dump = ["cubecl-cpp/pliron-dump", "cubecl-llvm/pliron-dump"]
+pliron-dump = ["cubecl-cpp?/pliron-dump", "cubecl-llvm/pliron-dump"]
 rocwmma = []
 
-tracing = [
-    "dep:tracing",
-    "cubecl-server/tracing",
-    "cubecl-common/tracing",
-    "cubecl-core/tracing",
-]
 
 [dependencies]
 # Runtime Deps
 log = { workspace = true }
-tracing = { workspace = true, features = ["attributes"], optional = true }
 
 cubecl-common = { workspace = true, default-features = true, features = [
     "std",
@@ -57,9 +50,8 @@ cubecl-environment = { workspace = true }
 cubecl-core = { workspace = true, features = [
     "amd",
 ] }
-cubecl-cpp = { workspace = true, features = [
-] }
-cubecl-hip-sys = { version = "7.14.6085001" }
+cubecl-cpp = { workspace = true, optional = true }
+cubecl-hip-sys = { version = "7.14.6085002" }
 cubecl-llvm = { workspace = true, features = [
     "std",
     "amdgpu",

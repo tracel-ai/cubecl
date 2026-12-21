@@ -131,6 +131,34 @@ pub struct MultiplyAccumulateOp {
 }
 synchronizes!(MultiplyAccumulateOp, SyncScope::Plane);
 
+/// `acc += lhs · rhs` over a cube-scoped accumulator, reading `lhs` (`m × k`) and `rhs` (`k × n`)
+/// from memory as it multiplies, each at its stride and laid out as its layout says.
+#[cube_op(name = "matrix.multiply_accumulate_from")]
+#[result_ty(none)]
+#[op_traits(CanMaterialize, HasSideEffects)]
+pub struct MultiplyAccumulateFromOp {
+    pub lhs: Value,
+    pub lhs_stride: Value,
+    pub rhs: Value,
+    pub rhs_stride: Value,
+    pub acc: Value,
+    pub lhs_layout: MatrixLayoutAttr,
+    pub rhs_layout: MatrixLayoutAttr,
+}
+synchronizes!(MultiplyAccumulateFromOp, SyncScope::Cube);
+
+#[op_interface_impl]
+impl MemoryEffectsOp for MultiplyAccumulateFromOp {
+    fn memory_effects(&self, ctx: &Context) -> Vec<MemoryEffect> {
+        vec![
+            MemoryEffect::Read((self.lhs(ctx), Extent::Unknown).into()),
+            MemoryEffect::Read((self.rhs(ctx), Extent::Unknown).into()),
+            MemoryEffect::Read(MemoryLocation::exact_pointer(self.acc(ctx))),
+            MemoryEffect::Write(MemoryLocation::exact_pointer(self.acc(ctx))),
+        ]
+    }
+}
+
 /// Cast a matrix from one type to another.
 /// Note: Unlike most matrix ops, this does not have implicit synchronization because there's no
 /// coordination between threads.
@@ -144,22 +172,27 @@ pub struct CastOp {
     pub output: Value,
 }
 
-#[cube_op(name = "matrix.row_index")]
-#[result_ty(fixed = IntegerType::get(ctx, 32, Signedness::Unsigned).into())]
-#[op_traits(CanMaterialize, Pure)]
-pub struct RowIndexOp {
-    pub lane_id: Value,
-    pub i: Value,
-    pub matrix_ty: MatrixTypeAttr,
-}
-
-#[cube_op(name = "matrix.col_index")]
-#[result_ty(fixed = IntegerType::get(ctx, 32, Signedness::Unsigned).into())]
-#[op_traits(CanMaterialize, Pure)]
-pub struct ColIndexOp {
-    pub lane_id: Value,
-    pub i: Value,
-    pub matrix_ty: MatrixTypeAttr,
+/// Copy the cells a lane holds of a fragment into an array of registers, in the order the
+/// target's element positions place them. Only a compiler that states its fragment positions
+/// lowers it.
+///
+/// # Assumptions
+///
+/// - `registers` holds exactly the cells a lane holds of `matrix`.
+///
+/// # Guarantees
+///
+/// - Cell `i` of `registers`, counted across them, is the lane's `i`-th element of `matrix` in
+///   the order of the target's element positions.
+/// - `matrix` is left as it is.
+#[cube_op(name = "matrix.registers")]
+#[result_ty(none)]
+#[op_traits(CanMaterialize, HasSideEffects)]
+pub struct RegistersOp {
+    #[operand(ptr_read)]
+    pub matrix: Value,
+    #[operand(ptr_write)]
+    pub registers: Value,
 }
 
 #[cube_op(name = "matrix.ldmatrix")]

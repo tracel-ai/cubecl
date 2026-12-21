@@ -1,5 +1,6 @@
 use super::{CaptureStatus, DeviceCaptures, Handle};
 use crate::kernel::BufferIOAttr;
+use crate::storage::HostImport;
 use crate::{
     client::Client,
     compiler::CompilationError,
@@ -13,7 +14,7 @@ use crate::{
     },
     poison::DevicePoison,
     server::{BufferBinding, KernelResource, PeerBinding},
-    storage::{ComputeStorage, ManagedResource},
+    storage::{ManagedResource, StorageAllocator},
     tma::{OobFill, TensorMapFormat, TensorMapInterleave, TensorMapPrefetch, TensorMapSwizzle},
 };
 use alloc::{boxed::Box, collections::BTreeSet, string::String, sync::Arc, vec::Vec};
@@ -86,6 +87,18 @@ pub enum ProfileError {
     /// An execution error happened during profiling
     #[error("An execution error happened during profiling\nCaused by:\n  {0}")]
     Server(#[from] Box<ServerError>),
+}
+
+impl ProfileError {
+    /// Whether the window failed on a defect of the kernel it profiled, rather than on the
+    /// profiling: a kernel whose own code panicked as it was expanded.
+    pub fn is_expansion_panic(&self) -> bool {
+        match self {
+            Self::Launch(error) => error.is_expansion_panic(),
+            Self::Server(error) => error.is_expansion_panic(),
+            Self::Unknown { .. } | Self::NotRegistered { .. } | Self::NotMeasured { .. } => false,
+        }
+    }
 }
 
 /// A failure during a profiling window invalidates the measurement, whatever
@@ -352,6 +365,12 @@ pub enum LaunchError {
     #[error("The device was poisoned during launch\nCaused by:\n  {0}")]
     DevicePoisoned(#[from] DevicePoison),
 
+    /// A value registered for the launch does not fit the kernel's address
+    /// type, so the kernel would read it truncated and address the wrong
+    /// memory. Boxed, so the error a launch carries stays small.
+    #[error("A launch argument does not fit the kernel's address type\n{0}")]
+    ArgumentOverflow(Box<ArgumentOverflow>),
+
     /// Unknown launch error.
     #[error(
         "An unknown error happened during launch\nCaused by:\n  {reason}\nBacktrace\n{backtrace}"
@@ -410,6 +429,45 @@ pub enum ResourceLimitError {
     },
 }
 
+/// A value registered for a launch that the integer type the kernel reads it
+/// as cannot hold: a tensor's shape, stride or buffer length, or a `usize` or
+/// `isize` scalar, all read as the kernel's address type.
+///
+/// Converting it anyway would hand the kernel the value truncated, and the
+/// kernel would address memory other than the argument's with no error, so
+/// the launch is refused instead and its outputs carry this error.
+#[derive(Error, Clone, PartialEq, Eq)]
+#[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]
+#[error(
+    "Kernel `{kernel}` cannot launch: argument `{argument}` has {quantity} {value}, outside the \
+     range of `{ty}`, the type its address type reads it as. Launch the kernel with a wider \
+     address type (`AddressType::U64`)."
+)]
+pub struct ArgumentOverflow {
+    /// The name of the kernel the argument was registered for.
+    pub kernel: String,
+    /// The name of the argument, as the kernel's signature spells it.
+    pub argument: String,
+    /// Which of the argument's values overflowed, such as `stride 1`.
+    pub quantity: String,
+    /// The value that does not fit.
+    pub value: i128,
+    /// The integer type the kernel reads the value as, such as `u32`.
+    pub ty: String,
+}
+
+impl From<ArgumentOverflow> for LaunchError {
+    fn from(overflow: ArgumentOverflow) -> Self {
+        Self::ArgumentOverflow(Box::new(overflow))
+    }
+}
+
+impl core::fmt::Debug for ArgumentOverflow {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_fmt(format_args!("{self}"))
+    }
+}
+
 impl LaunchError {
     /// Whether the device that emitted the error is poisoned.
     pub fn is_device_poisoned(&self) -> bool {
@@ -428,6 +486,14 @@ impl LaunchError {
             _ => false,
         }
     }
+
+    /// Whether [`CompilationError::ExpansionPanicked`] stopped the launch.
+    pub fn is_expansion_panic(&self) -> bool {
+        matches!(
+            self,
+            Self::CompilationError(CompilationError::ExpansionPanicked { .. })
+        )
+    }
 }
 
 impl core::fmt::Debug for LaunchError {
@@ -443,7 +509,7 @@ impl core::fmt::Debug for ResourceLimitError {
 }
 
 /// A collective operation between the devices of one runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]
 pub enum Collective {
     /// Setting up the communication between a group of devices.
@@ -721,6 +787,17 @@ impl ServerError {
         }
     }
 
+    /// Whether an expansion panic is among the failures this reports, under the read of a buffer
+    /// it left unwritten or beside failures of other launches.
+    pub fn is_expansion_panic(&self) -> bool {
+        match self {
+            Self::Launch(error) => error.is_expansion_panic(),
+            Self::Unwritten { root, .. } => root.is_expansion_panic(),
+            Self::Several { errors, .. } => errors.iter().any(Self::is_expansion_panic),
+            _ => false,
+        }
+    }
+
     /// Whether the device that emitted the error is poisoned.
     ///
     /// The other half of [`is_refusal`](Self::is_refusal): a refusal says
@@ -781,6 +858,33 @@ pub trait Server:
         stream_id: StreamId,
     ) -> Result<(), ServerError>;
 
+    /// A handle to `host`, which this device's kernels then read in place, on the given
+    /// [stream](StreamId).
+    ///
+    /// # Guarantees
+    ///
+    /// Every implementation keeps `host` until the last work queued on it completes, on any
+    /// stream, refuses every launch that may write it
+    /// ([`forbidden_writes`](KernelArguments::forbidden_writes)), and refuses the import while a
+    /// stream records a graph.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::HostMemoryRefused`] when the device imports no host memory, which is the
+    /// default, or no atomic range, a stream records a graph, or the driver refuses it.
+    fn import_host_memory(
+        &mut self,
+        host: HostImport,
+        stream_id: StreamId,
+    ) -> Result<Handle, ServerError> {
+        let _ = stream_id;
+        Err(IoError::HostMemoryRefused {
+            reason: alloc::format!("this runtime imports no host memory ({host:?})").into(),
+            backtrace: BackTrace::capture(),
+        }
+        .into())
+    }
+
     /// Reserves N [Bytes] of the provided sizes to be used as staging to load data.
     fn staging(
         &mut self,
@@ -807,7 +911,7 @@ pub trait Server:
     /// write one of these buffers failed, whichever stream it ran on — copying
     /// bytes out would hand back whatever was in memory before. Every
     /// implementation asks
-    /// `FailureStore::ensure_written` (in `cubecl-server`) before it copies
+    /// `MultiStream::ensure_written` (in `cubecl-server`) before it copies
     /// anything.
     fn read(
         &mut self,
@@ -839,6 +943,34 @@ pub trait Server:
         handles: Vec<BufferBinding>,
         stream_id: StreamId,
     ) -> Result<(), ServerError>;
+
+    /// Like [`check`](Self::check), parking behind deferred launches when the server batches
+    /// compilation instead of resolving them on arrival.
+    ///
+    /// Returns `Ok(None)` when the check completed immediately with no failures,
+    /// `Ok(Some(future))` whenever pending launches were queued ahead of the check (including
+    /// when this call triggers their resolution) so the outcome surfaces through `future`, or
+    /// `Err` when an immediate check found failures. By default, runs [`check`](Self::check)
+    /// immediately and returns `Ok(None)`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Performs no device barrier.
+    /// - Checks `handles` against all launches issued before this call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error immediately or through the returned future for buffer failures on
+    /// `handles` ([`ServerError::Several`], or another [`ServerError`] from the server), or a
+    /// [`ServerError`] when awaiting a returned future whose server dropped or whose preceding
+    /// batch panicked while waiting.
+    fn check_async(
+        &mut self,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> Result<Option<DynFut<Result<(), ServerError>>>, ServerError> {
+        self.check(handles, stream_id).map(|()| None)
+    }
 
     /// Executes the `kernel` over the given memory `handles`.
     ///
@@ -882,13 +1014,10 @@ pub trait Server:
     /// queues nothing.
     fn compile_queued(&mut self) {}
 
-    /// Prepare `stream_id` for an upcoming graph capture. Call this
-    /// **before** the warmup run: the capture window allocates nothing, so it
-    /// reuses what the warmup run left in the pools, and every page the
+    /// Prepare `stream_id` for an upcoming graph capture, before the work is
+    /// planned: each planning run grows the pools to what the recorded run
+    /// asks for, since the capture window allocates nothing, and every page the
     /// recording touches is guarded for the graph's lifetime.
-    ///
-    /// Prefer having kernels already **autotuned before** this call, so the
-    /// warmup run allocates what the recorded run asks for and nothing else.
     ///
     /// A no-op by default (harmless on backends without graph support).
     fn graph_prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -896,15 +1025,77 @@ pub trait Server:
         Ok(())
     }
 
+    /// [`graph_prepare`](Server::graph_prepare) a retry of the recording just
+    /// refused on `stream_id` for keeping a buffer it placed as a temporary,
+    /// or for missing more launch infos than its planning run left room for,
+    /// and answer whether there was one: nothing is prepared otherwise.
+    ///
+    /// The refused recording's allocations place the retry's first planning
+    /// run, so that run grows the room apart for every buffer the recording
+    /// kept, and the room for as many infos as it missed is made before the
+    /// next recording. A recording follows that run, never the refused one:
+    /// its window adds no page. A capture prepared with `graph_prepare`
+    /// forgets them.
+    ///
+    /// `false` by default, for a backend that refuses no recording that way.
+    ///
+    /// # Errors
+    ///
+    /// As [`graph_prepare`](Server::graph_prepare).
+    fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        let _ = stream_id;
+        Ok(false)
+    }
+
+    /// End a planning run of the work a capture on `stream_id` is about to
+    /// record, and answer whether it kept the buffers the run before it kept.
+    ///
+    /// The last run is the recording's plan: what it left allocated is the
+    /// work's output, which the recorded run places on room no other graph's
+    /// replay writes, and a recorded run that keeps a buffer the plan does
+    /// not does not seal. The run's launches are the client's to discard (see
+    /// [`Client::capture`](crate::client::Client::capture)).
+    ///
+    /// `true` by default, for a backend whose graphs share no room and so
+    /// need no plan.
+    ///
+    /// # Errors
+    ///
+    /// When `stream_id` has no prepared capture whose window is still closed, or another
+    /// logical stream on the same backend stream prepared it.
+    fn graph_end_run(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        let _ = stream_id;
+        Ok(true)
+    }
+
+    /// Start the next planning run of the work a capture on `stream_id` is
+    /// about to record, once the last one ended with
+    /// [`graph_end_run`](Server::graph_end_run). The first run starts with
+    /// [`graph_prepare`](Server::graph_prepare). Between two runs, what the
+    /// stream allocates is not the work's: it is left out of the plan, and
+    /// kept off the room other graphs' replays write.
+    ///
+    /// A no-op by default, for a backend whose graphs share no room.
+    ///
+    /// # Errors
+    ///
+    /// When `stream_id` has no prepared capture whose window is still closed,
+    /// another logical stream on the same backend stream prepared it, or a
+    /// run is already under way.
+    fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let _ = stream_id;
+        Ok(())
+    }
+
     /// Begin recording the launches issued on `stream_id` into a graph instead
     /// of executing them, so the sequence can later be
     /// [replayed](Server::replay) without paying the launch path again.
-    /// Call [`graph_prepare`](Server::graph_prepare) and warm up first.
+    /// Call [`graph_prepare`](Server::graph_prepare) and plan first.
     ///
     /// Between this call and [`end_capture`](Server::end_capture) the
     /// stream must not synchronize — a read, a sync or a profile either aborts
     /// the capture or is refused — and should not allocate fresh device memory,
-    /// which `graph_prepare` plus a warmup run is what avoids. Whether an
+    /// which `graph_prepare` plus a planning run is what avoids. Whether an
     /// operation the window cannot record fails the call or fails
     /// `end_capture`, and whether a mid-window allocation is fatal, is the
     /// backend's to say; see `StreamCapture` in `cubecl-server`.
@@ -977,19 +1168,41 @@ pub trait Server:
     /// # Errors
     ///
     /// Refused while a stream records a graph: releasing memory waits on the
-    /// device, and a wait on a stream that records aborts its capture.
+    /// device, and a wait on a stream that records aborts its capture. The
+    /// driver's failure to wait for the work before a host memory import's release.
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError>;
+
+    /// Bytes the device could still allocate for the buffers of `stream_id`
+    /// beyond what this server's pools hold, as the driver reports them at the
+    /// moment of the call. An implementation answers the driver's figure for
+    /// the memory those buffers are bound to, or `None` when the driver gives
+    /// none.
+    ///
+    /// # Guarantees
+    ///
+    /// - The figure counts what other processes, the driver and the display
+    ///   hold as used.
+    /// - `Some(0)` means the device is full; `None` means the figure is
+    ///   unknown, including when the driver failed to answer.
+    fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
+        None
+    }
 
     /// Enable collecting timestamps.
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError>;
 
     /// Enable collecting timestamps from the next kernel launched on the
-    /// stream, for a window that holds one launch.
+    /// stream.
     ///
     /// A window opened where the stream is also holds the host preparing that
-    /// launch, which an idle device counts as device time. A backend that can
-    /// stamp the launch itself overrides this; the default opens the window
-    /// where the stream is, as [`start_profile`](Self::start_profile) does.
+    /// launch, which an idle device counts as device time. Opened at the
+    /// launch, the window holds that kernel and everything after it on the
+    /// stream, the host gaps between later launches included.
+    ///
+    /// A backend that can stamp the launch itself overrides this, and a window
+    /// that sees no launch then runs from where it opened. The default opens
+    /// the window where the stream is, as [`start_profile`](Self::start_profile)
+    /// does.
     fn start_profile_at_launch(
         &mut self,
         stream_id: StreamId,
@@ -1027,19 +1240,25 @@ pub trait Server:
 /// type is the backend's own, and only a caller that names the backend can
 /// receive one.
 pub trait ServerStorage: Server {
-    /// The [storage](ComputeStorage) type defines how data is stored and accessed.
-    type Storage: ComputeStorage;
+    /// The [storage](StorageAllocator) type defines how data is stored and accessed.
+    type Storage: StorageAllocator;
     /// Given a resource handle, returns the storage resource.
     ///
     /// The same claim check a read makes guards this too: a buffer a failed
     /// launch never filled reports the failure rather than handing back a
     /// pointer to whatever was there before. It costs a field read on a slice
     /// the resolution walks anyway.
+    ///
+    /// # Errors
+    ///
+    /// An implementation refuses a binding the device may not write, such as
+    /// read-only [imported](crate::client::Client::import_host_memory) host
+    /// memory, since whoever holds the raw resource could write it.
     fn get_resource(
         &mut self,
         binding: BufferBinding,
         stream_id: StreamId,
-    ) -> Result<ManagedResource<<Self::Storage as ComputeStorage>::Resource>, ServerError>;
+    ) -> Result<ManagedResource<<Self::Storage as StorageAllocator>::Resource>, ServerError>;
 }
 
 /// An ID unique to any unordered combination of devices.
@@ -1098,7 +1317,7 @@ pub struct Reduction {
 /// the same two answers the rest of the server gives: ask whether the source
 /// carries a failure on the way in (as [`read`](Server::read) does
 /// through
-/// `FailureStore::ensure_written` in `cubecl-server`),
+/// `MultiStream::ensure_written` in `cubecl-server`),
 /// and taint the destination on the way out when the operation fails (as a
 /// failed [`launch`](Server::launch) does). Skipping either lets a
 /// collective reduce stale bytes across every device in the group, or leave a
@@ -1326,7 +1545,10 @@ pub trait ServerCommunication {
     /// names, for kernels on other devices to bind.
     ///
     /// The caller keeps the allocation bound for as long as it hands the
-    /// address out, which keeps it in place.
+    /// address out, which keeps it in place. The allocation is
+    /// [shared](crate::memory_management::ManagedMemoryDescriptor::share) once
+    /// it answers: its write failures live in its record from then on, for
+    /// this device and its peers alike.
     ///
     /// # Errors
     ///
@@ -1338,14 +1560,16 @@ pub trait ServerCommunication {
         Err(ServerError::no_device_transport(Collective::PeerAccess))
     }
 
-    /// A kernel on another device finished enqueuing the writes it makes to
-    /// `written`, buffers of this device: the failure that stopped it, or
-    /// `None` when it was enqueued.
+    /// Work outside this device that was to write `written`, buffers of this
+    /// device, finished: the failure that stopped it, or `None` when it was
+    /// enqueued. Peers record their writes on shared memory instead, so the
+    /// caller is a copy between devices.
     ///
     /// A failure taints them as a failed launch here would, so a read fails
     /// on the cause, and an enqueued write releases a failure they carried.
-    /// The default does nothing: a runtime without peer access never shares
-    /// a buffer.
+    /// The default does nothing. A runtime that
+    /// [imports](crate::client::Client::import_host_memory) host memory taints
+    /// them, which a host copy of a failed import relies on.
     #[allow(unused_variables)]
     fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {}
 }
@@ -1390,7 +1614,7 @@ impl SendOutcome {
 
 /// Where a server sends the device windows of one communication part and of a compute stream's
 /// wait, for an observer that times communications
-/// ([`KernelsAndCommunications`](crate::logging::Timed::KernelsAndCommunications)).
+/// ([`KernelsAndCommunications`](crate::logging::TimedExecutions::KernelsAndCommunications)).
 ///
 /// The observer holds each window unread from the moment it is issued. One the server never
 /// sends, for a part refused before it ran or recorded inside a graph capture, reads back empty.
@@ -1643,10 +1867,10 @@ pub enum IoError {
     ///
     /// A stream recording a graph reserves this way: an allocation would
     /// become part of the recording, and a hardware graph holding one cannot
-    /// be relaunched. The warmup before a capture is what leaves the pools
+    /// be relaunched. The planning run before a capture is what leaves the pools
     /// holding what the recorded run asks for.
     #[error(
-        "No room for {size} bytes in the memory held, and no page may be added (a graph capture is recording: warm up with the same workload first)\n{backtrace}"
+        "No room for {size} bytes in the memory held, and no page may be added (a graph capture is recording: plan the same work first)\n{backtrace}"
     )]
     PageUpdateForbidden {
         /// The size of the allocation in bytes.
@@ -1673,6 +1897,22 @@ pub enum IoError {
         backtrace: BackTrace,
     },
 
+    /// An allocation needs a new page, and its pool already holds as many
+    /// pages as a memory location can number.
+    ///
+    /// A cleanup returns the pages nothing lives on, so reclaiming and
+    /// retrying is a reasonable response.
+    #[error(
+        "Can't allocate {size} bytes: its memory pool already holds the most pages a location can number\n{backtrace}"
+    )]
+    PagesExhausted {
+        /// The size of the allocation in bytes.
+        size: u64,
+        /// The captured backtrace.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
+
     /// Strides aren't supported for this copy operation on this runtime
     #[error("the provided strides are not supported for this operation\n{backtrace}")]
     UnsupportedStrides {
@@ -1691,15 +1931,10 @@ pub enum IoError {
         reason: Reason,
     },
 
-    /// The storage backend holds no allocation for a handle's storage id.
-    ///
-    /// One layer below [`IoError::NotFound`]: there the memory manager could
-    /// not route a binding to a slice, here the routing succeeded and the
-    /// allocation the slice names is gone. A handle outliving its page, or a
-    /// storage id a deallocation retired, reaches the storage this way.
-    #[error("the storage holds no allocation for that handle: {reason}\n{backtrace}")]
-    StorageHandleNotFound {
-        /// Which id was looked up, and in which storage.
+    /// A binding's offsets reach past the end of the memory it binds.
+    #[error("the binding reaches past the end of its memory: {reason}\n{backtrace}")]
+    BindingOutOfBounds {
+        /// The offsets, and the size of the memory they trim.
         reason: Reason,
         /// The backtrace.
         #[cfg_attr(serializable, serde(skip))]
@@ -1739,6 +1974,19 @@ pub enum IoError {
     Unknown {
         /// Details of the error
         description: String,
+        /// The backtrace.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
+
+    /// Host memory could not be allocated, or a device could not import it: a pinning or
+    /// registration limit of the driver, a range the device cannot import, or a device that
+    /// imports none
+    /// ([`Features::host_memory_import`](cubecl_ir::features::Features::host_memory_import)).
+    #[error("host memory refused: {reason}\n{backtrace}")]
+    HostMemoryRefused {
+        /// What was asked, and what refused it.
+        reason: Reason,
         /// The backtrace.
         #[cfg_attr(serializable, serde(skip))]
         backtrace: BackTrace,
@@ -1810,6 +2058,13 @@ pub struct KernelArguments {
     /// Packed scalars and metadata. First scalars sorted by type, then static metadata,
     /// then dynamic metadata.
     pub info: MetadataBindingInfo,
+    /// Why the arguments cannot be launched, found while they were
+    /// registered: a value `info` would have held truncated, above all.
+    ///
+    /// `info` still has the layout the kernel expects, so the launch compiles
+    /// as any other would; a server refuses to run it with this error, which
+    /// its outputs then carry to whoever reads them.
+    pub argument_error: Option<LaunchError>,
 }
 
 impl core::fmt::Display for KernelArguments {
@@ -1827,6 +2082,20 @@ impl KernelArguments {
     /// Create a new bindings struct
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether these arguments can be launched: a server checks it where its
+    /// launch would start running, so the error claims the launch's outputs.
+    ///
+    /// # Errors
+    ///
+    /// The [`argument_error`](Self::argument_error) found while the arguments
+    /// were registered.
+    pub fn check_arguments(&self) -> Result<(), LaunchError> {
+        match &self.argument_error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
     }
 
     /// Add a buffer binding
@@ -1955,6 +2224,27 @@ impl KernelArguments {
                     .map(|io| io.is_writable())
                     .unwrap_or(true);
                 written.then_some(binding)
+            })
+    }
+
+    /// The buffers the device may not write, such as
+    /// [imported](crate::client::Client::import_host_memory) host memory, that the kernel may
+    /// write per `compiled`, the compiler's own answer: a launch with any is refused, and these
+    /// are the ones it fails. A buffer the compiler kept no answer for counts as written, since
+    /// the caller's declaration cannot vouch for a kernel it did not compile.
+    pub fn forbidden_writes<'a>(
+        &'a self,
+        compiled: Option<&'a [BufferIOAttr]>,
+    ) -> impl Iterator<Item = &'a BufferBinding> {
+        self.resources
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, resource)| {
+                let binding = resource.local_binding()?;
+                let written = compiled
+                    .and_then(|io| io.get(index))
+                    .is_none_or(|io| io.is_writable());
+                (!binding.memory.descriptor().is_device_writable() && written).then_some(binding)
             })
     }
 
@@ -2498,6 +2788,75 @@ mod tests {
             !group(Vec::new()).is_refusal(),
             "an empty group refuses nothing"
         );
+    }
+
+    /// The launch failure of a kernel whose own code panicked as it was expanded.
+    fn expansion_panic() -> LaunchError {
+        LaunchError::CompilationError(CompilationError::ExpansionPanicked {
+            kernel: "kernel".into(),
+            message: "an assertion failed".into(),
+            backtrace: Default::default(),
+        })
+    }
+
+    #[test_log::test]
+    fn an_expansion_panic_is_found_at_the_root() {
+        let unwritten = ServerError::Unwritten {
+            failure: 1,
+            claimed: 1,
+            chain: Vec::new(),
+            root: alloc::boxed::Box::new(ServerError::Launch(expansion_panic())),
+            backtrace: Default::default(),
+        };
+        let several = ServerError::Several {
+            errors: vec![ServerError::TornDown, unwritten],
+            backtrace: Default::default(),
+        };
+
+        assert!(several.is_expansion_panic());
+    }
+
+    #[test_log::test]
+    fn a_failure_no_launch_caused_is_no_expansion_panic() {
+        assert!(!ServerError::TornDown.is_expansion_panic());
+    }
+
+    #[test_log::test]
+    fn a_launch_stopped_by_an_expansion_panic_says_so() {
+        assert!(expansion_panic().is_expansion_panic());
+    }
+
+    #[test_log::test]
+    fn a_launch_a_compiler_refused_is_no_expansion_panic() {
+        let refused = LaunchError::CompilationError(CompilationError::Generic {
+            reason: "no such intrinsic on this target".into(),
+            backtrace: Default::default(),
+        });
+
+        assert!(!refused.is_expansion_panic());
+    }
+
+    #[test_log::test]
+    fn a_window_finds_the_expansion_panic_its_launch_met() {
+        let error = ProfileError::Launch(expansion_panic());
+
+        assert!(error.is_expansion_panic());
+    }
+
+    #[test_log::test]
+    fn a_window_finds_the_expansion_panic_the_server_reports() {
+        let error = ProfileError::from(ServerError::Launch(expansion_panic()));
+
+        assert!(error.is_expansion_panic());
+    }
+
+    #[test_log::test]
+    fn a_window_that_was_lost_met_no_expansion_panic() {
+        let error = ProfileError::NotRegistered {
+            backtrace: Default::default(),
+        };
+
+        assert!(!error.is_expansion_panic());
     }
 
     /// Every fallback over-names: a kernel the compiler kept no answer for,

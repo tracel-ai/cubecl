@@ -5,15 +5,18 @@
 //! timeout, a GPU that went away. `Device::destroy` loses it on purpose through
 //! the same path, and the device-lost callback fires just as it would then.
 //!
-//! Every sync point after that must fail and say the device is poisoned, never
-//! panic.
+//! Every sync point and host memory import after that must fail and say the device
+//! is poisoned, never panic.
 
+use cubecl_common::bytes::Bytes;
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
+use cubecl_core::storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange};
 use cubecl_server::runtime::Runtime;
 use cubecl_wgpu::{
     AutoGraphicsApi, RuntimeOptions, WgpuDevice, WgpuRuntime, init_device, init_setup,
 };
+use std::sync::Arc;
 
 #[cube(launch)]
 fn fill(out: &mut [u32]) {
@@ -23,7 +26,7 @@ fn fill(out: &mut [u32]) {
 }
 
 #[test]
-fn a_poisoned_device_surfaces_at_every_sync_point() {
+fn a_poisoned_device_surfaces_at_every_sync_point_and_import() {
     let setup = init_setup::<AutoGraphicsApi>(&WgpuDevice::default(), RuntimeOptions::default());
     let wgpu_device = setup.device.clone();
     let device = init_device(setup, RuntimeOptions::default());
@@ -61,4 +64,13 @@ fn a_poisoned_device_surfaces_at_every_sync_point() {
     eprintln!("read after the poisoning: {read:?}");
     let read = read.expect_err("nothing written after the poisoning can be trusted");
     assert!(read.is_device_poisoned(), "got: {read}");
+
+    if client.features().host_memory_import {
+        let size = HOST_MEMORY_ALIGNMENT_BYTES;
+        let memory = Arc::new(Bytes::zeroed_aligned(size, size).unwrap());
+        let range = HostRange::new(memory.clone(), 0..size as u64).unwrap();
+        let import = client.import_host_memory(range);
+        let import = import.expect_err("a poisoned device must refuse an import");
+        assert!(import.is_device_poisoned(), "got: {import}");
+    }
 }

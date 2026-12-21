@@ -10,27 +10,18 @@
 //! device they run on.
 
 use cubecl_core::{
-    self as cubecl,
-    cmma::{MatrixIdent, MatrixLayout, MatrixShape, MatrixType},
+    cmma::{MatrixLayout, MatrixShape},
     ir::{
-        ContiguousElements, MmaProperties,
-        dialect::matrix::{ColIndexOp, MmaManualOp, RowIndexOp},
-        interfaces::TypedExt,
-        prelude::*,
+        MmaLanes, MmaProperties, SIMDGROUP_CELLS_PER_LANE, dialect::matrix::MmaManualOp,
+        interfaces::TypedExt, prelude::*,
     },
-    prelude::*,
 };
 use itertools::Itertools;
-use pliron::{context::Context, r#type::TypedHandle, value::Value};
 
 use crate::{
     metal::{arch::MetalArchitecture, metal_op, supported_cmma_combinations_metal},
-    shared::{CppValue, SupportedMmaCombinations, lowering::LowerOp, ty::TypeExtCPP},
-    target::Metal,
+    shared::{CppValue, SupportedMmaCombinations, ty::TypeExtCPP},
 };
-
-/// The cells a lane holds of any operand: two adjacent columns of one row.
-const CELLS_PER_LANE: usize = 2;
 
 /// The manual MMA shapes and types: those of the simdgroup matrix, which one instruction runs
 /// either way.
@@ -42,53 +33,13 @@ pub fn supported_mma_combinations_metal(arch: &MetalArchitecture) -> SupportedMm
 pub fn mma_properties_metal() -> MmaProperties {
     MmaProperties {
         register_size_bits: 32,
-        const_plane_size: 32,
+        const_plane_lane_count: 32,
         register_layout_a: MatrixLayout::RowMajor,
         register_layout_b: MatrixLayout::RowMajor,
         register_layout_acc: MatrixLayout::RowMajor,
-        register_duplication_a: 1,
-        register_duplication_b: 1,
-        register_duplication_acc: 1,
-        contiguous_elements: ContiguousElements::new(contiguous_elements_metal),
+        lanes: MmaLanes::Simdgroup,
+        ..MmaProperties::default()
     }
-}
-
-/// A lane's cells sit side by side in a row, whatever the operand.
-fn contiguous_elements_metal(
-    _ctx: &Context,
-    _ident: MatrixIdent,
-    _matrix: TypedHandle<MatrixType>,
-) -> usize {
-    CELLS_PER_LANE
-}
-
-#[op_interface_impl]
-impl LowerOp<Metal> for RowIndexOp {
-    fn lower(&self, scope: &Scope) -> Vec<Value> {
-        let lane_id = self.lane_id(scope.ctx());
-        vec![row_index::expand(scope, lane_id.into()).value(scope)]
-    }
-}
-
-#[op_interface_impl]
-impl LowerOp<Metal> for ColIndexOp {
-    fn lower(&self, scope: &Scope) -> Vec<Value> {
-        let lane_id = self.lane_id(scope.ctx());
-        let i = self.i(scope.ctx());
-        vec![col_index::expand(scope, lane_id.into(), i.into()).value(scope)]
-    }
-}
-
-/// The row lane `lane_id` holds: the same for both of its cells.
-#[cube]
-fn row_index(lane_id: u32) -> u32 {
-    (lane_id / 16) * 4 + (lane_id / 2) % 4
-}
-
-/// The column of the `i`th cell lane `lane_id` holds.
-#[cube]
-fn col_index(lane_id: u32, i: u32) -> u32 {
-    ((lane_id / 8) % 2) * 4 + (lane_id % 2) * 2 + i
 }
 
 metal_op!(MmaManualOp, |op, ctx| {
@@ -117,7 +68,7 @@ metal_op!(MmaManualOp, |op, ctx| {
             registers.name(ctx)
         );
         out.push_str(
-            &(0..CELLS_PER_LANE)
+            &(0..SIMDGROUP_CELLS_PER_LANE)
                 .map(|cell| format!("{name}.thread_elements()[{cell}] = {cells}[{cell}];\n"))
                 .join(""),
         );
@@ -126,7 +77,7 @@ metal_op!(MmaManualOp, |op, ctx| {
     out.push_str("simdgroup_multiply_accumulate(mma_d, mma_a, mma_b, mma_c);\n");
     let cells_d = format!("reinterpret_cast<thread {elem_d}*>({})", frag_d.name(ctx));
     out.push_str(
-        &(0..CELLS_PER_LANE)
+        &(0..SIMDGROUP_CELLS_PER_LANE)
             .map(|cell| format!("{cells_d}[{cell}] = mma_d.thread_elements()[{cell}];\n"))
             .join(""),
     );

@@ -1,24 +1,25 @@
-//! A score weighted by `exp(bias)` cell by cell instead of softmaxed ([`AxisSlices::mul_exp`]),
+//! A score weighted by `exp(bias)` cell by cell instead of softmaxed ([`DimensionSlices::mul_exp`]),
 //! in a unit's registers and in a plane's manual-mma fragments, against the host. The bias is a
 //! decay `-RATE · (query - key)` where the key is no later than the query, the minimum value
 //! where it is later: those cells weigh zero.
 //!
-//! [`AxisSlices::mul_exp`]: cubecl_tile::AxisSlices::mul_exp
+//! [`DimensionSlices::mul_exp`]: cubecl_tile::DimensionSlices::mul_exp
 
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{client::Client, prelude::*, zspace::Shape};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::{
-    Axis, Levels, Partitioning, Semiring, SoftwareMatmul, Space, StageStorage, Stages, Tile,
+    Dimension, Levels, Partitioning, Semiring, SoftwareMatmul, Space, StageStorage, Stages, Tile,
     TileSpec, TileTensor, TileTensorLaunch,
     procedural::{Procedural, Reads, Recipe, RecipeCoords, RecipeExpand},
 };
 
 use super::{Form, implied};
 
-const Q: Axis = Axis(0);
-const S: Axis = Axis(1);
-const D: Axis = Axis(2);
-const V: Axis = Axis(3);
+const Q: Dimension = Dimension(0);
+const S: Dimension = Dimension(1);
+const D: Dimension = Dimension(2);
+const V: Dimension = Dimension(3);
 
 const RATE: f32 = 0.05;
 
@@ -39,8 +40,8 @@ impl Recipe<f32> for Decay {
 }
 
 impl Reads for DecayExpand {
-    fn reads(&self, _scope: &cubecl::ir::Scope, axis: Axis) -> bool {
-        axis == S || axis == Q
+    fn reads(&self, _scope: &cubecl::ir::Scope, dimension: Dimension) -> bool {
+        dimension == S || dimension == Q
     }
 }
 
@@ -50,17 +51,21 @@ impl Reads for DecayExpand {
 fn by_units(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
-    weights: &TileTensor<'_>,
+    weights: &mut TileTensor<'_>,
     rate: f32,
     space: Partitioning,
     #[comptime] rows: usize,
     #[comptime] block: usize,
 ) {
-    let (query, key, weights) = (query.tile(&space), key.tile(&space), weights.tile(&space));
+    let (query, key, weights) = (
+        query.tile(&space),
+        key.tile(&space),
+        weights.tile_mut(&space),
+    );
     let bias =
         Procedural::new::<f32, Decay>(comptime!(space.space().subspace(&[Q, S])), Decay { rate })
             .tile_in::<f32>(&space);
-    let config = comptime!(SoftwareMatmul::new(rows * block));
+    let config = comptime!(SoftwareMatmul::with_register_budget(rows * block));
     for cube in space {
         for unit in cube {
             let (query_u, key_u) = (query.at(&unit), key.at(&unit));
@@ -68,12 +73,8 @@ fn by_units(
             for step in unit.walk() {
                 let bias_s = bias_u.at(&step);
                 let (query_s, key_s) = (query_u.at(&step), key_u.at(&step));
-                let mut score = bias_s.register_accumulator::<f32>(
-                    &query_s,
-                    &key_s,
-                    config,
-                    Semiring::SUM_PROD,
-                );
+                let mut score =
+                    bias_s.register_accumulator::<f32>(&query_s, &key_s, config, Semiring::SumProd);
                 score.mma(&query_s, &key_s);
                 score.along(S).mul_exp::<f32>(&bias_s);
                 score.drained_into(&weights_u.at(&step));
@@ -89,12 +90,16 @@ fn by_units(
 fn by_plane_fragments(
     query: &TileTensor<'_>,
     key: &TileTensor<'_>,
-    weights: &TileTensor<'_>,
+    weights: &mut TileTensor<'_>,
     rate: f32,
     space: Partitioning,
     #[comptime] windowed: bool,
 ) {
-    let (query, key, weights) = (query.tile(&space), key.tile(&space), weights.tile(&space));
+    let (query, key, weights) = (
+        query.tile(&space),
+        key.tile(&space),
+        weights.tile_mut(&space),
+    );
     let bias =
         Procedural::new::<f32, Decay>(comptime!(space.space().subspace(&[Q, S])), Decay { rate })
             .tile_in::<f32>(&space);
@@ -103,15 +108,20 @@ fn by_plane_fragments(
             let walk = plane.walk();
             let mut query_s = query
                 .at(&plane)
-                .stage_for(&walk, StageStorage::Strided, None);
+                .stage_for(&walk, StageStorage::STRIDED, None);
             query_s.copy_from(&query.at(&plane));
             sync_plane();
             let scores = Tile::stage_accumulator::<f32>(&walk, comptime!(vec![Q, S]), &query_s);
-            let window = Tile::scratch::<f32>(&walk, comptime!(vec![Q, S]), StageStorage::Strided);
+            let window = Tile::scratch::<f32>(&walk, comptime!(vec![Q, S]), StageStorage::STRIDED);
             let (bias_p, weights_p) = (bias.at(&plane), weights.at(&plane));
-            let mut stages =
-                Stages::smem_single(&walk, &key.at(&plane), StageStorage::Strided, 1usize, None);
-            stages.pipelined(walk, |slot, stage| {
+            let mut stages = Stages::smem_single(
+                &walk,
+                &key.at(&plane),
+                StageStorage::STRIDED,
+                Pipelining::SINGLE,
+                None,
+            );
+            stages.walk(walk, |slot, stage| {
                 let bias_s = bias_p.at(stage);
                 slot.consume(|key_s| {
                     let mut score = scores.clone();
@@ -200,13 +210,13 @@ fn zeros(client: &Client, shape: [usize; 2]) -> cubecl::std::tensor::TensorHandl
 fn arg(
     handle: &cubecl::std::tensor::TensorHandle,
     dtype: cubecl::ir::ElemType,
-    axes: &[Axis],
+    dimensions: &[Dimension],
 ) -> TileTensorLaunch {
     TileTensorLaunch::new(
         handle.clone().binding().into_tensor_arg(),
         dtype,
         1,
-        TileSpec::direct(axes),
+        TileSpec::direct(dimensions),
     )
 }
 

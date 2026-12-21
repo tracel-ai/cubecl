@@ -7,7 +7,9 @@ use crate::compute::status::checked;
 use cubecl_core::prelude::*;
 use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
+    TargetInfo,
 };
+use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
 use std::ffi::CString;
 use std::sync::Arc;
@@ -15,7 +17,7 @@ use std::sync::Arc;
 /// Loads HIP modules for one device, from the compilation store when it holds
 /// the kernel and from [`HipArtifactCompiler`] when it does not.
 #[derive(Debug)]
-pub(crate) struct HipModules {
+pub struct HipModules {
     compiler: HipArtifactCompiler,
     /// Code objects kept by kernel and by C++ source, so a kernel expanding
     /// to text already compiled skips HIP RTC. The LLVM backend emits a code
@@ -54,8 +56,12 @@ impl HipModules {
     /// `backend` is which one compiles here; see [`cache_namespace`].
     ///
     /// [`DeviceProperties::identity`]: cubecl_core::ir::DeviceProperties::identity
+    ///
+    /// # Assumptions
+    ///
+    /// `fingerprint` matches `compiler`'s device architecture and target options.
     pub fn new(compiler: HipArtifactCompiler, fingerprint: String, backend: HipBackend) -> Self {
-        let fingerprint = cache_namespace(&fingerprint, backend);
+        let fingerprint = cache_namespace(&fingerprint, backend, compiler.options().opt_level);
 
         Self {
             compiler,
@@ -74,12 +80,12 @@ impl CompilationTarget for HipModules {
     type Compiler = HipArtifactCompiler;
     type Loaded = HipCompiledKernel;
 
-    fn compiler(&self) -> &HipArtifactCompiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
-        self.store.persists()
+    fn info(&self) -> TargetInfo<'_, HipArtifactCompiler> {
+        TargetInfo {
+            compiler: &self.compiler,
+            persists: self.store.persists(),
+            compilation_scope: Some(self.store.scope()),
+        }
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<HipArtifact> {
@@ -119,7 +125,7 @@ impl CompilationTarget for HipModules {
         Ok(HipCompiledKernel {
             module,
             func,
-            cube_dim: id.kernel.cube_dim.into(),
+            cube_dim: id.kernel.cube_dim().into(),
             shared_mem_bytes: artifact.shared_mem_bytes,
             io: artifact.io.clone().map(Arc::from),
         })
@@ -134,23 +140,80 @@ impl CompilationTarget for HipModules {
 ///
 /// Both backends emit AMD code objects, so without the backend in the key a stale
 /// artifact from one would load and run happily under the other — tests passing
-/// while measuring nothing.
-fn cache_namespace(fingerprint: &str, backend: HipBackend) -> String {
-    let backend = match backend {
-        HipBackend::Cpp => "cpp",
-        HipBackend::Llvm => "llvm",
-    };
-    format!("{fingerprint}-{backend}")
+/// while measuring nothing. Non-default LLVM optimization levels get their own
+/// namespace so lower-optimization binaries never serve default `O3` runs.
+fn cache_namespace(fingerprint: &str, backend: HipBackend, opt_level: OptimizationLevel) -> String {
+    match backend {
+        #[cfg(feature = "cpp")]
+        HipBackend::Cpp => format!("{fingerprint}-cpp"),
+        HipBackend::Llvm => opt_level.tag_namespace(&format!("{fingerprint}-llvm"), '-'),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use cubecl_server::config::compilation::OptimizationLevel;
+
     /// See [`super::cache_namespace`] for why this must hold.
+    #[cfg(feature = "cpp")]
     #[test]
     fn cache_namespace_separates_backends() {
         assert_ne!(
-            super::cache_namespace("gfx1201-abc", crate::compiler::HipBackend::Cpp),
-            super::cache_namespace("gfx1201-abc", crate::compiler::HipBackend::Llvm),
+            super::cache_namespace(
+                "gfx1201-abc",
+                crate::compiler::HipBackend::Cpp,
+                OptimizationLevel::O3
+            ),
+            super::cache_namespace(
+                "gfx1201-abc",
+                crate::compiler::HipBackend::Llvm,
+                OptimizationLevel::O3
+            ),
         );
+    }
+
+    #[test]
+    fn cache_namespace_separates_opt_levels() {
+        assert_eq!(
+            super::cache_namespace(
+                "gfx1201-abc",
+                crate::compiler::HipBackend::Llvm,
+                OptimizationLevel::O3
+            ),
+            "gfx1201-abc-llvm"
+        );
+        assert_ne!(
+            super::cache_namespace(
+                "gfx1201-abc",
+                crate::compiler::HipBackend::Llvm,
+                OptimizationLevel::O3
+            ),
+            super::cache_namespace(
+                "gfx1201-abc",
+                crate::compiler::HipBackend::Llvm,
+                OptimizationLevel::O1
+            ),
+        );
+    }
+
+    #[cfg(feature = "cpp")]
+    #[test]
+    fn cpp_cache_namespace_ignores_opt_level() {
+        let base = super::cache_namespace(
+            "gfx1201-abc",
+            crate::compiler::HipBackend::Cpp,
+            OptimizationLevel::O3,
+        );
+        for level in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+        ] {
+            assert_eq!(
+                super::cache_namespace("gfx1201-abc", crate::compiler::HipBackend::Cpp, level),
+                base,
+                "{level}"
+            );
+        }
     }
 }

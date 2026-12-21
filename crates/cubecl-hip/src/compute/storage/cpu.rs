@@ -1,9 +1,7 @@
 use crate::compute::status::checked;
 use cubecl_core::server::IoError;
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::storage::{
-    ComputeStorage, PINNED_MEMORY_ALIGNMENT, PinnedMemoryResource, StorageHandle, StorageId,
-    StorageUtilization,
+    PinnedMemoryResource, StorageAllocator, StorageHandle, StorageId, StorageUtilization,
 };
 use std::{collections::HashMap, ffi::c_void};
 
@@ -11,12 +9,11 @@ use std::{collections::HashMap, ffi::c_void};
 ///
 /// This storage handles allocation and deallocation of pinned (page-locked) host memory,
 /// which is optimized for fast data transfers between host and GPU in HIP applications.
+#[derive(Default)]
 pub struct PinnedMemoryStorage {
     memory: HashMap<StorageId, PinnedMemory>,
     /// The bytes `memory` holds.
     allocated: u64,
-    mem_alignment: usize,
-    stream: cubecl_hip_sys::hipStream_t,
 }
 
 /// Internal representation of pinned memory with associated pointers.
@@ -32,63 +29,48 @@ struct PinnedMemory {
 }
 
 impl PinnedMemoryStorage {
-    /// Creates a new [`PinnedMemoryStorage`] instance.
-    ///
-    /// Initializes the storage with the default pinned memory alignment
-    /// defined by [`PINNED_MEMORY_ALIGNMENT`].
-    pub fn new(stream: cubecl_hip_sys::hipStream_t) -> Self {
-        Self {
-            memory: HashMap::new(),
-            allocated: 0,
-            mem_alignment: PINNED_MEMORY_ALIGNMENT,
-            stream,
-        }
+    /// Creates an empty [`PinnedMemoryStorage`].
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
 // SAFETY: `PinnedMemoryStorage` is only accessed from one thread at a time via the
-// `DeviceHandle`, which serializes all server access. The HIP stream and pinned memory
-// it manages are never shared across threads without synchronization.
+// `DeviceHandle`, which serializes all server access. The pinned memory it manages is
+// never shared across threads without synchronization.
 unsafe impl Send for PinnedMemoryStorage {}
 
-impl ComputeStorage for PinnedMemoryStorage {
+impl StorageAllocator for PinnedMemoryStorage {
     type Resource = PinnedMemoryResource;
 
-    fn alignment(&self) -> usize {
-        self.mem_alignment
-    }
-
-    fn get(&mut self, handle: &StorageHandle) -> Result<Self::Resource, IoError> {
+    fn get(&mut self, handle: &StorageHandle) -> Self::Resource {
         let memory = self
             .memory
             .get(&handle.id)
-            .ok_or_else(|| IoError::StorageHandleNotFound {
-                reason: format!("{} in the HIP pinned storage", handle.id).into(),
-                backtrace: BackTrace::capture(),
-            })?;
+            .expect("the handle should name a live allocation of this storage");
 
-        let offset = handle.offset() as usize;
-        let size = handle.size() as usize;
+        let offset = handle.offset();
+        let size = handle.size();
+        // The pointer arithmetic below is sound only inside the allocation,
+        // so this is checked rather than assumed.
+        assert!(
+            offset + size <= memory.size,
+            "the handle should lie within its allocation"
+        );
 
-        // SAFETY: `memory.ptr` was allocated by `hipHostMalloc` with at least `offset + size`
-        // bytes. The `add(offset)` produces a pointer within the allocation bounds as
-        // guaranteed by the storage handle's offset/size validation.
-        Ok(unsafe {
+        // SAFETY: `memory.ptr` was allocated by `hipHostMalloc` with `memory.size`
+        // bytes, and the assert above keeps `offset + size` within them.
+        unsafe {
             PinnedMemoryResource {
-                ptr: memory.ptr.cast::<u8>().add(offset),
-                size,
+                ptr: memory.ptr.cast::<u8>().add(offset as usize),
+                size: size as usize,
             }
-        })
+        }
     }
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(level = "trace", skip(self, size))
-    )]
-    fn alloc(&mut self, size: u64) -> Result<StorageHandle, IoError> {
+    fn allocate_bytes(&mut self, size: u64) -> Result<StorageHandle, IoError> {
         // SAFETY: Calling HIP FFI to allocate page-locked (pinned) host memory. The
         // `hipHostMallocMapped` flag makes the memory accessible from both host and device.
-        // We synchronize the stream afterward to ensure the allocation is visible.
         // The returned pointer is stored and freed via `hipFreeHost` on deallocation.
         let resource = unsafe {
             let mut ptr: *mut c_void = std::ptr::null_mut();
@@ -102,9 +84,6 @@ impl ComputeStorage for PinnedMemoryStorage {
 
             checked("hipHostMalloc", result)?;
 
-            // For safety, reducing the odds of missing mapped memory page.
-            cubecl_hip_sys::hipStreamSynchronize(self.stream);
-
             PinnedMemory { ptr, size, dev_ptr }
         };
 
@@ -113,12 +92,14 @@ impl ComputeStorage for PinnedMemoryStorage {
         self.allocated += size;
         Ok(StorageHandle::new(
             id,
-            StorageUtilization { offset: 0, size },
+            StorageUtilization {
+                offset_bytes: 0,
+                size_bytes: size,
+            },
         ))
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self)))]
-    fn dealloc(&mut self, id: StorageId) {
+    fn deallocate(&mut self, id: StorageId) {
         if let Some(resource) = self.memory.remove(&id) {
             self.allocated -= resource.size;
             // SAFETY: `resource.ptr` was allocated by `hipHostMalloc` and has not been freed

@@ -6,7 +6,7 @@
 use core::fmt::Debug;
 use core::hash::Hash;
 
-use super::{CompilationError, CompilationRecording};
+use super::{CompilationError, CompilationRecording, SpillReport};
 use crate::id::KernelId;
 use crate::kernel::CubeKernel;
 use crate::logging::ServerLogger;
@@ -39,7 +39,7 @@ pub trait ArtifactCompiler: Sync {
     /// What the device loads. The compilation store keeps it, or the part of
     /// it that outlives the process: a pipeline the driver built is rebuilt
     /// from the kept source.
-    type Artifact: Send;
+    type Artifact: Send + 'static;
 
     /// Validates `kernel` against the device, expands it to IR and lowers it
     /// with cubecl's compiler for this backend, telling `recording` its IR and
@@ -79,12 +79,54 @@ pub trait ArtifactCompiler: Sync {
         id: &ArtifactId<Self::Variant>,
         lowered: Self::Lowered,
     ) -> Result<Self::Artifact, LaunchError>;
+
+    /// What the device's compiler reported of the registers `artifact` spills, read from the
+    /// artifact alone, whether it was just finalized or read from the compilation store.
+    ///
+    /// Every implementation returns `Some` with no spill store bytes when the compiler reported
+    /// that the kernel fits its registers, and `None` only when the artifact holds no report.
+    /// `None`, the default, never refuses the artifact.
+    fn spill_report(artifact: &Self::Artifact) -> Option<SpillReport> {
+        let _ = artifact;
+        None
+    }
+
+    /// Returns a device-independent copy of `artifact` that another device sharing the same
+    /// [`TargetInfo::compilation_scope`] can load without recompiling, or `None` when the
+    /// artifact cannot be shared across devices.
+    ///
+    /// `None`, the default, disables cross-device in-flight sharing for this artifact.
+    ///
+    /// # Guarantees
+    ///
+    /// Any `Some(copy)` returned carries no device-bound handles, is valid to pass to
+    /// [`CompilationTarget::load`] on any device with the same compilation scope, and remains
+    /// shareable when `share_artifact` is called again on `copy`.
+    fn share_artifact(artifact: &Self::Artifact) -> Option<Self::Artifact> {
+        let _ = artifact;
+        None
+    }
 }
 
 /// The variant an [`ArtifactCompiler`] keys its artifacts by.
 pub type VariantOf<T> = <<T as CompilationTarget>::Compiler as ArtifactCompiler>::Variant;
 /// The artifact an [`ArtifactCompiler`] produces.
 pub type ArtifactOf<T> = <<T as CompilationTarget>::Compiler as ArtifactCompiler>::Artifact;
+
+/// Snapshot of a [`CompilationTarget`]'s compiler, persistence flag, and optional sharing scope.
+#[derive(Debug, Clone, Copy)]
+pub struct TargetInfo<'a, C> {
+    /// The half that may run on any thread.
+    pub compiler: &'a C,
+    /// Whether artifacts are kept between runs, which is what binds the
+    /// loaded kernels to the active environment: a switch replaces the store
+    /// they mirror, so the [`KernelLoader`](super::KernelLoader) drops them.
+    pub persists: bool,
+    /// Scope identifying this target's hardware, compiler backend, and compilation options.
+    ///
+    /// `None` disables cross-loader deduplication for this target.
+    pub compilation_scope: Option<&'a str>,
+}
 
 /// The half of a backend's compilation that runs only where the server does:
 /// the compilation store, and the loads on the server's context.
@@ -95,13 +137,14 @@ pub trait CompilationTarget {
     /// handles and shared pointers.
     type Loaded: Clone;
 
-    /// The half that may run on any thread.
-    fn compiler(&self) -> &Self::Compiler;
-
-    /// Whether artifacts are kept between runs, which is what binds the
-    /// loaded kernels to the active environment: a switch replaces the store
-    /// they mirror, so the [`KernelLoader`](super::KernelLoader) drops them.
-    fn persists(&self) -> bool;
+    /// Returns this target's compiler, persistence flag, and optional cross-device compilation scope.
+    ///
+    /// # Guarantees
+    ///
+    /// `compilation_scope` is stable for the lifetime of this target, and any two targets
+    /// returning equal `Some(scope)` values compile interchangeable artifacts for equal
+    /// [`ArtifactId`]s.
+    fn info(&self) -> TargetInfo<'_, Self::Compiler>;
 
     /// Takes the artifact the compilation store holds for `id` out of it, to
     /// be loaded; `None` when there is no store or it holds nothing for `id`.

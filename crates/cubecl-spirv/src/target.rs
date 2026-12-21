@@ -497,17 +497,34 @@ mod tests {
     };
     use rspirv::spirv::{AddressingModel, MemoryModel};
 
+    /// Each of the 32 units writes the sum of two shared values to its slot in `output`.
+    /// The two 32-element arrays are live together and can reuse the freed 48-element
+    /// array's storage. The different lengths keep the optimizer from merging the arrays.
     #[cube(launch)]
     fn shared_memory_copy(output: &mut [u32]) {
         let unit = UNIT_POS as usize;
-        let mut shared = Shared::<[u32]>::new_slice(32usize);
+        let mut shared = Shared::<[u32]>::new_slice(48usize);
         shared[unit] = UNIT_POS;
         sync_cube();
-        output[unit] = shared[0];
+        let passed = shared[0];
+        // SAFETY: Every unit frees the array and passes the barrier before reusing it.
+        unsafe { shared.free() };
+        sync_cube();
+
+        let mut second = Shared::<[u32]>::new_slice(32usize);
+        let mut third = Shared::<[u32]>::new_slice(32usize);
+        second[unit] = passed;
+        third[unit] = UNIT_POS;
+        sync_cube();
+        output[unit] = second[0] + third[1];
     }
 
-    #[test]
-    fn ordinary_memory_access_does_not_request_variable_pointers() {
+    enum SharedMemoryLayout {
+        Explicit,
+        Implicit,
+    }
+
+    fn compile_shared_memory_copy(layout: SharedMemoryLayout) -> crate::SpirvKernel {
         let mut properties = offline_device_properties(32);
         properties.register_address_type(AddressType::U32);
         properties.register_type_usage(ElemType::Index, TypeUsage::all());
@@ -525,16 +542,32 @@ mod tests {
         );
         let options = WgpuCompilationOptions {
             vulkan: cubecl_core::VulkanCompilationOptions {
+                supports_explicit_smem: matches!(layout, SharedMemoryLayout::Explicit),
                 max_spirv_version: (1, 6),
                 max_vector_size: 4,
                 ..Default::default()
             },
             ..Default::default()
         };
-        let compiled = crate::SpirvCompiler
+        crate::SpirvCompiler
             .compile(kernel.define(), &options)
+            .unwrap()
+    }
+
+    #[test]
+    fn explicit_workgroup_layout_counts_reused_bytes_once() {
+        let explicit = compile_shared_memory_copy(SharedMemoryLayout::Explicit);
+        let implicit = compile_shared_memory_copy(SharedMemoryLayout::Implicit);
+        let bytes = size_of::<u32>();
+        assert_eq!(explicit.shared_size, (32 + 32) * bytes);
+        assert_eq!(implicit.shared_size, (48 + 32 + 32) * bytes);
+    }
+
+    #[test]
+    fn ordinary_memory_access_does_not_request_variable_pointers() {
+        let module = compile_shared_memory_copy(SharedMemoryLayout::Implicit)
+            .module
             .unwrap();
-        let module = compiled.module.unwrap();
         let has_capability = |capability| {
             module
                 .capabilities

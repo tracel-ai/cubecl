@@ -167,7 +167,7 @@ mod tests {
 
         Desugar.visit_block_mut(&mut block);
 
-        let mut context = Context::new(parse_quote!(()), false, false);
+        let mut context = Context::new(parse_quote!(()), crate::scope::DebugCapture::None, false);
         let result = Block::from_block(block, &mut context);
 
         assert!(result.is_ok(), "{result:?}");

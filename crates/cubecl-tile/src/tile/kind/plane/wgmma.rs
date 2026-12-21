@@ -2,38 +2,44 @@
 //! the group's four planes write together, its MMAs reading both operands straight out of shared
 //! memory through matrix descriptors.
 
+use crate::tile::held::Held;
 use cubecl::cmma::MatrixLayout;
 use cubecl::prelude::*;
 use cubecl::wgmma::{
     Accumulator, Major, MatrixDescriptor, PLANE_GROUP_M, Swizzle, WgmmaTileLayout,
 };
 
+use crate::layout::row_arrangement::base::RowArrangement;
 use crate::ops::matmul::leaf::window_layouts;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::matrix::MatrixDimensions;
+use crate::space::partition::compute_scope::ComputeScope;
+use crate::tile::base::Tile;
+use crate::tile::kind::memory::base::Memory;
 
 /// A plane group's accumulator, handed to the MMAs that write it until the drain waits for them.
 /// `Clone` duplicates the handle, not the registers.
 #[derive(CubeType, Clone)]
 #[expand(derive(Clone))]
-pub(crate) struct WgmmaData {
+pub struct WgmmaData {
     /// The accumulator handed to its MMAs, kept at [`Held`] and named at the element it holds
     /// where it is used.
-    pub(crate) acc: Pending<Accumulator<Held>>,
+    acc: Pending<Accumulator<Held>>,
     #[cube(comptime)]
-    pub n: usize,
-    /// The axes the tile's rows and columns lie along, which its cells drain through.
+    n: usize,
+    /// The dimensions the tile's rows and columns lie along, which its cells drain through.
     #[cube(comptime)]
-    pub axes: MatrixAxes,
+    dimensions: MatrixDimensions,
 }
 
 #[cube]
 impl WgmmaData {
     /// A zeroed `m × n` accumulator, `m` the plane group's 64 rows, its rows and columns along
-    /// `axes`.
-    pub(crate) fn new<T: Numeric>(
+    /// `dimensions`.
+    pub fn new<T: Numeric>(
         #[comptime] m: usize,
         #[comptime] n: usize,
-        #[comptime] axes: MatrixAxes,
+        #[comptime] dimensions: MatrixDimensions,
     ) -> WgmmaData {
         comptime!(assert!(
             m == PLANE_GROUP_M,
@@ -47,38 +53,40 @@ impl WgmmaData {
                     .downcast_unchecked::<Held>()
             },
             n,
-            axes,
+            dimensions,
         }
     }
 
     /// Zero the accumulator, once every MMA issued into it is done, for the MMAs to come.
-    pub(crate) fn zero<T: Numeric>(&mut self) {
+    pub fn zero<T: Numeric>(&mut self) {
         self.acc.downcast::<T>().reset();
     }
 
     /// Issue `self += lhs · rhs`, `out` the tile's window, over the whole of the windows' `k`, one
-    /// MMA a step. Both windows lie in shared memory, K-major along their one contracted axis,
+    /// MMA a step. Both windows lie in shared memory, K-major along their one contracted dimension,
     /// their rows one swizzle span long.
-    pub(crate) fn mma<T: Numeric, L: Numeric, R: Numeric>(
+    pub fn mma<T: Numeric, L: Numeric, R: Numeric>(
         &mut self,
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] out: &Space,
     ) {
         comptime!(assert_operands_fit(
-            &lhs.place.space,
-            &rhs.place.space,
+            &lhs.placement().space,
+            &rhs.placement().space,
             out,
             self.n
         ));
-        let (lhs_layout, rhs_layout) =
-            comptime!(window_layouts(&lhs.place.space, &rhs.place.space));
+        let (lhs_layout, rhs_layout) = comptime!(window_layouts(
+            &lhs.placement().space,
+            &rhs.placement().space
+        ));
         comptime!(assert!(
             lhs_layout == MatrixLayout::RowMajor && rhs_layout == MatrixLayout::ColMajor,
             "WgmmaData::mma: a plane group MMA reads both operands K-major here, the lhs \
              `{{m, k}}` and the rhs `{{n, k}}`; stage them so"
         ));
-        let k = comptime!(trailing_extent(&lhs.place.space));
+        let k = comptime!(trailing_extent(&lhs.placement().space));
         let elem_size = L::size().comptime();
         let k_step = comptime!(WgmmaTileLayout::k_step(elem_size));
         comptime!(assert!(
@@ -97,26 +105,26 @@ impl WgmmaData {
 
     /// Commit the MMAs issued since the last commit, and return their completion: once it
     /// resolves, they are done reading their stage.
-    pub(crate) fn commit<T: Numeric>(&mut self) -> Pending<()> {
+    pub fn commit<T: Numeric>(&mut self) -> Pending<()> {
         self.acc.downcast::<T>().commit()
     }
 
     /// Wait for every MMA, then drain the accumulator into `mem`'s window, cast to its element:
     /// each unit writes the cells it holds.
-    pub(crate) fn store_cast_window<T: Numeric, Out: Numeric>(
+    pub fn store_cast_window<T: Numeric, Out: Numeric>(
         &self,
         mem: &mut Memory,
         #[comptime] space: &Space,
     ) {
         comptime!(assert!(
-            mem.store.vector_size == 1,
+            mem.store().vector_size() == 1,
             "WgmmaData: an accumulator drained cell by cell writes one element at a time, and \
              its destination is bound {} wide; bind it one element wide",
-            mem.store.vector_size
+            mem.store().vector_size()
         ));
         let acc = self.acc.downcast::<T>().wait();
         let unit = ComputeScope::unit(ComputeScope::MMA_PLANE_GROUP) as u32;
-        let mut sink = mem.matrix_mut::<Out, Const<1>>(0usize, comptime!(self.axes), space);
+        let mut sink = mem.matrix_mut::<Out, Const<1>>(0usize, comptime!(self.dimensions), space);
         #[unroll]
         for nth in 0..acc.len() {
             let at = acc.position_of_nth(unit, nth as u32);
@@ -128,24 +136,27 @@ impl WgmmaData {
 }
 
 /// Panics unless `lhs` and `rhs` are the windows one plane group MMA tile of `n` columns reads into
-/// `out`: one contracted axis, the trailing one of both, which a descriptor steps along; the
-/// lhs's other axes the plane group's rows, the rhs's its `n` columns. Where a window starts is
-/// known only at run time and is not checked: the descriptor's base address takes it to start a
+/// `out`: one contracted dimension, the trailing one of both, which a descriptor steps along; the
+/// lhs's other dimensions the plane group's rows, the rhs's its `n` columns. Where a window starts
+/// is known only at run time and is not checked: the descriptor's base address takes it to start a
 /// multiple of the eight rows a swizzle pattern repeats over, as a window cut whole out of its
 /// stage does, being a whole number of its own rows in.
 fn assert_operands_fit(lhs: &Space, rhs: &Space, out: &Space, n: usize) {
-    let contracted: Vec<_> = lhs.axes().filter(|&axis| !out.contains(axis)).collect();
-    let k = lhs.axis_at(lhs.rank() - 1);
+    let contracted: Vec<_> = lhs
+        .dimensions()
+        .filter(|&dimension| !out.contains(dimension))
+        .collect();
+    let k = lhs.dimension_at(lhs.rank() - 1);
     assert!(
-        contracted == [k] && rhs.axis_at(rhs.rank() - 1) == k,
-        "WgmmaData::mma: a plane group MMA contracts one axis, the trailing one of both operands; \
+        contracted == [k] && rhs.dimension_at(rhs.rank() - 1) == k,
+        "WgmmaData::mma: a plane group MMA contracts one dimension, the trailing one of both operands; \
          these contract {contracted:?}, the lhs {lhs:?} and the rhs {rhs:?}"
     );
     let rows = |space: &Space| {
         space
-            .axes()
-            .filter(|&axis| axis != k)
-            .map(|axis| space.extent(axis))
+            .dimensions()
+            .filter(|&dimension| dimension != k)
+            .map(|dimension| space.extent(dimension))
             .product::<usize>()
     };
     assert!(
@@ -157,7 +168,7 @@ fn assert_operands_fit(lhs: &Space, rhs: &Space, out: &Space, n: usize) {
     );
 }
 
-/// The extent of `space`'s trailing axis, the contiguous one.
+/// The extent of `space`'s trailing dimension, the contiguous one.
 fn trailing_extent(space: &Space) -> usize {
     space.extent_at(space.rank() - 1)
 }
@@ -174,7 +185,7 @@ fn descriptor<E: Numeric>(
 ) -> MatrixDescriptor<E> {
     let elem_size = E::size().comptime();
     let mem = tile.mem("wgmma");
-    let swizzle = comptime!(stage_swizzle(&mem.layout.rows));
+    let swizzle = comptime!(stage_swizzle(&mem.layout().rows));
     let row = swizzle.width() / elem_size;
     comptime!(assert!(
         k <= row,

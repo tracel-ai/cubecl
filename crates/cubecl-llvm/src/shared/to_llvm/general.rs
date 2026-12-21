@@ -174,6 +174,14 @@ impl ToLLVMDialect for CastOp {
             .lookup_most_recent_type(self.input(ctx))
             .unwrap_or(self.input(ctx).get_type(ctx));
 
+        // Before the decode below, which takes the one minifloat this leaves it: `ue8m0`.
+        #[cfg(feature = "amdgpu")]
+        if ctx.target() == LlvmTarget::AmdGpu
+            && let Some(value) = crate::amdgpu::fp8::cast(ctx, rewriter, self, in_ty)
+        {
+            rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![value]);
+            return Ok(());
+        }
         // A decode the pipeline left for the target: only one that decodes the format itself
         // has one ([`NativeDecode`](crate::shared::native_decode::NativeDecode)).
         #[cfg(feature = "nvptx")]
@@ -187,6 +195,35 @@ impl ToLLVMDialect for CastOp {
             let res_ty = cube_type_to_llvm(ctx, self.result_type(ctx));
             let input = self.input(ctx);
             let value = crate::nvptx::native_decode::decode(ctx, rewriter, format, input, res_ty);
+            rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![value]);
+            return Ok(());
+        }
+        #[cfg(feature = "amdgpu")]
+        if ctx.target() == LlvmTarget::AmdGpu
+            && let Some(format) = crate::shared::native_decode::NativeDecode::decoded_by(
+                ctx,
+                in_ty,
+                self.result_type(ctx),
+            )
+        {
+            let res_ty = cube_type_to_llvm(ctx, self.result_type(ctx));
+            let input = self.input(ctx);
+            let value = crate::amdgpu::native_decode::decode(ctx, rewriter, format, input, res_ty);
+            rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![value]);
+            return Ok(());
+        }
+        // An encode the pipeline left for the target, which converts `f32` to fp8 itself.
+        #[cfg(feature = "nvptx")]
+        if ctx.target() == LlvmTarget::Nvptx
+            && let Some(format) = crate::shared::native_decode::NativeDecode::encoded_by(
+                ctx,
+                in_ty,
+                self.result_type(ctx),
+            )
+        {
+            let res_ty = cube_type_to_llvm(ctx, self.result_type(ctx));
+            let input = self.input(ctx);
+            let value = crate::nvptx::native_decode::encode(ctx, rewriter, format, input, res_ty);
             rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![value]);
             return Ok(());
         }

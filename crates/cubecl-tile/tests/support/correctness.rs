@@ -82,9 +82,9 @@ fn compare(
     index: &mut Vec<usize>,
     mismatches: &mut Mismatches,
 ) {
-    let dim = index.len();
-    if dim < actual.shape.len() {
-        for i in 0..actual.shape[dim] {
+    let axis = index.len();
+    if axis < actual.shape.len() {
+        for i in 0..actual.shape[axis] {
             index.push(i);
             compare(actual, expected, epsilon, index, mismatches);
             index.pop();
@@ -101,8 +101,8 @@ fn compare(
         if got.is_nan() != want.is_nan() {
             mismatches.record(index, f64::INFINITY, format!("got {got}, expected {want}"));
         }
-    } else if got.is_infinite() && want.is_infinite() {
-        if got.signum() != want.signum() {
+    } else if got.is_infinite() || want.is_infinite() {
+        if got != want {
             mismatches.record(index, f64::INFINITY, format!("got {got}, expected {want}"));
         }
     } else {

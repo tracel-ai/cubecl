@@ -14,11 +14,21 @@ where
 {
     type Item = B;
 
-    fn expand(mut self, scope: &Scope, body: &mut dyn FnMut(&Scope, B)) {
-        self.iter.expand(scope, &mut |scope, item| {
-            let mapped = (self.f)(scope, item);
-            body(scope, mapped);
-        });
+    fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, B)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        mut self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, B),
+    ) {
+        self.iter
+            .expand_with_likely_uniform(scope, likely_uniform, &mut |scope, item| {
+                let mapped = (self.f)(scope, item);
+                body(scope, mapped);
+            });
     }
 
     fn expand_unroll(mut self, scope: &Scope, body: &mut dyn FnMut(&Scope, B)) {

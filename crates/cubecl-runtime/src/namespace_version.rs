@@ -9,7 +9,7 @@ use cubecl_environment::persistence::Namespace;
 ///
 /// The crate version in a namespace does not move when a layout changes inside a release, so the
 /// layout carries a number of its own.
-pub(crate) struct NamespaceVersion {
+pub struct NamespaceVersion {
     scope: &'static str,
     marker: &'static str,
     current: u32,
@@ -17,7 +17,7 @@ pub(crate) struct NamespaceVersion {
 }
 
 impl NamespaceVersion {
-    pub(crate) const fn new(scope: &'static str, marker: &'static str, current: u32) -> Self {
+    pub const fn new(scope: &'static str, marker: &'static str, current: u32) -> Self {
         Self {
             scope,
             marker,
@@ -27,7 +27,7 @@ impl NamespaceVersion {
     }
 
     /// The namespace `path` is stored under in the current version.
-    pub(crate) fn namespace(&self, path: &str) -> Namespace {
+    pub fn namespace(&self, path: &str) -> Namespace {
         Namespace::scoped(
             self.scope,
             format!("{}{}/{path}", self.marker, self.current),
@@ -35,14 +35,14 @@ impl NamespaceVersion {
     }
 
     /// Purge, once per process, the namespaces this crate version wrote under an earlier layout.
-    pub(crate) fn drop_earlier(&self) {
+    pub fn drop_earlier(&self) {
         if self.dropped.swap(true, Ordering::Relaxed) {
             return;
         }
 
         let scope = Namespace::scoped(self.scope, "");
         for range in self.earlier(scope.as_str()) {
-            cubecl_environment::persistence::purge_range(range.start.as_str()..range.end.as_str());
+            Namespace::purge_range(range.start.as_str()..range.end.as_str());
         }
     }
 
@@ -126,7 +126,7 @@ mod tests {
     #[serial_test::serial]
     fn dropping_earlier_layouts_leaves_every_other_namespace_in_the_store() {
         use crate::config::RuntimeConfig;
-        use cubecl_environment::{bytes::Bytes, persistence};
+        use cubecl_environment::persistence;
 
         let root = tempfile::tempdir().unwrap();
         let _ = crate::config::CubeClRuntimeConfig::get();
@@ -140,17 +140,17 @@ mod tests {
             "purge-test/0.10.0/cuda_dev0/matmul".to_string(),
             "kernels/0.11.0/ptx_sm89".to_string(),
         ];
+        let database = persistence::Database::open_active()
+            .expect("the active environment's database should open");
         for namespace in stale.iter().chain(&kept) {
-            persistence::open(namespace).insert(
-                b"key",
-                Bytes::from_bytes_vec(vec![1]),
-                persistence::Origin::Local,
-            );
+            database.insert(namespace, b"key", &[1], persistence::Origin::Local);
         }
 
         NamespaceVersion::new("purge-test", "layout-v", 2).drop_earlier();
 
-        let mut left = persistence::namespaces();
+        let mut left = persistence::Database::open_active()
+            .expect("the active environment's database should open")
+            .namespaces();
         left.retain(|namespace| stale.contains(namespace) || kept.contains(namespace));
         left.sort();
         kept.sort();

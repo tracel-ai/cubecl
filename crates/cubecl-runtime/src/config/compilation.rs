@@ -1,4 +1,5 @@
-use super::logger::{LogLevel, LoggerConfig};
+use super::debug_info::resolve_debug_info;
+use super::{LogLevel, LoggerConfig};
 use cubecl_ir::settings::DebugInfo;
 
 /// The debug data the cargo profile asks for: [`LineTables`](DebugInfo::LineTables) when the
@@ -9,47 +10,14 @@ pub const PROFILE_DEBUG_INFO: DebugInfo = if cfg!(cubecl_debug_info) {
     DebugInfo::None
 };
 
-/// The debug data of a kernel that asks for `requested`, with the global configuration: the same
-/// level as [`CompilationConfig::resolve_debug_info`]. It reads the configuration once, so a kernel
-/// id can call it at each launch.
-pub fn effective_debug_info(requested: DebugInfo) -> DebugInfo {
-    use super::{CubeClRuntimeConfig, RuntimeConfig};
-    use core::sync::atomic::{AtomicU8, Ordering};
-
-    const UNREAD: u8 = u8::MAX;
-    const NO_LIMIT: u8 = u8::MAX - 1;
-    static LIMIT: AtomicU8 = AtomicU8::new(UNREAD);
-
-    let mut limit = LIMIT.load(Ordering::Relaxed);
-    if limit == UNREAD {
-        limit = CubeClRuntimeConfig::get()
-            .compilation
-            .debug_info
-            .map_or(NO_LIMIT, |level| level as u8);
-        LIMIT.store(limit, Ordering::Relaxed);
-    }
-    // Decode with the casts that encoded the level, so the order of the variants does not matter.
-    let limit = [DebugInfo::None, DebugInfo::LineTables, DebugInfo::Full]
-        .into_iter()
-        .find(|level| *level as u8 == limit);
-    resolve_debug_info(requested, limit)
-}
-
-/// At least [`PROFILE_DEBUG_INFO`], at most `limit`.
-fn resolve_debug_info(requested: DebugInfo, limit: Option<DebugInfo>) -> DebugInfo {
-    let level = requested.max(PROFILE_DEBUG_INFO);
-    limit.map_or(level, |limit| level.min(limit))
-}
-
-/// Configuration for compilation settings in `CubeCL`.
-#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
+/// How kernels compile: their bounds checks, debug data and dumps, and the threads they compile on.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CompilationConfig {
-    /// Logger configuration for compilation logs, using binary log levels.
+    /// Where the compilation log goes, and how much it says.
     #[serde(default)]
     pub logger: LoggerConfig<CompilationLogLevel>,
-    /// Whether compiled kernels are cached in the active environment.
+    /// Request caching compiled kernels between runs. Requires server persistence.
     #[serde(default)]
-    #[cfg(persistence)]
     pub cache: bool,
     /// Controls whether kernel launches enforce bounds checks.
     #[serde(default)]
@@ -87,6 +55,73 @@ pub struct CompilationConfig {
     /// memory: a batch holds every queued kernel's artifacts until it ends.
     #[serde(default)]
     pub parallelism: Option<usize>,
+    /// Whether a kernel whose compiled code spills registers to scratch memory fails to compile
+    /// with [`CompilationError::RegisterSpill`](crate::compiler::CompilationError::RegisterSpill)
+    /// for every launch. An autotune then drops the candidate as it drops any that fails to
+    /// compile, and a launch of the kernel fails. Off by default: a kernel with no candidate that
+    /// fits in registers would fail where it now runs slowly, which
+    /// [`refuse_register_spills_in_races`](Self::refuse_register_spills_in_races) avoids. Set by
+    /// `CUBECL_REFUSE_REGISTER_SPILLS`.
+    ///
+    /// HIP reports spills for both of its backends, from the code object's metadata, and CUDA
+    /// for both of its backends, from the assembler's log. wgpu, Metal and the CPU runtime
+    /// report none, so they never refuse a kernel. A CUDA kernel whose stored machine code the
+    /// driver refuses is assembled again when it loads, and judged by the stored report.
+    ///
+    /// Autotune tunes measured with this option on are kept apart from those measured with it
+    /// off, so turning it on never serves a winner that spills.
+    #[serde(default)]
+    pub refuse_register_spills: bool,
+    /// Whether a kernel that spills registers fails to compile, as
+    /// [`refuse_register_spills`](Self::refuse_register_spills) has it fail, for an autotune
+    /// race's warmup of a candidate alone: the run that loads its kernels before the race
+    /// measures it. The kernel loads and is stored all the same, and every other launch of it runs
+    /// it with its spills. The race places the refused candidate again behind the ones its
+    /// estimate, slowed by the spill, now ranks ahead of it, then measures it without a warmup: a
+    /// candidate that fits is measured first, a spilling one only where the race still reaches it,
+    /// and a race whose every candidate spills measures them all. On by default. Set by
+    /// `CUBECL_REFUSE_REGISTER_SPILLS_IN_RACES`.
+    ///
+    /// Unlike [`refuse_register_spills`](Self::refuse_register_spills), it does not keep its
+    /// tunes apart: a winner that spills is measured like any other.
+    #[serde(default = "refuse_register_spills_in_races_by_default")]
+    pub refuse_register_spills_in_races: bool,
+    /// How hard the LLVM backends (CPU, and the LLVM backends of CUDA and HIP) optimize kernels;
+    /// the C++ backends, wgpu and Metal compile as they always do. A level other than the default
+    /// keeps the compiled kernels, the autotune tables and the measured throughput peaks of the
+    /// process apart from those of the default level, whatever the runtime. Set by
+    /// `CUBECL_JIT_OPT_LEVEL`, which takes `0`–`3`, `O0`–`O3`, `none`, `fast` or `less`,
+    /// `balanced`, `full` or `aggressive`, in any case.
+    #[serde(default)]
+    pub opt_level: OptimizationLevel,
+}
+
+/// Races refuse a spilling candidate's warmup unless told otherwise: enough to measure the
+/// candidates that fit before it.
+fn refuse_register_spills_in_races_by_default() -> bool {
+    true
+}
+
+impl Default for CompilationConfig {
+    fn default() -> Self {
+        Self {
+            logger: Default::default(),
+            cache: Default::default(),
+            check_mode: Default::default(),
+            f16_evaluation: Default::default(),
+            #[cfg(feature = "std")]
+            dump_dir: Default::default(),
+            time_passes: Default::default(),
+            debug_info: Default::default(),
+            spirv_debug_format: Default::default(),
+            #[cfg(feature = "std")]
+            source_cache: Default::default(),
+            parallelism: Default::default(),
+            refuse_register_spills: Default::default(),
+            refuse_register_spills_in_races: refuse_register_spills_in_races_by_default(),
+            opt_level: Default::default(),
+        }
+    }
 }
 
 impl CompilationConfig {
@@ -152,6 +187,59 @@ impl core::fmt::Display for F16Evaluation {
     }
 }
 
+/// Optimization level for LLVM JIT compilation (`default<O0>` through `default<O3>`).
+///
+/// Defaults to [`O3`](Self::O3) for full optimization. Lower levels trade runtime kernel
+/// throughput for faster compilation, such as in test suites.
+#[derive(
+    Default, Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum OptimizationLevel {
+    /// No IR optimization (`default<O0>`, `LLVMCodeGenLevelNone`).
+    O0,
+    /// Fast optimization (`default<O1>`, `LLVMCodeGenLevelLess`).
+    O1,
+    /// Balanced optimization (`default<O2>`, `LLVMCodeGenLevelDefault`).
+    O2,
+    /// Full optimization (`default<O3>`, `LLVMCodeGenLevelAggressive`).
+    #[default]
+    O3,
+}
+
+impl OptimizationLevel {
+    /// The level's name, as configuration files and cache namespaces write it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::O0 => "O0",
+            Self::O1 => "O1",
+            Self::O2 => "O2",
+            Self::O3 => "O3",
+        }
+    }
+
+    /// The namespace of compiled kernels or of their measurements stored under `base`, kept
+    /// apart for each level that is not the default.
+    ///
+    /// # Guarantees
+    ///
+    /// - [`O3`](Self::O3) gives `base` unchanged, so caches written before levels were
+    ///   configurable stay readable.
+    /// - Any other level gives `base`, `separator` and [`as_str`](Self::as_str): two levels never
+    ///   share a namespace.
+    pub fn tag_namespace(self, base: &str, separator: char) -> alloc::string::String {
+        match self {
+            Self::O3 => base.into(),
+            level => alloc::format!("{base}{separator}{}", level.as_str()),
+        }
+    }
+}
+
+impl core::fmt::Display for OptimizationLevel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The format of the debug data in SPIR-V kernels. A kernel without debug data ignores it.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SpirvDebugFormat {
@@ -168,7 +256,7 @@ pub enum SpirvDebugFormat {
     NonSemantic,
 }
 
-/// Bounds checks options.
+/// Which launches check their accesses against the bounds of what they read and write.
 #[derive(Default, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum BoundsCheckMode {
     #[serde(rename = "enforce")]
@@ -184,10 +272,10 @@ pub enum BoundsCheckMode {
     Auto,
 }
 
-/// Log levels for compilation in `CubeCL`.
+/// How much the compilation log says.
 #[derive(Default, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum CompilationLogLevel {
-    /// Compilation logging is disabled.
+    /// No compilation log is written.
     #[default]
     #[serde(rename = "disabled")]
     Disabled,
@@ -208,33 +296,137 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_info_follows_the_profile_and_the_kernel() {
-        let config = CompilationConfig::default();
-        assert_eq!(
-            config.resolve_debug_info(DebugInfo::None),
-            PROFILE_DEBUG_INFO
-        );
-        assert_eq!(config.resolve_debug_info(DebugInfo::Full), DebugInfo::Full);
-    }
-
-    #[test]
-    fn debug_info_limit_only_lowers() {
+    fn the_configured_limit_lowers_debug_data() {
         let config = CompilationConfig {
             debug_info: Some(DebugInfo::LineTables),
             ..Default::default()
         };
+
         assert_eq!(
             config.resolve_debug_info(DebugInfo::Full),
             DebugInfo::LineTables
         );
+    }
 
+    #[test]
+    fn at_least_one_thread_compiles() {
         let config = CompilationConfig {
-            debug_info: Some(DebugInfo::Full),
+            parallelism: Some(0),
             ..Default::default()
         };
+
+        assert_eq!(config.parallelism(), 1);
+    }
+
+    #[test]
+    fn a_host_with_native_f16_rounds_per_operation() {
         assert_eq!(
-            config.resolve_debug_info(DebugInfo::None),
-            PROFILE_DEBUG_INFO
+            F16Evaluation::for_native_f16(true),
+            F16Evaluation::PerOperation
         );
+    }
+
+    #[test]
+    fn a_host_without_native_f16_rounds_chains() {
+        assert_eq!(F16Evaluation::for_native_f16(false), F16Evaluation::Chain);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn register_spills_are_accepted_by_default() {
+        let config: crate::config::CubeClRuntimeConfig = toml::from_str("").unwrap();
+
+        assert!(!config.compilation.refuse_register_spills);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn races_refuse_register_spills_by_default() {
+        let config: crate::config::CubeClRuntimeConfig = toml::from_str("").unwrap();
+
+        assert!(config.compilation.refuse_register_spills_in_races);
+    }
+
+    #[test]
+    fn races_refuse_register_spills_in_a_default_config() {
+        assert!(CompilationConfig::default().refuse_register_spills_in_races);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn races_can_accept_register_spills() {
+        let config: crate::config::CubeClRuntimeConfig =
+            toml::from_str("[compilation]\nrefuse_register_spills_in_races = false").unwrap();
+
+        assert!(!config.compilation.refuse_register_spills_in_races);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn register_spills_can_be_refused() {
+        let config: crate::config::CubeClRuntimeConfig =
+            toml::from_str("[compilation]\nrefuse_register_spills = true").unwrap();
+
+        assert!(config.compilation.refuse_register_spills);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn display_writes_the_config_name() {
+        for mode in [
+            F16Evaluation::PerOperation,
+            F16Evaluation::Chain,
+            F16Evaluation::Accumulators,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&mode).unwrap(),
+                alloc::format!("\"{mode}\"")
+            );
+        }
+    }
+
+    #[test]
+    fn opt_level_defaults_to_o3() {
+        assert_eq!(
+            CompilationConfig::default().opt_level,
+            OptimizationLevel::O3
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn opt_level_deserializes_from_toml() {
+        let config: crate::config::CubeClRuntimeConfig =
+            toml::from_str("[compilation]\nopt_level = \"O1\"").unwrap();
+
+        assert_eq!(config.compilation.opt_level, OptimizationLevel::O1);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn opt_level_display_writes_the_config_name() {
+        for level in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+            OptimizationLevel::O3,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&level).unwrap(),
+                alloc::format!("\"{level}\"")
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_level_keeps_its_namespace() {
+        assert_eq!(OptimizationLevel::O3.tag_namespace("base", '-'), "base");
+    }
+
+    #[test]
+    fn lower_levels_tag_their_namespace() {
+        assert_eq!(OptimizationLevel::O0.tag_namespace("base", '-'), "base-O0");
+        assert_eq!(OptimizationLevel::O1.tag_namespace("base", '@'), "base@O1");
+        assert_eq!(OptimizationLevel::O2.tag_namespace("base", '-'), "base-O2");
     }
 }
