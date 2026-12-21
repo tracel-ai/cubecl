@@ -361,7 +361,7 @@ fn load_mma_factor<A: Numeric, B: Numeric>(
 
 /// Loads `a` into a `MatrixIdent::A` manual-MMA fragment.
 #[cube]
-fn load_mma_lhs_factor<A: Numeric>(
+pub(crate) fn load_mma_lhs_factor<A: Numeric>(
     a: &Tile,
     #[comptime] form: Option<BlockScaledOperands>,
     #[comptime] spec: MmaFragmentSpec,
@@ -388,7 +388,7 @@ fn load_mma_lhs_factor<A: Numeric>(
 
 /// Loads `b` into a `MatrixIdent::B` manual-MMA fragment, carrying `a`'s key order.
 #[cube]
-fn load_mma_rhs_factor<B: Numeric>(
+pub(crate) fn load_mma_rhs_factor<B: Numeric>(
     a: &Tile,
     b: &Tile,
     #[comptime] form: Option<BlockScaledOperands>,
@@ -417,6 +417,57 @@ fn load_mma_rhs_factor<B: Numeric>(
         comptime!(b.placement().clone()),
     )
     .decoded_as(b)
+}
+
+/// Loads one cell's `lhs` (`in_a == true`) or `rhs` (`in_a == false`) manual-MMA fragment using
+/// an explicit `load` mode computed before the partner operand was preloaded into fragments.
+#[cube]
+pub(crate) fn load_cell_mma_factor<T: Numeric>(
+    acc_cell: &Tile,
+    a_cell: &Tile,
+    b_cell: &Tile,
+    #[comptime] in_a: bool,
+    #[comptime] load: DeepLoad,
+) -> Tile {
+    match &acc_cell.kind() {
+        TileKind::PlaneTile(tile) => {
+            load_cell_plane_tile_factor::<T>(tile, a_cell, b_cell, in_a, load)
+        }
+        TileKind::PlanePartition(_)
+        | TileKind::Memory(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => select_factor(a_cell, b_cell, in_a),
+    }
+}
+
+#[cube]
+fn load_cell_plane_tile_factor<T: Numeric>(
+    tile: &PlaneTile,
+    a_cell: &Tile,
+    b_cell: &Tile,
+    #[comptime] in_a: bool,
+    #[comptime] load: DeepLoad,
+) -> Tile {
+    match tile {
+        PlaneTile::Mma(d) => {
+            let spec = comptime!(d.spec());
+            let shape = spec.shape;
+            let (lhs_layout, rhs_layout) = comptime!(window_layouts(
+                &a_cell.placement().space,
+                &b_cell.placement().space
+            ));
+            let form = spec.operands.block_scaled();
+            if in_a {
+                load_mma_lhs_factor::<T>(a_cell, form, spec, shape, lhs_layout, load)
+            } else {
+                load_mma_rhs_factor::<T>(a_cell, b_cell, form, spec, shape, rhs_layout, load)
+            }
+        }
+        PlaneTile::Cmma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
+            select_factor(a_cell, b_cell, in_a)
+        }
+    }
 }
 
 /// Returns `a` when `in_a` and `b` otherwise.

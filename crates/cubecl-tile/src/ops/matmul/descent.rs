@@ -4,11 +4,12 @@
 use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
-use super::base::plane_tile_mma;
+use super::base::{load_cell_mma_factor, plane_tile_mma};
 use super::leaf::{Side, deep_load, memory};
 use crate::ops::matmul::instruction::{FragmentSource, Instruction};
 use crate::ops::matmul::mma_io::LoadMethod;
 use crate::space::base::Space;
+use crate::space::dimension::Dimension;
 use crate::space::partition::level::Level;
 use crate::space::region::Region;
 use crate::stage::pipeline::pipelining::{FragmentLoads, PipelineBoundary};
@@ -192,6 +193,45 @@ fn acc_grid_tiles(acc: &Tile) -> comptime_type!((usize, usize)) {
     }
 }
 
+/// One fragment's `(rows, cols)` edges of an accumulator partition, `(0, 0)` when not a partition.
+#[cube]
+fn acc_grid_edges(acc: &Tile) -> comptime_type!((usize, usize)) {
+    match &acc.kind() {
+        TileKind::PlanePartition(p) => comptime!(p.edges()),
+        _ => comptime!((0, 0)),
+    }
+}
+
+/// Unique `(m_dim, n_dim)` dimensions walked by `acc`'s cell level, where `m_dim` belongs to
+/// `lhs` alone and `n_dim` to `rhs` alone; `None` when either edge is multi-dimensional or absent.
+fn cell_grid_dims(acc: &Placement, lhs: &Space, rhs: &Space) -> Option<(Dimension, Dimension)> {
+    let below = acc.below().first()?;
+    let mut m_dim = None;
+    let mut n_dim = None;
+    for dim in below.dimensions() {
+        match (lhs.contains(dim), rhs.contains(dim)) {
+            (true, false) if m_dim.replace(dim).is_some() => return None,
+            (false, true) if n_dim.replace(dim).is_some() => return None,
+            _ => {}
+        }
+    }
+    Some((m_dim?, n_dim?))
+}
+
+/// [`cell_grid_dims`] lifted to comptime inside a cube function.
+#[cube]
+fn acc_cell_dims(
+    acc: &Tile,
+    lhs: &Tile,
+    rhs: &Tile,
+) -> comptime_type!(Option<(Dimension, Dimension)>) {
+    comptime!(cell_grid_dims(
+        &acc.placement(),
+        &lhs.placement().space,
+        &rhs.placement().space,
+    ))
+}
+
 /// Whether the level below `acc` steps only dimensions the sum does not hold: the contraction.
 fn steps_contraction_only(acc: &Placement) -> bool {
     acc.below().first().is_some_and(|level| {
@@ -317,10 +357,12 @@ impl Descent {
     }
 
     /// [`Descent::Cells`]: each operand's fragments loaded once where more than one cell reuses
-    /// them, then every cell of the grid. On manual-mma grids with a single fragment row (`m == 1`)
-    /// or column (`n == 1`), streaming the non-reused side per cell avoids holding up to `n` or `m`
-    /// single-use fragments live simultaneously (e.g., 32 value tiles in `O += P · V` attention or
-    /// 16 key tiles in recurrent chunk scan) while keeping `ldmatrix` paired loads intact.
+    /// them, then every cell of the grid. On manual-mma grids without paired `ldmatrix` B loads:
+    /// - when `m == 1` or `n == 1`, streams the non-reused side per cell;
+    /// - when both `m > 1` and `n > 1` and both factors lie in memory over unique grid dimensions,
+    ///   preloads only the smaller-footprint side and streams the other one tile at a time across
+    ///   all partner tiles, keeping zero redundant loads/decodes while cutting live fragment
+    ///   registers (e.g., `2 × 4 × 8`: `128 → 80`, `4 × 2 × 8`: `160 → 64`).
     fn cells<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
         acc: &Tile,
         lhs: &Tile,
@@ -328,13 +370,88 @@ impl Descent {
         #[comptime] instruction: Instruction,
     ) {
         let (m_tiles, n_tiles) = acc_grid_tiles(acc);
+        let (frag_rows, frag_cols) = acc_grid_edges(acc);
         let manual_mma = comptime!(matches!(instruction, Instruction::Mma { .. }));
         let loads_b_pairs = comptime!(matches!(
             instruction,
             Instruction::Mma { io, .. } if io.load_method(MatrixIdent::B) == LoadMethod::LoadMatrix
         ));
+        let block_scaled = comptime!(matches!(
+            instruction,
+            Instruction::Mma { operands, .. } if operands.block_scaled().is_some()
+        ));
+        let (lhs_mem, rhs_mem) = (lhs.is_memory(), rhs.is_memory());
+        let cell_dims = acc_cell_dims(acc, lhs, rhs);
         let load = deep_load(lhs, rhs);
         let keys = lhs.rhs_keys();
+        let stream_one_side = comptime!(
+            manual_mma
+                && !loads_b_pairs
+                && !block_scaled
+                && m_tiles > 1
+                && n_tiles > 1
+                && (lhs_mem || rhs_mem)
+                && cell_dims.is_some()
+        );
+        if comptime!(stream_one_side) {
+            let (m_dim, n_dim) = comptime!(cell_dims.unwrap());
+            let stream_rhs = comptime!(
+                rhs_mem && (!lhs_mem || frag_rows * (m_tiles - 1) <= frag_cols * (n_tiles - 1))
+            );
+            if comptime!(stream_rhs) {
+                let lhs_loaded = PlanePartition::operand::<Lhs>(lhs, acc, instruction, load);
+                #[unroll]
+                for ni in 0..n_tiles {
+                    let col_walk = acc.walk().routed(n_dim, ni);
+                    let first = col_walk.region(0usize);
+                    let rhs_frag = load_cell_mma_factor::<Rhs>(
+                        &acc.at(&first),
+                        &lhs.at(&first),
+                        &rhs.at(&first),
+                        false,
+                        load,
+                    );
+                    for cell in col_walk.unrolled() {
+                        let mut acc_cell = acc.at(&cell);
+                        Self::contract::<E, Lhs, Rhs>(
+                            &mut acc_cell,
+                            &lhs_loaded.at(&cell),
+                            &rhs_frag,
+                            FragmentLoads::Whole,
+                        );
+                    }
+                }
+            } else {
+                let rhs_loaded = PlanePartition::operand::<Rhs>(
+                    rhs,
+                    acc,
+                    comptime!(instruction.reading_keys(keys)),
+                    load,
+                );
+                #[unroll]
+                for mi in 0..m_tiles {
+                    let row_walk = acc.walk().routed(m_dim, mi);
+                    let first = row_walk.region(0usize);
+                    let lhs_frag = load_cell_mma_factor::<Lhs>(
+                        &acc.at(&first),
+                        &lhs.at(&first),
+                        &rhs.at(&first),
+                        true,
+                        load,
+                    );
+                    for cell in row_walk.unrolled() {
+                        let mut acc_cell = acc.at(&cell);
+                        Self::contract::<E, Lhs, Rhs>(
+                            &mut acc_cell,
+                            &lhs_frag,
+                            &rhs_loaded.at(&cell),
+                            FragmentLoads::Whole,
+                        );
+                    }
+                }
+            }
+            return;
+        }
         let lhs = Self::maybe_load_operand::<Lhs>(
             lhs,
             acc,
@@ -531,6 +648,19 @@ mod tests {
             descent(Some(Instruction::Cmma), below),
             Descent::Steps(Instruction::Cmma)
         );
+    }
+
+    #[test]
+    fn cell_grid_dims_identifies_unique_lhs_and_rhs_dimensions() {
+        let below = Levels::leaf(&[(M, 16), (N, 8)])
+            .walk(&[(M, 2), (N, 4)])
+            .level();
+        let acc = Placement::new(Space::new(&[(M, 32), (N, 32)]), 0, vec![below]);
+        let lhs = Space::new(&[(M, 32), (K, 128)]);
+        let rhs = Space::new(&[(K, 128), (N, 32)]);
+        assert_eq!(cell_grid_dims(&acc, &lhs, &rhs), Some((M, N)));
+        // Swapped roles (`Rows::N`) reverse the identified dimensions cleanly.
+        assert_eq!(cell_grid_dims(&acc, &rhs, &lhs), Some((N, M)));
     }
 
     fn rdna3_target() -> TargetProperties {

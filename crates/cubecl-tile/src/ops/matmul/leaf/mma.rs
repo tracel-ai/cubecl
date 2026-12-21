@@ -411,11 +411,12 @@ pub fn deep_load(lhs: &Tile, rhs: &Tile) -> comptime_type!(DeepLoad) {
             decoded_in_runs(lhs_packing, lhs_words) || decoded_in_runs(rhs_packing, rhs_words);
         match (
             lhs_window && rhs_window,
+            lhs_window || rhs_window,
             packed_codes,
             lhs_shared && rhs_shared,
         ) {
-            (true, true, _) => DeepLoad::CodeRuns,
-            (true, false, false) => DeepLoad::LaneRuns,
+            (_, true, true, _) => DeepLoad::CodeRuns,
+            (true, _, false, false) => DeepLoad::LaneRuns,
             _ => DeepLoad::Steps,
         }
     })
