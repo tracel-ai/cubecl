@@ -192,30 +192,38 @@ fn max_nan_fallback<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> 
     select_many(lhs.is_nan(), lhs, value)
 }
 
-/// The error function. Below `|x| = 0.84375` it is the Taylor series
-/// `2x/√π · (1 − x²/3 + x⁴/10 − …)` up to `x¹⁹`, within 2 ulp of the exact value in f32, also for
-/// the small arguments where `erf(x) ≈ 2x/√π` and odd: `erf(-0) = -0`. Above, it is
-/// Abramowitz and Stegun's 7.1.26, within `1.5e-7` of the exact value.
+/// The error function: a polynomial below `|x| = 0.84375`, where `1 - erfc(x)` would cancel, and
+/// Abramowitz and Stegun's 7.1.26 above.
+///
+/// # Guarantees
+///
+/// - `erf(±inf) = ±1` and `erf(NaN)` is NaN.
+/// - `erf(-0) = -0` wherever the target keeps the sign of a zero.
+/// - Below `0.84375`, a result that isn't subnormal is within 1 ulp of the exact value in f32, and
+///   within `2e-10` of it relative to its size in f64.
+/// - Above, it is within `3e-7` of the exact value in f32 and `1.5e-7` in f64, given an accurate
+///   `exp`. The two forms differ by less than that where they meet, so the result can decrease by
+///   a few ulp there.
 #[cube]
 pub fn erf<F: Float, N: Size>(x: Vector<F, N>) -> Vector<F, N> {
     let z = x * x;
-    // 2/√π · (-1)^n / (n! (2n + 1)), from n = 9 down to 0.
-    let mut series = Vector::new(F::new(-1.636_584_469_123_492_4e-7));
-    series = series * z + Vector::new(F::new(1.646_211_436_588_924_6e-6));
-    series = series * z + Vector::new(F::new(-1.492_565_035_840_625e-5));
-    series = series * z + Vector::new(F::new(1.205_533_298_178_966_4e-4));
-    series = series * z + Vector::new(F::new(-8.548_327_023_450_852e-4));
-    series = series * z + Vector::new(F::new(5.223_977_625_442_188e-3));
-    series = series * z + Vector::new(F::new(-2.686_617_064_513_125_2e-2));
-    series = series * z + Vector::new(F::new(1.128_379_167_095_512_6e-1));
-    series = series * z + Vector::new(F::new(-3.761_263_890_318_375_4e-1));
-    series = series * z + Vector::new(F::new(core::f64::consts::FRAC_2_SQRT_PI));
+    // Fit of `erf(x) / x - 1` in `z = x²` on `[0, 0.84375²]`, to 1.3e-10. Adding `x` back last,
+    // rather than having `2/√π` as the constant term, keeps the rounding within 1 ulp with or
+    // without fused multiply-adds.
+    let mut poly = Vector::new(F::new(8.889_625_671_492_797e-5));
+    poly = poly * z + Vector::new(F::new(-8.255_120_935_085_116e-4));
+    poly = poly * z + Vector::new(F::new(5.210_120_412_519_779e-3));
+    poly = poly * z + Vector::new(F::new(-2.686_276_842_168_637_5e-2));
+    poly = poly * z + Vector::new(F::new(1.128_375_163_966_491_7e-1));
+    poly = poly * z + Vector::new(F::new(-3.761_263_712_948_759_7e-1));
+    poly = poly * z + Vector::new(F::new(1.283_791_669_667_695e-1));
 
-    let erf = erf_positive(x.abs());
+    let abs = x.abs();
+    let erf = erf_positive(abs);
     let signed = select_many(x.less_than(&Vector::new(F::new(0.0))), -erf, erf);
     select_many(
-        x.abs().less_than(&Vector::new(F::new(0.84375))),
-        x * series,
+        abs.less_than(&Vector::new(F::new(0.84375))),
+        x * poly + x,
         signed,
     )
 }
