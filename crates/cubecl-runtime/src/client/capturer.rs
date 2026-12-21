@@ -80,6 +80,20 @@ impl<'a> GraphCapturer<'a> {
         Ok(Graph::new(id, self.client.device().clone(), stream_id))
     }
 
+    /// Close the recording and update `existing` in place when supported.
+    pub fn stop_into(&self, existing: &Graph) -> Result<(), ServerError> {
+        let stream_id = self.client.stream_id();
+        if existing.stream_id() != stream_id {
+            return Err(ServerError::graph_state(
+                "cannot update a captured graph from a different stream than the one that owns it",
+            ));
+        }
+        let id = existing.id();
+        on_stream(self.client, move |server, stream_id| {
+            server.end_capture_update(id, stream_id)
+        })
+    }
+
     /// Where the stream is in a capture, answered without reaching the device thread.
     pub fn phase(&self) -> CaptureStage {
         let captures = &self.client.utilities().captures;

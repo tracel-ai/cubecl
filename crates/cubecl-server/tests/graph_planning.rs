@@ -6,7 +6,7 @@ mod fake;
 use cubecl_common::device::{DeviceId, ServiceId};
 use cubecl_environment::stream::StreamId;
 use cubecl_server::{
-    command::{Command, DeviceStream, Graph, Window},
+    command::{Captures, Command, DeviceStream, Graph, Window},
     id::GraphId,
     logging::ServerLogger,
     memory_management::{
@@ -16,7 +16,7 @@ use cubecl_server::{
     server::{Handle, IoError, ServerError},
     stream::{MultiStream, Placement},
 };
-use fake::{Fake, FakeEventStreamSyncer, REFUSALS};
+use fake::{Fake, FakeEventStreamSyncer, REFUSALS, UPDATE_IN_PLACE, UPLOADS};
 use std::sync::Arc;
 
 const MIB: u64 = 1024 * 1024;
@@ -614,4 +614,98 @@ fn an_allocation_a_recording_refused_a_page_for_answers_ok() {
         "the recording should fail on the refused page update: {refused}"
     );
     drop((output, unplanned));
+}
+
+/// An in-place graph update keeps the existing executable handle and does not call `upload` again.
+#[test]
+fn an_in_place_graph_update_keeps_the_executable_without_reuploading() {
+    let mut server = FakeServer::new();
+    let mut captures = Captures::<Fake>::default();
+    let id = GraphId::new();
+    let (graph, first_output) = record(&mut server, OWNER);
+    captures.insert(id, graph);
+    let initial_exec = *captures
+        .executable(id)
+        .expect("the inserted graph should have an executable");
+    let uploads_before = UPLOADS.with(|u| u.get());
+
+    UPDATE_IN_PLACE.with(|flag| flag.set(true));
+    server.prepare(OWNER);
+    server.plan(OWNER);
+    server.begin(OWNER);
+    let second_output = server.work(OWNER).unwrap();
+    let update = Window::on(&mut server.command(OWNER))
+        .update(OWNER, id, &initial_exec)
+        .map_err(|refused| refused.error)
+        .expect("the in-place graph update should succeed");
+    assert!(
+        captures.apply_update(id, update).is_none(),
+        "an in-place update should not return a replaced graph"
+    );
+    assert_eq!(captures.executable(id), Some(&initial_exec));
+    assert_eq!(UPLOADS.with(|u| u.get()), uploads_before);
+    drop((first_output, second_output));
+}
+
+/// When the driver cannot update in place, the fallback executable is uploaded and the replaced
+/// graph is returned so the caller can retire it after synchronizing.
+#[test]
+fn a_fallback_graph_update_replaces_and_returns_the_old_executable() {
+    let mut server = FakeServer::new();
+    let mut captures = Captures::<Fake>::default();
+    let id = GraphId::new();
+    let (graph, first_output) = record(&mut server, OWNER);
+    captures.insert(id, graph);
+    let initial_exec = *captures
+        .executable(id)
+        .expect("the inserted graph should have an executable");
+    let uploads_before = UPLOADS.with(|u| u.get());
+
+    UPDATE_IN_PLACE.with(|flag| flag.set(false));
+    server.prepare(OWNER);
+    server.plan(OWNER);
+    server.begin(OWNER);
+    let second_output = server.work(OWNER).unwrap();
+    let update = Window::on(&mut server.command(OWNER))
+        .update(OWNER, id, &initial_exec)
+        .map_err(|refused| refused.error)
+        .expect("the fallback graph update should succeed");
+    let replaced = captures.apply_update(id, update);
+    UPDATE_IN_PLACE.with(|flag| flag.set(true));
+
+    assert!(
+        replaced.is_some(),
+        "a fallback update should return the replaced executable"
+    );
+    assert_ne!(captures.executable(id), Some(&initial_exec));
+    assert_eq!(UPLOADS.with(|u| u.get()), uploads_before + 1);
+    drop((replaced, first_output, second_output));
+}
+
+/// A refused update leaves the previously registered executable intact.
+#[test]
+fn a_refused_graph_update_preserves_the_existing_executable() {
+    let mut server = FakeServer::new();
+    let mut captures = Captures::<Fake>::default();
+    let id = GraphId::new();
+    let (graph, first_output) = record(&mut server, OWNER);
+    captures.insert(id, graph);
+    let initial_exec = *captures
+        .executable(id)
+        .expect("the inserted graph should have an executable");
+
+    server.prepare(OWNER);
+    server.plan(OWNER);
+    server.begin(OWNER);
+    let second_output = server.work(OWNER).unwrap();
+    let unplanned = Handle::new(server.service, OWNER, 64 * MIB);
+    server
+        .command(OWNER)
+        .try_initialize_memory(unplanned.memory.clone(), 64 * MIB)
+        .expect("a refused page update should answer Ok, the recording carrying the failure");
+
+    let refused = Window::on(&mut server.command(OWNER)).update(OWNER, id, &initial_exec);
+    assert!(refused.is_err(), "the refused update should fail");
+    assert_eq!(captures.executable(id), Some(&initial_exec));
+    drop((first_output, second_output, unplanned));
 }

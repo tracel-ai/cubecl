@@ -78,6 +78,14 @@ impl Graph {
             }),
         }
     }
+
+    pub(crate) fn id(&self) -> GraphId {
+        self.replayer.id
+    }
+
+    pub(crate) fn stream_id(&self) -> StreamId {
+        self.replayer.stream_id
+    }
 }
 
 impl core::fmt::Debug for Graph {

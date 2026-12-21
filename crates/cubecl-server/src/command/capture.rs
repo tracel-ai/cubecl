@@ -67,6 +67,25 @@ pub trait GraphDriver: Driver {
     /// Non-fatal by contract: a replay uploads on demand if this does nothing.
     fn upload(exec: &Self::Executable, stream: &mut Self::Stream);
 
+    /// Close the recording on `stream` and update `exec` in place when the
+    /// driver supports it, returning `None` for an in-place update or
+    /// `Some(new_exec)` when a fresh executable had to be instantiated.
+    ///
+    /// The default always falls back to [`Self::instantiate`].
+    ///
+    /// # Errors
+    ///
+    /// Whatever stopped the recording from closing or updating/instantiating,
+    /// `doomed` included.
+    fn update(
+        exec: &Self::Executable,
+        stream: &mut Self::Stream,
+        doomed: Option<ServerError>,
+    ) -> Result<Option<Self::Executable>, ServerError> {
+        let _ = exec;
+        Self::instantiate(stream, doomed).map(Some)
+    }
+
     /// Enqueue `exec`'s recorded sequence on `stream`.
     ///
     /// # Errors
@@ -110,6 +129,28 @@ pub struct Graph<D: GraphDriver> {
     /// these as it was — claiming them is what makes a later read of one fail,
     /// whichever stream asks.
     written: Vec<BufferBinding>,
+}
+
+/// Updated capture state produced by [`Window::update`].
+pub struct GraphUpdate<D: GraphDriver> {
+    replacement: Option<D::Executable>,
+    guards: Vec<PageGuard>,
+    retained_host: Vec<Bytes>,
+    retained_peers: Vec<BufferBinding>,
+    retained_shared: SharedMemoryBindings,
+    retained_outputs: Vec<ManagedMemoryBinding>,
+    written: Vec<BufferBinding>,
+}
+
+/// Previous executable and pinned resources replaced by [`Captures::apply_update`],
+/// returned so the caller can sync the stream before dropping them.
+pub struct ReplacedGraph<D: GraphDriver> {
+    _exec: D::Executable,
+    _guards: Vec<PageGuard>,
+    _retained_host: Vec<Bytes>,
+    _retained_peers: Vec<BufferBinding>,
+    _retained_shared: SharedMemoryBindings,
+    _retained_outputs: Vec<ManagedMemoryBinding>,
 }
 
 /// A capture window that closed without a graph to hand back.
@@ -168,6 +209,51 @@ impl<D: GraphDriver> Captures<D> {
     /// Whether `id` still names a live graph.
     pub fn contains(&self, id: GraphId) -> bool {
         self.graphs.contains_key(&id)
+    }
+
+    /// Borrow the executable registered under `id`.
+    pub fn executable(&self, id: GraphId) -> Option<&D::Executable> {
+        self.graphs.get(&id).map(|g| &g.exec)
+    }
+
+    /// Update the metadata (and optionally replace the executable) stored for
+    /// `id`. When replaced, returns the previous executable and pinned resources
+    /// so the caller can sync before dropping them.
+    pub fn apply_update(
+        &mut self,
+        id: GraphId,
+        update: GraphUpdate<D>,
+    ) -> Option<ReplacedGraph<D>> {
+        let graph = self.graphs.get_mut(&id)?;
+        let old = match update.replacement {
+            Some(new_exec) => Some(ReplacedGraph {
+                _exec: core::mem::replace(&mut graph.exec, new_exec),
+                _guards: core::mem::replace(&mut graph._guards, update.guards),
+                _retained_host: core::mem::replace(&mut graph._retained_host, update.retained_host),
+                _retained_peers: core::mem::replace(
+                    &mut graph._retained_peers,
+                    update.retained_peers,
+                ),
+                _retained_shared: core::mem::replace(
+                    &mut graph._retained_shared,
+                    update.retained_shared,
+                ),
+                _retained_outputs: core::mem::replace(
+                    &mut graph._retained_outputs,
+                    update.retained_outputs,
+                ),
+            }),
+            None => {
+                graph._guards = update.guards;
+                graph._retained_host = update.retained_host;
+                graph._retained_peers = update.retained_peers;
+                graph._retained_shared = update.retained_shared;
+                graph._retained_outputs = update.retained_outputs;
+                None
+            }
+        };
+        graph.written = update.written;
+        old
     }
 
     /// Add the buffers `id`'s recorded launches write to `written`.
@@ -477,6 +563,84 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
             Err(error) => {
                 // Unpin the entries this window pinned — they stay as ordinary
                 // cached values — and drop the guards.
+                stream.info_memory_mut().capture_discard();
+                Err(Refused { error, written })
+            }
+        }
+    }
+
+    /// Close the window and update `existing` (registered under `id`) in place
+    /// when supported, falling back to a fresh executable otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`Refused`] if the window could not close cleanly or update/instantiate.
+    pub fn update(
+        &mut self,
+        stream_id: StreamId,
+        id: GraphId,
+        existing: &D::Executable,
+    ) -> Result<GraphUpdate<D>, Refused> {
+        let outcome = match self.stream().capturing_mut().end(stream_id) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let stream = self.stream();
+                let written = stream.capturing_mut().take_recorded();
+                if stream.capturing().is_active() {
+                    stream.info_memory_mut().capture_discard();
+                    stream.capturing_mut().abort();
+                }
+                return Err(Refused { error, written });
+            }
+        };
+        let doomed = self.stream().capturing_mut().take_failure().map(|reason| {
+            ServerError::graph_state(format!(
+                "an operation inside the capture window failed or was skipped, so the \
+                 recording is missing an operation and cannot seal: {reason}"
+            ))
+        });
+        let updated = D::update(existing, self.stream(), doomed.clone());
+        let touched: Vec<_> = self.stream().capturing_mut().drain_touched().collect();
+        let guards = self.command.guard_pages(&touched);
+        let stream = self.stream();
+        let retained_host: Vec<_> = stream.capturing_mut().drain_retained_host().collect();
+        let retained_peers: Vec<_> = stream.capturing_mut().drain_retained_peers().collect();
+        let mut retained_shared = SharedMemoryBindings::default();
+        stream
+            .capturing_mut()
+            .move_retained_shared(&mut retained_shared);
+        let retained_outputs: Vec<_> = stream.capturing_mut().drain_retained_outputs().collect();
+        let signal = stream.signal();
+        stream.drop_queue().drain(|| D::Stream::fence(signal));
+        let diverged = stream.capturing_mut().finish_recording().map(|divergence| {
+            ServerError::graph_state(format!(
+                "the recorded run kept a buffer its planning run did not, so the graph cannot \
+                 seal: {divergence}"
+            ))
+        });
+        let written = stream.capturing_mut().take_recorded();
+        let updated = match (outcome.is_abandoned(), diverged) {
+            (true, _) => Err(outcome.abandoned_error(stream_id, doomed)),
+            (false, Some(diverged)) => updated.and(Err(diverged)),
+            (false, None) => updated,
+        };
+        match updated {
+            Ok(replacement) => {
+                stream.info_memory_mut().capture_commit(id);
+                if let Some(exec) = replacement.as_ref() {
+                    D::upload(exec, stream);
+                }
+                Ok(GraphUpdate {
+                    replacement,
+                    guards,
+                    retained_host,
+                    retained_peers,
+                    retained_shared,
+                    retained_outputs,
+                    written,
+                })
+            }
+            Err(error) => {
                 stream.info_memory_mut().capture_discard();
                 Err(Refused { error, written })
             }

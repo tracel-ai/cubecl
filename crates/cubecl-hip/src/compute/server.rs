@@ -262,6 +262,54 @@ impl Server for HipComputeServer {
         }
     }
 
+    fn end_capture_update(
+        &mut self,
+        graph: GraphId,
+        stream_id: StreamId,
+    ) -> Result<(), ServerError> {
+        if !self.graphs.contains(graph) {
+            // Close any active capture window on this stream so a bad graph id
+            // never leaves the HIP stream wedged in capture mode.
+            let closed = {
+                let mut command = self.issue_command(stream_id)?;
+                Window::on(&mut command).instantiate(stream_id, GraphId::new())
+            };
+            if let Err(Refused { error, written }) = closed {
+                self.streams.taint(error, written.iter());
+            }
+            return Err(ServerError::Generic {
+                reason: "end_capture_update was given an unknown or already-destroyed graph".into(),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            });
+        }
+        let Some(existing) = self.graphs.executable(graph) else {
+            unreachable!("contains returned true above");
+        };
+        let streams = self.streams.resolve(stream_id, [].into_iter())?;
+        let updated = {
+            let mut command = Command::new(&mut self.ctx, streams, self.utilities.service);
+            Window::on(&mut command).update(stream_id, graph, existing)
+        };
+        match updated {
+            Ok(update) => {
+                let old = self.graphs.apply_update(graph, update);
+                if let Some(old) = old {
+                    // Wait for in-flight replays before dropping the replaced
+                    // executable together with the resources it pins.
+                    let synced =
+                        cubecl_environment::future::block_on(self.sync(Vec::new(), stream_id));
+                    drop(old);
+                    synced?;
+                }
+                Ok(())
+            }
+            Err(Refused { error, written }) => {
+                self.streams.taint(error.clone(), written.iter());
+                Err(error)
+            }
+        }
+    }
+
     fn replay(&mut self, graph: GraphId, stream_id: StreamId) -> Result<(), ServerError> {
         // A replay writes the buffers its recorded launches were given, so it
         // takes the same scope over that write set and settles it: a failed

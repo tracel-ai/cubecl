@@ -57,6 +57,16 @@ impl GraphDriver for Hip {
         unsafe { instantiate_recording(stream.sys, doomed) }
     }
 
+    fn update(
+        exec: &Executable,
+        stream: &mut Stream,
+        doomed: Option<ServerError>,
+    ) -> Result<Option<Executable>, ServerError> {
+        // SAFETY: a capture was begun on this stream and `exec` is a live
+        // executable graph owned by the server.
+        unsafe { update_recording(exec, stream.sys, doomed) }
+    }
+
     fn upload(exec: &Executable, stream: &mut Stream) {
         let Some(exec) = exec.0 else {
             return;
@@ -133,6 +143,83 @@ unsafe fn instantiate_recording(
             )));
         }
         instantiate_graph(graph)
+    }
+}
+
+/// Close the capture recording on `sys` and update `existing` in place via
+/// `hipGraphExecUpdate`, falling back to `hipGraphInstantiate` on the same
+/// captured graph when topology or parameters forbid an in-place update.
+///
+/// # Safety
+///
+/// `sys` must be a valid HIP stream with a capture begun on it and `existing`
+/// must be a valid instantiated executable graph.
+unsafe fn update_recording(
+    existing: &Executable,
+    sys: cubecl_hip_sys::hipStream_t,
+    doomed: Option<ServerError>,
+) -> Result<Option<Executable>, ServerError> {
+    unsafe {
+        let mut graph: hipGraph_t = std::ptr::null_mut();
+        checked(
+            "hipStreamEndCapture",
+            cubecl_hip_sys::hipStreamEndCapture(sys, &mut graph),
+        )?;
+        if let Some(doomed) = doomed {
+            cubecl_hip_sys::hipGraphDestroy(graph);
+            return Err(doomed);
+        }
+        let Some(num_nodes) = graph_node_count(graph) else {
+            return match existing.0 {
+                Some(exec) => try_update_or_instantiate(exec, graph),
+                None => instantiate_graph(graph).map(Some),
+            };
+        };
+        if num_nodes == 0 {
+            cubecl_hip_sys::hipGraphDestroy(graph);
+            return Ok(existing.0.map(|_| Executable(None)));
+        }
+        let alloc_nodes = count_memory_nodes(graph, num_nodes);
+        if alloc_nodes > 0 {
+            cubecl_hip_sys::hipGraphDestroy(graph);
+            return Err(ServerError::graph_state(format!(
+                "capture recorded {alloc_nodes} memory node(s): an allocation inside the capture \
+                 window makes the graph un-relaunchable, so the capture is rejected (the \
+                 pages held before the capture should have served this allocation)"
+            )));
+        }
+        match existing.0 {
+            Some(exec) => try_update_or_instantiate(exec, graph),
+            None => instantiate_graph(graph).map(Some),
+        }
+    }
+}
+
+/// Try updating `exec` in place from `graph`, falling back to instantiating a
+/// fresh executable on the same graph. Always destroys `graph`.
+///
+/// # Safety
+///
+/// `exec` and `graph` must be valid, not-yet-destroyed HIP handles.
+unsafe fn try_update_or_instantiate(
+    exec: hipGraphExec_t,
+    graph: hipGraph_t,
+) -> Result<Option<Executable>, ServerError> {
+    unsafe {
+        let mut error_node: cubecl_hip_sys::hipGraphNode_t = std::ptr::null_mut();
+        let mut result: cubecl_hip_sys::hipGraphExecUpdateResult =
+            cubecl_hip_sys::hipGraphExecUpdateResult_hipGraphExecUpdateError;
+        let status = cubecl_hip_sys::hipGraphExecUpdate(exec, graph, &mut error_node, &mut result);
+        if status == 0
+            && result == cubecl_hip_sys::hipGraphExecUpdateResult_hipGraphExecUpdateSuccess
+        {
+            cubecl_hip_sys::hipGraphDestroy(graph);
+            return Ok(None);
+        }
+        log::debug!(
+            "hipGraphExecUpdate fell back to hipGraphInstantiate (status={status}, result={result})"
+        );
+        instantiate_graph(graph).map(Some)
     }
 }
 

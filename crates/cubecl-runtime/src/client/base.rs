@@ -968,6 +968,18 @@ impl Client {
         GraphCapturer::new(self).stop()
     }
 
+    /// Stop recording and update `existing` in place when supported by the
+    /// backend (such as `hipGraphExecUpdate`), falling back to re-instantiation
+    /// when topology changes.
+    ///
+    /// # Errors
+    ///
+    /// When `existing` belongs to another stream, no capture is active, or the
+    /// backend refuses the update/instantiation.
+    pub fn stop_capture_into(&self, existing: &Graph) -> Result<(), ServerError> {
+        GraphCapturer::new(self).stop_into(existing)
+    }
+
     /// Wait for the completion of every task in the server.
     ///
     /// The barrier alone, which also reports a device fault — the only failure
