@@ -167,6 +167,8 @@ impl<C: WgpuCompiler> WgpuComputeServer<C> {
         let config = CubeClRuntimeConfig::get();
         let max_stream_count = config.streaming.max_stream_count;
 
+        #[cfg(feature = "spirv")]
+        let fingerprint = format!("spirv_{}_{}", adapter_info.vendor, adapter_info.device);
         let compiler = WgpuArtifactCompiler::new(
             device,
             (*utilities.properties).clone(),
@@ -176,10 +178,9 @@ impl<C: WgpuCompiler> WgpuComputeServer<C> {
         let pipelines = WgpuPipelines::new(
             compiler,
             #[cfg(feature = "spirv")]
-            compilation_store(
-                ArtifactRoot::Vulkan,
-                format!("spirv_{}_{}", adapter_info.vendor, adapter_info.device),
-            ),
+            compilation_store(ArtifactRoot::Vulkan, &fingerprint),
+            #[cfg(feature = "spirv")]
+            fingerprint,
             #[cfg(feature = "spirv")]
             utilities.properties_hash,
         );

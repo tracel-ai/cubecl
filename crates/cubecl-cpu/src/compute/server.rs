@@ -112,8 +112,8 @@ impl CpuComputeServer {
     ///
     /// # Assumptions
     ///
-    /// - When persistent compilation caching is enabled, `store` was opened with the namespace for
-    ///   `opt_level`.
+    /// - When persistent compilation caching is enabled, `store` was opened with a namespace
+    ///   covering `f16_evaluation` and `opt_level`.
     pub fn new(
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
