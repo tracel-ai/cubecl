@@ -700,6 +700,26 @@ fn runtime_name(backend: wgpu::Backend, options: &WgpuCompilationOptions) -> &'s
     }
 }
 
+fn adapter_fingerprint(
+    backend: wgpu::Backend,
+    options: &WgpuCompilationOptions,
+    vendor: u32,
+    device: u32,
+    name: &str,
+) -> String {
+    let prefix = match backend {
+        wgpu::Backend::Vulkan if options.supports_vulkan_compiler => "spirv",
+        wgpu::Backend::Metal if options.supports_msl_compiler => "msl",
+        wgpu::Backend::Metal => "wgsl_metal",
+        _ => "wgsl",
+    };
+    if vendor == 0 && device == 0 && !name.is_empty() {
+        format!("{prefix}_{name}")
+    } else {
+        format!("{prefix}_{vendor}_{device}")
+    }
+}
+
 fn try_create_server<C: WgpuCompiler>(
     setup: WgpuSetup,
     options: RuntimeOptions,
@@ -850,6 +870,13 @@ fn try_create_compute_server<C: WgpuCompiler>(
     }
 
     backend::register_features(&setup.adapter, &mut device_props, &mut compilation_options);
+    device_props.identity.fingerprint = adapter_fingerprint(
+        setup.backend,
+        &compilation_options,
+        adapter_info.vendor,
+        adapter_info.device,
+        &adapter_info.name,
+    );
     #[cfg(feature = "spirv")]
     if device_props.features.host_memory_import {
         device_props.features.host_memory_import =
@@ -1395,5 +1422,30 @@ mod device_tests {
         let vulkan = runtime_name(wgpu::Backend::Vulkan, &wgsl);
         assert_ne!(vulkan, runtime_name(wgpu::Backend::Gl, &wgsl));
         assert_ne!(vulkan, runtime_name(wgpu::Backend::Dx12, &wgsl));
+    }
+
+    #[test]
+    fn adapter_fingerprint_matches_backend_compiler() {
+        let msl = WgpuCompilationOptions {
+            supports_msl_compiler: true,
+            ..Default::default()
+        };
+        let spirv = WgpuCompilationOptions {
+            supports_vulkan_compiler: true,
+            ..Default::default()
+        };
+        let wgsl = WgpuCompilationOptions::default();
+        assert_eq!(
+            adapter_fingerprint(wgpu::Backend::Metal, &msl, 0, 0, "Apple M4"),
+            "msl_Apple M4"
+        );
+        assert_eq!(
+            adapter_fingerprint(wgpu::Backend::Metal, &wgsl, 0, 0, "Apple M4"),
+            "wgsl_metal_Apple M4"
+        );
+        assert_eq!(
+            adapter_fingerprint(wgpu::Backend::Vulkan, &spirv, 0x1002, 0x1586, "AMD"),
+            "spirv_4098_5510"
+        );
     }
 }

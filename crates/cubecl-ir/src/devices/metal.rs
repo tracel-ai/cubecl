@@ -144,11 +144,9 @@ pub fn register_metal_features(props: &mut DeviceProperties) {
 
     let types = [
         ElemType::Index,
-        ElemType::UInt(UIntKind::U8),
         ElemType::UInt(UIntKind::U16),
         ElemType::UInt(UIntKind::U32),
         ElemType::UInt(UIntKind::U64),
-        ElemType::Int(IntKind::I8),
         ElemType::Int(IntKind::I16),
         ElemType::Int(IntKind::I32),
         ElemType::Int(IntKind::I64),
@@ -160,6 +158,14 @@ pub fn register_metal_features(props: &mut DeviceProperties) {
 
     for ty in types {
         props.register_type_usage(ty, TypeUsage::all());
+    }
+
+    // MSL has no integer dot-product (`dp4a`) instruction.
+    for ty in [ElemType::UInt(UIntKind::U8), ElemType::Int(IntKind::I8)] {
+        props.register_type_usage(
+            ty,
+            TypeUsage::Conversion | TypeUsage::Arithmetic | TypeUsage::Buffer,
+        );
     }
 
     // MSL has no fp8 or fp4 type: the emitter stores these as `uint8_t` and converts in software,
@@ -316,5 +322,14 @@ mod tests {
             supports_metal4: false,
             ..card()
         }));
+    }
+
+    #[test]
+    fn metal_byte_integers_exclude_dot_product() {
+        let props = card().device_properties();
+        for ty in [ElemType::UInt(UIntKind::U8), ElemType::Int(IntKind::I8)] {
+            assert!(props.supports_type(ty));
+            assert!(!props.type_usage(ty).contains(TypeUsage::DotProduct));
+        }
     }
 }

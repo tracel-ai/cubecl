@@ -618,11 +618,18 @@ fn register_types(props: &mut DeviceProperties, ext_feat: &ExtendedFeatures<'_>)
             );
         }
         if float16_int8.shader_int8 == TRUE {
-            props.register_type_usage(ElemType::Int(IntKind::I8), TypeUsage::maybe_store(storage8));
-            props.register_type_usage(
-                ElemType::UInt(UIntKind::U8),
-                TypeUsage::maybe_store(storage8),
-            );
+            let mut usage = TypeUsage::Conversion | TypeUsage::Arithmetic;
+            if storage8 {
+                usage |= TypeUsage::Buffer;
+            }
+            if ext_feat
+                .shader_integer_dot_product
+                .is_some_and(|it| it.shader_integer_dot_product == TRUE)
+            {
+                usage |= TypeUsage::DotProduct;
+            }
+            props.register_type_usage(ElemType::Int(IntKind::I8), usage);
+            props.register_type_usage(ElemType::UInt(UIntKind::U8), usage);
         }
     }
 
