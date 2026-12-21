@@ -86,7 +86,6 @@ pub mod server;
 /// Compute Storage module.
 pub mod storage;
 
-#[cfg(multi_threading)]
 pub mod command;
 
 pub mod driver;
