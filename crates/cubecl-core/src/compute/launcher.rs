@@ -661,9 +661,10 @@ mod tests {
         launcher
     }
 
+    const SINGLE_CUBE: CubeCount = CubeCount::Static(1, 1, 1);
+
     fn violation(launcher: &KernelLauncher, id_contract: &LaunchContract) -> Option<LaunchError> {
-        let grid = CubeCount::Static(1, 1, 1);
-        launcher.contract_violation("kernel", id_contract, &grid)
+        launcher.contract_violation("kernel", id_contract, &SINGLE_CUBE)
     }
 
     #[test]
