@@ -152,8 +152,16 @@ mod tests {
 
     /// Same as `checked_under`, for a kernel that never reads the length of a buffer.
     fn checked_without_lengths(body: &str, facts: Vec<ContractFact>) -> Result<Vec<bool>> {
-        run_with(body, false, Some(LaunchContract::checked(facts)), "")
+        run_with(
+            body,
+            KEEP_LOCALS,
+            Some(LaunchContract::checked(facts)),
+            NO_LENGTH_OPS,
+        )
     }
+
+    const KEEP_LOCALS: bool = false;
+    const NO_LENGTH_OPS: &str = "";
 
     fn run_under(
         body: &str,
