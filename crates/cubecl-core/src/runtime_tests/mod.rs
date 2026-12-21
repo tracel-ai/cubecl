@@ -9,6 +9,7 @@ pub mod atomic;
 pub mod barrier;
 pub mod bf16;
 pub mod binary;
+pub mod bounds_proof;
 pub mod branch;
 pub mod capture_status;
 pub mod closure;
@@ -190,6 +191,7 @@ macro_rules! testgen_untyped {
         cubecl_core::testgen_iter!();
         cubecl_core::testgen_harness!();
         cubecl_core::testgen_comparison!();
+        cubecl_core::testgen_bounds_proof!();
 
         cubecl_core::testgen_to_client!();
         cubecl_core::testgen_all_reduce!();

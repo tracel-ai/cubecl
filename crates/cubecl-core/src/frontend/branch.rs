@@ -931,6 +931,64 @@ pub mod unreachable_unchecked {
     }
 }
 
+/// Tells the compiler that `cond` holds at this point, so it may rely on it.
+///
+/// On the host it is a debug assertion. In a kernel nothing is checked: a false `cond` is
+/// undefined behavior.
+pub fn assume(cond: bool) {
+    debug_assert!(cond, "assumed condition should hold");
+}
+
+pub mod assume {
+    use super::*;
+
+    pub fn expand(scope: &Scope, cond: NativeExpand<bool>) {
+        let violated = crate::frontend::not::expand(scope, cond);
+        if_expand(scope, violated, false, unreachable_unchecked::expand);
+    }
+}
+
+/// Checks that `cond` holds, reporting `message` and ending the unit when it does not.
+///
+/// # Panics
+/// On the host, with `message`, when `cond` is false.
+pub fn cube_assert(cond: bool, message: &str) {
+    assert!(cond, "{message}");
+}
+
+pub mod cube_assert {
+    use super::*;
+
+    pub fn expand(scope: &Scope, cond: NativeExpand<bool>, message: &str) {
+        let violated = crate::frontend::not::expand(scope, cond);
+        if_expand(scope, violated, false, |scope| {
+            crate::frontend::printf_expand(scope, message, alloc::vec![]);
+            terminate_expand(scope);
+        });
+    }
+}
+
+#[cfg(test)]
+mod assertion_tests {
+    use super::*;
+
+    #[test]
+    fn assume_true_is_a_no_op() {
+        assume(true);
+    }
+
+    #[test]
+    fn cube_assert_true_is_a_no_op() {
+        cube_assert(true, "never shown");
+    }
+
+    #[test]
+    #[should_panic(expected = "length should be positive")]
+    fn cube_assert_false_panics_with_message() {
+        cube_assert(false, "length should be positive");
+    }
+}
+
 /// `WhileOp` builder. Needs to work like this for borrow checker reasons.
 /// Rust requires all closures passed to a function to be live at once, so we use a builder pattern
 /// and separate the cond and body into separate functions to allow the borrows to work.
