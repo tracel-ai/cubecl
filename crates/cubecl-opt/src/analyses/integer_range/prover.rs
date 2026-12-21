@@ -48,7 +48,7 @@ pub struct BoundsDiagnostic {
 /// Runtime arrays are compared with the length of their binding, as `CheckedIo` does. Static
 /// arrays are compared with the length in their type, and only when the base is the allocation
 /// itself.
-pub(crate) struct BoundsProver {
+pub struct BoundsProver {
     solver: DataflowSolver,
     refiner: PredicateRefiner,
     lengths: Vec<(usize, Value)>,
@@ -152,13 +152,7 @@ impl BoundsProver {
         let (base, index) = (index_op.base(ctx), index_op.index(ctx));
         let domain = self.refined_domain(ctx, index, op)?;
         let (verdict, length) = match Self::array_length(ctx, base)? {
-            ArrayLength::Static(length) => {
-                let range = IntRange::singleton(i128::try_from(length).ok()?);
-                (
-                    BoundsVerdict::of_ranges(&domain.range, &range),
-                    Some(length),
-                )
-            }
+            ArrayLength::Static(length) => (Self::static_verdict(&domain, length)?, Some(length)),
             ArrayLength::Runtime { binding } => {
                 (self.runtime_verdict(ctx, op, index, &domain, binding), None)
             }
@@ -169,6 +163,11 @@ impl BoundsProver {
             location: Self::location_of(ctx, op),
         };
         Some((verdict, diagnostic))
+    }
+
+    fn static_verdict(index: &IntDomain, length: usize) -> Option<BoundsVerdict> {
+        let range = IntRange::singleton(i128::try_from(length).ok()?);
+        Some(BoundsVerdict::of_ranges(&index.range, &range))
     }
 
     fn runtime_verdict(

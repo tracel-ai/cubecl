@@ -36,6 +36,13 @@ use crate::analyses::dataflow_solver::{
 /// Updates a value tolerates before its bounds are sent to the end of their direction.
 const WIDEN_THRESHOLD: u8 = 3;
 
+const FLAG_FALSE: i128 = 0;
+const FLAG_TRUE: i128 = 1;
+
+/// The type in which builtin bounds are built before converting to the builtin's own type.
+const WIDEST_BIT_WIDTH: u8 = 64;
+const WIDEST_SIGNED: bool = true;
+
 /// Lattice value of an integer value: its state and how many times the state changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IntRangeValue {
@@ -71,7 +78,7 @@ enum IntOpKind {
 /// Values of other types are unknown, and so is any integer an operation it does not model
 /// produces.
 #[derive(Default)]
-pub(crate) struct IntegerRangeAnalyzer;
+pub struct IntegerRangeAnalyzer;
 
 pub(crate) type IntegerRangeAnalysis = SparseForward<IntegerRangeAnalyzer>;
 pub(crate) type IntegerRangeLattice = SparseLattice<IntRangeValue>;
@@ -195,7 +202,7 @@ impl IntegerRangeAnalyzer {
     fn flag(decided: Option<bool>, result: IntInfo) -> IntDomain {
         let range = match decided {
             Some(holds) => IntRange::singleton(i128::from(holds)),
-            None => IntRange::new(0, 1),
+            None => IntRange::new(FLAG_FALSE, FLAG_TRUE),
         };
         IntDomain::with_range(range, result.bit_width, result.signed)
     }
@@ -272,7 +279,10 @@ impl IntegerRangeAnalyzer {
         let builtin = op.as_op::<ReadBuiltinOp>(ctx)?.builtin(ctx).0;
         let (min, max) = Self::builtin_bounds(builtin, Self::cube_dim(ctx, op)?)?;
         let range = IntRange::new(i128::from(min), i128::from(max));
-        Some(IntDomain::with_range(range, 64, true).to_type(result.bit_width, result.signed))
+        Some(
+            IntDomain::with_range(range, WIDEST_BIT_WIDTH, WIDEST_SIGNED)
+                .to_type(result.bit_width, result.signed),
+        )
     }
 
     fn cube_dim(ctx: &Context, op: Ptr<Operation>) -> Option<Dim3> {
@@ -298,14 +308,7 @@ impl IntegerRangeAnalyzer {
     ) -> Option<IntDomainState> {
         let mut domains = SmallVec::<[Option<IntDomain>; 3]>::new();
         for (operand, lattice) in op.operands(ctx).into_iter().zip(operands) {
-            let domain = match Self::int_info(ctx, operand) {
-                Some(info) => {
-                    let state = lattice.deref().value().state;
-                    Some(state.as_domain(info.bit_width, info.signed)?)
-                }
-                None => None,
-            };
-            domains.push(domain);
+            domains.push(Self::operand_domain(ctx, operand, lattice)?);
         }
         let domain = Self::constant(ctx, op, result)
             .or_else(|| Self::builtin(ctx, op, result))
@@ -314,6 +317,20 @@ impl IntegerRangeAnalyzer {
                 Self::apply(kind, &domains, result)
             });
         Some(domain.map_or(IntDomainState::Top, IntDomainState::Bounded))
+    }
+
+    /// The domain of an operand: `None` when it is not computed yet, `Some(None)` when it is not
+    /// an integer.
+    fn operand_domain(
+        ctx: &Context,
+        operand: Value,
+        lattice: &ReadRef<IntegerRangeLattice>,
+    ) -> Option<Option<IntDomain>> {
+        let Some(info) = Self::int_info(ctx, operand) else {
+            return Some(None);
+        };
+        let state = lattice.deref().value().state;
+        state.as_domain(info.bit_width, info.signed).map(Some)
     }
 
     fn set(
@@ -432,8 +449,11 @@ mod tests {
         signed: false,
     };
 
+    const U32_BITS: u8 = 32;
+    const UNSIGNED: bool = false;
+
     fn u32_domain(min: i128, max: i128) -> IntDomain {
-        IntDomain::with_range(IntRange::new(min, max), 32, false)
+        IntDomain::with_range(IntRange::new(min, max), U32_BITS, UNSIGNED)
     }
 
     fn bounded(min: i128, max: i128) -> IntRangeValue {

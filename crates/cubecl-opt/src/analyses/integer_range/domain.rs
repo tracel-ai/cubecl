@@ -507,12 +507,15 @@ mod tests {
         IntDomain::with_range(IntRange::new(min, max), bit_width, signed)
     }
 
+    const U32_BITS: u8 = 32;
+    const UNSIGNED: bool = false;
+
     fn u32_domain(min: i128, max: i128) -> IntDomain {
-        domain(min, max, 32, false)
+        domain(min, max, U32_BITS, UNSIGNED)
     }
 
     fn constant(value: i128) -> IntDomain {
-        IntDomain::singleton(value, 32, false)
+        IntDomain::singleton(value, U32_BITS, UNSIGNED)
     }
 
     #[test]

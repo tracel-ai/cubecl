@@ -41,6 +41,30 @@ impl BoundsElider {
 }
 
 impl BoundsElider {
+    fn elide(ctx: &Context, prover: &mut BoundsProver, index_op: Ptr<Operation>) -> IRStatus {
+        let index = index_op.as_op::<IndexOp>(ctx).expect("should be an index");
+        let provable = prover.prove(ctx, index_op) == BoundsVerdict::InBounds
+            && index.checked(ctx)
+            && BoundsProver::indexes_runtime_array(ctx, index_op);
+        match provable {
+            true => Self::clear_checked(ctx, &index),
+            false => IRStatus::Unchanged,
+        }
+    }
+
+    fn clear_checked(ctx: &Context, index: &IndexOp) -> IRStatus {
+        index.remove_checked(ctx);
+        IRStatus::Changed
+    }
+
+    fn report(&mut self, ctx: &Context, prover: &mut BoundsProver, index_op: Ptr<Operation>) {
+        let Some(diagnostic) = prover.diagnose(ctx, index_op) else {
+            return;
+        };
+        log::warn!("{}", diagnostic.to_message(&self.kernel_name));
+        self.diagnostics.push(diagnostic);
+    }
+
     fn index_ops(ctx: &Context, root: Ptr<Operation>) -> Vec<Ptr<Operation>> {
         let mut ops = Vec::new();
         walk_op(ctx, &mut ops, &WALKCONFIG_ANY, root, |ctx, ops, node| {
@@ -65,17 +89,8 @@ impl Pass for BoundsElider {
         let mut res = PassResult::default();
         let mut prover = BoundsProver::new(ctx, op)?;
         for index_op in Self::index_ops(ctx, op) {
-            let index = index_op.as_op::<IndexOp>(ctx).expect("should be an index");
-            let provable = prover.prove(ctx, index_op) == BoundsVerdict::InBounds;
-            if provable && index.checked(ctx) && BoundsProver::indexes_runtime_array(ctx, index_op)
-            {
-                index.remove_checked(ctx);
-                res.ir_changed |= IRStatus::Changed;
-            }
-            if let Some(diagnostic) = prover.diagnose(ctx, index_op) {
-                log::warn!("{}", diagnostic.to_message(&self.kernel_name));
-                self.diagnostics.push(diagnostic);
-            }
+            res.ir_changed |= Self::elide(ctx, &mut prover, index_op);
+            self.report(ctx, &mut prover, index_op);
         }
         Ok(res)
     }

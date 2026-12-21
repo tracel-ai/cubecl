@@ -32,7 +32,7 @@ use super::domain::{Congruence, IntDomain, IntRange};
 
 /// Relation between two integer values, or divisibility of the first by the second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PredicateKind {
+pub enum PredicateKind {
     Lt,
     Le,
     Gt,
@@ -44,11 +44,14 @@ pub(crate) enum PredicateKind {
 
 /// A fact `lhs kind rhs` about two values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Predicate {
+pub struct Predicate {
     pub kind: PredicateKind,
     pub lhs: Value,
     pub rhs: Value,
 }
+
+/// The condition of an `if` and its `(region, block)` arms, then first.
+type IfArms = (Value, [(Ptr<Region>, Ptr<BasicBlock>); 2]);
 
 #[derive(Clone, Copy, Debug)]
 enum Scope {
@@ -67,7 +70,7 @@ struct Fact {
 ///
 /// A condition holds in the arm it guards, and after an `if` whose other arm never continues.
 #[derive(Default)]
-pub(crate) struct PredicateRefiner {
+pub struct PredicateRefiner {
     facts: Vec<Fact>,
     dom_info: DomInfo,
 }
@@ -393,7 +396,7 @@ impl PredicateRefiner {
         for index in 0..2 {
             let successor = op.deref(ctx).get_successor(index);
             let holds_in_successor = index == 0;
-            let single_entry = successor.uses(ctx).into_iter().count() == 1;
+            let single_entry = successor.uses(ctx).len() == 1;
             facts.extend(match single_entry {
                 true => Self::facts_for(&predicates, holds_in_successor, Scope::Subtree(successor)),
                 false => Vec::new(),
@@ -427,10 +430,7 @@ impl PredicateRefiner {
     }
 
     /// The condition of a structured `if` and its `(region, block)` arms, then first.
-    fn arms_of(
-        ctx: &Context,
-        op: Ptr<Operation>,
-    ) -> Option<(Value, [(Ptr<Region>, Ptr<BasicBlock>); 2])> {
+    fn arms_of(ctx: &Context, op: Ptr<Operation>) -> Option<IfArms> {
         if let Some(if_op) = op.as_op::<scf::IfOp>(ctx) {
             return Some((
                 if_op.condition(ctx),
@@ -529,12 +529,15 @@ impl PredicateRefiner {
 mod tests {
     use super::*;
 
+    const U32_BITS: u8 = 32;
+    const UNSIGNED: bool = false;
+
     fn u32_domain(min: i128, max: i128) -> IntDomain {
-        IntDomain::with_range(IntRange::new(min, max), 32, false)
+        IntDomain::with_range(IntRange::new(min, max), U32_BITS, UNSIGNED)
     }
 
     fn constant(value: i128) -> IntDomain {
-        IntDomain::singleton(value, 32, false)
+        IntDomain::singleton(value, U32_BITS, UNSIGNED)
     }
 
     #[test]
