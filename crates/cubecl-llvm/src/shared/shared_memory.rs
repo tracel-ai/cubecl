@@ -84,17 +84,12 @@ fn parent_module(ctx: &Context, op: Ptr<Operation>) -> Option<ModuleOp> {
     None
 }
 
-/// Minimum alignment for the shared-memory backing block so 128-bit vector and
-/// matrix-tile accesses remain provably aligned.
-const MIN_SHARED_ALIGNMENT: u64 = 16;
-
 /// Dynamic shared memory is provided by the host at launch.
 fn lookup_or_insert_block(
     ctx: &mut Context,
     module: ModuleOp,
     alignment: u64,
 ) -> Result<Identifier> {
-    let alignment = alignment.max(MIN_SHARED_ALIGNMENT);
     let name: Identifier = SHARED_BLOCK.try_into().expect("valid identifier");
 
     let mut symbol_tables = SymbolTableCollection::new();
@@ -159,13 +154,8 @@ impl ToLLVMDialect for SliceSharedOp {
         let offset = self.offset(ctx).0 as u32;
 
         let byte_ty = IntegerType::get(ctx, 8, Signedness::Signless).into();
-        let gep = llvm::GetElementPtrOp::new_with_no_wrap_flags(
-            ctx,
-            block,
-            vec![llvm::GepIndex::Constant(offset)],
-            byte_ty,
-            GepNoWrapFlags::INBOUNDS | GepNoWrapFlags::NUW,
-        );
+        let gep =
+            llvm::GetElementPtrOp::new(ctx, block, vec![llvm::GepIndex::Constant(offset)], byte_ty);
         let slice = insert(ctx, rewriter, &gep);
 
         let generic_ty = LlvmPointerType::get(ctx, 0).into();

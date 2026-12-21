@@ -342,6 +342,10 @@ impl PlironCompiler {
         ctx.set_plane_dim(plane_dim);
         let matrix = arch.matrix_core();
         set_matrix_core(&mut ctx, matrix);
+        if matches!(matrix, Some(cubecl_core::ir::amd::AmdMatrixCore::Wmma(_))) {
+            // Each WMMA tile can begin with a 128-bit LDS load.
+            ctx.set_aux_ty(cubecl_opt::MatrixSharedAlignment(16));
+        }
 
         let Lowered {
             io,

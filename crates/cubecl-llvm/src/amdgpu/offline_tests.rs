@@ -935,6 +935,7 @@ fn shared_wmma_tile_loads_vectorize_lds_on_gfx1151() {
                 module_of(shared_tile_product_kernel::<bf16, f32>(ldk), &arch),
             ),
         ] {
+            assert_eq!(module.shared_memory_size, 2 * 16 * ldk * 2);
             let ir = module.ir.as_deref().expect("module_of should retain IR");
             let shared_decl = ir
                 .lines()

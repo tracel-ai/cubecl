@@ -295,20 +295,15 @@ fn matrix_of(ctx: &Context, info: &OperandsInfo, value: Value) -> MatrixType {
     pointee.expect("a matrix operand should point at a matrix")
 }
 
-fn unsigned_no_wrap() -> IntegerOverflowFlagsAttr {
-    IntegerOverflowFlagsAttr {
-        nsw: false,
-        nuw: true,
-    }
-}
-
 fn mul(ctx: &mut Context, rw: &mut DialectConversionRewriter, lhs: Value, rhs: Value) -> Value {
-    let op = llvm::MulOp::new_with_overflow_flag(ctx, lhs, rhs, unsigned_no_wrap());
+    let op =
+        llvm::MulOp::new_with_overflow_flag(ctx, lhs, rhs, IntegerOverflowFlagsAttr::default());
     insert(ctx, rw, &op)
 }
 
 pub fn add(ctx: &mut Context, rw: &mut DialectConversionRewriter, lhs: Value, rhs: Value) -> Value {
-    let op = llvm::AddOp::new_with_overflow_flag(ctx, lhs, rhs, unsigned_no_wrap());
+    let op =
+        llvm::AddOp::new_with_overflow_flag(ctx, lhs, rhs, IntegerOverflowFlagsAttr::default());
     insert(ctx, rw, &op)
 }
 
@@ -408,25 +403,7 @@ fn element_ptr(
     index: Value,
     elem_ty: TypeHandle,
 ) -> Value {
-    let width = index
-        .get_type(ctx)
-        .deref(ctx)
-        .downcast_ref::<IntegerType>()
-        .map(|int| int.width());
-    let index = if width.is_some_and(|w| w < GEP_INDEX_WIDTH) {
-        let wide_ty = IntegerType::get(ctx, GEP_INDEX_WIDTH, Signedness::Signless).into();
-        let zext = llvm::ZExtOp::new_with_nneg(ctx, index, wide_ty, false);
-        insert(ctx, rw, &zext)
-    } else {
-        index
-    };
-    let gep = llvm::GetElementPtrOp::new_with_no_wrap_flags(
-        ctx,
-        base,
-        vec![llvm::GepIndex::Value(index)],
-        elem_ty,
-        GepNoWrapFlags::INBOUNDS | GepNoWrapFlags::NUW,
-    );
+    let gep = llvm::GetElementPtrOp::new(ctx, base, vec![llvm::GepIndex::Value(index)], elem_ty);
     insert(ctx, rw, &gep)
 }
 
