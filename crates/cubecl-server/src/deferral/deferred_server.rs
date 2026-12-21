@@ -723,6 +723,21 @@ mod tests {
         .expect("matching server type should run enqueue_external");
         assert_eq!(value, 7);
 
+        let foreign = cubecl_runtime::server::Handle::new(
+            cubecl_common::device::ServiceId::of::<DeferredServer<FakeServer>>(device_id()),
+            StreamId { value: 1 },
+            4,
+        );
+        // SAFETY: locality rejects the foreign handle before the callback runs.
+        let rejected = unsafe {
+            client.enqueue_external::<DeferredServer<FakeServer>, ()>(
+                &[foreign],
+                &[],
+                |_, _, _, _| panic!("foreign input reached the callback"),
+            )
+        };
+        assert!(matches!(rejected, Err(ServerError::ForeignHandle { .. })));
+
         // SAFETY: the service-id check rejects before invoking the closure.
         let err =
             unsafe { client.enqueue_external::<FakeServer, _>(&[], &[], |_, _, _, _| Ok(())) };

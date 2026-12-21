@@ -977,14 +977,18 @@ impl ServerStreamInterop for HipComputeServer {
             bool,
         ) -> Result<R, ServerError>,
     ) -> Result<R, ServerError> {
-        if let Err(err) = self.streams.ensure_written(inputs.iter()) {
-            self.streams.taint(err.clone(), outputs.iter());
-            return Err(err);
-        }
+        struct ExternalCallback;
         let mut written = self.write_set();
         written.extend(outputs.iter().cloned());
-        let mut outcome: Option<Result<R, ServerError>> = None;
-        let scope = ExecuteScope::over(self, stream_id, written).execute(|server| {
+        // A skipped callback must doom the recording just like a skipped kernel.
+        ExecuteScope::launching(
+            self,
+            KernelId::new::<ExternalCallback>(),
+            stream_id,
+            inputs.iter(),
+            written,
+        )
+        .execute(|server| {
             let mut command = server.command(stream_id, inputs.iter().chain(outputs.iter()))?;
             let mut input_resources = Vec::with_capacity(inputs.len());
             for binding in inputs {
@@ -997,24 +1001,8 @@ impl ServerStreamInterop for HipComputeServer {
             let stream = command.stream();
             let raw_stream = stream.sys;
             let capturing = stream.capturing.is_recording();
-            let res = f(raw_stream, &input_resources, &output_resources, capturing);
-            match res {
-                Ok(value) => {
-                    outcome = Some(Ok(value));
-                    Ok(())
-                }
-                Err(err) => {
-                    outcome = Some(Err(err.clone()));
-                    Err(err)
-                }
-            }
-        });
-        scope.into_result()?;
-        outcome.unwrap_or_else(|| {
-            Err(ServerError::Generic {
-                reason: "enqueue_external callback did not produce a result".into(),
-                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
-            })
+            f(raw_stream, &input_resources, &output_resources, capturing)
         })
+        .into_result()
     }
 }
