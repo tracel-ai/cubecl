@@ -5,7 +5,7 @@ use cubecl_environment::persistence::{ArtifactRoot, Namespace};
 
 /// Non-empty identifier naming a target's hardware, compiler backend, and compilation options.
 ///
-/// Two loaders carrying equal scopes share in-flight compilations, reusable source finalizations,
+/// Two loaders carrying equal scopes share active compilations, reusable source finalizations,
 /// and the persistent compilation store for their artifact type.
 ///
 /// # Assumptions

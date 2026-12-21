@@ -1,9 +1,9 @@
-//! Crate-private handle coordinating post-load persistence and in-flight slot retirement.
+//! Crate-private handle coordinating post-load persistence and active slot retirement.
 
 use alloc::sync::Arc;
 use cubecl_environment::persistence::StoreValue;
 
-use super::{InFlightKernelKey, InFlightSourceKey, ScopeTracker};
+use super::{ActiveKernelKey, ActiveSourceKey, ScopeTracker};
 
 /// Pure data state carried by [`CompilationReceipt`] describing what slot holds and persistence
 /// payload a receipt tracks.
@@ -12,20 +12,20 @@ enum ReceiptState<A> {
     Inert,
     /// Ready kernel carrying its optional unconfirmed persistence payload and slot holds.
     Ready {
-        key: InFlightKernelKey,
+        key: ActiveKernelKey,
         payload: Option<(Arc<A>, Option<Arc<str>>)>,
-        source_hold: Option<(InFlightSourceKey, u64)>,
+        source_hold: Option<(ActiveSourceKey, u64)>,
     },
     /// Deterministic reusable-source failure hold released once the batch settles so sibling
     /// kernels in the same batch do not re-run a failed finalization.
     SourceFailure {
-        source_key: InFlightSourceKey,
+        source_key: ActiveSourceKey,
         slot_id: u64,
     },
 }
 
 /// Handle confirming that a device loaded an artifact so it may be persisted at most once per
-/// environment generation, and retiring its in-flight slot holds when dropped.
+/// environment generation, and retiring its active slot holds when dropped.
 ///
 /// # Assumptions
 ///
@@ -56,10 +56,10 @@ impl<A, S> CompilationReceipt<A, S> {
     /// source text for persistence and an optional counted source-slot hold.
     pub fn new(
         tracker: Arc<ScopeTracker<A, S>>,
-        key: InFlightKernelKey,
+        key: ActiveKernelKey,
         artifact: Arc<A>,
         source: Option<Arc<str>>,
-        source_hold: Option<(InFlightSourceKey, u64)>,
+        source_hold: Option<(ActiveSourceKey, u64)>,
     ) -> Self {
         Self {
             tracker: Some(tracker),
@@ -74,7 +74,7 @@ impl<A, S> CompilationReceipt<A, S> {
     /// Creates a batch hold keeping a deterministic source failure visible until dropped.
     pub fn source_failure(
         tracker: Arc<ScopeTracker<A, S>>,
-        source_key: InFlightSourceKey,
+        source_key: ActiveSourceKey,
         slot_id: u64,
     ) -> Self {
         Self {
@@ -151,7 +151,7 @@ mod tests {
         let tracker = Arc::new(ScopeTracker::<u32, ()>::new(ArtifactStorer::open(
             &PersistenceSpec::Disabled,
         )));
-        let key = InFlightKernelKey {
+        let key = ActiveKernelKey {
             environment_generation: None,
             cache_key: KernelCacheKey::new(&KernelId::new::<Dummy>(), BuildStamp::current()),
         };
@@ -185,7 +185,7 @@ mod tests {
         let tracker = Arc::new(ScopeTracker::<u32, u32>::new(ArtifactStorer::open(
             &PersistenceSpec::Disabled,
         )));
-        let source_key = InFlightSourceKey {
+        let source_key = ActiveSourceKey {
             environment_generation: None,
             source_hash: StableHasher::hash_one(&"src"),
         };
@@ -198,7 +198,7 @@ mod tests {
         let tracker = Arc::new(ScopeTracker::<u32, u32>::new(ArtifactStorer::open(
             &PersistenceSpec::Disabled,
         )));
-        let source_key = InFlightSourceKey {
+        let source_key = ActiveSourceKey {
             environment_generation: None,
             source_hash: StableHasher::hash_one(&"failed-src"),
         };
@@ -223,7 +223,7 @@ mod tests {
         let by_kernel = Store::new(StoreOptions::new().cache(CacheOption::Lazy));
         let storer = ArtifactStorer::with_stores(Some(by_kernel), None, BuildStamp::current());
         let tracker = Arc::new(ScopeTracker::<u32, u32>::new(storer));
-        let key = InFlightKernelKey {
+        let key = ActiveKernelKey {
             environment_generation: Some(cubecl_environment::environment::generation()),
             cache_key: KernelCacheKey::new(&KernelId::new::<Dummy>(), BuildStamp::current()),
         };

@@ -57,7 +57,7 @@ impl PersistenceSpec {
 pub struct TargetDescriptor {
     /// Optional compatibility scope for cross-device compilation sharing.
     ///
-    /// `None` isolates this loader into a private scope that shares neither in-flight
+    /// `None` isolates this loader into a private scope that shares neither active
     /// compilations nor persistent store state with other loaders.
     pub scope: Option<CompilationScope>,
     /// Persistent store configuration for compiled artifacts in this scope.

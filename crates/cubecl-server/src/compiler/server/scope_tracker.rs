@@ -18,8 +18,8 @@ use super::super::{
     CompilationTrace, DevicePreparer, KernelCacheKey, SharedKernel, SpillReport,
 };
 use super::{
-    ArtifactStorer, BatchReceiver, CompilationReceipt, CompletedItem, CompletionSender,
-    InFlightKernelKey, InFlightSourceKey, SubmissionOptions, TaskDispatcher,
+    ActiveKernelKey, ActiveSourceKey, ArtifactStorer, BatchReceiver, CompilationReceipt,
+    CompletedItem, CompletionSender, SubmissionOptions, TaskDispatcher,
 };
 use crate::kernel::CubeKernel;
 use crate::logging::ServerLogger;
@@ -43,7 +43,7 @@ impl<A> Clone for ReadyArtifact<A> {
     }
 }
 
-/// State of an active reusable-source slot in [`ScopeArbitrator`].
+/// State of an active reusable-source slot in [`ScopeCoordinator`].
 enum SourceSlotState<A> {
     Compiling,
     Ready(ReadyArtifact<A>),
@@ -64,11 +64,11 @@ type DeliverFn<A, S> =
     Box<dyn FnOnce(DeliveryPayload<A, S>, &Arc<TaskDispatcher>) + Send + 'static>;
 type FallbackFn<A, S> =
     Box<dyn FnOnce(Arc<ScopeTracker<A, S>>, &Arc<TaskDispatcher>) + Send + 'static>;
-type SourceWaiter<A, S> = (InFlightKernelKey, CompilationTrace, WaiterNotifier<A, S>);
-type ReadyDeliveryItem<A, S> = (WaiterNotifier<A, S>, DeliveryPayload<A, S>);
+type SourceWaiter<A, S> = (ActiveKernelKey, CompilationTrace, PeerNotifier<A, S>);
+type ReadyDeliveryItem<A, S> = (PeerNotifier<A, S>, DeliveryPayload<A, S>);
 
-/// Decision produced by [`ScopeArbitrator::arbitrate_kernel`].
-enum KernelArbitration<A, S, T, R> {
+/// Decision produced by [`ScopeCoordinator::coordinate_kernel`].
+enum KernelClaim<A, S, T, R> {
     Hit {
         ready: ReadyArtifact<A>,
         receipt: CompilationReceipt<A, S>,
@@ -76,13 +76,13 @@ enum KernelArbitration<A, S, T, R> {
     },
     Attached(R),
     Compile {
-        kernel_key: InFlightKernelKey,
+        kernel_key: ActiveKernelKey,
         payload: T,
     },
 }
 
-/// Decision produced by [`ScopeArbitrator::arbitrate_source`].
-enum SourceArbitration<A, T, R> {
+/// Decision produced by [`ScopeCoordinator::coordinate_source`].
+enum SourceClaim<A, T, R> {
     Hit(ReadyArtifact<A>, T),
     FailedHit(LaunchError, T),
     Attached(R),
@@ -91,34 +91,34 @@ enum SourceArbitration<A, T, R> {
 
 /// Outcome of the inline permit section of borrowed compilation, settled after releasing the
 /// inline execution permit.
-enum BorrowedPermitOutcome<A, S, P> {
+enum InlineCompilationOutcome<A, S, P> {
     Compiled {
-        source_key: Option<InFlightSourceKey>,
+        source_key: Option<ActiveSourceKey>,
         ready: ReadyArtifact<A>,
         recording: CompilationRecording,
         outcome: CompilationOutcome,
     },
     Failed {
-        source_key: Option<InFlightSourceKey>,
+        source_key: Option<ActiveSourceKey>,
         error: LaunchError,
     },
     AwaitSource(BatchReceiver<A, S, P>),
 }
 
 /// One subscriber attached to an active kernel or source compilation slot.
-struct WaiterNotifier<A, S> {
+struct PeerNotifier<A, S> {
     deliver_fn: DeliverFn<A, S>,
     fallback: Option<FallbackFn<A, S>>,
     cancelled: Arc<AtomicBool>,
 }
 
-impl<A, S> WaiterNotifier<A, S> {
+impl<A, S> PeerNotifier<A, S> {
     pub fn notify(self, payload: DeliveryPayload<A, S>, dispatcher: &Arc<TaskDispatcher>) {
         (self.deliver_fn)(payload, dispatcher);
     }
 }
 
-impl<A, S> WaiterNotifier<A, S> {
+impl<A, S> PeerNotifier<A, S> {
     fn new(
         deliver_fn: DeliverFn<A, S>,
         fallback: Option<FallbackFn<A, S>>,
@@ -146,24 +146,24 @@ impl<A, S> WaiterNotifier<A, S> {
 
 /// Manages the state, waiting subscribers, live receipts, and persisted generations for one
 /// active kernel slot.
-struct KernelSlotKeeper<A, S> {
+struct KernelSlotTracker<A, S> {
     ready: Option<ReadyArtifact<A>>,
     /// Waiting subscribers while compiling. Arrival Usage: pushed on attach, drained on settle;
     /// Position Usage: indexed and removed by position on fallback promotion.
-    notifiers: Vec<WaiterNotifier<A, S>>,
+    notifiers: Vec<PeerNotifier<A, S>>,
     active_receipt_count: usize,
     /// Environment generations already persisted for this slot. Membership Usage: tested on
     /// `confirm_loaded`.
     persisted_generations: HashSet<u32>,
 }
 
-impl<A, S> KernelSlotKeeper<A, S> {
-    pub fn keep_notifier(&mut self, notifier: WaiterNotifier<A, S>) {
+impl<A, S> KernelSlotTracker<A, S> {
+    pub fn track_notifier(&mut self, notifier: PeerNotifier<A, S>) {
         self.notifiers.push(notifier);
     }
 }
 
-impl<A, S> KernelSlotKeeper<A, S> {
+impl<A, S> KernelSlotTracker<A, S> {
     fn new() -> Self {
         Self {
             ready: None,
@@ -173,12 +173,12 @@ impl<A, S> KernelSlotKeeper<A, S> {
         }
     }
 
-    fn complete_ready(&mut self, ready: ReadyArtifact<A>) -> Drain<'_, WaiterNotifier<A, S>> {
+    fn complete_ready(&mut self, ready: ReadyArtifact<A>) -> Drain<'_, PeerNotifier<A, S>> {
         self.ready = Some(ready);
         self.notifiers.drain(..)
     }
 
-    fn drain_notifiers(&mut self) -> Drain<'_, WaiterNotifier<A, S>> {
+    fn drain_notifiers(&mut self) -> Drain<'_, PeerNotifier<A, S>> {
         self.notifiers.drain(..)
     }
 
@@ -186,7 +186,7 @@ impl<A, S> KernelSlotKeeper<A, S> {
         let index = self
             .notifiers
             .iter()
-            .position(WaiterNotifier::is_live_fallback)?;
+            .position(PeerNotifier::is_live_fallback)?;
         self.notifiers.remove(index).into_fallback()
     }
 
@@ -210,7 +210,7 @@ impl<A, S> KernelSlotKeeper<A, S> {
 
 /// Manages active reusable-source continuations and keeps the finalized artifact or deterministic
 /// failure available while any receipt referencing this exact slot instance remains live.
-struct SourceSlotKeeper<A, S> {
+struct SourceSlotTracker<A, S> {
     slot_id: u64,
     state: SourceSlotState<A>,
     /// Attached source continuations while finalizing. Arrival Usage: pushed on attach, drained on
@@ -219,13 +219,13 @@ struct SourceSlotKeeper<A, S> {
     active_receipt_count: usize,
 }
 
-impl<A, S> SourceSlotKeeper<A, S> {
-    pub fn keep_waiter(&mut self, waiter: SourceWaiter<A, S>) {
+impl<A, S> SourceSlotTracker<A, S> {
+    pub fn track_waiter(&mut self, waiter: SourceWaiter<A, S>) {
         self.waiters.push(waiter);
     }
 }
 
-impl<A, S> SourceSlotKeeper<A, S> {
+impl<A, S> SourceSlotTracker<A, S> {
     fn with_slot_id(slot_id: u64) -> Self {
         Self {
             slot_id,
@@ -266,25 +266,25 @@ impl<A, S> SourceSlotKeeper<A, S> {
 
 /// Transactional state machine inside [`Mutex`] coordinating store lookups, active kernel slots,
 /// reusable source slots, and persistence.
-struct ScopeArbitrator<A, S> {
+struct ScopeCoordinator<A, S> {
     storer: ArtifactStorer<S>,
     /// Active kernel slots keyed by generation and cache key. Keyed Usage.
-    kernels: HashMap<InFlightKernelKey, KernelSlotKeeper<A, S>>,
+    kernels: HashMap<ActiveKernelKey, KernelSlotTracker<A, S>>,
     /// Active reusable-source finalizations keyed by generation and source hash. Keyed Usage.
-    sources: HashMap<InFlightSourceKey, SourceSlotKeeper<A, S>>,
+    sources: HashMap<ActiveSourceKey, SourceSlotTracker<A, S>>,
     next_source_slot_id: u64,
 }
 
-impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbitrator<A, S> {
-    pub fn arbitrate_kernel<C, T, R>(
+impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeCoordinator<A, S> {
+    pub fn coordinate_kernel<C, T, R>(
         &mut self,
         tracker: &Arc<ScopeTracker<A, S>>,
         id: &ArtifactId<C::Variant>,
         cache_key: KernelCacheKey,
         compiler: &C,
         payload: T,
-        build_notifier: impl FnOnce(InFlightKernelKey, T) -> (WaiterNotifier<A, S>, R),
-    ) -> KernelArbitration<A, S, T, R>
+        build_notifier: impl FnOnce(ActiveKernelKey, T) -> (PeerNotifier<A, S>, R),
+    ) -> KernelClaim<A, S, T, R>
     where
         C: ArtifactCompiler<Artifact = A, Stored = S>,
     {
@@ -300,51 +300,49 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
             );
         }
         if let Some(ready) = self.take_valid_stored(id, &cache_key, compiler) {
-            return KernelArbitration::Hit {
+            return KernelClaim::Hit {
                 ready,
                 receipt: CompilationReceipt::noop(),
                 payload,
             };
         }
-        self.kernels.insert(kernel_key, KernelSlotKeeper::new());
-        KernelArbitration::Compile {
+        self.kernels.insert(kernel_key, KernelSlotTracker::new());
+        KernelClaim::Compile {
             kernel_key,
             payload,
         }
     }
 
-    pub fn arbitrate_source<C, T, R>(
+    pub fn coordinate_source<C, T, R>(
         &mut self,
         id: &ArtifactId<C::Variant>,
-        source_key: InFlightSourceKey,
+        source_key: ActiveSourceKey,
         source: &Arc<str>,
         compiler: &C,
         payload: T,
         build_waiter: impl FnOnce(T) -> (SourceWaiter<A, S>, R),
-    ) -> SourceArbitration<A, T, R>
+    ) -> SourceClaim<A, T, R>
     where
         C: ArtifactCompiler<Artifact = A, Stored = S>,
     {
         if let Some(slot) = self.sources.get_mut(&source_key) {
             return match &slot.state {
-                SourceSlotState::Ready(ready) => SourceArbitration::Hit(ready.clone(), payload),
-                SourceSlotState::Failed(error) => {
-                    SourceArbitration::FailedHit(error.clone(), payload)
-                }
+                SourceSlotState::Ready(ready) => SourceClaim::Hit(ready.clone(), payload),
+                SourceSlotState::Failed(error) => SourceClaim::FailedHit(error.clone(), payload),
                 SourceSlotState::Compiling => attach_source_waiter(slot, payload, build_waiter),
             };
         }
         if let Some(ready) = self.take_valid_stored_by_source(id, source, compiler) {
-            return SourceArbitration::Hit(ready, payload);
+            return SourceClaim::Hit(ready, payload);
         }
         let slot_id = self.allocate_source_slot_id();
         self.sources
-            .insert(source_key, SourceSlotKeeper::with_slot_id(slot_id));
-        SourceArbitration::Finalize(payload)
+            .insert(source_key, SourceSlotTracker::with_slot_id(slot_id));
+        SourceClaim::Finalize(payload)
     }
 }
 
-impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbitrator<A, S> {
+impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeCoordinator<A, S> {
     fn new(storer: ArtifactStorer<S>) -> Self {
         Self {
             storer,
@@ -357,16 +355,16 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
     fn complete_kernel(
         &mut self,
         tracker: &Arc<ScopeTracker<A, S>>,
-        kernel_key: InFlightKernelKey,
+        kernel_key: ActiveKernelKey,
         ready: &ReadyArtifact<A>,
         deliveries: &mut Vec<ReadyDeliveryItem<A, S>>,
     ) -> CompilationReceipt<A, S> {
         let Some(slot) = self.kernels.get_mut(&kernel_key) else {
             return CompilationReceipt::noop();
         };
-        let peers: Vec<WaiterNotifier<A, S>> = slot
+        let peers: Vec<PeerNotifier<A, S>> = slot
             .complete_ready(ready.clone())
-            .filter(WaiterNotifier::is_live)
+            .filter(PeerNotifier::is_live)
             .collect();
         let receipt_count = 1 + peers.len();
         slot.increment_receipt_count(receipt_count);
@@ -389,7 +387,7 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
     fn complete_source(
         &mut self,
         tracker: &Arc<ScopeTracker<A, S>>,
-        source_key: InFlightSourceKey,
+        source_key: ActiveSourceKey,
         ready: &ReadyArtifact<A>,
         deliveries: &mut Vec<ReadyDeliveryItem<A, S>>,
     ) {
@@ -405,8 +403,8 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
 
     fn fail_kernel_deterministic(
         &mut self,
-        kernel_key: &InFlightKernelKey,
-        failed: &mut Vec<WaiterNotifier<A, S>>,
+        kernel_key: &ActiveKernelKey,
+        failed: &mut Vec<PeerNotifier<A, S>>,
     ) {
         if let Some(mut slot) = self.kernels.remove(kernel_key) {
             failed.extend(slot.drain_notifiers());
@@ -416,10 +414,10 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
     fn fail_source_deterministic(
         &mut self,
         tracker: &Arc<ScopeTracker<A, S>>,
-        source_key: InFlightSourceKey,
+        source_key: ActiveSourceKey,
         error: &LaunchError,
         hold_for_batch: bool,
-        failed: &mut Vec<WaiterNotifier<A, S>>,
+        failed: &mut Vec<PeerNotifier<A, S>>,
     ) -> CompilationReceipt<A, S> {
         let Some(source_slot) = self.sources.get_mut(&source_key) else {
             return CompilationReceipt::noop();
@@ -438,9 +436,9 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
 
     fn fail_kernel_local(
         &mut self,
-        kernel_key: &InFlightKernelKey,
+        kernel_key: &ActiveKernelKey,
         fallbacks: &mut Vec<FallbackFn<A, S>>,
-        retries: &mut Vec<WaiterNotifier<A, S>>,
+        retries: &mut Vec<PeerNotifier<A, S>>,
     ) {
         if let Some(slot) = self.kernels.get_mut(kernel_key)
             && let Some(fallback) = slot.take_live_fallback()
@@ -453,9 +451,9 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
 
     fn fail_source_local(
         &mut self,
-        source_key: &InFlightSourceKey,
+        source_key: &ActiveSourceKey,
         fallbacks: &mut Vec<FallbackFn<A, S>>,
-        retries: &mut Vec<WaiterNotifier<A, S>>,
+        retries: &mut Vec<PeerNotifier<A, S>>,
     ) {
         if let Some(slot) = self.sources.get_mut(source_key)
             && let Some(fallback) = slot.take_live_fallback()
@@ -474,7 +472,7 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
 
     fn persist_kernel(
         &mut self,
-        key: InFlightKernelKey,
+        key: ActiveKernelKey,
         artifact: Arc<A>,
         source: Option<Arc<str>>,
         encode: impl FnOnce(&A) -> Option<S>,
@@ -505,8 +503,8 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
         id
     }
 
-    fn kernel_key(&self, cache_key: KernelCacheKey) -> InFlightKernelKey {
-        InFlightKernelKey {
+    fn kernel_key(&self, cache_key: KernelCacheKey) -> ActiveKernelKey {
+        ActiveKernelKey {
             environment_generation: self
                 .storer
                 .persists()
@@ -561,7 +559,7 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
     fn hold_source_failure(
         &mut self,
         tracker: &Arc<ScopeTracker<A, S>>,
-        source_key: InFlightSourceKey,
+        source_key: ActiveSourceKey,
     ) -> CompilationReceipt<A, S> {
         let Some(source_slot) = self.sources.get_mut(&source_key) else {
             return CompilationReceipt::noop();
@@ -571,14 +569,14 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
         CompilationReceipt::source_failure(Arc::clone(tracker), source_key, slot_id)
     }
 
-    fn drop_source_failure(&mut self, source_key: &InFlightSourceKey) -> CompilationReceipt<A, S> {
+    fn drop_source_failure(&mut self, source_key: &ActiveSourceKey) -> CompilationReceipt<A, S> {
         self.sources.remove(source_key);
         CompilationReceipt::noop()
     }
 
     fn write_and_mark(
         &mut self,
-        key: InFlightKernelKey,
+        key: ActiveKernelKey,
         generation: u32,
         artifact: &A,
         source: Option<&str>,
@@ -597,11 +595,11 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
     }
 }
 
-impl<A, S> ScopeArbitrator<A, S> {
+impl<A, S> ScopeCoordinator<A, S> {
     fn release_receipt(
         &mut self,
-        key: InFlightKernelKey,
-        source_hold: Option<(InFlightSourceKey, u64)>,
+        key: ActiveKernelKey,
+        source_hold: Option<(ActiveSourceKey, u64)>,
     ) {
         if let Some((source_key, slot_id)) = source_hold {
             self.release_source_failure(source_key, slot_id);
@@ -609,7 +607,7 @@ impl<A, S> ScopeArbitrator<A, S> {
         self.release_kernel_receipt(&key);
     }
 
-    fn release_kernel_receipt(&mut self, key: &InFlightKernelKey) {
+    fn release_kernel_receipt(&mut self, key: &ActiveKernelKey) {
         let should_remove = self
             .kernels
             .get_mut(key)
@@ -619,7 +617,7 @@ impl<A, S> ScopeArbitrator<A, S> {
         }
     }
 
-    fn release_source_failure(&mut self, source_key: InFlightSourceKey, slot_id: u64) {
+    fn release_source_failure(&mut self, source_key: ActiveSourceKey, slot_id: u64) {
         let should_remove = self
             .sources
             .get_mut(&source_key)
@@ -632,21 +630,23 @@ impl<A, S> ScopeArbitrator<A, S> {
 
 /// RAII unwind handle guaranteeing that an unexpected panic during worker or inline compilation
 /// fails waiting peers and any leader notifier so no receiver hangs.
-struct InFlightGuard<'a, A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> {
+struct CompilationGuard<'a, A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> {
     tracker: &'a Arc<ScopeTracker<A, S>>,
     dispatcher: &'a Arc<TaskDispatcher>,
-    kernel_key: Option<InFlightKernelKey>,
-    source_key: Option<InFlightSourceKey>,
-    leader: Option<WaiterNotifier<A, S>>,
+    kernel_key: Option<ActiveKernelKey>,
+    source_key: Option<ActiveSourceKey>,
+    leader: Option<PeerNotifier<A, S>>,
 }
 
-impl<'a, A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> InFlightGuard<'a, A, S> {
+impl<'a, A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static>
+    CompilationGuard<'a, A, S>
+{
     fn new(
         tracker: &'a Arc<ScopeTracker<A, S>>,
         dispatcher: &'a Arc<TaskDispatcher>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
-        leader: Option<WaiterNotifier<A, S>>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
+        leader: Option<PeerNotifier<A, S>>,
     ) -> Self {
         Self {
             tracker,
@@ -657,7 +657,7 @@ impl<'a, A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> InFlig
         }
     }
 
-    fn set_source_key(&mut self, source_key: InFlightSourceKey) {
+    fn set_source_key(&mut self, source_key: ActiveSourceKey) {
         self.source_key = Some(source_key);
     }
 
@@ -669,7 +669,7 @@ impl<'a, A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> InFlig
 }
 
 impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> Drop
-    for InFlightGuard<'_, A, S>
+    for CompilationGuard<'_, A, S>
 {
     fn drop(&mut self) {
         let Some(kernel_key) = self.kernel_key else {
@@ -706,7 +706,7 @@ where
         logger: Arc<ServerLogger>,
         sender: CompletionSender<C::Artifact, C::Stored, P::Prepared>,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        kernel_key: InFlightKernelKey,
+        kernel_key: ActiveKernelKey,
         dispatcher: &Arc<TaskDispatcher>,
     ) {
         if sender.is_cancelled() {
@@ -787,13 +787,12 @@ where
         &self,
         tracker: &'a Arc<ScopeTracker<C::Artifact, C::Stored>>,
         dispatcher: &'a Arc<TaskDispatcher>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         sender: &CompletionSender<C::Artifact, C::Stored, P::Prepared>,
-    ) -> InFlightGuard<'a, C::Artifact, C::Stored> {
-        let leader =
-            WaiterNotifier::new(self.deliverer(sender.clone()), None, sender.cancel_flag());
-        InFlightGuard::new(tracker, dispatcher, kernel_key, source_key, Some(leader))
+    ) -> CompilationGuard<'a, C::Artifact, C::Stored> {
+        let leader = PeerNotifier::new(self.deliverer(sender.clone()), None, sender.cancel_flag());
+        CompilationGuard::new(tracker, dispatcher, kernel_key, source_key, Some(leader))
     }
 
     fn needs_worker_prepare(&self, ready: &ReadyArtifact<C::Artifact>) -> bool {
@@ -922,21 +921,21 @@ where
         kernel: SharedKernel,
         logger: Arc<ServerLogger>,
         sender: CompletionSender<C::Artifact, C::Stored, P::Prepared>,
-        kernel_key: InFlightKernelKey,
-    ) -> WaiterNotifier<C::Artifact, C::Stored> {
+        kernel_key: ActiveKernelKey,
+    ) -> PeerNotifier<C::Artifact, C::Stored> {
         let cancelled = sender.cancel_flag();
         let deliverer = self.deliverer(sender.clone());
         let fallback: FallbackFn<C::Artifact, C::Stored> = Box::new(move |tracker, dispatcher| {
             self.dispatch_owned(kernel, logger, sender, &tracker, kernel_key, dispatcher);
         });
-        WaiterNotifier::new(deliverer, Some(fallback), cancelled)
+        PeerNotifier::new(deliverer, Some(fallback), cancelled)
     }
 
     fn into_source_waiter(
         self,
         sender: CompletionSender<C::Artifact, C::Stored, P::Prepared>,
-        kernel_key: InFlightKernelKey,
-        source_key: InFlightSourceKey,
+        kernel_key: ActiveKernelKey,
+        source_key: ActiveSourceKey,
         source: Arc<str>,
         lowered: C::Lowered,
         lower_trace: CompilationTrace,
@@ -953,7 +952,7 @@ where
                 &tracker, kernel_key, source_key, source, lowered, recording, sender, dispatcher,
             );
         });
-        let waiter = WaiterNotifier::new(deliverer, Some(fallback), cancelled);
+        let waiter = PeerNotifier::new(deliverer, Some(fallback), cancelled);
         (kernel_key, lower_trace, waiter)
     }
 
@@ -963,7 +962,7 @@ where
         logger: Arc<ServerLogger>,
         sender: CompletionSender<C::Artifact, C::Stored, P::Prepared>,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        kernel_key: InFlightKernelKey,
+        kernel_key: ActiveKernelKey,
         dispatcher: &Arc<TaskDispatcher>,
     ) {
         let tracker_clone = Arc::clone(tracker);
@@ -984,8 +983,8 @@ where
     fn dispatch_finalize(
         self,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        kernel_key: InFlightKernelKey,
-        source_key: InFlightSourceKey,
+        kernel_key: ActiveKernelKey,
+        source_key: ActiveSourceKey,
         source: Arc<str>,
         lowered: C::Lowered,
         recording: CompilationRecording,
@@ -1012,23 +1011,23 @@ where
     fn run_owned_resolve_source(
         self,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        guard: &mut InFlightGuard<'_, C::Artifact, C::Stored>,
-        kernel_key: InFlightKernelKey,
+        guard: &mut CompilationGuard<'_, C::Artifact, C::Stored>,
+        kernel_key: ActiveKernelKey,
         source: Arc<str>,
         lowered: C::Lowered,
         recording: CompilationRecording,
         sender: CompletionSender<C::Artifact, C::Stored, P::Prepared>,
         dispatcher: &Arc<TaskDispatcher>,
     ) {
-        let source_key = InFlightSourceKey {
+        let source_key = ActiveSourceKey {
             environment_generation: kernel_key.environment_generation,
             source_hash: StableHasher::hash_one(&source.as_ref()),
         };
         let decision = {
-            let mut arbitrator = tracker.arbitrator.lock();
+            let mut coordinator = tracker.coordinator.lock();
             let id = self.id.clone();
             let compiler = Arc::clone(&self.compiler);
-            arbitrator.arbitrate_source(
+            coordinator.coordinate_source(
                 &id,
                 source_key,
                 &source,
@@ -1051,22 +1050,21 @@ where
         guard.disarm();
 
         match decision {
-            SourceArbitration::Hit(ready, (runner, _, recording, sender)) => runner
-                .complete_and_send(
-                    tracker,
-                    kernel_key,
-                    None,
-                    ready,
-                    recording,
-                    CompilationOutcome::Rekeyed,
-                    sender,
-                    dispatcher,
-                ),
-            SourceArbitration::FailedHit(error, (runner, _, _, sender)) => {
+            SourceClaim::Hit(ready, (runner, _, recording, sender)) => runner.complete_and_send(
+                tracker,
+                kernel_key,
+                None,
+                ready,
+                recording,
+                CompilationOutcome::Rekeyed,
+                sender,
+                dispatcher,
+            ),
+            SourceClaim::FailedHit(error, (runner, _, _, sender)) => {
                 runner.run_source_failure(tracker, kernel_key, error, sender, dispatcher)
             }
-            SourceArbitration::Attached(()) => {}
-            SourceArbitration::Finalize((runner, lowered, recording, sender)) => runner
+            SourceClaim::Attached(()) => {}
+            SourceClaim::Finalize((runner, lowered, recording, sender)) => runner
                 .dispatch_finalize(
                     tracker, kernel_key, source_key, source, lowered, recording, sender, dispatcher,
                 ),
@@ -1077,8 +1075,8 @@ where
     fn run_finalize(
         self,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         source: Option<Arc<str>>,
         lowered: C::Lowered,
         mut recording: CompilationRecording,
@@ -1112,8 +1110,8 @@ where
     fn complete_and_send(
         self,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         ready: ReadyArtifact<C::Artifact>,
         recording: CompilationRecording,
         outcome: CompilationOutcome,
@@ -1133,7 +1131,7 @@ where
     fn run_source_failure(
         self,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        kernel_key: InFlightKernelKey,
+        kernel_key: ActiveKernelKey,
         error: LaunchError,
         sender: CompletionSender<C::Artifact, C::Stored, P::Prepared>,
         dispatcher: &Arc<TaskDispatcher>,
@@ -1150,10 +1148,10 @@ where
     #[allow(clippy::too_many_arguments)]
     fn fail_guarded(
         self,
-        guard: &mut InFlightGuard<'_, C::Artifact, C::Stored>,
+        guard: &mut CompilationGuard<'_, C::Artifact, C::Stored>,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         error: LaunchError,
         sender: CompletionSender<C::Artifact, C::Stored, P::Prepared>,
         dispatcher: &Arc<TaskDispatcher>,
@@ -1165,8 +1163,8 @@ where
     fn fail_sender(
         self,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         error: LaunchError,
         sender: CompletionSender<C::Artifact, C::Stored, P::Prepared>,
         dispatcher: &Arc<TaskDispatcher>,
@@ -1187,7 +1185,7 @@ where
         cache_key: KernelCacheKey,
         dispatcher: &Arc<TaskDispatcher>,
     ) -> CompletedItem<C::Artifact, C::Stored, P::Prepared> {
-        let decision = tracker.arbitrator.lock().arbitrate_kernel(
+        let decision = tracker.coordinator.lock().coordinate_kernel(
             tracker,
             &self.id,
             cache_key,
@@ -1196,18 +1194,18 @@ where
             |_, ()| {
                 let (sender, receiver) = BatchReceiver::channel_with_expected_count(1);
                 let deliverer = self.deliverer(sender.clone());
-                let notifier = WaiterNotifier::new(deliverer, None, sender.cancel_flag());
+                let notifier = PeerNotifier::new(deliverer, None, sender.cancel_flag());
                 (notifier, receiver)
             },
         );
         match decision {
-            KernelArbitration::Hit { ready, receipt, .. } => {
+            KernelClaim::Hit { ready, receipt, .. } => {
                 self.prepare_inline(ready, receipt, CompilationTrace::loaded(), dispatcher)
             }
-            KernelArbitration::Attached(receiver) => {
+            KernelClaim::Attached(receiver) => {
                 await_borrowed_receiver(self.request_index, receiver)
             }
-            KernelArbitration::Compile { kernel_key, .. } => {
+            KernelClaim::Compile { kernel_key, .. } => {
                 self.compile_borrowed_leader(kernel, logger, tracker, kernel_key, dispatcher)
             }
         }
@@ -1218,17 +1216,17 @@ where
         kernel: &dyn CubeKernel,
         logger: &ServerLogger,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        kernel_key: InFlightKernelKey,
+        kernel_key: ActiveKernelKey,
         dispatcher: &Arc<TaskDispatcher>,
     ) -> CompletedItem<C::Artifact, C::Stored, P::Prepared> {
-        // Keep `InFlightGuard` outside `dispatch_inline` so both normal completion notifications
+        // Keep `CompilationGuard` outside `dispatch_inline` so both normal completion notifications
         // and unwind abandonment run after the inline execution permit has been released.
-        let mut guard = InFlightGuard::new(tracker, dispatcher, kernel_key, None, None);
+        let mut guard = CompilationGuard::new(tracker, dispatcher, kernel_key, None, None);
         let outcome = dispatcher.dispatch_inline(|| {
             self.run_borrowed_inside_permit(kernel, logger, tracker, &mut guard, kernel_key)
         });
         match outcome {
-            BorrowedPermitOutcome::Compiled {
+            InlineCompilationOutcome::Compiled {
                 source_key,
                 ready,
                 recording,
@@ -1236,10 +1234,10 @@ where
             } => self.finish_borrowed_compiled(
                 tracker, &mut guard, kernel_key, source_key, ready, recording, outcome, dispatcher,
             ),
-            BorrowedPermitOutcome::Failed { source_key, error } => self.finish_borrowed_failed(
+            InlineCompilationOutcome::Failed { source_key, error } => self.finish_borrowed_failed(
                 tracker, &mut guard, kernel_key, source_key, error, dispatcher,
             ),
-            BorrowedPermitOutcome::AwaitSource(receiver) => {
+            InlineCompilationOutcome::AwaitSource(receiver) => {
                 await_borrowed_receiver(self.request_index, receiver)
             }
         }
@@ -1250,13 +1248,13 @@ where
         kernel: &dyn CubeKernel,
         logger: &ServerLogger,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        guard: &mut InFlightGuard<'_, C::Artifact, C::Stored>,
-        kernel_key: InFlightKernelKey,
-    ) -> BorrowedPermitOutcome<C::Artifact, C::Stored, P::Prepared> {
+        guard: &mut CompilationGuard<'_, C::Artifact, C::Stored>,
+        kernel_key: ActiveKernelKey,
+    ) -> InlineCompilationOutcome<C::Artifact, C::Stored, P::Prepared> {
         let (lowered, recording) = match self.lower(kernel, logger) {
             Ok(pair) => pair,
             Err(error) => {
-                return BorrowedPermitOutcome::Failed {
+                return InlineCompilationOutcome::Failed {
                     source_key: None,
                     error,
                 };
@@ -1272,17 +1270,17 @@ where
     fn resolve_borrowed_source(
         &self,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        guard: &mut InFlightGuard<'_, C::Artifact, C::Stored>,
-        kernel_key: InFlightKernelKey,
+        guard: &mut CompilationGuard<'_, C::Artifact, C::Stored>,
+        kernel_key: ActiveKernelKey,
         source: Arc<str>,
         lowered: C::Lowered,
         recording: CompilationRecording,
-    ) -> BorrowedPermitOutcome<C::Artifact, C::Stored, P::Prepared> {
-        let source_key = InFlightSourceKey {
+    ) -> InlineCompilationOutcome<C::Artifact, C::Stored, P::Prepared> {
+        let source_key = ActiveSourceKey {
             environment_generation: kernel_key.environment_generation,
             source_hash: StableHasher::hash_one(&source.as_ref()),
         };
-        let decision = tracker.arbitrator.lock().arbitrate_source(
+        let decision = tracker.coordinator.lock().coordinate_source(
             &self.id,
             source_key,
             &source,
@@ -1303,18 +1301,18 @@ where
             },
         );
         match decision {
-            SourceArbitration::Hit(ready, (_, recording)) => BorrowedPermitOutcome::Compiled {
+            SourceClaim::Hit(ready, (_, recording)) => InlineCompilationOutcome::Compiled {
                 source_key: None,
                 ready,
                 recording,
                 outcome: CompilationOutcome::Rekeyed,
             },
-            SourceArbitration::FailedHit(error, _) => BorrowedPermitOutcome::Failed {
+            SourceClaim::FailedHit(error, _) => InlineCompilationOutcome::Failed {
                 source_key: None,
                 error,
             },
-            SourceArbitration::Attached(receiver) => finish_borrowed_attached(guard, receiver),
-            SourceArbitration::Finalize((lowered, recording)) => {
+            SourceClaim::Attached(receiver) => finish_borrowed_attached(guard, receiver),
+            SourceClaim::Finalize((lowered, recording)) => {
                 self.finalize_borrowed_source(guard, source_key, source, lowered, recording)
             }
         }
@@ -1322,31 +1320,31 @@ where
 
     fn finalize_borrowed_source(
         &self,
-        guard: &mut InFlightGuard<'_, C::Artifact, C::Stored>,
-        source_key: InFlightSourceKey,
+        guard: &mut CompilationGuard<'_, C::Artifact, C::Stored>,
+        source_key: ActiveSourceKey,
         source: Arc<str>,
         lowered: C::Lowered,
         recording: CompilationRecording,
-    ) -> BorrowedPermitOutcome<C::Artifact, C::Stored, P::Prepared> {
+    ) -> InlineCompilationOutcome<C::Artifact, C::Stored, P::Prepared> {
         guard.set_source_key(source_key);
         self.finalize_borrowed(Some(source_key), Some(source), lowered, recording)
     }
 
     fn finalize_borrowed(
         &self,
-        source_key: Option<InFlightSourceKey>,
+        source_key: Option<ActiveSourceKey>,
         source: Option<Arc<str>>,
         lowered: C::Lowered,
         mut recording: CompilationRecording,
-    ) -> BorrowedPermitOutcome<C::Artifact, C::Stored, P::Prepared> {
+    ) -> InlineCompilationOutcome<C::Artifact, C::Stored, P::Prepared> {
         match self.finalize_artifact(source, lowered, &mut recording) {
-            Ok(ready) => BorrowedPermitOutcome::Compiled {
+            Ok(ready) => InlineCompilationOutcome::Compiled {
                 source_key,
                 ready,
                 recording,
                 outcome: CompilationOutcome::Compiled,
             },
-            Err(error) => BorrowedPermitOutcome::Failed { source_key, error },
+            Err(error) => InlineCompilationOutcome::Failed { source_key, error },
         }
     }
 
@@ -1354,9 +1352,9 @@ where
     fn finish_borrowed_compiled(
         &self,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        guard: &mut InFlightGuard<'_, C::Artifact, C::Stored>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        guard: &mut CompilationGuard<'_, C::Artifact, C::Stored>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         ready: ReadyArtifact<C::Artifact>,
         recording: CompilationRecording,
         outcome: CompilationOutcome,
@@ -1375,9 +1373,9 @@ where
     fn finish_borrowed_failed(
         &self,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
-        guard: &mut InFlightGuard<'_, C::Artifact, C::Stored>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        guard: &mut CompilationGuard<'_, C::Artifact, C::Stored>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         error: LaunchError,
         dispatcher: &Arc<TaskDispatcher>,
     ) -> CompletedItem<C::Artifact, C::Stored, P::Prepared> {
@@ -1393,18 +1391,18 @@ where
 
 /// Per-scope compilation deduplicator, reusable-source coordinator, and post-load persister.
 pub struct ScopeTracker<A, S> {
-    arbitrator: Mutex<ScopeArbitrator<A, S>>,
+    coordinator: Mutex<ScopeCoordinator<A, S>>,
 }
 
 impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTracker<A, S> {
     /// Creates a new scope tracker owning `storer`.
     pub fn new(storer: ArtifactStorer<S>) -> Self {
         Self {
-            arbitrator: Mutex::new(ScopeArbitrator::new(storer)),
+            coordinator: Mutex::new(ScopeCoordinator::new(storer)),
         }
     }
 
-    /// Submits an owned kernel request into this scope, hitting in-flight/store caches or
+    /// Submits an owned kernel request into this scope, hitting active/store caches or
     /// scheduling compilation and preparation onto `dispatcher`.
     #[allow(clippy::too_many_arguments)]
     pub fn track_owned<C, P>(
@@ -1430,7 +1428,7 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
             preparer,
             options,
         );
-        let decision = self.arbitrator.lock().arbitrate_kernel(
+        let decision = self.coordinator.lock().coordinate_kernel(
             self,
             &id,
             cache_key,
@@ -1441,7 +1439,7 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
             },
         );
         match decision {
-            KernelArbitration::Hit {
+            KernelClaim::Hit {
                 ready,
                 receipt,
                 payload: (runner, _, _, sender),
@@ -1450,8 +1448,8 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
                 (ready, receipt, CompilationTrace::loaded()),
                 dispatcher,
             ),
-            KernelArbitration::Attached(()) => {}
-            KernelArbitration::Compile {
+            KernelClaim::Attached(()) => {}
+            KernelClaim::Compile {
                 kernel_key,
                 payload: (runner, kernel, logger, sender),
             } => runner.dispatch_owned(kernel, logger, sender, self, kernel_key, dispatcher),
@@ -1459,7 +1457,7 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
     }
 
     /// Resolves a borrowed kernel request synchronously on the calling thread, attaching to
-    /// in-flight compilations without holding an execution permit and compiling inline with
+    /// active compilations without holding an execution permit and compiling inline with
     /// inline priority on a miss.
     #[allow(clippy::too_many_arguments)]
     pub fn track_borrowed<C, P>(
@@ -1486,12 +1484,12 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
     /// dropped.
     pub fn confirm_loaded(
         &self,
-        key: InFlightKernelKey,
+        key: ActiveKernelKey,
         artifact: Arc<A>,
         source: Option<Arc<str>>,
         encode: impl FnOnce(&A) -> Option<S>,
     ) -> bool {
-        self.arbitrator
+        self.coordinator
             .lock()
             .persist_kernel(key, artifact, source, encode)
     }
@@ -1502,15 +1500,15 @@ impl<A, S> ScopeTracker<A, S> {
     /// retiring slots when their receipt count reaches zero.
     pub fn release_receipt(
         &self,
-        key: InFlightKernelKey,
-        source_hold: Option<(InFlightSourceKey, u64)>,
+        key: ActiveKernelKey,
+        source_hold: Option<(ActiveSourceKey, u64)>,
     ) {
-        self.arbitrator.lock().release_receipt(key, source_hold);
+        self.coordinator.lock().release_receipt(key, source_hold);
     }
 
     /// Releases a deterministic source-failure batch hold on `(source_key, slot_id)`.
-    pub fn release_source_failure(&self, source_key: InFlightSourceKey, slot_id: u64) {
-        self.arbitrator
+    pub fn release_source_failure(&self, source_key: ActiveSourceKey, slot_id: u64) {
+        self.coordinator
             .lock()
             .release_source_failure(source_key, slot_id);
     }
@@ -1529,16 +1527,16 @@ pub struct ActiveSlotCounts {
 #[cfg(test)]
 impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTracker<A, S> {
     pub fn active_slot_counts(&self) -> ActiveSlotCounts {
-        let arbitrator = self.arbitrator.lock();
+        let coordinator = self.coordinator.lock();
         ActiveSlotCounts {
-            kernel_count: arbitrator.kernels.len(),
-            source_count: arbitrator.sources.len(),
+            kernel_count: coordinator.kernels.len(),
+            source_count: coordinator.sources.len(),
         }
     }
 
     pub fn insert_ready_slot_for_test(
         self: &Arc<Self>,
-        key: InFlightKernelKey,
+        key: ActiveKernelKey,
         artifact: Arc<A>,
         receipt_count: usize,
     ) -> (CompilationReceipt<A, S>, CompilationReceipt<A, S>) {
@@ -1548,11 +1546,11 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
             spill: None,
         };
         {
-            let mut arbitrator = self.arbitrator.lock();
-            let mut slot = KernelSlotKeeper::new();
+            let mut coordinator = self.coordinator.lock();
+            let mut slot = KernelSlotTracker::new();
             let _ = slot.complete_ready(ready.clone());
             slot.increment_receipt_count(receipt_count);
-            arbitrator.kernels.insert(key, slot);
+            coordinator.kernels.insert(key, slot);
         }
         (
             make_receipt(self, key, &ready, None),
@@ -1562,23 +1560,23 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
 
     pub fn insert_failed_source_slot_for_test(
         self: &Arc<Self>,
-        source_key: InFlightSourceKey,
+        source_key: ActiveSourceKey,
         error: LaunchError,
     ) -> CompilationReceipt<A, S> {
-        let mut arbitrator = self.arbitrator.lock();
-        let slot_id = arbitrator.allocate_source_slot_id();
-        let mut slot = SourceSlotKeeper::with_slot_id(slot_id);
+        let mut coordinator = self.coordinator.lock();
+        let slot_id = coordinator.allocate_source_slot_id();
+        let mut slot = SourceSlotTracker::with_slot_id(slot_id);
         let _ = slot.complete_failed(error);
-        arbitrator.sources.insert(source_key, slot);
-        arbitrator.hold_source_failure(self, source_key)
+        coordinator.sources.insert(source_key, slot);
+        coordinator.hold_source_failure(self, source_key)
     }
 }
 
 impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTracker<A, S> {
     fn complete_kernel_and_notify_peers(
         self: &Arc<Self>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         ready: ReadyArtifact<A>,
         dispatcher: &Arc<TaskDispatcher>,
     ) -> CompilationReceipt<A, S> {
@@ -1586,11 +1584,11 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
         // Transition the source slot to `Ready` before completing the leader's kernel slot so
         // `hold_source_receipts` sees `SourceSlotState::Ready` for both waiters and leader.
         let leader_receipt = {
-            let mut arbitrator = self.arbitrator.lock();
+            let mut coordinator = self.coordinator.lock();
             if let Some(key) = source_key {
-                arbitrator.complete_source(self, key, &ready, &mut deliveries);
+                coordinator.complete_source(self, key, &ready, &mut deliveries);
             }
-            arbitrator.complete_kernel(self, kernel_key, &ready, &mut deliveries)
+            coordinator.complete_kernel(self, kernel_key, &ready, &mut deliveries)
         };
         for (waiter, payload) in deliveries {
             waiter.notify(payload, dispatcher);
@@ -1600,8 +1598,8 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
 
     fn handle_leader_failure(
         self: &Arc<Self>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         error: &LaunchError,
         dispatcher: &Arc<TaskDispatcher>,
     ) -> CompilationReceipt<A, S> {
@@ -1621,19 +1619,19 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
 
     fn fail_deterministic(
         self: &Arc<Self>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         error: LaunchError,
         hold_source_for_batch: bool,
-        leader: Option<WaiterNotifier<A, S>>,
+        leader: Option<PeerNotifier<A, S>>,
         dispatcher: &Arc<TaskDispatcher>,
     ) -> CompilationReceipt<A, S> {
-        let mut failed: Vec<WaiterNotifier<A, S>> = leader.into_iter().collect();
+        let mut failed: Vec<PeerNotifier<A, S>> = leader.into_iter().collect();
         let receipt = {
-            let mut arbitrator = self.arbitrator.lock();
-            arbitrator.fail_kernel_deterministic(&kernel_key, &mut failed);
+            let mut coordinator = self.coordinator.lock();
+            coordinator.fail_kernel_deterministic(&kernel_key, &mut failed);
             match source_key {
-                Some(key) => arbitrator.fail_source_deterministic(
+                Some(key) => coordinator.fail_source_deterministic(
                     self,
                     key,
                     &error,
@@ -1651,17 +1649,17 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
 
     fn fail_local(
         self: &Arc<Self>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
         dispatcher: &Arc<TaskDispatcher>,
     ) {
         let mut fallbacks = Vec::new();
         let mut retries = Vec::new();
         {
-            let mut arbitrator = self.arbitrator.lock();
-            arbitrator.fail_kernel_local(&kernel_key, &mut fallbacks, &mut retries);
+            let mut coordinator = self.coordinator.lock();
+            coordinator.fail_kernel_local(&kernel_key, &mut fallbacks, &mut retries);
             if let Some(key) = source_key {
-                arbitrator.fail_source_local(&key, &mut fallbacks, &mut retries);
+                coordinator.fail_source_local(&key, &mut fallbacks, &mut retries);
             }
         }
         for fallback in fallbacks {
@@ -1674,9 +1672,9 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
 
     fn abandon_on_unwind(
         self: &Arc<Self>,
-        kernel_key: InFlightKernelKey,
-        source_key: Option<InFlightSourceKey>,
-        leader: Option<WaiterNotifier<A, S>>,
+        kernel_key: ActiveKernelKey,
+        source_key: Option<ActiveSourceKey>,
+        leader: Option<PeerNotifier<A, S>>,
         dispatcher: &Arc<TaskDispatcher>,
     ) {
         let error = LaunchError::CompilationError(CompilationError::Generic {
@@ -1710,13 +1708,13 @@ fn ready_payload<A, S>(
 
 /// Increments a ready source slot's receipt count when `source` names a live ready slot.
 fn hold_source_receipts<A, S>(
-    sources: &mut HashMap<InFlightSourceKey, SourceSlotKeeper<A, S>>,
-    kernel_key: &InFlightKernelKey,
+    sources: &mut HashMap<ActiveSourceKey, SourceSlotTracker<A, S>>,
+    kernel_key: &ActiveKernelKey,
     source: Option<&str>,
     added_count: usize,
-) -> Option<(InFlightSourceKey, u64)> {
+) -> Option<(ActiveSourceKey, u64)> {
     let text = source?;
-    let source_key = InFlightSourceKey {
+    let source_key = ActiveSourceKey {
         environment_generation: kernel_key.environment_generation,
         source_hash: StableHasher::hash_one(&text),
     };
@@ -1730,45 +1728,45 @@ fn hold_source_receipts<A, S>(
 
 /// Attaches a subscriber to a compiling slot or returns a ready snapshot and receipt.
 fn attach_or_hit_slot<A, S, T, R>(
-    slot: &mut KernelSlotKeeper<A, S>,
-    sources: &mut HashMap<InFlightSourceKey, SourceSlotKeeper<A, S>>,
+    slot: &mut KernelSlotTracker<A, S>,
+    sources: &mut HashMap<ActiveSourceKey, SourceSlotTracker<A, S>>,
     tracker: &Arc<ScopeTracker<A, S>>,
-    kernel_key: InFlightKernelKey,
+    kernel_key: ActiveKernelKey,
     payload: T,
-    build_notifier: impl FnOnce(InFlightKernelKey, T) -> (WaiterNotifier<A, S>, R),
-) -> KernelArbitration<A, S, T, R> {
+    build_notifier: impl FnOnce(ActiveKernelKey, T) -> (PeerNotifier<A, S>, R),
+) -> KernelClaim<A, S, T, R> {
     if let Some(ready) = slot.ready.clone() {
         slot.increment_receipt_count(1);
         let source_hold = hold_source_receipts(sources, &kernel_key, ready.source.as_deref(), 1);
-        return KernelArbitration::Hit {
+        return KernelClaim::Hit {
             receipt: make_receipt(tracker, kernel_key, &ready, source_hold),
             ready,
             payload,
         };
     }
     let (notifier, attached) = build_notifier(kernel_key, payload);
-    slot.keep_notifier(notifier);
-    KernelArbitration::Attached(attached)
+    slot.track_notifier(notifier);
+    KernelClaim::Attached(attached)
 }
 
 /// Attaches `build_waiter(payload)` to a compiling `slot` and returns
-/// [`SourceArbitration::Attached`].
+/// [`SourceClaim::Attached`].
 fn attach_source_waiter<A, S, T, R>(
-    slot: &mut SourceSlotKeeper<A, S>,
+    slot: &mut SourceSlotTracker<A, S>,
     payload: T,
     build_waiter: impl FnOnce(T) -> (SourceWaiter<A, S>, R),
-) -> SourceArbitration<A, T, R> {
+) -> SourceClaim<A, T, R> {
     let (waiter, attached) = build_waiter(payload);
-    slot.keep_waiter(waiter);
-    SourceArbitration::Attached(attached)
+    slot.track_waiter(waiter);
+    SourceClaim::Attached(attached)
 }
 
 /// Builds an armed [`CompilationReceipt`] for `ready` under `kernel_key`.
 fn make_receipt<A, S>(
     tracker: &Arc<ScopeTracker<A, S>>,
-    kernel_key: InFlightKernelKey,
+    kernel_key: ActiveKernelKey,
     ready: &ReadyArtifact<A>,
-    source_hold: Option<(InFlightSourceKey, u64)>,
+    source_hold: Option<(ActiveSourceKey, u64)>,
 ) -> CompilationReceipt<A, S> {
     CompilationReceipt::new(
         Arc::clone(tracker),
@@ -1781,11 +1779,11 @@ fn make_receipt<A, S>(
 
 /// Disarms `guard` and returns the receiver for a borrowed request attached to a source slot.
 fn finish_borrowed_attached<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static, P>(
-    guard: &mut InFlightGuard<'_, A, S>,
+    guard: &mut CompilationGuard<'_, A, S>,
     receiver: BatchReceiver<A, S, P>,
-) -> BorrowedPermitOutcome<A, S, P> {
+) -> InlineCompilationOutcome<A, S, P> {
     guard.disarm();
-    BorrowedPermitOutcome::AwaitSource(receiver)
+    InlineCompilationOutcome::AwaitSource(receiver)
 }
 
 /// Releases an unconfirmed receipt after per-device preparation failed and returns the failed item.
@@ -1854,35 +1852,35 @@ mod tests {
         let tracker = Arc::new(ScopeTracker::<u32, u32>::new(ArtifactStorer::open(
             &PersistenceSpec::Disabled,
         )));
-        let key_a = InFlightKernelKey {
+        let key_a = ActiveKernelKey {
             environment_generation: None,
             cache_key: KernelCacheKey::new(&KernelId::new::<KernelA>(), BuildStamp::current()),
         };
-        let key_b = InFlightKernelKey {
+        let key_b = ActiveKernelKey {
             environment_generation: None,
             cache_key: KernelCacheKey::new(&KernelId::new::<KernelB>(), BuildStamp::current()),
         };
-        let source_key = InFlightSourceKey {
+        let source_key = ActiveSourceKey {
             environment_generation: None,
             source_hash: StableHasher::hash_one(&"shared"),
         };
 
         let (source_slot_id, receipt_a) = {
-            let mut arbitrator = tracker.arbitrator.lock();
+            let mut coordinator = tracker.coordinator.lock();
             // Fresh compiling source slot for `"shared"` owned by another kernel, with a waiting
             // waiter attached.
-            let slot_id = arbitrator.allocate_source_slot_id();
-            let mut source_slot = SourceSlotKeeper::with_slot_id(slot_id);
+            let slot_id = coordinator.allocate_source_slot_id();
+            let mut source_slot = SourceSlotTracker::with_slot_id(slot_id);
             let waiter =
-                WaiterNotifier::new(Box::new(|_, _| {}), None, Arc::new(AtomicBool::new(false)));
-            source_slot.keep_waiter((key_b, CompilationTrace::loaded(), waiter));
-            arbitrator.sources.insert(source_key, source_slot);
+                PeerNotifier::new(Box::new(|_, _| {}), None, Arc::new(AtomicBool::new(false)));
+            source_slot.track_waiter((key_b, CompilationTrace::loaded(), waiter));
+            coordinator.sources.insert(source_key, source_slot);
 
             // Kernel A completes via StoreHit with reusable source text `"shared"` while the
             // fresh `Compiling` source slot exists.
-            arbitrator.kernels.insert(key_a, KernelSlotKeeper::new());
+            coordinator.kernels.insert(key_a, KernelSlotTracker::new());
             let mut deliveries = Vec::new();
-            let receipt = arbitrator.complete_kernel(
+            let receipt = coordinator.complete_kernel(
                 &tracker,
                 key_a,
                 &ReadyArtifact {
@@ -1918,15 +1916,15 @@ mod tests {
             &PersistenceSpec::Disabled,
         )));
         let dispatcher = Arc::new(TaskDispatcher::inline());
-        let key_a = InFlightKernelKey {
+        let key_a = ActiveKernelKey {
             environment_generation: None,
             cache_key: KernelCacheKey::new(&KernelId::new::<KernelA>(), BuildStamp::current()),
         };
-        let key_b = InFlightKernelKey {
+        let key_b = ActiveKernelKey {
             environment_generation: None,
             cache_key: KernelCacheKey::new(&KernelId::new::<KernelB>(), BuildStamp::current()),
         };
-        let source_key = InFlightSourceKey {
+        let source_key = ActiveSourceKey {
             environment_generation: None,
             source_hash: StableHasher::hash_one(&"shared"),
         };
@@ -1937,12 +1935,12 @@ mod tests {
         let retry_clone = Arc::clone(&peer_received_retry);
 
         {
-            let mut arbitrator = tracker.arbitrator.lock();
-            arbitrator.kernels.insert(key_a, KernelSlotKeeper::new());
+            let mut coordinator = tracker.coordinator.lock();
+            coordinator.kernels.insert(key_a, KernelSlotTracker::new());
 
             // Kernel B has a live owned peer attached with a fallback compiler.
-            let mut slot_b = KernelSlotKeeper::new();
-            slot_b.keep_notifier(WaiterNotifier::new(
+            let mut slot_b = KernelSlotTracker::new();
+            slot_b.track_notifier(PeerNotifier::new(
                 Box::new(move |payload, _| {
                     if matches!(payload, DeliveryPayload::RetryLocally) {
                         retry_clone.store(true, Ordering::SeqCst);
@@ -1953,15 +1951,15 @@ mod tests {
                 })),
                 Arc::new(AtomicBool::new(false)),
             ));
-            arbitrator.kernels.insert(key_b, slot_b);
+            coordinator.kernels.insert(key_b, slot_b);
 
             // Source slot has a cancelled source waiter for Kernel B.
-            let slot_id = arbitrator.allocate_source_slot_id();
-            let mut source_slot = SourceSlotKeeper::with_slot_id(slot_id);
-            source_slot.keep_waiter((
+            let slot_id = coordinator.allocate_source_slot_id();
+            let mut source_slot = SourceSlotTracker::with_slot_id(slot_id);
+            source_slot.track_waiter((
                 key_b,
                 CompilationTrace::loaded(),
-                WaiterNotifier::new(
+                PeerNotifier::new(
                     Box::new(|_, _| {}),
                     Some(Box::new(|_, _| {
                         panic!("cancelled resumer fallback should not be promoted");
@@ -1969,7 +1967,7 @@ mod tests {
                     Arc::new(AtomicBool::new(true)),
                 ),
             ));
-            arbitrator.sources.insert(source_key, source_slot);
+            coordinator.sources.insert(source_key, source_slot);
         }
 
         // Source leader hits a device-local failure (DevicePoisoned).

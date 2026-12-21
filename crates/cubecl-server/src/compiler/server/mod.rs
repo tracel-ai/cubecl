@@ -15,5 +15,5 @@ pub use completion_sender::CompletionSender;
 pub use coordinator::CompilationCoordinator;
 pub use receipt::CompilationReceipt;
 pub use scope_tracker::ScopeTracker;
-pub use submission::{CompletedItem, InFlightKernelKey, InFlightSourceKey, SubmissionOptions};
+pub use submission::{ActiveKernelKey, ActiveSourceKey, CompletedItem, SubmissionOptions};
 pub use task_dispatcher::TaskDispatcher;

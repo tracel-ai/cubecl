@@ -1336,7 +1336,7 @@ fn follower_persists_when_leader_load_fails_or_env_switches() {
 #[cfg(compilation_cache)]
 #[serial_test::serial(records)]
 fn follower_persists_again_when_environment_generation_switches() {
-    use super::super::server::{InFlightKernelKey, ScopeTracker};
+    use super::super::server::{ActiveKernelKey, ScopeTracker};
 
     let root_a = tempfile::tempdir().unwrap();
     let root_b = tempfile::tempdir().unwrap();
@@ -1353,7 +1353,7 @@ fn follower_persists_again_when_environment_generation_switches() {
         BuildStamp::current(),
     )));
     let cache_key = KernelCacheKey::new(&Numbered(7).id(), BuildStamp::current());
-    let slot_key = InFlightKernelKey {
+    let slot_key = ActiveKernelKey {
         environment_generation: Some(cubecl_environment::environment::generation()),
         cache_key,
     };

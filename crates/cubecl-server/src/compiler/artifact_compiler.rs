@@ -79,7 +79,7 @@ pub trait ArtifactCompiler: Send + Sync + 'static {
         None
     }
 
-    /// Derives the persistent and in-flight [`KernelCacheKey`] for `id` and `built_by`.
+    /// Derives the persistent and active [`KernelCacheKey`] for `id` and `built_by`.
     ///
     /// Defaults to variant zero when `Self::Variant` is `()` and hashes `id.variant` otherwise.
     fn store_key(&self, id: &ArtifactId<Self::Variant>, built_by: BuildStamp) -> KernelCacheKey {

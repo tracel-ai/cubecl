@@ -41,7 +41,7 @@ pub enum CompilationOutcome {
     /// Compiled from its definition: expanded, compiled by the backend's compiler, and loaded on
     /// the device.
     Compiled,
-    /// Read from the compilation store or shared from an in-flight peer compilation and loaded on
+    /// Read from the compilation store or shared from an active peer compilation and loaded on
     /// the device.
     Loaded,
     /// Expanded to a reusable source already finalized by another kernel and loaded without

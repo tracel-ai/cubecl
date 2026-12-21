@@ -1,4 +1,4 @@
-//! Crate-private submission options, in-flight deduplication keys, and completion payloads.
+//! Crate-private submission options, active deduplication keys, and completion payloads.
 
 use alloc::sync::Arc;
 
@@ -18,18 +18,18 @@ pub struct SubmissionOptions {
     pub capture_code: bool,
 }
 
-/// Map key identifying one in-flight or ready kernel compilation within a scope.
+/// Map key identifying one active or ready kernel compilation within a scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct InFlightKernelKey {
+pub struct ActiveKernelKey {
     /// Active environment generation when persistence is enabled, or `None` when unbound.
     pub environment_generation: Option<u32>,
     /// Backend-derived cache key for the kernel, variant, and current build.
     pub cache_key: KernelCacheKey,
 }
 
-/// Map key identifying one in-flight reusable source finalization within a scope.
+/// Map key identifying one active reusable source finalization within a scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct InFlightSourceKey {
+pub struct ActiveSourceKey {
     /// Active environment generation when persistence is enabled, or `None` when unbound.
     pub environment_generation: Option<u32>,
     /// Stable hash of the reusable source text.
