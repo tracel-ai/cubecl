@@ -475,17 +475,10 @@ impl DeviceService for CudaComputeServer {
         // same point, and a feature the selected one cannot honour is a kernel that fails to
         // compile rather than a slower one.
         let backend = CudaBackend::default();
-        if backend == CudaBackend::Llvm {
-            restrict_features(&mut device_props, GpuTarget::Nvptx { arch });
-        } else {
-            // The C++ emitter counts an `e2m1` held one code a byte as four bits, one register
-            // short of what `mxf8f6f4` reads.
-            let byte_e2m1 = ElemType::Float(FloatKind::E2M1);
-            device_props
-                .features
-                .matmul
-                .scaled_mma
-                .retain(|config| config.a_type != byte_e2m1 && config.b_type != byte_e2m1);
+        match backend {
+            CudaBackend::Llvm => restrict_features(&mut device_props, GpuTarget::Nvptx { arch }),
+            #[cfg(feature = "cpp")]
+            CudaBackend::Cpp => drop_byte_e2m1_scaled_mma(&mut device_props),
         }
 
         let comp_opts = CudaCompilationOptions {
@@ -708,4 +701,16 @@ impl DeviceProbe {
         }
         Self { name, physical }
     }
+}
+
+/// Drops the block-scaled forms holding an `e2m1` one code a byte, which the C++ emitter counts
+/// as four bits, one register short of what `mxf8f6f4` reads.
+#[cfg(feature = "cpp")]
+fn drop_byte_e2m1_scaled_mma(device_props: &mut DeviceProperties) {
+    let byte_e2m1 = ElemType::Float(FloatKind::E2M1);
+    device_props
+        .features
+        .matmul
+        .scaled_mma
+        .retain(|config| config.a_type != byte_e2m1 && config.b_type != byte_e2m1);
 }

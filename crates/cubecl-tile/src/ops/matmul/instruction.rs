@@ -897,9 +897,10 @@ fn block_scaled(
     let scales_fit = |scales: Option<Field>, form: &BlockScaledOperands| {
         scales.is_none_or(|field| field == Field::of_float(form.scales))
     };
-    let reads = |code: QuantValue, scales: Option<Field>, held: FloatKind, form| {
-        holds_code(code, held) && byte_wide(held) && scales_fit(scales, form)
-    };
+    let reads =
+        |code: QuantValue, scales: Option<Field>, held: FloatKind, form: &BlockScaledOperands| {
+            holds_code(code, held) && byte_wide(held) && scales_fit(scales, form)
+        };
     let forms = || {
         device
             .features

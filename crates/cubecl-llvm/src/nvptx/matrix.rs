@@ -628,9 +628,9 @@ pub struct ScaledMmaUnsupported(String);
 /// The block-scaled `mma` of Blackwell's consumer parts into an `f32` accumulator: `e2m1` pairs
 /// (`mxf4nvf4`, two `ue8m0` scales for MXFP4 or four `ue4m3`/`ue8m0` ones for NVFP4) and
 /// `e4m3`/`e5m2` by `e4m3`/`e5m2`/`e2m1` (`mxf8f6f4`, one `ue8m0` scale for MXFP8, an `e2m1` one
-/// code a byte). Each unit's scales are one 32-bit
-/// register; the byte and thread selectors are zero (`{0, 0}`), matching the C++ backend: callers
-/// shift sub-word scales into the low byte(s) before calling.
+/// code a byte). Each unit's scales are one 32-bit register; the byte and thread selectors are
+/// zero (`{0, 0}`), matching the C++ backend: callers shift sub-word scales into the low byte(s)
+/// before calling.
 pub(crate) fn mma_manual_scaled(
     op: &MmaManualScaledOp,
     ctx: &mut Context,
