@@ -1,16 +1,18 @@
 use core::marker::PhantomData;
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use cubecl_core::ir::ContextExt;
 use cubecl_core::{
     self as cubecl,
-    ir::{
-        Builtin, ContextExt, NamedRewrite, dialect::general::ReadBuiltinOp,
-        rewrite::MatchRewritePass,
-    },
+    ir::{Builtin, NamedRewrite, dialect::general::ReadBuiltinOp, rewrite::MatchRewritePass},
     prelude::*,
 };
+#[cfg(any(feature = "cuda", feature = "hip"))]
 use pliron::value::Value;
 
-use crate::shared::{CompilationState, shared_op_with_out};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use crate::shared::CompilationState;
+use crate::shared::shared_op_with_out;
 
 shared_op_with_out!(ReadBuiltinOp, |op, ctx| {
     op.builtin(ctx).0.display().into()
@@ -84,6 +86,7 @@ pub type LowerBuiltinsPass<T> = MatchRewritePass<LowerBuiltins<T>>;
 
 pub(crate) trait SharedBuiltin {
     fn display(&self) -> &'static str;
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     fn maybe_lower_shared(&self, scope: &Scope) -> Option<Value>;
 }
 
@@ -109,6 +112,7 @@ impl SharedBuiltin for Builtin {
         }
     }
 
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     fn maybe_lower_shared(&self, scope: &Scope) -> Option<Value> {
         let cube_dim = scope.ctx().aux_ty::<CompilationState>().cube_dim;
         let cluster = scope.ctx().aux_ty::<CompilationState>().cluster_dim;

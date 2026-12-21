@@ -83,7 +83,7 @@ fn sink_kernel<E: Float>(
         geometry,
         1usize,
         comptime!(space.space().clone()),
-        comptime!(out.spec.clone()),
+        comptime!(out.spec().clone()),
         Write::Replace,
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
@@ -269,7 +269,7 @@ const M: Dimension = Dimension(2);
 const N: Dimension = Dimension(3);
 const K: Dimension = Dimension(4);
 /// The register block the promoted accumulator contracts through.
-const BLOCK: SoftwareMatmul = SoftwareMatmul::new(16);
+const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The promoted matmul, storing to a buffer: `launch_promoted_matmul`'s twin, kept here so the
 /// comparison is between two kernels in one file rather than across suites.
@@ -320,7 +320,7 @@ fn sink_matmul<E: Numeric, EA: Numeric>(
         geometry,
         1usize,
         comptime!(space.space().clone()),
-        comptime!(c.spec.clone()),
+        comptime!(c.spec().clone()),
         Write::Replace,
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
@@ -357,7 +357,7 @@ fn source_matmul<E: Numeric, EA: Numeric>(
         geometry,
         1usize,
         comptime!(space.space().clone()),
-        comptime!(a.spec.clone()),
+        comptime!(a.spec().clone()),
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
     let b = b.tile(&space);
@@ -565,7 +565,7 @@ fn wide_sink_kernel<E: Float>(
         geometry,
         2usize,
         comptime!(space.space().clone()),
-        comptime!(out.spec.clone()),
+        comptime!(out.spec().clone()),
         Write::Replace,
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
@@ -589,7 +589,7 @@ fn wide_source_kernel<E: Float>(
         geometry,
         2usize,
         comptime!(space.space().clone()),
-        comptime!(input.spec.clone()),
+        comptime!(input.spec().clone()),
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
     let mut dst = out.tile_mut(&space);
@@ -796,7 +796,7 @@ fn counted_source_kernel<E: Float>(
         geometry,
         2usize,
         comptime!(space.space().clone()),
-        comptime!(input.spec.clone()),
+        comptime!(input.spec().clone()),
     )
     .tile::<E>(comptime!(space.levels().to_vec()));
     let dst = out.tile_mut(&space);

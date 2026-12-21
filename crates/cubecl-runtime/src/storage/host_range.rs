@@ -88,6 +88,11 @@ impl HostRange {
         self.range.start
     }
 
+    /// The range's first byte in host memory.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.memory.as_ptr().wrapping_add(self.range.start as usize)
+    }
+
     /// The range's bytes.
     pub fn len(&self) -> u64 {
         self.range.end - self.range.start
@@ -105,7 +110,7 @@ mod tests {
     use alloc::boxed::Box;
     use alloc::string::{String, ToString};
     use core::mem::MaybeUninit;
-    use cubecl_environment::bytes::{AccessError, AccessPolicy, AllocationController};
+    use cubecl_environment::bytes::{AccessError, AccessPolicy, MemoryFacts, MemoryProvider};
 
     const CHUNK_BYTES: u64 = HOST_MEMORY_ALIGNMENT_BYTES as u64;
 
@@ -118,6 +123,17 @@ mod tests {
     fn an_aligned_range_inside_is_importable() {
         let range = HostRange::new(aligned(2), CHUNK_BYTES..2 * CHUNK_BYTES).unwrap();
         assert_eq!((range.offset(), range.len()), (CHUNK_BYTES, CHUNK_BYTES));
+    }
+
+    #[test]
+    fn the_pointer_starts_at_the_range() {
+        let mut bytes =
+            Bytes::zeroed_aligned(2 * HOST_MEMORY_ALIGNMENT_BYTES, HOST_MEMORY_ALIGNMENT_BYTES)
+                .unwrap();
+        bytes[HOST_MEMORY_ALIGNMENT_BYTES] = 7;
+        let range = HostRange::new(Arc::new(bytes), CHUNK_BYTES..2 * CHUNK_BYTES).unwrap();
+        // SAFETY: the range holds at least one byte, and the memory outlives the read.
+        assert_eq!(unsafe { *range.as_ptr() }, 7);
     }
 
     #[test]
@@ -140,47 +156,45 @@ mod tests {
         let memory =
             Bytes::zeroed_aligned(2 * HOST_MEMORY_ALIGNMENT_BYTES, HOST_MEMORY_ALIGNMENT_BYTES)
                 .unwrap()
-                .shared();
+                .into_shared();
         let unaligned = memory.view(1, HOST_MEMORY_ALIGNMENT_BYTES + 1).unwrap();
         let reason = refusal(unaligned);
         assert!(reason.contains("start aligned"), "{reason}");
     }
 
     /// Memory this crate did not allocate, holding no bytes.
-    struct ForeignAllocationController {
+    struct ForeignMemoryProvider {
         property: AllocationProperty,
         aliases: bool,
     }
 
-    impl AllocationController for ForeignAllocationController {
-        fn alloc_align(&self) -> usize {
-            1
+    impl MemoryProvider for ForeignMemoryProvider {
+        fn facts(&self) -> MemoryFacts {
+            MemoryFacts {
+                align_bytes: 1,
+                capacity_bytes: 0,
+                property: self.property,
+                may_alias_mutable_storage: self.aliases,
+                detach_align_bytes: None,
+            }
         }
 
-        fn property(&self) -> AllocationProperty {
-            self.property
-        }
-
-        fn may_alias_mutable_storage(&self) -> bool {
-            self.aliases
-        }
-
-        unsafe fn memory_mut(
+        unsafe fn provide_mut(
             &mut self,
             _policy: AccessPolicy,
         ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
             Ok(&mut [])
         }
 
-        fn memory(&self, _policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
+        fn provide(&self, _policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
             Ok(&[])
         }
     }
 
     fn foreign(property: AllocationProperty, aliases: bool) -> Bytes {
-        let controller = ForeignAllocationController { property, aliases };
-        // SAFETY: the controller holds no bytes.
-        unsafe { Bytes::from_controller(Box::new(controller), 0) }
+        let provider = ForeignMemoryProvider { property, aliases };
+        // SAFETY: the provider holds no bytes, and never hands memory over.
+        unsafe { Bytes::from_provider(Box::new(provider), 0) }
     }
 
     fn refusal(memory: Bytes) -> String {

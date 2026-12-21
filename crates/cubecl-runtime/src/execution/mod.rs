@@ -15,7 +15,8 @@
 //! a kernel — the first of a [`CompileAndAutotune`](ProcessMode::CompileAndAutotune)
 //! pass, or the first tune before it measures — which compiles the whole
 //! queue in one batch. Under `CompileAndAutotune` every launch compiles its
-//! kernel and is discarded, and the tunes measure. A workload then pays for
+//! kernel and is discarded, except those a tune gathers, which queue to compile
+//! together, and the tunes measure. A workload then pays for
 //! compilation and tuning without paying for the work that provoked them,
 //! which is what makes producing a shippable environment affordable.
 //!
@@ -69,7 +70,7 @@ pub(crate) use countable::TuneOutcome;
 // Only a persisted pick names it.
 #[cfg_attr(not(persistence), allow(unused_imports))]
 pub(crate) use countable::TuneHandling;
-pub(crate) use purpose::{race, run_provisionally};
+pub(crate) use purpose::{race, run_provisionally, warm_up_for_race};
 pub(crate) use registration::TuneRegistration;
 pub(crate) use stream_mode::ServiceStream;
 pub(crate) use stream_mode_setter::STREAM_MODES;

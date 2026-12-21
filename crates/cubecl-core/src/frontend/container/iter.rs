@@ -1,4 +1,4 @@
-use cubecl_ir::{OpInserter, dialect::branch::RangeLoopOp};
+use cubecl_ir::OpInserter;
 
 use crate::{self as cubecl, ir::Scope, prelude::*};
 
@@ -16,13 +16,22 @@ where
     type Item = <T::Output as CubeType>::ExpandType;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, Self::Item)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, Self::Item),
+    ) {
         let len = self.__expand_len_method(scope);
 
         let start = scope.const_usize(0);
         let end = len.read_value(scope);
         let step = scope.const_usize(1);
 
-        let range_loop = RangeLoopOp::new(scope.ctx_mut(), start, end, step);
+        let range_loop = new_range_loop(scope, start, end, step, likely_uniform);
         let i = range_loop.iter_var(scope.ctx());
         let loop_body = range_loop.loop_body(scope.ctx());
 

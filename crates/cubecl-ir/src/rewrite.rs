@@ -745,11 +745,7 @@ mod tests {
         let scope = kernel();
         let ctx = scope.ctx_mut();
         let block = entry_block(&scope);
-        let leading = block
-            .deref(ctx)
-            .iter(ctx)
-            .next()
-            .expect("the flag of the kernel");
+        let leading = constant(ctx, block, Location::Unknown);
         let (one, two, three) = (at(ctx, 1), at(ctx, 2), at(ctx, 3));
 
         let located = constant(ctx, block, one.clone());

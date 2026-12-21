@@ -116,7 +116,7 @@ mod storage {
         active_namespaces, file_name, load, path, root, sanitize,
     };
     use crate::persistence::database::same_file;
-    use crate::persistence::{Access, Database, DatabaseStorage, Storage};
+    use crate::persistence::{Access, Database, DatabaseEntryKeeper, EntryKeeper};
     use crate::sync::LazyLock;
     use alloc::boxed::Box;
     use alloc::string::ToString;
@@ -159,7 +159,7 @@ mod storage {
         pub fn create(name: &str, origin: EnvironmentOrigin) -> Result<Self, EnvironmentError> {
             let name = sanitize(name);
             let id = Self::local(name.clone(), &root().join(file_name(&name)));
-            if same_file(&path(), &id.path()) {
+            if id.is_active() {
                 return Err(EnvironmentError::Active { name: id.name });
             }
             let incoming = Incoming::new(&id, origin)?;
@@ -223,15 +223,12 @@ mod storage {
             let Some(source) = Incoming::new(self, origin)?.open(&scratch)? else {
                 return Ok(());
             };
-            let path = self.path();
-            // One handle per namespace, as `import` opens one storage per
+            // One handle per namespace, as `import` opens one keeper per
             // namespace; an environment holds few namespaces, so the opens
             // are few.
-            let open = |namespace: &str| -> Result<Box<dyn Storage>, EnvironmentError> {
-                let database = Database::open_at(&path, Access::ReadWrite)
-                    .map_err(EnvironmentError::storage)?;
-                Ok(Box::new(DatabaseStorage::new(
-                    database,
+            let open = |namespace: &str| -> Result<Box<dyn EntryKeeper>, EnvironmentError> {
+                Ok(Box::new(DatabaseEntryKeeper::new(
+                    self.open(Access::ReadWrite)?,
                     namespace.to_string(),
                 )))
             };
@@ -282,17 +279,32 @@ mod storage {
         /// The environment lives in another process's storage, or its
         /// database does not open or refuses the count.
         pub fn summary(&self) -> Result<EnvironmentSummary, EnvironmentError> {
-            self.check_local()?;
-            let namespaces = if same_file(&path(), &self.path()) {
-                active_namespaces()
-            } else {
-                self.open(Access::ReadOnly)?.summary()
-            };
-            Ok(EnvironmentSummary::new(
-                &namespaces.map_err(EnvironmentError::storage)?,
-            ))
+            summary_of(self)
         }
 
+        /// The database the environment lives in, opened with `access`: for
+        /// a runtime that edits what it stored there, as a prune removes what
+        /// no workload loads.
+        ///
+        /// # Guarantees
+        ///
+        /// - The active environment's is the database its stores write, created
+        ///   and brought to this build's schema whichever `access` says: its
+        ///   handle can always write, and is never made standalone
+        ///   ([`Database::into_standalone`](crate::persistence::Database::into_standalone)
+        ///   refuses it), whatever `access` says.
+        ///
+        /// # Errors
+        ///
+        /// The environment lives in another process's storage, or the
+        /// database does not open.
+        pub fn database(&self, access: Access) -> Result<Database, EnvironmentError> {
+            self.check_local()?;
+            self.open(access)
+        }
+    }
+
+    impl EnvironmentId {
         fn local(name: String, location: &Path) -> Self {
             Self {
                 storage: *STORAGE,
@@ -309,19 +321,6 @@ mod storage {
                     name: self.name.clone(),
                 })
             }
-        }
-
-        /// The database the environment lives in, opened with `access`: for
-        /// a runtime that edits what it stored there, as a prune removes what
-        /// no workload loads.
-        ///
-        /// # Errors
-        ///
-        /// The environment lives in another process's storage, or the
-        /// database does not open.
-        pub fn database(&self, access: Access) -> Result<Database, EnvironmentError> {
-            self.check_local()?;
-            self.open(access)
         }
 
         /// Leave in the bundle exported to `path` only what `content` says.
@@ -346,13 +345,43 @@ mod storage {
             bundle.into_standalone().map_err(EnvironmentError::storage)
         }
 
+        /// The environment's database, opened with `access`: the active environment's
+        /// through the registry that created and migrated it for its stores, so that one
+        /// nothing wrote to yet reads empty; any other at its path.
         fn open(&self, access: Access) -> Result<Database, EnvironmentError> {
-            Database::open_at(&self.path(), access).map_err(EnvironmentError::storage)
+            database_of(self, access)
+        }
+
+        /// Whether this is the environment active in this process, under any spelling of
+        /// its path.
+        fn is_active(&self) -> bool {
+            same_file(&path(), &self.path())
         }
 
         fn path(&self) -> PathBuf {
             PathBuf::from(&self.location)
         }
+    }
+
+    /// [`EnvironmentId::summary`].
+    fn summary_of(id: &EnvironmentId) -> Result<EnvironmentSummary, EnvironmentError> {
+        id.check_local()?;
+        let namespaces = match id.is_active() {
+            true => active_namespaces(),
+            false => id.open(Access::ReadOnly)?.summary(),
+        };
+        Ok(EnvironmentSummary::new(
+            &namespaces.map_err(EnvironmentError::storage)?,
+        ))
+    }
+
+    /// [`EnvironmentId::open`].
+    fn database_of(id: &EnvironmentId, access: Access) -> Result<Database, EnvironmentError> {
+        match id.is_active() {
+            true => Database::try_open_active(access),
+            false => Database::open_at(&id.path(), access),
+        }
+        .map_err(EnvironmentError::storage)
     }
 
     /// What an [`EnvironmentOrigin`] brings, read against the environment it

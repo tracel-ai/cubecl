@@ -1,30 +1,45 @@
+#[cfg(not(any(feature = "cpu", feature = "amdgpu", feature = "nvptx")))]
+compile_error!("cubecl-llvm requires at least one target feature: `cpu`, `amdgpu`, or `nvptx`");
+
+#[cfg(any(feature = "cpu", feature = "amdgpu", feature = "nvptx"))]
 #[macro_use]
 extern crate derive_new;
 
+#[cfg(any(feature = "cpu", feature = "amdgpu", feature = "nvptx"))]
 extern crate alloc;
 
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu;
+#[cfg(feature = "cpu")]
 pub mod cpu;
 #[cfg(feature = "nvptx")]
 pub mod nvptx;
+#[cfg(any(feature = "cpu", feature = "amdgpu", feature = "nvptx"))]
 pub(crate) mod prelude;
+#[cfg(any(feature = "cpu", feature = "amdgpu", feature = "nvptx"))]
 pub mod shared;
+#[cfg(any(feature = "cpu", feature = "amdgpu", feature = "nvptx"))]
 pub mod target;
 
+#[cfg(feature = "cpu")]
 pub use cpu::host_cpu_target;
+#[cfg(feature = "cpu")]
 pub use cpu::jit::data::{PlironData, SharedData};
+#[cfg(feature = "cpu")]
 pub use cpu::jit::engine::{KernelRequirements, PlironEngine};
+#[cfg(feature = "cpu")]
 pub use cpu::shared_memory::{SharedMemories, SharedMemoryBlock};
 #[cfg(feature = "amdgpu")]
 pub use shared::AmdGpuModule;
 #[cfg(feature = "nvptx")]
 pub use shared::NvptxModule;
+#[cfg(any(feature = "cpu", feature = "amdgpu", feature = "nvptx"))]
 pub use shared::{PlironArtifact, PlironCompiler, PlironOptions};
+#[cfg(any(feature = "cpu", feature = "amdgpu", feature = "nvptx"))]
 pub use target::LlvmTarget;
 
 /// The parts of `build.rs` that the build script cannot test itself.
-#[cfg(test)]
+#[cfg(all(test, any(feature = "cpu", feature = "amdgpu", feature = "nvptx")))]
 mod build_script {
     include!("../build/frame_pointers.rs");
 

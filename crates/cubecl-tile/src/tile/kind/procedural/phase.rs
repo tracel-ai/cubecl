@@ -1,6 +1,8 @@
 use cubecl::prelude::*;
 
-use crate::{Dimension, Integer, IntegerExpand, floor_div_rem};
+use crate::Dimension;
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::algebra::division::floor_div_rem;
 
 use super::{Reads, Recipe, RecipeCoords, RecipeExpand};
 

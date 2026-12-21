@@ -1,6 +1,6 @@
 use super::{
     ManagedMemoryBinding, ManagedMemoryHandle, PageMapping, Slice, SliceAllocator, SliceBinder,
-    SliceReserver, missing, padded_size, pool_origin, slices_usage,
+    SliceReserver, missing, padded_size, page_index, pool_origin, slices_usage,
 };
 use crate::{
     memory_management::{
@@ -187,6 +187,7 @@ impl SliceReserver for ExclusiveSliceReserver {
         _mapping: PageMapping,
         _failures: &mut ErrorGraph,
     ) -> Result<ManagedMemoryHandle, IoError> {
+        let page = page_index(self.pages.len(), size)?;
         let alloc_bytes = (self.cur_avg_size as u64)
             .max(size)
             .next_multiple_of(self.alignment);
@@ -198,7 +199,7 @@ impl SliceReserver for ExclusiveSliceReserver {
         // alignment, so it pads within range.
         SliceBinder.fit_whole(&mut slice, size, size.next_multiple_of(self.alignment));
         slice.descriptor().update_location(MemoryLocation {
-            page: self.pages.len() as u16,
+            page,
             ..self.location_base
         });
         let handle = slice.handle.clone();
@@ -237,7 +238,10 @@ impl SliceReserver for ExclusiveSliceReserver {
         self.pages
             .retain_mut(|page| Self::keep_used(page, cleanup, storage, failures));
         for (index, page) in self.pages.iter().enumerate() {
-            page.slice.descriptor().update_page(index as u16);
+            let index = u16::try_from(index).expect(
+                "a page that was numbered should stay numbered after a cleanup removes pages",
+            );
+            page.slice.descriptor().update_page(index);
         }
     }
 
@@ -454,5 +458,23 @@ mod tests {
     #[test_log::test]
     fn a_guard_of_no_page_is_none() {
         assert!(pool(u64::MAX).guard(MemoryLocation::new(0, 3, 0)).is_none());
+    }
+
+    /// A page past the last index a location can carry is refused, rather
+    /// than numbered over a live page.
+    #[test_log::test]
+    fn a_page_past_the_last_index_is_refused() {
+        let mut storage = BytesStorage::default();
+        let mut pool = pool(u64::MAX);
+        let live: Vec<_> = (0..=u16::MAX)
+            .map(|_| alloc(&mut pool, &mut storage, 32).expect("32 bytes should fit"))
+            .collect();
+
+        let refused = alloc(&mut pool, &mut storage, 32);
+
+        assert!(matches!(refused, Err(IoError::PagesExhausted { .. })));
+        let last = live.last().expect("the pool should hold pages");
+        assert_eq!(last.descriptor().location().page, u16::MAX);
+        assert_eq!(pool.report().page_count, u64::from(u16::MAX) + 1);
     }
 }

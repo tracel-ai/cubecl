@@ -69,7 +69,7 @@ impl TunePruner<'_> {
             namespace: namespace.into(),
         };
         let Some(kept) = self.recorded.uses.get(&content) else {
-            database.purge(namespace);
+            database.purge_namespace(namespace);
             return 0;
         };
         self.retain(database, namespace, kept).kept
@@ -117,5 +117,5 @@ fn used_tables(
 
 /// Whether `namespace` is an autotune table.
 fn is_tune_table(namespace: &str) -> bool {
-    NamespaceRoot::new(namespace).content() == NamespaceContent::Tunes
+    NamespaceRoot::of_namespace(namespace).content() == NamespaceContent::Tunes
 }

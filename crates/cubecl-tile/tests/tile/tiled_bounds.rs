@@ -64,9 +64,10 @@ fn plain_matmul(
 fn contract(a: &Tile, b: &Tile, c: &mut Tile, space: &Partitioning, #[comptime] level: Level) {
     c.zero();
     for region in space.over(&level).unrolled() {
-        let mut c_r = c
-            .at(&region)
-            .accumulating(comptime!(SoftwareMatmul::new(64)), Semiring::SumProd);
+        let mut c_r = c.at(&region).accumulating(
+            comptime!(SoftwareMatmul::with_register_budget(64)),
+            Semiring::SumProd,
+        );
         c_r.mma(&a.at(&region), &b.at(&region));
     }
 }
@@ -125,11 +126,10 @@ fn product(depth: usize, rows: Rows, boundaries: &[Option<Boundary>]) -> (HostDa
     let c = TestInput::builder(client.clone(), Shape::from(vec![out_rows, COLS]))
         .zeros()
         .generate_without_host_data();
-    let mut a_spec = TileSpec::new(Projection::tiled(&[M, K], &[(M, 0), (K, 0), (M, 1)]));
-    a_spec.storage = Storage::Tiled(None);
-    a_spec.boundaries = boundaries.iter().copied().collect();
-    let mut c_spec = TileSpec::direct(&[M, N]);
-    c_spec.boundaries = [Some(Boundary::Zero), None].into_iter().collect();
+    let a_spec = TileSpec::new(Projection::tiled(&[M, K], &[(M, 0), (K, 0), (M, 1)]))
+        .with_storage(Storage::Tiled(None))
+        .boundaries(boundaries);
+    let c_spec = TileSpec::direct(&[M, N]).boundaries(&[Some(Boundary::Zero), None]);
     let a_arg = TileTensorLaunch::new(a_handle.binding().into_tensor_arg(), dtype, 1, a_spec);
     let b_arg = TileTensorLaunch::new(
         b_handle.binding().into_tensor_arg(),

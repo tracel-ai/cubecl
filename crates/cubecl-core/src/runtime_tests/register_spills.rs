@@ -58,11 +58,25 @@ fn write_one(output: &mut [f32]) {
     }
 }
 
+/// Writes 1 to the first value of `output` from the value it holds: a kernel that reads the
+/// buffer it writes, as one accumulating into its output does.
+#[cube(launch)]
+fn rewrite_one(output: &mut [f32]) {
+    if ABSOLUTE_POS == 0 {
+        output[0] = output[0] * 0.0 + 1.0;
+    }
+}
+
 type Inputs = (Client, Handle, Handle);
 
 /// The autotune of `key` between a candidate that spills, writing 0 from its zero input, and one
 /// that writes 1.
 fn tune_set(key: String) -> TunableSet<String, Inputs, ()> {
+    tune_set_fitting(key, false)
+}
+
+/// [`tune_set`], its fitting candidate reading the output it writes where `reads_output`.
+fn tune_set_fitting(key: String, reads_output: bool) -> TunableSet<String, Inputs, ()> {
     let values = HELD_VALUES * UNITS as usize;
     let spills = move |(client, input, output): Inputs| -> Result<(), String> {
         // SAFETY: each handle holds `values` values of `f32`.
@@ -78,13 +92,13 @@ fn tune_set(key: String) -> TunableSet<String, Inputs, ()> {
         Ok(())
     };
     let fits = move |(client, _input, output): Inputs| -> Result<(), String> {
-        write_one::launch(
-            &client,
-            CubeCount::new_single(),
-            CubeDim::new_1d(UNITS),
-            // SAFETY: the handle holds `values` values of `f32`.
-            unsafe { BufferArg::from_raw_parts(output, values) },
-        );
+        // SAFETY: the handle holds `values` values of `f32`.
+        let output = unsafe { BufferArg::from_raw_parts(output, values) };
+        let (count, dim) = (CubeCount::new_single(), CubeDim::new_1d(UNITS));
+        match reads_output {
+            true => rewrite_one::launch(&client, count, dim, output),
+            false => write_one::launch(&client, count, dim, output),
+        }
         Ok(())
     };
     TunableSet::new_cloning_inputs(move |_: &Inputs| key.clone())
@@ -138,6 +152,151 @@ pub fn test_autotune_picks_the_candidate_that_fits_its_registers<R: Runtime>() {
         1.0,
         "the pick is the candidate that fits"
     );
+}
+
+/// Sets the process's configuration to refuse a spilling kernel to a race's warmups alone, as by
+/// default.
+fn refuse_spills_to_race_warmups() {
+    let mut config = CubeClRuntimeConfig::default();
+    config.compilation.refuse_register_spills = false;
+    config.compilation.refuse_register_spills_in_races = true;
+    CubeClRuntimeConfig::set(config);
+}
+
+/// Refuses a spilling kernel to a race's warmups alone, as by default, then autotunes
+/// between a candidate that spills, listed first, and one that fits, which reads the output it
+/// writes. The refusal leaves the output it would have written as it was, so the candidate after
+/// it runs and is measured, rather than skipped as reading a buffer the refused launch failed to
+/// write.
+pub fn test_a_race_measures_the_candidate_after_a_refused_one<R: Runtime>() {
+    refuse_spills_to_race_warmups();
+
+    static TUNER: LocalTuner<String, String> = LocalTuner::new("register_spills_in_races");
+    let key = format!(
+        "candidate-after-a-refusal-{:?}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+    );
+    let client = R::client(&Default::default());
+    let values = HELD_VALUES * UNITS as usize;
+    let input = client.create_from_slice(f32::as_bytes(&vec![0.0; values]));
+    let output = client.create_from_slice(f32::as_bytes(&vec![7.0; values]));
+    let set = Arc::new(tune_set_fitting(key, true));
+    let id = String::from("device");
+    let inputs: Inputs = (client.clone(), input, output.clone());
+
+    let collector = StatisticsCollector::new();
+    let pass = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
+    TUNER.execute(&id, &client, set.clone(), inputs.clone());
+    let _ = client.read_one(client.create_from_slice(f32::as_bytes(&[0.0])));
+    core::mem::drop(pass);
+    let compilation = collector.statistics().compilation;
+    assert!(
+        compilation.refused_count >= 1,
+        "the race should refuse the spilling candidate's warmup: {compilation:?}"
+    );
+
+    TUNER.execute(&id, &client, set, inputs);
+    let actual = client.read_one(output).expect("the winner should run");
+    assert_eq!(
+        f32::from_bytes(&actual)[0],
+        1.0,
+        "the winner should be the candidate that fits, measured after the refusal"
+    );
+}
+
+/// Refuses a spilling kernel to a race's warmups alone, as by default, then autotunes
+/// between two candidates that both spill, each its own kernel: the race refuses each warmup, runs
+/// them again with their kernels loaded, and measures one, rather than win with one unmeasured.
+pub fn test_a_race_whose_every_candidate_spills_measures_one<R: Runtime>() {
+    refuse_spills_to_race_warmups();
+
+    static TUNER: LocalTuner<String, String> = LocalTuner::new("register_spills_every_candidate");
+    let key = format!(
+        "every-candidate-spills-{:?}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+    );
+    let values = HELD_VALUES * UNITS as usize;
+    // Each holds its own count of values, so the two compile to two kernels that both spill.
+    let spilling = |held: usize| {
+        move |(client, input, output): Inputs| -> Result<(), String> {
+            // SAFETY: each handle holds `values` values of `f32`, at least `held` a unit.
+            let buffer = |handle| unsafe { BufferArg::from_raw_parts(handle, values) };
+            scale_held::launch(
+                &client,
+                CubeCount::new_single(),
+                CubeDim::new_1d(UNITS),
+                buffer(input),
+                buffer(output),
+                held,
+            );
+            Ok(())
+        }
+    };
+    let set: Arc<TunableSet<String, Inputs, ()>> = Arc::new(
+        TunableSet::new_cloning_inputs(move |_: &Inputs| key.clone())
+            .with(Tunable::new("spills", spilling(HELD_VALUES)))
+            .with(Tunable::new("spills less", spilling(HELD_VALUES - 32))),
+    );
+    let client = R::client(&Default::default());
+    let input = client.create_from_slice(f32::as_bytes(&vec![0.0; values]));
+    let output = client.create_from_slice(f32::as_bytes(&vec![7.0; values]));
+    let id = String::from("device");
+
+    let collector = StatisticsCollector::new();
+    let pass = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
+    TUNER.execute(&id, &client, set, (client.clone(), input, output));
+    let _ = client.read_one(client.create_from_slice(f32::as_bytes(&[0.0])));
+    core::mem::drop(pass);
+    let statistics = collector.statistics();
+    assert!(
+        statistics.compilation.refused_count >= 2,
+        "the race should refuse both candidates' warmups: {:?}",
+        statistics.compilation
+    );
+    assert_eq!(
+        (
+            statistics.autotune.measured_count,
+            statistics.autotune.failed_count
+        ),
+        (1, 0),
+        "the key should be measured, not won unmeasured: {:?}",
+        statistics.autotune
+    );
+}
+
+/// The race of [`test_a_race_measures_the_candidate_after_a_refused_one`], for a test binary of
+/// its own: it sets the process's configuration, so nothing else may run in the binary beside it.
+#[allow(missing_docs)]
+#[macro_export]
+macro_rules! testgen_register_spills_in_races {
+    () => {
+        #[test]
+        fn test_a_race_measures_the_candidate_after_a_refused_one() {
+            cubecl_core::runtime_tests::register_spills::test_a_race_measures_the_candidate_after_a_refused_one::<
+                TestRuntime,
+            >();
+        }
+    };
+}
+
+/// The race of [`test_a_race_whose_every_candidate_spills_measures_one`], for a test binary of its
+/// own: it sets the process's configuration and opens a process mode, so nothing else may run in
+/// the binary beside it.
+#[allow(missing_docs)]
+#[macro_export]
+macro_rules! testgen_register_spills_every_candidate {
+    () => {
+        #[test]
+        fn test_a_race_whose_every_candidate_spills_measures_one() {
+            cubecl_core::runtime_tests::register_spills::test_a_race_whose_every_candidate_spills_measures_one::<
+                TestRuntime,
+            >();
+        }
+    };
 }
 
 /// The test of refused register spills, for a test binary of its own: it sets the process's

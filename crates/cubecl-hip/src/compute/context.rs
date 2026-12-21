@@ -68,6 +68,11 @@ impl HipContext {
         }
     }
 
+    /// The loader every kernel of the device loads through.
+    pub fn kernels_mut(&mut self) -> &mut KernelLoader<HipModules> {
+        &mut self.kernels
+    }
+
     /// Loads `kernel`, whose id is `id`, on the device, compiling it first
     /// when no store holds it. A kernel already loaded costs a map lookup.
     pub fn load_kernel(
@@ -82,12 +87,6 @@ impl HipContext {
     /// Compiles every queued kernel now, rather than inside the next launch.
     pub fn compile_queued(&mut self, logger: &ServerLogger) {
         self.kernels.compile_queued(logger);
-    }
-
-    /// Queues `kernel` to be compiled with others, by the next kernel
-    /// loaded for a launch.
-    pub fn queue_kernel(&mut self, kernel: Box<dyn CubeKernel>) {
-        self.kernels.enqueue(kernel, ());
     }
 
     /// Executes a task on the given stream.
@@ -105,6 +104,9 @@ impl HipContext {
             .collect::<Vec<_>>();
 
         let cube_dim = kernel.cube_dim;
+
+        // Every argument is ready: a window waiting for this launch starts here.
+        self.profiler.launching(stream.sys);
 
         // SAFETY: `kernel.func` is a valid function handle from a loaded module.
         // `stream.sys` is a valid HIP stream. `bindings` contains valid device pointers

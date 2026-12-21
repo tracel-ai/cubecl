@@ -21,10 +21,11 @@ impl QuantScheme {
 
     /// MXFP4, row-factored scales: fp4 (`e2m1`) values, eight to a word along the last axis, in
     /// blocks of 32 under `ue8m0` block scales, factored by row. The values are MXFP4's own: each
-    /// row's scale, an `f32`, is its largest block scale, and each block scale is stored as its
-    /// offset below that one, a byte a block as before. Factoring adds no precision; it puts each
-    /// row's largest block scale at one, so a decode into `e4m3` takes the block scales in exactly
-    /// down to eight below it.
+    /// row's scale, an `f32`, is its largest block scale over `2^6`, and each block scale is
+    /// stored as its offset from that one, a byte a block as before. Factoring adds no precision;
+    /// it puts each row's largest block scale at `2^6`, so a decode into `e4m3` takes the block
+    /// scales in exactly down to 14 below it
+    /// ([`largest_under_coarser`](ScaleDtype::largest_under_coarser)).
     pub fn mxfp4_row_factored() -> Self {
         QuantScheme::new(QuantValue::E2M1, QuantStore::PackedU32(0)).with_levels([
             BlockScale::per_block([32], ScaleDtype::UE8M0),

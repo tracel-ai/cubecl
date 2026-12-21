@@ -66,16 +66,20 @@ pub struct TuneCommitter<K: AutotuneKey> {
     key: K,
     /// Each candidate's result, by tunable index (Position Usage).
     results: Vec<AutotuneResult>,
+    /// Every tunable index, in the order the plan releases them (Arrival Usage): the order a tune
+    /// that measured nothing falls back in.
+    plan_order: Vec<usize>,
     logger: TuneLogger,
     settler: TuneSettler<K>,
 }
 
 impl<K: AutotuneKey> TuneCommitter<K> {
     /// A committer of the tune of `key`, every one of `names` skipped until its result is
-    /// recorded.
+    /// recorded, which falls back on the candidates in `plan_order` when nothing measured.
     pub fn new<'n>(
         key: K,
         names: impl Iterator<Item = &'n str>,
+        plan_order: impl Iterator<Item = usize>,
         logger: TuneLogger,
         settler: TuneSettler<K>,
     ) -> Self {
@@ -84,6 +88,7 @@ impl<K: AutotuneKey> TuneCommitter<K> {
             results: names
                 .map(|name| AutotuneResult::from_error(AutotuneError::Skip { name: name.into() }))
                 .collect(),
+            plan_order: plan_order.collect(),
             logger,
             settler,
         }
@@ -168,9 +173,9 @@ impl<K: AutotuneKey> TuneCommitter<K> {
 
         let winner_index = winner
             .or_else(|| best_scored(self.results.iter()))
-            .unwrap_or_else(|| unmeasured_winner(&self.key, &self.results));
+            .unwrap_or_else(|| unmeasured_winner(&self.key, &self.results, &self.plan_order));
         // A winner whose own outcome is an error is one picked with nothing measured:
-        // it executed but could not be timed.
+        // it executed but could not be timed, or a race refused it for spilling.
         let unmeasured = self
             .results
             .get(winner_index)
@@ -218,31 +223,46 @@ pub fn record_bench(logger: &mut TuneLogger, results: &mut [AutotuneResult], ben
         .expect("a bench should be one of the set's candidates") = bench.result;
 }
 
-/// The candidate a tune that measured nothing decides: the first one that executed but could not
-/// be measured.
+/// The candidate a tune that measured nothing decides, the first in `plan_order` of: those that
+/// executed but could not be measured, then those a race refused for spilling registers.
 ///
 /// A timing failure — a profiling hiccup, timestamp query sets on a busy stream — leaves a usable
 /// kernel: deciding it unmeasured beats panicking the device thread, since a dead tune poisons
 /// every stream sharing it, and the winner's kernel executes for real right after, where it fails
-/// exactly as a measured one would if it truly cannot run. A rejection, a panic, a launch
-/// failure, a skip, an unheld device or an unopened profile says the kernel did not run or runs
-/// wrong: deciding it would fail the same way.
+/// exactly as a measured one would if it truly cannot run. So does a spill refusal: only a race
+/// refuses a kernel for spilling, and outside it the kernel loads and runs with its spills. A
+/// rejection, a panic, any other launch failure, a skip, an unheld device or an unopened profile
+/// says the kernel did not run or runs wrong: deciding it would fail the same way.
 ///
 /// # Panics
 ///
-/// When no candidate of `results` executed unmeasured: the plan's candidates end as
-/// [`LocalTuner::execute`](crate::tune::LocalTuner::execute)'s third Assumption says.
-pub fn unmeasured_winner<K: core::fmt::Debug>(key: &K, results: &[AutotuneResult]) -> usize {
-    let index = results
-        .iter()
-        .position(AutotuneResult::executed_unmeasured)
-        .unwrap_or_else(|| {
-            panic!(
-                "Can't execute the autotune plan for key: {key:?}: some candidate the plan schedules should be measured, or execute with only its timing failed\n - results: {results:?}"
-            )
-        });
+/// When no candidate of `results` executed unmeasured or was refused for spilling: the plan's
+/// candidates end as [`LocalTuner::execute`](crate::tune::LocalTuner::execute)'s third
+/// Assumption says.
+pub fn unmeasured_winner<K: core::fmt::Debug>(
+    key: &K,
+    results: &[AutotuneResult],
+    plan_order: &[usize],
+) -> usize {
+    let first_in_plan = |falls_back: fn(&AutotuneResult) -> bool| {
+        plan_order
+            .iter()
+            .copied()
+            .find(|index| results.get(*index).is_some_and(falls_back))
+    };
+    if let Some(index) = first_in_plan(AutotuneResult::executed_unmeasured) {
+        log::warn!(
+            "Autotune measured no candidate for key {key:?}; deciding candidate {index} unmeasured.\n - results: {results:?}"
+        );
+        return index;
+    }
+    let index = first_in_plan(AutotuneResult::refused_for_spilling).unwrap_or_else(|| {
+        panic!(
+            "Can't execute the autotune plan for key: {key:?}: some candidate the plan schedules should be measured, execute with only its timing failed, or be refused for spilling\n - results: {results:?}"
+        )
+    });
     log::warn!(
-        "Autotune measured no candidate for key {key:?}; deciding candidate {index} unmeasured.\n - results: {results:?}"
+        "Autotune measured no candidate for key {key:?}, its race refusing every one that spills registers; deciding candidate {index} unmeasured, to run with its spills.\n - results: {results:?}"
     );
     index
 }
@@ -324,7 +344,10 @@ mod tests {
             message: "the block divides the vector".into(),
         });
 
-        assert_eq!(unmeasured_winner(&"key", &[panicked, failed(unknown())]), 1);
+        assert_eq!(
+            unmeasured_winner(&"key", &[panicked, failed(unknown())], &[0, 1]),
+            1
+        );
     }
 
     #[test]
@@ -334,7 +357,7 @@ mod tests {
             name: "skipped".into(),
         });
 
-        unmeasured_winner(&"key", &[launch]);
+        unmeasured_winner(&"key", &[launch], &[0]);
     }
 
     #[test]
@@ -344,7 +367,10 @@ mod tests {
             reason: "not this shape".into(),
         });
 
-        assert_eq!(unmeasured_winner(&"key", &[rejected, failed(unknown())]), 1);
+        assert_eq!(
+            unmeasured_winner(&"key", &[rejected, failed(unknown())], &[0, 1]),
+            1
+        );
     }
 
     #[test]
@@ -355,7 +381,58 @@ mod tests {
             reason: "the device thread is gone".into(),
         });
 
-        unmeasured_winner(&"key", &[unheld]);
+        unmeasured_winner(&"key", &[unheld], &[0]);
+    }
+
+    fn refused() -> AutotuneError {
+        AutotuneError::LaunchFailed {
+            name: "spills".into(),
+            error: crate::server::LaunchError::CompilationError(
+                crate::compiler::CompilationError::RegisterSpill {
+                    kernel: "spills".into(),
+                    report: crate::compiler::SpillReport {
+                        spill_store_bytes: 4,
+                        scratch_bytes: 64,
+                    },
+                },
+            ),
+        }
+    }
+
+    #[test]
+    fn a_candidate_refused_for_spilling_wins_when_nothing_else_can() {
+        let rejected = failed(AutotuneError::Rejected {
+            name: "rejects".into(),
+            reason: "not this shape".into(),
+        });
+
+        assert_eq!(
+            unmeasured_winner(&"key", &[rejected, failed(refused())], &[0, 1]),
+            1
+        );
+    }
+
+    #[test]
+    fn the_first_refused_candidate_in_plan_order_wins() {
+        let results = [failed(refused()), failed(refused()), failed(refused())];
+
+        assert_eq!(unmeasured_winner(&"key", &results, &[2, 0, 1]), 2);
+    }
+
+    #[test]
+    fn an_executed_candidate_wins_over_a_refused_one() {
+        assert_eq!(
+            unmeasured_winner(&"key", &[failed(refused()), failed(unknown())], &[0, 1]),
+            1
+        );
+    }
+
+    #[test]
+    fn the_first_executed_candidate_in_plan_order_wins() {
+        assert_eq!(
+            unmeasured_winner(&"key", &[failed(unknown()), failed(unknown())], &[1, 0]),
+            1
+        );
     }
 
     /// A sample of `micros` timed by the system clock.

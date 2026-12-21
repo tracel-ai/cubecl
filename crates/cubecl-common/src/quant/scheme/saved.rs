@@ -13,9 +13,9 @@ pub(super) struct SavedScheme {
     pub value: QuantValue,
     pub store: QuantStore,
     #[serde(default)]
-    pub mode: Option<SavedMode>,
-    #[serde(default)]
     pub levels: Option<[Option<BlockScale>; QuantScheme::LEVEL_SLOTS]>,
+    #[serde(default)]
+    pub mode: Option<SavedMode>,
     #[serde(default)]
     pub finest: Option<BlockScale>,
     #[serde(default)]
@@ -159,6 +159,16 @@ mod tests {
             let json = serde_json::to_value(scheme).unwrap();
             assert_eq!(serde_json::from_value::<QuantScheme>(json).unwrap(), scheme);
         }
+    }
+
+    #[test]
+    fn compact_messagepack_round_trips() {
+        let scheme = QuantScheme::mxfp4_row_factored();
+        let bytes = rmp_serde::to_vec(&scheme).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<QuantScheme>(&bytes).unwrap(),
+            scheme
+        );
     }
 
     /// A scheme written with a lookup mode stored indices in an integer value as wide.

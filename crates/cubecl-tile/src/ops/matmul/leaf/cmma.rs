@@ -1,81 +1,102 @@
 //! The tensor-core leaf: `acc += lhs · rhs` via `cmma::execute`, with non-fragment operands
 //! loaded into transient `A`/`B` fragments.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
+use crate::tile::accumulator::base::plane_windows;
+use crate::tile::kind::base::TileKindExpand;
+use crate::tile::kind::memory::base::Guard;
+use crate::tile::kind::plane::base::PlaneTileExpand;
 use cubecl::{
     cmma::{self, Matrix, MatrixIdent, MatrixLayout},
     prelude::*,
 };
 
+use crate::layout::row_arrangement::stage_order::StageOrder;
+use crate::ops::matmul::instruction::Instruction;
 use crate::ops::matmul::leaf::Side;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::coords::Coords;
+use crate::space::dimension::Dimension;
+use crate::space::matrix::MatrixDimensions;
+use crate::tile::base::Tile;
+use crate::tile::kind::base::TileKind;
+use crate::tile::kind::memory::base::{AddressSpace, Memory};
+use crate::tile::kind::plane::base::PlaneTile;
+use crate::tile::kind::plane::cmma::CmmaData;
 
+/// [`CmmaData::mma`]: `this += lhs · rhs` through the tensor cores.
 #[cube]
-impl CmmaData {
-    /// Tensor-core contraction `self += lhs · rhs`, each factor times its scales.
-    pub(crate) fn mma<A: Numeric, EL: Numeric, ER: Numeric>(
-        &self,
-        lhs: &Tile,
-        rhs: &Tile,
-        #[comptime] out: &Space,
-    ) {
-        let (a_order, b_order) = (lhs.stage_order(), rhs.stage_order());
-        let a_read = comptime!(FragmentRead::new(Side::Lhs, &lhs.place.space, out, a_order));
-        let b_read = comptime!(FragmentRead::new(Side::Rhs, &rhs.place.space, out, b_order));
-        cmma::execute(
-            &lhs.cmma_fragment::<EL>(MatrixIdent::A, a_read),
-            &rhs.cmma_fragment::<ER>(MatrixIdent::B, b_read),
-            &self.fragment.downcast::<A>(),
-            &self.fragment.downcast::<A>(),
-        );
-    }
+pub fn mma<A: Numeric, EL: Numeric, ER: Numeric>(
+    this: &CmmaData,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] out: &Space,
+) {
+    let (a_order, b_order) = (lhs.stage_order(), rhs.stage_order());
+    let a_read = comptime!(FragmentRead::new(
+        Side::Lhs,
+        &lhs.placement().space,
+        out,
+        a_order
+    ));
+    let b_read = comptime!(FragmentRead::new(
+        Side::Rhs,
+        &rhs.placement().space,
+        out,
+        b_order
+    ));
+    cmma::execute(
+        &lhs.cmma_fragment::<EL>(MatrixIdent::A, a_read),
+        &rhs.cmma_fragment::<ER>(MatrixIdent::B, b_read),
+        &this.fragment::<A>(),
+        &this.fragment::<A>(),
+    );
 }
 
 #[cube]
-impl Tile {
-    /// This factor as the `ident` fragment of a tensor-core contraction: the one it holds, or its
-    /// window loaded as `read` says.
-    pub(crate) fn cmma_fragment<E: Numeric>(
-        &self,
-        #[comptime] ident: MatrixIdent,
-        #[comptime] read: FragmentRead,
-    ) -> Matrix<E> {
-        match &self.kind {
-            TileKind::PlaneTile(tile) => match tile {
-                PlaneTile::Cmma(fragment) => self.held_fragment::<E>(fragment),
-                PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
-                    panic!("Tile::cmma_fragment: a held operand should be a cmma fragment")
-                }
-            },
-            TileKind::Memory(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => self.loaded_fragment::<E>(ident, read),
-        }
+pub fn cmma_fragment<E: Numeric>(
+    this: &Tile,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] read: FragmentRead,
+) -> Matrix<E> {
+    match &this.kind() {
+        TileKind::PlaneTile(tile) => match tile {
+            PlaneTile::Cmma(fragment) => held_fragment::<E>(this, fragment),
+            PlaneTile::Mma(_) | PlaneTile::Registers(_) | PlaneTile::Wgmma(_) => {
+                panic!("Tile::cmma_fragment: a held operand should be a cmma fragment")
+            }
+        },
+        TileKind::Memory(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => loaded_fragment::<E>(this, ident, read),
     }
+}
 
-    /// The fragment this factor holds, which carries no scale.
-    fn held_fragment<E: Numeric>(&self, fragment: &CmmaData) -> Matrix<E> {
-        self.refuse_factor("PlaneTile::Mma");
-        fragment.fragment.downcast::<E>()
-    }
+/// The fragment this factor holds, which carries no scale.
+#[cube]
+fn held_fragment<E: Numeric>(this: &Tile, fragment: &CmmaData) -> Matrix<E> {
+    this.refuse_factor("PlaneTile::Mma");
+    fragment.fragment::<E>()
+}
 
-    /// A new `ident` fragment holding this factor's window, loaded as `read` says.
-    fn loaded_fragment<E: Numeric>(
-        &self,
-        #[comptime] ident: MatrixIdent,
-        #[comptime] read: FragmentRead,
-    ) -> Matrix<E> {
-        let mut fragment =
-            unsafe { Matrix::<E>::uninitialized(ident, read.m, read.n, read.k, read.layout) };
-        self.load(&mut fragment, read);
-        fragment
-    }
+/// A new `ident` fragment holding this factor's window, loaded as `read` says.
+#[cube]
+fn loaded_fragment<E: Numeric>(
+    this: &Tile,
+    #[comptime] ident: MatrixIdent,
+    #[comptime] read: FragmentRead,
+) -> Matrix<E> {
+    let mut fragment =
+        unsafe { Matrix::<E>::uninitialized(ident, read.m, read.n, read.k, read.layout) };
+    this.load(&mut fragment, read);
+    fragment
 }
 
 /// How one factor of a tensor-core contraction is read into its fragment.
 #[derive(Clone)]
-pub(crate) struct FragmentRead {
+pub struct FragmentRead {
     /// The fragment's edges.
     pub m: usize,
     pub n: usize,
@@ -92,18 +113,21 @@ pub(crate) struct FragmentRead {
 impl FragmentRead {
     /// How the `side` factor spanning `own`, laid down in `order`, is read for a contraction into
     /// `out`, from it alone.
-    pub(crate) fn new(side: Side, own: &Space, out: &Space, order: StageOrder) -> Self {
+    pub fn new(side: Side, own: &Space, out: &Space, order: StageOrder) -> Self {
         let acc_dimensions = accumulator_dimensions(side, out, own);
         let m = acc_dimensions.rows(out);
         let n = acc_dimensions.cols(out);
         // A split contraction is one `k` edge.
-        let k = own.contracted_extent(out);
+        let k = own.shape().contracted_extent(out.shape());
         // Whether the window's innermost dimension is one of the output's, its rows for the lhs and
         // its columns for the rhs, or the contracted one: a window is read as it is laid out.
         let (trailing_kept, _) = innermost_run(own, out, order);
-        let layout = match (side, trailing_kept) {
-            (Side::Lhs, false) | (Side::Rhs, true) => MatrixLayout::RowMajor,
-            (Side::Lhs, true) | (Side::Rhs, false) => MatrixLayout::ColMajor,
+        // Row-major for an lhs whose trailing dimension is contracted and an rhs whose trailing
+        // dimension is one of the output's.
+        let layout = if (side == Side::Lhs) != trailing_kept {
+            MatrixLayout::RowMajor
+        } else {
+            MatrixLayout::ColMajor
         };
         FragmentRead {
             m,
@@ -142,7 +166,7 @@ fn innermost_run_in_space_order(window: &Space, out: &Space) -> (bool, Option<Di
 /// not its Space's: the layout its lanes' runs of the contraction lie contiguous in, and the
 /// position of the dimension its rows step along. `None` for a window in its Space's order, which
 /// a fragment reads in the layout it was opened with.
-pub(crate) fn laid_fragment_read(
+pub fn laid_fragment_read(
     ident: MatrixIdent,
     space: &Space,
     order: StageOrder,
@@ -180,158 +204,175 @@ fn loads_through_landing(scaled: bool, as_stored: bool, shared: bool) -> bool {
 }
 
 #[cube]
-impl Tile {
-    /// This factor read into `frag`. A fragment loads a shared, plain window as it lies; a scaled
-    /// or packed factor, or a global one whose layout the load cannot check, goes through its
-    /// landing.
-    pub(crate) fn load<E: Numeric>(&self, frag: &mut Matrix<E>, #[comptime] read: FragmentRead) {
-        let scaled = self.quantized();
-        let packing = self.packing();
-        let shared = self.is_shared();
-        if comptime!(loads_through_landing(scaled, packing.as_stored(), shared)) {
-            self.load_landed::<E>(frag, read.clone());
-        } else {
-            self.load_in_place::<E>(frag, read.clone());
+pub fn load<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] read: FragmentRead) {
+    let scaled = this.quantized();
+    let packing = this.packing();
+    let shared = this.is_shared();
+    if comptime!(loads_through_landing(scaled, packing.as_stored(), shared)) {
+        load_landed::<E>(this, frag, read.clone());
+    } else {
+        load_in_place::<E>(this, frag, read.clone());
+    }
+}
+
+/// This factor read into `frag` through its plane's landing.
+#[cube]
+fn load_landed<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] read: FragmentRead) {
+    let landing = this.landed::<E>(read.side, &read.out);
+    landing.load_into(frag, &read.out);
+    // The landing is this region's until every unit's load has read it.
+    sync_plane();
+}
+
+/// This factor's shared, plain window read into `frag` as it lies.
+#[cube]
+fn load_in_place<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] read: FragmentRead) {
+    // A row is every dimension past the last one on the other side of the output, which a
+    // window of several dimensions a side holds as one run: its stride is that dimension's.
+    let row = comptime!({
+        let space = &this.placement().space;
+        let (_, other_side) = innermost_run(space, &read.out, read.order);
+        other_side.map_or(space.rank() - 2, |dimension| space.position(dimension))
+    });
+    match &this.kind() {
+        TileKind::Memory(m) => cmma::load(frag, m.window_slice::<E>(), m.row_stride_at(row)),
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => {
+            panic!("mma: an operand should reach a fragment from a memory window")
         }
     }
+}
 
-    /// This factor read into `frag` through its plane's landing.
-    fn load_landed<E: Numeric>(&self, frag: &mut Matrix<E>, #[comptime] read: FragmentRead) {
-        let landing = self.landed::<E>(read.side, &read.out);
-        landing.load_into(frag, &read.out);
-        // The landing is this region's until every unit's load has read it.
-        sync_plane();
-    }
+/// Whether `this` lands through the plane's shared-memory landing buffer for `instruction`.
+#[cube]
+pub(crate) fn needs_landing(
+    this: &Tile,
+    #[comptime] instruction: Instruction,
+) -> comptime_type!(bool) {
+    let scaled = this.quantized();
+    let packing = this.packing();
+    comptime!(instruction == Instruction::Cmma && (scaled || !packing.as_stored()))
+}
 
-    /// This factor's shared, plain window read into `frag` as it lies.
-    fn load_in_place<E: Numeric>(&self, frag: &mut Matrix<E>, #[comptime] read: FragmentRead) {
-        // A row is every dimension past the last one on the other side of the output, which a
-        // window of several dimensions a side holds as one run: its stride is that dimension's.
-        let row = comptime!({
-            let space = &self.place.space;
-            let (_, other_side) = innermost_run(space, &read.out, read.order);
-            other_side.map_or(space.rank() - 2, |dimension| space.position(dimension))
-        });
-        match &self.kind {
-            TileKind::Memory(m) => cmma::load(frag, m.window_slice::<E>(), m.row_stride_at(row)),
-            TileKind::PlaneTile(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => {
-                panic!("mma: an operand should reach a fragment from a memory window")
-            }
-        }
-    }
-
-    /// This factor as `instruction` reads it over its whole window: in its plane's landing where
-    /// the tensor cores read it through one, scaled or packed, and as it is otherwise.
-    pub(crate) fn landed_for<S: Numeric>(
-        &self,
-        #[comptime] side: Side,
-        #[comptime] out: &Space,
-        #[comptime] instruction: Instruction,
-    ) -> Tile {
-        let scaled = self.quantized();
-        let packing = self.packing();
-        if comptime!(instruction == Instruction::Cmma && (scaled || !packing.as_stored())) {
-            self.landed::<S>(side, out)
-        } else {
-            self.clone()
-        }
-    }
-
-    /// This factor in its plane's landing: a dense shared-memory stage holding `values ⊗ scales`
-    /// that fragments load from.
-    pub(crate) fn landed<S: Numeric>(
-        &self,
-        #[comptime] side: Side,
-        #[comptime] out: &Space,
-    ) -> Tile {
-        let space = comptime!(self.place.space.clone());
-        let units = self.units();
-        let planes = comptime!(plane_windows(&space, &self.place.levels));
-        let (stage, mut window) = Memory::landing::<S>(&space, units, planes);
-        let landing = Tile::new::<S>(stage.kind, comptime!(self.place.clone()));
-
-        // A load is read whole, a tile of several dimensions included, and landed a run of its
-        // finest dimension at a time, each run under the scale at its own coordinates.
-        let load = self.vector_tile();
-        let (sw, (finest, run)) = comptime!((load.values(), load.extents()[0]));
-        let size!(SW) = sw;
-        let size!(RUN) = run;
-        let view = self.nd_packed::<S, SW>(comptime!(Guard::Checked));
-        let acc_dimensions = comptime!(accumulator_dimensions(side, out, &space));
-        let scales = self.reader(
-            comptime!(MatrixDimensions::trailing(&space)),
-            0usize,
-            side,
-            out.clone(),
-            acc_dimensions,
-        );
-        let lines = load.count(&space);
-        let rank = space.rank();
-        let strides = comptime!(dense_strides(&space));
-        let run_stride = comptime!(strides[space.position(finest)]);
-        // Every unit joins every turn, so a scale read by shuffle has the whole plane; units past
-        // the lines reread the last one and write nothing.
-        #[allow(clippy::manual_div_ceil)]
-        let turns = (lines + PLANE_DIM - 1) / PLANE_DIM;
-        for turn in 0..turns {
-            let mine = turn * PLANE_DIM + UNIT_POS_PLANE;
-            let start = load.start(min(mine, lines - 1), &space);
-            let held = view.read(load.index(&start, &space));
-            #[unroll]
-            for r in 0..(sw / run) {
-                let offset = r * run;
-                let mut at = Coords::<u32>::new();
-                #[unroll]
-                for p in 0..rank {
-                    at.push(
-                        start.at(p)
-                            + comptime!(load.offset_along(offset, space.dimension_at(p)) as u32),
-                    );
-                }
-                let mut values = Vector::<S, RUN>::empty();
-                #[unroll]
-                for v in 0..run {
-                    values.insert(v, held.extract(offset + v));
-                }
-                let landed = scales.apply_at::<S, RUN>(values, &at);
-                if mine < lines {
-                    let base = offset_of(&at, strides.clone());
-                    #[unroll]
-                    for v in 0..run {
-                        window[base + v * run_stride] = landed.extract(v);
-                    }
-                }
-            }
-        }
-        sync_plane();
-        landing
+#[cube]
+pub fn landed_for<S: Numeric>(
+    this: &Tile,
+    #[comptime] side: Side,
+    #[comptime] out: &Space,
+    #[comptime] instruction: Instruction,
+) -> Tile {
+    let lands = needs_landing(this, instruction);
+    if comptime!(lands) {
+        this.landed::<S>(side, out)
+    } else {
+        this.clone()
     }
 }
 
 #[cube]
-impl Tile {
-    /// This landing loaded into `frag`, dense over the window's dimensions.
-    pub(crate) fn load_into<E: Numeric>(&self, frag: &mut Matrix<E>, #[comptime] out: &Space) {
-        let cols = comptime!(landed_cols(&self.place.space, out) as u32);
-        match &self.kind {
-            TileKind::Memory(m) => {
-                comptime!(assert!(
-                    m.address == AddressSpace::Shared,
-                    "mma: a fragment loads from a shared window"
-                ));
-                cmma::load(frag, m.window_slice::<E>(), cols)
+pub fn landed<S: Numeric>(this: &Tile, #[comptime] side: Side, #[comptime] out: &Space) -> Tile {
+    let space = comptime!(this.placement().space.clone());
+    let units = this.units();
+    let planes = comptime!(plane_windows(&space, &this.placement().levels));
+    let (stage, mut window) = Memory::landing::<S>(&space, units, planes);
+    let landing = Tile::new::<S>(stage.kind().clone(), comptime!(this.placement().clone()));
+
+    // A load is read whole, a tile of several dimensions included, and landed a run of its
+    // finest dimension at a time, each run under the scale at its own coordinates.
+    let load = this.vector_tile();
+    let (sw, (finest, run)) = comptime!((load.values(), load.extents()[0]));
+    let size!(SW) = sw;
+    let size!(RUN) = run;
+    let view = this.nd_packed::<S, SW>(comptime!(Guard::Checked));
+    let acc_dimensions = comptime!(accumulator_dimensions(side, out, &space));
+    let scales = this.reader(
+        comptime!(MatrixDimensions::trailing(&space)),
+        0usize,
+        side,
+        out.clone(),
+        acc_dimensions,
+    );
+    let lines = comptime!(load.as_stated().load_count(&space) as u32).runtime();
+    let rank = space.rank();
+    let strides = comptime!(dense_strides(&space));
+    let run_stride = comptime!(strides[space.position(finest)]);
+    // Every unit joins every turn, so a scale read by shuffle has the whole plane; units past
+    // the lines reread the last one and write nothing.
+    #[allow(clippy::manual_div_ceil)]
+    let turns = (lines + PLANE_DIM - 1) / PLANE_DIM;
+    for turn in 0..turns {
+        let mine = turn * PLANE_DIM + UNIT_POS_PLANE;
+        let start = load.start(min(mine, lines - 1), &space);
+        let held = view.read(load.index(&start, &space));
+        #[unroll]
+        for r in 0..(sw / run) {
+            let offset = r * run;
+            let mut at = Coords::<u32>::new();
+            #[unroll]
+            for p in 0..rank {
+                at.push(
+                    start.at(p)
+                        + comptime!(
+                            load.as_stated().offset_along(offset, space.dimension_at(p)) as u32
+                        ),
+                );
             }
-            TileKind::PlaneTile(_)
-            | TileKind::PlanePartition(_)
-            | TileKind::TmaGmem(_)
-            | TileKind::Procedural(_)
-            | TileKind::Lines(_) => panic!("mma: a fragment loads from a shared window"),
+            let mut values = Vector::<S, RUN>::empty();
+            #[unroll]
+            for v in 0..run {
+                values.insert(v, held.extract(offset + v));
+            }
+            let landed = scales.apply_at::<S, RUN>(values, &at);
+            if mine < lines {
+                write_run::<S, RUN>(&mut window, landed, &at, strides.clone(), run, run_stride);
+            }
         }
     }
+    sync_plane();
+    landing
+}
+
+/// The `run` values of `landed` written to `window` from the cell at `at`, `run_stride` apart.
+#[cube]
+fn write_run<S: Numeric, R: Size>(
+    window: &mut Shared<[S]>,
+    landed: Vector<S, R>,
+    at: &Coords<u32>,
+    #[comptime] strides: Vec<usize>,
+    #[comptime] run: usize,
+    #[comptime] run_stride: usize,
+) {
+    let base = offset_of(at, strides);
+    #[unroll]
+    for v in 0..run {
+        window[base + v * run_stride] = landed.extract(v);
+    }
+}
+
+#[cube]
+pub fn load_into<E: Numeric>(this: &Tile, frag: &mut Matrix<E>, #[comptime] out: &Space) {
+    let cols = comptime!(landed_cols(&this.placement().space, out) as u32);
+    match &this.kind() {
+        TileKind::Memory(m) => load_from_shared::<E>(m, frag, cols),
+        TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => panic!("mma: a fragment loads from a shared window"),
+    }
+}
+
+/// `frag` loaded from the shared window `m`, `cols` wide.
+#[cube]
+fn load_from_shared<E: Numeric>(m: &Memory, frag: &mut Matrix<E>, #[comptime] cols: u32) {
+    comptime!(assert!(
+        m.address() == AddressSpace::Shared,
+        "mma: a fragment loads from a shared window"
+    ));
+    cmma::load(frag, m.window_slice::<E>(), cols)
 }
 
 /// The column count of a landed window's matrix: the trailing dimensions on the innermost

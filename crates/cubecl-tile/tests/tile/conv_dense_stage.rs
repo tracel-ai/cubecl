@@ -4,6 +4,7 @@
 use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{prelude::*, zspace::shape};
 use cubecl_tile::layout::{PhysicalAxisMap, Scale};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::stage::RowChunks;
 use cubecl_tile::*;
 use cubecl_tile::{kind::Boundary, launch::BoundaryPolicy};
@@ -16,7 +17,7 @@ const CO: Dimension = Dimension(1);
 const RH: Dimension = Dimension(2);
 const CI: Dimension = Dimension(3);
 
-// A folded 2-D convolution's output positions, its output columns (`OH` its rows), and its
+// A flattened 2-D convolution's output positions, its output columns (`OH` its rows), and its
 // second tap.
 const P: Dimension = Dimension(4);
 const OW: Dimension = Dimension(5);
@@ -44,8 +45,15 @@ fn conv_dense_stage_kernel<E: Numeric>(
         let (input, weight, out) = (input.at(&cube), weight.at(&cube), out.at(&cube));
         let acc = out.accumulator::<E>(&input, &weight, Semiring::SumProd);
         let walk = cube.over(&steps);
-        let mut stages = Stages::smem(&walk, &input, &weight, storage.clone(), 1usize, None);
-        stages.pipelined(walk, |slot, region| {
+        let mut stages = Stages::smem(
+            &walk,
+            &input,
+            &weight,
+            storage.clone(),
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(walk, |slot, region| {
             let mut acc_r = acc.at(region);
             slot.consume(|i, w| {
                 // A stage taller than one block holds a block per plane, each contracting its own.
@@ -151,7 +159,7 @@ impl Case {
             Form::Static,
         );
         let storage = StageStorage::Tiled {
-            block: launcher.partitioning().leaf().extents(),
+            block: launcher.partitioning().leaf().extents().collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         };
@@ -313,11 +321,11 @@ fn conv_dense_stage_cmma_fragment_grid_taps_4() {
     Case { taps: 4, ..GRID }.check(Unit::Cmma);
 }
 
-/// A 2-D convolution whose output positions are one dimension, `P = oh * ow` (`Projection::folded`
+/// A 2-D convolution whose output positions are one dimension, `P = oh * ow` (`Projection::flattened`
 /// on the input and the output), the input's rows and columns each read off one digit of it,
 /// zero outside the input:
 /// `in[(p / ow) * sh + rh * dh - ph, (p % ow) * sw + rw * dw - pw]`.
-struct Folded {
+struct Flattened {
     out: [usize; 2],
     stride: [usize; 2],
     dilation: [usize; 2],
@@ -326,7 +334,7 @@ struct Folded {
     planes: usize,
 }
 
-impl Folded {
+impl Flattened {
     const TAPS: usize = 3;
 
     fn input(&self) -> [usize; 2] {
@@ -375,7 +383,7 @@ impl Folded {
             Form::Static,
         );
         let storage = StageStorage::Tiled {
-            block: launcher.partitioning().leaf().extents(),
+            block: launcher.partitioning().leaf().extents().collect(),
             chunks: RowChunks::InOrder,
             order: StageOrder::AsSource,
         };
@@ -400,7 +408,7 @@ impl Folded {
             .uniform(4242, 10., 100.)
             .generate_without_host_data();
 
-        let fold = [(OH, oh), (OW, ow)];
+        let merged = [(OH, oh), (OW, ow)];
         let rows = PhysicalAxisMap::affine(&[(OH, self.stride[0]), (RH, self.dilation[0])])
             .shifted(-(self.padding[0] as isize));
         let columns = PhysicalAxisMap::affine(&[(OW, self.stride[1]), (RW, self.dilation[1])])
@@ -410,10 +418,10 @@ impl Folded {
                 &[OH, OW, RH, RW, CI],
                 &[rows, columns, PhysicalAxisMap::of(CI)],
             )
-            .folded(P, &fold),
+            .flattened(P, &merged),
         )
         .boundary(BoundaryPolicy::Every(Boundary::Zero));
-        let out_spec = TileSpec::new(Projection::direct(&[OH, OW, CO]).folded(P, &fold))
+        let out_spec = TileSpec::new(Projection::direct(&[OH, OW, CO]).flattened(P, &merged))
             .boundary(BoundaryPolicy::Every(Boundary::Zero));
 
         conv_dense_stage_kernel::launch(
@@ -467,7 +475,7 @@ impl Folded {
 }
 
 /// An 8 by 8 map padded to its own size: whole row tiles, each spanning several image rows.
-const FOLDED_SAME: Folded = Folded {
+const FLATTENED_SAME: Flattened = Flattened {
     out: [8, 8],
     stride: [1, 1],
     dilation: [1, 1],
@@ -476,14 +484,14 @@ const FOLDED_SAME: Folded = Folded {
 };
 
 #[test]
-fn conv_dense_stage_cmma_folded() {
-    FOLDED_SAME.check(Unit::Cmma);
+fn conv_dense_stage_cmma_flattened() {
+    FLATTENED_SAME.check(Unit::Cmma);
 }
 
 /// Every pair unequal, so the rows and columns cannot be confused; a 5 by 9 map overhangs too.
 #[test]
-fn conv_dense_stage_cmma_folded_asymmetric() {
-    Folded {
+fn conv_dense_stage_cmma_flattened_asymmetric() {
+    Flattened {
         out: [5, 9],
         stride: [1, 2],
         dilation: [2, 1],
@@ -495,10 +503,10 @@ fn conv_dense_stage_cmma_folded_asymmetric() {
 
 /// The plane level cuts `P` again under the cube's cut, so the window's start along it adds up.
 #[test]
-fn conv_dense_stage_cmma_folded_planes() {
-    Folded {
+fn conv_dense_stage_cmma_flattened_planes() {
+    Flattened {
         planes: 2,
-        ..FOLDED_SAME
+        ..FLATTENED_SAME
     }
     .check(Unit::Cmma);
 }

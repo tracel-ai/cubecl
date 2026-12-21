@@ -1,21 +1,31 @@
 //! An operand's dimensions mapped onto its buffer's physical axes.
 
-use crate::Addressed;
+use crate::layout::projection::axes_builder::AxesBuilder;
+use crate::layout::projection::axis_map::Addressed;
+use crate::space::base::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
-use crate::layout::storage::pieces_named;
-use crate::{
-    AnchorSlots, AxesBuilder, Composition, Decline, Digit, Dimension, Divisor, Geometry, LineRead,
-    Offset, PhysicalAxisMap, Quotient, Radix, Space, TermStep, WalkUnits,
+#[cfg(test)]
+use crate::layout::projection::axis_map::Digit;
+use crate::layout::projection::axis_map::{
+    Composition, Divisor, Offset, PhysicalAxisMap, Quotient, Radix, TermStep,
 };
+use crate::layout::projection::in_kernel::{AnchorSlots, LineRead};
+use crate::layout::projection::walk_units::WalkUnits;
+use crate::layout::projection::without::axes_without;
+use crate::layout::storage::pieces_named;
+use crate::operand::decline::Decline;
+use crate::{Dimension, Geometry};
 
 /// An operand's dimensions mapped onto its buffer's physical axes.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Projection {
-    /// One entry per physical axis, in buffer order.
-    physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]>,
-    /// The dimensions, in tile order; the last is the vectorized dimension.
-    dimensions: SmallVec<[Dimension; Space::MAX_RANK]>,
+    /// One entry per physical axis, in buffer order: a Position Usage by axis, and an Arrival
+    /// Usage for that order.
+    physical: SmallVec<[PhysicalAxisMap; MAX_RANK]>,
+    /// The dimensions, in tile order, the last the vectorized one: an Arrival Usage for that
+    /// order, and a Keyed Usage, searched for a dimension's position.
+    dimensions: SmallVec<[Dimension; MAX_RANK]>,
 }
 
 impl Projection {
@@ -23,11 +33,6 @@ impl Projection {
     /// is its next finer piece.
     pub fn direct(dimensions: &[Dimension]) -> Self {
         Projection::tiled(dimensions, &pieces_named(dimensions))
-    }
-
-    /// [`direct`](Projection::direct) over a space's own dimensions.
-    pub(crate) fn direct_over(space: &crate::Space) -> Self {
-        Projection::direct(&space.dimensions().collect::<Vec<_>>())
     }
 
     /// [`direct`](Projection::direct) storage-tiled: `pieces` state each buffer axis as the
@@ -44,248 +49,92 @@ impl Projection {
         Projection::of_maps(dimensions, physical)
     }
 
-    /// The same operand with each dimension's storage fragments merged back into one coordinate.
-    pub(crate) fn untiled(&self) -> Projection {
-        let carried = self.carried_groups();
-        let physical: Vec<PhysicalAxisMap> = carried
-            .iter()
-            .map(|&pa| self.physical[pa].clone().whole())
-            .collect();
-        Projection::new(&self.dimensions, &physical)
-    }
-
-    /// How many coordinates address this operand: its physical axes with tiled fragments merged.
-    pub fn coordinate_rank(&self) -> usize {
-        self.carried_groups().len()
-    }
-
-    /// The same buffer addressed by physical position: physical axis `p` relabeled `Dimension(p)`.
-    pub(crate) fn positional(&self) -> Projection {
-        let carried = self.carried_groups();
-        let dimensions: Vec<Dimension> = (0..carried.len()).map(|p| Dimension(p as u8)).collect();
-        let physical: Vec<PhysicalAxisMap> = self
-            .physical
-            .iter()
-            .enumerate()
-            .map(|(pa, map)| {
-                let at = match map.addressed() {
-                    Addressed::Broadcast | Addressed::ByDigit => {
-                        carried.iter().position(|&q| q == pa)
-                    }
-                    addressed => carried
-                        .iter()
-                        .position(|&q| self.physical[q].addressed() == addressed),
-                }
-                .expect("collected above");
-                PhysicalAxisMap::piece_of(dimensions[at], map.piece())
-            })
-            .collect();
-        Projection::new(&dimensions, &physical)
-    }
-
-    /// The first physical axis of each coordinate group, in buffer order.
-    fn carried_groups(&self) -> Vec<usize> {
+    /// Merges the dimensions in `merged`, outermost first, each with its extent, into one dimension
+    /// `into`: `flattened(P, &[(OH, oh), (OW, ow)])` gives `P = oh_index * ow + ow_index`. On an
+    /// operand whose axes are each one dimension, each flattened axis becomes a stored piece of
+    /// `into`, sized by the buffer. On a gathered operand each term on a flattened dimension reads
+    /// that dimension's digit of `into`. Call it with the same `merged` on every operand that has
+    /// the flattened dimensions.
+    ///
+    /// # Assumptions
+    ///
+    /// - `merged` names two or more of this operand's dimensions, adjacent, each once, outermost
+    ///   first, and `into` names none of them.
+    /// - The operand is not storage-tiled, and its buffer's shape matches `merged`.
+    ///
+    /// # Panics
+    ///
+    /// Where `merged` or `into` breaks the first Assumption, or the operand is storage-tiled.
+    /// Nothing checks the buffer's shape, which the projection never sees.
+    pub fn flattened(&self, into: Dimension, merged: &[(Dimension, usize)]) -> Projection {
         assert!(
-            self.is_invertible() || !self.is_tiled(),
-            "Projection: an affine map cannot also be storage-tiled; its physical axes do not \
-             group into coordinates"
-        );
-        let mut carried: Vec<usize> = Vec::new();
-        for (pa, map) in self.physical.iter().enumerate() {
-            match map.addressed() {
-                // Still a buffer axis, or a digit's, so it is its own group.
-                Addressed::Broadcast | Addressed::ByDigit => carried.push(pa),
-                addressed => {
-                    if !carried
-                        .iter()
-                        .any(|&q| self.physical[q].addressed() == addressed)
-                    {
-                        carried.push(pa);
-                    }
-                }
-            }
-        }
-        carried
-    }
-
-    /// Whether some dimension is split across several physical fragments.
-    pub(crate) fn is_tiled(&self) -> bool {
-        self.dimensions
-            .iter()
-            .any(|&dimension| self.fragments(dimension) > 1)
-    }
-
-    /// How many physical axes `dimension` is split across. A broadcast dimension is spread over
-    /// none, and one read as digits is read, not stored, across its axes: neither is a tiling of
-    /// it, so each is one fragment, the same answer an untiled dimension gives.
-    fn fragments(&self, dimension: Dimension) -> usize {
-        match self.addresses(dimension) && !self.reads_digits_of(dimension) {
-            false => 1,
-            true => self.carriers(dimension).len(),
-        }
-    }
-
-    /// Whether some physical axis reads a digit of `dimension` ([`folded`](Projection::folded)).
-    fn reads_digits_of(&self, dimension: Dimension) -> bool {
-        self.digit_dimensions().contains(&dimension)
-    }
-
-    /// The dimensions some physical axis reads a digit of, in axis order, each once: the order of
-    /// a `RuntimeMap`'s digit starts.
-    pub(crate) fn digit_dimensions(&self) -> SmallVec<[Dimension; Space::MAX_RANK]> {
-        let mut dimensions = SmallVec::new();
-        for dimension in self.physical.iter().filter_map(|m| m.digit_dimension()) {
-            if !dimensions.contains(&dimension) {
-                dimensions.push(dimension);
-            }
-        }
-        dimensions
-    }
-
-    /// Where `dimension`'s start sits in a `RuntimeMap`'s digit starts.
-    pub(crate) fn digit_start_index(&self, dimension: Dimension) -> usize {
-        self.digit_dimensions()
-            .iter()
-            .position(|&d| d == dimension)
-            .expect("Projection::digit_start_index: no axis reads a digit of this dimension")
-    }
-
-    /// Merges the dimensions in `fold`, outermost first, each with its extent, into one dimension
-    /// `into`: `folded(P, &[(OH, oh), (OW, ow)])` gives `P = oh_index * ow + ow_index`. On an
-    /// operand whose axes are each one dimension, each folded axis becomes a stored piece of
-    /// `into`, sized by the buffer, whose shape must match `fold`. On a gathered operand each term
-    /// on a folded dimension reads that
-    /// dimension's digit of `into`. Call it with the same `fold` on every operand that has the
-    /// folded dimensions.
-    pub fn folded(&self, into: Dimension, fold: &[(Dimension, usize)]) -> Projection {
-        assert!(
-            fold.iter().all(|&(d, _)| self.dimensions.contains(&d)),
-            "Projection::folded: {fold:?} names a dimension this operand does not have, {:?}",
+            merged.iter().all(|&(d, _)| self.dimensions.contains(&d)),
+            "Projection::flattened: {merged:?} names a dimension this operand does not have, {:?}",
             self.dimensions
         );
-        let positions: Vec<usize> = fold.iter().map(|&(d, _)| self.position(d)).collect();
+        let positions: Vec<usize> = merged.iter().map(|&(d, _)| self.position(d)).collect();
         assert!(
-            fold.len() > 1 && positions.windows(2).all(|pair| pair[1] == pair[0] + 1),
-            "Projection::folded: fold two or more adjacent dimensions of this operand, each once, \
-             outermost first; got {fold:?} of {:?}",
+            merged.len() > 1 && positions.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "Projection::flattened: flatten two or more adjacent dimensions of this operand, each once, \
+             outermost first; got {merged:?} of {:?}",
             self.dimensions
         );
         assert!(
             !self.dimensions.contains(&into),
-            "Projection::folded: {into:?} is already one of this operand's dimensions"
+            "Projection::flattened: {into:?} is already one of this operand's dimensions"
         );
         assert!(
             self.is_invertible() || !self.is_tiled(),
-            "Projection::folded: a storage-tiled operand is not folded; its pieces would read as \
+            "Projection::flattened: a storage-tiled operand is not flattened; its pieces would read as \
              separate digits"
         );
-        let is_folded = |d: Dimension| fold.iter().any(|&(f, _)| f == d);
+        // The flattened dimensions are the adjacent ones from `first`: `into` stands in their place.
         let first = positions[0];
-        let dimensions: Vec<Dimension> = self
-            .dimensions
+        let dimensions: Vec<Dimension> = self.dimensions[..first]
             .iter()
-            .enumerate()
-            .filter_map(|(at, &d)| match (at == first, is_folded(d)) {
-                (true, _) => Some(into),
-                (false, true) => None,
-                (false, false) => Some(d),
-            })
+            .copied()
+            .chain([into])
+            .chain(self.dimensions[first + merged.len()..].iter().copied())
             .collect();
-        let physical: Vec<PhysicalAxisMap> = match self.is_invertible() {
-            true => self
-                .physical
-                .iter()
-                .map(|map| match map.identity_dimension() {
-                    Some(d) if is_folded(d) => PhysicalAxisMap::piece_of(
-                        into,
-                        fold.iter().position(|&(f, _)| f == d).unwrap(),
-                    ),
-                    _ => map.clone(),
-                })
-                .collect(),
-            false => self
-                .physical
-                .iter()
-                .map(|map| map.clone().folded(into, fold))
-                .collect(),
+        let physical: Vec<PhysicalAxisMap> = if self.is_invertible() {
+            self.flattened_pieces(into, merged)
+        } else {
+            self.flattened_terms(into, merged)
         };
         Projection::new(&dimensions, &physical)
     }
 
-    /// How physical axis `pa` carries `dimension`: the positions of its finer carriers, whose
-    /// extents a coordinate is divided by first, and the one whose extent bounds `pa`'s coordinate
-    /// (`None` for the outermost, which keeps the whole quotient).
-    pub(crate) fn carried_by(
-        &self,
-        pa: usize,
-        dimension: Dimension,
-    ) -> (SmallVec<[usize; Space::MAX_RANK]>, Option<usize>) {
-        assert!(
-            !self.reads_digits_of(dimension),
-            "Projection::carried_by: {dimension:?} is read as digits, not stored as pieces, so its \
-             axes do not divide a coordinate by the buffer's extents"
-        );
-        let carriers = self.carriers(dimension);
-        let at = carriers.iter().position(|&q| q == pa).unwrap_or_else(|| {
-            panic!(
-                "Projection::carried_by: physical axis {pa} does not carry {dimension:?} (carried \
-                 by {carriers:?})"
-            )
-        });
-        let finer = SmallVec::from_slice(&carriers[at + 1..]);
-        (finer, (at > 0).then_some(pa))
-    }
-
-    /// The physical axes storing finer pieces of the coordinate physical axis `pa` stores a piece
-    /// of, whose extents its place value is the product of; none for a coordinate stored whole.
-    pub(crate) fn finer_pieces_of_axis(&self, pa: usize) -> impl Iterator<Item = usize> {
-        let dimension = self.physical[pa].terms()[0].dimension;
-        let (finer, _) = self.carried_by(pa, dimension);
-        finer.into_iter()
-    }
-
-    /// Whether this operand addresses `dimension`; a spanned but unaddressed dimension is a
-    /// broadcast.
-    pub(crate) fn addresses(&self, dimension: Dimension) -> bool {
-        self.physical.iter().any(|m| m.addresses(dimension))
-    }
-
-    /// The physical axes carrying `dimension`, its pieces coarsest first. Panics if there are none.
-    pub(crate) fn carriers(&self, dimension: Dimension) -> SmallVec<[usize; Space::MAX_RANK]> {
-        let mut carriers: SmallVec<[usize; Space::MAX_RANK]> = (0..self.physical.len())
-            .filter(|&q| {
-                self.physical[q]
-                    .terms()
-                    .iter()
-                    .any(|t| t.dimension == dimension)
-            })
-            .collect();
-        assert!(
-            !carriers.is_empty(),
-            "Projection::carriers: {dimension:?} addresses no physical axis of this operand"
-        );
-        carriers.sort_by_key(|&pa| self.physical[pa].piece());
-        carriers
-    }
-
     /// This operand's scales' projection, one scale per `block`.
-    /// `block` must partition its axis ([`disjoint`](PhysicalAxisMap::disjoint)); panics otherwise.
+    ///
+    /// # Assumptions
+    ///
+    /// `block` addresses an axis of the operand, which it partitions
+    /// ([`disjoint`](PhysicalAxisMap::disjoint)) with a dimension inside it.
+    ///
+    /// # Panics
+    ///
+    /// Where `block` breaks that Assumption.
     pub fn scales_per(&self, block: Dimension) -> Projection {
         let pa = self
             .physical
             .iter()
-            .position(|map| map.terms().iter().any(|term| term.dimension == block))
+            .position(|map| {
+                map.as_stated()
+                    .terms
+                    .iter()
+                    .any(|term| term.dimension == block)
+            })
             .unwrap_or_else(|| {
                 panic!("Projection::scales_per: {block:?} addresses no axis of this operand")
             });
         let map = &self.physical[pa];
-        let terms = map.terms();
+        let terms = map.as_stated().terms;
         let at = terms
             .iter()
             .position(|term| term.dimension == block)
-            .unwrap();
+            .expect("the axis found above should hold a term of the block");
         assert!(
-            map.composition() == Composition::Disjoint && at + 1 < terms.len(),
+            map.as_stated().composition == Composition::Disjoint && at + 1 < terms.len(),
             "Projection::scales_per: {block:?} must partition its axis with a dimension inside it \
              (PhysicalAxisMap::disjoint(&[({block:?}, block), (inside, 1)]))"
         );
@@ -313,92 +162,36 @@ impl Projection {
 
     /// `dimensions` in the tile's logical order, `physical` one per physical axis in buffer order.
     ///
+    /// # Assumptions
+    ///
+    /// The axes a dimension is stored as state each of its pieces once.
+    ///
     /// # Panics
     ///
-    /// Where the axes a dimension is stored as ([`PhysicalAxisMap::piece_of`]) do not state each
-    /// of its pieces once.
+    /// Where `physical` breaks that Assumption.
     pub fn new(dimensions: &[Dimension], physical: &[PhysicalAxisMap]) -> Self {
         Projection::of_maps(dimensions, physical.iter().cloned().collect())
     }
 
-    /// [`new`](Projection::new) over maps the caller built for it, taken as they are.
-    pub(crate) fn of_maps(
-        dimensions: &[Dimension],
-        physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]>,
-    ) -> Self {
-        let projection = Projection {
-            physical,
-            dimensions: SmallVec::from_slice(dimensions),
-        };
-        projection.assert_pieces_stated_once();
-        projection
-    }
-
-    fn assert_pieces_stated_once(&self) {
-        for &dimension in &self.dimensions {
-            let mut pieces: SmallVec<[usize; Space::MAX_RANK]> = self
-                .physical
-                .iter()
-                .filter(|map| map.is_identity(dimension))
-                .map(PhysicalAxisMap::piece)
-                .collect();
-            pieces.sort();
-            assert!(
-                pieces.iter().copied().eq(0..pieces.len()),
-                "Projection: the axes {dimension:?} is stored as state its pieces {pieces:?}, not \
-                 each of {} once",
-                pieces.len()
-            );
-        }
-    }
-
-    /// Whether this is the [`direct`](Projection::direct) mapping.
-    pub(crate) fn is_direct(&self) -> bool {
-        self.physical.len() == self.dimensions.len()
-            && self
-                .physical
-                .iter()
-                .zip(self.dimensions.iter())
-                .all(|(map, &dimension)| map.is_identity(dimension))
-    }
-
-    /// The dimensions carried by the trailing physical axes, up to the innermost broadcast.
-    pub(crate) fn dense_labels(&self) -> Vec<Dimension> {
-        let mut labels: Vec<Dimension> = self
-            .physical
-            .iter()
-            .rev()
-            .map_while(|map| match map.addressed() {
-                Addressed::By(dimension) => Some(dimension),
-                Addressed::ByDigit | Addressed::Broadcast => None,
-            })
-            .collect();
-        labels.reverse();
-        labels
-    }
-
+    /// How many physical axes the buffer has.
     pub fn physical_rank(&self) -> usize {
         self.physical.len()
     }
 
-    pub(crate) fn logical_rank(&self) -> usize {
-        self.dimensions.len()
-    }
-
-    pub(crate) fn dimensions(&self) -> &[Dimension] {
-        &self.dimensions
-    }
-
     /// `dimension`'s index in the logical order, which is the order a coordinate comes in.
+    ///
+    /// # Assumptions
+    ///
+    /// The operand spans `dimension`.
+    ///
+    /// # Panics
+    ///
+    /// Where it does not.
     pub fn position(&self, dimension: Dimension) -> usize {
         self.dimensions
             .iter()
             .position(|&a| a == dimension)
-            .expect("Projection::position: dimension not spanned by this operand")
-    }
-
-    pub(crate) fn physical_axis(&self, pa: usize) -> &PhysicalAxisMap {
-        &self.physical[pa]
+            .expect("Projection::position: the operand should span the dimension")
     }
 
     /// `dimension`'s coefficient along physical axis `pa`, `0` when it does not address it.
@@ -411,14 +204,359 @@ impl Projection {
         self.physical[pa].offset()
     }
 
-    /// Physical axis `pa`'s divisor, [`Static(1)`](Divisor::Static) for integer mappings.
-    pub(crate) fn divisor(&self, pa: usize) -> Divisor {
-        self.physical[pa].divisor()
+    /// Start writing a projection one buffer axis at a time, in buffer order ([`AxesBuilder`]).
+    pub fn axes() -> AxesBuilder {
+        AxesBuilder::new()
+    }
+}
+
+// Queries against a buffer's runtime `Geometry`.
+impl Projection {
+    /// Whether the buffer's axes can be addressed without two positions landing on one cell.
+    pub fn is_addressable(&self, geometry: &Geometry) -> bool {
+        if self.composition() == Composition::Overlapping {
+            return true;
+        }
+        geometry.as_stated().axes.nest()
+    }
+}
+
+impl Projection {
+    /// The axes of a direct operand whose `merged` dimensions merge `into` one: each flattened axis a
+    /// stored piece of `into`.
+    fn flattened_pieces(
+        &self,
+        into: Dimension,
+        merged: &[(Dimension, usize)],
+    ) -> Vec<PhysicalAxisMap> {
+        let piece = |d: Dimension| merged.iter().position(|&(f, _)| f == d);
+        self.physical
+            .iter()
+            .map(
+                |map| match map.as_stated().identity_dimension().and_then(piece) {
+                    Some(piece) => PhysicalAxisMap::piece_of(into, piece),
+                    None => map.clone(),
+                },
+            )
+            .collect()
     }
 
-    /// Whether any physical axis is [rational](PhysicalAxisMap::is_rational).
+    /// The axes of a gathered operand whose `merged` dimensions merge `into` one: each term on a
+    /// flattened dimension reads its digit of `into`.
+    fn flattened_terms(
+        &self,
+        into: Dimension,
+        merged: &[(Dimension, usize)],
+    ) -> Vec<PhysicalAxisMap> {
+        self.physical
+            .iter()
+            .map(|map| map.clone().flattened(into, merged))
+            .collect()
+    }
+
+    /// This projection without `dimension`, its axis dropped: what a window reads once
+    /// `dimension` is held at one index, which its caller folds into the operand's base.
+    ///
+    /// # Assumptions
+    ///
+    /// `dimension` sits alone on an axis of its own ([`own_axis`](Self::own_axis)).
+    ///
+    /// # Guarantees
+    ///
+    /// Every other point maps, on every axis kept, to the coordinate it mapped to; the other axes
+    /// keep their order.
+    ///
+    /// # Panics
+    ///
+    /// Where `dimension` breaks its Assumption.
+    pub(crate) fn without(&self, dimension: Dimension) -> Projection {
+        let Some(axis) = self.own_axis(dimension) else {
+            panic!(
+                "Projection::without: {dimension:?} should sit alone on an axis of its own, at \
+                 coefficient 1, offset 0 and no division"
+            )
+        };
+        let (physical, dimensions) =
+            axes_without(&self.physical, &self.dimensions, axis, dimension);
+        Projection::of_maps(&dimensions, physical)
+    }
+
+    /// The axis that is `dimension` alone, at coefficient `1`, offset `0` and no division, where
+    /// no other axis carries it.
+    pub(crate) fn own_axis(&self, dimension: Dimension) -> Option<usize> {
+        match self.carriers(dimension).as_slice() {
+            &[axis] if self.physical[axis].as_stated().is_identity(dimension) => Some(axis),
+            _ => None,
+        }
+    }
+
+    /// [`direct`](Projection::direct) over a space's own dimensions.
+    pub(crate) fn direct_over(space: &crate::Space) -> Self {
+        Projection::direct(&space.dimensions().collect::<Vec<_>>())
+    }
+
+    /// The same operand with each dimension's storage fragments merged back into one coordinate.
+    pub(crate) fn untiled(&self) -> Projection {
+        let carried = self.carried_groups();
+        let physical: Vec<PhysicalAxisMap> = carried
+            .iter()
+            .map(|&pa| self.physical[pa].clone().whole())
+            .collect();
+        Projection::new(&self.dimensions, &physical)
+    }
+
+    /// How many coordinates address this operand: its physical axes with tiled fragments merged.
+    pub(crate) fn coordinate_rank(&self) -> usize {
+        self.carried_groups().len()
+    }
+
+    /// The same buffer addressed by physical position: physical axis `p` relabeled `Dimension(p)`.
+    pub(crate) fn positional(&self) -> Projection {
+        let carried = self.carried_groups();
+        let dimensions: Vec<Dimension> = (0..carried.len()).map(|p| Dimension(p as u8)).collect();
+        let physical: Vec<PhysicalAxisMap> = self
+            .physical
+            .iter()
+            .enumerate()
+            .map(|(pa, map)| {
+                let at = match map.as_stated().addressed() {
+                    Addressed::Broadcast | Addressed::ByDigit => {
+                        carried.iter().position(|&q| q == pa)
+                    }
+                    addressed => carried
+                        .iter()
+                        .position(|&q| self.physical[q].as_stated().addressed() == addressed),
+                }
+                .expect("the dimension should have been collected above");
+                PhysicalAxisMap::piece_of(dimensions[at], map.as_stated().piece)
+            })
+            .collect();
+        Projection::new(&dimensions, &physical)
+    }
+
+    /// The first physical axis of each coordinate group, in buffer order.
+    fn carried_groups(&self) -> Vec<usize> {
+        assert!(
+            self.is_invertible() || !self.is_tiled(),
+            "Projection: an affine map cannot also be storage-tiled; its physical axes do not \
+             group into coordinates"
+        );
+        let mut carried: Vec<usize> = Vec::new();
+        for (pa, map) in self.physical.iter().enumerate() {
+            match map.as_stated().addressed() {
+                // Still a buffer axis, or a digit's, so it is its own group.
+                Addressed::Broadcast | Addressed::ByDigit => carried.push(pa),
+                addressed if !self.is_grouped_in(&carried, addressed) => carried.push(pa),
+                _ => {}
+            }
+        }
+        carried
+    }
+
+    /// Whether one of the `carried` groups is the axes `addressed` addresses.
+    fn is_grouped_in(&self, carried: &[usize], addressed: Addressed) -> bool {
+        carried
+            .iter()
+            .any(|&q| self.physical[q].as_stated().addressed() == addressed)
+    }
+
+    /// Whether some dimension is split across several physical fragments.
+    pub(crate) fn is_tiled(&self) -> bool {
+        self.dimensions
+            .iter()
+            .any(|&dimension| self.fragments(dimension) > 1)
+    }
+
+    /// How many physical axes `dimension` is split across. A broadcast dimension is spread over
+    /// none, and one read as digits is read, not stored, across its axes: neither is a tiling of
+    /// it, so each is one fragment, the same answer an untiled dimension gives.
+    fn fragments(&self, dimension: Dimension) -> usize {
+        if self.addresses(dimension) && !self.reads_digits_of(dimension) {
+            self.carriers(dimension).len()
+        } else {
+            1
+        }
+    }
+
+    /// Whether some physical axis reads a digit of `dimension` ([`flattened`](Projection::flattened)).
+    fn reads_digits_of(&self, dimension: Dimension) -> bool {
+        self.digit_dimensions().contains(&dimension)
+    }
+
+    /// The dimensions some physical axis reads a digit of, in axis order, each once: the order of
+    /// a `RuntimeMap`'s digit starts.
+    pub(crate) fn digit_dimensions(&self) -> SmallVec<[Dimension; MAX_RANK]> {
+        let mut dimensions = SmallVec::new();
+        for dimension in self
+            .physical
+            .iter()
+            .filter_map(|m| m.as_stated().digit_dimension())
+        {
+            if !dimensions.contains(&dimension) {
+                dimensions.push(dimension);
+            }
+        }
+        dimensions
+    }
+
+    /// Where `dimension`'s start sits in a `RuntimeMap`'s digit starts.
+    pub(crate) fn digit_start_index(&self, dimension: Dimension) -> usize {
+        self.digit_dimensions()
+            .iter()
+            .position(|&d| d == dimension)
+            .expect(
+                "Projection::digit_start_index: some axis should read a digit of this dimension",
+            )
+    }
+
+    /// How physical axis `pa` carries `dimension`: the positions of its finer carriers, whose
+    /// extents a coordinate is divided by first, and the one whose extent bounds `pa`'s coordinate
+    /// (`None` for the outermost, which keeps the whole quotient).
+    pub(crate) fn carried_by(
+        &self,
+        pa: usize,
+        dimension: Dimension,
+    ) -> (SmallVec<[usize; MAX_RANK]>, Option<usize>) {
+        assert!(
+            !self.reads_digits_of(dimension),
+            "Projection::carried_by: {dimension:?} is read as digits, not stored as pieces, so its \
+             axes do not divide a coordinate by the buffer's extents"
+        );
+        let carriers = self.carriers(dimension);
+        let at = carriers.iter().position(|&q| q == pa).unwrap_or_else(|| {
+            panic!(
+                "Projection::carried_by: physical axis {pa} does not carry {dimension:?} (carried \
+                 by {carriers:?})"
+            )
+        });
+        let finer = SmallVec::from_slice(&carriers[at + 1..]);
+        let coarser = if at > 0 { Some(pa) } else { None };
+        (finer, coarser)
+    }
+
+    /// The physical axes storing finer pieces of the coordinate physical axis `pa` stores a piece
+    /// of, whose extents its place value is the product of; none for a coordinate stored whole.
+    pub(crate) fn finer_pieces_of_axis(&self, pa: usize) -> impl Iterator<Item = usize> {
+        let dimension = self.physical[pa].as_stated().terms[0].dimension;
+        let (finer, _) = self.carried_by(pa, dimension);
+        finer.into_iter()
+    }
+
+    /// Whether this operand addresses `dimension`; a spanned but unaddressed dimension is a
+    /// broadcast.
+    pub(crate) fn addresses(&self, dimension: Dimension) -> bool {
+        self.physical
+            .iter()
+            .any(|m| m.as_stated().addresses(dimension))
+    }
+
+    /// The physical axes carrying `dimension`, its pieces coarsest first. Panics if there are none.
+    pub(crate) fn carriers(&self, dimension: Dimension) -> SmallVec<[usize; MAX_RANK]> {
+        let mut carriers: SmallVec<[usize; MAX_RANK]> = (0..self.physical.len())
+            .filter(|&q| {
+                self.physical[q]
+                    .as_stated()
+                    .terms
+                    .iter()
+                    .any(|t| t.dimension == dimension)
+            })
+            .collect();
+        assert!(
+            !carriers.is_empty(),
+            "Projection::carriers: {dimension:?} addresses no physical axis of this operand"
+        );
+        carriers.sort_by_key(|&pa| self.physical[pa].as_stated().piece);
+        carriers
+    }
+
+    /// [`new`](Projection::new) over maps the caller built for it, taken as they are.
+    pub(crate) fn of_maps(
+        dimensions: &[Dimension],
+        physical: SmallVec<[PhysicalAxisMap; MAX_RANK]>,
+    ) -> Self {
+        let projection = Projection {
+            physical,
+            dimensions: SmallVec::from_slice(dimensions),
+        };
+        projection.assert_pieces_stated_once();
+        projection
+    }
+
+    fn assert_pieces_stated_once(&self) {
+        for &dimension in &self.dimensions {
+            let mut pieces: SmallVec<[usize; MAX_RANK]> = self
+                .physical
+                .iter()
+                .filter(|map| map.as_stated().is_identity(dimension))
+                .map(|map| map.as_stated().piece)
+                .collect();
+            pieces.sort();
+            assert!(
+                pieces.iter().copied().eq(0..pieces.len()),
+                "Projection: the axes {dimension:?} is stored as state its pieces {pieces:?}, not \
+                 each of {} once",
+                pieces.len()
+            );
+        }
+    }
+
+    /// The one physical axis `dimension` addresses.
+    ///
+    /// # Panics
+    ///
+    /// Where it addresses none, or several.
+    pub(crate) fn sole_axis(&self, dimension: Dimension) -> usize {
+        match self.carriers(dimension).as_slice() {
+            &[pa] => pa,
+            _ => panic!("Projection: {dimension:?} should address exactly one axis of the buffer"),
+        }
+    }
+
+    /// Whether this is the [`direct`](Projection::direct) mapping.
+    pub(crate) fn is_direct(&self) -> bool {
+        self.physical.len() == self.dimensions.len()
+            && self
+                .physical
+                .iter()
+                .zip(self.dimensions.iter())
+                .all(|(map, &dimension)| map.as_stated().is_identity(dimension))
+    }
+
+    /// The dimensions carried by the trailing physical axes, up to the innermost broadcast.
+    pub(crate) fn dense_labels(&self) -> Vec<Dimension> {
+        let mut labels: Vec<Dimension> = self
+            .physical
+            .iter()
+            .rev()
+            .map_while(|map| match map.as_stated().addressed() {
+                Addressed::By(dimension) => Some(dimension),
+                Addressed::ByDigit | Addressed::Broadcast => None,
+            })
+            .collect();
+        labels.reverse();
+        labels
+    }
+
+    pub(crate) fn logical_rank(&self) -> usize {
+        self.dimensions.len()
+    }
+
+    pub(crate) fn dimensions(&self) -> &[Dimension] {
+        &self.dimensions
+    }
+
+    pub(crate) fn physical_axis(&self, pa: usize) -> &PhysicalAxisMap {
+        &self.physical[pa]
+    }
+
+    /// Physical axis `pa`'s divisor, [`Static(1)`](Divisor::Static) for integer mappings.
+    pub(crate) fn divisor(&self, pa: usize) -> Divisor {
+        self.physical[pa].as_stated().divisor
+    }
+
+    /// Whether any physical axis is [rational](crate::StatedAxisMap::is_rational).
     pub(crate) fn is_rational(&self) -> bool {
-        self.physical.iter().any(|m| m.is_rational())
+        self.physical.iter().any(|m| m.as_stated().is_rational())
     }
 
     /// Whether any physical axis has a negative or dynamic offset, or a backward coefficient.
@@ -432,11 +570,14 @@ impl Projection {
 
     /// Whether any physical axis steps backward along a dimension.
     pub(crate) fn has_negative_scale(&self) -> bool {
-        self.physical.iter().any(|m| m.has_negative_scale())
+        self.physical
+            .iter()
+            .any(|m| m.as_stated().has_negative_scale())
     }
 
     /// How term `t` of physical axis `pa` moves along `walk`, the innermost axis read as `lines`
-    /// says ([`PhysicalAxisMap::term_step`]); `None` where the walk does not move its dimension.
+    /// says ([`StatedAxisMap::term_step`](crate::StatedAxisMap::term_step)); `None` where the walk
+    /// does not move its dimension.
     pub(crate) fn walked_step(
         &self,
         pa: usize,
@@ -445,9 +586,11 @@ impl Projection {
         lines: LineRead,
     ) -> Option<TermStep> {
         let axis = &self.physical[pa];
-        let dimension = axis.terms()[t].dimension;
-        walk.coords_per_count(dimension)
-            .map(|unit| axis.term_step(t, unit, self.lines_of_term(pa, dimension, lines)))
+        let dimension = axis.as_stated().terms[t].dimension;
+        walk.coords_per_count(dimension).map(|unit| {
+            axis.as_stated()
+                .term_step(t, unit, self.lines_of_term(pa, dimension, lines))
+        })
     }
 
     /// Whether term `t` of physical axis `pa` is a digit `walk` evaluates again where it lands.
@@ -458,7 +601,7 @@ impl Projection {
         walk: &WalkUnits,
         lines: LineRead,
     ) -> bool {
-        self.physical[pa].terms()[t].digit.is_some()
+        self.physical[pa].as_stated().terms[t].digit.is_some()
             && self.walked_step(pa, t, walk, lines) == Some(TermStep::Reevaluates)
     }
 
@@ -480,7 +623,7 @@ impl Projection {
     pub(crate) fn run_bounded_by_ends(&self, walk: &WalkUnits, lines: LineRead) -> bool {
         !self.has_negative_scale()
             && (0..self.physical_rank()).all(|pa| {
-                (0..self.physical[pa].terms().len())
+                (0..self.physical[pa].as_stated().terms.len())
                     .all(|t| self.walked_step(pa, t, walk, lines) != Some(TermStep::Reevaluates))
             })
     }
@@ -491,8 +634,8 @@ impl Projection {
         let floors = (0..self.physical_rank())
             .filter(|&pa| {
                 let axis = &self.physical[pa];
-                (0..axis.terms().len()).any(|t| {
-                    axis.kept_in_floor(t)
+                (0..axis.as_stated().terms.len()).any(|t| {
+                    axis.as_stated().kept_in_floor(t)
                         && self.walked_step(pa, t, walk, lines) == Some(TermStep::Reevaluates)
                 })
             })
@@ -503,7 +646,7 @@ impl Projection {
             .map(|walked| walked.dimension)
             .filter(|&dimension| {
                 (0..self.physical_rank()).any(|pa| {
-                    let terms = self.physical[pa].terms();
+                    let terms = self.physical[pa].as_stated().terms;
                     (0..terms.len()).any(|t| {
                         terms[t].dimension == dimension
                             && self.reevaluates_digit(pa, t, walk, lines)
@@ -540,6 +683,7 @@ impl Projection {
     ///   too reads its start. A broadcast axis keeps its map.
     /// - Evaluated at a coordinate plus its start, an axis is the piece the buffer stores that
     ///   coordinate's value at.
+    #[cfg(test)]
     pub(crate) fn pieces_as_digits(
         &self,
         positional: &Projection,
@@ -547,7 +691,7 @@ impl Projection {
     ) -> Projection {
         assert!(
             self.digit_dimensions().is_empty(),
-            "Projection::pieces_as_digits: the untiled map should read no digit; a folded operand is \
+            "Projection::pieces_as_digits: the untiled map should read no digit; a flattened operand is \
              never storage-tiled, so its pieces cannot be read as digits too"
         );
         assert!(
@@ -557,17 +701,16 @@ impl Projection {
             radices.len(),
             positional.physical_rank()
         );
-        let physical: SmallVec<[PhysicalAxisMap; Space::MAX_RANK]> = (0..positional
-            .physical_rank())
+        let physical: SmallVec<[PhysicalAxisMap; MAX_RANK]> = (0..positional.physical_rank())
             .map(|pa| {
-                let coordinate = positional.physical[pa].terms()[0].dimension;
+                let coordinate = positional.physical[pa].as_stated().terms[0].dimension;
                 let stored = &self.physical[coordinate.0 as usize];
                 let (place_value, extent) = radices[pa];
                 let (_, modulo) = positional.carried_by(pa, coordinate);
-                match stored.terms().len() {
+                match stored.as_stated().terms.len() {
                     0 => stored.clone(),
                     _ => PhysicalAxisMap::digit_of(
-                        stored.terms()[0].dimension,
+                        stored.as_stated().terms[0].dimension,
                         Digit {
                             place_value,
                             extent,
@@ -586,13 +729,14 @@ impl Projection {
     /// read, so it takes no slot.
     pub(crate) fn dynamic_radices(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
         self.physical.iter().enumerate().flat_map(|(pa, axis)| {
-            let digit = axis.terms().iter().find_map(|term| term.digit);
+            let digit = axis.as_stated().terms.iter().find_map(|term| term.digit);
             let place = digit.is_some_and(|d| d.place_value == Radix::Dynamic);
             let extent =
                 digit.is_some_and(|d| d.quotient == Quotient::Modulo && d.extent == Radix::Dynamic);
             [(pa, false, place), (pa, true, extent)]
                 .into_iter()
-                .filter_map(|(pa, is_extent, read)| read.then_some((pa, is_extent)))
+                .filter(|&(_, _, read)| read)
+                .map(|(pa, is_extent, _)| (pa, is_extent))
         })
     }
 
@@ -621,36 +765,46 @@ impl Projection {
     pub(crate) fn span(&self, pa: usize, extent_of: impl Fn(Dimension) -> usize) -> usize {
         let map = &self.physical[pa];
         let field: usize = map
-            .terms()
+            .as_stated()
+            .terms
             .iter()
             .map(|t| t.largest_coordinate(extent_of(t.dimension)) * t.scale.bound())
             .sum();
-        1 + field.div_ceil(map.divisor().bound())
+        1 + field.div_ceil(map.as_stated().divisor.bound())
     }
 
     /// `Disjoint` if every physical axis is partitioned by its dimensions, `Translated` if every
     /// one is, some moved by an offset, else `Overlapping`.
     pub(crate) fn composition(&self) -> Composition {
         let one_cell_a_position = |m: &PhysicalAxisMap| {
-            m.composition() != Composition::Overlapping && m.divisor().is_unit()
+            m.as_stated().composition != Composition::Overlapping
+                && m.as_stated().divisor == Divisor::Static(1)
         };
-        if !self.physical.iter().all(one_cell_a_position) {
-            return Composition::Overlapping;
+        if self.physical.iter().all(one_cell_a_position) {
+            self.cell_composition()
+        } else {
+            Composition::Overlapping
         }
-        match self
+    }
+
+    /// [`composition`](Self::composition) of a projection whose every axis reads one cell a
+    /// position: translated where any axis is, disjoint otherwise.
+    fn cell_composition(&self) -> Composition {
+        if self
             .physical
             .iter()
-            .any(|m| m.composition() == Composition::Translated)
+            .any(|m| m.as_stated().composition == Composition::Translated)
         {
-            true => Composition::Translated,
-            false => Composition::Disjoint,
+            Composition::Translated
+        } else {
+            Composition::Disjoint
         }
     }
 
     /// Panics if a disjoint dimension's coefficients are not the products of its finer extents.
     pub(crate) fn validate_composition(&self, extent_of: impl Fn(Dimension) -> usize) {
         for (pa, map) in self.physical.iter().enumerate() {
-            let radices = map.claimed_radices();
+            let radices = map.as_stated().claimed_radices();
             if radices.is_empty() {
                 continue;
             }
@@ -668,10 +822,10 @@ impl Projection {
                     "Projection: physical axis {pa} claims its dimensions partition it, so {dimension:?} \
                      must step by {expected} (the extents below it); it steps by {coefficient}"
                 );
-                if i == 0 {
-                    break;
-                }
-                expected *= extent_of(*dimension);
+                expected *= match i {
+                    0 => 1,
+                    _ => extent_of(*dimension),
+                };
             }
         }
     }
@@ -679,7 +833,7 @@ impl Projection {
     pub(crate) fn is_invertible(&self) -> bool {
         self.physical
             .iter()
-            .all(|m| m.identity_dimension().is_some())
+            .all(|m| m.as_stated().identity_dimension().is_some())
     }
 
     /// Why a projection stated over a plain buffer, where a dimension spans several axes, cannot
@@ -694,7 +848,7 @@ impl Projection {
         let by_axis: Vec<Dimension> = self
             .carried_groups()
             .into_iter()
-            .filter_map(|pa| match self.physical[pa].addressed() {
+            .filter_map(|pa| match self.physical[pa].as_stated().addressed() {
                 Addressed::By(dimension) => Some(dimension),
                 Addressed::ByDigit | Addressed::Broadcast => None,
             })
@@ -705,35 +859,31 @@ impl Projection {
             .copied()
             .filter(|&dimension| self.addresses(dimension))
             .collect();
-        let innermost = self.physical.last().map(PhysicalAxisMap::addressed);
+        let innermost = self.physical.last().map(|map| map.as_stated().addressed());
         let lined = vector_size == 1 || innermost == stated.last().copied().map(Addressed::By);
-        match stated == by_axis && lined {
-            true => Ok(()),
-            false => Err(Decline::DimensionsOutOfAxisOrder { stated, by_axis }),
+        if stated != by_axis || !lined {
+            return Err(Decline::DimensionsOutOfAxisOrder { stated, by_axis });
         }
+        Ok(())
     }
 
     /// Why a gathered projection cannot be served at `vector_size`, if it cannot.
     pub(crate) fn validate(&self, vector_size: usize) -> Result<(), Decline> {
         if self.is_invertible() {
-            return Ok(());
+            Ok(())
+        } else {
+            self.validate_gathered_for_vector_size(vector_size)
         }
+    }
+
+    /// [`validate`](Self::validate) of a gathered projection.
+    fn validate_gathered_for_vector_size(&self, vector_size: usize) -> Result<(), Decline> {
         if self.physical.is_empty() || self.dimensions.is_empty() {
             return Err(Decline::NoCoordinate);
         }
         // The innermost physical axis is addressed in lines, so it must step by one element.
         if vector_size > 1 {
-            let innermost = self.dimensions[self.dimensions.len() - 1];
-            let last = &self.physical[self.physical.len() - 1];
-            let steps_by_lines = match last.composition() {
-                Composition::Disjoint => {
-                    last.terms().last().map(|t| t.dimension) == Some(innermost)
-                }
-                Composition::Overlapping | Composition::Translated => last.is_identity(innermost),
-            };
-            if !steps_by_lines {
-                return Err(Decline::GatherInnermostNotInLines);
-            }
+            self.validate_innermost_in_lines()?;
         }
         for &dimension in self.dimensions.iter() {
             self.validate_gathered_dimension(dimension)?;
@@ -741,35 +891,37 @@ impl Projection {
         Ok(())
     }
 
+    /// Why a gathered projection's innermost physical axis cannot be addressed in lines, if it
+    /// cannot: it must step by one element along the innermost dimension.
+    fn validate_innermost_in_lines(&self) -> Result<(), Decline> {
+        let innermost = self.dimensions[self.dimensions.len() - 1];
+        let last = &self.physical[self.physical.len() - 1];
+        let steps_by_lines = match last.as_stated().composition {
+            Composition::Disjoint => {
+                last.as_stated().terms.last().map(|t| t.dimension) == Some(innermost)
+            }
+            Composition::Overlapping | Composition::Translated => {
+                last.as_stated().is_identity(innermost)
+            }
+        };
+        if !steps_by_lines {
+            return Err(Decline::GatherInnermostNotInLines);
+        }
+        Ok(())
+    }
+
     /// A gathered operand must be untiled: each addressed dimension maps to one physical axis,
     /// unless every axis it addresses reads a digit of it.
     fn validate_gathered_dimension(&self, dimension: Dimension) -> Result<(), Decline> {
-        let mut addressing = self.physical.iter().filter(|m| m.addresses(dimension));
+        let mut addressing = self
+            .physical
+            .iter()
+            .filter(|m| m.as_stated().addresses(dimension));
         let count = addressing.clone().count();
-        match count < 2 || addressing.all(|m| m.digit_dimension() == Some(dimension)) {
-            true => Ok(()),
-            false => Err(Decline::GatherDimensionAddressedTwice(dimension)),
+        if count >= 2 && !addressing.all(|m| m.as_stated().digit_dimension() == Some(dimension)) {
+            return Err(Decline::GatherDimensionAddressedTwice(dimension));
         }
-    }
-
-    /// Start writing a projection one buffer axis at a time, in buffer order ([`AxesBuilder`]).
-    pub fn axes() -> AxesBuilder {
-        AxesBuilder::new()
-    }
-}
-
-// Queries against a buffer's runtime `Geometry`.
-impl Projection {
-    /// Whether the buffer's axes can be addressed without two positions landing on one cell.
-    pub fn is_addressable(&self, geometry: &Geometry) -> bool {
-        if self.composition() == Composition::Overlapping {
-            return true;
-        }
-        geometry.addressing_axes_by_stride().windows(2).all(|pair| {
-            let (_, (_, stride)) = pair[0];
-            let (_, (finer_extent, finer_stride)) = pair[1];
-            stride >= finer_extent * finer_stride
-        })
+        Ok(())
     }
 }
 
@@ -778,35 +930,43 @@ impl Projection {
 impl Projection {
     /// Term `t` of physical axis `pa` in the runtime coefficient array, `None` if static.
     pub(crate) fn dynamic_scale_index(&self, pa: usize, t: usize) -> Option<usize> {
-        if !self.physical_axis(pa).terms()[t].scale.is_dynamic() {
+        if !self.physical_axis(pa).as_stated().terms[t]
+            .scale
+            .is_dynamic()
+        {
             return None;
         }
-        let within = self.physical_axis(pa).terms()[..t]
+        let within = self.physical_axis(pa).as_stated().terms[..t]
             .iter()
             .filter(|term| term.scale.is_dynamic())
             .count();
-        Some(self.coefficient_base(pa) + within)
+        Some(self.coefficient_base_of_axis(pa) + within)
     }
 
     /// Physical axis `pa`'s divisor in the runtime coefficient array, `None` if static.
     pub(crate) fn dynamic_divisor_index(&self, pa: usize) -> Option<usize> {
-        if !self.physical_axis(pa).divisor().is_dynamic() {
+        if !self.physical_axis(pa).as_stated().divisor.is_dynamic() {
             return None;
         }
-        Some(self.coefficient_base(pa) + self.physical_axis(pa).dynamic_scale_count())
+        Some(
+            self.coefficient_base_of_axis(pa)
+                + self.physical_axis(pa).as_stated().dynamic_scale_count(),
+        )
     }
 
     /// Where physical axis `pa`'s entries start in the runtime coefficient array.
-    fn coefficient_base(&self, pa: usize) -> usize {
+    fn coefficient_base_of_axis(&self, pa: usize) -> usize {
         (0..pa)
             .map(|i| self.physical_axis(i))
-            .map(|m| m.dynamic_scale_count() + m.divisor().is_dynamic() as usize)
+            .map(|m| {
+                m.as_stated().dynamic_scale_count() + m.as_stated().divisor.is_dynamic() as usize
+            })
             .sum()
     }
 
     /// The length of the runtime coefficient array.
     pub(crate) fn dynamic_coefficient_count(&self) -> usize {
-        self.coefficient_base(self.physical_rank())
+        self.coefficient_base_of_axis(self.physical_rank())
     }
 
     /// Physical axis `pa`'s offset in the runtime offset array, `None` if static.
@@ -832,14 +992,64 @@ impl Projection {
 
     /// Whether any coefficient is only known at runtime.
     pub(crate) fn has_dynamic_scales(&self) -> bool {
-        self.physical.iter().any(|m| m.has_dynamic_scale())
+        self.physical
+            .iter()
+            .any(|m| m.as_stated().has_dynamic_scale())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Scale;
+    use crate::layout::projection::axis_map::Scale;
+
+    /// The coordinate each axis of `projection` maps `point` to, `point` one coordinate per
+    /// dimension in its order: `(Σ coordinate · coefficient + offset) / divisor`.
+    fn mapped(projection: &Projection, point: &[isize]) -> Vec<isize> {
+        projection
+            .physical
+            .iter()
+            .map(|map| {
+                let stated = map.as_stated();
+                let sum: isize = stated
+                    .terms
+                    .iter()
+                    .map(|term| point[projection.position(term.dimension)] * term.scale.get())
+                    .sum();
+                (sum + stated.offset.get()).div_euclid(stated.divisor.bound() as isize)
+            })
+            .collect()
+    }
+
+    const S: Dimension = Dimension(7);
+
+    /// Without a dimension of its own axis, every other point lands where it did, that axis gone.
+    #[test]
+    fn a_projection_without_a_dimension_drops_its_axis() {
+        let whole = Projection::direct(&[A, S, B]);
+        let without = whole.without(S);
+        assert_eq!(without.dimensions(), &[A, B]);
+        for a in 0..3 {
+            for n in 0..5 {
+                let mut kept = mapped(&whole, &[a, 1, n]);
+                kept.remove(1);
+                assert_eq!(mapped(&without, &[a, n]), kept, "at ({a}, {n})");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "should sit alone on an axis of its own")]
+    fn a_dimension_sharing_an_axis_is_not_dropped() {
+        Projection::new(
+            &[A, S, B],
+            &[
+                PhysicalAxisMap::affine(&[(A, 1), (S, 4)]),
+                PhysicalAxisMap::of(B),
+            ],
+        )
+        .without(S);
+    }
 
     /// Block scales omit the in-block dimension and count the split axis in blocks.
     #[test]
@@ -854,7 +1064,7 @@ mod tests {
         let scales = values.scales_per(KB);
         assert_eq!(scales.dimensions(), &[M, KB]);
         assert_eq!(scales.physical_rank(), 2);
-        assert!(scales.physical[1].is_identity(KB));
+        assert!(scales.physical[1].as_stated().is_identity(KB));
     }
 
     /// Scales per a middle dimension keep the coarser dimension, rescaled to count blocks.
@@ -873,7 +1083,7 @@ mod tests {
         assert_eq!(per_block.scale(1, KB), 1);
         let per_outer = values.scales_per(KO);
         assert_eq!(per_outer.dimensions(), &[M, KO]);
-        assert!(per_outer.physical[1].is_identity(KO));
+        assert!(per_outer.physical[1].as_stated().is_identity(KO));
     }
 
     #[test]
@@ -959,11 +1169,11 @@ mod tests {
         )
     }
 
-    /// Folded into `A = oh * 7 + ow`, the rows and columns stay coordinates of their own and
+    /// Flattened into `A = oh * 7 + ow`, the rows and columns stay coordinates of their own and
     /// nothing is storage-tiled.
     #[test]
-    fn a_folded_gather_reads_its_digits_on_their_own_axes() {
-        let p = input().folded(A, &[(OH, 5), (OW, 7)]);
+    fn a_flattened_gather_reads_its_digits_on_their_own_axes() {
+        let p = input().flattened(A, &[(OH, 5), (OW, 7)]);
         assert_eq!(p.dimensions(), &[A, R, RW, B]);
         assert_eq!(p.validate(4), Ok(()));
         assert!(!p.is_tiled());
@@ -973,10 +1183,10 @@ mod tests {
         assert_eq!(p.span(0, |d| if d == A { 16 } else { 3 }), 11);
     }
 
-    /// A direct operand's fold is pieces of the one dimension, its radices the buffer's.
+    /// A flattened direct operand stores pieces of the one dimension, its radices the buffer's.
     #[test]
-    fn a_folded_direct_operand_stores_pieces() {
-        let p = Projection::direct(&[OH, OW, B]).folded(A, &[(OH, 5), (OW, 7)]);
+    fn a_flattened_direct_operand_stores_pieces() {
+        let p = Projection::direct(&[OH, OW, B]).flattened(A, &[(OH, 5), (OW, 7)]);
         assert_eq!(p, Projection::tiled(&[A, B], &[(A, 0), (A, 1), (B, 0)]));
     }
 
@@ -1072,10 +1282,10 @@ mod tests {
                 .map(|(dimension, piece)| PhysicalAxisMap::piece_of(dimension, piece)),
         ));
 
-        assert_eq!(spec.projection.physical_rank(), 5);
+        assert_eq!(spec.projection().physical_rank(), 5);
         let [p0, p1, p2] = [Dimension(0), Dimension(1), Dimension(2)];
         assert_eq!(
-            spec.projection.positional(),
+            spec.projection().positional(),
             Projection::tiled(
                 &[p0, p1, p2],
                 &[(p0, 0), (p1, 0), (p2, 0), (p1, 1), (p2, 1)]
@@ -1086,7 +1296,7 @@ mod tests {
                 &[BATCH, A, B],
                 &[(BATCH, 0), (A, 0), (B, 0), (A, 1), (B, 1)]
             ),
-            spec.projection
+            *spec.projection()
         );
     }
 
@@ -1230,7 +1440,7 @@ mod tests {
         assert_eq!(digits.physical_rank(), 4);
         assert_eq!(&digits.digit_dimensions()[..], &[A, B]);
         for pa in 0..4 {
-            let term = digits.physical_axis(pa).terms()[0];
+            let term = digits.physical_axis(pa).as_stated().terms[0];
             let digit = term.digit.expect("every axis should store a piece");
             let c = Dimension(term.dimension.0);
             let (finer, modulo) = positional.carried_by(pa, c);
@@ -1257,11 +1467,11 @@ mod tests {
             .untiled()
             .pieces_as_digits(&tiled.positional(), &radices);
         assert_eq!(
-            digits.physical_axis(1).terms()[0].digit,
+            digits.physical_axis(1).as_stated().terms[0].digit,
             Some(Digit {
                 place_value: Radix::Static(1),
                 extent: Radix::Dynamic,
-                quotient: Quotient::Whole,
+                quotient: Quotient::Whole
             })
         );
         assert_eq!(&digits.digit_dimensions()[..], &[A, B]);
@@ -1303,9 +1513,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "should read no digit")]
     fn pieces_as_digits_refuses_a_projection_read_as_digits() {
-        let folded = input().folded(A, &[(OH, 5), (OW, 7)]);
+        let flattened = input().flattened(A, &[(OH, 5), (OW, 7)]);
         let positional = Projection::direct(&[A, B]);
-        folded.pieces_as_digits(&positional, &[(Radix::Static(1), Radix::Static(1)); 2]);
+        flattened.pieces_as_digits(&positional, &[(Radix::Static(1), Radix::Static(1)); 2]);
     }
 
     /// Walked a row at a time, the row inside a tile is evaluated again, which wraps.

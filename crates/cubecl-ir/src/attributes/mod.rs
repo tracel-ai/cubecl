@@ -124,18 +124,18 @@ impl TypedAttrInterface for ZeroAttr {
 
 #[attr_interface_impl]
 impl ConstantAttr for ZeroAttr {
-    fn as_const_val(&self, ctx: &Context) -> ConstantValue {
+    fn as_const_val(&self, ctx: &Context) -> Option<ConstantValue> {
         let ty = self.ty.deref(ctx);
         if type_impls::<dyn APFloatType>(&*ty) {
-            ConstantValue::Float(0.0)
+            Some(ConstantValue::Float(0.0))
         } else if self.ty.is_unsigned_int(ctx) || self.ty.is_index(ctx) {
-            ConstantValue::UInt(0)
+            Some(ConstantValue::UInt(0))
         } else if self.ty.is_signed_int(ctx) {
-            ConstantValue::Int(0)
+            Some(ConstantValue::Int(0))
         } else if self.ty.is_bool(ctx) {
-            ConstantValue::Bool(false)
+            Some(ConstantValue::Bool(false))
         } else {
-            panic!("Invalid value type for `as_const_val`")
+            None
         }
     }
     fn as_int(&self, ctx: &Context) -> Option<APInt> {
@@ -175,8 +175,8 @@ impl IndexAttr {
 
 #[attr_interface_impl]
 impl ConstantAttr for IndexAttr {
-    fn as_const_val(&self, _ctx: &Context) -> ConstantValue {
-        ConstantValue::UInt(self.0 as u64)
+    fn as_const_val(&self, _ctx: &Context) -> Option<ConstantValue> {
+        Some(ConstantValue::UInt(self.0 as u64))
     }
     fn as_int(&self, ctx: &Context) -> Option<APInt> {
         let size = IndexType::get(ctx).to_handle().size_bits(ctx);
@@ -252,8 +252,8 @@ impl TypedAttrInterface for BoolAttr {
 
 #[attr_interface_impl]
 impl ConstantAttr for BoolAttr {
-    fn as_const_val(&self, _ctx: &Context) -> ConstantValue {
-        ConstantValue::Bool(self.0)
+    fn as_const_val(&self, _ctx: &Context) -> Option<ConstantValue> {
+        Some(ConstantValue::Bool(self.0))
     }
     fn as_bool(&self, _ctx: &Context) -> Option<bool> {
         Some(self.0)
@@ -291,11 +291,11 @@ impl IntAttrExt for IntegerAttr {
 
 #[attr_interface_impl]
 impl ConstantAttr for IntegerAttr {
-    fn as_const_val(&self, ctx: &Context) -> ConstantValue {
+    fn as_const_val(&self, ctx: &Context) -> Option<ConstantValue> {
         if self.get_type().deref(ctx).is_signed() {
-            ConstantValue::Int(self.value().to_i64())
+            Some(ConstantValue::Int(self.value().to_i64()))
         } else {
-            ConstantValue::UInt(self.value().to_u64())
+            Some(ConstantValue::UInt(self.value().to_u64()))
         }
     }
     fn as_int(&self, _ctx: &Context) -> Option<APInt> {
@@ -440,12 +440,12 @@ impl TypedAttrInterface for ComplexAttr {
 
 #[attr_interface_impl]
 impl ConstantAttr for ComplexAttr {
-    fn as_const_val(&self, ctx: &Context) -> ConstantValue {
+    fn as_const_val(&self, ctx: &Context) -> Option<ConstantValue> {
         let float_ty = self.float_type(ctx);
-        ConstantValue::Complex(
+        Some(ConstantValue::Complex(
             float_ty.value_to_f64(self.re),
             float_ty.value_to_f64(self.im),
-        )
+        ))
     }
 }
 
@@ -462,9 +462,9 @@ impl TypedAttrInterface for FloatAttr {
 
 #[attr_interface_impl]
 impl ConstantAttr for FloatAttr {
-    fn as_const_val(&self, ctx: &Context) -> ConstantValue {
+    fn as_const_val(&self, ctx: &Context) -> Option<ConstantValue> {
         let value = self.float_type(ctx).value_to_f64(self.val);
-        ConstantValue::Float(value)
+        Some(ConstantValue::Float(value))
     }
     fn float_as_f64(&self, ctx: &Context) -> Option<f64> {
         let val = self.float_type(ctx).value_to_f64(self.val);
@@ -510,3 +510,26 @@ literal!(f64, Float64Type);
 #[pliron_attr(name = "cube.sym_visibility", format = "$0", verifier = "succ")]
 #[derive(new, PartialEq, Eq, Clone, Copy, Debug, Hash, From, Into)]
 pub struct SymbolVisibilityAttr(pub SymbolVisibility);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        VectorType,
+        scalar::{Float16Type, Float32Type},
+    };
+
+    #[test]
+    fn zero_attr_as_const_val_returns_none_for_vector() {
+        let ctx = Context::default();
+        let f16 = Float16Type::get(&ctx);
+        let vec_f16 = VectorType::get(&ctx, f16.to_handle(), 4);
+        let f32 = Float32Type::get(&ctx);
+
+        assert_eq!(ZeroAttr::new(vec_f16).as_const_val(&ctx), None);
+        assert_eq!(
+            ZeroAttr::new(f32).as_const_val(&ctx),
+            Some(ConstantValue::Float(0.0))
+        );
+    }
+}

@@ -11,7 +11,7 @@ use cubecl_environment::stream::StreamId;
 use cubecl_hip::HipRuntime;
 use cubecl_server::client::Graph;
 use cubecl_server::runtime::Runtime;
-use cubecl_server::storage::HOST_MEMORY_ALIGNMENT_BYTES;
+use cubecl_server::storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange};
 use std::sync::{Arc, Mutex};
 
 /// Graph capture holds the one cached client's stream for its whole window,
@@ -68,6 +68,15 @@ fn hip_graph_capture_replay() {
     unsafe { graph.replay() }.expect("replay enqueues");
     let out = client.read_one(output).unwrap();
     assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
+}
+
+/// Capturing a window that enqueues no device work seals and replays as a no-op
+/// without querying `hipGraphGetNodes` with an empty buffer or instantiating an
+/// empty driver executable.
+#[test]
+fn hip_graph_empty_capture_replay() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    capture_status::an_empty_capture_seals_and_replays::<HipRuntime>();
 }
 
 /// A capture window that has to grow the memory pool must be REJECTED, not handed back.
@@ -414,6 +423,42 @@ fn hip_graph_small_buffers_kept_per_graph_take_no_page_of_their_own() {
     graph_sharing::small_buffers_kept_per_graph_take_no_page_of_their_own::<HipRuntime>();
 }
 
+/// See [`graph_sharing::an_info_miss_only_the_recording_makes_seals`].
+#[test]
+fn hip_graph_info_miss_only_the_recording_makes_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::an_info_miss_only_the_recording_makes_seals::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_graphs_info_survives_cleanup_and_eviction`].
+#[test]
+fn hip_graph_info_survives_cleanup_and_eviction() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_graphs_info_survives_cleanup_and_eviction::<HipRuntime>();
+}
+
+/// See [`graph_sharing::graphs_share_info_pages`].
+#[test]
+fn hip_graph_graphs_share_info_pages() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::graphs_share_info_pages::<HipRuntime>();
+}
+
+/// See [`graph_sharing::a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools`].
+#[test]
+fn hip_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools::<HipRuntime>(
+    );
+}
+
+/// See [`graph_sharing::a_recording_missing_past_its_headroom_seals_on_a_retry`].
+#[test]
+fn hip_graph_recording_missing_past_its_headroom_seals_on_a_retry() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_recording_missing_past_its_headroom_seals_on_a_retry::<HipRuntime>();
+}
+
 /// See [`graph_sharing::a_recording_allocating_a_temporary_its_plan_did_not_seals`].
 #[test]
 fn hip_graph_recording_allocating_a_temporary_its_plan_did_not_seals() {
@@ -428,6 +473,13 @@ fn hip_graph_recording_skipping_a_temporary_its_plan_made_seals() {
     graph_sharing::a_recording_skipping_a_temporary_its_plan_made_seals::<HipRuntime>();
 }
 
+/// See [`graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals`].
+#[test]
+fn hip_graph_first_run_with_more_temporaries_than_the_next_seals() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_sharing::a_first_run_with_more_temporaries_than_the_next_seals::<HipRuntime>();
+}
+
 /// See [`graph_streams::a_graph_holds_another_streams_input_until_it_drops`].
 #[test]
 fn hip_graph_holds_another_streams_input_until_it_drops() {
@@ -440,6 +492,10 @@ fn host_floats(values: &[f32]) -> Arc<Bytes> {
         Bytes::zeroed_aligned(HOST_MEMORY_ALIGNMENT_BYTES, HOST_MEMORY_ALIGNMENT_BYTES).unwrap();
     memory[..values.len() * 4].copy_from_slice(f32::as_bytes(values));
     Arc::new(memory)
+}
+
+fn whole(memory: &Arc<Bytes>) -> HostRange {
+    HostRange::new(memory.clone(), 0..HOST_MEMORY_ALIGNMENT_BYTES as u64).unwrap()
 }
 
 fn add_one_on(client: &Client, input: &Handle, output: &Handle, n: usize) {
@@ -473,9 +529,7 @@ fn hip_graph_reads_imported_host_memory() {
     }
     let n = 4usize;
     let memory = host_floats(&[1.0, 2.0, 3.0, 4.0]);
-    let input = client
-        .import_host_memory(&memory, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
-        .unwrap();
+    let input = client.import_host_memory(whole(&memory)).unwrap();
     let output = client.empty(n * core::mem::size_of::<f32>());
 
     record_add_one(&client, &input, &output, n);
@@ -514,9 +568,7 @@ fn record_over_an_import_of_another_stream() -> Option<ImportOfAnotherStream> {
         importer.set_stream(StreamId { value: 4_000_001 });
         client.set_stream(StreamId { value: 4_000_002 });
     }
-    let input = importer
-        .import_host_memory(&memory, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
-        .unwrap();
+    let input = importer.import_host_memory(whole(&memory)).unwrap();
     let output = client.empty(n * core::mem::size_of::<f32>());
     // A planning run over the import would leave its bindings to the GC thread, which no sync joins.
     let planned = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
@@ -572,10 +624,8 @@ fn hip_graph_holds_an_import_of_another_stream_until_it_drops() {
     // The release waits behind the stream that imported, so only its own cleanup retires it.
     let release = || {
         cubecl_environment::future::block_on(client.sync()).unwrap();
-        for _ in 0..2 {
-            cubecl_environment::future::block_on(importer.sync()).unwrap();
-            importer.memory_cleanup().unwrap();
-        }
+        cubecl_environment::future::block_on(importer.sync()).unwrap();
+        importer.memory_cleanup().unwrap();
     };
     drop(input);
     release();
@@ -598,12 +648,13 @@ fn hip_graph_records_over_a_pending_import_release() {
     let n = 4usize;
     let output = client.empty(n * core::mem::size_of::<f32>());
     let released = host_floats(&[0.0; 4]);
-    let imported = client
-        .import_host_memory(&released, 0..HOST_MEMORY_ALIGNMENT_BYTES as u64)
-        .unwrap();
+    let imported = client.import_host_memory(whole(&released)).unwrap();
     add_one_on(&client, &imported, &output, n);
     drop((imported, released));
-    client.memory_cleanup().unwrap();
+    // A second import's periodic cleanup queues the first's release behind the stream, without
+    // waiting on it as an explicit cleanup does.
+    let kept = host_floats(&[0.0; 4]);
+    let _kept = client.import_host_memory(whole(&kept)).unwrap();
 
     let input = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
     record_add_one(&client, &input, &output, n);
@@ -612,4 +663,12 @@ fn hip_graph_records_over_a_pending_import_release() {
     unsafe { graph.replay() }.expect("a replay should enqueue");
     let out = client.read_one(output).unwrap();
     assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
+}
+
+/// See [`cubecl_core::runtime_tests::host_memory::test_graph_sees_host_store_to_atomic_range`].
+#[test]
+fn hip_graph_sees_host_store_to_imported_atomic_range() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = HipRuntime::client(&Default::default());
+    cubecl_core::runtime_tests::host_memory::test_graph_sees_host_store_to_atomic_range(client);
 }

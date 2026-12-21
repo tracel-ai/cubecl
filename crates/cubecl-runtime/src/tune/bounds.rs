@@ -2,7 +2,7 @@ use core::time::Duration;
 
 use alloc::vec::Vec;
 
-use crate::config::autotune::AutotuneLevel;
+use crate::config::autotune::{AutotuneConfig, AutotuneLevel};
 use crate::throughput::ResourceBound;
 
 /// What a tune of one key is measured against: the throughput bounds of its problem, and the cost
@@ -75,6 +75,20 @@ impl Thresholds {
             AutotuneLevel::Balanced => Self::uniform_fraction(0.8),
             AutotuneLevel::Extensive => Self::uniform_fraction(0.95),
             AutotuneLevel::Full => Self::UNBOUNDED,
+        }
+    }
+
+    /// The fraction of peak an [`AutotuneConfig`] settles for: [`UNBOUNDED`](Self::UNBOUNDED) at
+    /// [`AutotuneLevel::Full`], else its explicit
+    /// [`threshold_fraction`](AutotuneConfig::threshold_fraction) when set, falling back to
+    /// [`for_level`](Self::for_level).
+    pub const fn for_config(config: &AutotuneConfig) -> Self {
+        if matches!(config.level, AutotuneLevel::Full) {
+            return Self::UNBOUNDED;
+        }
+        match config.threshold_fraction {
+            Some(fraction) => Self::uniform_fraction(fraction),
+            None => Self::for_level(&config.level),
         }
     }
 }
@@ -217,6 +231,42 @@ mod tests {
             Thresholds::for_level(&AutotuneLevel::Full),
             Thresholds::UNBOUNDED
         );
+    }
+
+    #[test]
+    fn for_config_uses_explicit_threshold_fraction_over_level() {
+        let config = AutotuneConfig {
+            level: AutotuneLevel::Balanced,
+            threshold_fraction: Some(0.95),
+            ..Default::default()
+        };
+        assert_eq!(
+            Thresholds::for_config(&config),
+            Thresholds::uniform_fraction(0.95)
+        );
+    }
+
+    #[test]
+    fn for_config_falls_back_to_level_without_override() {
+        let config = AutotuneConfig {
+            level: AutotuneLevel::Balanced,
+            threshold_fraction: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            Thresholds::for_config(&config),
+            Thresholds::for_level(&AutotuneLevel::Balanced)
+        );
+    }
+
+    #[test]
+    fn for_config_keeps_full_unbounded_even_with_override() {
+        let config = AutotuneConfig {
+            level: AutotuneLevel::Full,
+            threshold_fraction: Some(0.95),
+            ..Default::default()
+        };
+        assert_eq!(Thresholds::for_config(&config), Thresholds::UNBOUNDED);
     }
 
     #[test]

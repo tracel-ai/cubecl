@@ -2,12 +2,11 @@
 //! with every test that switches the environment, which would reset the tables under them.
 
 use super::*;
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
-use cubecl_environment::persistence::{MemoryStorage, Namespace};
+use cubecl_environment::persistence::Namespace;
 
 const KEY: &str = "matmul-64x64";
 /// Sorts before [`CURRENT`], so a table read in key order meets it first.
@@ -109,7 +108,6 @@ fn a_reset_drops_the_tunes_of_the_switched_environment() {
 #[serial_test::serial]
 fn opening_a_table_drops_the_earlier_layouts_only() {
     use crate::config::RuntimeConfig;
-    use cubecl_environment::bytes::Bytes;
     use cubecl_environment::persistence::{self, NamespaceRoot};
 
     let root = tempfile::tempdir().unwrap();
@@ -124,21 +122,22 @@ fn opening_a_table_drops_the_earlier_layouts_only() {
         at("layout-v2/cuda_l4/conv"),
         "throughput/0.11.0/probe-v2/cuda_l4".to_string(),
     ];
+    let database = persistence::Database::open_active()
+        .expect("the active environment's database should open");
     for namespace in core::iter::once(&stale).chain(&kept) {
-        persistence::open(namespace).insert(
-            b"key",
-            Bytes::from_bytes_vec(alloc::vec![1]),
-            persistence::Origin::Local,
-        );
+        database.insert(namespace, b"key", &[1], persistence::Origin::Local);
     }
 
     TuneTracker::<String>::open(TuneTableName {
         hardware: "cuda_l4",
         tuner: "matmul",
         refuses_register_spills: false,
+        opt_level: crate::config::compilation::OptimizationLevel::O3,
     });
 
-    let mut left = persistence::namespaces();
+    let mut left = persistence::Database::open_active()
+        .expect("the active environment's database should open")
+        .namespaces();
     left.retain(|namespace| *namespace == stale || kept.contains(namespace));
     left.sort();
     kept.sort();
@@ -217,6 +216,46 @@ fn a_stored_tune_leaves_the_tunes_of_older_lists() {
     assert_eq!(stored(table), [pair(KEY, STALE), pair(KEY, CURRENT)]);
 }
 
+#[test]
+#[serial_test::serial]
+fn an_unmeasured_tune_from_a_stale_generation_is_ignored() {
+    let mut tracker = tracker_over("tune-cache-tests/unmeasured-stale");
+    let stale = tracker.table.generation.wrapping_add(u32::MAX / 2);
+
+    tracker.track_unmeasured_tune(KEY.to_string(), 1, stale);
+
+    assert!(matches!(
+        tracker.decided(&KEY.to_string()),
+        TuneAnswer::Miss
+    ));
+}
+
+#[test]
+#[serial_test::serial]
+fn an_unmeasured_tune_after_an_environment_switch_is_ignored() {
+    let mut tracker = tracker_over("tune-cache-tests/unmeasured-switched");
+    let stale = tracker.table.generation.wrapping_add(u32::MAX / 2);
+    tracker.table.generation = stale;
+
+    tracker.track_unmeasured_tune(KEY.to_string(), 1, stale);
+
+    assert!(tracker.keys.is_empty());
+}
+
+#[test]
+#[serial_test::serial]
+fn an_unmeasured_tune_for_the_current_generation_is_recorded() {
+    let mut tracker = tracker_over("tune-cache-tests/unmeasured-current");
+    let current = tracker.table.generation;
+
+    tracker.track_unmeasured_tune(KEY.to_string(), 1, current);
+
+    assert!(matches!(
+        tracker.decided(&KEY.to_string()),
+        TuneAnswer::Hit { winner_index: 1 }
+    ));
+}
+
 /// A tracker over the in-memory table `table`.
 fn tracker_over(table: &str) -> TuneTracker<String> {
     TuneTracker::with_store(
@@ -235,7 +274,7 @@ fn tracker_over(table: &str) -> TuneTracker<String> {
 fn tunes(table: &str) -> Store<TuneEntry<String>, StoredTune> {
     Store::new(
         StoreOptions::new()
-            .storage_with(Box::new(MemoryStorage::new(table)), Namespace::new(table))
+            .shared_memory(Namespace::new(table))
             .cache(CacheOption::Lazy),
     )
 }
@@ -245,10 +284,7 @@ fn uses(table: &str) -> Store<TuneEntry<String>, ()> {
     let namespace = alloc::format!("used-by-tests/{table}");
     Store::new(
         StoreOptions::new()
-            .storage_with(
-                Box::new(MemoryStorage::new(&namespace)),
-                Namespace::new(&namespace),
-            )
+            .shared_memory(Namespace::new(&namespace))
             .cache(CacheOption::Lazy),
     )
 }

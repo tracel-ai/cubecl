@@ -51,14 +51,11 @@ pub(super) fn compile_manual_mma(op: &MmaManualOp, ctx: &Context) -> String {
         (0..len).map(|i| format!("{ptr}[{i}]")).join(", ")
     };
 
-    // On RDNA4, A and B lay out their registers alike, each lane holding one row of A or one
-    // column of B. Handing the instruction B as its A and A as its B computes the transposed
-    // product, which leaves each lane one row of the accumulator: the same layout as A, so a
-    // product can feed the next one as its A without leaving registers.
-    let (frag_a, frag_b) = match amd_wmma(ctx) {
-        AmdWmma::Rdna3 => (frag_a, frag_b),
-        AmdWmma::Rdna4 => (frag_b, frag_a),
-    };
+    // A and B lay out their registers alike, each lane holding one row of A or one column of B.
+    // Handing the instruction B as its A and A as its B computes the transposed product, which
+    // leaves each lane cells of one row of the accumulator, as A holds them, so a product can feed
+    // the next one as its A without leaving registers.
+    let (frag_a, frag_b) = (frag_b, frag_a);
     let frag_a = frag(frag_a, ab_elems);
     let frag_b = frag(frag_b, ab_elems);
     // C matrix needs to be padded for f16, because it only uses the low bytes. The simplest way is
