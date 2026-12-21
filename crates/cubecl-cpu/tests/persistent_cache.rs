@@ -109,12 +109,15 @@ fn test_cold_vs_warm_launch() {
     store.scan(|k, v| entries.push((k, v)));
     assert_eq!(entries.len(), 1);
     let (_, entry) = entries.pop().unwrap();
-    let warm_engine = PlironEngine::from_object(
-        &entry.object,
-        &entry.entrypoint_name,
-        cubecl_llvm::KernelRequirements::default(),
-        vec![],
-    )
+    // SAFETY: the entry holds the object the CPU runtime compiled for this kernel.
+    let warm_engine = unsafe {
+        PlironEngine::from_object(
+            &entry.object,
+            &entry.entrypoint_name,
+            cubecl_llvm::KernelRequirements::default(),
+            vec![],
+        )
+    }
     .expect("from_object loads valid engine");
     assert!(
         warm_engine.take_object_bytes().is_none(),
@@ -351,12 +354,15 @@ fn test_object_bytes_not_retained() {
 
     // 1. Simulating warm load (PlironEngine::from_object):
     // Warm-loaded engine must have 0 object bytes retained in memory.
-    let warm_engine = PlironEngine::from_object(
-        &entry.object,
-        &entry.entrypoint_name,
-        cubecl_llvm::KernelRequirements::default(),
-        vec![],
-    )
+    // SAFETY: the entry holds the object the CPU runtime compiled for this kernel.
+    let warm_engine = unsafe {
+        PlironEngine::from_object(
+            &entry.object,
+            &entry.entrypoint_name,
+            cubecl_llvm::KernelRequirements::default(),
+            vec![],
+        )
+    }
     .expect("from_object succeeds");
     assert!(
         warm_engine.take_object_bytes().is_none(),
@@ -377,11 +383,10 @@ fn test_object_bytes_not_retained() {
 /// race did.
 #[test]
 fn a_prune_keeps_only_the_kernel_the_work_launched() {
-    use cubecl_environment::environment::{EnvironmentId, PruneOptions};
-    use cubecl_server::compiler::WorkLaunchStore;
+    use cubecl_environment::environment::{BuildStamp, EnvironmentId, PruneOptions, UsedContent};
     use cubecl_server::prune::Prune;
     use cubecl_server::server::Handle;
-    use cubecl_server::tune::{Tunable, TunableSet, TuneCacheResult, Tuner};
+    use cubecl_server::tune::{LocalTuner, Tunable, TunableSet};
 
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("prune");
@@ -418,16 +423,10 @@ fn a_prune_keeps_only_the_kernel_the_work_launched() {
     let set = TunableSet::<String, Inputs, ()>::new_cloning_inputs(|_: &Inputs| "add".to_string())
         .with(Tunable::new("plus_one", adding(1)))
         .with(Tunable::new("plus_two", adding(2)));
-    let key = "add".to_string();
-    let tuner: Tuner<String> = Tuner::new("pruned", &client.hardware_identity());
+    let tuner = LocalTuner::<String, u8>::new("pruned");
 
-    let answer = tuner.check_tune(&key, &inputs, &set, &client, None);
-    let TuneCacheResult::Hit { fastest_index } = answer else {
-        panic!("the tune answers inline: {answer:?}");
-    };
-    set.fastest(fastest_index)
-        .execute(inputs.clone())
-        .expect("the pick runs");
+    // Tunes the key, then runs the pick as the work.
+    tuner.execute(&0, &client, std::sync::Arc::new(set), inputs.clone());
     // Read back, so the server has loaded the pick's kernel for the work.
     let _ = client.read_one_unchecked(inputs.2.clone());
     let pruned = EnvironmentId::active()
@@ -437,12 +436,13 @@ fn a_prune_keeps_only_the_kernel_the_work_launched() {
     assert_eq!(pruned.kernels.removed, 1, "{pruned:?}");
     assert_eq!(pruned.kernels.kept, 1, "{pruned:?}");
     let database = Database::open_active().unwrap();
+    let recorded = UsedContent::Kernels.namespace(BuildStamp::current());
     let mut work = Vec::new();
     let mut stored = Vec::new();
     let mut variants = Vec::new();
     for namespace in database.namespaces() {
         database.scan(&namespace, &mut |key, value| {
-            if namespace.starts_with(WorkLaunchStore::ROOT) {
+            if namespace == recorded.as_str() {
                 work.push(ciborium::from_reader::<u128, _>(key).unwrap());
             } else if namespace.starts_with("cpu")
                 && let Some(artifact) = KernelCacheKey::from_entry(key, value)

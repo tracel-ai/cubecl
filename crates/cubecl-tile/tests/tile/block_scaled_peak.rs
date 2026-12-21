@@ -16,9 +16,10 @@
 //!     -- block_scaled_peak --ignored --nocapture
 //! ```
 
+use cubecl_tile::stage::Pipelining;
 use std::time::Instant;
 
-use crate::support::{HostData, HostDataType, TestInput};
+use crate::support::{HostData, HostDataType, TestInput, ValidationResult};
 use cubecl::{
     client::Client, ir::FloatKind, ir::types::Fp8Format, prelude::*, quant::scheme::QuantValue,
     zspace::Shape,
@@ -83,8 +84,15 @@ fn block_scaled_peak<E: Numeric>(
             Semiring::SumProd,
         );
         let walk = cube.over(&steps);
-        let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, 1usize, None);
-        stages.pipelined(walk, |slot, region| {
+        let mut stages = Stages::smem(
+            &walk,
+            &a,
+            &b,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(walk, |slot, region| {
             let acc_r = acc.at(region);
             slot.consume(|a_s, b_s| {
                 let a_s = a_s.mul(&a_scales.tile(&space).at(region));
@@ -124,8 +132,15 @@ fn float_peak(
         let (a, b, c) = (a.at(&cube), b.at(&cube), c.at(&cube));
         let acc = c.accumulator::<f32>(&a, &b, Semiring::SumProd);
         let walk = cube.over(&steps);
-        let mut stages = Stages::smem(&walk, &a, &b, StageStorage::Strided, 1usize, None);
-        stages.pipelined(walk, |slot, region| {
+        let mut stages = Stages::smem(
+            &walk,
+            &a,
+            &b,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(walk, |slot, region| {
             let acc_r = acc.at(region);
             slot.consume(|a_s, b_s| {
                 for plane in region {
@@ -361,6 +376,8 @@ fn launch_f16(
 fn check_repeated_stage(form: ScaleForm) {
     let client = cubecl::test_device().client();
     if !super::block_scaled::offers_nvfp4(&client) {
+        ValidationResult::Skipped("the device offers no NVFP4 matrix instruction".to_string())
+            .enforce();
         return;
     }
     let (m, n, k) = BOX;

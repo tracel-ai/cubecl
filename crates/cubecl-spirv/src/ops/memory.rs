@@ -253,15 +253,22 @@ fn lower_shared_explicit(
         let value_ty = slice.value_ty(ctx).get_type(ctx);
         set_operation_result_name(ctx, slice.get_operation(), 0, Some(ident("_spirv_shared")));
         let name = slice.get_result(ctx).unique_name(ctx);
-        shared_size += value_ty.size(ctx);
+        let offset = slice.offset(ctx).0;
+        // Aliased workgroup blocks can reuse bytes from earlier slices.
+        shared_size = shared_size.max(offset + value_ty.size(ctx));
         entry_args.push(name.clone());
 
         let value_ty = ty_to_spirv_dialect_explicit_layout(ctx, value_ty);
         let value_ptr = PointerType::get(ctx, value_ty, StorageClass::Workgroup).to_handle();
-        let offset = slice.offset(ctx).0 as u32;
         let block_dec = DecorationInfo::unit(Decoration::Block);
-        let block =
-            StructType::get(ctx, vec![value_ty], vec![offset], vec![], vec![block_dec]).into();
+        let block = StructType::get(
+            ctx,
+            vec![value_ty],
+            vec![offset as u32],
+            vec![],
+            vec![block_dec],
+        )
+        .into();
         let block_ptr = PointerType::get(ctx, block, StorageClass::Workgroup).to_handle();
 
         let var = GlobalVariableOp::new(ctx, block, StorageClass::Workgroup, name.clone(), None);

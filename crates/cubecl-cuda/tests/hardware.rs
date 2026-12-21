@@ -2,6 +2,7 @@
 
 use cubecl_cuda::CudaRuntime;
 use cubecl_server::runtime::Runtime;
+use cubecl_std::throughput::measure_device_peaks;
 
 /// The L2 is reported as the last-level cache: every NVIDIA GPU has one, and a
 /// consumer that sizes a read past the cache reads past an assumed size
@@ -15,4 +16,22 @@ fn the_last_level_cache_is_the_l2() {
         .last_level_cache_size
         .expect("the driver reports the L2");
     assert!(bytes >= 1 << 20, "an L2 of {bytes} bytes");
+}
+
+/// Every peak the device lists — including manual and block-scaled matrix instructions — measures
+/// to a positive rate.
+#[test]
+fn every_device_peak_measures_on_cuda() {
+    let client = CudaRuntime::client(&Default::default());
+    let peaks = measure_device_peaks(&client);
+    assert!(!peaks.is_empty(), "a CUDA device should list peaks");
+    for (key, result) in peaks {
+        let value = result.unwrap_or_else(|err| panic!("peak {key:?} should measure: {err}"));
+        let formatted = value.format(&key);
+        eprintln!("{key:?} => {formatted}");
+        assert!(
+            value.ops_count > 0 && !value.duration.is_zero(),
+            "peak {key:?} should report a positive rate, got {value:?}"
+        );
+    }
 }

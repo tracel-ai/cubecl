@@ -2,7 +2,7 @@ use std::vec::Vec;
 
 use super::*;
 use crate::device::{Device, DeviceId, DeviceService};
-use cubecl_environment::sync::Arc;
+use crate::sync::Arc;
 
 #[test]
 fn test_concurrent_increment() {
@@ -66,6 +66,57 @@ fn test_recursive_execution_different_state() {
     });
 }
 
+#[test]
+fn test_a_service_failing_to_start_leaves_the_other_services_of_its_device_serving() {
+    let context = DeviceFixture::new(
+        DeviceHandle::<TestDeviceState<1>>::new,
+        DeviceHandle::<TestDeviceState<1>>::shutdown,
+    );
+    let device_id = context.device_id();
+    // Touch the sibling first so lazy transports have it initialized before the failure.
+    assert_eq!(context.submit_blocking(|state| state.counter).unwrap(), 0);
+
+    let started = std::panic::catch_unwind(move || {
+        DeviceHandle::<UnavailableService>::new(device_id).submit_blocking(|_state| {})
+    });
+
+    let payload = started.expect_err("starting an unavailable service should panic");
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| {
+            payload
+                .downcast_ref::<std::string::String>()
+                .map(|message| message.as_str())
+        })
+        .expect("the start panic should carry a string message");
+    assert!(
+        message.contains("the device this service starts on is unavailable"),
+        "unexpected panic message: {message}"
+    );
+    assert_eq!(context.submit_blocking(|state| state.counter).unwrap(), 0);
+}
+
+#[test]
+fn try_get_returns_none_when_unregistered() {
+    let unused = next_test_device_id();
+    assert!(DeviceHandle::<UnavailableService>::try_get(unused).is_none());
+}
+
+#[test]
+fn try_get_returns_initialized_service() {
+    let context = DeviceFixture::new(
+        DeviceHandle::<TestDeviceState<1>>::new,
+        DeviceHandle::<TestDeviceState<1>>::shutdown,
+    );
+    // Touch the service so lazy transports initialize it.
+    assert_eq!(context.submit_blocking(|state| state.counter).unwrap(), 0);
+
+    let existing = DeviceHandle::<TestDeviceState<1>>::try_get(context.device_id())
+        .expect("try_get should find an initialized service");
+    assert_eq!(existing.submit_blocking(|state| state.counter).unwrap(), 0);
+}
+
 #[derive(Debug, Clone, Default, new)]
 /// Type is only to create different type ids. Device ids come from the test fixture,
 /// so this only exists to keep the [`Device`] implementation below compiling.
@@ -96,6 +147,18 @@ impl<const TYPE: u8> Device for TestDevice<TYPE> {
 impl<const T: usize> DeviceService for TestDeviceState<T> {
     fn init(_device_id: DeviceId) -> Self {
         TestDeviceState { counter: 0 }
+    }
+
+    fn utilities(&self) -> ServerUtilitiesHandle {
+        Arc::new(())
+    }
+}
+
+struct UnavailableService;
+
+impl DeviceService for UnavailableService {
+    fn init(_device_id: DeviceId) -> Self {
+        panic!("the device this service starts on is unavailable");
     }
 
     fn utilities(&self) -> ServerUtilitiesHandle {

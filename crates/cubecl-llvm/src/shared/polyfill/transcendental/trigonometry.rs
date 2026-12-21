@@ -86,6 +86,99 @@ fn cos_sin_quadrant<N: Size>(
     )
 }
 
+/// Where `atan` switches from its series to the `pi/4` identity.
+const TAN_PI_8: f32 = 0.414_213_57;
+
+// Degree-six fit of atan(u)/u in u² over [0, tan(pi/8)].
+const ATAN_0: f32 = 1.0;
+const ATAN_1: f32 = -0.333_333_3;
+const ATAN_2: f32 = 0.199_998_99;
+const ATAN_3: f32 = -0.142_820_02;
+const ATAN_4: f32 = 0.110_456_55;
+const ATAN_5: f32 = -0.084_855_3;
+const ATAN_6: f32 = 0.047_691_512;
+
+#[cube]
+pub fn atan<F: Float, N: Size>(x: Vector<F, N>) -> Vector<F, N> {
+    let input = Vector::<f32, N>::cast_from(x);
+    let magnitude = input.abs();
+
+    // Fold the argument into [0, 1], then add pi/2 back for the folded half.
+    let reciprocal = magnitude.greater_than(&Vector::new(1.0f32));
+    let ratio = select_many(reciprocal, Vector::new(1.0f32) / magnitude, magnitude);
+
+    let angle = atan_unit(ratio);
+    let angle = select_many(
+        reciprocal,
+        Vector::new(core::f32::consts::FRAC_PI_2) - angle,
+        angle,
+    );
+    Vector::<F, N>::cast_from(copy_sign(angle, input))
+}
+
+/// `atan(t)` for `t` in `[0, 1]`.
+#[cube]
+fn atan_unit<N: Size>(t: Vector<f32, N>) -> Vector<f32, N> {
+    // `atan(t) = pi/4 + atan((t - 1) / (t + 1))`, and the remainder is within
+    // `tan(pi/8)` of zero for `t` past that point.
+    let steep = t.greater_than(&Vector::new(TAN_PI_8));
+    let one = Vector::new(1.0f32);
+    let folded = (t - one) / (t + one);
+    let u = select_many(steep, folded, t);
+
+    let series = u * horner(
+        u * u,
+        comptime![[ATAN_0, ATAN_1, ATAN_2, ATAN_3, ATAN_4, ATAN_5, ATAN_6]],
+    );
+    select_many(
+        steep,
+        Vector::new(core::f32::consts::FRAC_PI_4) + series,
+        series,
+    )
+}
+
+#[cube]
+pub fn atan2<F: Float, N: Size>(y: Vector<F, N>, x: Vector<F, N>) -> Vector<F, N> {
+    let y = Vector::<f32, N>::cast_from(y);
+    let x = Vector::<f32, N>::cast_from(x);
+    let (ay, ax) = (y.abs(), x.abs());
+    let (high, low) = (ay.max(ax), ay.min(ax));
+
+    // atan of the smaller over the larger, in [0, pi/4], with the axis cases taken out.
+    let zero = Vector::new(0.0f32);
+    let ratio = select_many(high.equal(&zero), zero, low / high);
+    let infinite = Vector::new(f32::INFINITY);
+    let both_infinite = ay.equal(&infinite).vec_and(ax.equal(&infinite));
+    let ratio = select_many(both_infinite, Vector::new(1.0f32), ratio);
+    // min and max ignore a NaN, so the ratio above would too.
+    let ratio = select_many(ay.is_nan().or(ax.is_nan()), Vector::new(f32::NAN), ratio);
+
+    let angle = atan_unit(ratio);
+    let angle = select_many(
+        ay.greater_than(&ax),
+        Vector::new(core::f32::consts::FRAC_PI_2) - angle,
+        angle,
+    );
+
+    // The quadrants come from the signs, zeros included.
+    let sign = Vector::new(0x8000_0000u32);
+    let negative_x = (Vector::<u32, N>::reinterpret(x) & sign).not_equal(&Vector::new(0u32));
+    let angle = select_many(
+        negative_x,
+        Vector::new(core::f32::consts::PI) - angle,
+        angle,
+    );
+    Vector::<F, N>::cast_from(copy_sign(angle, y))
+}
+
+/// `magnitude` with the sign bit of `sign`, which keeps a signed zero.
+#[cube]
+fn copy_sign<N: Size>(magnitude: Vector<f32, N>, sign: Vector<f32, N>) -> Vector<f32, N> {
+    let mask = Vector::new(0x8000_0000u32);
+    let sign = Vector::<u32, N>::reinterpret(sign) & mask;
+    Vector::<f32, N>::reinterpret(Vector::<u32, N>::reinterpret(magnitude) | sign)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::base::{evaluate, worst_relative_error};
@@ -104,5 +197,18 @@ mod tests {
 
         assert!(sine < 8e-9, "sine worst relative error {sine}");
         assert!(cosine < 6e-9, "cosine worst relative error {cosine}");
+    }
+
+    #[test]
+    fn the_series_fits_the_arctangent_over_the_reduced_interval() {
+        let limit = f64::from(TAN_PI_8);
+        let worst = worst_relative_error(0.0, limit, f64::atan, |u| {
+            u * evaluate(
+                &[ATAN_0, ATAN_1, ATAN_2, ATAN_3, ATAN_4, ATAN_5, ATAN_6],
+                u * u,
+            )
+        });
+
+        assert!(worst < 2e-7, "worst relative error {worst}");
     }
 }

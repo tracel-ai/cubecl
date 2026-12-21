@@ -30,7 +30,12 @@ pub(crate) fn handle_command(
                 "cubecl-metal".to_string(),
             ]);
         }
+        // `--only` names every crate to test, so the feature runs of other crates are left out.
+        let feature_runs = args.only.is_empty();
         base_commands::test::handle_command(args.try_into().unwrap(), env, context)?;
+        if !feature_runs {
+            return Ok(());
+        }
         // Specific additional commands to test specific features
         // cubecl-wgpu with exclusive-memory-only
         build_helpers::custom_crates_tests(
@@ -39,6 +44,14 @@ pub(crate) fn handle_command(
             None,
             None,
             "std with exclusive_memory_only",
+        )?;
+        // cubecl-cpp with its CUDA and HIP targets enabled alongside the default Metal one.
+        build_helpers::custom_crates_tests(
+            vec!["cubecl-cpp"],
+            vec!["--features", "cuda,hip,metal", "--lib"],
+            None,
+            None,
+            "CUDA, HIP and Metal targets",
         )?;
         // cubecl-llvm with its GPU targets and the perf jitdump. Only the excluded runtimes turn
         // them on, and their offline tests need no device. LLVM writes the jitdump on Linux only.

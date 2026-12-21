@@ -441,7 +441,7 @@ fn steps_through_local_array(ctx: &Context, looped: Ptr<Operation>) -> bool {
             let steps = op.as_op::<IndexOp>(ctx).is_some_and(|index| {
                 index
                     .base(ctx)
-                    .get_root_defining_op(ctx)
+                    .get_root_ptr_defining_op(ctx)
                     .and_then(|def| Operation::get_op::<DeclareVariableOp>(def, ctx))
                     .is_some_and(|declare| declare.addr_space(ctx).0 == AddressSpace::Local)
                     && varies_per_turn(ctx, index.index(ctx), *looped, seen)
@@ -570,6 +570,7 @@ mod tests {
         // AMDGPU's own cost model already unrolls these, and the CPU has no such loop hint.
         #[cfg(feature = "amdgpu")]
         assert_eq!(asked(LlvmTarget::AmdGpu), None);
+        #[cfg(feature = "cpu")]
         assert_eq!(asked(LlvmTarget::Cpu), None);
     }
 
@@ -579,17 +580,20 @@ mod tests {
         assert_eq!(asked(LlvmTarget::Nvptx), Some(LoopHint::UnrollDisable));
         #[cfg(feature = "amdgpu")]
         assert_eq!(asked(LlvmTarget::AmdGpu), None);
+        #[cfg(feature = "cpu")]
         assert_eq!(asked(LlvmTarget::Cpu), None);
     }
 
     #[test]
     fn any_other_loop_is_left_to_the_cost_model() {
-        for target in [
+        let targets: &[LlvmTarget] = &[
             LlvmTarget::Nvptx,
             #[cfg(feature = "amdgpu")]
             LlvmTarget::AmdGpu,
+            #[cfg(feature = "cpu")]
             LlvmTarget::Cpu,
-        ] {
+        ];
+        for &target in targets {
             assert_eq!(LoopShape::Other.hint(target), None, "{target:?}");
         }
     }

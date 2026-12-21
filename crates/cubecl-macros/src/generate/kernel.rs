@@ -4,9 +4,12 @@ use darling::usage::{CollectLifetimes as _, CollectTypeParams as _, GenericsExt 
 use inflections::case::to_snake_case;
 use proc_macro2::{Literal, TokenStream};
 use quote::{ToTokens, format_ident, quote, quote_spanned};
-use syn::{Ident, TypeParamBound, parse_quote};
+use syn::{
+    FnArg, Ident, Receiver, ReceiverKind, Token, TypeParamBound, parse_quote, spanned::Spanned,
+};
 
 use crate::{
+    expression::Expression,
     generate::statement::name_debug_var,
     parse::{
         kernel::{
@@ -16,6 +19,7 @@ use crate::{
         signature::KernelReturns,
     },
     paths::{core_type, frontend_type, prelude_type},
+    statement::Statement,
 };
 
 impl ToTokens for ExecutionMode {
@@ -40,7 +44,33 @@ impl KernelFn {
         })
     }
 
+    /// Owned `self` needs to be read from a place if the receiver is a place expression
+    fn patch_self_place(&mut self) {
+        if let Some(FnArg::Receiver(
+            rec @ Receiver {
+                kind: ReceiverKind::Value,
+                ..
+            },
+        )) = &mut self.sig.receiver_arg
+            && let KernelBody::Block(block) = &mut self.body
+        {
+            let read_receiver = prelude_type("__expand_read_receiver");
+            rec.mutability = Some(Token![mut](rec.span()));
+            let tokens = quote![self = #read_receiver(scope, self)];
+            block.inner.insert(
+                0,
+                Statement::Expression {
+                    expression: Box::new(Expression::VerbatimTerminated { tokens }),
+                    terminated: true,
+                    span: Some(rec.span()),
+                },
+            );
+        }
+    }
+
     pub fn to_tokens_mut(&mut self) -> TokenStream {
+        self.patch_self_place();
+
         let attrs = &self.attrs;
         let vis = &self.vis;
         let sig = &self.sig;
@@ -61,7 +91,7 @@ impl KernelFn {
 
         let name = &self.full_name;
 
-        let (debug_source, debug_params) = if self.context.debug_symbols {
+        let (debug_source, debug_params) = if self.context.debug_capture.is_enabled() {
             let debug_source = frontend_type("debug_source_expand");
             // Only full debug data embeds the source, so other builds don't carry every file.
             let full = self.args.forces_full_debug_info();
@@ -84,13 +114,15 @@ impl KernelFn {
             } else {
                 quote_spanned! {self.span=> file!(), #source_text, line!(), column!()}
             };
-            let debug_source = quote_spanned! {self.span=>
+            let frame_stmt = quote_spanned! {self.span=>
                 let __cube_frame = #debug_source(scope, #name, #position);
             };
+            let capture = self.context.debug_capture;
+            let debug_source = capture.gate_stmt(frame_stmt);
             let debug_params = sig
                 .runtime_params()
                 .map(|it| &it.name)
-                .map(|name| name_debug_var(&name.to_string(), &quote![#name]))
+                .map(|name| capture.gate_stmt(name_debug_var(&name.to_string(), &quote![#name])))
                 .collect();
             (debug_source, debug_params)
         } else {
@@ -131,9 +163,11 @@ impl KernelFn {
 fn trait_imports() -> TokenStream {
     let into_runtime = prelude_type("IntoRuntime");
     let assign = prelude_type("Assign");
+    let place_access = prelude_type("PlainPlaceAccess");
     quote! {
         use #into_runtime as _;
         use #assign as _;
+        use #place_access as _;
     }
 }
 
@@ -504,12 +538,13 @@ impl Launch {
                         let address_type = self.settings.address_type;
 
                         #kernel_id::new::<Self>()
-                            .address_type(address_type)
-                            .cube_dim(self.settings.cube_dim.clone())
-                            .mode(self.settings.execution_mode)
-                            .debug_info(self.settings.debug_info)
-                            .float_contraction(self.settings.float_contraction)
-                            .info(#info_ty_name #info_generics {
+                            .with_address_type(address_type)
+                            .with_cube_dim(self.settings.cube_dim.clone())
+                            .with_mode(self.settings.execution_mode)
+                            .with_debug_info(self.settings.debug_info)
+                            .with_float_contraction(self.settings.float_contraction)
+                            .with_narrow_bindings(self.settings.narrow_bindings)
+                            .with_info(#info_ty_name #info_generics {
                                 #(#info_names: self.#info_names.clone(),)*
                                 #phantom_data_init
                             })

@@ -20,8 +20,8 @@ const OH: Dimension = Dimension(4);
 const OW: Dimension = Dimension(5);
 const RW: Dimension = Dimension(6);
 
-const BLOCK: SoftwareMatmul = SoftwareMatmul::new(64);
-const ROLLED: SoftwareMatmul = SoftwareMatmul::new(1);
+const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(64);
+const ROLLED: SoftwareMatmul = SoftwareMatmul::with_register_budget(1);
 const SPLIT: SoftwareMatmul = BLOCK.split_edge();
 
 /// One operand: its buffer's shape, its spec, and the vector width it is served at.
@@ -49,7 +49,7 @@ impl Operand {
 
     /// The flat index `coord`, indexed by dimension, reads; `None` past the buffer.
     fn index(&self, coord: &[usize]) -> Option<usize> {
-        let p = &self.spec.projection;
+        let p = &self.spec.projection();
         (0..p.physical_rank()).try_fold(0, |flat, pa| {
             let terms = self.spec.dimensions().iter();
             let at = p.offset(pa).get()

@@ -1,7 +1,7 @@
 use alloc::vec;
 use core::f64::consts::PI;
 
-use cubecl_ir::{Type, cube_op, interfaces::TypedExt, prelude::*};
+use cubecl_ir::{FloatKind, Type, cube_op, interfaces::TypedExt, prelude::*};
 use num_traits::One;
 
 use crate::prelude::*;
@@ -46,6 +46,111 @@ fn signed_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Ve
     let different_signs = (remainder ^ rhs).less_than(&zero);
     let adjust = remainder.not_equal(&zero).vec_and(different_signs);
     remainder + select_many(adjust, rhs, zero)
+}
+
+const F32_FRACTION_BITS: u32 = f32::MANTISSA_DIGITS - 1;
+const F32_HEADROOM: u32 = u32::BITS - f32::MANTISSA_DIGITS;
+
+/// Truncating `f32` remainder using integer significand reduction.
+///
+/// Avoids rounding errors in `x - trunc(x / y) * y` when the quotient
+/// is large or close to an integer. See [LLVM libc's fmod algorithm].
+///
+/// [LLVM libc's fmod algorithm]: https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/libc/src/__support/FPUtil/generic/FMod.h#L60-L78
+///
+/// # Assumptions
+///
+/// Both operands have IEEE binary32 lanes.
+///
+/// # Guarantees
+///
+/// Returns NaN if either operand is NaN, the dividend is infinite, or the divisor is zero.
+/// Otherwise, the remainder is exact and has the dividend's sign, even when it is zero.
+#[cube]
+pub fn f32_remainder<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
+    let sign = Vector::new(0x8000_0000u32);
+    let lhs_bits = Vector::<u32, N>::reinterpret(lhs);
+    let x = lhs_bits & !sign;
+    let y = Vector::<u32, N>::reinterpret(rhs) & !sign;
+
+    let (x_sig, x_scale) = f32_parts(x);
+    let (y_sig, y_scale) = f32_parts(y);
+    let gap = x_scale.max(y_scale) - y_scale;
+    // Even lanes discarded below must have a nonzero divisor.
+    let residue = reduce_significand(x_sig, y_sig.max(Vector::one()), gap);
+    let result = f32_magnitude(residue, y_scale) | (lhs_bits & sign);
+    let result = select_many(x.less_than(&y), lhs_bits, result);
+
+    let inf = Vector::new(comptime!(f32::INFINITY.to_bits()));
+    let nan = Vector::new(comptime!(f32::NAN.to_bits()));
+    let invalid = x
+        .greater_equal(&inf)
+        .or(y.greater_than(&inf))
+        .or(y.equal(&Vector::zero()));
+    Vector::reinterpret(select_many(invalid, nan, result))
+}
+
+/// For a finite magnitude, `value = significand * 2^(scale - 149)`.
+/// Leaving one exponent unit in the significand supplies the implicit bit for
+/// normals. Subnormals already contain their significand and have scale zero.
+#[cube]
+fn f32_parts<N: Size>(bits: Vector<u32, N>) -> (Vector<u32, N>, Vector<u32, N>) {
+    let shift = Vector::new(F32_FRACTION_BITS);
+    let scale = (bits >> shift).max(Vector::one()) - Vector::one();
+    (bits - (scale << shift), scale)
+}
+
+/// Undo `f32_parts`, normalizing the residue as far as its scale allows.
+#[cube]
+fn f32_magnitude<N: Size>(residue: Vector<u32, N>, scale: Vector<u32, N>) -> Vector<u32, N> {
+    let shift = (residue.leading_zeros() - Vector::new(F32_HEADROOM)).min(scale);
+    let bits = (residue << shift) + ((scale - shift) << Vector::new(F32_FRACTION_BITS));
+    select_many(residue.equal(&Vector::zero()), Vector::zero(), bits)
+}
+
+/// Reduce (value * 2^gap) modulo a nonzero divisor. Each residue fits in
+/// 24 bits, leaving room to shift by eight without overflowing u32.
+#[cube]
+fn reduce_significand<N: Size>(
+    mut value: Vector<u32, N>,
+    divisor: Vector<u32, N>,
+    mut gap: Vector<u32, N>,
+) -> Vector<u32, N> {
+    // All lanes run for the largest gap. Even equal exponents need one reduction.
+    let mut max_gap = 1u32;
+    #[unroll]
+    for lane in 0..gap.vector_size() {
+        max_gap = max_gap.max(gap.extract(lane));
+    }
+    // A finished lane shifts by zero, so repeating `value % divisor` leaves it unchanged.
+    for _ in range_stepped(0u32, max_gap, F32_HEADROOM) {
+        let step = gap.min(Vector::new(F32_HEADROOM));
+        value = (value << step) % divisor;
+        gap -= step;
+    }
+    value
+}
+
+/// Floor modulo using the target's truncating remainder for `f32`.
+///
+/// # Guarantees
+///
+/// For `f32`, add the divisor only when a nonzero remainder has the opposite sign.
+/// This addition follows the target's subnormal handling. Other types use a floored quotient.
+#[cube]
+pub fn float_mod_floor<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
+    let dtype = elem_type_of::<F>().comptime();
+    if comptime!(dtype == ElemType::Float(FloatKind::F32)) {
+        let r = lhs % rhs;
+        // Float comparisons can flush a subnormal remainder to zero on GPUs.
+        let bits = Vector::<u32, N>::reinterpret(r);
+        let sign = Vector::new(0x8000_0000u32);
+        let nonzero = (bits & !sign).not_equal(&Vector::zero());
+        let signs_differ = (bits ^ Vector::<u32, N>::reinterpret(rhs)).greater_equal(&sign);
+        select_many(nonzero.vec_and(signs_differ), r + rhs, r)
+    } else {
+        lhs - rhs * (lhs / rhs).floor()
+    }
 }
 
 /// Lower NaN-preserving clamp to the corresponding binary operations.
@@ -203,18 +308,97 @@ pub fn expand_dp4a_polyfill(scope: &Scope, a: Value, b: Value, c: Value) -> Valu
     dp4a_polyfill::expand::<SizeA>(scope, a.into(), b.into(), c.into()).value(scope)
 }
 
+/// [`byte_permute()`] with shifts, of selectors below 8.
 #[cube]
-pub fn log1p<T: Float, N: Size>(input: Vector<T, N>) -> Vector<T, N> {
-    (input + Vector::one()).ln()
+pub fn byte_permute_polyfill<N: Size>(
+    low: Vector<u32, N>,
+    high: Vector<u32, N>,
+    selectors: Vector<u32, N>,
+) -> Vector<u32, N> {
+    let byte_mask = Vector::new(0xff);
+    let mut permuted = Vector::new(0);
+    #[unroll]
+    for byte in 0..4u32 {
+        let shift = Vector::new(8 * byte);
+        let selector = (selectors >> shift) & byte_mask;
+        let word = select_many(selector.less_than(&Vector::new(4)), low, high);
+        let picked = (word >> ((selector & Vector::new(3)) * Vector::new(8))) & byte_mask;
+        permuted |= picked << shift;
+    }
+    permuted
 }
 
+/// `op` lowered to [`byte_permute_polyfill`], for a target with no byte permute of its own.
+pub fn expand_byte_permute_polyfill(
+    scope: &Scope,
+    op: &cubecl_ir::dialect::bitwise::BytePermuteOp,
+) -> Value {
+    let ctx = scope.ctx();
+    let (low, high, selectors) = (op.low(ctx), op.high(ctx), op.selectors(ctx));
+    scope.register_size::<SizeA>(low.vector_size(ctx));
+    byte_permute_polyfill::expand::<SizeA>(scope, low.into(), high.into(), selectors.into())
+        .read_value(scope)
+}
+
+/// `ln(1 + x)` that stays accurate for small `|x|`.
+///
+/// `1 + x` rounds away the low bits of `x`, so `(1 + x).ln()` alone is 0 for tiny `x` and
+/// loses relative precision below about `1e-3`. Recovering those bits with `(1 + x) - 1` does
+/// not survive compilers that fold it back to `x` (the Vulkan drivers do), so near zero this
+/// uses `ln(1 + x) = 2 atanh(s)` with `s = x / (2 + x)` instead, which has no cancellation.
+/// For `|s| < 1/3` (`-0.5 < x < 1`) eight terms of the odd atanh series keep f32 within a few
+/// ulp; outside that range `1 + x` is exact or its rounding is already small relative to the
+/// result, so the plain log is used. `s` is NaN for infinite `x`, which also picks the plain log.
+#[cube]
+pub fn log1p<T: Float, N: Size>(x: Vector<T, N>) -> Vector<T, N> {
+    let two = Vector::new(T::new(2.0));
+    let s = x / (x + two);
+    let s2 = s * s;
+    let mut p = Vector::new(T::new(1.0 / 15.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 13.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 11.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 9.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 7.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 5.0));
+    p = p * s2 + Vector::new(T::new(1.0 / 3.0));
+    p = p * s2 + Vector::one();
+    let series = two * s * p;
+    let near_zero = s.abs().less_than(&Vector::new(T::new(1.0 / 3.0)));
+    select_many(near_zero, series, (x + Vector::one()).ln())
+}
+
+/// `exp(x) - 1` without losing precision for small `|x|`.
+///
+/// For `|x| < 0.5` this uses the Taylor series `x + x^2/2! + ... + x^n/n!` in Horner form, whose
+/// truncation error there is below `0.5^n / (n + 1)!` relative to the result. `n` follows the
+/// precision of `T`: `9` (about `5e-10`) is enough for f32 and narrower types, while f64 takes
+/// `n = 15` (about `1.5e-18`, under its epsilon of `2.2e-16`). Outside that range `exp(x)` is far
+/// enough from one that `exp(x) - 1` keeps full precision. The series doesn't rely on the rounding
+/// of `exp(x) - 1`, so compilers that fold `(a + 1) - 1` can't change the result. `0`, `-0`, `inf`
+/// (`inf`), `-inf` (`-1`) and `NaN` (`NaN`) are kept.
 #[cube]
 pub fn expm1<T: Float, N: Size>(x: Vector<T, N>) -> Vector<T, N> {
-    let sq = x * x;
-    let a = sq * Vector::new(T::new(0.5));
-    let b = sq * x * Vector::new(T::new(1.0 / 6.0));
-    let taylor = x + a + b;
-    let is_small = x.abs().less_than(&Vector::new(T::new(1e-5)));
+    let mut p = Vector::new(T::new(1.0 / 362_880.0));
+    if T::size_bits().comptime() > 32 {
+        // Six more terms, from x^15/15! down to x^9/9!, keep f64 within a few ulp.
+        p = Vector::new(T::new(1.0 / 1_307_674_368_000.0));
+        p = p * x + Vector::new(T::new(1.0 / 87_178_291_200.0));
+        p = p * x + Vector::new(T::new(1.0 / 6_227_020_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 479_001_600.0));
+        p = p * x + Vector::new(T::new(1.0 / 39_916_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 3_628_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 362_880.0));
+    }
+    p = p * x + Vector::new(T::new(1.0 / 40_320.0));
+    p = p * x + Vector::new(T::new(1.0 / 5_040.0));
+    p = p * x + Vector::new(T::new(1.0 / 720.0));
+    p = p * x + Vector::new(T::new(1.0 / 120.0));
+    p = p * x + Vector::new(T::new(1.0 / 24.0));
+    p = p * x + Vector::new(T::new(1.0 / 6.0));
+    p = p * x + Vector::new(T::new(0.5));
+    p = p * x + Vector::one();
+    let taylor = x * p;
+    let is_small = x.abs().less_than(&Vector::new(T::new(0.5)));
     select_many(is_small, taylor, x.exp() - Vector::one())
 }
 
@@ -240,7 +424,8 @@ fn simple_pow<T: Float, N: Size>(base: Vector<T, N>, exp: Vector<T, N>) -> Vecto
 
 #[cube]
 pub fn powf<T: Float, N: Size>(base: Vector<T, N>, exp: Vector<T, N>) -> Vector<T, N> {
-    let modulo = exp.mod_floor(Vector::new(T::new(2.0)));
+    // Halving and doubling are exact for integer exponents. Avoid a general remainder for parity.
+    let modulo = exp - (exp * Vector::new(T::new(0.5))).floor() * Vector::new(T::new(2.0));
     let is_even = modulo.equal(&Vector::zero());
     let is_odd = modulo.equal(&Vector::one());
     let is_neg_base = base.less_than(&Vector::zero());
@@ -598,74 +783,5 @@ pub mod plane {
         let inclusive = plane_reduce_inclusive::<T, N, Op>(val);
         let shfl = plane_shuffle_up(inclusive, 1);
         select(UNIT_POS_PLANE == 0, Vector::new(T::from_int(default)), shfl)
-    }
-}
-
-/// Where a lane's registers sit in the tile, for the manual `mma.sync` matrix API.
-///
-/// Unlike the cooperative API, whose fragment layout is the hardware's business, the manual one
-/// hands a kernel the registers and expects it to know which element of the tile each holds.
-/// NVIDIA documents that mapping, and every backend generating `mma.sync` has to agree with it
-/// exactly -- a kernel that indexes its own fragment differently from the way the instruction
-/// reads it computes a wrong answer rather than failing -- so it is written once here and the
-/// C++ and LLVM backends both expand it.
-///
-/// Derived from the PTX shape documentation:
-/// <https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-instructions-for-mma>
-pub mod mma {
-    use super::*;
-    use crate::ir::types::MatrixIdent;
-
-    /// The row of the tile that `lane_id`'s `i`th element holds.
-    #[cube]
-    pub fn row_index(
-        lane_id: u32,
-        i: u32,
-        #[comptime] elems_per_reg: usize,
-        #[comptime] ident: MatrixIdent,
-    ) -> u32 {
-        let elems_per_reg = elems_per_reg as u32;
-        match ident {
-            MatrixIdent::A => {
-                let group_id = lane_id / 4;
-                let odd_register = (i / elems_per_reg) & 1;
-                group_id + odd_register * 8
-            }
-            MatrixIdent::B => {
-                let thread_id_in_group = lane_id % 4;
-                let offset = thread_id_in_group * elems_per_reg + (i % elems_per_reg);
-                let reg = i / elems_per_reg;
-                offset + elems_per_reg * 4 * reg
-            }
-            MatrixIdent::Accumulator => {
-                let group_id = lane_id / 4;
-                let offset = (i << 2) & 8;
-                group_id + offset
-            }
-        }
-    }
-
-    /// The column of the tile that `lane_id`'s `i`th element holds.
-    #[cube]
-    pub fn col_index(
-        lane_id: u32,
-        i: u32,
-        #[comptime] elems_per_reg: usize,
-        #[comptime] ident: MatrixIdent,
-    ) -> u32 {
-        let elems_per_reg = elems_per_reg as u32;
-        match ident {
-            MatrixIdent::A => {
-                let thread_id_in_group = lane_id % 4;
-                let offset = thread_id_in_group * elems_per_reg + (i % elems_per_reg);
-                let group_2 = (i / (2 * elems_per_reg)) & 1;
-                offset + 4 * elems_per_reg * group_2
-            }
-            MatrixIdent::B => lane_id >> 2,
-            MatrixIdent::Accumulator => {
-                let thread_id_in_group = lane_id % 4;
-                (thread_id_in_group * 2) + (i % 2)
-            }
-        }
     }
 }

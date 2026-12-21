@@ -8,11 +8,11 @@
 #![cfg(target_vendor = "apple")]
 
 use cubecl_common::bytes::Bytes;
+use cubecl_common::stream::StreamId;
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
 use cubecl_core::runtime_tests::capture_status;
 use cubecl_core::server::Handle;
-use cubecl_environment::stream::StreamId;
 use cubecl_metal::MetalRuntime;
 use cubecl_server::runtime::Runtime;
 use std::sync::Mutex;
@@ -518,4 +518,94 @@ fn metal_graph_prepared_capture_ends_at_stop_capture() {
 fn metal_graph_work_that_panics_leaves_no_capture() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     capture_status::a_work_that_panics_leaves_no_capture::<MetalRuntime>();
+}
+
+#[cube(launch_unchecked)]
+fn high_register_pressure(input: &[f32], output: &mut [f32]) {
+    let mut regs = Array::<f32>::new(128usize);
+    let base = CUBE_POS * 1024 + (UNIT_POS as usize);
+    for i in 0..128usize {
+        regs[i] = input[(base + i) & 65535];
+    }
+    for step in 0..16usize {
+        let v = input[(base + step) & 65535];
+        for i in 0..128usize {
+            regs[i] = regs[i] * v + (i as f32);
+        }
+    }
+    let mut sum = 0.0f32;
+    for i in 0..128usize {
+        sum += regs[i];
+    }
+    if UNIT_POS == 0 {
+        output[CUBE_POS] = sum;
+    }
+}
+
+/// Replaying a captured graph whose indirect commands mix a
+/// high-register-pressure kernel at the maximum threadgroup size (1024 units)
+/// with a small-cube metadata kernel succeeds reliably without hanging the GPU
+/// (`kIOGPUCommandBufferCallbackErrorHang`).
+#[test]
+fn metal_graph_replays_high_register_pressure_large_cube() {
+    const CUBES: u32 = 76;
+    const LAUNCHES: usize = 32;
+    const REPLAYS: usize = 150;
+    const INPUT_LEN: usize = 65536;
+    const SMALL_LEN: usize = 4;
+
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = MetalRuntime::client(&Default::default());
+    let input = client.create_from_slice(f32::as_bytes(&vec![0.5f32; INPUT_LEN]));
+    let output = client.empty(CUBES as usize * core::mem::size_of::<f32>());
+    let small_out = client.empty(SMALL_LEN * core::mem::size_of::<f32>());
+
+    let run = |client: &Client| {
+        for _ in 0..LAUNCHES {
+            unsafe {
+                high_register_pressure::launch_unchecked(
+                    client,
+                    CubeCount::Static(CUBES, 1, 1),
+                    CubeDim::new_1d(1024),
+                    BufferArg::from_raw_parts(input.clone(), INPUT_LEN),
+                    BufferArg::from_raw_parts(output.clone(), CUBES as usize),
+                );
+            }
+        }
+        // Follow the heavy 1024-thread kernel with a small-cube kernel carrying
+        // metadata to ensure multi-pipeline priming preserves the maximum
+        // threadgroup/register budget and binds metadata slots cleanly.
+        add_one_tensor::launch(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(SMALL_LEN as u32),
+            unsafe { TensorArg::from_raw_parts(output.clone(), [1].into(), [SMALL_LEN].into()) },
+            unsafe { TensorArg::from_raw_parts(small_out.clone(), [1].into(), [SMALL_LEN].into()) },
+        );
+    };
+
+    let (graph, ()) = client.capture(|| run(&client)).expect("capture");
+
+    let mut expected_regs = [0.5f32; 128];
+    for _ in 0..16 {
+        for (i, reg) in expected_regs.iter_mut().enumerate() {
+            *reg = reg.mul_add(0.5, i as f32);
+        }
+    }
+    let expected: f32 = expected_regs.iter().sum();
+
+    for replay in 0..REPLAYS {
+        unsafe { graph.replay() }.expect("replay should enqueue");
+        let bytes = client
+            .read_one(small_out.clone())
+            .unwrap_or_else(|err| panic!("replay {replay} failed on device: {err}"));
+        let values = f32::from_bytes(&bytes);
+        assert_eq!(values.len(), SMALL_LEN);
+        assert!(
+            values.iter().all(|&v| (v - (expected + 1.0)).abs() < 1e-2),
+            "replay {replay} produced unexpected values (first={}, expected={})",
+            values[0],
+            expected + 1.0
+        );
+    }
 }

@@ -4,7 +4,7 @@ use cubecl_core::ir::{
     ElemType, FloatKind,
     dialect::{
         general::PrintfOp,
-        synchronization::{SyncOp, SyncPlaneStorageOp, SyncScope},
+        synchronization::{ScheduleBarrierOp, SyncOp, SyncPlaneStorageOp, SyncScope},
     },
     features::MmaConfig,
 };
@@ -77,6 +77,9 @@ metal_op!(SyncPlaneStorageOp, |_, _| {
     "simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);\n".into()
 });
 
+// MSL has no way to fence its compiler's scheduler.
+metal_op!(ScheduleBarrierOp, |_, _| String::new());
+
 // Coop Matrices dialect
 
 pub fn supported_cmma_combinations_metal(_arch: &MetalArchitecture) -> SupportedMmaCombinations {
@@ -95,6 +98,11 @@ pub fn supported_cmma_combinations_metal(_arch: &MetalArchitecture) -> Supported
             ElemType::Float(FloatKind::BF16),
             ElemType::Float(FloatKind::BF16),
             ElemType::Float(FloatKind::BF16),
+        ),
+        (
+            ElemType::Float(FloatKind::BF16),
+            ElemType::Float(FloatKind::BF16),
+            ElemType::Float(FloatKind::F32),
         ),
         (
             ElemType::Float(FloatKind::F32),

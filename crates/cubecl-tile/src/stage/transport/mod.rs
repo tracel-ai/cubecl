@@ -7,6 +7,6 @@ pub(crate) mod quantize;
 pub(crate) mod scaled;
 pub(crate) mod scanned;
 pub(crate) mod straight;
+pub(crate) mod transposed;
 
-pub(crate) use padded::Padding;
-pub(crate) use prefetch::MOST_FETCHED_SCALARS;
+pub(crate) use prefetch::{decoded_registers, fits_registers, register_budget, straight_registers};

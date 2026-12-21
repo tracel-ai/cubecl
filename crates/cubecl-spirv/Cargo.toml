@@ -33,18 +33,11 @@ std = [
     "pliron/std",
 ]
 
-tracing = [
-    "cubecl-runtime/tracing",
-    "cubecl-common/tracing",
-    "cubecl-core/tracing",
-    "cubecl-opt/tracing",
-]
 
 [dependencies]
 bitflags = { workspace = true }
 cubecl-common = { workspace = true }
 cubecl-core = { workspace = true }
-cubecl-environment = { workspace = true }
 cubecl-ir = { workspace = true, features = [
     "spirv",
 ] }

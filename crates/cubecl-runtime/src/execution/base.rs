@@ -1,4 +1,5 @@
 use super::{ProcessMode, STREAM_MODES, ServiceStream, StreamMode};
+use crate::tune::CandidateGathering;
 
 /// What a server does with one launch: the verdict its stream's mode and the
 /// process mode resolve to.
@@ -35,16 +36,19 @@ pub enum LaunchMode {
 }
 
 impl LaunchMode {
+    /// Whether the launch is discarded rather than run.
+    pub fn discards_launch(self) -> bool {
+        matches!(self, Self::Compile | Self::Queue | Self::Resolve)
+    }
+}
+
+impl LaunchMode {
     /// What a launch issued on `stream` does now.
     pub(crate) fn new(stream: ServiceStream) -> Self {
-        let mode = ProcessMode::current();
-        match (STREAM_MODES.mode(stream, mode.stream_mode()), mode) {
-            (StreamMode::Execute, _) => Self::Execute,
-            // A stream discarding its launches while the process executes
-            // queues them: they compile with the next launch that loads a
-            // kernel.
-            (StreamMode::Discard, ProcessMode::CompileOnly | ProcessMode::Execute) => Self::Queue,
-            (StreamMode::Discard, ProcessMode::CompileAndAutotune) => Self::Compile,
+        let process = ProcessMode::current();
+        match STREAM_MODES.mode(stream, process.stream_mode()) {
+            StreamMode::Execute => Self::Execute,
+            StreamMode::Discard => Self::discarded(process),
         }
     }
 
@@ -55,155 +59,44 @@ impl LaunchMode {
     /// Under a process mode that discards every launch, it follows that mode instead: such a
     /// pass compiles in batches and maps pages lazily, and a resolving launch would compile on
     /// its own and give its buffers device backing. Its recording runs nothing either.
+    ///
+    /// A launch a [`CandidateGathering`] gathers queues rather than resolves, so the buffers it
+    /// would allocate are not put in the pools: the recorded run finds only those of the launches
+    /// that resolved.
     pub(crate) fn planning(stream: ServiceStream) -> Self {
         let process = ProcessMode::current();
-        match (STREAM_MODES.mode(stream, StreamMode::Discard), process) {
-            (StreamMode::Execute, _) => Self::Execute,
-            (StreamMode::Discard, ProcessMode::Execute) => Self::Resolve,
-            (StreamMode::Discard, ProcessMode::CompileOnly) => Self::Queue,
-            (StreamMode::Discard, ProcessMode::CompileAndAutotune) => Self::Compile,
+        let stream_mode = STREAM_MODES.mode(stream, StreamMode::Discard);
+        match (stream_mode, process, CandidateGathering::is_open()) {
+            (StreamMode::Execute, _, _) => Self::Execute,
+            (StreamMode::Discard, ProcessMode::Execute, false) => Self::Resolve,
+            (StreamMode::Discard, _, _) => Self::discarded(process),
         }
     }
 
-    /// Whether the launch is discarded rather than run.
-    pub fn discards_launch(self) -> bool {
-        matches!(self, Self::Compile | Self::Queue | Self::Resolve)
+    /// What a launch discarded under `process` does.
+    fn discarded(process: ProcessMode) -> Self {
+        match (process, CandidateGathering::is_open()) {
+            (_, true) => Self::Queue,
+            (ProcessMode::CompileOnly | ProcessMode::Execute, false) => Self::Queue,
+            (ProcessMode::CompileAndAutotune, false) => Self::Compile,
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::{ProcessModeOverride, StatisticsCollector};
+mod small_tests {
     use super::*;
-    use cubecl_common::device::{DeviceId, ServiceId};
-    use cubecl_environment::stream::StreamId;
-    // `serial_test`'s macro expands to `vec!`, which a `no_std` crate has to
-    // bring in itself.
-    use alloc::vec;
 
-    /// The service of device `index`.
-    fn device(index: u16) -> ServiceId {
-        ServiceId::of::<()>(DeviceId {
-            type_id: 0,
-            index_id: index,
-        })
-    }
-
-    /// Stream `value`.
-    fn stream(value: u64) -> StreamId {
-        StreamId { value }
-    }
-
-    /// The verdict is a table of a stream's mode and the process mode.
     #[test]
-    #[serial_test::serial]
-    fn a_launch_follows_its_stream_and_the_process_mode() {
-        let collector = StatisticsCollector::new();
-        let seventh = ServiceStream {
-            service: device(0),
-            stream: stream(7),
-        };
-        let mode = || LaunchMode::new(seventh);
-        assert_eq!(mode(), LaunchMode::Execute);
-        {
-            let compile = ProcessModeOverride::new(ProcessMode::CompileOnly, &collector);
-            assert_eq!(mode(), LaunchMode::Queue);
-            core::mem::drop(compile);
-        }
-        {
-            let tune = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
-            assert_eq!(mode(), LaunchMode::Compile);
-            core::mem::drop(tune);
-        }
-        {
-            // A stream discarding its launches while the process executes
-            // queues them.
-            let queuing = STREAM_MODES.set(StreamMode::Discard, seventh);
-            assert_eq!(mode(), LaunchMode::Queue);
-            core::mem::drop(queuing);
-        }
-        let execute = ProcessModeOverride::new(ProcessMode::Execute, &collector);
-        assert_eq!(mode(), LaunchMode::Execute);
-        core::mem::drop(execute);
-    }
-
-    /// A launch of a planning stream resolves, unless an override runs it: what a tune
-    /// measuring inside the planning run opens.
-    #[test]
-    #[serial_test::serial]
-    fn a_planning_stream_resolves_unless_an_override_runs_it() {
-        let planning = ServiceStream {
-            service: device(0),
-            stream: stream(9),
-        };
-        assert_eq!(LaunchMode::planning(planning), LaunchMode::Resolve);
-        let measuring = STREAM_MODES.set(StreamMode::Execute, planning);
-        assert_eq!(LaunchMode::planning(planning), LaunchMode::Execute);
-        core::mem::drop(measuring);
-        let gathering = STREAM_MODES.set(StreamMode::Discard, planning);
-        assert_eq!(LaunchMode::planning(planning), LaunchMode::Resolve);
-        core::mem::drop(gathering);
+    fn a_resolving_launch_is_discarded() {
         assert!(LaunchMode::Resolve.discards_launch());
     }
 
-    /// Under a process mode that discards every launch, a planning stream's launches follow that
-    /// mode: they compile in its batches and leave lazy pages unmapped.
     #[test]
-    #[serial_test::serial]
-    fn a_planning_stream_follows_a_discarding_process_mode() {
-        let collector = StatisticsCollector::new();
-        let planning = ServiceStream {
-            service: device(0),
-            stream: stream(10),
-        };
-        let compile = ProcessModeOverride::new(ProcessMode::CompileOnly, &collector);
-        assert_eq!(LaunchMode::planning(planning), LaunchMode::Queue);
-        core::mem::drop(compile);
-        let tune = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
-        assert_eq!(LaunchMode::planning(planning), LaunchMode::Compile);
-        core::mem::drop(tune);
-    }
-
-    /// A stream's mode overrides the process mode's default for that stream of
-    /// that device alone, the newest override deciding, and overrides drop
-    /// in any order.
-    #[test]
-    #[serial_test::serial]
-    fn a_stream_mode_holds_for_its_stream_on_its_device() {
-        let collector = StatisticsCollector::new();
-        let tune = ProcessModeOverride::new(ProcessMode::CompileAndAutotune, &collector);
-        let measured = ServiceStream {
-            service: device(0),
-            stream: stream(1),
-        };
-        let other_stream = ServiceStream {
-            stream: stream(2),
-            ..measured
-        };
-        let other_device = ServiceStream {
-            service: device(1),
-            ..measured
-        };
-
-        let measuring = STREAM_MODES.set(StreamMode::Execute, measured);
-        assert_eq!(LaunchMode::new(measured), LaunchMode::Execute);
-        assert_eq!(LaunchMode::new(other_stream), LaunchMode::Compile);
-        assert_eq!(LaunchMode::new(other_device), LaunchMode::Compile);
-
-        let nested = STREAM_MODES.set(StreamMode::Discard, measured);
-        assert_eq!(
-            LaunchMode::new(measured),
-            LaunchMode::Compile,
-            "the newest decides"
-        );
-        core::mem::drop(measuring);
-        assert_eq!(LaunchMode::new(measured), LaunchMode::Compile);
-        core::mem::drop(nested);
-        assert_eq!(
-            LaunchMode::new(measured),
-            LaunchMode::Compile,
-            "the mode's again"
-        );
-        core::mem::drop(tune);
+    fn a_running_launch_is_not_discarded() {
+        assert!(!LaunchMode::Execute.discards_launch());
     }
 }
+
+#[cfg(test)]
+mod tests;
