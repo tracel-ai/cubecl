@@ -1,6 +1,6 @@
 use crate::{
     prelude::*,
-    shared::polyfill::transcendental::{cos, exp, ln, sin, tanh},
+    shared::polyfill::transcendental::{cos, exp, exp2, ln, sin, tanh},
 };
 pub use cubecl_core::frontend::polyfills::powi;
 use cubecl_core::{
@@ -8,8 +8,9 @@ use cubecl_core::{
         bitwise::{BitwiseNotOp, BytePermuteOp, FindFirstSetOp},
         cmp::{FClampOp, SClampOp, UClampOp},
         math::{
-            ArcCoshOp, ArcSinhOp, ArcTanhOp, CbrtOp, CosOp, DegreesOp, Dp4aOp, ErfOp, ExpOp,
-            Expm1Op, FModFloorOp, FRemOp, HypotOp, Log1pOp, LogOp, PowiOp, RadiansOp, RcbrtOp,
+            ArcCoshOp, ArcSinhOp, ArcTanhOp, CbrtOp, CosOp, DegreesOp, Dp4aOp, ErfOp, Exp2Op,
+            ExpOp, Expm1Op, FModFloorOp, FRemOp, HypotOp, Log1pOp, LogOp, PowiOp, RadiansOp,
+            RcbrtOp,
             RecipOp, RhypotOp, RsqrtOp, SModFloorOp, SMulHiOp, SNegOp, SinOp, TanhOp, UMulHiOp,
         },
         vector::{FDotOp, MagnitudeOp, NormalizeOp, SDotOp, UDotOp},
@@ -78,6 +79,7 @@ fn is_cpu_narrow_float_line(input: Value, ctx: &Context) -> bool {
 }
 
 lower_unary_math_arith!(ExpOp => exp, is_cpu_narrow_float_line);
+lower_unary_math_arith!(Exp2Op => exp2, is_cpu_narrow_float_line);
 lower_unary_math_arith!(LogOp => ln, is_cpu_narrow_float_line);
 lower_unary_math_arith!(SinOp => sin, is_cpu_narrow_float_line);
 lower_unary_math_arith!(CosOp => cos, is_cpu_narrow_float_line);

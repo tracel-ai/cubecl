@@ -21,6 +21,24 @@ const EXP_6: f32 = 0.0013836846;
 const EXP_MAX: f32 = 88.72284;
 const EXP_MIN: f32 = -104.66522;
 
+/// The same bounds for `2^x`, which is `e^(x ln 2)`.
+const EXP2_MAX: f32 = 128.0;
+const EXP2_MIN: f32 = -150.0;
+
+/// The degree-six fit of `e^r` over `[-ln2/2, ln2/2]`.
+#[cube]
+fn exp_series<N: Size>(r: Vector<f32, N>) -> Vector<f32, N> {
+    let square = r * r;
+    let quartic = square * square;
+
+    let terms_01 = fma(Vector::new(EXP_1), r, Vector::new(EXP_0));
+    let terms_23 = fma(Vector::new(EXP_3), r, Vector::new(EXP_2));
+    let terms_45 = fma(Vector::new(EXP_5), r, Vector::new(EXP_4));
+    let low = fma(terms_23, square, terms_01);
+    let high = fma(Vector::new(EXP_6), square, terms_45);
+    fma(high, quartic, low)
+}
+
 #[cube]
 pub fn exp<F: Float, N: Size>(x: Vector<F, N>) -> Vector<F, N> {
     let input = Vector::<f32, N>::cast_from(x);
@@ -32,15 +50,29 @@ pub fn exp<F: Float, N: Size>(x: Vector<F, N>) -> Vector<F, N> {
     let r = fma(-k, Vector::new(LN2_HI), x);
     let r = fma(-k, Vector::new(LN2_LO), r);
 
-    let square = r * r;
-    let quartic = square * square;
+    let series = exp_series(r);
 
-    let terms_01 = fma(Vector::new(EXP_1), r, Vector::new(EXP_0));
-    let terms_23 = fma(Vector::new(EXP_3), r, Vector::new(EXP_2));
-    let terms_45 = fma(Vector::new(EXP_5), r, Vector::new(EXP_4));
-    let low = fma(terms_23, square, terms_01);
-    let high = fma(Vector::new(EXP_6), square, terms_45);
-    let series = fma(high, quartic, low);
+    let exponent = Vector::<i32, N>::cast_from(k);
+    let half = exponent >> Vector::new(1i32);
+
+    let result = series * power_of_two(half) * power_of_two(exponent - half);
+    Vector::<F, N>::cast_from(select_many(input.equal(&input), result, input))
+}
+
+/// `2^x`, with the integer part taken whole and the same fit over the fraction:
+/// `2^r` is `e^(r ln2)`, and `|r ln2| <= ln2/2`.
+#[cube]
+pub fn exp2<F: Float, N: Size>(x: Vector<F, N>) -> Vector<F, N> {
+    let input = Vector::<f32, N>::cast_from(x);
+    // The clamp ignores a NaN, like every float min and max, so a NaN is put back at the end.
+    let x = input.clamp(Vector::new(EXP2_MIN), Vector::new(EXP2_MAX));
+
+    let k = x.round();
+    // `x - k` is exact, and the split keeps the product with ln(2) accurate.
+    let r = x - k;
+    let r = fma(r, Vector::new(LN2_HI), r * Vector::new(LN2_LO));
+
+    let series = exp_series(r);
 
     let exponent = Vector::<i32, N>::cast_from(k);
     let half = exponent >> Vector::new(1i32);
@@ -66,6 +98,18 @@ mod tests {
         let half = core::f64::consts::LN_2 / 2.0;
         let worst = worst_relative_error(-half, half, f64::exp, |r| {
             evaluate(&[EXP_0, EXP_1, EXP_2, EXP_3, EXP_4, EXP_5, EXP_6], r)
+        });
+
+        assert!(worst < 2e-8, "worst relative error {worst}");
+    }
+
+    #[test]
+    fn the_series_fits_two_to_the_fraction() {
+        let worst = worst_relative_error(-0.5, 0.5, f64::exp2, |r| {
+            evaluate(
+                &[EXP_0, EXP_1, EXP_2, EXP_3, EXP_4, EXP_5, EXP_6],
+                r * core::f64::consts::LN_2,
+            )
         });
 
         assert!(worst < 2e-8, "worst relative error {worst}");
