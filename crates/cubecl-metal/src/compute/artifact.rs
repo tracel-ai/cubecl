@@ -133,6 +133,15 @@ impl ArtifactCompiler for MetalArtifactCompiler {
             pipeline: Some(pipeline),
         })
     }
+
+    /// Shares only the device-independent MSL entry; each peer builds its own pipeline on its own
+    /// Metal device during [`CompilationTarget::load`](cubecl_server::compiler::CompilationTarget::load).
+    fn share_artifact(artifact: &MetalArtifact) -> Option<MetalArtifact> {
+        Some(MetalArtifact {
+            entry: artifact.entry.clone(),
+            pipeline: None,
+        })
+    }
 }
 
 impl MetalArtifactCompiler {

@@ -125,12 +125,12 @@ impl CompilationTarget for FakeTarget {
     type Compiler = FakeCompiler;
     type Loaded = ();
 
-    fn compiler(&self) -> &FakeCompiler {
-        &FakeCompiler
-    }
-
-    fn persists(&self) -> bool {
-        false
+    fn info(&self) -> crate::compiler::TargetInfo<'_, FakeCompiler> {
+        crate::compiler::TargetInfo {
+            compiler: &FakeCompiler,
+            persists: false,
+            compilation_scope: None,
+        }
     }
 
     fn stored(&mut self, _id: &ArtifactId<u32>) -> Option<()> {

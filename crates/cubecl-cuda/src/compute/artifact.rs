@@ -334,6 +334,10 @@ impl ArtifactCompiler for CudaArtifactCompiler {
     fn spill_report(artifact: &CudaArtifact) -> Option<SpillReport> {
         report_in_assembler_log(&artifact.assembler_log)
     }
+
+    fn share_artifact(artifact: &CudaArtifact) -> Option<CudaArtifact> {
+        Some(artifact.clone())
+    }
 }
 
 impl CudaArtifactCompiler {

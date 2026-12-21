@@ -149,12 +149,12 @@ impl CompilationTarget for ParallelCompilationTarget {
     type Compiler = ParallelArtifactCompiler;
     type Loaded = ();
 
-    fn compiler(&self) -> &ParallelArtifactCompiler {
-        &ParallelArtifactCompiler
-    }
-
-    fn persists(&self) -> bool {
-        false
+    fn info(&self) -> cubecl_server::compiler::TargetInfo<'_, ParallelArtifactCompiler> {
+        cubecl_server::compiler::TargetInfo {
+            compiler: &ParallelArtifactCompiler,
+            persists: false,
+            compilation_scope: None,
+        }
     }
 
     fn stored(&mut self, _id: &ArtifactId<u32>) -> Option<()> {
