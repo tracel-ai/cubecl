@@ -2,7 +2,7 @@ use alloc::{format, string::String, vec::Vec};
 use cubecl_ir::{
     Builtin,
     attributes::{ATTR_BUFFER_BINDING, BufferBindingAttr, FuncInterface},
-    contract::ContractFact,
+    contract::{ContractFact, LaunchContract},
     dialect::{
         OperationPtrExt,
         cmp::UMinOp,
@@ -60,6 +60,7 @@ pub struct BoundsProver {
     solver: DataflowSolver,
     refiner: PredicateRefiner,
     lengths: Vec<(usize, Value)>,
+    contract: LaunchContract,
 }
 
 /// Bit width and signedness of the zero an index falls back to.
@@ -204,11 +205,15 @@ impl BoundsProver {
             IntegerRangeAnalyzer::domain_of(&solver, ctx, value)
         });
         let lengths = Self::buffer_lengths(ctx, root);
-        refiner.assume(&Self::contract_predicates(ctx, root, &lengths));
+        let contract = IntegerRangeAnalyzer::entrypoint_abi(ctx, root)
+            .and_then(|abi| abi.contract)
+            .unwrap_or_default();
+        refiner.assume(&Self::contract_predicates(ctx, root, &contract, &lengths));
         Ok(Self {
             solver,
             refiner,
             lengths,
+            contract,
         })
     }
 
@@ -279,11 +284,65 @@ impl BoundsProver {
             .filter(|(known, _)| *known == binding)
             .map(|(_, length)| *length)
             .collect();
-        lengths
+        let from_lengths = lengths
             .into_iter()
             .fold(BoundsVerdict::Unknown, |verdict, length| {
                 verdict.combine(self.against_length(ctx, op, index, domain, length))
-            })
+            });
+        match self.contract_covers(ctx, index, domain, binding) {
+            true => BoundsVerdict::InBounds,
+            false => from_lengths,
+        }
+    }
+
+    /// Whether the contract alone puts `index` below the length of `binding`, with no length
+    /// value in the kernel. The index must be a lossless copy of an absolute position of a grid
+    /// the buffer covers, or lie below the least length the contract guarantees.
+    fn contract_covers(
+        &self,
+        ctx: &Context,
+        index: Value,
+        domain: &IntDomain,
+        binding: usize,
+    ) -> bool {
+        let covers_grid = self
+            .contract
+            .facts
+            .contains(&ContractFact::BufferCoversGrid { binding });
+        let below_min_len = domain.range.min >= ZERO
+            && domain.range.max < i128::from(self.contract.min_len_of(binding));
+        below_min_len || (covers_grid && self.is_absolute_position_copy(ctx, index))
+    }
+
+    fn is_absolute_position_copy(&self, ctx: &Context, value: Value) -> bool {
+        let Some(def) = value.defining_op() else {
+            return false;
+        };
+        Self::reads_absolute_position(ctx, def) || self.is_position_cast(ctx, def)
+    }
+
+    fn reads_absolute_position(ctx: &Context, def: Ptr<Operation>) -> bool {
+        def.as_op::<ReadBuiltinOp>(ctx)
+            .is_some_and(|read| Self::is_absolute_position(read.builtin(ctx).0))
+    }
+
+    fn is_position_cast(&self, ctx: &Context, def: Ptr<Operation>) -> bool {
+        let Some(cast) = def.as_op::<CastOp>(ctx) else {
+            return false;
+        };
+        let input = cast.input(ctx);
+        self.is_lossless_cast(ctx, input, cast.get_result(ctx))
+            && self.is_absolute_position_copy(ctx, input)
+    }
+
+    /// A cast whose input is never negative and fits the result type keeps its value.
+    fn is_lossless_cast(&self, ctx: &Context, input: Value, result: Value) -> bool {
+        let domains = (
+            IntegerRangeAnalyzer::domain_of(&self.solver, ctx, input),
+            IntegerRangeAnalyzer::domain_of(&self.solver, ctx, result),
+        );
+        matches!(domains, (Some(from), Some(to))
+            if from.range.min >= ZERO && from.range.max <= to.type_max())
     }
 
     fn against_length(
@@ -483,11 +542,9 @@ impl BoundsProver {
     fn contract_predicates(
         ctx: &Context,
         root: Ptr<Operation>,
+        contract: &LaunchContract,
         lengths: &[(usize, Value)],
     ) -> Vec<Predicate> {
-        let contract = IntegerRangeAnalyzer::entrypoint_abi(ctx, root)
-            .and_then(|abi| abi.contract)
-            .unwrap_or_default();
         let positions = Self::absolute_positions(ctx, root);
         contract
             .facts

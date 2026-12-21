@@ -127,6 +127,8 @@ mod tests {
     const ELEMENT: &str = "cube.ptr <cube.f32, Global <0>>";
     const OTHER_BUFFER: &str = "cube.ptr <cube.runtime_array [cube.f32], Global <1>>";
     const CUBE_DIM: Dim3 = Dim3::new_1d(64);
+    const LENGTH_OPS: &str = r#"len = cube.buffer_len buffer_0 : cube.index;
+              other_len = cube.buffer_len buffer_1 : cube.index;"#;
 
     /// Runs the elider on a function whose first argument is buffer binding 0, with every index
     /// flagged as checked, and returns whether each index is still checked.
@@ -148,17 +150,30 @@ mod tests {
         run_under(body, false, Some(LaunchContract::checked(facts)))
     }
 
+    /// Same as `checked_under`, for a kernel that never reads the length of a buffer.
+    fn checked_without_lengths(body: &str, facts: Vec<ContractFact>) -> Result<Vec<bool>> {
+        run_with(body, false, Some(LaunchContract::checked(facts)), "")
+    }
+
     fn run_under(
         body: &str,
         promote_locals: bool,
         contract: Option<LaunchContract>,
     ) -> Result<Vec<bool>> {
+        run_with(body, promote_locals, contract, LENGTH_OPS)
+    }
+
+    fn run_with(
+        body: &str,
+        promote_locals: bool,
+        contract: Option<LaunchContract>,
+        lengths: &str,
+    ) -> Result<Vec<bool>> {
         let input = format!(
             r#"
           builtin.func @f: builtin.function <({BUFFER}, cube.index, {OTHER_BUFFER}) -> ()> [] {{
             ^entry(buf: {BUFFER}, idx: cube.index, other: {OTHER_BUFFER}):
-              len = cube.buffer_len buffer_0 : cube.index;
-              other_len = cube.buffer_len buffer_1 : cube.index;
+              {lengths}
               {body}
               branch.return
           }}
@@ -232,6 +247,64 @@ mod tests {
     }
 
     #[test]
+    fn elides_abs_pos_index_without_a_length_op_under_covers_grid() -> Result<()> {
+        let body = absolute_position_index();
+        let covers = |binding| vec![ContractFact::BufferCoversGrid { binding }];
+        assert_eq!(checked_without_lengths(&body, covers(0))?, [false]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_abs_pos_plus_one_checked_under_covers_grid() -> Result<()> {
+        let body = format!(
+            r#"pos = cube.read_builtin (AbsolutePos) : cube.index;
+              one = builtin.constant <cube.index 1> : cube.index;
+              next = math.i_add (pos, one) [] []: {INDEX_PAIR_TO_INDEX};
+              p = memory.index buf[next] : {ELEMENT};"#
+        );
+        let covers = vec![ContractFact::BufferCoversGrid { binding: 0 }];
+        assert_eq!(checked_without_lengths(&body, covers.clone())?, [true]);
+        assert_eq!(checked_under(&body, covers)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_abs_pos_index_checked_when_contract_covers_another_binding_without_a_length_op()
+    -> Result<()> {
+        let body = absolute_position_index();
+        let covers_other = vec![ContractFact::BufferCoversGrid { binding: 1 }];
+        assert_eq!(checked_without_lengths(&body, covers_other)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_constant_index_below_len_at_least_without_a_length_op() -> Result<()> {
+        let body = constant_three_index();
+        let at_least = |binding, min_len| vec![ContractFact::BufferLenAtLeast { binding, min_len }];
+        assert_eq!(checked_without_lengths(&body, at_least(0, 4))?, [false]);
+        assert_eq!(checked_without_lengths(&body, at_least(1, 4))?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_constant_index_at_len_at_least_checked_without_a_length_op() -> Result<()> {
+        let body = constant_three_index();
+        let at_least = vec![ContractFact::BufferLenAtLeast {
+            binding: 0,
+            min_len: 3,
+        }];
+        assert_eq!(checked_without_lengths(&body, at_least)?, [true]);
+        Ok(())
+    }
+
+    fn constant_three_index() -> String {
+        format!(
+            r#"three = builtin.constant <cube.index 3> : cube.index;
+              p = memory.index buf[three] : {ELEMENT};"#
+        )
+    }
+
+    #[test]
     fn elides_abs_pos_x_index_with_buffer_covers_grid_contract() -> Result<()> {
         let body = format!(
             r#"pos = cube.read_builtin (AbsolutePosX) : cube.index;
@@ -264,7 +337,7 @@ mod tests {
             }]
         };
         assert_eq!(checked_under(&body, at_least(3))?, [true]);
-        assert_eq!(checked_under(&body, at_least(u64::MAX))?, [true]);
+        assert_eq!(checked_under(&body, at_least(4))?, [false]);
         Ok(())
     }
 
