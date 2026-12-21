@@ -147,6 +147,13 @@ pub fn define_kernel<K: CubeKernel + ?Sized>(
          `KernelId::with_narrow_bindings`",
         kernel.name(),
     );
+    debug_assert_eq!(
+        kernel.id().cube_count(),
+        definition.settings.cube_count,
+        "the id of kernel `{}` must name the static grid its settings ask for, with \
+         `KernelId::with_cube_count`",
+        kernel.name(),
+    );
     Ok(definition)
 }
 

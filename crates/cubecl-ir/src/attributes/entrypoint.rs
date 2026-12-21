@@ -16,13 +16,14 @@ use crate::{prelude::*, settings::Dim3};
 
 #[pliron_attr(
     name = "cube.entrypoint_abi",
-    format = "`<cube_dim: ` $cube_dim opt($cluster_dim) `>`",
+    format = "`<` $cube_dim ` ` opt($cluster_dim, label($cluster_dim)) ` ` opt($cube_count, label($cube_count)) `>`",
     verifier = "succ"
 )]
 #[derive(new, PartialEq, Clone, Debug, Hash)]
 pub struct EntrypointAbiAttr {
     pub cube_dim: Dim3,
     pub cluster_dim: Option<Dim3>,
+    pub cube_count: Option<Dim3>,
 }
 
 dict_key!(
@@ -345,3 +346,38 @@ fn vec_get_or_insert_mut<T: Attribute>(
 }
 
 impl FuncInterface for FuncOp {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pliron::{
+        context::Context,
+        parsable::{Parsable, parse_from_str},
+        printable::Printable,
+        result::ExpectOk,
+    };
+
+    fn round_trip(cluster_dim: Option<Dim3>, cube_count: Option<Dim3>) {
+        let mut ctx = Context::default();
+        let attr = EntrypointAbiAttr::new(Dim3::new_3d(8, 4, 2), cluster_dim, cube_count);
+        let printed = alloc::format!("{}", attr.disp(&ctx));
+        let parsed = parse_from_str(EntrypointAbiAttr::parser(()), &mut ctx, &printed);
+        assert_eq!(parsed.expect_ok(&ctx), attr, "{printed}");
+    }
+
+    #[test]
+    fn abi_round_trips_with_a_cube_count_and_no_cluster_dim() {
+        round_trip(None, Some(Dim3::new_3d(10, 5, 3)));
+    }
+
+    #[test]
+    fn abi_round_trips_with_a_cluster_dim_only() {
+        round_trip(Some(Dim3::new_3d(2, 1, 1)), None);
+    }
+
+    #[test]
+    fn abi_round_trips_with_both_and_with_neither() {
+        round_trip(Some(Dim3::new_3d(2, 1, 1)), Some(Dim3::new_3d(10, 5, 3)));
+        round_trip(None, None);
+    }
+}

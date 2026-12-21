@@ -234,6 +234,142 @@ mod tests {
         Ok(())
     }
 
+    const BOOL_INDEX_INDEX: &str = "<(cube.bool, cube.index, cube.index) -> (cube.index)>";
+    const INDEX_PAIR_TO_INDEX: &str = "<(cube.index, cube.index) -> (cube.index)>";
+    const INDEX_PAIR_TO_BOOL: &str = "<(cube.index, cube.index) -> (cube.bool)>";
+
+    /// Runs `body` where `len >= 1` holds, the fact a buffer contract would give.
+    fn when_len_positive(body: &str) -> String {
+        format!(
+            r#"one = builtin.constant <cube.index 1> : cube.index;
+              nonempty = cmp.u_greater_than_or_equal (len, one) [] []: {INDEX_PAIR_TO_BOOL};
+              branch.if nonempty then {{
+                ^nonempty_then():
+                  {body}
+                  branch.yield ()
+              }} else {{
+                ^nonempty_else():
+                  branch.yield ()
+              }};"#
+        )
+    }
+
+    fn select_guarded_index() -> String {
+        format!(
+            r#"zero = builtin.constant <cube.index 0> : cube.index;
+              inside = cmp.u_less_than (idx, len) [] []: {INDEX_PAIR_TO_BOOL};
+              safe = cube.select (inside, idx, zero) [] []: {BOOL_INDEX_INDEX};
+              p = memory.index buf[safe] : {ELEMENT};"#
+        )
+    }
+
+    #[test]
+    fn elides_select_guarded_index_when_len_positive() -> Result<()> {
+        let checked = checked_after(&when_len_positive(&select_guarded_index()))?;
+        assert_eq!(checked, [false]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_select_guarded_index_checked_when_len_may_be_zero() -> Result<()> {
+        let checked = checked_after(&select_guarded_index())?;
+        assert_eq!(checked, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_zero_masked_index_when_len_positive() -> Result<()> {
+        let checked = checked_after(&when_len_positive(&format!(
+            r#"inside = cmp.u_less_than (idx, len) [] []: {INDEX_PAIR_TO_BOOL};
+                  mask = cube.cast (inside) [] []: <(cube.bool) -> (cube.index)>;
+                  safe = math.i_mul (idx, mask) [] []: {INDEX_PAIR_TO_INDEX};
+                  p = memory.index buf[safe] : {ELEMENT};"#
+        )))?;
+        assert_eq!(checked, [false]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_min_clamped_index_when_len_positive() -> Result<()> {
+        let clamp = format!(
+            r#"one_less = builtin.constant <cube.index 1> : cube.index;
+              last = math.i_sub (len, one_less) [] []: {INDEX_PAIR_TO_INDEX};
+              safe = cmp.u_min (idx, last) [] []: {INDEX_PAIR_TO_INDEX};
+              p = memory.index buf[safe] : {ELEMENT};"#
+        );
+        assert_eq!(checked_after(&when_len_positive(&clamp))?, [false]);
+        assert_eq!(checked_after(&clamp)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_conjunction_guarded_index() -> Result<()> {
+        let checked = checked_after(&format!(
+            r#"zero = builtin.constant <cube.index 0> : cube.index;
+              inside = cmp.u_less_than (idx, len) [] []: {INDEX_PAIR_TO_BOOL};
+              other = cmp.u_greater_than_or_equal (len, zero) [] []: {INDEX_PAIR_TO_BOOL};
+              both = cube.bool_and (other, inside) [] []: <(cube.bool, cube.bool) -> (cube.bool)>;
+              branch.if both then {{
+                ^then():
+                  p = memory.index buf[idx] : {ELEMENT};
+                  branch.yield ()
+              }} else {{
+                ^else():
+                  branch.yield ()
+              }};"#
+        ))?;
+        assert_eq!(checked, [false]);
+        Ok(())
+    }
+
+    fn combined_guard(combine: &str, then_body: &str, else_body: &str) -> String {
+        format!(
+            r#"zero = builtin.constant <cube.index 0> : cube.index;
+              inside = cmp.u_less_than (idx, len) [] []: {INDEX_PAIR_TO_BOOL};
+              other = cmp.u_greater_than_or_equal (len, zero) [] []: {INDEX_PAIR_TO_BOOL};
+              both = {combine} (other, inside) [] []: <(cube.bool, cube.bool) -> (cube.bool)>;
+              branch.if both then {{
+                ^then():
+                  {then_body}
+                  branch.yield ()
+              }} else {{
+                ^else():
+                  {else_body}
+                  branch.yield ()
+              }};"#
+        )
+    }
+
+    fn indexed() -> String {
+        format!("p = memory.index buf[idx] : {ELEMENT};")
+    }
+
+    #[test]
+    fn keeps_index_checked_in_else_arm_of_conjunction() -> Result<()> {
+        let source = combined_guard("cube.bool_and", "", &indexed());
+        assert_eq!(checked_after(&source)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_index_checked_in_then_arm_of_disjunction() -> Result<()> {
+        let source = combined_guard("cube.bool_or", &indexed(), "");
+        assert_eq!(checked_after(&source)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_swapped_select_checked_even_when_len_positive() -> Result<()> {
+        let swapped = format!(
+            r#"zero = builtin.constant <cube.index 0> : cube.index;
+              outside = cmp.u_greater_than_or_equal (idx, len) [] []: {INDEX_PAIR_TO_BOOL};
+              unsafe_pick = cube.select (outside, idx, zero) [] []: {BOOL_INDEX_INDEX};
+              p = memory.index buf[unsafe_pick] : {ELEMENT};"#
+        );
+        assert_eq!(checked_after(&when_len_positive(&swapped))?, [true]);
+        Ok(())
+    }
+
     #[test]
     fn leaves_unknown_index_checked() -> Result<()> {
         let checked = checked_after(&format!("p = memory.index buf[idx] : {ELEMENT};"))?;

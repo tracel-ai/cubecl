@@ -9,7 +9,7 @@ use crate::{
     execution::{IssuedLaunch, LaunchMode, LaunchPurpose},
     kernel::CubeKernel,
     logging::{ExecutionKind, ExecutionPlace, ReportedExecution, StreamRole},
-    server::{CubeCount, KernelArguments, ProfileError, Server, ServerError},
+    server::{CubeCount, KernelArguments, LaunchError, ProfileError, Server, ServerError},
 };
 use alloc::{boxed::Box, sync::Arc};
 use cubecl_common::device_handle::{CallResultExt, DeviceHandle};
@@ -50,6 +50,7 @@ impl<'a> Launcher<'a> {
         if is_empty_grid(&count) {
             return;
         }
+        Self::refuse_other_grid(kernel.as_ref(), &count, &mut bindings);
         self.expect_local_count(&count);
         let _reach_device_now = self.bind_peers(&mut bindings);
         self.expect_local_resources(&bindings);
@@ -79,6 +80,19 @@ impl<'a> Launcher<'a> {
 }
 
 impl Launcher<'_> {
+    /// Marks `bindings` as refused when `kernel` is specialized for a static grid and `count` is
+    /// not exactly it, so the server never runs a proof on a grid it was not made for.
+    fn refuse_other_grid(
+        kernel: &dyn CubeKernel,
+        count: &CubeCount,
+        bindings: &mut KernelArguments,
+    ) {
+        let checked = LaunchError::check_cube_count(kernel.name(), kernel.id().cube_count(), count);
+        if let Err(error) = checked {
+            bindings.argument_error.get_or_insert(error);
+        }
+    }
+
     /// Checks a dynamic `count` reads the client's own memory.
     #[track_caller]
     fn expect_local_count(&self, count: &CubeCount) {

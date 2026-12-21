@@ -1,7 +1,13 @@
 use alloc::{format, string::String, vec::Vec};
 use cubecl_ir::{
     attributes::{ATTR_BUFFER_BINDING, BufferBindingAttr, FuncInterface},
-    dialect::{OperationPtrExt, general::BufferLenOp, memory::IndexOp},
+    dialect::{
+        OperationPtrExt,
+        cmp::UMinOp,
+        general::{BufferLenOp, CastOp, SelectOp},
+        math::{IMulOp, ISubOp},
+        memory::IndexOp,
+    },
     interfaces::{
         TypedExt,
         aliasing::{AliasingOp, PointerExt},
@@ -19,7 +25,7 @@ use pliron::{
 use super::{
     analyzer::{IntegerRangeAnalysis, IntegerRangeAnalyzer},
     domain::{IntDomain, IntRange},
-    refiner::PredicateRefiner,
+    refiner::{PredicateKind, PredicateRefiner},
 };
 use crate::analyses::dataflow_solver::{DataflowSolver, SolverConfig, dead_code::Executable};
 
@@ -54,10 +60,95 @@ pub struct BoundsProver {
     lengths: Vec<(usize, Value)>,
 }
 
+/// Bit width and signedness of the zero an index falls back to.
+const INDEX_BITS: u8 = 32;
+const INDEX_SIGNED: bool = false;
+const ZERO: i128 = 0;
+const ONE: i128 = 1;
+
+/// One value an index can take in a masked or clamped shape.
+#[derive(Clone, Copy, Debug)]
+enum Branch {
+    Value(Value),
+    Zero,
+}
+
+/// An index that is replaced by zero when a condition fails, or clamped to the last element.
+#[derive(Clone, Copy, Debug)]
+enum MaskedIndex {
+    /// `select(condition, on_true, on_false)`, also written `idx * cast(condition)`.
+    Select {
+        condition: Value,
+        on_true: Branch,
+        on_false: Branch,
+    },
+    /// `min(index, length - subtrahend)`.
+    Clamp { length: Value, subtrahend: Value },
+}
+
 #[derive(Clone, Copy, Debug)]
 enum ArrayLength {
     Static(usize),
     Runtime { binding: usize },
+}
+
+impl Branch {
+    fn value(&self) -> Option<Value> {
+        match self {
+            Self::Value(value) => Some(*value),
+            Self::Zero => None,
+        }
+    }
+}
+
+impl MaskedIndex {
+    fn match_op(ctx: &Context, index: Value) -> Option<Self> {
+        let def = index.defining_op()?;
+        Self::select(ctx, def)
+            .or_else(|| Self::zero_mask(ctx, def))
+            .or_else(|| Self::clamp(ctx, def))
+    }
+
+    fn select(ctx: &Context, def: Ptr<Operation>) -> Option<Self> {
+        let select = def.as_op::<SelectOp>(ctx)?;
+        Some(Self::Select {
+            condition: select.condition(ctx),
+            on_true: Branch::Value(select.true_value(ctx)),
+            on_false: Branch::Value(select.false_value(ctx)),
+        })
+    }
+
+    fn zero_mask(ctx: &Context, def: Ptr<Operation>) -> Option<Self> {
+        let mul = def.as_op::<IMulOp>(ctx)?;
+        let (lhs, rhs) = (mul.lhs(ctx), mul.rhs(ctx));
+        let (index, condition) = Self::flag_of(ctx, rhs)
+            .map(|flag| (lhs, flag))
+            .or_else(|| Self::flag_of(ctx, lhs).map(|flag| (rhs, flag)))?;
+        Some(Self::Select {
+            condition,
+            on_true: Branch::Value(index),
+            on_false: Branch::Zero,
+        })
+    }
+
+    /// The boolean `value` is the cast of: a factor that is one or zero.
+    fn flag_of(ctx: &Context, value: Value) -> Option<Value> {
+        let flag = value.defining_op()?.as_op::<CastOp>(ctx)?.input(ctx);
+        flag.is_bool(ctx).then_some(flag)
+    }
+
+    fn clamp(ctx: &Context, def: Ptr<Operation>) -> Option<Self> {
+        let min = def.as_op::<UMinOp>(ctx)?;
+        Self::last_of(ctx, min.rhs(ctx)).or_else(|| Self::last_of(ctx, min.lhs(ctx)))
+    }
+
+    fn last_of(ctx: &Context, value: Value) -> Option<Self> {
+        let sub = value.defining_op()?.as_op::<ISubOp>(ctx)?;
+        Some(Self::Clamp {
+            length: sub.lhs(ctx),
+            subtrahend: sub.rhs(ctx),
+        })
+    }
 }
 
 impl BoundsVerdict {
@@ -201,12 +292,114 @@ impl BoundsProver {
     ) -> BoundsVerdict {
         let proves_lt = self.refiner.proves_lt(ctx, index, length, op);
         let proves_ge = self.refiner.proves_ge(ctx, index, length, op);
-        Self::symbolic_verdict(proves_lt, proves_ge, domain).unwrap_or_else(|| {
+        let direct = Self::symbolic_verdict(proves_lt, proves_ge, domain).unwrap_or_else(|| {
             IntegerRangeAnalyzer::domain_of(&self.solver, ctx, length)
                 .map_or(BoundsVerdict::Unknown, |length| {
                     BoundsVerdict::of_ranges(&domain.range, &length.range)
                 })
-        })
+        });
+        match direct {
+            BoundsVerdict::Unknown => self.masked_verdict(ctx, op, index, length),
+            verdict => verdict,
+        }
+    }
+
+    /// `InBounds` when `index` is a masked or clamped shape whose every outcome is below
+    /// `length`. A fallback to zero or a clamp to `length - 1` needs `length >= 1` to be proved.
+    fn masked_verdict(
+        &mut self,
+        ctx: &Context,
+        op: Ptr<Operation>,
+        index: Value,
+        length: Value,
+    ) -> BoundsVerdict {
+        let in_bounds = MaskedIndex::match_op(ctx, index)
+            .is_some_and(|masked| self.masked_in_bounds(ctx, op, &masked, length));
+        match in_bounds {
+            true => BoundsVerdict::InBounds,
+            false => BoundsVerdict::Unknown,
+        }
+    }
+
+    fn masked_in_bounds(
+        &mut self,
+        ctx: &Context,
+        op: Ptr<Operation>,
+        masked: &MaskedIndex,
+        length: Value,
+    ) -> bool {
+        match *masked {
+            MaskedIndex::Select {
+                condition,
+                on_true,
+                on_false,
+            } => {
+                self.arm_in_bounds(ctx, op, (condition, true), on_true, length)
+                    && self.arm_in_bounds(ctx, op, (condition, false), on_false, length)
+            }
+            MaskedIndex::Clamp {
+                length: clamped,
+                subtrahend,
+            } => {
+                clamped == length
+                    && self.is_constant(ctx, op, subtrahend, ONE)
+                    && self.length_is_positive(ctx, op, length)
+            }
+        }
+    }
+
+    /// Whether `branch`, taken when `condition` evaluates to `holds`, is below `length`.
+    fn arm_in_bounds(
+        &mut self,
+        ctx: &Context,
+        op: Ptr<Operation>,
+        (condition, holds): (Value, bool),
+        branch: Branch,
+        length: Value,
+    ) -> bool {
+        let predicates = PredicateRefiner::predicates_when(ctx, condition, holds);
+        let proves_lt = branch.value().is_some_and(|value| {
+            predicates
+                .iter()
+                .any(|predicate| predicate.states(value, PredicateKind::Lt, length))
+        });
+        let (Some(domain), Some(length)) = (
+            self.arm_domain(ctx, op, branch),
+            self.refined_domain(ctx, length, op),
+        ) else {
+            return false;
+        };
+        let verdict = Self::symbolic_verdict(proves_lt, false, &domain)
+            .unwrap_or_else(|| BoundsVerdict::of_ranges(&domain.range, &length.range));
+        verdict == BoundsVerdict::InBounds
+    }
+
+    fn arm_domain(
+        &mut self,
+        ctx: &Context,
+        op: Ptr<Operation>,
+        branch: Branch,
+    ) -> Option<IntDomain> {
+        match branch {
+            Branch::Zero => Some(IntDomain::singleton(ZERO, INDEX_BITS, INDEX_SIGNED)),
+            Branch::Value(value) => self.refined_domain(ctx, value, op),
+        }
+    }
+
+    fn is_constant(
+        &mut self,
+        ctx: &Context,
+        op: Ptr<Operation>,
+        value: Value,
+        expected: i128,
+    ) -> bool {
+        self.refined_domain(ctx, value, op)
+            .is_some_and(|domain| domain.range.as_constant() == Some(expected))
+    }
+
+    fn length_is_positive(&mut self, ctx: &Context, op: Ptr<Operation>, length: Value) -> bool {
+        self.refined_domain(ctx, length, op)
+            .is_some_and(|domain| domain.range.min > ZERO)
     }
 
     /// What facts relating the index to the length prove. `idx < len` only bounds an index that

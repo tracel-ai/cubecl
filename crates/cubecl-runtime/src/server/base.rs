@@ -371,6 +371,20 @@ pub enum LaunchError {
     #[error("A launch argument does not fit the kernel's address type\n{0}")]
     ArgumentOverflow(Box<ArgumentOverflow>),
 
+    /// A kernel specialized for a static grid was launched over another grid.
+    #[error(
+        "Kernel `{kernel}` is specialized for the static grid {expected:?} and cannot launch over \
+         {launched}. Launch it with `CubeCount::Static` of exactly that grid."
+    )]
+    CubeCountMismatch {
+        /// The name of the kernel.
+        kernel: String,
+        /// The grid the kernel is specialized for.
+        expected: (u32, u32, u32),
+        /// The grid the launch asked for, spelled out.
+        launched: String,
+    },
+
     /// Unknown launch error.
     #[error(
         "An unknown error happened during launch\nCaused by:\n  {reason}\nBacktrace\n{backtrace}"
@@ -469,6 +483,39 @@ impl core::fmt::Debug for ArgumentOverflow {
 }
 
 impl LaunchError {
+    /// Whether a launch of `kernel` over `count` respects the static grid its id names, if any.
+    ///
+    /// # Errors
+    ///
+    /// [`LaunchError::CubeCountMismatch`] when `expected` is set and `count` is dynamic or another
+    /// grid, since the kernel's proofs assume the grid it was specialized for.
+    pub fn check_cube_count(
+        kernel: &str,
+        expected: Option<Dim3>,
+        count: &CubeCount,
+    ) -> Result<(), Self> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        match count {
+            CubeCount::Static(x, y, z) if Dim3::new_3d(*x, *y, *z) == expected => Ok(()),
+            CubeCount::Static(x, y, z) => Err(Self::mismatch(
+                kernel,
+                expected,
+                alloc::format!("{:?}", (x, y, z)),
+            )),
+            CubeCount::Dynamic(_) => Err(Self::mismatch(kernel, expected, "a dynamic grid".into())),
+        }
+    }
+
+    fn mismatch(kernel: &str, expected: Dim3, launched: String) -> Self {
+        Self::CubeCountMismatch {
+            kernel: kernel.into(),
+            expected: expected.into(),
+            launched,
+        }
+    }
+
     /// Whether the device that emitted the error is poisoned.
     pub fn is_device_poisoned(&self) -> bool {
         match self {
@@ -2604,6 +2651,35 @@ mod tests {
     /// A service for handles that never reach a device.
     fn service() -> cubecl_common::device::ServiceId {
         cubecl_common::device::ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0))
+    }
+
+    fn pinned_grid_check(count: CubeCount) -> Result<(), LaunchError> {
+        let pinned = Some(Dim3::new_3d(4, 2, 1));
+        LaunchError::check_cube_count("kernel", pinned, &count)
+    }
+
+    #[test]
+    fn a_pinned_grid_launches_over_exactly_that_grid() {
+        assert!(pinned_grid_check(CubeCount::Static(4, 2, 1)).is_ok());
+    }
+
+    #[test]
+    fn a_pinned_grid_refuses_another_static_grid() {
+        let error = pinned_grid_check(CubeCount::Static(4, 2, 2)).unwrap_err();
+        assert!(matches!(error, LaunchError::CubeCountMismatch { .. }));
+    }
+
+    #[test]
+    fn a_pinned_grid_refuses_a_dynamic_grid() {
+        let count = Handle::new(service(), StreamId::current(), 12).binding();
+        let error = pinned_grid_check(CubeCount::Dynamic(count)).unwrap_err();
+        assert!(matches!(error, LaunchError::CubeCountMismatch { .. }));
+    }
+
+    #[test]
+    fn a_kernel_without_a_pinned_grid_launches_over_any_grid() {
+        let any = LaunchError::check_cube_count("kernel", None, &CubeCount::Static(9, 9, 9));
+        assert!(any.is_ok());
     }
 
     #[test_log::test]

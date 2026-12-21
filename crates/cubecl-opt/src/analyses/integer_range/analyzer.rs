@@ -1,6 +1,6 @@
 use cubecl_ir::{
     Builtin,
-    attributes::EntrypointInterface,
+    attributes::{EntrypointAbiAttr, EntrypointInterface},
     dialect::{
         OperationPtrExt,
         bitwise::{ShiftLeftOp, ShiftRightOp},
@@ -169,9 +169,58 @@ impl IntegerRangeAnalyzer {
             _ => None,
         }
     }
+
+    /// Inclusive bounds of a builtin for a static grid of `cube_count` cubes of `cube_dim` units.
+    /// Bounds are clamped to `u32`, the type of these builtins.
+    pub fn grid_bounds(builtin: Builtin, cube_dim: Dim3, cube_count: Dim3) -> Option<(u64, u64)> {
+        let cubes = Self::volume(cube_count);
+        let units = Self::volume(cube_dim);
+        match builtin {
+            _ if cubes == 0 => None,
+            Builtin::CubeCountX => Self::exact(cube_count.x.into()),
+            Builtin::CubeCountY => Self::exact(cube_count.y.into()),
+            Builtin::CubeCountZ => Self::exact(cube_count.z.into()),
+            Builtin::CubeCount => Self::exact(cubes),
+            Builtin::CubePosX => Self::positions(cube_count.x.into(), 1),
+            Builtin::CubePosY => Self::positions(cube_count.y.into(), 1),
+            Builtin::CubePosZ => Self::positions(cube_count.z.into(), 1),
+            Builtin::CubePos => Self::positions(cubes, 1),
+            Builtin::AbsolutePosX => Self::positions(cube_count.x.into(), cube_dim.x.into()),
+            Builtin::AbsolutePosY => Self::positions(cube_count.y.into(), cube_dim.y.into()),
+            Builtin::AbsolutePosZ => Self::positions(cube_count.z.into(), cube_dim.z.into()),
+            Builtin::AbsolutePos => Self::positions(cubes, units),
+            _ => None,
+        }
+    }
 }
 
 impl IntegerRangeAnalyzer {
+    fn volume(dim: Dim3) -> u128 {
+        u128::from(dim.x) * u128::from(dim.y) * u128::from(dim.z)
+    }
+
+    fn clamp_to_u32(value: u128) -> u64 {
+        value.min(u128::from(u32::MAX)) as u64
+    }
+
+    /// The singleton `value`, `None` when it does not fit the `u32` of the builtin.
+    fn exact(value: u128) -> Option<(u64, u64)> {
+        let value = u64::from(u32::try_from(value).ok()?);
+        Some((value, value))
+    }
+
+    /// Positions `0..count * per_cube`, `None` when empty.
+    fn positions(count: u128, per_cube: u128) -> Option<(u64, u64)> {
+        let max = count.saturating_mul(per_cube).checked_sub(1)?;
+        Some((0, Self::clamp_to_u32(max)))
+    }
+
+    /// Bounds of `builtin` from the entrypoint ABI, the static grid included when it has one.
+    fn abi_bounds(builtin: Builtin, abi: &EntrypointAbiAttr) -> Option<(u64, u64)> {
+        Self::builtin_bounds(builtin, abi.cube_dim)
+            .or_else(|| Self::grid_bounds(builtin, abi.cube_dim, abi.cube_count?))
+    }
+
     /// The domain of `result` given the domains of the operands of an operation of `kind`.
     fn apply(
         kind: IntOpKind,
@@ -277,7 +326,8 @@ impl IntegerRangeAnalyzer {
 
     fn builtin(ctx: &Context, op: Ptr<Operation>, result: IntInfo) -> Option<IntDomain> {
         let builtin = op.as_op::<ReadBuiltinOp>(ctx)?.builtin(ctx).0;
-        let (min, max) = Self::builtin_bounds(builtin, Self::cube_dim(ctx, op)?)?;
+        let abi = Self::entrypoint_abi(ctx, op)?;
+        let (min, max) = Self::abi_bounds(builtin, &abi)?;
         let range = IntRange::new(i128::from(min), i128::from(max));
         Some(
             IntDomain::with_range(range, WIDEST_BIT_WIDTH, WIDEST_SIGNED)
@@ -285,14 +335,14 @@ impl IntegerRangeAnalyzer {
         )
     }
 
-    fn cube_dim(ctx: &Context, op: Ptr<Operation>) -> Option<Dim3> {
+    fn entrypoint_abi(ctx: &Context, op: Ptr<Operation>) -> Option<EntrypointAbiAttr> {
         let mut current = Some(op);
         while let Some(candidate) = current {
             let abi = candidate
                 .cast::<dyn EntrypointInterface>(ctx)
                 .and_then(|entry| entry.get_entrypoint_abi(ctx));
             if let Some(abi) = abi {
-                return Some(abi.cube_dim);
+                return Some(abi);
             }
             current = candidate.deref(ctx).get_parent_op(ctx);
         }
@@ -527,6 +577,50 @@ mod tests {
         assert_eq!(
             IntegerRangeAnalyzer::builtin_bounds(Builtin::CubePosX, dim),
             None
+        );
+    }
+
+    #[test]
+    fn builtin_cube_pos_and_abs_pos_bounded_by_static_cube_count() {
+        let dim = Dim3::new_3d(8, 4, 2);
+        let count = Dim3::new_3d(10, 5, 3);
+        let bounds = |builtin| IntegerRangeAnalyzer::grid_bounds(builtin, dim, count);
+        assert_eq!(bounds(Builtin::CubeCountY), Some((5, 5)));
+        assert_eq!(bounds(Builtin::CubeCount), Some((150, 150)));
+        assert_eq!(bounds(Builtin::CubePosX), Some((0, 9)));
+        assert_eq!(bounds(Builtin::CubePos), Some((0, 149)));
+        assert_eq!(bounds(Builtin::AbsolutePosX), Some((0, 79)));
+        assert_eq!(bounds(Builtin::AbsolutePos), Some((0, 9599)));
+    }
+
+    #[test]
+    fn grid_with_an_empty_axis_has_no_bounds() {
+        let dim = Dim3::new_3d(8, 4, 2);
+        let empty = Dim3::new_3d(0, 1, 1);
+        assert_eq!(
+            IntegerRangeAnalyzer::grid_bounds(Builtin::CubePosX, dim, empty),
+            None
+        );
+    }
+
+    #[test]
+    fn cube_count_above_u32_is_not_an_exact_singleton() {
+        let dim = Dim3::new_single();
+        let huge = Dim3::new_3d(u32::MAX, 2, 1);
+        let bounds = |builtin| IntegerRangeAnalyzer::grid_bounds(builtin, dim, huge);
+        assert_eq!(bounds(Builtin::CubeCount), None);
+        assert_eq!(bounds(Builtin::CubePos), Some((0, u64::from(u32::MAX))));
+    }
+
+    #[test]
+    fn builtin_without_a_static_cube_count_stays_unbounded() {
+        let abi = EntrypointAbiAttr::new(Dim3::new_3d(8, 4, 2), None, None);
+        for builtin in [Builtin::AbsolutePosX, Builtin::CubePos, Builtin::CubeCountX] {
+            assert_eq!(IntegerRangeAnalyzer::abi_bounds(builtin, &abi), None);
+        }
+        assert_eq!(
+            IntegerRangeAnalyzer::abi_bounds(Builtin::UnitPosX, &abi),
+            Some((0, 7))
         );
     }
 

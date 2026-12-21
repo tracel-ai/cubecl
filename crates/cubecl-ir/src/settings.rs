@@ -187,6 +187,9 @@ pub struct KernelSettings {
     pub debug_info: DebugInfo,
     /// CUDA Cluster dim, if any
     pub cluster_dim: Option<Dim3>,
+    /// The static grid the kernel is specialized for, if any. Compiled kernels are shared between
+    /// launches, so only a launch of exactly this grid may reuse one that sets it.
+    pub cube_count: Option<Dim3>,
     /// Execution mode
     pub execution_mode: ExecutionMode,
     /// Whether float multiply-adds may be fused.
@@ -203,6 +206,7 @@ impl KernelSettings {
             kernel_name: String::new(),
             debug_info: DebugInfo::None,
             cluster_dim: None,
+            cube_count: None,
             execution_mode,
             float_contraction: FloatContraction::Allowed,
             narrow_bindings: NarrowBindings::default(),
@@ -245,6 +249,13 @@ impl KernelSettings {
     /// Set cluster dim
     pub fn cluster_dim(mut self, cluster_dim: Dim3) -> Self {
         self.cluster_dim = Some(cluster_dim);
+        self
+    }
+
+    /// Specialize the kernel for a static grid, so its launch-shape builtins are bounded.
+    #[must_use]
+    pub fn with_cube_count(mut self, cube_count: Dim3) -> Self {
+        self.cube_count = Some(cube_count);
         self
     }
 

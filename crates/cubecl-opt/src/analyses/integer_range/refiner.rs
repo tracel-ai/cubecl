@@ -9,7 +9,7 @@ use cubecl_ir::{
             SLessThanOrEqualOp, UGreaterThanOp, UGreaterThanOrEqualOp, ULessThanOp,
             ULessThanOrEqualOp,
         },
-        general::BoolNotOp,
+        general::{BoolAndOp, BoolNotOp, BoolOrOp},
         math::{SRemOp, URemOp},
         scf,
     },
@@ -49,6 +49,9 @@ pub struct Predicate {
     pub lhs: Value,
     pub rhs: Value,
 }
+
+/// Deepest chain of boolean operations followed to find predicates in a condition.
+const MAX_BOOL_DEPTH: u8 = 4;
 
 /// The condition of an `if` and its `(region, block)` arms, then first.
 type IfArms = (Value, [(Ptr<Region>, Ptr<BasicBlock>); 2]);
@@ -226,6 +229,11 @@ impl Predicate {
         self.kind.negate().map(|kind| Self { kind, ..*self })
     }
 
+    /// Whether this predicate states `value kind bound`.
+    pub fn states(&self, value: Value, kind: PredicateKind, bound: Value) -> bool {
+        self.constraint_on(value) == Some((kind, bound))
+    }
+
     /// The relation this predicate states about `value`, and the value it is related to.
     pub fn constraint_on(&self, value: Value) -> Option<(PredicateKind, Value)> {
         match (self.lhs == value, self.rhs == value) {
@@ -281,6 +289,11 @@ impl PredicateRefiner {
             })
     }
 
+    /// The predicates that hold when `condition` evaluates to `holds`, whatever the code around.
+    pub fn predicates_when(ctx: &Context, condition: Value, holds: bool) -> Vec<Predicate> {
+        Self::predicates_of(ctx, condition, holds, 0)
+    }
+
     /// Whether a fact states `value < bound` at `at`.
     pub fn proves_lt(
         &mut self,
@@ -315,7 +328,7 @@ impl PredicateRefiner {
     ) -> bool {
         let Self { facts, dom_info } = self;
         facts.iter().any(|fact| {
-            let states = fact.predicate.constraint_on(value) == Some((kind, bound));
+            let states = fact.predicate.states(value, kind, bound);
             states && Self::holds_at(dom_info, ctx, fact.scope, at)
         })
     }
@@ -361,7 +374,7 @@ impl PredicateRefiner {
                 rhs: bounds.start(ctx),
             },
         ];
-        Self::facts_for(&predicates, true, Scope::Region(region))
+        Self::facts_for(&predicates, Scope::Region(region))
     }
 
     fn is_positive(step: Option<&IntDomain>) -> bool {
@@ -372,17 +385,14 @@ impl PredicateRefiner {
         let Some((condition, arms)) = Self::arms_of(ctx, op) else {
             return Vec::new();
         };
-        let predicates = Self::predicates_of(ctx, condition);
         let mut facts = Vec::new();
         for (index, (region, block)) in arms.into_iter().enumerate() {
             let holds_in_arm = index == 0;
-            facts.extend(Self::facts_for(
-                &predicates,
-                holds_in_arm,
-                Scope::Region(region),
-            ));
+            let in_arm = Self::predicates_of(ctx, condition, holds_in_arm, 0);
+            facts.extend(Self::facts_for(&in_arm, Scope::Region(region)));
             let survives = Self::exits(ctx, block);
-            facts.extend(Self::guard_facts(&predicates, survives, holds_in_arm, op));
+            let after = Self::predicates_of(ctx, condition, !holds_in_arm, 0);
+            facts.extend(Self::guard_facts(&after, survives, op));
         }
         facts
     }
@@ -391,41 +401,36 @@ impl PredicateRefiner {
         if !op.is_op::<BranchConditionalOp>(ctx) {
             return Vec::new();
         }
-        let predicates = Self::predicates_of(ctx, op.operand(ctx, 0));
+        let condition = op.operand(ctx, 0);
         let mut facts = Vec::new();
         for index in 0..2 {
             let successor = op.deref(ctx).get_successor(index);
             let holds_in_successor = index == 0;
+            let predicates = Self::predicates_of(ctx, condition, holds_in_successor, 0);
             let single_entry = successor.uses(ctx).len() == 1;
             facts.extend(match single_entry {
-                true => Self::facts_for(&predicates, holds_in_successor, Scope::Subtree(successor)),
+                true => Self::facts_for(&predicates, Scope::Subtree(successor)),
                 false => Vec::new(),
             });
         }
         facts
     }
 
-    /// Facts for the code after `op` when the arm that exits is the one where `holds_in_arm`.
-    fn guard_facts(
-        predicates: &[Predicate],
-        exits: bool,
-        holds_in_arm: bool,
-        op: Ptr<Operation>,
-    ) -> Vec<Fact> {
+    /// Facts for the code after `op`, from the predicates of the arm that does not exit.
+    fn guard_facts(predicates: &[Predicate], exits: bool, op: Ptr<Operation>) -> Vec<Fact> {
         match exits {
-            true => Self::facts_for(predicates, !holds_in_arm, Scope::StrictlyAfter(op)),
+            true => Self::facts_for(predicates, Scope::StrictlyAfter(op)),
             false => Vec::new(),
         }
     }
 
-    fn facts_for(predicates: &[Predicate], holds: bool, scope: Scope) -> Vec<Fact> {
+    fn facts_for(predicates: &[Predicate], scope: Scope) -> Vec<Fact> {
         predicates
             .iter()
-            .filter_map(|predicate| match holds {
-                true => Some(*predicate),
-                false => predicate.negate(),
+            .map(|predicate| Fact {
+                predicate: *predicate,
+                scope,
             })
-            .map(|predicate| Fact { predicate, scope })
             .collect()
     }
 
@@ -450,25 +455,47 @@ impl PredicateRefiner {
         ))
     }
 
-    /// The comparison that defines `condition`, plus the divisibility it states when it tests a
-    /// remainder against zero.
-    fn predicates_of(ctx: &Context, condition: Value) -> Vec<Predicate> {
-        let Some(def) = condition.defining_op() else {
+    /// The predicates that hold when `condition` evaluates to `holds`: its comparison, the
+    /// divisibility it states when it tests a remainder against zero, and what the `and` that
+    /// holds or the `or` that does not hold (De Morgan) both state.
+    fn predicates_of(ctx: &Context, condition: Value, holds: bool, depth: u8) -> Vec<Predicate> {
+        let Some(def) = condition.defining_op().filter(|_| depth < MAX_BOOL_DEPTH) else {
             return Vec::new();
         };
-        if def.is_op::<BoolNotOp>(ctx) {
-            return Self::predicates_of(ctx, def.operand(ctx, 0))
-                .iter()
-                .filter_map(Predicate::negate)
-                .collect();
+        let operands = || [def.operand(ctx, 0), def.operand(ctx, 1)];
+        let both = |holds: bool| {
+            operands()
+                .into_iter()
+                .flat_map(|operand| Self::predicates_of(ctx, operand, holds, depth + 1))
+                .collect()
+        };
+        match (
+            holds,
+            def.is_op::<BoolAndOp>(ctx),
+            def.is_op::<BoolOrOp>(ctx),
+        ) {
+            (_, false, false) if def.is_op::<BoolNotOp>(ctx) => {
+                Self::predicates_of(ctx, def.operand(ctx, 0), !holds, depth + 1)
+            }
+            (true, true, _) | (false, _, true) => both(holds),
+            (_, false, false) => Self::comparison_predicates(ctx, def, holds),
+            _ => Vec::new(),
         }
+    }
+
+    fn comparison_predicates(ctx: &Context, def: Ptr<Operation>, holds: bool) -> Vec<Predicate> {
         let Some(kind) = PredicateKind::of_op(ctx, def) else {
             return Vec::new();
         };
         let (lhs, rhs) = (def.operand(ctx, 0), def.operand(ctx, 1));
-        let mut predicates = vec![Predicate { kind, lhs, rhs }];
-        predicates.extend(Self::divisibility(ctx, def, kind));
-        predicates
+        let stated = Predicate { kind, lhs, rhs };
+        match holds {
+            true => [Some(stated), Self::divisibility(ctx, def, kind)]
+                .into_iter()
+                .flatten()
+                .collect(),
+            false => stated.negate().into_iter().collect(),
+        }
     }
 
     fn divisibility(
@@ -528,6 +555,12 @@ impl PredicateRefiner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
+    use cubecl_ir::AddressType;
+    use pliron::{
+        irfmt::parsers::spaced, linked_list::ContainsLinkedList, operation::verify_operation,
+        parsable::parse_from_str, result::ExpectOk,
+    };
 
     const U32_BITS: u8 = 32;
     const UNSIGNED: bool = false;
@@ -538,6 +571,58 @@ mod tests {
 
     fn constant(value: i128) -> IntDomain {
         IntDomain::singleton(value, U32_BITS, UNSIGNED)
+    }
+
+    /// The predicates of `a < b` combined with `a >= c` by the boolean op `combine`, when the
+    /// combination evaluates to `holds`.
+    fn combined_kinds(combine: &str, holds: bool) -> Result<Vec<PredicateKind>> {
+        let input = format!(
+            r#"
+          builtin.func @f: builtin.function <(cube.index, cube.index, cube.index) -> ()> [] {{
+            ^entry(a: cube.index, b: cube.index, c: cube.index):
+              lt = cmp.u_less_than (a, b) [] []: <(cube.index, cube.index) -> (cube.bool)>;
+              ge = cmp.u_greater_than_or_equal (a, c) [] []: <(cube.index, cube.index) -> (cube.bool)>;
+              both = {combine} (lt, ge) [] []: <(cube.bool, cube.bool) -> (cube.bool)>;
+              branch.return
+          }}
+        "#
+        );
+        let ctx = &mut Context::new();
+        ctx.set_address_type(AddressType::U32);
+        let root =
+            parse_from_str(spaced(Operation::top_level_parser()), ctx, &input).expect_ok(ctx);
+        verify_operation(root, ctx)?;
+        let entry = root.deref(ctx).get_region(0).deref(ctx).get_head().unwrap();
+        let combined = entry
+            .deref(ctx)
+            .iter(ctx)
+            .find(|op| op.is_op::<BoolAndOp>(ctx) || op.is_op::<BoolOrOp>(ctx))
+            .expect("should hold a boolean op")
+            .result(ctx);
+        Ok(PredicateRefiner::predicates_when(ctx, combined, holds)
+            .iter()
+            .map(|predicate| predicate.kind)
+            .collect())
+    }
+
+    #[test]
+    fn refine_and_conjunction_extracts_both_predicates() -> Result<()> {
+        assert_eq!(
+            combined_kinds("cube.bool_and", true)?,
+            [PredicateKind::Lt, PredicateKind::Ge]
+        );
+        assert!(combined_kinds("cube.bool_and", false)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn refine_or_in_else_extracts_both_negations() -> Result<()> {
+        assert_eq!(
+            combined_kinds("cube.bool_or", false)?,
+            [PredicateKind::Ge, PredicateKind::Lt]
+        );
+        assert!(combined_kinds("cube.bool_or", true)?.is_empty());
+        Ok(())
     }
 
     #[test]
