@@ -285,6 +285,39 @@ mod tests {
         Ok(())
     }
 
+    fn keeps_position_index_checked_under_covers_grid_contract(position: &str) -> Result<()> {
+        let body = format!(
+            r#"pos = cube.read_builtin ({position}) : cube.index;
+              p = memory.index buf[pos] : {ELEMENT};"#
+        );
+        let covers = vec![ContractFact::BufferCoversGrid { binding: 0 }];
+        assert_eq!(checked_without_lengths(&body, covers)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_unit_pos_index_checked_under_covers_grid_contract() -> Result<()> {
+        keeps_position_index_checked_under_covers_grid_contract("UnitPos")
+    }
+
+    #[test]
+    fn keeps_cube_pos_index_checked_under_covers_grid_contract() -> Result<()> {
+        keeps_position_index_checked_under_covers_grid_contract("CubePos")
+    }
+
+    #[test]
+    fn keeps_narrowed_abs_pos_index_checked_under_covers_grid_contract() -> Result<()> {
+        let body = format!(
+            r#"pos = cube.read_builtin (AbsolutePos) : cube.index;
+              narrow = cube.cast (pos) [] []: <(cube.index) -> (builtin.integer ui8)>;
+              back = cube.cast (narrow) [] []: <(builtin.integer ui8) -> (cube.index)>;
+              p = memory.index buf[back] : {ELEMENT};"#
+        );
+        let covers = vec![ContractFact::BufferCoversGrid { binding: 0 }];
+        assert_eq!(checked_without_lengths(&body, covers)?, [true]);
+        Ok(())
+    }
+
     #[test]
     fn elides_constant_index_below_len_at_least_without_a_length_op() -> Result<()> {
         let body = constant_three_index();

@@ -1069,6 +1069,8 @@ pub trait Server:
     /// # Safety
     ///
     /// When executing with mode [`ExecutionMode::Unchecked`], out-of-bound reads and writes can happen.
+    /// A `contract_validated` mark on `bindings` is the launcher's claim, and this direct launch
+    /// does not enforce contracts.
     unsafe fn launch(
         &mut self,
         kernel: Box<dyn CubeKernel>,
@@ -2148,7 +2150,8 @@ pub struct KernelArguments {
     /// its outputs then carry to whoever reads them.
     pub argument_error: Option<LaunchError>,
     /// Whether the host checked the launch against the contract its kernel's id carries and
-    /// found it holds. A launch under a host-checked contract is refused without it.
+    /// found it holds. A launch under a host-checked contract is refused without it. The mark is
+    /// the launcher's claim: the unsafe server launch does not enforce contracts itself.
     pub contract_validated: bool,
 }
 

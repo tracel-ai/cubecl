@@ -102,6 +102,18 @@ impl SpillReport {
 }
 
 impl CompilationError {
+    /// The refusal of a kernel whose id names another contract than its definition compiles
+    /// under, since the id is the cache key and the contract is what its proofs rely on.
+    pub fn contract_disagreement(kernel: &str) -> Self {
+        Self::Validation {
+            reason: alloc::format!(
+                "the id of kernel `{kernel}` names a contract other than the one its settings \
+                 compile under, set it with `KernelId::with_contract`"
+            ),
+            backtrace: BackTrace::capture(),
+        }
+    }
+
     /// Whether the device that emitted the error is poisoned.
     pub fn is_device_poisoned(&self) -> bool {
         matches!(self, Self::DevicePoisoned(_))

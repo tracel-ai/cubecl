@@ -126,7 +126,8 @@ pub trait CubeKernel: KernelMetadata {
 /// a refusal, so a harness that skips refused kernels reports it instead.
 ///
 /// In debug builds, it also checks that the kernel's [id](KernelMetadata::id) names the float
-/// contraction and the narrow bindings its definition compiles with: the id is the cache key, so
+/// contraction and the narrow bindings its definition compiles with, and in every build that it
+/// names the contract the definition compiles under, facts and trust: the id is the cache key, so
 /// an id that missed either would hand a kernel that turned contraction off the binary of one
 /// that allows it, or a binding over 4 GiB the binary that addresses it with 32-bit offsets.
 pub fn define_kernel<K: CubeKernel + ?Sized>(
@@ -154,13 +155,13 @@ pub fn define_kernel<K: CubeKernel + ?Sized>(
          `KernelId::with_cube_count`",
         kernel.name(),
     );
-    debug_assert_eq!(
-        kernel.id().contract().facts,
-        definition.settings.contract.facts,
-        "the id of kernel `{}` must name the contract its settings compile under, with \
-         `KernelId::with_contract`",
-        kernel.name(),
-    );
+    if kernel
+        .id()
+        .contract()
+        .differs_from(&definition.settings.contract)
+    {
+        return Err(CompilationError::contract_disagreement(kernel.name()));
+    }
     Ok(definition)
 }
 

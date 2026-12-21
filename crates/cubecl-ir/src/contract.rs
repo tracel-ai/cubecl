@@ -140,6 +140,12 @@ impl LaunchContract {
         self.facts.is_empty()
     }
 
+    /// Whether `other` promises something else. An empty contract promises nothing, so its
+    /// trust does not tell contracts apart.
+    pub fn differs_from(&self, other: &Self) -> bool {
+        self.facts != other.facts || (!other.is_empty() && self.trust != other.trust)
+    }
+
     /// The fewest elements the facts say buffer `binding` holds.
     pub fn min_len_of(&self, binding: usize) -> u64 {
         self.facts
@@ -254,5 +260,22 @@ mod tests {
             divisor: 0,
         }]);
         assert_eq!(contract.divisor_of(0), 1);
+    }
+
+    #[test]
+    fn a_kernel_whose_definition_and_id_disagree_on_contract_trust_is_refused() {
+        let facts = vec![ContractFact::BufferNonEmpty { binding: 0 }];
+        let checked = LaunchContract::checked(facts.clone());
+        // SAFETY: only the comparison is exercised, no kernel is compiled under the contract.
+        let trusted = unsafe { LaunchContract::trusted(facts) };
+        assert!(checked.differs_from(&trusted));
+        assert!(!checked.differs_from(&checked.clone()));
+    }
+
+    #[test]
+    fn empty_contracts_are_equal_whatever_their_trust() {
+        // SAFETY: an empty contract promises nothing.
+        let trusted = unsafe { LaunchContract::trusted(Vec::new()) };
+        assert!(!LaunchContract::default().differs_from(&trusted));
     }
 }

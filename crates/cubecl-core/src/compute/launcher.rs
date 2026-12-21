@@ -198,7 +198,8 @@ impl KernelLauncher {
             overflow.kernel = kernel.name().to_string();
         }
         let id = kernel.id();
-        let refused = self.contract_violation(kernel.name(), id.contract(), &cube_count);
+        let refused =
+            self.contract_violation(kernel.name(), id.contract(), id.cube_dim(), &cube_count);
         let validated = refused.is_none();
         let mut bindings = self.into_bindings();
         bindings.argument_error = bindings.argument_error.or(refused);
@@ -260,44 +261,50 @@ impl KernelLauncher {
     }
 
     /// The refusal of a launch over `cube_count` under `contract`, the one the kernel's id
-    /// carries, when this launcher holds another or the launch breaks it.
+    /// carries, when this launcher holds another, was set up for another `cube_dim` than the
+    /// id's, or the launch breaks it.
     fn contract_violation(
         &self,
         kernel: &str,
         contract: &LaunchContract,
+        cube_dim: Dim3,
         cube_count: &CubeCount,
     ) -> Option<LaunchError> {
-        self.contract_mismatch(contract)
-            .or_else(|| self.validation_failure(contract, cube_count))
+        self.contract_mismatch(contract, cube_dim)
+            .or_else(|| self.validation_failure(contract, cube_dim, cube_count))
             .map(|message| LaunchError::ContractViolated {
                 kernel: kernel.to_string(),
                 message,
             })
     }
 
-    /// Why the contract of this launcher is not the one the kernel is compiled under, if so. An
-    /// empty contract promises nothing, so its trust does not tell contracts apart.
-    fn contract_mismatch(&self, contract: &LaunchContract) -> Option<String> {
-        let held = &self.settings.contract;
-        let differs =
-            held.facts != contract.facts || (!contract.is_empty() && held.trust != contract.trust);
-        differs.then(|| {
+    /// Why the contract of this launcher is not the one the kernel is compiled under, if so. A
+    /// `cube_dim` other than the settings' counts too, since the contract's grid facts are
+    /// stated in the units of the kernel's own cube dim.
+    fn contract_mismatch(&self, contract: &LaunchContract, cube_dim: Dim3) -> Option<String> {
+        let other_contract = self.settings.contract.differs_from(contract).then(|| {
             String::from(
                 "the launcher holds a contract other than the one the kernel is compiled under",
             )
-        })
+        });
+        let other_cube_dim =
+            (self.settings.cube_dim != cube_dim && !contract.is_empty()).then(|| {
+                String::from("the launcher was set up for a cube dim other than the kernel's")
+            });
+        other_contract.or(other_cube_dim)
     }
 
     fn validation_failure(
         &self,
         contract: &LaunchContract,
+        cube_dim: Dim3,
         cube_count: &CubeCount,
     ) -> Option<String> {
         let grid = match cube_count {
             CubeCount::Static(x, y, z) => Some(Dim3::new_3d(*x, *y, *z)),
             CubeCount::Dynamic(_) => None,
         };
-        ContractValidator::new(contract, self.settings.cube_dim, grid, &self.buffer_lens)
+        ContractValidator::new(contract, cube_dim, grid, &self.buffer_lens)
             .validate()
             .err()
             .map(|violation| violation.to_message())
@@ -664,7 +671,20 @@ mod tests {
     const SINGLE_CUBE: CubeCount = CubeCount::Static(1, 1, 1);
 
     fn violation(launcher: &KernelLauncher, id_contract: &LaunchContract) -> Option<LaunchError> {
-        launcher.contract_violation("kernel", id_contract, &SINGLE_CUBE)
+        launcher.contract_violation("kernel", id_contract, Dim3::new_single(), &SINGLE_CUBE)
+    }
+
+    #[test]
+    fn a_launch_whose_id_cube_dim_differs_from_settings_is_refused() {
+        let id_contract = non_empty_contract();
+        let launcher = launcher_holding(id_contract.clone(), vec![1]);
+        let other_cube_dim = Dim3::new_1d(2);
+        let refused =
+            launcher.contract_violation("kernel", &id_contract, other_cube_dim, &SINGLE_CUBE);
+        assert!(matches!(
+            refused,
+            Some(LaunchError::ContractViolated { .. })
+        ));
     }
 
     #[test]
