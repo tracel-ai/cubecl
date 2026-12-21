@@ -229,11 +229,7 @@ impl ToLLVMDialect for vector::FSumOp {
         let res_ty = self.get_result(ctx).get_type(ctx);
         // Floating-point reductions require an initial accumulator value. On the CPU it is the
         // identity `-0.0`, which is what lets the reduction be reassociated below.
-        let start: f32 = if ctx.target() == LlvmTarget::Cpu {
-            -0.0
-        } else {
-            0.0
-        };
+        let start: f32 = if !ctx.target().is_gpu() { -0.0 } else { 0.0 };
         let attr = float_attr(ctx, res_ty, start.into())
             .unwrap_or_else(|| FPSingleAttr::from(start).into());
         let attr = boxed_attr_cast(attr).unwrap();
@@ -252,7 +248,7 @@ impl ToLLVMDialect for vector::FSumOp {
             intrinsic_type,
             vec![zero_const.get_result(ctx), input],
         );
-        if ctx.target() == LlvmTarget::Cpu {
+        if !ctx.target().is_gpu() {
             // A sum over a vector has no stated order, and the GPU targets reduce in whatever
             // order their hardware does. Reassociating lets the CPU backend use its pairwise
             // adds (NEON `faddp`) instead of a serial chain of scalar adds.
