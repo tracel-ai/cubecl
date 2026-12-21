@@ -227,13 +227,7 @@ impl ToLLVMDialect for vector::FSumOp {
         let input = self.input(ctx);
         let elem_ty = input.get_type(ctx);
         let res_ty = self.get_result(ctx).get_type(ctx);
-        // Floating-point reductions require an initial accumulator value. On the CPU it is the
-        // identity `-0.0`, which is what lets the reduction be reassociated below.
-        let start: f32 = if ctx.target() == LlvmTarget::Cpu {
-            -0.0
-        } else {
-            0.0
-        };
+        let (start, reassociated) = fsum_start(ctx.target());
         let attr = float_attr(ctx, res_ty, start.into())
             .unwrap_or_else(|| FPSingleAttr::from(start).into());
         let attr = boxed_attr_cast(attr).unwrap();
@@ -252,19 +246,23 @@ impl ToLLVMDialect for vector::FSumOp {
             intrinsic_type,
             vec![zero_const.get_result(ctx), input],
         );
-        if ctx.target() == LlvmTarget::Cpu {
-            // A sum over a vector has no stated order, and the GPU targets reduce in whatever
-            // order their hardware does. Reassociating lets the CPU backend use its pairwise
-            // adds (NEON `faddp`) instead of a serial chain of scalar adds.
-            op.set_attr_llvm_intrinsic_fastmath_flags(
-                ctx,
-                FastmathFlagsAttr(FastmathFlags::REASSOC),
-            );
+        if let Some(flags) = reassociated {
+            op.set_attr_llvm_intrinsic_fastmath_flags(ctx, FastmathFlagsAttr(flags));
         }
 
         rewriter.insert_op(ctx, &op);
         rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![op.get_result(ctx)]);
         Ok(())
+    }
+}
+
+/// A float sum's initial accumulator on `target`, and the flags that reassociate it. The CPU
+/// starts at the identity `-0.0`, which lets its backend reassociate the sum into pairwise adds
+/// (NEON `faddp`); a GPU reduces in its hardware's own order.
+fn fsum_start(target: LlvmTarget) -> (f32, Option<FastmathFlags>) {
+    match target.is_gpu() {
+        true => (0.0, None),
+        false => (-0.0, Some(FastmathFlags::REASSOC)),
     }
 }
 
