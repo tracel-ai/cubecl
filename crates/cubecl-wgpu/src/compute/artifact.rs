@@ -163,7 +163,7 @@ impl<C: WgpuCompiler> ArtifactCompiler for WgpuArtifactCompiler<C> {
     fn decode_stored(
         &self,
         _id: &ArtifactId<MetadataLayout>,
-        stored: Self::Stored,
+        #[cfg_attr(not(feature = "spirv"), allow(unused_variables))] stored: Self::Stored,
     ) -> Option<WgpuShader> {
         #[cfg(feature = "spirv")]
         {
@@ -187,7 +187,6 @@ impl<C: WgpuCompiler> ArtifactCompiler for WgpuArtifactCompiler<C> {
         }
         #[cfg(not(feature = "spirv"))]
         {
-            let _ = stored;
             None
         }
     }
