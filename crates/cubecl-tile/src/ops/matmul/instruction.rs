@@ -135,6 +135,9 @@ pub struct BlockScaledOperands {
     pub scales: FloatKind,
     /// Values of `k` one scale covers.
     pub block_value_count: usize,
+    /// Whether the `B` is stored as packed `e2m1` words while the instruction holds it as `e4m3`
+    /// ([`rhs`](Self::rhs)): each fragment load widens its codes to bytes, which is exact.
+    pub unpacks_rhs: bool,
 }
 
 impl BlockScaledOperands {
@@ -164,7 +167,31 @@ impl BlockScaledOperands {
             rhs: float(instruction.b_type)?,
             scales: float(instruction.scales_type)?,
             block_value_count: (instruction.k as usize).checked_div(scales)?,
+            unpacks_rhs: false,
         })
+    }
+
+    /// This form with its `B` stored as packed `e2m1` and widened to the `e4m3` its instruction
+    /// holds, where the instruction's `B` is `e4m3`.
+    pub fn unpacking_rhs(self) -> Option<Self> {
+        (self.rhs == FloatKind::E4M3).then_some(Self {
+            unpacks_rhs: true,
+            ..self
+        })
+    }
+
+    /// Whether the operand in role `ident` is stored as packed `e2m1` and widened as it loads.
+    pub fn unpacks(&self, ident: MatrixIdent) -> bool {
+        self.unpacks_rhs && ident != MatrixIdent::A
+    }
+
+    /// The code the operand in role `ident` is stored as.
+    pub fn stored_code(&self, ident: MatrixIdent) -> Option<QuantValue> {
+        if self.unpacks(ident) {
+            Some(QuantValue::E2M1)
+        } else {
+            code_of(self.codes(ident))
+        }
     }
 
     /// The codes the operand in role `ident` holds.
@@ -878,21 +905,35 @@ fn block_scaled(
         return None;
     };
     let reads =
-        |code: QuantValue, scales: Option<Field>, held: FloatKind, form: &BlockScaledOperands| {
+        |code: QuantValue, scales: Option<Field>, form: &BlockScaledOperands, held: FloatKind| {
             code_of(held) == Some(code)
                 && scales.is_none_or(|field| field == Field::of_float(form.scales))
         };
-    device
-        .features
-        .matmul
-        .scaled_mma
-        .iter()
-        .find_map(|instruction| {
-            let shape = [instruction.m, instruction.n, instruction.k].map(|e| e as usize);
-            BlockScaledOperands::of(instruction).filter(|form| {
-                shape == [m, n, k]
-                    && reads(lhs_code, lhs_scales, form.lhs, form)
-                    && reads(rhs_code, rhs_scales, form.rhs, form)
+    let forms = || {
+        device
+            .features
+            .matmul
+            .scaled_mma
+            .iter()
+            .filter_map(|instruction| {
+                let shape = [instruction.m, instruction.n, instruction.k].map(|e| e as usize);
+                BlockScaledOperands::of(instruction).filter(|_| shape == [m, n, k])
+            })
+    };
+    // The instruction that holds both as stored comes first; otherwise packed `e2m1` weights
+    // widen to the `e4m3` bytes an 8-bit instruction takes.
+    forms()
+        .find(|form| {
+            reads(lhs_code, lhs_scales, form, form.lhs)
+                && reads(rhs_code, rhs_scales, form, form.rhs)
+        })
+        .or_else(|| {
+            forms().find_map(|form| {
+                let widened = form.unpacking_rhs()?;
+                let exact = reads(lhs_code, lhs_scales, &widened, widened.lhs)
+                    && rhs_code == QuantValue::E2M1
+                    && rhs_scales.is_none_or(|field| field == Field::of_float(widened.scales));
+                exact.then_some(widened)
             })
         })
 }
