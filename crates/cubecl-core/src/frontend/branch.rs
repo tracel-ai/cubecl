@@ -933,8 +933,14 @@ pub mod unreachable_unchecked {
 
 /// Tells the compiler that `cond` holds at this point, so it may rely on it.
 ///
-/// On the host it is a debug assertion. In a kernel nothing is checked: a false `cond` is
-/// undefined behavior.
+/// # Assumptions
+/// `cond` holds whenever this is reached.
+///
+/// # Guarantees
+/// In a kernel nothing is checked and the compiler may rely on `cond`.
+///
+/// # Panics
+/// On the host, in debug builds, when `cond` is false.
 pub fn assume(cond: bool) {
     debug_assert!(cond, "assumed condition should hold");
 }
@@ -949,6 +955,10 @@ pub mod assume {
 }
 
 /// Checks that `cond` holds, reporting `message` and ending the unit when it does not.
+///
+/// # Guarantees
+/// In a kernel, a false `cond` reports `message` and terminates the unit, like `Option::expect`.
+/// The compiler draws no conclusion about `cond` from it.
 ///
 /// # Panics
 /// On the host, with `message`, when `cond` is false.
