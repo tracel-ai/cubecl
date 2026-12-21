@@ -72,6 +72,35 @@ impl CompilationTarget for MetalPipelines {
         self.msl_store.persists()
     }
 
+    fn imported(&self, id: &ArtifactId<()>) -> Result<Option<MetalArtifact>, CompilationError> {
+        let image =
+            crate::artifacts::CACHE.lookup(&id.kernel, &self.compiler.device().name().to_string());
+        image
+            .map(|image| {
+                let image = match image {
+                    crate::artifacts::MetalArtifact::Source(entry) => {
+                        return Ok(MetalArtifact {
+                            entry,
+                            pipeline: None,
+                        });
+                    }
+                    crate::artifacts::MetalArtifact::Library(library) => library,
+                };
+                let dim = id.kernel.cube_dim();
+                let pipeline = self.compiler.build_native(&image, dim.into())?;
+                Ok(MetalArtifact {
+                    entry: MslCacheEntry {
+                        entrypoint_name: image.entrypoint_name.clone(),
+                        cube_dim: (dim.x, dim.y, dim.z),
+                        source: String::new(),
+                        io: image.io.clone(),
+                    },
+                    pipeline: Some(pipeline),
+                })
+            })
+            .transpose()
+    }
+
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<MetalArtifact> {
         let entry = self.msl_store.take(&id.kernel)?;
         Some(MetalArtifact {
@@ -84,13 +113,22 @@ impl CompilationTarget for MetalPipelines {
     /// one the driver builds now.
     fn load(
         &mut self,
-        _id: &ArtifactId<()>,
+        id: &ArtifactId<()>,
         artifact: &MetalArtifact,
     ) -> Result<MetalCompiledKernel, CompilationError> {
-        match &artifact.pipeline {
+        let loaded = match &artifact.pipeline {
             Some(pipeline) => Ok(pipeline.clone()),
             None => self.compiler.build(&artifact.entry),
+        }?;
+        let target = self.compiler.device().name().to_string();
+        if crate::artifacts::CACHE.requested(&id.kernel, target.as_str()) {
+            crate::artifacts::CACHE.capture(
+                &id.kernel,
+                &target,
+                &crate::artifacts::MetalArtifact::Source(artifact.entry.clone()),
+            );
         }
+        Ok(loaded)
     }
 
     fn store(

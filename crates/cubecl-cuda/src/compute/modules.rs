@@ -77,6 +77,10 @@ impl CompilationTarget for CudaModules {
         self.ptx_store.persists()
     }
 
+    fn imported(&self, id: &ArtifactId<()>) -> Result<Option<CudaArtifact>, CompilationError> {
+        Ok(crate::artifacts::CACHE.lookup(&id.kernel, &self.compiler.target().arch.version()))
+    }
+
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<CudaArtifact> {
         self.ptx_store.take(&id.kernel)
     }
@@ -90,7 +94,9 @@ impl CompilationTarget for CudaModules {
         id: &ArtifactId<()>,
         artifact: &CudaArtifact,
     ) -> Result<CudaCompiledKernel, CompilationError> {
-        dump_ptx(&id.kernel, &artifact.entrypoint_name, &artifact.ptx);
+        if !artifact.ptx.is_empty() {
+            dump_ptx(&id.kernel, &artifact.entrypoint_name, &artifact.ptx);
+        }
 
         let func_name = CString::new(artifact.entrypoint_name.clone()).unwrap();
         let line_info = id.kernel.debug_info() != DebugInfo::None;
@@ -101,7 +107,7 @@ impl CompilationTarget for CudaModules {
         // again from its PTX.
         let module = unsafe {
             match load_cubin(&artifact.cubin) {
-                Err(err) if !poisons_device(err.0) => {
+                Err(err) if !artifact.ptx.is_empty() && !poisons_device(err.0) => {
                     load_cubin(&self.compiler.assemble(&artifact.ptx, line_info)?.cubin)
                 }
                 loaded => loaded,
@@ -116,6 +122,11 @@ impl CompilationTarget for CudaModules {
                 backtrace: BackTrace::capture(),
             })?;
 
+        crate::artifacts::CACHE.capture(
+            &id.kernel,
+            &self.compiler.target().arch.version(),
+            artifact,
+        );
         Ok(CudaCompiledKernel {
             cube_dim: id.kernel.cube_dim().into(),
             shared_mem_bytes: artifact.shared_mem_bytes,

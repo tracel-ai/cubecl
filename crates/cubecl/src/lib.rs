@@ -15,10 +15,50 @@
 //! # #[cfg(not(feature = "wgpu"))]
 //! # fn main() {}
 //! ```
+//!
+//! # Exporting and importing individual kernels
+//!
+//! Each backend exposes an `artifacts::CACHE`. To capture a compilation, call
+//! `request_export` before the first launch, then `take_export` after synchronizing.
+//! If an offline compiler has already produced the backend artifact, call
+//! `export_artifact` directly. Neither path requires persistent caching.
+//!
+//! ```no_run
+//! # #[cfg(feature="cuda")]
+//! # fn example(kernel: &dyn cubecl::prelude::CubeKernel, launch_and_sync: impl FnOnce()) -> Result<(),cubecl::ArtifactError> {
+//! use cubecl::cuda::artifacts::CACHE;
+//! let id = kernel.id();
+//! let sm = 80;
+//! CACHE.request_export(&id, sm);
+//! launch_and_sync();
+//! let bytes = CACHE.take_export(&id, &sm)?.expect("kernel was loaded");
+//! // At startup in a fresh process, before launching that kernel:
+//! // SAFETY: use only trusted output for this exact body, target and ABI.
+//! unsafe { CACHE.import_artifact(&id, sm, &bytes)? };
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! | Backend | Artifact | Target |
+//! | --- | --- | --- |
+//! | CUDA | CUBIN, PTX and assembler report | Compute capability |
+//! | HIP | Code object | Architecture string including features |
+//! | CPU | Object, launch requirements and buffer access | Host target and buffer alignment |
+//! | Metal | MSL or offline metallib | Device name |
+//! | WGPU | WGSL, SPIR-V or MSL | API, adapter fingerprint, shader language and metadata layout |
+//!
+//! The format is version-specific. Include a kernel revision in the comptime
+//! arguments when using separate build and launch executables. The kernel ID
+//! covers settings and specialization but cannot detect a changed body.
+//! Only import trusted bytes. The checksum detects damage, not malicious code.
+//! Imports take precedence over persistent artifacts on first load. Already
+//! loaded kernels stay loaded. Other targets follow the usual compilation path.
+//! Drivers still build pipelines, and CPU objects are linked on first use.
 
 extern crate alloc;
 
 pub use cubecl_core::*;
+pub use cubecl_server::compiler::{ArtifactCache, ArtifactError};
 
 pub use cubecl_ir::features;
 pub use cubecl_runtime::config;

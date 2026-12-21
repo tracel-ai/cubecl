@@ -3,6 +3,7 @@
 // bindings it needs are target-gated in Cargo.toml to match.
 #![cfg(target_vendor = "apple")]
 
+pub mod artifacts;
 pub mod compute;
 pub mod device;
 pub mod memory;

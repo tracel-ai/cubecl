@@ -188,6 +188,36 @@ impl MetalArtifactCompiler {
                 backtrace: BackTrace::capture(),
             })?;
 
+        self.pipeline_from_library(&library, entrypoint_name, cube_dim)
+    }
+
+    pub(crate) fn build_native(
+        &self,
+        image: &crate::artifacts::Library,
+        cube_dim: CubeDim,
+    ) -> Result<MetalCompiledKernel, CompilationError> {
+        objc2::rc::autoreleasepool(|_| {
+            let data = dispatch2::DispatchData::from_bytes(&image.binary);
+            let library = self.device.newLibraryWithData_error(&data).map_err(|err| {
+                CompilationError::Generic {
+                    reason: format!("Failed to load metallib: {:?}", err.localizedDescription()),
+                    backtrace: BackTrace::capture(),
+                }
+            })?;
+            Ok(MetalCompiledKernel {
+                pipeline: self.pipeline_from_library(&library, &image.entrypoint_name, cube_dim)?,
+                cube_dim,
+                io: image.io.clone().map(std::sync::Arc::from),
+            })
+        })
+    }
+
+    fn pipeline_from_library(
+        &self,
+        library: &ProtocolObject<dyn MTLLibrary>,
+        entrypoint_name: &str,
+        cube_dim: CubeDim,
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, CompilationError> {
         let entrypoint_ns = NSString::from_str(entrypoint_name);
         let function = library.newFunctionWithName(&entrypoint_ns).ok_or_else(|| {
             CompilationError::Generic {
