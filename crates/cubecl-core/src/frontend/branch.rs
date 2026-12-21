@@ -978,27 +978,6 @@ pub mod cube_assert {
     }
 }
 
-#[cfg(test)]
-mod assertion_tests {
-    use super::*;
-
-    #[test]
-    fn assume_true_is_a_no_op() {
-        assume(true);
-    }
-
-    #[test]
-    fn cube_assert_true_is_a_no_op() {
-        cube_assert(true, "never shown");
-    }
-
-    #[test]
-    #[should_panic(expected = "length should be positive")]
-    fn cube_assert_false_panics_with_message() {
-        cube_assert(false, "length should be positive");
-    }
-}
-
 /// `WhileOp` builder. Needs to work like this for borrow checker reasons.
 /// Rust requires all closures passed to a function to be live at once, so we use a builder pattern
 /// and separate the cond and body into separate functions to allow the borrows to work.
@@ -1188,4 +1167,25 @@ pub fn loop_expand_with_likely_uniform(
         true.__expand_runtime_method(scope)
     })
     .with_body(scope, block);
+}
+
+#[cfg(test)]
+mod assertion_tests {
+    use super::*;
+
+    #[test]
+    fn assume_true_is_a_no_op() {
+        assume(true);
+    }
+
+    #[test]
+    fn cube_assert_true_is_a_no_op() {
+        cube_assert(true, "never shown");
+    }
+
+    #[test]
+    #[should_panic(expected = "length should be positive")]
+    fn cube_assert_false_panics_with_message() {
+        cube_assert(false, "length should be positive");
+    }
 }
