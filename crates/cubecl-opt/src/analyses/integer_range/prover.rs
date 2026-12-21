@@ -27,6 +27,7 @@ use pliron::{
 use super::{
     analyzer::{IntegerRangeAnalysis, IntegerRangeAnalyzer},
     domain::{IntDomain, IntRange},
+    linear::LinearChecker,
     refiner::{Predicate, PredicateKind, PredicateRefiner},
 };
 use crate::analyses::dataflow_solver::{DataflowSolver, SolverConfig, dead_code::Executable};
@@ -362,8 +363,44 @@ impl BoundsProver {
                 })
         });
         match direct {
+            BoundsVerdict::Unknown => self.fallback_verdict(ctx, op, index, domain, length),
+            verdict => verdict,
+        }
+    }
+
+    /// What the linear checker proves, then the masked and clamped shapes, once direct facts and
+    /// ranges settle nothing.
+    fn fallback_verdict(
+        &mut self,
+        ctx: &Context,
+        op: Ptr<Operation>,
+        index: Value,
+        domain: &IntDomain,
+        length: Value,
+    ) -> BoundsVerdict {
+        match self.linear_verdict(ctx, op, index, domain, length) {
             BoundsVerdict::Unknown => self.masked_verdict(ctx, op, index, length),
             verdict => verdict,
+        }
+    }
+
+    /// `InBounds` when linear facts put a non-negative `index` below `length`.
+    fn linear_verdict(
+        &mut self,
+        ctx: &Context,
+        op: Ptr<Operation>,
+        index: Value,
+        domain: &IntDomain,
+        length: Value,
+    ) -> BoundsVerdict {
+        let Self {
+            solver, refiner, ..
+        } = self;
+        let proved = domain.range.min >= ZERO
+            && LinearChecker::new(ctx, solver, refiner, op).check_lt(index, length);
+        match proved {
+            true => BoundsVerdict::InBounds,
+            false => BoundsVerdict::Unknown,
         }
     }
 

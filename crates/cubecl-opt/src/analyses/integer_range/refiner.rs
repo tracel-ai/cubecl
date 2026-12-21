@@ -28,7 +28,10 @@ use pliron::{
     value::DefiningEntity,
 };
 
-use super::domain::{Congruence, IntDomain, IntRange};
+use super::{
+    analyzer::IntegerRangeAnalyzer,
+    domain::{Congruence, IntDomain, IntRange},
+};
 
 /// Relation between two integer values, or divisibility of the first by the second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +55,8 @@ pub struct Predicate {
 
 /// Deepest chain of boolean operations followed to find predicates in a condition.
 const MAX_BOOL_DEPTH: u8 = 4;
+const SIGNED: bool = true;
+const UNSIGNED: bool = false;
 
 /// The condition of an `if` and its `(region, block)` arms, then first.
 type IfArms = (Value, [(Ptr<Region>, Ptr<BasicBlock>); 2]);
@@ -81,24 +86,43 @@ pub struct PredicateRefiner {
 }
 
 impl PredicateKind {
+    /// The relation `op` tests. A signed or unsigned comparison only counts when its first
+    /// operand has that signedness, since the same bits order differently otherwise.
     pub fn of_op(ctx: &Context, op: Ptr<Operation>) -> Option<Self> {
         let id = op.dyn_op(ctx).get_opid();
         let table = [
-            (SLessThanOp::get_opid_static(), Self::Lt),
-            (ULessThanOp::get_opid_static(), Self::Lt),
-            (SLessThanOrEqualOp::get_opid_static(), Self::Le),
-            (ULessThanOrEqualOp::get_opid_static(), Self::Le),
-            (SGreaterThanOp::get_opid_static(), Self::Gt),
-            (UGreaterThanOp::get_opid_static(), Self::Gt),
-            (SGreaterThanOrEqualOp::get_opid_static(), Self::Ge),
-            (UGreaterThanOrEqualOp::get_opid_static(), Self::Ge),
-            (IEqualOp::get_opid_static(), Self::Eq),
-            (INotEqualOp::get_opid_static(), Self::Ne),
+            (SLessThanOp::get_opid_static(), Self::Lt, Some(SIGNED)),
+            (ULessThanOp::get_opid_static(), Self::Lt, Some(UNSIGNED)),
+            (
+                SLessThanOrEqualOp::get_opid_static(),
+                Self::Le,
+                Some(SIGNED),
+            ),
+            (
+                ULessThanOrEqualOp::get_opid_static(),
+                Self::Le,
+                Some(UNSIGNED),
+            ),
+            (SGreaterThanOp::get_opid_static(), Self::Gt, Some(SIGNED)),
+            (UGreaterThanOp::get_opid_static(), Self::Gt, Some(UNSIGNED)),
+            (
+                SGreaterThanOrEqualOp::get_opid_static(),
+                Self::Ge,
+                Some(SIGNED),
+            ),
+            (
+                UGreaterThanOrEqualOp::get_opid_static(),
+                Self::Ge,
+                Some(UNSIGNED),
+            ),
+            (IEqualOp::get_opid_static(), Self::Eq, None),
+            (INotEqualOp::get_opid_static(), Self::Ne, None),
         ];
         table
             .into_iter()
-            .find(|(known, _)| *known == id)
-            .map(|(_, kind)| kind)
+            .find(|(known, _, _)| *known == id)
+            .filter(|(_, _, family)| Self::has_signedness(ctx, op, *family))
+            .map(|(_, kind, _)| kind)
     }
 
     /// The relation that holds when this one does not, if it can be stated.
@@ -169,6 +193,12 @@ impl PredicateKind {
 }
 
 impl PredicateKind {
+    fn has_signedness(ctx: &Context, op: Ptr<Operation>, family: Option<bool>) -> bool {
+        family.is_none_or(|signed| {
+            IntegerRangeAnalyzer::is_signed(ctx, op.operand(ctx, 0)) == Some(signed)
+        })
+    }
+
     fn allowed(&self, subject: &IntDomain, bound: &IntDomain) -> IntRange {
         let (min, max) = (subject.type_min(), subject.type_max());
         match self {
@@ -301,6 +331,19 @@ impl PredicateRefiner {
     /// The predicates that hold when `condition` evaluates to `holds`, whatever the code around.
     pub fn predicates_when(ctx: &Context, condition: Value, holds: bool) -> Vec<Predicate> {
         Self::predicates_of(ctx, condition, holds, 0)
+    }
+
+    /// The predicates of the facts that hold at `at`.
+    pub fn predicates_at<'a>(
+        &'a mut self,
+        ctx: &'a Context,
+        at: Ptr<Operation>,
+    ) -> impl Iterator<Item = Predicate> + 'a {
+        let Self { facts, dom_info } = self;
+        facts
+            .iter()
+            .filter(move |fact| Self::holds_at(dom_info, ctx, fact.scope, at))
+            .map(|fact| fact.predicate)
     }
 
     /// Whether a fact states `value < bound` at `at`.

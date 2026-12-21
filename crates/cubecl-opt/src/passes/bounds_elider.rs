@@ -108,6 +108,7 @@ impl Pass for BoundsElider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analyses::integer_range::test_support::*;
     use alloc::{boxed::Box, format};
     use cubecl_ir::{
         AddressType,
@@ -123,8 +124,6 @@ mod tests {
         parsable::parse_from_str, result::ExpectOk,
     };
 
-    const BUFFER: &str = "cube.ptr <cube.runtime_array [cube.f32], Global <0>>";
-    const ELEMENT: &str = "cube.ptr <cube.f32, Global <0>>";
     const OTHER_BUFFER: &str = "cube.ptr <cube.runtime_array [cube.f32], Global <1>>";
     const CUBE_DIM: Dim3 = Dim3::new_1d(64);
     const LENGTH_OPS: &str = r#"len = cube.buffer_len buffer_0 : cube.index;
@@ -179,8 +178,8 @@ mod tests {
     ) -> Result<Vec<bool>> {
         let input = format!(
             r#"
-          builtin.func @f: builtin.function <({BUFFER}, cube.index, {OTHER_BUFFER}) -> ()> [] {{
-            ^entry(buf: {BUFFER}, idx: cube.index, other: {OTHER_BUFFER}):
+          builtin.func @f: builtin.function <({BUFFER}, cube.index, {OTHER_BUFFER}, cube.index, cube.index, cube.index, cube.index) -> ()> [] {{
+            ^entry(buf: {BUFFER}, idx: cube.index, other: {OTHER_BUFFER}, ex0: cube.index, ex1: cube.index, ex2: cube.index, ex3: cube.index):
               {lengths}
               {body}
               branch.return
@@ -670,6 +669,111 @@ mod tests {
         assert_eq!(res.ir_changed, IRStatus::Unchanged);
         assert_eq!(elider.diagnostics().len(), 1);
         assert_eq!(elider.diagnostics()[0].length, Some(2));
+        Ok(())
+    }
+
+    const ZERO: &str = "zero";
+    const STEP: &str = "step";
+    const MODULUS: &str = "modulus";
+    const OFFSET: &str = "offset";
+    const REM: &str = "rem";
+    const DIVISIBLE: &str = "divisible";
+    const I: &str = "i";
+    const EX2: &str = "ex2";
+    const EX3: &str = "ex3";
+    const EX0: &str = "ex0";
+    const EX1: &str = "ex1";
+    const TEN: &str = "ten";
+    const IDX: &str = "idx";
+    const BACK: &str = "back";
+    const VALUE_4: i128 = 4;
+
+    /// `for i in 0..len step 4 { buf[i + offset] }` where `len` is a multiple of `length_modulus`.
+    fn vectorized_loop(length_modulus: i128, offset: i128) -> String {
+        let setup = [
+            constant(ZERO, VALUE_0),
+            constant(STEP, VALUE_4),
+            constant(MODULUS, length_modulus),
+            constant(OFFSET, offset),
+            arithmetic(REM, U_REM, LEN, MODULUS),
+            compare(DIVISIBLE, I_EQUAL, REM, ZERO),
+        ]
+        .join("\n");
+        let looped = format!(
+            r#"scf.for zero to len step step iter_args() {{
+                ^body(i: cube.index):
+                  {}
+                  p = memory.index buf[at] : {ELEMENT};
+                  branch.yield ()
+              }};"#,
+            arithmetic(AT, I_ADD, I, OFFSET)
+        );
+        format!("{setup}\n{}", guarded(&["divisible"], &looped))
+    }
+
+    #[test]
+    fn elides_vectorized_loop_offset_using_divisibility() -> Result<()> {
+        assert_eq!(checked_after(&vectorized_loop(LANES, LAST_LANE))?, [false]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_vectorized_loop_offset_checked_when_length_is_not_divisible() -> Result<()> {
+        assert_eq!(
+            checked_after(&vectorized_loop(HALF_LANES, LAST_LANE))?,
+            [true]
+        );
+        assert_eq!(checked_after(&vectorized_loop(LANES, NEXT_LANE))?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_2d_tiled_index_with_shape_bounds() -> Result<()> {
+        assert_eq!(
+            checked_after(&tiled_index(U_LESS_THAN, [EX0, EX1, EX2, EX3]))?,
+            [false]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_2d_tiled_index_checked_when_col_may_reach_stride() -> Result<()> {
+        assert_eq!(
+            checked_after(&tiled_index(U_LESS_THAN_OR_EQUAL, [EX0, EX1, EX2, EX3]))?,
+            [true]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_wrapping_affine_index_checked() -> Result<()> {
+        let back = [
+            compare(BELOW, U_LESS_THAN, EX0, LEN),
+            arithmetic(BACK, I_SUB, EX0, EX1),
+        ]
+        .join("\n");
+        let read = |index: &str| format!("p = memory.index buf[{index}] : {ELEMENT};");
+        let source = format!("{back}\n{}", guarded(&[BELOW], &read(BACK)));
+        assert_eq!(checked_after(&source)?, [true]);
+        let shifted = [
+            constant(TEN, VALUE_10),
+            arithmetic(SHIFTED, I_ADD, EX0, TEN),
+            compare(BELOW, U_LESS_THAN, SHIFTED, LEN),
+        ]
+        .join("\n");
+        let source = format!("{shifted}\n{}", guarded(&[BELOW], &read(EX0)));
+        assert_eq!(checked_after(&source)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_index_checked_under_signed_guard_on_unsigned_values() -> Result<()> {
+        let source = format!(
+            "{}\n{}",
+            compare(BELOW, S_LESS_THAN, IDX, LEN),
+            guarded(&[BELOW], &indexed())
+        );
+        assert_eq!(checked_after(&source)?, [true]);
         Ok(())
     }
 }

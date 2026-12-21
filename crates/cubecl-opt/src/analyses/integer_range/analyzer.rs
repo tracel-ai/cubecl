@@ -152,6 +152,12 @@ impl IntegerRangeAnalyzer {
         state.as_domain(info.bit_width, info.signed)
     }
 
+    /// Whether `value` is a signed integer, `None` when it is not an integer. Indices and
+    /// booleans are unsigned.
+    pub fn is_signed(ctx: &Context, value: Value) -> Option<bool> {
+        Self::int_info(ctx, value).map(|info| info.signed)
+    }
+
     /// The entrypoint ABI of the function that holds `op`.
     pub fn entrypoint_abi(ctx: &Context, op: Ptr<Operation>) -> Option<EntrypointAbiAttr> {
         let mut current = Some(op);
