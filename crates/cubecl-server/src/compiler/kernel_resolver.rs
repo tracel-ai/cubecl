@@ -361,7 +361,7 @@ impl<L: DeviceLoader> KernelResolver<L> {
         }
         let batch_span = Span::new();
         let options = self.submission_options();
-        let (sender, mut receiver) = BatchReceiver::channel(queued_count);
+        let (sender, mut receiver) = BatchReceiver::channel_with_expected_count(queued_count);
         let mut entries = Vec::with_capacity(kernel_count);
 
         self.submit_queued_items(queued, options, &mut entries, sender);
@@ -504,8 +504,12 @@ impl<L: DeviceLoader> KernelResolver<L> {
     ) -> (bool, bool) {
         batch_receipts.push(receipt);
         if let Some(registration) = entry.registration {
-            let settled = registration.settle(KernelOutcome::Failed);
-            report_work_failure(&settled, entry.purpose, &entry.id.kernel, &error);
+            report_work_failure(
+                &registration.settle(KernelOutcome::Failed),
+                entry.purpose,
+                &entry.id.kernel,
+                &error,
+            );
         }
         self.failed.insert(entry.id, error);
         (false, true)
@@ -554,8 +558,7 @@ impl<L: DeviceLoader> KernelResolver<L> {
         let loaded = match self.loader.load(&id, prepared, artifact.as_ref()) {
             Ok(loaded) => loaded,
             Err(err) => {
-                drop(receipt);
-                return self.record_load_refusal(id, purpose, settled, err, ran_compiler);
+                return self.refuse_after_load(receipt, id, purpose, settled, err, ran_compiler);
             }
         };
         let load_elapsed = started.elapsed();
@@ -580,6 +583,19 @@ impl<L: DeviceLoader> KernelResolver<L> {
         (stored, ran_compiler)
     }
 
+    fn refuse_after_load(
+        &mut self,
+        receipt: CompilationReceipt<ArtifactOf<L>, StoredOf<L>>,
+        id: ArtifactId<VariantOf<L>>,
+        purpose: LaunchPurpose,
+        settled: Option<SettledKernel>,
+        error: CompilationError,
+        ran_compiler: bool,
+    ) -> (bool, bool) {
+        drop(receipt);
+        self.record_load_refusal(id, purpose, settled, error, ran_compiler)
+    }
+
     fn record_load_refusal(
         &mut self,
         id: ArtifactId<VariantOf<L>>,
@@ -589,10 +605,7 @@ impl<L: DeviceLoader> KernelResolver<L> {
         ran_compiler: bool,
     ) -> (bool, bool) {
         let launch_error = LaunchError::from(error);
-        if let Some(settled) = settled {
-            settled.record(KernelHandling::Refused);
-            report_work_failure(&settled, purpose, &id.kernel, &launch_error);
-        }
+        record_refused_settlement(settled, purpose, &id.kernel, &launch_error);
         self.failed.insert(id, launch_error);
         (false, ran_compiler)
     }
@@ -639,6 +652,20 @@ fn settle_entry_registration(
     };
     let settled = registration.map(|registration| registration.settle(kernel_outcome));
     (settled, ran_compiler)
+}
+
+/// Records a refused kernel outcome and reports work failure when launched for real work.
+fn record_refused_settlement(
+    settled: Option<SettledKernel>,
+    purpose: LaunchPurpose,
+    kernel_id: &KernelId,
+    error: &LaunchError,
+) {
+    let Some(settled) = settled else {
+        return;
+    };
+    settled.record(KernelHandling::Refused);
+    report_work_failure(&settled, purpose, kernel_id, error);
 }
 
 /// Reports a kernel failure to `settled` when launched for real work.

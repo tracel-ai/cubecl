@@ -1,12 +1,8 @@
 //! Public handle to the process-wide (or standalone/inline) compilation service.
 
 use alloc::sync::Arc;
-#[cfg(multi_threading)]
-use std::sync::LazyLock;
 
 use super::server::CompilationCoordinator;
-#[cfg(multi_threading)]
-use crate::config::{CubeClRuntimeConfig, RuntimeConfig};
 
 /// Handle to a compilation service that schedules backend compilation and per-device preparation
 /// across devices while enforcing a shared CPU concurrency cap.
@@ -36,19 +32,8 @@ impl CompilationService {
     /// Returns the process-wide shared compilation service under `multi_threading`, or a fresh
     /// inline service on single-threaded targets.
     pub fn global() -> Self {
-        #[cfg(multi_threading)]
-        {
-            static GLOBAL: LazyLock<Arc<CompilationCoordinator>> = LazyLock::new(|| {
-                let worker_count = CubeClRuntimeConfig::get().compilation.parallelism();
-                Arc::new(CompilationCoordinator::with_worker_count(worker_count))
-            });
-            Self {
-                coordinator: Arc::clone(&GLOBAL),
-            }
-        }
-        #[cfg(not(multi_threading))]
-        {
-            Self::inline()
+        Self {
+            coordinator: CompilationCoordinator::global(),
         }
     }
 

@@ -88,3 +88,34 @@ impl<A, S, P> CompletionSender<A, S, P> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::CompilationTrace;
+    use super::super::{BatchReceiver, CompilationReceipt};
+    use super::*;
+
+    #[test]
+    fn completion_sender_send_if_live_skips_build_after_receiver_drops() {
+        let (sender, receiver) = BatchReceiver::<u32, (), ()>::channel_with_expected_count(1);
+        drop(receiver);
+
+        let built = AtomicBool::new(false);
+        sender.send_if_live(|| {
+            built.store(true, Ordering::SeqCst);
+            CompletedItem::Ready {
+                request_index: 0,
+                artifact: Arc::new(1),
+                prepared: (),
+                spill: None,
+                receipt: CompilationReceipt::noop(),
+                trace: CompilationTrace::loaded(),
+            }
+        });
+
+        assert!(
+            !built.load(Ordering::SeqCst),
+            "build closure should not run after the batch receiver has dropped"
+        );
+    }
+}

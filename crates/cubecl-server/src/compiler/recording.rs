@@ -73,7 +73,7 @@ impl CompilationRecording {
 
 impl CompilationRecording {
     /// Opens a worker-side recording handle capturing code only when `capture_code` is true.
-    pub(crate) fn for_worker(capture_code: bool) -> Self {
+    pub(crate) fn for_worker_capturing_code(capture_code: bool) -> Self {
         Self::from_worker_trace(capture_code, CompilationTrace::loaded())
     }
 
@@ -178,16 +178,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn worker_recorder_captures_code_only_when_enabled() {
-        let mut quiet = CompilationRecording::for_worker(false);
+    fn worker_recorder_skips_source_when_code_capture_disabled() {
+        let mut quiet = CompilationRecording::for_worker_capturing_code(false);
         assert!(!quiet.keeps_source());
         quiet.source("ignored");
         quiet.worked(Duration::from_millis(5));
         let trace = quiet.into_trace(CompilationOutcome::Compiled);
         assert_eq!(trace.source, None);
         assert_eq!(trace.work, Duration::from_millis(5));
+    }
 
-        let mut full = CompilationRecording::for_worker(true);
+    #[test]
+    fn worker_recorder_captures_source_when_code_capture_enabled() {
+        let mut full = CompilationRecording::for_worker_capturing_code(true);
         assert!(full.keeps_source());
         full.source("kept");
         full.worked(Duration::from_millis(3));
@@ -195,6 +198,50 @@ mod tests {
         assert_eq!(trace.source.as_deref(), Some("kept"));
         assert_eq!(trace.work, Duration::from_millis(3));
         assert_eq!(trace.outcome, CompilationOutcome::Rekeyed);
+    }
+
+    #[test]
+    fn apply_trace_preserves_existing_code_when_incoming_is_none() {
+        let initial = CompilationTrace {
+            ir: Some(String::from("existing-ir")),
+            source: Some(String::from("existing-src")),
+            work: Duration::from_millis(4),
+            outcome: CompilationOutcome::Loaded,
+        };
+        let incoming = CompilationTrace {
+            ir: None,
+            source: None,
+            work: Duration::from_millis(6),
+            outcome: CompilationOutcome::Compiled,
+        };
+        let mut recording = CompilationRecording::from_worker_trace(true, initial);
+        recording.apply_trace(incoming);
+        let trace = recording.into_trace(CompilationOutcome::Compiled);
+        assert_eq!(trace.ir.as_deref(), Some("existing-ir"));
+        assert_eq!(trace.source.as_deref(), Some("existing-src"));
+        assert_eq!(trace.work, Duration::from_millis(10));
+    }
+
+    #[test]
+    fn apply_trace_overwrites_existing_code_when_incoming_is_some() {
+        let initial = CompilationTrace {
+            ir: Some(String::from("old-ir")),
+            source: Some(String::from("old-src")),
+            work: Duration::from_millis(2),
+            outcome: CompilationOutcome::Loaded,
+        };
+        let incoming = CompilationTrace {
+            ir: Some(String::from("new-ir")),
+            source: Some(String::from("new-src")),
+            work: Duration::from_millis(7),
+            outcome: CompilationOutcome::Compiled,
+        };
+        let mut recording = CompilationRecording::from_worker_trace(true, initial);
+        recording.apply_trace(incoming);
+        let trace = recording.into_trace(CompilationOutcome::Compiled);
+        assert_eq!(trace.ir.as_deref(), Some("new-ir"));
+        assert_eq!(trace.source.as_deref(), Some("new-src"));
+        assert_eq!(trace.work, Duration::from_millis(9));
     }
 
     #[test]

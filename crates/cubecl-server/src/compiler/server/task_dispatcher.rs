@@ -151,7 +151,7 @@ impl SlotScheduler {
     pub fn schedule_queued(self: &Arc<Self>, task: QueuedTask) {
         let should_spawn = {
             let mut queuer = self.lock_queuer();
-            let spawn = queuer.queue(task, self.worker_count);
+            let spawn = queuer.queue(task);
             self.available.notify_one();
             spawn
         };
@@ -163,9 +163,7 @@ impl SlotScheduler {
     pub fn schedule_inline<R>(&self, work: impl FnOnce() -> R) -> R {
         let mut queuer = self.lock_queuer();
         queuer.waiting_inline_count += 1;
-        self.wait_for(queuer, |q| {
-            q.try_claim_inline(self.worker_count).then_some(())
-        });
+        self.wait_for(queuer, |q| q.try_claim_inline().then_some(()));
         let _permit = WorkerSlotGuard { scheduler: self };
         work()
     }
@@ -176,7 +174,7 @@ impl SlotScheduler {
     fn with_worker_count(worker_count: usize) -> Self {
         Self {
             worker_count,
-            queuer: Mutex::new(TaskQueuer::new()),
+            queuer: Mutex::new(TaskQueuer::with_worker_count(worker_count)),
             available: Condvar::new(),
         }
     }
@@ -202,7 +200,7 @@ impl SlotScheduler {
     }
 
     fn take_next(&self) -> Option<QueuedTask> {
-        self.wait_for(self.lock_queuer(), |q| q.try_take_next(self.worker_count))
+        self.wait_for(self.lock_queuer(), TaskQueuer::try_take_next)
     }
 
     fn pop_worker(&self) -> Option<JoinHandle<()>> {
@@ -277,7 +275,7 @@ impl SlotScheduler {
     fn take_next_inline(&self) -> Option<QueuedTask> {
         let mut queuer = self.lock_queuer();
         queuer.waiting_inline_count += 1;
-        self.wait_for(queuer, |q| q.try_take_next_inline(self.worker_count))
+        self.wait_for(queuer, TaskQueuer::try_take_next_inline)
     }
 }
 
@@ -289,6 +287,7 @@ struct TaskQueuer {
     /// Spawned worker thread handles joined on drop. Arrival Usage: pushed on spawn, popped on
     /// drop.
     workers: Vec<JoinHandle<()>>,
+    worker_count: usize,
     active_count: usize,
     waiting_inline_count: usize,
     spawned_worker_count: usize,
@@ -297,11 +296,11 @@ struct TaskQueuer {
 
 #[cfg(multi_threading)]
 impl TaskQueuer {
-    pub fn queue(&mut self, task: QueuedTask, worker_count: usize) -> bool {
+    pub fn queue(&mut self, task: QueuedTask) -> bool {
         self.tasks.push_back(task);
         let needed = self.active_count.saturating_add(self.tasks.len());
         let should_spawn = !self.closed
-            && self.spawned_worker_count < worker_count
+            && self.spawned_worker_count < self.worker_count
             && self.spawned_worker_count < needed;
         if should_spawn {
             self.spawned_worker_count += 1;
@@ -312,10 +311,11 @@ impl TaskQueuer {
 
 #[cfg(multi_threading)]
 impl TaskQueuer {
-    fn new() -> Self {
+    fn with_worker_count(worker_count: usize) -> Self {
         Self {
             tasks: VecDeque::new(),
             workers: Vec::new(),
+            worker_count,
             active_count: 0,
             waiting_inline_count: 0,
             spawned_worker_count: 0,
@@ -333,8 +333,8 @@ impl TaskQueuer {
         should_respawn
     }
 
-    fn try_claim_inline(&mut self, worker_count: usize) -> bool {
-        if self.active_count >= worker_count {
+    fn try_claim_inline(&mut self) -> bool {
+        if self.active_count >= self.worker_count {
             return false;
         }
         self.waiting_inline_count = self.waiting_inline_count.saturating_sub(1);
@@ -342,8 +342,8 @@ impl TaskQueuer {
         true
     }
 
-    fn try_take_next(&mut self, worker_count: usize) -> Option<Option<QueuedTask>> {
-        if self.active_count < worker_count
+    fn try_take_next(&mut self) -> Option<Option<QueuedTask>> {
+        if self.active_count < self.worker_count
             && self.waiting_inline_count == 0
             && let Some(task) = self.tasks.pop_front()
         {
@@ -356,12 +356,12 @@ impl TaskQueuer {
         None
     }
 
-    fn try_take_next_inline(&mut self, worker_count: usize) -> Option<Option<QueuedTask>> {
+    fn try_take_next_inline(&mut self) -> Option<Option<QueuedTask>> {
         if self.tasks.is_empty() {
             self.waiting_inline_count = self.waiting_inline_count.saturating_sub(1);
             return Some(None);
         }
-        if self.active_count >= worker_count {
+        if self.active_count >= self.worker_count {
             return None;
         }
         self.waiting_inline_count = self.waiting_inline_count.saturating_sub(1);

@@ -26,7 +26,7 @@ pub struct BatchReceiver<A, S, P> {
 
 impl<A, S, P> BatchReceiver<A, S, P> {
     /// Creates a paired sender and receiver expecting `expected_count` completed items.
-    pub fn channel(expected_count: usize) -> (CompletionSender<A, S, P>, Self) {
+    pub fn channel_with_expected_count(expected_count: usize) -> (CompletionSender<A, S, P>, Self) {
         let cancelled = Arc::new(AtomicBool::new(false));
         #[cfg(multi_threading)]
         {
@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn batch_receiver_cancels_unstarted_tasks_on_drop() {
-        let (sender, receiver) = BatchReceiver::<u32, (), ()>::channel(2);
+        let (sender, receiver) = BatchReceiver::<u32, (), ()>::channel_with_expected_count(2);
         assert!(!sender.is_cancelled());
 
         drop(receiver);
@@ -118,7 +118,7 @@ mod tests {
 
     #[test]
     fn batch_receiver_delivers_expected_items_then_none() {
-        let (sender, mut receiver) = BatchReceiver::<u32, (), ()>::channel(2);
+        let (sender, mut receiver) = BatchReceiver::<u32, (), ()>::channel_with_expected_count(2);
         sender.send(ready_item(0, 10));
         sender.send(ready_item(1, 20));
         drop(sender);
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn batch_receiver_returns_none_when_senders_drop_before_expected_count() {
-        let (sender, mut receiver) = BatchReceiver::<u32, (), ()>::channel(2);
+        let (sender, mut receiver) = BatchReceiver::<u32, (), ()>::channel_with_expected_count(2);
         sender.send(ready_item(0, 10));
         drop(sender);
 
@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn batch_receiver_zero_expected_returns_none_immediately() {
-        let (_sender, mut receiver) = BatchReceiver::<u32, (), ()>::channel(0);
+        let (_sender, mut receiver) = BatchReceiver::<u32, (), ()>::channel_with_expected_count(0);
         assert!(receiver.next_completed().is_none());
     }
 }

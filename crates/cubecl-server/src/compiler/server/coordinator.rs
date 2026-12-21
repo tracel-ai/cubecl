@@ -2,6 +2,8 @@
 
 use alloc::sync::{Arc, Weak};
 use core::any::{Any, TypeId};
+#[cfg(multi_threading)]
+use std::sync::LazyLock;
 
 use cubecl_common::sync::Mutex;
 use cubecl_environment::collections::HashMap;
@@ -14,6 +16,8 @@ use super::{
     ArtifactStorer, CompletedItem, CompletionSender, ScopeTracker, SubmissionOptions,
     TaskDispatcher,
 };
+#[cfg(multi_threading)]
+use crate::config::{CubeClRuntimeConfig, RuntimeConfig};
 use crate::kernel::CubeKernel;
 use crate::logging::ServerLogger;
 
@@ -36,6 +40,23 @@ pub struct CompilationCoordinator {
 }
 
 impl CompilationCoordinator {
+    /// Returns the process-wide shared coordinator under `multi_threading`, or a fresh inline
+    /// coordinator on single-threaded targets.
+    pub fn global() -> Arc<Self> {
+        #[cfg(multi_threading)]
+        {
+            static GLOBAL: LazyLock<Arc<CompilationCoordinator>> = LazyLock::new(|| {
+                let worker_count = CubeClRuntimeConfig::get().compilation.parallelism();
+                Arc::new(CompilationCoordinator::with_worker_count(worker_count))
+            });
+            Arc::clone(&GLOBAL)
+        }
+        #[cfg(not(multi_threading))]
+        {
+            Arc::new(Self::inline())
+        }
+    }
+
     /// Creates a coordinator backed by a worker pool capped at `worker_count.max(1)` (or an
     /// inline executor on single-threaded targets).
     pub fn with_worker_count(worker_count: usize) -> Self {

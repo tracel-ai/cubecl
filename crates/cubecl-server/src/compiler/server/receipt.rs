@@ -134,10 +134,12 @@ fn release_state<A, S>(tracker: &ScopeTracker<A, S>, state: ReceiptState<A>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::{KernelCacheKey, PersistenceSpec};
+    use super::super::super::{CompilationError, KernelCacheKey, PersistenceSpec};
     use super::super::ArtifactStorer;
     use super::*;
     use crate::id::KernelId;
+    use crate::server::LaunchError;
+    use alloc::string::String;
     use cubecl_common::hash::StableHasher;
     use cubecl_environment::environment::BuildStamp;
     use cubecl_environment::persistence::{CacheOption, Store, StoreOptions};
@@ -155,28 +157,31 @@ mod tests {
         };
 
         let (r1, r2) = tracker.insert_ready_slot_for_test(key, Arc::new(7), 2);
-        assert_eq!(tracker.active_kernel_count(), 1);
+        assert_eq!(tracker.active_slot_counts().kernel_count, 1);
 
         drop(r1);
         assert_eq!(
-            tracker.active_kernel_count(),
+            tracker.active_slot_counts().kernel_count,
             1,
             "slot should stay alive while one receipt remains"
         );
 
         drop(r2);
         assert_eq!(
-            tracker.active_kernel_count(),
+            tracker.active_slot_counts().kernel_count,
             0,
             "slot should retire once the last unpersisted receipt drops"
         );
     }
 
     #[test]
-    fn compilation_receipt_noop_and_source_failure_skip_confirmation() {
+    fn compilation_receipt_noop_skips_confirmation() {
         let mut noop: CompilationReceipt<u32, u32> = CompilationReceipt::noop();
         assert!(!noop.confirm_loaded(|v| Some(*v)));
+    }
 
+    #[test]
+    fn compilation_receipt_source_failure_skips_confirmation() {
         let tracker = Arc::new(ScopeTracker::<u32, u32>::new(ArtifactStorer::open(
             &PersistenceSpec::Disabled,
         )));
@@ -186,6 +191,31 @@ mod tests {
         };
         let mut failure = CompilationReceipt::source_failure(tracker, source_key, 1);
         assert!(!failure.confirm_loaded(|v| Some(*v)));
+    }
+
+    #[test]
+    fn compilation_receipt_source_failure_releases_failed_source_slot_on_drop() {
+        let tracker = Arc::new(ScopeTracker::<u32, u32>::new(ArtifactStorer::open(
+            &PersistenceSpec::Disabled,
+        )));
+        let source_key = InFlightSourceKey {
+            environment_generation: None,
+            source_hash: StableHasher::hash_one(&"failed-src"),
+        };
+        let error = LaunchError::CompilationError(CompilationError::Generic {
+            reason: String::from("deterministic failure"),
+            backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+        });
+        let mut failure = tracker.insert_failed_source_slot_for_test(source_key, error);
+        assert_eq!(tracker.active_slot_counts().source_count, 1);
+        assert!(!failure.confirm_loaded(|v| Some(*v)));
+
+        drop(failure);
+        assert_eq!(
+            tracker.active_slot_counts().source_count,
+            0,
+            "failed source slot should retire once its batch hold receipt drops"
+        );
     }
 
     #[test]
@@ -206,6 +236,6 @@ mod tests {
         );
         drop(r1);
         drop(r2);
-        assert_eq!(tracker.active_kernel_count(), 0);
+        assert_eq!(tracker.active_slot_counts().kernel_count, 0);
     }
 }

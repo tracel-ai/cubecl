@@ -50,7 +50,8 @@ enum SourceSlotState<A> {
     Failed(LaunchError),
 }
 
-type ReadyBox<A, S> = Box<(ReadyArtifact<A>, CompilationReceipt<A, S>, CompilationTrace)>;
+type ReadyDelivery<A, S> = (ReadyArtifact<A>, CompilationReceipt<A, S>, CompilationTrace);
+type ReadyBox<A, S> = Box<ReadyDelivery<A, S>>;
 
 /// Terminal delivery payload passed to a subscriber's delivery closure.
 enum DeliveryPayload<A, S> {
@@ -147,7 +148,8 @@ impl<A, S> WaiterNotifier<A, S> {
 /// active kernel slot.
 struct KernelSlotKeeper<A, S> {
     ready: Option<ReadyArtifact<A>>,
-    /// Waiting subscribers while compiling. Arrival Usage: pushed on attach, drained on settle.
+    /// Waiting subscribers while compiling. Arrival Usage: pushed on attach, drained on settle;
+    /// Position Usage: indexed and removed by position on fallback promotion.
     notifiers: Vec<WaiterNotifier<A, S>>,
     active_receipt_count: usize,
     /// Environment generations already persisted for this slot. Membership Usage: tested on
@@ -196,7 +198,7 @@ impl<A, S> KernelSlotKeeper<A, S> {
         self.persisted_generations.insert(generation)
     }
 
-    fn increment_receipts(&mut self, added_count: usize) {
+    fn increment_receipt_count(&mut self, added_count: usize) {
         self.active_receipt_count += added_count;
     }
 
@@ -212,7 +214,7 @@ struct SourceSlotKeeper<A, S> {
     slot_id: u64,
     state: SourceSlotState<A>,
     /// Attached source continuations while finalizing. Arrival Usage: pushed on attach, drained on
-    /// settle.
+    /// settle; Position Usage: indexed and removed by position on fallback promotion.
     waiters: Vec<SourceWaiter<A, S>>,
     active_receipt_count: usize,
 }
@@ -224,7 +226,7 @@ impl<A, S> SourceSlotKeeper<A, S> {
 }
 
 impl<A, S> SourceSlotKeeper<A, S> {
-    fn new(slot_id: u64) -> Self {
+    fn with_slot_id(slot_id: u64) -> Self {
         Self {
             slot_id,
             state: SourceSlotState::Compiling,
@@ -251,7 +253,7 @@ impl<A, S> SourceSlotKeeper<A, S> {
         self.waiters.remove(index).2.into_fallback()
     }
 
-    fn release_matching_receipt(&mut self, expected_slot_id: u64) -> bool {
+    fn release_receipt_for_slot_id(&mut self, expected_slot_id: u64) -> bool {
         // `active_receipt_count` is always zero while `Compiling`, so checking it guards both
         // active finalizations and stale releases.
         if self.slot_id != expected_slot_id || self.active_receipt_count == 0 {
@@ -337,7 +339,7 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
         }
         let slot_id = self.allocate_source_slot_id();
         self.sources
-            .insert(source_key, SourceSlotKeeper::new(slot_id));
+            .insert(source_key, SourceSlotKeeper::with_slot_id(slot_id));
         SourceArbitration::Finalize(payload)
     }
 }
@@ -367,7 +369,7 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeArbit
             .filter(WaiterNotifier::is_live)
             .collect();
         let receipt_count = 1 + peers.len();
-        slot.increment_receipts(receipt_count);
+        slot.increment_receipt_count(receipt_count);
         let source_hold = hold_source_receipts(
             &mut self.sources,
             &kernel_key,
@@ -621,7 +623,7 @@ impl<A, S> ScopeArbitrator<A, S> {
         let should_remove = self
             .sources
             .get_mut(&source_key)
-            .is_some_and(|slot| slot.release_matching_receipt(slot_id));
+            .is_some_and(|slot| slot.release_receipt_for_slot_id(slot_id));
         if should_remove {
             self.sources.remove(&source_key);
         }
@@ -715,9 +717,9 @@ where
         let (lowered, recording) = match self.lower(kernel.as_kernel(), &logger) {
             Ok(pair) => pair,
             Err(error) => {
-                guard.disarm();
-                self.fail_sender(tracker, kernel_key, None, error, sender, dispatcher);
-                return;
+                return self.fail_guarded(
+                    &mut guard, tracker, kernel_key, None, error, sender, dispatcher,
+                );
             }
         };
         let Some(reusable) = C::reusable_source(&lowered) else {
@@ -804,10 +806,7 @@ where
     ) -> DeliverFn<C::Artifact, C::Stored> {
         let runner = self.clone_runner();
         Box::new(move |payload, dispatcher| match payload {
-            DeliveryPayload::Ready(boxed) => {
-                let (ready, receipt, trace) = *boxed;
-                runner.deliver_async(sender, ready, receipt, trace, dispatcher);
-            }
+            DeliveryPayload::Ready(boxed) => runner.deliver_async(sender, *boxed, dispatcher),
             DeliveryPayload::Failed(error) => sender.send(CompletedItem::Failed {
                 request_index: runner.request_index,
                 error,
@@ -822,11 +821,12 @@ where
     fn deliver_async(
         self,
         sender: CompletionSender<C::Artifact, C::Stored, P::Prepared>,
-        ready: ReadyArtifact<C::Artifact>,
-        receipt: CompilationReceipt<C::Artifact, C::Stored>,
-        trace: CompilationTrace,
+        (ready, receipt, trace): ReadyDelivery<C::Artifact, C::Stored>,
         dispatcher: &Arc<TaskDispatcher>,
     ) {
+        if sender.is_cancelled() {
+            return;
+        }
         if self.needs_worker_prepare(&ready) {
             dispatcher.dispatch(Box::new(move || {
                 sender.send_if_live(|| self.prepare_on_current_thread(ready, receipt, trace));
@@ -893,7 +893,8 @@ where
         kernel: &dyn CubeKernel,
         logger: &ServerLogger,
     ) -> Result<(C::Lowered, CompilationRecording), LaunchError> {
-        let mut recording = CompilationRecording::for_worker(self.options.capture_code);
+        let mut recording =
+            CompilationRecording::for_worker_capturing_code(self.options.capture_code);
         let started = Instant::now();
         let lowered = contain_compilation_panic(|| {
             self.compiler
@@ -1091,8 +1092,8 @@ where
         let ready = match ready {
             Ok(ready) => ready,
             Err(error) => {
-                self.fail_sender(tracker, kernel_key, source_key, error, sender, dispatcher);
-                return;
+                return self
+                    .fail_sender(tracker, kernel_key, source_key, error, sender, dispatcher);
             }
         };
         self.complete_and_send(
@@ -1146,6 +1147,21 @@ where
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn fail_guarded(
+        self,
+        guard: &mut InFlightGuard<'_, C::Artifact, C::Stored>,
+        tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
+        kernel_key: InFlightKernelKey,
+        source_key: Option<InFlightSourceKey>,
+        error: LaunchError,
+        sender: CompletionSender<C::Artifact, C::Stored, P::Prepared>,
+        dispatcher: &Arc<TaskDispatcher>,
+    ) {
+        guard.disarm();
+        self.fail_sender(tracker, kernel_key, source_key, error, sender, dispatcher);
+    }
+
     fn fail_sender(
         self,
         tracker: &Arc<ScopeTracker<C::Artifact, C::Stored>>,
@@ -1178,7 +1194,7 @@ where
             self.compiler.as_ref(),
             (),
             |_, ()| {
-                let (sender, receiver) = BatchReceiver::channel(1);
+                let (sender, receiver) = BatchReceiver::channel_with_expected_count(1);
                 let deliverer = self.deliverer(sender.clone());
                 let notifier = WaiterNotifier::new(deliverer, None, sender.cancel_flag());
                 (notifier, receiver)
@@ -1273,7 +1289,7 @@ where
             self.compiler.as_ref(),
             (lowered, recording),
             |(lowered, recording)| {
-                let (sender, receiver) = BatchReceiver::channel(1);
+                let (sender, receiver) = BatchReceiver::channel_with_expected_count(1);
                 let trace = recording.into_trace(CompilationOutcome::Rekeyed);
                 let waiter = self.clone_runner().into_source_waiter(
                     sender,
@@ -1431,9 +1447,7 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
                 payload: (runner, _, _, sender),
             } => runner.deliver_async(
                 sender,
-                ready,
-                receipt,
-                CompilationTrace::loaded(),
+                (ready, receipt, CompilationTrace::loaded()),
                 dispatcher,
             ),
             KernelArbitration::Attached(()) => {}
@@ -1502,14 +1516,24 @@ impl<A, S> ScopeTracker<A, S> {
     }
 }
 
+/// Snapshot of active kernel and reusable-source slot counts in [`ScopeTracker`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveSlotCounts {
+    /// Number of active kernel slots.
+    pub kernel_count: usize,
+    /// Number of active reusable-source slots.
+    pub source_count: usize,
+}
+
 #[cfg(test)]
 impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTracker<A, S> {
-    pub fn active_kernel_count(&self) -> usize {
-        self.arbitrator.lock().kernels.len()
-    }
-
-    pub fn active_source_count(&self) -> usize {
-        self.arbitrator.lock().sources.len()
+    pub fn active_slot_counts(&self) -> ActiveSlotCounts {
+        let arbitrator = self.arbitrator.lock();
+        ActiveSlotCounts {
+            kernel_count: arbitrator.kernels.len(),
+            source_count: arbitrator.sources.len(),
+        }
     }
 
     pub fn insert_ready_slot_for_test(
@@ -1527,13 +1551,26 @@ impl<A: Send + Sync + 'static, S: StoreValue + Send + Sync + 'static> ScopeTrack
             let mut arbitrator = self.arbitrator.lock();
             let mut slot = KernelSlotKeeper::new();
             let _ = slot.complete_ready(ready.clone());
-            slot.increment_receipts(receipt_count);
+            slot.increment_receipt_count(receipt_count);
             arbitrator.kernels.insert(key, slot);
         }
         (
             make_receipt(self, key, &ready, None),
             make_receipt(self, key, &ready, None),
         )
+    }
+
+    pub fn insert_failed_source_slot_for_test(
+        self: &Arc<Self>,
+        source_key: InFlightSourceKey,
+        error: LaunchError,
+    ) -> CompilationReceipt<A, S> {
+        let mut arbitrator = self.arbitrator.lock();
+        let slot_id = arbitrator.allocate_source_slot_id();
+        let mut slot = SourceSlotKeeper::with_slot_id(slot_id);
+        let _ = slot.complete_failed(error);
+        arbitrator.sources.insert(source_key, slot);
+        arbitrator.hold_source_failure(self, source_key)
     }
 }
 
@@ -1701,7 +1738,7 @@ fn attach_or_hit_slot<A, S, T, R>(
     build_notifier: impl FnOnce(InFlightKernelKey, T) -> (WaiterNotifier<A, S>, R),
 ) -> KernelArbitration<A, S, T, R> {
     if let Some(ready) = slot.ready.clone() {
-        slot.increment_receipts(1);
+        slot.increment_receipt_count(1);
         let source_hold = hold_source_receipts(sources, &kernel_key, ready.source.as_deref(), 1);
         return KernelArbitration::Hit {
             receipt: make_receipt(tracker, kernel_key, &ready, source_hold),
@@ -1835,7 +1872,7 @@ mod tests {
             // Fresh compiling source slot for `"shared"` owned by another kernel, with a waiting
             // waiter attached.
             let slot_id = arbitrator.allocate_source_slot_id();
-            let mut source_slot = SourceSlotKeeper::new(slot_id);
+            let mut source_slot = SourceSlotKeeper::with_slot_id(slot_id);
             let waiter =
                 WaiterNotifier::new(Box::new(|_, _| {}), None, Arc::new(AtomicBool::new(false)));
             source_slot.keep_waiter((key_b, CompilationTrace::loaded(), waiter));
@@ -1858,21 +1895,21 @@ mod tests {
             (slot_id, receipt)
         };
 
-        assert_eq!(tracker.active_source_count(), 1);
+        assert_eq!(tracker.active_slot_counts().source_count, 1);
         drop(receipt_a);
         assert_eq!(
-            tracker.active_kernel_count(),
+            tracker.active_slot_counts().kernel_count,
             0,
             "kernel A's slot should retire once its receipt drops"
         );
         assert_eq!(
-            tracker.active_source_count(),
+            tracker.active_slot_counts().source_count,
             1,
             "dropping an uncounted StoreHit receipt must not remove a live Compiling source slot"
         );
         // Even a stale release carrying a mismatched slot_id or while Compiling leaves it intact.
         tracker.release_source_failure(source_key, source_slot_id);
-        assert_eq!(tracker.active_source_count(), 1);
+        assert_eq!(tracker.active_slot_counts().source_count, 1);
     }
 
     #[test]
@@ -1920,7 +1957,7 @@ mod tests {
 
             // Source slot has a cancelled source waiter for Kernel B.
             let slot_id = arbitrator.allocate_source_slot_id();
-            let mut source_slot = SourceSlotKeeper::new(slot_id);
+            let mut source_slot = SourceSlotKeeper::with_slot_id(slot_id);
             source_slot.keep_waiter((
                 key_b,
                 CompilationTrace::loaded(),
@@ -1949,9 +1986,9 @@ mod tests {
             !peer_received_retry.load(Ordering::SeqCst),
             "live owned peer on K_B should never receive RetryLocally"
         );
-        assert_eq!(tracker.active_source_count(), 0);
+        assert_eq!(tracker.active_slot_counts().source_count, 0);
         assert_eq!(
-            tracker.active_kernel_count(),
+            tracker.active_slot_counts().kernel_count,
             1,
             "K_B slot should remain active for the promoted peer"
         );

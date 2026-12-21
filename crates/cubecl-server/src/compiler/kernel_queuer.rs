@@ -43,7 +43,7 @@ impl<V: Clone + Eq + Hash> KernelQueuer<V> {
         self.kernels.len()
     }
 
-    /// Enqueues `item`, which must not already be present in this queue.
+    /// Enqueues `item`, assuming its artifact id is absent from this queue.
     pub fn queue(&mut self, item: QueuedKernel<V>) {
         self.indices.insert(item.id.clone(), self.kernels.len());
         self.kernels.push(item);
