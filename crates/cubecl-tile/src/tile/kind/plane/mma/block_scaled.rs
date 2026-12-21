@@ -167,12 +167,15 @@ fn refuse_unless_block_scaled<T: Numeric>(
                     "the device offers no block-scaled instruction of {m}x{n}x{k} over {form:?}"
                 )
             }),
-            (&|| ElemType::Float(held).size_bits() != 8, &|| {
-                format!(
-                    "a register of the instruction holds its {held:?} codes one a byte, which no \
+            (
+                &|| ElemType::Float(held).size_bits() != 8 && !spreads,
+                &|| {
+                    format!(
+                        "a register of the instruction holds its {held:?} codes one a byte, which no \
                      packed word stores"
-                )
-            }),
+                    )
+                },
+            ),
             (&|| stored.map(|(code, _)| code) != code_of(held), &|| {
                 format!("the operand is stored as {packing:?}, not packed {held:?} codes")
             }),
