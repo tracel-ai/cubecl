@@ -3,27 +3,36 @@
 use alloc::sync::{Arc, Weak};
 use core::any::{Any, TypeId};
 
+use cubecl_common::sync::Mutex;
 use cubecl_environment::collections::HashMap;
 use cubecl_environment::persistence::StoreValue;
 
-#[cfg(test)]
-use super::super::CompilationScope;
-use super::super::{ArtifactCompiler, ArtifactId, DevicePreparer, SharedKernel, TargetDescriptor};
+use super::super::{
+    ArtifactCompiler, ArtifactId, CompilationScope, DevicePreparer, SharedKernel, TargetDescriptor,
+};
 use super::{
-    ArtifactStorer, CompletedItem, CompletionSender, ScopeId, ScopeLock, ScopeTracker,
-    SubmissionOptions, TaskDispatcher,
+    ArtifactStorer, CompletedItem, CompletionSender, ScopeTracker, SubmissionOptions,
+    TaskDispatcher,
 };
 use crate::kernel::CubeKernel;
 use crate::logging::ServerLogger;
 
 type WeakScope = Weak<dyn Any + Send + Sync>;
 
+/// Registry key uniquely identifying one shared [`ScopeTracker`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ScopeId {
+    pub scope: CompilationScope,
+    pub artifact_type: TypeId,
+    pub stored_type: TypeId,
+}
+
 /// Coordinates the single shared [`TaskDispatcher`] and weak registry of active [`ScopeTracker`]s
 /// across all devices and heterogeneous backends in the process.
 pub struct CompilationCoordinator {
     dispatcher: Arc<TaskDispatcher>,
     /// Active scopes held weakly so scopes auto-reclaim once all loaders drop. Keyed Usage.
-    scopes: ScopeLock<HashMap<ScopeId, WeakScope>>,
+    scopes: Mutex<HashMap<ScopeId, WeakScope>>,
 }
 
 impl CompilationCoordinator {
@@ -32,7 +41,7 @@ impl CompilationCoordinator {
     pub fn with_worker_count(worker_count: usize) -> Self {
         Self {
             dispatcher: Arc::new(TaskDispatcher::with_worker_count(worker_count)),
-            scopes: ScopeLock::new(HashMap::new()),
+            scopes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -40,7 +49,7 @@ impl CompilationCoordinator {
     pub fn inline() -> Self {
         Self {
             dispatcher: Arc::new(TaskDispatcher::inline()),
-            scopes: ScopeLock::new(HashMap::new()),
+            scopes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -56,23 +65,8 @@ impl CompilationCoordinator {
         A: Send + Sync + 'static,
         S: StoreValue + Send + Sync + 'static,
     {
-        let Some(scope) = &target.scope else {
-            return Arc::new(ScopeTracker::new(ArtifactStorer::open(&target.persistence)));
-        };
-        let scope_id = ScopeId {
-            scope: scope.clone(),
-            artifact_type: TypeId::of::<A>(),
-            stored_type: TypeId::of::<S>(),
-        };
-        self.scopes.with(|registry| {
-            registry.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(existing) = lookup_scope::<A, S>(registry, &scope_id) {
-                return existing;
-            }
-            let tracker = Arc::new(ScopeTracker::new(ArtifactStorer::open(&target.persistence)));
-            let erased: Arc<dyn Any + Send + Sync> = tracker.clone();
-            registry.insert(scope_id, Arc::downgrade(&erased));
-            tracker
+        self.coordinate_scope_with(target.scope.as_ref(), || {
+            ArtifactStorer::open(&target.persistence)
         })
     }
 
@@ -149,24 +143,37 @@ impl CompilationCoordinator {
         A: Send + Sync + 'static,
         S: StoreValue + Send + Sync + 'static,
     {
+        self.coordinate_scope_with(scope.as_ref(), || storer)
+    }
+}
+
+impl CompilationCoordinator {
+    fn coordinate_scope_with<A, S>(
+        &self,
+        scope: Option<&CompilationScope>,
+        build_storer: impl FnOnce() -> ArtifactStorer<S>,
+    ) -> Arc<ScopeTracker<A, S>>
+    where
+        A: Send + Sync + 'static,
+        S: StoreValue + Send + Sync + 'static,
+    {
         let Some(scope) = scope else {
-            return Arc::new(ScopeTracker::new(storer));
+            return Arc::new(ScopeTracker::new(build_storer()));
         };
         let scope_id = ScopeId {
-            scope,
+            scope: scope.clone(),
             artifact_type: TypeId::of::<A>(),
             stored_type: TypeId::of::<S>(),
         };
-        self.scopes.with(|registry| {
-            registry.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(existing) = lookup_scope::<A, S>(registry, &scope_id) {
-                return existing;
-            }
-            let tracker = Arc::new(ScopeTracker::new(storer));
-            let erased: Arc<dyn Any + Send + Sync> = tracker.clone();
-            registry.insert(scope_id, Arc::downgrade(&erased));
-            tracker
-        })
+        let mut registry = self.scopes.lock();
+        registry.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = lookup_scope::<A, S>(&registry, &scope_id) {
+            return existing;
+        }
+        let tracker = Arc::new(ScopeTracker::new(build_storer()));
+        let erased: Arc<dyn Any + Send + Sync> = tracker.clone();
+        registry.insert(scope_id, Arc::downgrade(&erased));
+        tracker
     }
 }
 

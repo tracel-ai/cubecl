@@ -1,5 +1,7 @@
-//! Persisted environment records describing kernel and batch compilations.
+//! Persisted environment records and worker traces describing kernel and batch compilations.
 
+use alloc::string::String;
+use core::time::Duration;
 use cubecl_environment::records::Record;
 
 use super::KernelCacheKey;
@@ -14,13 +16,13 @@ use super::KernelCacheKey;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CompilationRecord {
     /// The kernel's type name.
-    pub kernel: alloc::string::String,
+    pub kernel: String,
     /// The kernel and the build the artifact is stored under, in variant zero whatever variant a
     /// backend stores it in: what tells two instances of one kernel type apart.
     pub key: KernelCacheKey,
     /// The kernel as cubecl defined it, before the backend's compiler — the IR's textual form —
     /// captured at full recording level.
-    pub ir: Option<alloc::string::String>,
+    pub ir: Option<String>,
     /// How the artifact was obtained.
     pub outcome: CompilationOutcome,
     /// The work obtaining it took: its own lowering, finalizing, preparing, and loading,
@@ -28,9 +30,9 @@ pub struct CompilationRecord {
     ///
     /// Also read from `duration`, the name older records carry.
     #[serde(alias = "duration")]
-    pub work: core::time::Duration,
+    pub work: Duration,
     /// The source the backend compiled, captured at full recording level.
-    pub source: Option<alloc::string::String>,
+    pub source: Option<String>,
 }
 
 /// How a backend obtained a kernel's artifact.
@@ -61,9 +63,35 @@ pub struct CompilationBatchRecord {
     /// rest read from the store.
     pub threads: u32,
     /// The wall-clock time from the batch's start to its last kernel loaded.
-    pub wall: core::time::Duration,
+    pub wall: Duration,
 }
 
 impl Record for CompilationBatchRecord {
     const KIND: &'static str = "compilation_batch";
+}
+
+/// Per-kernel compilation trace captured by the compiling worker and merged into the device
+/// thread's [`CompilationRecording`](super::CompilationRecording).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompilationTrace {
+    /// Textual IR captured when full recording is active.
+    pub ir: Option<String>,
+    /// Backend source text captured when full recording is active.
+    pub source: Option<String>,
+    /// CPU work time spent compiling and preparing this kernel, excluding queue and peer wait.
+    pub work: Duration,
+    /// How the artifact was obtained.
+    pub outcome: CompilationOutcome,
+}
+
+impl CompilationTrace {
+    /// Empty trace for a cache or peer hit that performed no local compilation work.
+    pub fn loaded() -> Self {
+        Self {
+            ir: None,
+            source: None,
+            work: Duration::ZERO,
+            outcome: CompilationOutcome::Loaded,
+        }
+    }
 }

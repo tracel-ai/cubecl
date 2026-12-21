@@ -55,14 +55,7 @@ impl CompilationService {
     /// Returns the default service for a device runtime: [`global`](Self::global) under
     /// `multi_threading`, or a fresh [`inline`](Self::inline) instance on single-threaded builds.
     pub fn for_runtime() -> Self {
-        #[cfg(multi_threading)]
-        {
-            Self::global()
-        }
-        #[cfg(not(multi_threading))]
-        {
-            Self::inline()
-        }
+        Self::global()
     }
 
     /// Creates a standalone zero-thread service executing every compilation synchronously on the

@@ -1625,8 +1625,7 @@ fn store_hit_receipt_drop_preserves_live_compiling_source_slot() {
 
     // 2. Kernel 1 lowers `"shared"`, misses the now-empty store, opens a fresh `Compiling`
     //    `SourceSlotKeeper`, and blocks inside `compile_artifact`.
-    let mut rx_12: BatchReceiver<u32, u32, ()> = BatchReceiver::with_expected_count(2);
-    let tx_12 = rx_12.sender();
+    let (tx_12, mut rx_12) = BatchReceiver::<u32, u32, ()>::channel(2);
     tracker.track_owned(
         0,
         id(1),
@@ -1771,8 +1770,7 @@ fn cancelled_source_resumer_promotes_live_owned_peer_on_device_local_source_fail
     });
 
     // 1. Submit K_A (kernel 0) as the source leader and wait until it enters `compile_artifact`.
-    let mut rx_a: BatchReceiver<u32, u32, ()> = BatchReceiver::with_expected_count(1);
-    let tx_a = rx_a.sender();
+    let (tx_a, mut rx_a) = BatchReceiver::<u32, u32, ()>::channel(1);
     tracker.track_owned(
         0,
         id(0),
@@ -1788,8 +1786,7 @@ fn cancelled_source_resumer_promotes_live_owned_peer_on_device_local_source_fail
 
     // 2. Submit K_B (kernel 1) from batch 1; it lowers to `"shared"` and attaches as a
     //    `SourceResumer` on `"shared"`.
-    let rx_b1: BatchReceiver<u32, u32, ()> = BatchReceiver::with_expected_count(1);
-    let tx_b1 = rx_b1.sender();
+    let (tx_b1, rx_b1) = BatchReceiver::<u32, u32, ()>::channel(1);
     tracker.track_owned(
         0,
         id(1),
@@ -1809,8 +1806,7 @@ fn cancelled_source_resumer_promotes_live_owned_peer_on_device_local_source_fail
 
     // 3. Submit a live owned peer for K_B (kernel 1) from batch 2, which attaches to K_B's
     //    `KernelSlotKeeper` with an owned `FallbackCompiler`.
-    let mut rx_b2: BatchReceiver<u32, u32, ()> = BatchReceiver::with_expected_count(1);
-    let tx_b2 = rx_b2.sender();
+    let (tx_b2, mut rx_b2) = BatchReceiver::<u32, u32, ()>::channel(1);
     tracker.track_owned(
         0,
         id(1),
@@ -1847,6 +1843,9 @@ fn cancelled_source_resumer_promotes_live_owned_peer_on_device_local_source_fail
         }
         super::super::server::CompletedItem::Failed { error, .. } => {
             panic!("live owned peer on K_B should succeed, got {error}")
+        }
+        super::super::server::CompletedItem::Spilled { .. } => {
+            panic!("live owned peer on K_B should not spill")
         }
     }
 }

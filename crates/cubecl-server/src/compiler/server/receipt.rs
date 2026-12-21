@@ -5,19 +5,16 @@ use cubecl_environment::persistence::StoreValue;
 
 use super::{InFlightKernelKey, InFlightSourceKey, ScopeTracker};
 
-/// Pure data state carried by [`ReceiptConfirmer`] describing what slot holds and persistence
+/// Pure data state carried by [`CompilationReceipt`] describing what slot holds and persistence
 /// payload a receipt tracks.
 enum ReceiptState<A> {
     /// No active slot hold.
     Inert,
-    /// Ready kernel (and optional reusable-source text and counted source-slot hold) that may
-    /// persist on confirmation and releases its slot holds on drop.
+    /// Ready kernel carrying its optional unconfirmed persistence payload and slot holds.
     Ready {
         key: InFlightKernelKey,
-        artifact: Arc<A>,
-        source: Option<Arc<str>>,
+        payload: Option<(Arc<A>, Option<Arc<str>>)>,
         source_hold: Option<(InFlightSourceKey, u64)>,
-        confirmed: bool,
     },
     /// Deterministic reusable-source failure hold released once the batch settles so sibling
     /// kernels in the same batch do not re-run a failed finalization.
@@ -25,96 +22,6 @@ enum ReceiptState<A> {
         source_key: InFlightSourceKey,
         slot_id: u64,
     },
-}
-
-/// Behavior struct executing post-load persistence confirmation and in-flight slot release against
-/// [`ScopeTracker`].
-struct ReceiptConfirmer<A, S> {
-    tracker: Option<Arc<ScopeTracker<A, S>>>,
-    state: ReceiptState<A>,
-}
-
-impl<A, S> ReceiptConfirmer<A, S> {
-    pub fn inert() -> Self {
-        Self {
-            tracker: None,
-            state: ReceiptState::Inert,
-        }
-    }
-
-    pub fn ready(
-        tracker: Arc<ScopeTracker<A, S>>,
-        key: InFlightKernelKey,
-        artifact: Arc<A>,
-        source: Option<Arc<str>>,
-        source_hold: Option<(InFlightSourceKey, u64)>,
-    ) -> Self {
-        Self {
-            tracker: Some(tracker),
-            state: ReceiptState::Ready {
-                key,
-                artifact,
-                source,
-                source_hold,
-                confirmed: false,
-            },
-        }
-    }
-
-    pub fn source_failure(
-        tracker: Arc<ScopeTracker<A, S>>,
-        source_key: InFlightSourceKey,
-        slot_id: u64,
-    ) -> Self {
-        Self {
-            tracker: Some(tracker),
-            state: ReceiptState::SourceFailure {
-                source_key,
-                slot_id,
-            },
-        }
-    }
-
-    pub fn confirm(&mut self, encode: impl FnOnce(&A) -> Option<S>) -> bool
-    where
-        A: Send + Sync + 'static,
-        S: StoreValue + Send + Sync + 'static,
-    {
-        let Some(tracker) = self.tracker.as_ref() else {
-            return false;
-        };
-        let ReceiptState::Ready {
-            key,
-            artifact,
-            source,
-            confirmed,
-            ..
-        } = &mut self.state
-        else {
-            return false;
-        };
-        if *confirmed {
-            return false;
-        }
-        *confirmed = true;
-        tracker.confirm_loaded(*key, Arc::clone(artifact), source.clone(), encode)
-    }
-
-    pub fn release(&mut self) {
-        let Some(tracker) = self.tracker.take() else {
-            return;
-        };
-        match core::mem::replace(&mut self.state, ReceiptState::Inert) {
-            ReceiptState::Inert => {}
-            ReceiptState::Ready {
-                key, source_hold, ..
-            } => tracker.release_receipt(key, source_hold),
-            ReceiptState::SourceFailure {
-                source_key,
-                slot_id,
-            } => tracker.release_source_failure(source_key, slot_id),
-        }
-    }
 }
 
 /// Handle confirming that a device loaded an artifact so it may be persisted at most once per
@@ -132,14 +39,16 @@ impl<A, S> ReceiptConfirmer<A, S> {
 /// - Dropping decrements the slot's active receipt count and retires the slot once no live
 ///   receipts remain.
 pub struct CompilationReceipt<A, S> {
-    confirmer: ReceiptConfirmer<A, S>,
+    tracker: Option<Arc<ScopeTracker<A, S>>>,
+    state: ReceiptState<A>,
 }
 
 impl<A, S> CompilationReceipt<A, S> {
     /// Creates an inert receipt for store hits or failures needing no slot hold.
     pub fn noop() -> Self {
         Self {
-            confirmer: ReceiptConfirmer::inert(),
+            tracker: None,
+            state: ReceiptState::Inert,
         }
     }
 
@@ -153,7 +62,12 @@ impl<A, S> CompilationReceipt<A, S> {
         source_hold: Option<(InFlightSourceKey, u64)>,
     ) -> Self {
         Self {
-            confirmer: ReceiptConfirmer::ready(tracker, key, artifact, source, source_hold),
+            tracker: Some(tracker),
+            state: ReceiptState::Ready {
+                key,
+                payload: Some((artifact, source)),
+                source_hold,
+            },
         }
     }
 
@@ -164,7 +78,11 @@ impl<A, S> CompilationReceipt<A, S> {
         slot_id: u64,
     ) -> Self {
         Self {
-            confirmer: ReceiptConfirmer::source_failure(tracker, source_key, slot_id),
+            tracker: Some(tracker),
+            state: ReceiptState::SourceFailure {
+                source_key,
+                slot_id,
+            },
         }
     }
 
@@ -175,13 +93,42 @@ impl<A, S> CompilationReceipt<A, S> {
         A: Send + Sync + 'static,
         S: StoreValue + Send + Sync + 'static,
     {
-        self.confirmer.confirm(encode)
+        let Some(tracker) = self.tracker.as_ref() else {
+            return false;
+        };
+        let ReceiptState::Ready { key, payload, .. } = &mut self.state else {
+            return false;
+        };
+        let Some((artifact, source)) = payload.take() else {
+            return false;
+        };
+        tracker.confirm_loaded(*key, artifact, source, encode)
     }
 }
 
 impl<A, S> Drop for CompilationReceipt<A, S> {
     fn drop(&mut self) {
-        self.confirmer.release();
+        let Some(tracker) = self.tracker.take() else {
+            return;
+        };
+        release_state(
+            &tracker,
+            core::mem::replace(&mut self.state, ReceiptState::Inert),
+        );
+    }
+}
+
+/// Releases the slot holds owned by `state` back to `tracker`.
+fn release_state<A, S>(tracker: &ScopeTracker<A, S>, state: ReceiptState<A>) {
+    match state {
+        ReceiptState::Inert => {}
+        ReceiptState::Ready {
+            key, source_hold, ..
+        } => tracker.release_receipt(key, source_hold),
+        ReceiptState::SourceFailure {
+            source_key,
+            slot_id,
+        } => tracker.release_source_failure(source_key, slot_id),
     }
 }
 

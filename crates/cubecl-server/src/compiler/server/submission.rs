@@ -1,11 +1,10 @@
 //! Crate-private submission options, in-flight deduplication keys, and completion payloads.
 
 use alloc::sync::Arc;
-use core::any::TypeId;
 
 use cubecl_common::hash::StableHash;
 
-use super::super::{CompilationScope, CompilationTrace, KernelCacheKey, SpillReport};
+use super::super::{CompilationOutcome, CompilationTrace, KernelCacheKey, SpillReport};
 use super::CompilationReceipt;
 use crate::server::LaunchError;
 
@@ -37,34 +36,32 @@ pub struct InFlightSourceKey {
     pub source_hash: StableHash,
 }
 
-/// Registry key uniquely identifying one shared [`ScopeTracker`](super::ScopeTracker).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ScopeId {
-    /// Canonical compatibility scope naming hardware, compiler backend, and options.
-    pub scope: CompilationScope,
-    /// Concrete `Artifact` type produced in this scope.
-    pub artifact_type: TypeId,
-    /// Concrete `Stored` type persisted in this scope.
-    pub stored_type: TypeId,
-}
-
 /// Result of one submitted kernel compilation delivered to a device thread's
 /// [`BatchReceiver`](super::BatchReceiver).
 pub enum CompletedItem<A, S, P> {
-    /// Artifact compiled, shared, or loaded from storage and optionally prepared for the device.
+    /// Artifact compiled, shared, or loaded from storage and prepared for the device.
     Ready {
         /// Dense index of the request within the submitting batch.
         request_index: usize,
         /// Shared read-only compiled artifact.
         artifact: Arc<A>,
-        /// Per-device prepared object, or `None` when skipped due to unconditional spill refusal.
-        prepared: Option<P>,
+        /// Per-device prepared object ready for [`DeviceLoader::load`](super::super::DeviceLoader::load).
+        prepared: P,
         /// Compiler register-spill report when the artifact spills registers.
         spill: Option<SpillReport>,
         /// Post-load persistence and slot-retirement handle.
         receipt: CompilationReceipt<A, S>,
         /// Worker-captured compilation trace for environment recording.
         trace: CompilationTrace,
+    },
+    /// Artifact reported register spills and unconditional spill refusal skipped preparation.
+    Spilled {
+        /// Dense index of the request within the submitting batch.
+        request_index: usize,
+        /// Compiler register-spill report.
+        report: SpillReport,
+        /// How the artifact was obtained before refusal.
+        outcome: CompilationOutcome,
     },
     /// Compilation or per-device preparation failed.
     Failed {

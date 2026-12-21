@@ -3,7 +3,7 @@
 use alloc::vec::Drain;
 use core::hash::Hash;
 
-use cubecl_environment::collections::HashSet;
+use cubecl_environment::collections::HashMap;
 use cubecl_runtime::execution::{KernelRegistration, LaunchPurpose};
 
 use super::{ArtifactId, SharedKernel};
@@ -22,10 +22,11 @@ pub struct QueuedKernel<V> {
 
 /// Deduplicated queue of unloaded kernels waiting to be compiled in one batch.
 pub struct KernelQueuer<V> {
-    /// Queued kernels in arrival order. Arrival Usage: pushed at back and drained in full.
+    /// Queued kernels in arrival order. Arrival Usage: pushed at back and drained in full;
+    /// Position Usage: indexed via `indices` on purpose join.
     kernels: alloc::vec::Vec<QueuedKernel<V>>,
-    /// Queued artifact ids for O(1) deduplication. Membership Usage: tested on enqueue.
-    ids: HashSet<ArtifactId<V>>,
+    /// Maps queued artifact ids to their index in `kernels`. Keyed Usage: O(1) lookup on enqueue.
+    indices: HashMap<ArtifactId<V>, usize>,
 }
 
 impl<V: Clone + Eq + Hash> KernelQueuer<V> {
@@ -33,7 +34,7 @@ impl<V: Clone + Eq + Hash> KernelQueuer<V> {
     pub fn new() -> Self {
         Self {
             kernels: alloc::vec::Vec::new(),
-            ids: HashSet::new(),
+            indices: HashMap::new(),
         }
     }
 
@@ -44,25 +45,23 @@ impl<V: Clone + Eq + Hash> KernelQueuer<V> {
 
     /// Enqueues `item`, which must not already be present in this queue.
     pub fn queue(&mut self, item: QueuedKernel<V>) {
-        self.ids.insert(item.id.clone());
+        self.indices.insert(item.id.clone(), self.kernels.len());
         self.kernels.push(item);
     }
 
     /// Joins `purpose` onto an already-queued entry for `id`, returning `true` when `id` was
     /// already queued.
     pub fn join_purpose(&mut self, id: &ArtifactId<V>, purpose: LaunchPurpose) -> bool {
-        if !self.ids.contains(id) {
+        let Some(&index) = self.indices.get(id) else {
             return false;
-        }
-        if let Some(queued) = self.kernels.iter_mut().find(|queued| &queued.id == id) {
-            queued.purpose = queued.purpose.joined(purpose);
-        }
+        };
+        self.kernels[index].purpose = self.kernels[index].purpose.joined(purpose);
         true
     }
 
     /// Drains all queued kernels in arrival order while retaining backing allocation capacity.
     pub fn drain_all(&mut self) -> Drain<'_, QueuedKernel<V>> {
-        self.ids.clear();
+        self.indices.clear();
         self.kernels.drain(..)
     }
 }

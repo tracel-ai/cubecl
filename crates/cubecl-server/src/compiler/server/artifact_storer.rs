@@ -26,7 +26,7 @@ impl<S: StoreValue> ArtifactStorer<S> {
         let (by_kernel, by_source) = match persistence {
             PersistenceSpec::Disabled => (None, None),
             PersistenceSpec::ByKernel { root, fingerprint } => {
-                (open_artifact_store(*root, fingerprint), None)
+                (open_scoped(*root, fingerprint), None)
             }
             PersistenceSpec::ByKernelAndSource { names, fingerprint } => {
                 open_kernel_and_source_stores(names.kernels, names.sources, fingerprint)
@@ -94,8 +94,8 @@ impl<S: StoreValue> ArtifactStorer<S> {
             return false;
         };
         let stored = insert_logged(by_kernel, key, value);
-        if let Some(source) = source {
-            self.index_source(source, key);
+        if let (Some(source), Some(by_source)) = (source, self.by_source.as_mut()) {
+            let _ = insert_logged(by_source, StableHasher::hash_one(&source), key);
         }
         stored
     }
@@ -138,15 +138,6 @@ impl<S: StoreValue> ArtifactStorer<S> {
     }
 }
 
-impl<S: StoreValue> ArtifactStorer<S> {
-    fn index_source(&mut self, source: &str, key: KernelCacheKey) {
-        let Some(by_source) = self.by_source.as_mut() else {
-            return;
-        };
-        let _ = insert_logged(by_source, StableHasher::hash_one(&source), key);
-    }
-}
-
 type OpenedStores<S> = (
     Option<Store<KernelCacheKey, S>>,
     Option<Store<StableHash, KernelCacheKey>>,
@@ -158,12 +149,20 @@ fn open_kernel_and_source_stores<S: StoreValue>(
     sources_root: ArtifactRoot,
     fingerprint: &str,
 ) -> OpenedStores<S> {
-    let kernels = open_artifact_store(kernels_root, fingerprint);
+    let kernels = open_scoped(kernels_root, fingerprint);
     let sources = kernels
         .is_some()
-        .then(|| open_artifact_store(sources_root, fingerprint))
+        .then(|| open_scoped(sources_root, fingerprint))
         .flatten();
     (kernels, sources)
+}
+
+/// Opens a lazy store under `(root, fingerprint)`.
+fn open_scoped<K: StoreKey, V: StoreValue>(
+    root: ArtifactRoot,
+    fingerprint: &str,
+) -> Option<Store<K, V>> {
+    open_lazy_store(Namespace::scoped(root.as_str(), fingerprint))
 }
 
 /// Purges a source entry and its artifact from an earlier build, handing the artifact out owned.
@@ -179,24 +178,11 @@ fn purge_prior_build_entry<S: StoreValue>(
 
 /// Inserts an entry into `store`, logging benign or backend refusals rather than failing.
 fn insert_logged<K: StoreKey, V: StoreValue>(store: &mut Store<K, V>, key: K, value: V) -> bool {
-    match store.insert(key, value) {
-        Ok(()) => true,
-        Err(err) => log_insert_failure(err.reason()),
+    if let Err(err) = store.insert(key, value) {
+        log::warn!("Unable to cache the compiled kernel: {}", err.reason());
+        return false;
     }
-}
-
-/// Logs a persistent store refusal and returns `false`.
-fn log_insert_failure(reason: &str) -> bool {
-    log::warn!("Unable to cache the compiled kernel: {reason}");
-    false
-}
-
-/// Opens a lazy artifact store under `(root, fingerprint)`.
-fn open_artifact_store<K: StoreKey, V: StoreValue>(
-    root: ArtifactRoot,
-    fingerprint: &str,
-) -> Option<Store<K, V>> {
-    open_lazy_store(Namespace::scoped(root.as_str(), fingerprint))
+    true
 }
 
 /// Opens a lazy persistent store over `namespace` when compilation caching is enabled and
