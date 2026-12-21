@@ -477,6 +477,15 @@ impl DeviceService for CudaComputeServer {
         let backend = CudaBackend::default();
         if backend == CudaBackend::Llvm {
             restrict_features(&mut device_props, GpuTarget::Nvptx { arch });
+        } else {
+            // The C++ emitter counts an `e2m1` held one code a byte as four bits, one register
+            // short of what `mxf8f6f4` reads.
+            let byte_e2m1 = ElemType::Float(FloatKind::E2M1);
+            device_props
+                .features
+                .matmul
+                .scaled_mma
+                .retain(|config| config.a_type != byte_e2m1 && config.b_type != byte_e2m1);
         }
 
         let comp_opts = CudaCompilationOptions {

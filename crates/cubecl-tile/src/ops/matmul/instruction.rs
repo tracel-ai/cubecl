@@ -182,6 +182,12 @@ impl BlockScaledOperands {
         ident == MatrixIdent::B && self.rhs == FloatKind::E2M1 && stored == Some(QuantValue::E2M1)
     }
 
+    /// The stored codes one register of the instruction takes in role `ident`, as a multiple of
+    /// the codes it holds: two where the operand [`spreads`](Self::spreads), one otherwise.
+    pub fn spread_factor(&self, ident: MatrixIdent, stored: Option<QuantValue>) -> usize {
+        1 + usize::from(self.spreads(ident, stored))
+    }
+
     /// The codes a register of the instruction holds in role `lhs` (or `rhs`), counted in values:
     /// two for each `e2m1x2`.
     pub fn values_per_element(kind: FloatKind) -> usize {
@@ -884,14 +890,16 @@ fn block_scaled(
     else {
         return None;
     };
+    let holds_code = |code: QuantValue, held: FloatKind| code_of(held) == Some(code);
     // A register of the instruction holds its codes one a byte or two to a byte; a code of
     // fewer bits than that is no word a packed input stores.
-    let reads =
-        |code: QuantValue, scales: Option<Field>, form: &BlockScaledOperands, held: FloatKind| {
-            code_of(held) == Some(code)
-                && ElemType::Float(held).size_bits() == u8::BITS as usize
-                && scales.is_none_or(|field| field == Field::of_float(form.scales))
-        };
+    let byte_wide = |held: FloatKind| ElemType::Float(held).size_bits() == u8::BITS as usize;
+    let scales_fit = |scales: Option<Field>, form: &BlockScaledOperands| {
+        scales.is_none_or(|field| field == Field::of_float(form.scales))
+    };
+    let reads = |code: QuantValue, scales: Option<Field>, held: FloatKind, form| {
+        holds_code(code, held) && byte_wide(held) && scales_fit(scales, form)
+    };
     let forms = || {
         device
             .features
@@ -907,14 +915,14 @@ fn block_scaled(
     // spread to the one code a byte of an instruction that holds them so.
     forms()
         .find(|form| {
-            reads(lhs_code, lhs_scales, form, form.lhs)
-                && reads(rhs_code, rhs_scales, form, form.rhs)
+            reads(lhs_code, lhs_scales, form.lhs, form)
+                && reads(rhs_code, rhs_scales, form.rhs, form)
         })
         .or_else(|| {
             forms().find(|form| {
                 form.spreads(MatrixIdent::B, Some(rhs_code))
-                    && reads(lhs_code, lhs_scales, form, form.lhs)
-                    && rhs_scales.is_none_or(|field| field == Field::of_float(form.scales))
+                    && reads(lhs_code, lhs_scales, form.lhs, form)
+                    && scales_fit(rhs_scales, form)
             })
         })
 }

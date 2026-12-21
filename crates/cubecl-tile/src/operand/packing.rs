@@ -411,6 +411,14 @@ impl Packing {
 }
 
 impl Packing {
+    /// The code a packed field stores, `None` for any other packing.
+    pub fn stored_code(&self) -> Option<QuantValue> {
+        match self {
+            Packing::Packed { field } => field.code(),
+            Packing::Plain | Packing::Words { .. } => None,
+        }
+    }
+
     /// Values per stored element: one, unless a `u32` holds several fields.
     fn factor(&self) -> usize {
         match self {

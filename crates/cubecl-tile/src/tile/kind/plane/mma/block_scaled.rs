@@ -138,15 +138,8 @@ fn refuse_unless_block_scaled<T: Numeric>(
     let offered = offers_block_scaled(form, shape);
     let as_stored = served_as_stored::<T>();
     let registers = codes_per_register(form, ident, shape);
-    // Packed `e2m1` spreads to one code a byte: two registers' codes to a stored word.
-    let spreads = comptime!(form.spreads(
-        ident,
-        match packing {
-            Packing::Packed { field } => field.code(),
-            Packing::Plain | Packing::Words { .. } => None,
-        }
-    ));
-    let spreading = comptime!(1 + usize::from(spreads));
+    let spreads = comptime!(form.spreads(ident, packing.stored_code()));
+    let spreading = comptime!(form.spread_factor(ident, packing.stored_code()));
     let scale_field = comptime!(Field::of_float(form.scales));
     let invalid_word_divisor = src.innermost_factor().invalid_word_divisor(
         comptime!(contraction_dims(&src.placement().space, k).unwrap_or_default()),
@@ -360,13 +353,7 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
             panic!("MmaData::load_block_scaled: a block-scaled operand is packed codes")
         }
     });
-    let spreads = comptime!(form.spreads(
-        ident,
-        match packing {
-            Packing::Packed { field } => field.code(),
-            Packing::Plain | Packing::Words { .. } => None,
-        }
-    ));
+    let spreads = comptime!(form.spreads(ident, packing.stored_code()));
     let load = src.vector_tile();
     let line_words = comptime!(load.values() / per_word);
     comptime!(assert!(
@@ -391,13 +378,7 @@ pub fn load_block_scaled<C: Scalar, NV: Size, NS: Size>(
             element: WORD_CELL,
         }),
     );
-    // `ldmatrix` hands a unit eight consecutive codes, where a spread register holds four from
-    // each half of the unit's run.
-    let engine = comptime!(if spreads {
-        CopyEngine::Units
-    } else {
-        engine_under_io(chosen, io, ident)
-    });
+    let engine = comptime!(codes_engine(engine_under_io(chosen, io, ident), spreads));
     let window = comptime!(CodesWindow {
         form,
         ident,
@@ -524,24 +505,51 @@ fn load_block_scaled_words<C: Scalar, WP: Size, NV: Size>(
         let line = words.read(load.index(&at, &space));
         let word = window_col / comptime!(per_word as u32) % comptime!(line_words as u32);
         let stored = line.extract_dynamic(word.cast::<usize>());
-        // A spread register's four codes are the low or high 16 bits of its word.
-        let register = if comptime!(spreads) {
-            e2m1_codes_to_bytes(stored >> (window_col % comptime!(per_word as u32) / 4u32 * 16u32))
-        } else {
-            stored
-        };
+        let register = register_of(stored, window_col % comptime!(per_word as u32), spreads);
         values[i] = Vector::<C, NV>::reinterpret(register);
     }
 }
 
-/// The four `e2m1` codes in the low 16 bits of `word`, one a byte in order, each in bits 2 to 5
-/// of its byte, where `mxf8f6f4` reads an `e2m1` held in a byte.
+/// The engine a block-scaled operand's codes load by: `chosen`, but the units where the codes
+/// spread, since `ldmatrix` hands a unit eight consecutive codes where a spread register holds
+/// four from each half of the unit's run.
+fn codes_engine(chosen: CopyEngine, spreads: bool) -> CopyEngine {
+    match spreads {
+        true => CopyEngine::Units,
+        false => chosen,
+    }
+}
+
+/// The codes a spread register holds: one half of a stored word.
+const SPREAD_REGISTER_CODES: u32 = 4;
+const HALF_WORD_BITS: u32 = 16;
+const HALF_WORD_MASK: u32 = 0xFFFF;
+const LOW_BYTE_OF_EACH_HALF: u32 = 0x00FF_00FF;
+const LOW_NIBBLE_OF_EACH_BYTE: u32 = 0x0F0F_0F0F;
+const NIBBLE_BITS: u32 = 4;
+const BYTE_BITS: u32 = 8;
+/// Where `mxf8f6f4` reads an `e2m1` held in a byte: bits 2 to 5.
+const E2M1_BIT_IN_BYTE: u32 = 2;
+
+/// The register a stored word gives, its codes from `code` on: the word as it lies, or where the
+/// codes spread, those of its half one a byte.
+#[cube]
+fn register_of(stored: u32, code: u32, #[comptime] spreads: bool) -> u32 {
+    if comptime!(spreads) {
+        e2m1_codes_to_bytes(stored >> (code / SPREAD_REGISTER_CODES * HALF_WORD_BITS))
+    } else {
+        stored
+    }
+}
+
+/// The four `e2m1` codes in the low half of `word`, one a byte in order, each where `mxf8f6f4`
+/// reads an `e2m1` held in a byte.
 #[cube(harness)]
 pub fn e2m1_codes_to_bytes(word: u32) -> u32 {
-    let half = word & 0xFFFFu32;
-    let pairs = (half | (half << 8u32)) & 0x00FF00FFu32;
-    let nibbles = (pairs | (pairs << 4u32)) & 0x0F0F0F0Fu32;
-    nibbles << 2u32
+    let half = word & HALF_WORD_MASK;
+    let pairs = (half | (half << BYTE_BITS)) & LOW_BYTE_OF_EACH_HALF;
+    let nibbles = (pairs | (pairs << NIBBLE_BITS)) & LOW_NIBBLE_OF_EACH_BYTE;
+    nibbles << E2M1_BIT_IN_BYTE
 }
 
 /// The trailing dimensions of `space` forming the contraction of extent `k`, including any
@@ -731,14 +739,16 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
+    /// Codes of the neighbouring register, which the other half of a word holds.
+    const NEIGHBOUR_CODES: u32 = 0xA5C3;
+
     /// Each code in each position, and a stride across the rest of the half-words, spread to
     /// bits 2 to 5 of four bytes, in order.
     #[test]
     fn e2m1_codes_spread_one_a_byte() {
         let single = (0..16u32).flat_map(|code| (0..4).map(move |j| code << (4 * j)));
         for half in single.chain((0..=u16::MAX as u32).step_by(251)) {
-            // The other half of the word holds the neighbouring register's codes.
-            let half = half | 0xA5C3u32 << 16;
+            let half = half | NEIGHBOUR_CODES << HALF_WORD_BITS;
             let expected = (0..4).fold(0u32, |word, j| {
                 word | (half >> (4 * j) & 0xF) << (8 * j + 2)
             });
