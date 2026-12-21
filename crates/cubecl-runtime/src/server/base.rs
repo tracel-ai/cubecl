@@ -34,7 +34,11 @@ use cubecl_environment::future::block_on;
 use cubecl_environment::future::channel::{Receiver, Sender, bounded};
 use cubecl_environment::stream::StreamId;
 use cubecl_environment::sync::{AtomicUsize, Ordering, RwLock};
-use cubecl_ir::{DeviceProperties, ElemType, TargetProperties, settings::Dim3};
+use cubecl_ir::{
+    DeviceProperties, ElemType, TargetProperties,
+    contract::{ContractTrust, LaunchContract},
+    settings::Dim3,
+};
 use cubecl_zspace::{Shape, Strides, metadata::Metadata};
 use derive_more::{Deref, DerefMut, From};
 use foldhash::fast::FixedState;
@@ -385,6 +389,15 @@ pub enum LaunchError {
         launched: String,
     },
 
+    /// A launch broke the contract its kernel was compiled under.
+    #[error("Kernel `{kernel}` was compiled under a launch contract this launch breaks: {message}")]
+    ContractViolated {
+        /// The name of the kernel.
+        kernel: String,
+        /// The fact that does not hold, and how.
+        message: String,
+    },
+
     /// Unknown launch error.
     #[error(
         "An unknown error happened during launch\nCaused by:\n  {reason}\nBacktrace\n{backtrace}"
@@ -508,12 +521,24 @@ impl LaunchError {
         }
     }
 
-    fn mismatch(kernel: &str, expected: Dim3, launched: String) -> Self {
-        Self::CubeCountMismatch {
-            kernel: kernel.into(),
-            expected: expected.into(),
-            launched,
-        }
+    /// Whether a launch of `kernel` may run under `contract`, the one its id carries.
+    ///
+    /// # Errors
+    ///
+    /// [`LaunchError::ContractViolated`] when the contract is host-checked and has facts, and no
+    /// host `validated` the launch against them, since the kernel's proofs rely on them.
+    pub fn check_contract_validated(
+        kernel: &str,
+        contract: &LaunchContract,
+        validated: bool,
+    ) -> Result<(), Self> {
+        let unchecked = contract.trust == ContractTrust::HostChecked && !contract.is_empty();
+        (!unchecked || validated)
+            .then_some(())
+            .ok_or_else(|| Self::ContractViolated {
+                kernel: kernel.into(),
+                message: "the launch was not validated against the contract of the kernel".into(),
+            })
     }
 
     /// Whether the device that emitted the error is poisoned.
@@ -540,6 +565,16 @@ impl LaunchError {
             self,
             Self::CompilationError(CompilationError::ExpansionPanicked { .. })
         )
+    }
+}
+
+impl LaunchError {
+    fn mismatch(kernel: &str, expected: Dim3, launched: String) -> Self {
+        Self::CubeCountMismatch {
+            kernel: kernel.into(),
+            expected: expected.into(),
+            launched,
+        }
     }
 }
 
@@ -2112,6 +2147,9 @@ pub struct KernelArguments {
     /// as any other would; a server refuses to run it with this error, which
     /// its outputs then carry to whoever reads them.
     pub argument_error: Option<LaunchError>,
+    /// Whether the host checked the launch against the contract its kernel's id carries and
+    /// found it holds. A launch under a host-checked contract is refused without it.
+    pub contract_validated: bool,
 }
 
 impl core::fmt::Display for KernelArguments {
@@ -2647,14 +2685,17 @@ mod tests {
     use super::*;
     use alloc::vec;
     use alloc::vec::Vec;
+    use cubecl_ir::contract::ContractFact;
 
     /// A service for handles that never reach a device.
     fn service() -> cubecl_common::device::ServiceId {
         cubecl_common::device::ServiceId::of::<()>(cubecl_common::device::DeviceId::new(0, 0))
     }
 
+    const PINNED_GRID: Dim3 = Dim3::new_3d(4, 2, 1);
+
     fn pinned_grid_check(count: CubeCount) -> Result<(), LaunchError> {
-        let pinned = Some(Dim3::new_3d(4, 2, 1));
+        let pinned = Some(PINNED_GRID);
         LaunchError::check_cube_count("kernel", pinned, &count)
     }
 
@@ -2674,6 +2715,32 @@ mod tests {
         let count = Handle::new(service(), StreamId::current(), 12).binding();
         let error = pinned_grid_check(CubeCount::Dynamic(count)).unwrap_err();
         assert!(matches!(error, LaunchError::CubeCountMismatch { .. }));
+    }
+
+    fn checked_contract() -> LaunchContract {
+        LaunchContract::checked(vec![ContractFact::BufferNonEmpty { binding: 0 }])
+    }
+
+    #[test]
+    fn a_kernel_whose_id_carries_a_contract_is_refused_without_validation() {
+        let contract = checked_contract();
+        let refused = LaunchError::check_contract_validated("kernel", &contract, false);
+        assert!(matches!(refused, Err(LaunchError::ContractViolated { .. })));
+        assert!(LaunchError::check_contract_validated("kernel", &contract, true).is_ok());
+    }
+
+    #[test]
+    fn a_kernel_without_a_contract_launches_without_validation() {
+        let empty = LaunchContract::default();
+        assert!(LaunchError::check_contract_validated("kernel", &empty, false).is_ok());
+    }
+
+    #[test]
+    fn a_trusted_contract_launches_without_validation() {
+        // SAFETY: only the runtime check is exercised, no kernel is compiled under the contract.
+        let contract =
+            unsafe { LaunchContract::trusted(vec![ContractFact::BufferNonEmpty { binding: 0 }]) };
+        assert!(LaunchError::check_contract_validated("kernel", &contract, false).is_ok());
     }
 
     #[test]

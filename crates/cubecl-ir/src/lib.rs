@@ -27,6 +27,7 @@ pub mod amd;
 pub mod apfloat;
 pub mod arena;
 pub mod attributes;
+pub mod contract;
 pub mod convert;
 pub mod debug;
 pub mod dialect;

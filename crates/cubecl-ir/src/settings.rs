@@ -1,7 +1,7 @@
 use alloc::string::{String, ToString};
 use pliron::derive::format;
 
-use crate::AddressType;
+use crate::{AddressType, contract::LaunchContract};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash, serde::Serialize, serde::Deserialize)]
 #[allow(missing_docs)]
@@ -190,6 +190,8 @@ pub struct KernelSettings {
     /// The static grid the kernel is specialized for, if any. Compiled kernels are shared between
     /// launches, so only a launch of exactly this grid may reuse one that sets it.
     pub cube_count: Option<Dim3>,
+    /// The facts the launch promises about its buffers and grid, compiled into the kernel.
+    pub contract: LaunchContract,
     /// Execution mode
     pub execution_mode: ExecutionMode,
     /// Whether float multiply-adds may be fused.
@@ -207,6 +209,7 @@ impl KernelSettings {
             debug_info: DebugInfo::None,
             cluster_dim: None,
             cube_count: None,
+            contract: LaunchContract::default(),
             execution_mode,
             float_contraction: FloatContraction::Allowed,
             narrow_bindings: NarrowBindings::default(),
@@ -256,6 +259,13 @@ impl KernelSettings {
     #[must_use]
     pub fn with_cube_count(mut self, cube_count: Dim3) -> Self {
         self.cube_count = Some(cube_count);
+        self
+    }
+
+    /// Compile the kernel under the facts a launch promises, so the proofs may rely on them.
+    #[must_use]
+    pub fn with_contract(mut self, contract: LaunchContract) -> Self {
+        self.contract = contract;
         self
     }
 

@@ -12,11 +12,11 @@ use pliron::{
     identifier::Identifier,
 };
 
-use crate::{prelude::*, settings::Dim3};
+use crate::{contract::LaunchContract, prelude::*, settings::Dim3};
 
 #[pliron_attr(
     name = "cube.entrypoint_abi",
-    format = "`<` $cube_dim ` ` opt($cluster_dim, label($cluster_dim)) ` ` opt($cube_count, label($cube_count)) `>`",
+    format = "`<` $cube_dim ` ` opt($cluster_dim, label($cluster_dim)) ` ` opt($cube_count, label($cube_count)) ` ` opt($contract, label($contract)) `>`",
     verifier = "succ"
 )]
 #[derive(new, PartialEq, Clone, Debug, Hash)]
@@ -24,6 +24,8 @@ pub struct EntrypointAbiAttr {
     pub cube_dim: Dim3,
     pub cluster_dim: Option<Dim3>,
     pub cube_count: Option<Dim3>,
+    /// The launch contract, absent when it promises nothing.
+    pub contract: Option<LaunchContract>,
 }
 
 dict_key!(
@@ -350,6 +352,7 @@ impl FuncInterface for FuncOp {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::ContractFact;
     use pliron::{
         context::Context,
         parsable::{Parsable, parse_from_str},
@@ -357,12 +360,36 @@ mod tests {
         result::ExpectOk,
     };
 
-    fn round_trip(cluster_dim: Option<Dim3>, cube_count: Option<Dim3>) {
+    const CUBE_DIM: Dim3 = Dim3::new_3d(8, 4, 2);
+
+    fn round_trip_with(
+        cluster_dim: Option<Dim3>,
+        cube_count: Option<Dim3>,
+        contract: Option<LaunchContract>,
+    ) {
         let mut ctx = Context::default();
-        let attr = EntrypointAbiAttr::new(Dim3::new_3d(8, 4, 2), cluster_dim, cube_count);
+        let attr = EntrypointAbiAttr::new(CUBE_DIM, cluster_dim, cube_count, contract);
         let printed = alloc::format!("{}", attr.disp(&ctx));
         let parsed = parse_from_str(EntrypointAbiAttr::parser(()), &mut ctx, &printed);
         assert_eq!(parsed.expect_ok(&ctx), attr, "{printed}");
+    }
+
+    fn round_trip(cluster_dim: Option<Dim3>, cube_count: Option<Dim3>) {
+        round_trip_with(cluster_dim, cube_count, None);
+    }
+
+    #[test]
+    fn abi_round_trips_with_a_contract_beside_a_grid() {
+        let contract = LaunchContract::checked(alloc::vec![
+            ContractFact::BufferCoversGrid { binding: 0 },
+            ContractFact::BufferLenEqual {
+                lhs_binding: 0,
+                rhs_binding: 1,
+            },
+        ]);
+        round_trip_with(None, Some(Dim3::new_3d(10, 5, 3)), Some(contract.clone()));
+        round_trip_with(None, None, Some(contract.clone()));
+        round_trip_with(Some(Dim3::new_3d(2, 1, 1)), None, Some(contract));
     }
 
     #[test]

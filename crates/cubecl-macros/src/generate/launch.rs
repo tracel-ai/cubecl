@@ -19,6 +19,7 @@ impl ToTokens for Launch {
 
         let name = &self.func.sig.name;
         let launch = self.launch();
+        let launch_with_contract = ContractLaunch::new(self).to_function();
         let launch_unchecked = self.launch_unchecked();
         let aliases = self.create_type_alias();
         let dummy = self.create_dummy_kernel();
@@ -39,6 +40,7 @@ impl ToTokens for Launch {
 
                 #kernel
                 #launch
+                #launch_with_contract
                 #launch_unchecked
                 #dummy
                 #harness
@@ -69,7 +71,7 @@ impl Launch {
             let generics = &self.launch_generics;
             let where_clause = &generics.where_clause;
             let args = self.launch_args();
-            let body = self.launch_body(ExecutionMode::Checked);
+            let body = self.launch_body(ExecutionMode::Checked, quote![]);
 
             let address_type = match self.args.address_type {
                 AddressType::Dynamic => quote![__address_type: #address_type,],
@@ -114,7 +116,7 @@ impl Launch {
             let generics = &self.kernel_generics;
             let where_clause = &generics.where_clause;
             let args = self.launch_args();
-            let body = self.launch_body(ExecutionMode::Unchecked);
+            let body = self.launch_body(ExecutionMode::Unchecked, quote![]);
 
             let address_type = match self.args.address_type {
                 AddressType::Dynamic => quote![__address_type: #address_type,],
@@ -140,14 +142,17 @@ impl Launch {
         }
     }
 
-    fn launch_body(&self, execution_mode: ExecutionMode) -> TokenStream {
+    fn launch_body(&self, execution_mode: ExecutionMode, contract: TokenStream) -> TokenStream {
         let kernel_name = self.kernel_name();
         let kernel_generics = self.kernel_call_generics();
         let kernel_generics = kernel_generics.split_for_impl();
         let kernel_generics = kernel_generics.1.as_turbofish();
         let comptime_args = self.comptime_params().map(|it| &it.name);
-        let (setup, args) =
-            self.launcher_setup(execution_mode, quote![__client.properties_shared()]);
+        let (setup, args) = self.launcher_setup(
+            execution_mode,
+            quote![__client.properties_shared()],
+            contract,
+        );
 
         quote! {
             #setup
@@ -173,6 +178,7 @@ impl Launch {
         &self,
         execution_mode: ExecutionMode,
         device_properties: TokenStream,
+        contract: TokenStream,
     ) -> (TokenStream, TokenStream) {
         let kernel_launcher = prelude_type("KernelLauncher");
 
@@ -188,6 +194,7 @@ impl Launch {
             #settings
 
             let mut launcher = #kernel_launcher::new(__settings.clone());
+            #contract
             launcher.with_scope(|scope| {
                 scope.device_properties(#device_properties);
                 #generic_registers
@@ -197,6 +204,7 @@ impl Launch {
             // Registering the buffers marked the ones small enough for 32-bit byte offsets,
             // which the kernel compiles with and its id names.
             __settings.narrow_bindings = launcher.settings.narrow_bindings;
+            __settings.contract = launcher.settings.contract.clone();
         };
 
         (setup, args)
@@ -248,8 +256,11 @@ impl Launch {
             let kernel_name = self.kernel_name();
             let comptime_args = self.launch_args();
             let comptime_names = self.comptime_params().map(|it| &it.name);
-            let (setup, args) =
-                self.launcher_setup(ExecutionMode::Checked, quote![__device_properties.clone()]);
+            let (setup, args) = self.launcher_setup(
+                ExecutionMode::Checked,
+                quote![__device_properties.clone()],
+                quote![],
+            );
 
             let address_type = match self.args.address_type {
                 AddressType::Dynamic => quote![__address_type: #address_type,],
@@ -320,5 +331,70 @@ impl Launch {
             .parameters
             .iter()
             .filter(|param| param.is_const)
+    }
+}
+
+/// The generated `launch_with_contract`, which takes the launch contract the kernel is compiled
+/// under, next to the plain `launch`.
+struct ContractLaunch<'a> {
+    launch: &'a Launch,
+}
+
+impl<'a> ContractLaunch<'a> {
+    fn new(launch: &'a Launch) -> Self {
+        Self { launch }
+    }
+
+    fn to_function(&self) -> TokenStream {
+        self.launch
+            .args
+            .launch
+            .is_present()
+            .then(|| self.definition())
+            .unwrap_or_default()
+    }
+
+    fn definition(&self) -> TokenStream {
+        let launch = self.launch;
+        let compute_client = prelude_type("Client");
+        let cube_count = prelude_type("CubeCount");
+        let cube_dim = prelude_type("CubeDim");
+        let address_type = prelude_type("AddressType");
+        let launch_contract = prelude_type("LaunchContract");
+
+        let kernel_doc = format!(
+            "Launch the kernel [{}()] on the given runtime, refusing the launch when it \
+             breaks a fact of the host-checked `__contract`, which the kernel is compiled \
+             under so its bound checks may rely on it.",
+            launch.func.sig.name
+        );
+        let generics = &launch.launch_generics;
+        let where_clause = &generics.where_clause;
+        let args = launch.launch_args();
+        let body = launch.launch_body(
+            ExecutionMode::Checked,
+            quote![launcher.with_contract(__contract);],
+        );
+
+        let address_type = match launch.args.address_type {
+            AddressType::Dynamic => quote![__address_type: #address_type,],
+            _ => quote![],
+        };
+
+        quote! {
+            #[allow(clippy::too_many_arguments)]
+            #[doc = #kernel_doc]
+            pub fn launch_with_contract #generics(
+                __client: &#compute_client,
+                __cube_count: #cube_count,
+                __cube_dim: #cube_dim,
+                __contract: #launch_contract,
+                #address_type
+                #(#args),*
+            ) #where_clause {
+                #body
+                launcher.launch(__cube_count, __kernel, __client)
+            }
+        }
     }
 }

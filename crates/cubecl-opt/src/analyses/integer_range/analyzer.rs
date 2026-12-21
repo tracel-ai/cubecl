@@ -5,7 +5,7 @@ use cubecl_ir::{
         OperationPtrExt,
         bitwise::{ShiftLeftOp, ShiftRightOp},
         cmp::{SMaxOp, SMinOp, UMaxOp, UMinOp},
-        general::{CastOp, ReadBuiltinOp, SelectOp},
+        general::{BufferLenOp, CastOp, ReadBuiltinOp, SelectOp},
         math::{IAddOp, IMulOp, ISubOp, SDivOp, SRemOp, UDivOp, URemOp},
     },
     interfaces::{
@@ -24,7 +24,7 @@ use pliron::{
 use smallvec::SmallVec;
 
 use super::{
-    domain::{IntDomain, IntDomainState, IntRange},
+    domain::{Congruence, IntDomain, IntDomainState, IntRange},
     refiner::PredicateKind,
 };
 use crate::analyses::dataflow_solver::{
@@ -38,6 +38,9 @@ const WIDEN_THRESHOLD: u8 = 3;
 
 const FLAG_FALSE: i128 = 0;
 const FLAG_TRUE: i128 = 1;
+
+const NO_MIN_LEN: u64 = 0;
+const NO_DIVISOR: u64 = 1;
 
 /// The type in which builtin bounds are built before converting to the builtin's own type.
 const WIDEST_BIT_WIDTH: u8 = 64;
@@ -147,6 +150,21 @@ impl IntegerRangeAnalyzer {
             .value()
             .state;
         state.as_domain(info.bit_width, info.signed)
+    }
+
+    /// The entrypoint ABI of the function that holds `op`.
+    pub fn entrypoint_abi(ctx: &Context, op: Ptr<Operation>) -> Option<EntrypointAbiAttr> {
+        let mut current = Some(op);
+        while let Some(candidate) = current {
+            let abi = candidate
+                .cast::<dyn EntrypointInterface>(ctx)
+                .and_then(|entry| entry.get_entrypoint_abi(ctx));
+            if let Some(abi) = abi {
+                return Some(abi);
+            }
+            current = candidate.deref(ctx).get_parent_op(ctx);
+        }
+        None
     }
 
     /// Inclusive bounds of a builtin for a cube of `cube_dim` units, when they are known.
@@ -335,18 +353,28 @@ impl IntegerRangeAnalyzer {
         )
     }
 
-    fn entrypoint_abi(ctx: &Context, op: Ptr<Operation>) -> Option<EntrypointAbiAttr> {
-        let mut current = Some(op);
-        while let Some(candidate) = current {
-            let abi = candidate
-                .cast::<dyn EntrypointInterface>(ctx)
-                .and_then(|entry| entry.get_entrypoint_abi(ctx));
-            if let Some(abi) = abi {
-                return Some(abi);
+    /// The length of a buffer from the launch contract: at least what its facts say, and a
+    /// multiple of what they say it divides by. A minimum the type cannot hold gives no lower bound.
+    /// `None` when the contract states nothing of it.
+    fn buffer_len(ctx: &Context, op: Ptr<Operation>, result: IntInfo) -> Option<IntDomain> {
+        let binding = op.as_op::<BufferLenOp>(ctx)?.buffer_idx(ctx).0;
+        let contract = Self::entrypoint_abi(ctx, op)?.contract?;
+        let (min_len, divisor) = (contract.min_len_of(binding), contract.divisor_of(binding));
+        let states_nothing = min_len == NO_MIN_LEN && divisor == NO_DIVISOR;
+        let top = IntDomain::top(result.bit_width, result.signed);
+        let lower = Some(i128::from(min_len))
+            .filter(|min| *min <= top.type_max())
+            .unwrap_or(i128::from(NO_MIN_LEN));
+        let range = IntRange::new(lower, top.type_max());
+        let congruence = Congruence::multiple_of(u128::from(divisor));
+        (!states_nothing).then(|| {
+            IntDomain {
+                range,
+                congruence,
+                ..top
             }
-            current = candidate.deref(ctx).get_parent_op(ctx);
-        }
-        None
+            .normalize()
+        })
     }
 
     /// The state of the result of `op`, or `None` when an operand is not computed yet.
@@ -362,6 +390,7 @@ impl IntegerRangeAnalyzer {
         }
         let domain = Self::constant(ctx, op, result)
             .or_else(|| Self::builtin(ctx, op, result))
+            .or_else(|| Self::buffer_len(ctx, op, result))
             .or_else(|| {
                 let kind = Self::kind_of(ctx, op)?;
                 Self::apply(kind, &domains, result)
@@ -614,7 +643,7 @@ mod tests {
 
     #[test]
     fn builtin_without_a_static_cube_count_stays_unbounded() {
-        let abi = EntrypointAbiAttr::new(Dim3::new_3d(8, 4, 2), None, None);
+        let abi = EntrypointAbiAttr::new(Dim3::new_3d(8, 4, 2), None, None, None);
         for builtin in [Builtin::AbsolutePosX, Builtin::CubePos, Builtin::CubeCountX] {
             assert_eq!(IntegerRangeAnalyzer::abi_bounds(builtin, &abi), None);
         }

@@ -51,6 +51,7 @@ impl<'a> Launcher<'a> {
             return;
         }
         Self::refuse_other_grid(kernel.as_ref(), &count, &mut bindings);
+        Self::refuse_unvalidated_contract(kernel.as_ref(), &mut bindings);
         self.expect_local_count(&count);
         let _reach_device_now = self.bind_peers(&mut bindings);
         self.expect_local_resources(&bindings);
@@ -88,6 +89,20 @@ impl Launcher<'_> {
         bindings: &mut KernelArguments,
     ) {
         let checked = LaunchError::check_cube_count(kernel.name(), kernel.id().cube_count(), count);
+        if let Err(error) = checked {
+            bindings.argument_error.get_or_insert(error);
+        }
+    }
+
+    /// Marks `bindings` as refused when the contract `kernel`'s id carries is host-checked and no
+    /// host validated the launch against it, so the server never runs a proof on facts nobody
+    /// checked.
+    fn refuse_unvalidated_contract(kernel: &dyn CubeKernel, bindings: &mut KernelArguments) {
+        let checked = LaunchError::check_contract_validated(
+            kernel.name(),
+            kernel.id().contract(),
+            bindings.contract_validated,
+        );
         if let Err(error) = checked {
             bindings.argument_error.get_or_insert(error);
         }

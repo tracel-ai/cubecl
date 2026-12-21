@@ -58,6 +58,8 @@ type IfArms = (Value, [(Ptr<Region>, Ptr<BasicBlock>); 2]);
 
 #[derive(Clone, Copy, Debug)]
 enum Scope {
+    /// Everywhere in the kernel: a fact about values that never change during a launch.
+    Always,
     Region(Ptr<Region>),
     StrictlyAfter(Ptr<Operation>),
     Subtree(Ptr<BasicBlock>),
@@ -289,6 +291,13 @@ impl PredicateRefiner {
             })
     }
 
+    /// Takes `predicates` as true everywhere in the kernel. They must hold for the whole launch,
+    /// like the facts of its launch contract.
+    pub fn assume(&mut self, predicates: &[Predicate]) {
+        self.facts
+            .extend(Self::facts_for(predicates, Scope::Always));
+    }
+
     /// The predicates that hold when `condition` evaluates to `holds`, whatever the code around.
     pub fn predicates_when(ctx: &Context, condition: Value, holds: bool) -> Vec<Predicate> {
         Self::predicates_of(ctx, condition, holds, 0)
@@ -326,11 +335,26 @@ impl PredicateRefiner {
         bound: Value,
         at: Ptr<Operation>,
     ) -> bool {
+        let bounds = self.equal_values(bound);
         let Self { facts, dom_info } = self;
         facts.iter().any(|fact| {
-            let states = fact.predicate.states(value, kind, bound);
+            let states = bounds
+                .iter()
+                .any(|equal| fact.predicate.states(value, kind, *equal));
             states && Self::holds_at(dom_info, ctx, fact.scope, at)
         })
+    }
+
+    /// `value` and the values assumed equal to it everywhere, which any fact about one states
+    /// about the others.
+    fn equal_values(&self, value: Value) -> Vec<Value> {
+        let assumed = self
+            .facts
+            .iter()
+            .filter(|fact| matches!(fact.scope, Scope::Always))
+            .filter_map(|fact| fact.predicate.constraint_on(value))
+            .filter_map(|(kind, other)| (kind == PredicateKind::Eq).then_some(other));
+        core::iter::once(value).chain(assumed).collect()
     }
 
     fn facts_of(
@@ -526,6 +550,7 @@ impl PredicateRefiner {
 
     fn holds_at(dom_info: &mut DomInfo, ctx: &Context, scope: Scope, at: Ptr<Operation>) -> bool {
         match scope {
+            Scope::Always => true,
             Scope::Region(region) => find_ancestor_op_of_op_in_region(ctx, at, region).is_some(),
             Scope::StrictlyAfter(op) => {
                 !op.is_ancestor_of(ctx, at) && dom_info.op_strictly_dominates_op(ctx, op, at)

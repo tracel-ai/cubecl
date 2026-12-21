@@ -12,6 +12,7 @@ pub use cubecl_common::{flex32, format::type_name_short_sanitized, tf32};
 pub use cubecl_ir::{
     AddressType, DeviceProperties, ElemType, ExpandValue, FastMath, Scope, TargetProperties, Type,
     VectorSize,
+    contract::{ContractFact, ContractTrust, LaunchContract},
     prelude::TypeHandle,
     settings::{ExecutionMode, KernelSettings},
 };

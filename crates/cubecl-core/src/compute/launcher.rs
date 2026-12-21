@@ -1,5 +1,6 @@
 use alloc::{boxed::Box, vec::Vec};
 
+use super::contract::ContractValidator;
 use crate::frontend::into_kernel_binding;
 use crate::prelude::{BufferArg, InputScalar, PeerArg, TensorArg, TensorMapArg, TensorMapKind};
 use crate::{InfoBuilder, MetadataOverflow, ScalarArgType};
@@ -10,7 +11,8 @@ use cubecl_common::device::ServiceId;
 use cubecl_environment::stream::StreamId;
 use cubecl_ir::{
     AddressType, ElemType, Scope,
-    settings::{KernelSettings, NarrowBindings},
+    contract::{ContractTrust, LaunchContract},
+    settings::{Dim3, KernelSettings, NarrowBindings},
 };
 use cubecl_runtime::kernel::BufferIOAttr;
 use cubecl_runtime::memory_management::ManagedMemoryId;
@@ -71,6 +73,9 @@ pub struct KernelLauncher {
     /// What the caller declared each resource is for, indexed like
     /// `resources` — see [`declare_io`](Self::declare_io).
     declared_io: Vec<BufferIOAttr>,
+    /// The length the kernel reads for each registered buffer, in its own elements and indexed
+    /// like `resources`, which is what a launch contract is checked against.
+    buffer_lens: Vec<u64>,
     /// Read-only tensor registrations eligible for deduplication within this launch, paired with
     /// their position in `resources`.
     ///
@@ -183,15 +188,63 @@ impl KernelLauncher {
     /// A value registered that the kernel's address type cannot hold does not
     /// panic here: the launch is refused on the device, and its outputs fail
     /// to read on an [`ArgumentOverflow`] naming the argument and the value.
+    ///
+    /// A launch that breaks a [host-checked contract](Self::with_contract) is refused the same
+    /// way, before anything runs. The contract checked is the one the kernel's id carries, and a
+    /// launcher holding another is refused.
     #[track_caller]
     pub fn launch<K: CubeKernel>(mut self, cube_count: CubeCount, kernel: K, client: &Client) {
         if let Some(overflow) = &mut self.overflow {
             overflow.kernel = kernel.name().to_string();
         }
-        let bindings = self.into_bindings();
+        let id = kernel.id();
+        let refused = self.contract_violation(kernel.name(), id.contract(), &cube_count);
+        let validated = refused.is_none();
+        let mut bindings = self.into_bindings();
+        bindings.argument_error = bindings.argument_error.or(refused);
+        bindings.contract_validated = validated;
         let kernel = Box::new(kernel);
 
         client.launch(kernel, cube_count, bindings)
+    }
+
+    /// Promise the facts of `contract` about this launch, and have the launch refused when one
+    /// does not hold. The kernel is compiled under them, so its bounds checks may rely on them.
+    ///
+    /// # Guarantees
+    ///
+    /// A launch that reaches the device under `contract` had every fact checked against its
+    /// buffer lengths and grid, counted in the kernel's own elements.
+    ///
+    /// # Panics
+    ///
+    /// When `contract` is trusted: a contract nothing checks is set with
+    /// [`trust_contract`](Self::trust_contract).
+    pub fn with_contract(&mut self, contract: LaunchContract) {
+        assert_eq!(
+            contract.trust,
+            ContractTrust::HostChecked,
+            "a contract nothing checks must be set with `trust_contract`"
+        );
+        self.settings.contract = contract;
+    }
+
+    /// Promise the facts of `contract` about this launch without checking them, so the kernel
+    /// is compiled under them.
+    ///
+    /// # Guarantees
+    ///
+    /// The kernel is compiled under `contract` as given, and no launch of it is checked against
+    /// the facts.
+    ///
+    /// # Safety
+    ///
+    /// Every fact must hold for every launch of the kernel compiled under it, with the lengths
+    /// its `buffer_len` reads and the grid it is launched over. A fact that does not hold lets
+    /// the kernel access memory out of bounds.
+    pub unsafe fn trust_contract(&mut self, contract: LaunchContract) {
+        // SAFETY: the caller of this function accepts that the facts hold for every launch.
+        self.settings.contract = unsafe { LaunchContract::trusted(contract.facts) };
     }
 
     /// Drop a launcher that will never launch, releasing what it registered.
@@ -204,6 +257,50 @@ impl KernelLauncher {
     /// arguments. Discarding drains it instead.
     pub fn discard(self) {
         let _ = self.into_bindings();
+    }
+
+    /// The refusal of a launch over `cube_count` under `contract`, the one the kernel's id
+    /// carries, when this launcher holds another or the launch breaks it.
+    fn contract_violation(
+        &self,
+        kernel: &str,
+        contract: &LaunchContract,
+        cube_count: &CubeCount,
+    ) -> Option<LaunchError> {
+        self.contract_mismatch(contract)
+            .or_else(|| self.validation_failure(contract, cube_count))
+            .map(|message| LaunchError::ContractViolated {
+                kernel: kernel.to_string(),
+                message,
+            })
+    }
+
+    /// Why the contract of this launcher is not the one the kernel is compiled under, if so. An
+    /// empty contract promises nothing, so its trust does not tell contracts apart.
+    fn contract_mismatch(&self, contract: &LaunchContract) -> Option<String> {
+        let held = &self.settings.contract;
+        let differs =
+            held.facts != contract.facts || (!contract.is_empty() && held.trust != contract.trust);
+        differs.then(|| {
+            String::from(
+                "the launcher holds a contract other than the one the kernel is compiled under",
+            )
+        })
+    }
+
+    fn validation_failure(
+        &self,
+        contract: &LaunchContract,
+        cube_count: &CubeCount,
+    ) -> Option<String> {
+        let grid = match cube_count {
+            CubeCount::Static(x, y, z) => Some(Dim3::new_3d(*x, *y, *z)),
+            CubeCount::Dynamic(_) => None,
+        };
+        ContractValidator::new(contract, self.settings.cube_dim, grid, &self.buffer_lens)
+            .validate()
+            .err()
+            .map(|violation| violation.to_message())
     }
 
     /// We need to create the bindings in the same order they are defined in the compilation step.
@@ -377,6 +474,7 @@ impl KernelLauncher {
         };
 
         let buffer_len = tensor.handle.size_in_used() / elem_size as u64;
+        self.buffer_lens.push(buffer_len);
         let address_type = self.address_type;
 
         let registered = self.with_info(|info| {
@@ -421,6 +519,7 @@ impl KernelLauncher {
             }
         };
 
+        self.buffer_lens.push(buffer_len);
         let address_type = self.address_type;
         let registered =
             self.with_info(|info| info.metadata.register_buffer(buffer_len, address_type));
@@ -476,6 +575,7 @@ impl KernelLauncher {
             settings,
             resources: Vec::new(),
             declared_io: Vec::new(),
+            buffer_lens: Vec::new(),
             shared_readonly_tensors: Vec::new(),
             declaring: BufferIOAttr::ReadWrite,
             argument: "",
@@ -517,7 +617,11 @@ fn is_narrow(device_marks: bool, address_type: AddressType, size_bytes: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl_ir::settings::{Dim3, ExecutionMode};
+    use alloc::vec;
+    use cubecl_ir::{
+        contract::ContractFact,
+        settings::{Dim3, ExecutionMode},
+    };
 
     #[test]
     fn a_small_buffer_on_a_device_that_marks_is_narrow() {
@@ -545,6 +649,39 @@ mod tests {
 
     fn settings() -> KernelSettings {
         KernelSettings::new(Dim3::new_single(), ExecutionMode::Checked, AddressType::U32)
+    }
+
+    fn non_empty_contract() -> LaunchContract {
+        LaunchContract::checked(vec![ContractFact::BufferNonEmpty { binding: 0 }])
+    }
+
+    fn launcher_holding(contract: LaunchContract, buffer_lens: Vec<u64>) -> KernelLauncher {
+        let mut launcher = KernelLauncher::new(settings().with_contract(contract));
+        launcher.buffer_lens = buffer_lens;
+        launcher
+    }
+
+    fn violation(launcher: &KernelLauncher, id_contract: &LaunchContract) -> Option<LaunchError> {
+        let grid = CubeCount::Static(1, 1, 1);
+        launcher.contract_violation("kernel", id_contract, &grid)
+    }
+
+    #[test]
+    fn launcher_validates_the_contract_of_the_kernel_id_not_the_settings() {
+        let id_contract = non_empty_contract();
+
+        let agreeing = launcher_holding(id_contract.clone(), vec![1]);
+        assert!(violation(&agreeing, &id_contract).is_none());
+
+        let broken = launcher_holding(id_contract.clone(), vec![0]);
+        assert!(violation(&broken, &id_contract).is_some());
+
+        let other = LaunchContract::checked(vec![ContractFact::BufferNonEmpty { binding: 1 }]);
+        let differing = launcher_holding(other, vec![1, 1]);
+        assert!(violation(&differing, &id_contract).is_some());
+
+        let empty = launcher_holding(LaunchContract::default(), vec![1]);
+        assert!(violation(&empty, &id_contract).is_some());
     }
 
     fn info_of(launcher: KernelLauncher) -> Vec<u64> {

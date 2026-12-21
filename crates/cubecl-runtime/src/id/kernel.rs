@@ -13,6 +13,7 @@ use cubecl_common::{
 };
 use cubecl_ir::{
     AddressType,
+    contract::LaunchContract,
     settings::{DebugInfo, Dim3, ExecutionMode, FloatContraction, NarrowBindings},
 };
 use derive_more::{Eq, PartialEq};
@@ -57,6 +58,7 @@ pub struct KernelId {
     float_contraction: FloatContraction,
     narrow_bindings: NarrowBindings,
     cube_count: Option<Dim3>,
+    contract: LaunchContract,
     info: Option<Info>,
 }
 
@@ -74,6 +76,7 @@ impl KernelId {
             float_contraction: FloatContraction::Allowed,
             narrow_bindings: NarrowBindings::default(),
             cube_count: None,
+            contract: LaunchContract::default(),
         }
     }
 
@@ -122,6 +125,11 @@ impl KernelId {
     /// The static grid the kernel is specialized for, if any.
     pub fn cube_count(&self) -> Option<Dim3> {
         self.cube_count
+    }
+
+    /// The facts the launch promises that the kernel is compiled under.
+    pub fn contract(&self) -> &LaunchContract {
+        &self.contract
     }
 
     /// The id written the same way in every run: a persistent kernel cache key.
@@ -193,6 +201,17 @@ impl KernelId {
         Self { cube_count, ..self }
     }
 
+    /// The same id with the launch contract it is compiled under, which changes the compiled
+    /// kernel. A contract without facts is the default one: it promises nothing.
+    #[must_use]
+    pub fn with_contract(self, contract: LaunchContract) -> Self {
+        let contract = match contract.is_empty() {
+            true => LaunchContract::default(),
+            false => contract,
+        };
+        Self { contract, ..self }
+    }
+
     /// The same id with the cube dim it is compiled for.
     pub fn with_cube_dim(self, cube_dim: Dim3) -> Self {
         Self { cube_dim, ..self }
@@ -253,6 +272,7 @@ fn hash_settings<H: Hasher>(id: &KernelId, state: &mut H) {
     hash_unless_default(&id.float_contraction, state);
     hash_unless_default(&id.narrow_bindings, state);
     hash_unless_default(&id.cube_count, state);
+    hash_unless_default(&id.contract, state);
 }
 
 /// The in-process hash: the type by its id, then the settings.
@@ -271,7 +291,7 @@ fn stable_hash(id: &KernelId) -> StableHash {
 
 fn stable_format(id: &KernelId) -> String {
     format!(
-        "{}-{}-{:?}-{:?}-{:?}{}{}{}{}",
+        "{}-{}-{:?}-{:?}-{:?}{}{}{}{}{}",
         id.type_name,
         id.address_type,
         id.cube_dim,
@@ -281,6 +301,7 @@ fn stable_format(id: &KernelId) -> String {
         suffix_unless_default(&id.float_contraction),
         suffix_unless_default(&id.narrow_bindings),
         suffix_unless_default(&id.cube_count),
+        suffix_unless_default(&id.contract),
     )
 }
 
@@ -298,7 +319,8 @@ fn debug_kernel_id(id: &KernelId, f: &mut Formatter<'_>) -> core::fmt::Result {
         .field("debug_info", &id.debug_info)
         .field("float_contraction", &id.float_contraction)
         .field("narrow_bindings", &id.narrow_bindings)
-        .field("cube_count", &id.cube_count);
+        .field("cube_count", &id.cube_count)
+        .field("contract", &id.contract);
     match &id.info {
         Some(info) => debug_str.field("info", info),
         None => debug_str.field("info", &id.info),
@@ -316,7 +338,9 @@ fn display_kernel_id(id: &KernelId, f: &mut Formatter<'_>) -> core::fmt::Result 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl_ir::contract::ContractFact;
     use std::collections::HashSet;
+    use std::vec;
 
     fn with_debug_info(debug_info: DebugInfo) -> KernelId {
         KernelId {
@@ -388,6 +412,36 @@ mod tests {
             with_debug_info(DebugInfo::None).stable_hash(),
             KernelId::new::<()>().with_info("1").stable_hash()
         );
+    }
+
+    fn with_contract(contract: LaunchContract) -> KernelId {
+        KernelId::new::<()>().with_info("1").with_contract(contract)
+    }
+
+    fn non_empty_contract() -> LaunchContract {
+        LaunchContract::checked(vec![ContractFact::BufferNonEmpty { binding: 0 }])
+    }
+
+    #[test]
+    fn an_empty_contract_keeps_the_id() {
+        let plain = KernelId::new::<()>().with_info("1");
+        // SAFETY: an empty contract states no fact.
+        let trusted_empty = unsafe { LaunchContract::trusted(vec![]) };
+        for empty in [LaunchContract::default(), trusted_empty] {
+            let id = with_contract(empty);
+            assert_eq!(id, plain);
+            assert_eq!(id.stable_hash(), plain.stable_hash());
+            assert_eq!(id.stable_format(), plain.stable_format());
+        }
+    }
+
+    #[test]
+    fn a_contract_changes_the_id() {
+        let plain = KernelId::new::<()>().with_info("1");
+        let id = with_contract(non_empty_contract());
+        assert_ne!(id, plain);
+        assert_ne!(id.stable_hash(), plain.stable_hash());
+        assert_ne!(id.stable_format(), plain.stable_format());
     }
 
     #[test]

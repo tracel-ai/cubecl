@@ -1,10 +1,12 @@
 use alloc::{format, string::String, vec::Vec};
 use cubecl_ir::{
+    Builtin,
     attributes::{ATTR_BUFFER_BINDING, BufferBindingAttr, FuncInterface},
+    contract::ContractFact,
     dialect::{
         OperationPtrExt,
         cmp::UMinOp,
-        general::{BufferLenOp, CastOp, SelectOp},
+        general::{BufferLenOp, CastOp, ReadBuiltinOp, SelectOp},
         math::{IMulOp, ISubOp},
         memory::IndexOp,
     },
@@ -25,7 +27,7 @@ use pliron::{
 use super::{
     analyzer::{IntegerRangeAnalysis, IntegerRangeAnalyzer},
     domain::{IntDomain, IntRange},
-    refiner::{PredicateKind, PredicateRefiner},
+    refiner::{Predicate, PredicateKind, PredicateRefiner},
 };
 use crate::analyses::dataflow_solver::{DataflowSolver, SolverConfig, dead_code::Executable};
 
@@ -201,10 +203,12 @@ impl BoundsProver {
         refiner.collect(ctx, root, &|value| {
             IntegerRangeAnalyzer::domain_of(&solver, ctx, value)
         });
+        let lengths = Self::buffer_lengths(ctx, root);
+        refiner.assume(&Self::contract_predicates(ctx, root, &lengths));
         Ok(Self {
             solver,
             refiner,
-            lengths: Self::buffer_lengths(ctx, root),
+            lengths,
         })
     }
 
@@ -472,6 +476,112 @@ impl BoundsProver {
         let binding =
             func.get_arg_attr::<BufferBindingAttr>(ctx, position, &ATTR_BUFFER_BINDING)?;
         Some(binding.buffer_pos)
+    }
+
+    /// What the launch contract states about the lengths of the buffers and the absolute
+    /// positions of the launch, as relations between the values the kernel reads them as.
+    fn contract_predicates(
+        ctx: &Context,
+        root: Ptr<Operation>,
+        lengths: &[(usize, Value)],
+    ) -> Vec<Predicate> {
+        let contract = IntegerRangeAnalyzer::entrypoint_abi(ctx, root)
+            .and_then(|abi| abi.contract)
+            .unwrap_or_default();
+        let positions = Self::absolute_positions(ctx, root);
+        contract
+            .facts
+            .iter()
+            .flat_map(|fact| Self::fact_predicates(fact, lengths, &positions))
+            .collect()
+    }
+
+    /// The relations a fact states. A grid that covers a buffer puts every absolute position
+    /// below its length, whatever the cube count the launch was compiled for, because the host
+    /// checks the grid it launches.
+    fn fact_predicates(
+        fact: &ContractFact,
+        lengths: &[(usize, Value)],
+        positions: &[Value],
+    ) -> Vec<Predicate> {
+        match *fact {
+            ContractFact::BufferCoversGrid { binding } => {
+                Self::positions_below_length(lengths, binding, positions)
+            }
+            ContractFact::BufferLenEqual {
+                lhs_binding,
+                rhs_binding,
+            } => Self::equal_lengths(lengths, lhs_binding, rhs_binding),
+            _ => Vec::new(),
+        }
+    }
+
+    fn positions_below_length(
+        lengths: &[(usize, Value)],
+        binding: usize,
+        positions: &[Value],
+    ) -> Vec<Predicate> {
+        Self::lengths_of(lengths, binding)
+            .flat_map(|length| {
+                positions
+                    .iter()
+                    .map(move |position| Self::relation(PredicateKind::Lt, *position, length))
+            })
+            .collect()
+    }
+
+    fn equal_lengths(
+        lengths: &[(usize, Value)],
+        lhs_binding: usize,
+        rhs_binding: usize,
+    ) -> Vec<Predicate> {
+        Self::lengths_of(lengths, lhs_binding)
+            .flat_map(|lhs| {
+                Self::lengths_of(lengths, rhs_binding)
+                    .map(move |rhs| Self::relation(PredicateKind::Eq, lhs, rhs))
+            })
+            .collect()
+    }
+
+    fn relation(kind: PredicateKind, lhs: Value, rhs: Value) -> Predicate {
+        Predicate { kind, lhs, rhs }
+    }
+
+    fn lengths_of(lengths: &[(usize, Value)], binding: usize) -> impl Iterator<Item = Value> + '_ {
+        lengths
+            .iter()
+            .filter(move |(known, _)| *known == binding)
+            .map(|(_, length)| *length)
+    }
+
+    /// The values of the absolute position builtins, each below the number of units of the grid.
+    fn absolute_positions(ctx: &Context, root: Ptr<Operation>) -> Vec<Value> {
+        let mut positions = Vec::new();
+        walk_op(
+            ctx,
+            &mut positions,
+            &WALKCONFIG_ANY,
+            root,
+            |ctx, positions, node| {
+                if let IRNode::Operation(op) = node
+                    && let Some(read) = op.as_op::<ReadBuiltinOp>(ctx)
+                    && Self::is_absolute_position(read.builtin(ctx).0)
+                {
+                    positions.push(read.get_result(ctx));
+                }
+            },
+        );
+        positions
+    }
+
+    fn is_absolute_position(builtin: Builtin) -> bool {
+        matches!(
+            builtin,
+            Builtin::AbsolutePos
+                | Builtin::AbsolutePosX
+                | Builtin::AbsolutePosY
+                | Builtin::AbsolutePosZ
+        )
     }
 
     fn buffer_lengths(ctx: &Context, root: Ptr<Operation>) -> Vec<(usize, Value)> {

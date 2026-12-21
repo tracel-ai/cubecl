@@ -111,7 +111,12 @@ mod tests {
     use alloc::{boxed::Box, format};
     use cubecl_ir::{
         AddressType,
-        attributes::{ATTR_BUFFER_BINDING, BufferBindingAttr, FuncInterface},
+        attributes::{
+            ATTR_BUFFER_BINDING, BufferBindingAttr, EntrypointAbiAttr, EntrypointInterface,
+            FuncInterface,
+        },
+        contract::{ContractFact, LaunchContract},
+        settings::Dim3,
     };
     use pliron::{
         builtin::ops::FuncOp, irfmt::parsers::spaced, operation::verify_operation,
@@ -120,6 +125,8 @@ mod tests {
 
     const BUFFER: &str = "cube.ptr <cube.runtime_array [cube.f32], Global <0>>";
     const ELEMENT: &str = "cube.ptr <cube.f32, Global <0>>";
+    const OTHER_BUFFER: &str = "cube.ptr <cube.runtime_array [cube.f32], Global <1>>";
+    const CUBE_DIM: Dim3 = Dim3::new_1d(64);
 
     /// Runs the elider on a function whose first argument is buffer binding 0, with every index
     /// flagged as checked, and returns whether each index is still checked.
@@ -133,11 +140,25 @@ mod tests {
     }
 
     fn run_checked(body: &str, promote_locals: bool) -> Result<Vec<bool>> {
+        run_under(body, promote_locals, None)
+    }
+
+    /// Same as `checked_after`, for a kernel launched under a contract of `facts`.
+    fn checked_under(body: &str, facts: Vec<ContractFact>) -> Result<Vec<bool>> {
+        run_under(body, false, Some(LaunchContract::checked(facts)))
+    }
+
+    fn run_under(
+        body: &str,
+        promote_locals: bool,
+        contract: Option<LaunchContract>,
+    ) -> Result<Vec<bool>> {
         let input = format!(
             r#"
-          builtin.func @f: builtin.function <({BUFFER}, cube.index) -> ()> [] {{
-            ^entry(buf: {BUFFER}, idx: cube.index):
+          builtin.func @f: builtin.function <({BUFFER}, cube.index, {OTHER_BUFFER}) -> ()> [] {{
+            ^entry(buf: {BUFFER}, idx: cube.index, other: {OTHER_BUFFER}):
               len = cube.buffer_len buffer_0 : cube.index;
+              other_len = cube.buffer_len buffer_1 : cube.index;
               {body}
               branch.return
           }}
@@ -154,6 +175,16 @@ mod tests {
             0,
             &ATTR_BUFFER_BINDING,
             Box::new(BufferBindingAttr::new(0, None)),
+        );
+        func.set_arg_attr(
+            ctx,
+            2,
+            &ATTR_BUFFER_BINDING,
+            Box::new(BufferBindingAttr::new(1, None)),
+        );
+        func.set_entrypoint_abi(
+            ctx,
+            EntrypointAbiAttr::new(CUBE_DIM, None, None, contract.filter(|it| !it.is_empty())),
         );
         let indices = BoundsElider::index_ops(ctx, root);
         for index in &indices {
@@ -178,6 +209,112 @@ mod tests {
                     .checked(ctx)
             })
             .collect())
+    }
+
+    const BUFFER_0_NON_EMPTY: ContractFact = ContractFact::BufferNonEmpty { binding: 0 };
+    const BUFFER_1_NON_EMPTY: ContractFact = ContractFact::BufferNonEmpty { binding: 1 };
+
+    fn absolute_position_index() -> String {
+        format!(
+            r#"pos = cube.read_builtin (AbsolutePos) : cube.index;
+              p = memory.index buf[pos] : {ELEMENT};"#
+        )
+    }
+
+    #[test]
+    fn elides_abs_pos_index_with_buffer_covers_grid_contract() -> Result<()> {
+        let body = absolute_position_index();
+        let covers = |binding| vec![ContractFact::BufferCoversGrid { binding }];
+        assert_eq!(checked_under(&body, covers(0))?, [false]);
+        assert_eq!(checked_under(&body, covers(1))?, [true]);
+        assert_eq!(checked_after(&body)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_abs_pos_x_index_with_buffer_covers_grid_contract() -> Result<()> {
+        let body = format!(
+            r#"pos = cube.read_builtin (AbsolutePosX) : cube.index;
+              p = memory.index buf[pos] : {ELEMENT};"#
+        );
+        let covers = vec![ContractFact::BufferCoversGrid { binding: 0 }];
+        assert_eq!(checked_under(&body, covers)?, [false]);
+        assert_eq!(checked_after(&body)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_abs_pos_index_checked_when_contract_covers_another_binding() -> Result<()> {
+        let body = absolute_position_index();
+        let covers_other = vec![ContractFact::BufferCoversGrid { binding: 1 }];
+        assert_eq!(checked_under(&body, covers_other)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_index_checked_when_buffer_len_at_least_is_below_the_index_bound() -> Result<()> {
+        let body = format!(
+            r#"three = builtin.constant <cube.index 3> : cube.index;
+              p = memory.index buf[three] : {ELEMENT};"#
+        );
+        let at_least = |min_len| {
+            vec![ContractFact::BufferLenAtLeast {
+                binding: 0,
+                min_len,
+            }]
+        };
+        assert_eq!(checked_under(&body, at_least(3))?, [true]);
+        assert_eq!(checked_under(&body, at_least(u64::MAX))?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_select_index_with_buffer_non_empty_contract() -> Result<()> {
+        let body = select_guarded_index();
+        assert_eq!(checked_under(&body, vec![BUFFER_0_NON_EMPTY])?, [false]);
+        assert_eq!(checked_under(&body, vec![BUFFER_1_NON_EMPTY])?, [true]);
+        assert_eq!(checked_after(&body)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_const_index_with_buffer_len_at_least_contract() -> Result<()> {
+        let body = format!(
+            r#"three = builtin.constant <cube.index 3> : cube.index;
+              p = memory.index buf[three] : {ELEMENT};"#
+        );
+        let at_least = |binding, min_len| vec![ContractFact::BufferLenAtLeast { binding, min_len }];
+        assert_eq!(checked_under(&body, at_least(0, 4))?, [false]);
+        assert_eq!(checked_under(&body, at_least(0, 3))?, [true]);
+        assert_eq!(checked_under(&body, at_least(1, 4))?, [true]);
+        assert_eq!(checked_after(&body)?, [true]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_paired_buffer_index_with_buffer_len_equal_contract() -> Result<()> {
+        let body = format!(
+            r#"inside = cmp.u_less_than (idx, other_len) [] []: {INDEX_PAIR_TO_BOOL};
+              branch.if inside then {{
+                ^then():
+                  p = memory.index buf[idx] : {ELEMENT};
+                  branch.yield ()
+              }} else {{
+                ^else():
+                  branch.yield ()
+              }};"#
+        );
+        let equal = |lhs_binding, rhs_binding| {
+            vec![ContractFact::BufferLenEqual {
+                lhs_binding,
+                rhs_binding,
+            }]
+        };
+        assert_eq!(checked_under(&body, equal(0, 1))?, [false]);
+        assert_eq!(checked_under(&body, equal(1, 0))?, [false]);
+        assert_eq!(checked_under(&body, equal(0, 2))?, [true]);
+        assert_eq!(checked_after(&body)?, [true]);
+        Ok(())
     }
 
     #[test]
@@ -307,8 +444,8 @@ mod tests {
         let checked = checked_after(&format!(
             r#"zero = builtin.constant <cube.index 0> : cube.index;
               inside = cmp.u_less_than (idx, len) [] []: {INDEX_PAIR_TO_BOOL};
-              other = cmp.u_greater_than_or_equal (len, zero) [] []: {INDEX_PAIR_TO_BOOL};
-              both = cube.bool_and (other, inside) [] []: <(cube.bool, cube.bool) -> (cube.bool)>;
+              not_below = cmp.u_greater_than_or_equal (len, zero) [] []: {INDEX_PAIR_TO_BOOL};
+              both = cube.bool_and (not_below, inside) [] []: <(cube.bool, cube.bool) -> (cube.bool)>;
               branch.if both then {{
                 ^then():
                   p = memory.index buf[idx] : {ELEMENT};
@@ -326,8 +463,8 @@ mod tests {
         format!(
             r#"zero = builtin.constant <cube.index 0> : cube.index;
               inside = cmp.u_less_than (idx, len) [] []: {INDEX_PAIR_TO_BOOL};
-              other = cmp.u_greater_than_or_equal (len, zero) [] []: {INDEX_PAIR_TO_BOOL};
-              both = {combine} (other, inside) [] []: <(cube.bool, cube.bool) -> (cube.bool)>;
+              not_below = cmp.u_greater_than_or_equal (len, zero) [] []: {INDEX_PAIR_TO_BOOL};
+              both = {combine} (not_below, inside) [] []: <(cube.bool, cube.bool) -> (cube.bool)>;
               branch.if both then {{
                 ^then():
                   {then_body}

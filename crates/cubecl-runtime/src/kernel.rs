@@ -154,6 +154,13 @@ pub fn define_kernel<K: CubeKernel + ?Sized>(
          `KernelId::with_cube_count`",
         kernel.name(),
     );
+    debug_assert_eq!(
+        kernel.id().contract().facts,
+        definition.settings.contract.facts,
+        "the id of kernel `{}` must name the contract its settings compile under, with \
+         `KernelId::with_contract`",
+        kernel.name(),
+    );
     Ok(definition)
 }
 
