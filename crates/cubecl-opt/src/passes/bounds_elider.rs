@@ -3,9 +3,11 @@ use cubecl_ir::{dialect::memory::IndexOp, prelude::*, settings::ExecutionMode};
 use pliron::{
     builtin::ops::FuncOp,
     graph::walkers::{IRNode, uninterruptible::immutable::walk_op},
+    opts::dce::DCEPass,
     pass::{OpPass, Passes},
 };
 
+use super::mem2reg::Mem2RegPass;
 use crate::analyses::integer_range::{BoundsDiagnostic, BoundsProver, BoundsVerdict};
 
 /// Clears the `checked` flag of indices into runtime arrays that are provably in bounds, and
@@ -32,9 +34,12 @@ impl BoundsElider {
     }
 
     /// Registers the elider in `passes`, to be followed by the pass that inserts bounds checks;
-    /// it only runs for `Checked` and `Validate` since `Unchecked` inserts none.
+    /// it only runs for `Checked` and `Validate` since `Unchecked` inserts none. Locals are
+    /// promoted first, because the analysis cannot see through stack slots.
     pub fn add_to(passes: &mut OpPass<FuncOp, Passes>, mode: ExecutionMode, kernel_name: String) {
         if mode != ExecutionMode::Unchecked {
+            passes.add_pass(Mem2RegPass);
+            passes.add_pass(DCEPass);
             passes.add_pass(Self::new(kernel_name));
         }
     }
@@ -115,6 +120,15 @@ mod tests {
     /// Runs the elider on a function whose first argument is buffer binding 0, with every index
     /// flagged as checked, and returns whether each index is still checked.
     fn checked_after(body: &str) -> Result<Vec<bool>> {
+        run_checked(body, false)
+    }
+
+    /// Same as `checked_after`, with locals promoted first like `BoundsElider::add_to` does.
+    fn checked_after_promotion(body: &str) -> Result<Vec<bool>> {
+        run_checked(body, true)
+    }
+
+    fn run_checked(body: &str, promote_locals: bool) -> Result<Vec<bool>> {
         let input = format!(
             r#"
           builtin.func @f: builtin.function <({BUFFER}, cube.index) -> ()> [] {{
@@ -145,7 +159,11 @@ mod tests {
                 .set_checked(ctx);
         }
 
-        BoundsElider::new(String::from("k")).run(root, ctx, &mut AnalysisManager::default())?;
+        let analyses = &mut AnalysisManager::default();
+        if promote_locals {
+            Mem2RegPass.run(root, ctx, analyses)?;
+        }
+        BoundsElider::new(String::from("k")).run(root, ctx, analyses)?;
 
         Ok(indices
             .iter()
@@ -187,6 +205,28 @@ mod tests {
               }};"#
         ))?;
         assert_eq!(checked, [false]);
+        Ok(())
+    }
+
+    #[test]
+    fn elides_checked_flag_when_guard_and_index_load_the_same_local() -> Result<()> {
+        let body = format!(
+            r#"slot = memory.declare_variable cube.index Local, align = 4, init = cube.index 0;
+              memory.store (slot, idx) [] []: <(cube.ptr <cube.index, Local>, cube.index) -> ()>;
+              checked_load = memory.load (slot) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              held = memory.load (slot) [] []: <(cube.ptr <cube.index, Local>) -> (cube.index)>;
+              cond = cmp.u_less_than (checked_load, len) [] []: <(cube.index, cube.index) -> (cube.bool)>;
+              branch.if cond then {{
+                ^then():
+                  p = memory.index buf[held] : {ELEMENT};
+                  branch.yield ()
+              }} else {{
+                ^else():
+                  branch.yield ()
+              }};"#
+        );
+        assert_eq!(checked_after(&body)?, [true]);
+        assert_eq!(checked_after_promotion(&body)?, [false]);
         Ok(())
     }
 
