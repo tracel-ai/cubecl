@@ -497,6 +497,7 @@ impl DeviceService for CudaComputeServer {
             CubeClRuntimeConfig::get().streaming.priority,
         )
         .expect("the transfer stream should be created");
+        let logger = Arc::new(ServerLogger::default());
         let cuda_ctx = CudaContext::new(
             comp_opts,
             device_props.clone(),
@@ -505,8 +506,8 @@ impl DeviceService for CudaComputeServer {
             backend,
             comm_stream,
             transfer_stream,
+            Arc::clone(&logger),
         );
-        let logger = Arc::new(ServerLogger::default());
         let policy = PitchedMemoryLayoutPolicy::new(device_props.memory.alignment as usize);
         let (mut utilities, captures) = ServerUtilities::init(
             cubecl_common::device::ServiceId::of::<CudaServer>(device_id),

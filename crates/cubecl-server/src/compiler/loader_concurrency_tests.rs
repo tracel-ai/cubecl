@@ -1,31 +1,40 @@
-//! Medium tests exercising cross-loader compilation sharing and global concurrency limiting.
+//! Medium tests exercising cross-loader compilation sharing, heterogeneous concurrency limiting,
+//! pipelined device loading, parallel `DevicePreparer`, device-local failure promotion,
+//! non-blocking reusable-source continuations, corrupted store recovery, and panic containment.
 //!
-//! Every test serializes on the `records` fixture because `KernelLoader::compile` writes batch
-//! recordings to the active process-wide recording session.
+//! Every test serializes on the `records` fixture because compilations touch process-wide
+//! environment recording or generation state.
 
-use super::tests::{Numbered, id};
-use super::*;
-use crate::compiler::TargetInfo;
-use crate::kernel::KernelMetadata;
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
-use cubecl_environment::backtrace::BackTrace;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex, PoisonError};
 use std::time::Duration;
 
-#[derive(Debug, Clone)]
-struct SharedArtifact {
-    number: u32,
-    shareable: bool,
-    share_calls: Arc<AtomicUsize>,
-}
+use cubecl_environment::backtrace::BackTrace;
+use cubecl_environment::environment::BuildStamp;
+use cubecl_environment::persistence::{CacheOption, Namespace, Store, StoreOptions};
+
+use super::super::server::ArtifactStorer;
+use super::super::{
+    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording, CompilationScope,
+    CompilationService, DeviceLoader, DevicePreparer, DirectPreparation, KernelCacheKey,
+    KernelLoader, PersistenceSpec, SpillRefusal,
+};
+use super::loader_tests::{Numbered, id};
+use crate::kernel::{CubeKernel, KernelMetadata};
+use crate::logging::ServerLogger;
+use crate::server::LaunchError;
 
 #[derive(Debug)]
 struct SharedCounters {
     lowered: AtomicUsize,
     finalized: AtomicUsize,
+    prepared: AtomicUsize,
     stored: AtomicUsize,
-    shared: Arc<AtomicUsize>,
     active: AtomicUsize,
     peak_active: AtomicUsize,
 }
@@ -35,8 +44,8 @@ impl SharedCounters {
         Arc::new(Self {
             lowered: AtomicUsize::new(0),
             finalized: AtomicUsize::new(0),
+            prepared: AtomicUsize::new(0),
             stored: AtomicUsize::new(0),
-            shared: Arc::new(AtomicUsize::new(0)),
             active: AtomicUsize::new(0),
             peak_active: AtomicUsize::new(0),
         })
@@ -52,12 +61,6 @@ impl SharedCounters {
     }
 }
 
-#[derive(Debug, Default)]
-struct SharedStore {
-    by_kernel: Mutex<HashMap<u32, SharedArtifact>>,
-    by_source: Mutex<HashMap<String, SharedArtifact>>,
-}
-
 #[derive(Debug)]
 struct SharedCompiler {
     counters: Arc<SharedCounters>,
@@ -65,19 +68,23 @@ struct SharedCompiler {
     slow_kernel: Option<(u32, Duration)>,
     on_first_lower: Mutex<Option<Arc<Barrier>>>,
     on_kernel_finished: Option<(u32, Arc<Barrier>)>,
-    failing: Option<u32>,
+    failing: Mutex<Option<u32>>,
     failing_device_poison: Option<u32>,
+    failing_oom_finalize: Option<u32>,
     failing_finalize: bool,
+    panicking_ir: Option<u32>,
+    panicking_artifact: Option<u32>,
     shared_source: bool,
-    shareable: bool,
+    corrupt_stored_value: Option<u32>,
 }
 
 impl ArtifactCompiler for SharedCompiler {
     type Variant = ();
     type Lowered = (u32, Option<String>);
-    type Artifact = SharedArtifact;
+    type Artifact = u32;
+    type Stored = u32;
 
-    fn lower(
+    fn compile_ir(
         &self,
         _kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
@@ -106,6 +113,9 @@ impl ArtifactCompiler for SharedCompiler {
         }
         self.counters.exit_active();
 
+        if self.panicking_ir == Some(number) {
+            panic!("ir panic for {number}");
+        }
         if self.failing_device_poison == Some(number) {
             return Err(LaunchError::CompilationError(
                 CompilationError::DevicePoisoned(crate::driver::DevicePoison::new(
@@ -113,33 +123,40 @@ impl ArtifactCompiler for SharedCompiler {
                 )),
             ));
         }
-        if self.failing == Some(number) {
+        if *self.failing.lock().unwrap_or_else(PoisonError::into_inner) == Some(number) {
             return Err(LaunchError::Unknown {
                 reason: alloc::format!("kernel {number} failed"),
                 backtrace: BackTrace::capture(),
             });
         }
-        let source = self
-            .shared_source
-            .then(|| alloc::string::String::from("shared"));
+        let source = self.shared_source.then(|| String::from("shared"));
         Ok((number, source))
     }
 
-    fn source(lowered: &(u32, Option<String>)) -> Option<&str> {
+    fn reusable_source(lowered: &(u32, Option<String>)) -> Option<&str> {
         lowered.1.as_deref()
     }
 
-    fn finalize(
+    fn compile_artifact(
         &self,
         _id: &ArtifactId<()>,
         lowered: (u32, Option<String>),
-    ) -> Result<SharedArtifact, LaunchError> {
+    ) -> Result<u32, LaunchError> {
         self.counters.enter_active();
         self.counters.finalized.fetch_add(1, Ordering::SeqCst);
         if !self.delay.is_zero() {
             std::thread::sleep(self.delay / 2);
         }
         self.counters.exit_active();
+        if self.panicking_artifact == Some(lowered.0) {
+            panic!("artifact panic for {}", lowered.0);
+        }
+        if self.failing_oom_finalize == Some(lowered.0) {
+            return Err(LaunchError::OutOfMemory {
+                reason: alloc::format!("oom finalizing {}", lowered.0),
+                backtrace: BackTrace::capture(),
+            });
+        }
         if self.failing_finalize {
             return Err(LaunchError::Unknown {
                 reason: alloc::format!("finalize failed for {}", lowered.0),
@@ -151,154 +168,110 @@ impl ArtifactCompiler for SharedCompiler {
         {
             barrier.wait();
         }
-        Ok(SharedArtifact {
-            number: lowered.0,
-            shareable: self.shareable,
-            share_calls: Arc::clone(&self.counters.shared),
-        })
+        Ok(lowered.0)
     }
 
-    fn share_artifact(artifact: &SharedArtifact) -> Option<SharedArtifact> {
-        artifact.share_calls.fetch_add(1, Ordering::SeqCst);
-        artifact.shareable.then(|| artifact.clone())
+    fn encode_stored(&self, artifact: &u32) -> Option<u32> {
+        self.counters.stored.fetch_add(1, Ordering::SeqCst);
+        Some(*artifact)
+    }
+
+    fn decode_stored(&self, _id: &ArtifactId<()>, stored: u32) -> Option<u32> {
+        if self.corrupt_stored_value == Some(stored) {
+            return None;
+        }
+        Some(stored)
     }
 }
 
-#[derive(Debug)]
-struct SharedTarget {
-    compiler: SharedCompiler,
-    scope: String,
-    persists: bool,
-    store: Arc<SharedStore>,
-    on_first_lookup_miss: Option<(Arc<Barrier>, Arc<Barrier>)>,
-    on_store_refuse: Option<(Arc<Barrier>, Arc<Barrier>)>,
+#[derive(Debug, Default)]
+struct SharedDeviceLoader {
     reject_load: Option<u32>,
-    refuse_store: bool,
 }
 
-impl CompilationTarget for SharedTarget {
+impl DeviceLoader for SharedDeviceLoader {
     type Compiler = SharedCompiler;
+    type Preparer = DirectPreparation<(), u32>;
     type Loaded = u32;
-
-    fn info(&self) -> TargetInfo<'_, SharedCompiler> {
-        TargetInfo {
-            compiler: &self.compiler,
-            persists: self.persists,
-            compilation_scope: Some(&self.scope),
-        }
-    }
-
-    fn stored(&mut self, id: &ArtifactId<()>) -> Option<SharedArtifact> {
-        let number = (0..64).find(|number| Numbered(*number).id() == id.kernel)?;
-        let hit = self
-            .store
-            .by_kernel
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&number)
-            .cloned();
-        if hit.is_none()
-            && let Some((missed, resume)) = self.on_first_lookup_miss.take()
-        {
-            missed.wait();
-            resume.wait();
-        }
-        hit
-    }
-
-    fn stored_for_source(&mut self, source: &str) -> Option<SharedArtifact> {
-        self.store
-            .by_source
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(source)
-            .cloned()
-    }
 
     fn load(
         &mut self,
         _id: &ArtifactId<()>,
-        artifact: &SharedArtifact,
+        _prepared: (),
+        artifact: &u32,
     ) -> Result<u32, CompilationError> {
-        if self.reject_load == Some(artifact.number) {
+        if self.reject_load == Some(*artifact) {
             return Err(CompilationError::Validation {
-                reason: alloc::format!("load rejected {}", artifact.number),
+                reason: alloc::format!("load rejected {artifact}"),
                 backtrace: BackTrace::capture(),
             });
         }
-        Ok(artifact.number)
-    }
-
-    fn store(
-        &mut self,
-        id: &ArtifactId<()>,
-        artifact: SharedArtifact,
-        source: Option<&str>,
-    ) -> bool {
-        if self.refuse_store {
-            if let Some((store_reached, holder_acquired)) = self.on_store_refuse.take() {
-                store_reached.wait();
-                holder_acquired.wait();
-            }
-            return false;
-        }
-        self.compiler.counters.stored.fetch_add(1, Ordering::SeqCst);
-        if let Some(number) = (0..64).find(|number| Numbered(*number).id() == id.kernel) {
-            self.store
-                .by_kernel
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(number, artifact.clone());
-        }
-        if let Some(source) = source {
-            self.store
-                .by_source
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(String::from(source), artifact);
-        }
-        true
+        Ok(*artifact)
     }
 }
 
-fn shared_loader(
-    scope: &str,
-    parallelism: usize,
-    counters: Arc<SharedCounters>,
-    store: Arc<SharedStore>,
-    compilations: Arc<CompilationTracker>,
-    limiter: Arc<CompilationLimiter>,
-    delay: Duration,
-) -> KernelLoader<SharedTarget> {
-    let mut loader = KernelLoader::new(SharedTarget {
-        compiler: SharedCompiler {
-            counters,
-            delay,
-            slow_kernel: None,
-            on_first_lower: Mutex::new(None),
-            on_kernel_finished: None,
-            failing: None,
-            failing_device_poison: None,
-            failing_finalize: false,
-            shared_source: false,
-            shareable: true,
-        },
-        scope: String::from(scope),
-        persists: true,
-        store,
-        on_first_lookup_miss: None,
-        on_store_refuse: None,
-        reject_load: None,
-        refuse_store: false,
-    });
-    loader.set_parallelism_count(parallelism);
-    loader.set_coordinators(compilations, limiter);
-    loader.spill_refusal = SpillRefusal {
-        everywhere: false,
-        in_races: false,
+fn default_compiler(counters: Arc<SharedCounters>, delay: Duration) -> SharedCompiler {
+    SharedCompiler {
+        counters,
+        delay,
+        slow_kernel: None,
+        on_first_lower: Mutex::new(None),
+        on_kernel_finished: None,
+        failing: Mutex::new(None),
+        failing_device_poison: None,
+        failing_oom_finalize: None,
+        failing_finalize: false,
+        panicking_ir: None,
+        panicking_artifact: None,
+        shared_source: false,
+        corrupt_stored_value: None,
+    }
+}
+
+fn memory_storer(tag: &str) -> (ArtifactStorer<u32>, Store<KernelCacheKey, u32>) {
+    let kernel_ns = Namespace::from(alloc::format!("conc-kernels-{tag}"));
+    let source_ns = Namespace::from(alloc::format!("conc-sources-{tag}"));
+    let make_k = || {
+        Store::new(
+            StoreOptions::new()
+                .shared_memory(kernel_ns.clone())
+                .cache(CacheOption::Lazy),
+        )
     };
-    loader.work = None;
-    loader
+    let make_s = || {
+        Store::new(
+            StoreOptions::new()
+                .shared_memory(source_ns.clone())
+                .cache(CacheOption::Lazy),
+        )
+    };
+    (
+        ArtifactStorer::with_stores(Some(make_k()), Some(make_s()), BuildStamp::current()),
+        make_k(),
+    )
+}
+
+fn open_shared_loader(
+    scope: &str,
+    service: CompilationService,
+    compiler: Arc<SharedCompiler>,
+    loader: SharedDeviceLoader,
+    storer: ArtifactStorer<u32>,
+) -> KernelLoader<SharedDeviceLoader> {
+    KernelLoader::open_for_test(
+        compiler,
+        Arc::new(DirectPreparation::new()),
+        loader,
+        Some(CompilationScope::new(scope)),
+        storer,
+        None,
+        SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        },
+        Arc::new(ServerLogger::default()),
+        service,
+    )
 }
 
 /// Four loaders sharing a target scope compile an identical batch once and store each kernel once.
@@ -306,22 +279,22 @@ fn shared_loader(
 #[serial_test::serial(records)]
 fn concurrent_loaders_same_scope_compile_each_kernel_once() {
     let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
+    let service = CompilationService::with_worker_count(4);
     let barrier = Arc::new(Barrier::new(4));
     let kernel_count = 16u32;
 
     let mut loaders: Vec<_> = (0..4)
         .map(|_| {
-            let mut loader = shared_loader(
+            let (storer, _) = memory_storer("same-scope-once");
+            let mut loader = open_shared_loader(
                 "hip/gfx1201-llvm",
-                4,
-                Arc::clone(&counters),
-                Arc::clone(&store),
-                Arc::clone(&tracker),
-                Arc::clone(&limiter),
-                Duration::from_millis(15),
+                service.clone(),
+                Arc::new(default_compiler(
+                    Arc::clone(&counters),
+                    Duration::from_millis(10),
+                )),
+                SharedDeviceLoader::default(),
+                storer,
             );
             for number in 0..kernel_count {
                 loader.enqueue(Box::new(Numbered(number)), ());
@@ -334,9 +307,8 @@ fn concurrent_loaders_same_scope_compile_each_kernel_once() {
         for loader in loaders.iter_mut() {
             let barrier = Arc::clone(&barrier);
             scope.spawn(move || {
-                let logger = ServerLogger::default();
                 barrier.wait();
-                loader.compile_queued(&logger);
+                loader.compile_queued();
             });
         }
     });
@@ -348,18 +320,15 @@ fn concurrent_loaders_same_scope_compile_each_kernel_once() {
     }
     assert_eq!(
         counters.lowered.load(Ordering::SeqCst),
-        kernel_count as usize,
-        "each unique kernel should lower exactly once across all four devices"
+        kernel_count as usize
     );
     assert_eq!(
         counters.finalized.load(Ordering::SeqCst),
-        kernel_count as usize,
-        "each unique kernel should finalize exactly once across all four devices"
+        kernel_count as usize
     );
     assert_eq!(
         counters.stored.load(Ordering::SeqCst),
-        kernel_count as usize,
-        "only the leader should store each compiled kernel"
+        kernel_count as usize
     );
 }
 
@@ -368,28 +337,31 @@ fn concurrent_loaders_same_scope_compile_each_kernel_once() {
 #[serial_test::serial(records)]
 fn concurrent_loaders_different_scopes_compile_independently() {
     let counters = SharedCounters::new();
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
+    let service = CompilationService::with_worker_count(2);
     let barrier = Arc::new(Barrier::new(2));
     let kernel_count = 8u32;
 
-    let mut first = shared_loader(
+    let (storer_a, _) = memory_storer("diff-scope-a");
+    let (storer_b, _) = memory_storer("diff-scope-b");
+    let mut first = open_shared_loader(
         "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::new(SharedStore::default()),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(10),
+        service.clone(),
+        Arc::new(default_compiler(
+            Arc::clone(&counters),
+            Duration::from_millis(10),
+        )),
+        SharedDeviceLoader::default(),
+        storer_a,
     );
-    let mut second = shared_loader(
+    let mut second = open_shared_loader(
         "hip/gfx1100-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::new(SharedStore::default()),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(10),
+        service,
+        Arc::new(default_compiler(
+            Arc::clone(&counters),
+            Duration::from_millis(10),
+        )),
+        SharedDeviceLoader::default(),
+        storer_b,
     );
     for number in 0..kernel_count {
         first.enqueue(Box::new(Numbered(number)), ());
@@ -400,48 +372,49 @@ fn concurrent_loaders_different_scopes_compile_independently() {
         for loader in [&mut first, &mut second] {
             let barrier = Arc::clone(&barrier);
             scope.spawn(move || {
-                let logger = ServerLogger::default();
                 barrier.wait();
-                loader.compile_queued(&logger);
+                loader.compile_queued();
             });
         }
     });
 
     assert_eq!(
         counters.lowered.load(Ordering::SeqCst),
-        (kernel_count * 2) as usize,
-        "distinct scopes must not share artifacts"
+        (kernel_count * 2) as usize
     );
 }
 
-/// Concurrent loaders sharing a `CompilationLimiter` never exceed the configured concurrency cap.
+/// Concurrent loaders sharing one `CompilationService` never exceed its worker concurrency cap.
 #[test]
 #[serial_test::serial(records)]
 fn concurrent_loaders_respect_shared_concurrency_limit() {
     let counters = SharedCounters::new();
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
+    let cap = 2usize;
+    let service = CompilationService::with_worker_count(cap);
     let barrier = Arc::new(Barrier::new(2));
     let kernel_count = 8u32;
-    let parallelism = 2usize;
 
-    let mut first = shared_loader(
+    let (storer_a, _) = memory_storer("cap-a");
+    let (storer_b, _) = memory_storer("cap-b");
+    let mut first = open_shared_loader(
         "hip/gfx1201-llvm",
-        parallelism,
-        Arc::clone(&counters),
-        Arc::new(SharedStore::default()),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(15),
+        service.clone(),
+        Arc::new(default_compiler(
+            Arc::clone(&counters),
+            Duration::from_millis(15),
+        )),
+        SharedDeviceLoader::default(),
+        storer_a,
     );
-    let mut second = shared_loader(
+    let mut second = open_shared_loader(
         "hip/gfx1100-llvm",
-        parallelism,
-        Arc::clone(&counters),
-        Arc::new(SharedStore::default()),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(15),
+        service,
+        Arc::new(default_compiler(
+            Arc::clone(&counters),
+            Duration::from_millis(15),
+        )),
+        SharedDeviceLoader::default(),
+        storer_b,
     );
     for number in 0..kernel_count {
         first.enqueue(Box::new(Numbered(number)), ());
@@ -452,49 +425,165 @@ fn concurrent_loaders_respect_shared_concurrency_limit() {
         for loader in [&mut first, &mut second] {
             let barrier = Arc::clone(&barrier);
             scope.spawn(move || {
-                let logger = ServerLogger::default();
                 barrier.wait();
-                loader.compile_queued(&logger);
+                loader.compile_queued();
             });
         }
     });
 
     assert!(
-        counters.peak_active.load(Ordering::SeqCst) <= parallelism,
-        "peak active compilations {} exceeded global cap {parallelism}",
+        counters.peak_active.load(Ordering::SeqCst) <= cap,
+        "peak active compilations {} exceeded cap {cap}",
         counters.peak_active.load(Ordering::SeqCst)
     );
 }
 
-/// Two loaders claiming overlapping subsets in opposite order never deadlock and compile
-/// each kernel once.
+/// Distinct backend `Artifact` types sharing one `CompilationService` never exceed `worker_count`.
+#[test]
+#[serial_test::serial(records)]
+fn heterogeneous_backends_share_single_concurrency_budget() {
+    #[derive(Debug)]
+    struct AltArtifact(u32);
+
+    struct AltCompiler {
+        counters: Arc<SharedCounters>,
+    }
+
+    impl ArtifactCompiler for AltCompiler {
+        type Variant = ();
+        type Lowered = u32;
+        type Artifact = AltArtifact;
+        type Stored = ();
+
+        fn compile_ir(
+            &self,
+            _kernel: &dyn CubeKernel,
+            id: &ArtifactId<()>,
+            _recording: &mut CompilationRecording,
+            _logger: &ServerLogger,
+        ) -> Result<u32, LaunchError> {
+            self.counters.enter_active();
+            self.counters.lowered.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(15));
+            self.counters.exit_active();
+            Ok((0..64)
+                .find(|number| Numbered(*number).id() == id.kernel)
+                .unwrap_or(0))
+        }
+
+        fn compile_artifact(
+            &self,
+            _id: &ArtifactId<()>,
+            lowered: u32,
+        ) -> Result<AltArtifact, LaunchError> {
+            Ok(AltArtifact(lowered))
+        }
+    }
+
+    struct AltLoader;
+
+    impl DeviceLoader for AltLoader {
+        type Compiler = AltCompiler;
+        type Preparer = DirectPreparation<(), AltArtifact>;
+        type Loaded = u32;
+
+        fn load(
+            &mut self,
+            _id: &ArtifactId<()>,
+            _prepared: (),
+            artifact: &AltArtifact,
+        ) -> Result<u32, CompilationError> {
+            Ok(artifact.0)
+        }
+    }
+
+    let counters = SharedCounters::new();
+    let cap = 2usize;
+    let service = CompilationService::with_worker_count(cap);
+    let barrier = Arc::new(Barrier::new(2));
+
+    let (storer_a, _) = memory_storer("hetero-a");
+    let mut loader_a = open_shared_loader(
+        "cuda/sm90",
+        service.clone(),
+        Arc::new(default_compiler(
+            Arc::clone(&counters),
+            Duration::from_millis(15),
+        )),
+        SharedDeviceLoader::default(),
+        storer_a,
+    );
+    let mut loader_b = KernelLoader::open_for_test(
+        Arc::new(AltCompiler {
+            counters: Arc::clone(&counters),
+        }),
+        Arc::new(DirectPreparation::new()),
+        AltLoader,
+        Some(CompilationScope::new("metal/m3")),
+        ArtifactStorer::open(&PersistenceSpec::Disabled),
+        None,
+        SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        },
+        Arc::new(ServerLogger::default()),
+        service,
+    );
+
+    for number in 0..6u32 {
+        loader_a.enqueue(Box::new(Numbered(number)), ());
+        loader_b.enqueue(Box::new(Numbered(number)), ());
+    }
+
+    std::thread::scope(|scope| {
+        let b1 = Arc::clone(&barrier);
+        let h1 = scope.spawn(move || {
+            b1.wait();
+            loader_a.compile_queued();
+        });
+        barrier.wait();
+        loader_b.compile_queued();
+        h1.join().expect("loader_a thread should not panic");
+    });
+
+    assert_eq!(counters.lowered.load(Ordering::SeqCst), 12);
+    assert!(
+        counters.peak_active.load(Ordering::SeqCst) <= cap,
+        "heterogeneous peak {} exceeded cap {cap}",
+        counters.peak_active.load(Ordering::SeqCst)
+    );
+}
+
+/// Two loaders claiming overlapping subsets in opposite order never deadlock and compile once.
 #[test]
 #[serial_test::serial(records)]
 fn concurrent_loaders_overlapping_opposite_order_do_not_deadlock() {
     let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
+    let service = CompilationService::with_worker_count(2);
     let barrier = Arc::new(Barrier::new(2));
     let kernel_count = 8u32;
 
-    let mut forward = shared_loader(
+    let (storer_a, _) = memory_storer("opposite-order");
+    let (storer_b, _) = memory_storer("opposite-order");
+    let mut forward = open_shared_loader(
         "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(10),
+        service.clone(),
+        Arc::new(default_compiler(
+            Arc::clone(&counters),
+            Duration::from_millis(10),
+        )),
+        SharedDeviceLoader::default(),
+        storer_a,
     );
-    let mut reverse = shared_loader(
+    let mut reverse = open_shared_loader(
         "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(10),
+        service,
+        Arc::new(default_compiler(
+            Arc::clone(&counters),
+            Duration::from_millis(10),
+        )),
+        SharedDeviceLoader::default(),
+        storer_b,
     );
     for number in 0..kernel_count {
         forward.enqueue(Box::new(Numbered(number)), ());
@@ -505,9 +594,8 @@ fn concurrent_loaders_overlapping_opposite_order_do_not_deadlock() {
         for loader in [&mut forward, &mut reverse] {
             let barrier = Arc::clone(&barrier);
             scope.spawn(move || {
-                let logger = ServerLogger::default();
                 barrier.wait();
-                loader.compile_queued(&logger);
+                loader.compile_queued();
             });
         }
     });
@@ -523,29 +611,26 @@ fn concurrent_loaders_overlapping_opposite_order_do_not_deadlock() {
     );
 }
 
-/// A compilation failure propagates to waiting peers without running the failing compiler again.
+/// A deterministic compilation failure propagates to waiting peers without recompiling.
 #[test]
 #[serial_test::serial(records)]
 fn concurrent_loaders_share_compilation_failure() {
     let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
+    let service = CompilationService::with_worker_count(2);
     let barrier = Arc::new(Barrier::new(2));
 
     let mut loaders: Vec<_> = (0..2)
         .map(|_| {
-            let mut loader = shared_loader(
+            let (storer, _) = memory_storer("share-failure");
+            let compiler = default_compiler(Arc::clone(&counters), Duration::from_millis(20));
+            *compiler.failing.lock().unwrap() = Some(3);
+            open_shared_loader(
                 "hip/gfx1201-llvm",
-                2,
-                Arc::clone(&counters),
-                Arc::clone(&store),
-                Arc::clone(&tracker),
-                Arc::clone(&limiter),
-                Duration::from_millis(20),
-            );
-            loader.target.compiler.failing = Some(3);
-            loader
+                service.clone(),
+                Arc::new(compiler),
+                SharedDeviceLoader::default(),
+                storer,
+            )
         })
         .collect();
 
@@ -555,9 +640,8 @@ fn concurrent_loaders_share_compilation_failure() {
             .map(|loader| {
                 let barrier = Arc::clone(&barrier);
                 scope.spawn(move || {
-                    let logger = ServerLogger::default();
                     barrier.wait();
-                    loader.load(&Numbered(3), &id(3), &logger)
+                    loader.load(&Numbered(3), &id(3))
                 })
             })
             .collect();
@@ -568,11 +652,7 @@ fn concurrent_loaders_share_compilation_failure() {
     });
 
     assert!(results.iter().all(Result::is_err));
-    assert_eq!(
-        counters.lowered.load(Ordering::SeqCst),
-        1,
-        "concurrent failure should compile only once"
-    );
+    assert_eq!(counters.lowered.load(Ordering::SeqCst), 1);
 }
 
 /// Once a failed compilation retires, a subsequent load retries compilation cleanly.
@@ -580,114 +660,57 @@ fn concurrent_loaders_share_compilation_failure() {
 #[serial_test::serial(records)]
 fn loader_retries_compilation_after_failed_compilation_retires() {
     let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let mut loader = shared_loader(
+    let service = CompilationService::with_worker_count(2);
+    let (storer, _) = memory_storer("retry-after-fail");
+    let compiler = Arc::new(default_compiler(Arc::clone(&counters), Duration::ZERO));
+    *compiler.failing.lock().unwrap() = Some(3);
+    let mut loader = open_shared_loader(
         "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
+        service,
+        Arc::clone(&compiler),
+        SharedDeviceLoader::default(),
+        storer,
     );
-    loader.target.compiler.failing = Some(3);
-    let logger = ServerLogger::default();
-    assert!(loader.load(&Numbered(3), &id(3), &logger).is_err());
-    assert_eq!(tracker.retired_count(), 1);
 
-    loader.target.compiler.failing = None;
-    assert_eq!(loader.load(&Numbered(3), &id(3), &logger).unwrap(), 3);
+    assert!(loader.load(&Numbered(3), &id(3)).is_err());
+
+    *compiler.failing.lock().unwrap() = None;
+    assert_eq!(loader.load(&Numbered(3), &id(3)).unwrap(), 3);
     assert_eq!(counters.lowered.load(Ordering::SeqCst), 2);
 }
 
-/// When a compiler reports an artifact as unshareable, followers fall back to local
-/// compilation instead of hanging.
-#[test]
-#[serial_test::serial(records)]
-fn concurrent_loaders_unshareable_artifact_falls_back_cleanly() {
-    let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let barrier = Arc::new(Barrier::new(2));
-
-    let mut loaders: Vec<_> = (0..2)
-        .map(|_| {
-            let mut loader = shared_loader(
-                "wgpu/wgsl",
-                2,
-                Arc::clone(&counters),
-                Arc::clone(&store),
-                Arc::clone(&tracker),
-                Arc::clone(&limiter),
-                Duration::from_millis(15),
-            );
-            loader.target.compiler.shareable = false;
-            loader.enqueue(Box::new(Numbered(0)), ());
-            loader.enqueue(Box::new(Numbered(1)), ());
-            loader
-        })
-        .collect();
-
-    std::thread::scope(|scope| {
-        for loader in loaders.iter_mut() {
-            let barrier = Arc::clone(&barrier);
-            scope.spawn(move || {
-                let logger = ServerLogger::default();
-                barrier.wait();
-                loader.compile_queued(&logger);
-            });
-        }
-    });
-
-    for loader in loaders.iter_mut() {
-        assert_eq!(loader.get(&id(0)), Some(&0));
-        assert_eq!(loader.get(&id(1)), Some(&1));
-    }
-    assert_eq!(counters.lowered.load(Ordering::SeqCst), 4);
-}
-
-/// Multiple kernels expanding to a shared source deduplicate both intra-batch and across
-/// concurrent loaders.
+/// Multiple kernels expanding to a shared source deduplicate both intra-batch and across devices.
 #[test]
 #[serial_test::serial(records)]
 fn concurrent_loaders_shared_source_deduplicates_across_devices() {
     let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
+    let service = CompilationService::with_worker_count(4);
     let leader_claimed = Arc::new(Barrier::new(2));
     let kernel_count = 4u32;
 
-    let mut leader = shared_loader(
-        "hip/gfx1201-cpp",
-        4,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(15),
-    );
-    leader.target.compiler.shared_source = true;
-    *leader
-        .target
-        .compiler
-        .on_first_lower
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&leader_claimed));
+    let (storer_a, _) = memory_storer("shared-src-cross-dev");
+    let (storer_b, _) = memory_storer("shared-src-cross-dev");
 
-    let mut follower = shared_loader(
+    let mut c_leader = default_compiler(Arc::clone(&counters), Duration::from_millis(15));
+    c_leader.shared_source = true;
+    *c_leader.on_first_lower.lock().unwrap() = Some(Arc::clone(&leader_claimed));
+    let mut leader = open_shared_loader(
         "hip/gfx1201-cpp",
-        4,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(15),
+        service.clone(),
+        Arc::new(c_leader),
+        SharedDeviceLoader::default(),
+        storer_a,
     );
-    follower.target.compiler.shared_source = true;
+
+    let mut c_follower = default_compiler(Arc::clone(&counters), Duration::from_millis(15));
+    c_follower.shared_source = true;
+    let mut follower = open_shared_loader(
+        "hip/gfx1201-cpp",
+        service,
+        Arc::new(c_follower),
+        SharedDeviceLoader::default(),
+        storer_b,
+    );
 
     for number in 0..kernel_count {
         leader.enqueue(Box::new(Numbered(number)), ());
@@ -696,14 +719,10 @@ fn concurrent_loaders_shared_source_deduplicates_across_devices() {
 
     std::thread::scope(|scope| {
         let leader_handle = scope.spawn(|| {
-            let logger = ServerLogger::default();
-            leader.compile_queued(&logger);
+            leader.compile_queued();
         });
-        // Wait until `leader` has claimed all four compilations and entered `lower`, then let
-        // `follower` join them concurrently while compilation is still in progress.
         leader_claimed.wait();
-        let logger = ServerLogger::default();
-        follower.compile_queued(&logger);
+        follower.compile_queued();
         leader_handle
             .join()
             .expect("leader thread should not panic");
@@ -718,546 +737,407 @@ fn concurrent_loaders_shared_source_deduplicates_across_devices() {
         counters.lowered.load(Ordering::SeqCst),
         kernel_count as usize
     );
-    assert_eq!(
-        counters.finalized.load(Ordering::SeqCst),
-        1,
-        "shared source should finalize exactly once across both devices"
-    );
-}
-
-/// A peer arriving after a fast kernel finished compiling on the leader, but before the
-/// leader's batch has reached the store phase, still reuses the published compilation slot.
-#[test]
-#[serial_test::serial(records)]
-fn concurrent_loaders_late_peer_reuses_finished_unretired_artifact() {
-    let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let kernel0_done = Arc::new(Barrier::new(2));
-
-    let mut leader = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
-    );
-    leader.target.compiler.slow_kernel = Some((1, Duration::from_millis(80)));
-    leader.target.compiler.on_kernel_finished = Some((0, Arc::clone(&kernel0_done)));
-    leader.enqueue(Box::new(Numbered(0)), ());
-    leader.enqueue(Box::new(Numbered(1)), ());
-
-    let mut late_peer = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
-    );
-
-    std::thread::scope(|scope| {
-        let leader_handle = scope.spawn(|| {
-            let logger = ServerLogger::default();
-            leader.compile_queued(&logger);
-        });
-        // Wait until kernel 0 has finished finalizing on the leader while kernel 1 is
-        // still compiling (so nothing has been written to the store yet).
-        kernel0_done.wait();
-        let logger = ServerLogger::default();
-        assert_eq!(late_peer.load(&Numbered(0), &id(0), &logger).unwrap(), 0);
-        leader_handle
-            .join()
-            .expect("leader thread should not panic");
-    });
-
-    assert_eq!(
-        counters.lowered.load(Ordering::SeqCst),
-        2,
-        "late peer must reuse kernel 0's published slot rather than recompiling it"
-    );
-    assert_eq!(counters.finalized.load(Ordering::SeqCst), 2);
-}
-
-/// If a peer stores and retires a kernel between this loader's initial store lookup and its
-/// tracking claim, `track_compilations` re-checks the store and avoids recompiling.
-#[test]
-#[serial_test::serial(records)]
-fn track_compilations_rechecks_store_after_peer_retirement() {
-    let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let peer_missed = Arc::new(Barrier::new(2));
-    let leader_retired = Arc::new(Barrier::new(2));
-
-    let mut peer = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
-    );
-    peer.target.on_first_lookup_miss =
-        Some((Arc::clone(&peer_missed), Arc::clone(&leader_retired)));
-
-    let mut leader = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
-    );
-
-    std::thread::scope(|scope| {
-        let peer_handle = scope.spawn(|| {
-            let logger = ServerLogger::default();
-            peer.load(&Numbered(0), &id(0), &logger)
-        });
-        // Wait until peer has missed its initial store lookup and paused before track_compilations.
-        peer_missed.wait();
-        // Leader now compiles, stores, and retires kernel 0 while peer waits, then unblocks peer.
-        let logger = ServerLogger::default();
-        assert_eq!(leader.load(&Numbered(0), &id(0), &logger).unwrap(), 0);
-        assert_eq!(tracker.retired_count(), 1);
-        leader_retired.wait();
-
-        assert_eq!(
-            peer_handle
-                .join()
-                .expect("peer thread should not panic")
-                .unwrap(),
-            0
-        );
-    });
-
-    assert_eq!(
-        counters.lowered.load(Ordering::SeqCst),
-        1,
-        "re-check after peer retirement should hit the store without recompiling"
-    );
-}
-
-/// A shared-source finalization failure propagates to a peer following one of the waiting jobs.
-#[test]
-#[serial_test::serial(records)]
-fn shared_source_failure_propagates_to_peer_following_waiting_job() {
-    let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let leader_claimed = Arc::new(Barrier::new(2));
-
-    let mut leader = shared_loader(
-        "hip/gfx1201-cpp",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(15),
-    );
-    leader.target.compiler.shared_source = true;
-    leader.target.compiler.failing_finalize = true;
-    *leader
-        .target
-        .compiler
-        .on_first_lower
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&leader_claimed));
-    leader.enqueue(Box::new(Numbered(0)), ());
-    leader.enqueue(Box::new(Numbered(1)), ());
-
-    let mut peer = shared_loader(
-        "hip/gfx1201-cpp",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(15),
-    );
-    peer.target.compiler.shared_source = true;
-    peer.target.compiler.failing_finalize = true;
-
-    let peer_result = std::thread::scope(|scope| {
-        let leader_handle = scope.spawn(|| {
-            let logger = ServerLogger::default();
-            leader.compile_queued(&logger);
-        });
-        leader_claimed.wait();
-        let logger = ServerLogger::default();
-        let res = peer.load(&Numbered(1), &id(1), &logger);
-        leader_handle
-            .join()
-            .expect("leader thread should not panic");
-        res
-    });
-
-    assert!(peer_result.is_err());
     assert_eq!(counters.finalized.load(Ordering::SeqCst), 1);
 }
 
-/// Publishing a compiled kernel calls `share_artifact` once per compiling job, never
-/// double-cloning.
+/// Fast kernel invokes `DeviceLoader::load` before a slower kernel in the same batch finishes
+/// compiling.
 #[test]
 #[serial_test::serial(records)]
-fn compile_missing_calls_share_artifact_once_per_published_kernel() {
+fn pipelined_load_runs_while_slow_kernel_still_compiles() {
     let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let mut loader = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
+    let service = CompilationService::with_worker_count(2);
+    let fast_loaded = Arc::new(AtomicBool::new(false));
+    let slow_started = Arc::new(Barrier::new(2));
+    let slow_release = Arc::new(Barrier::new(2));
+
+    struct PipelineCompiler {
+        slow_started: Arc<Barrier>,
+        slow_release: Arc<Barrier>,
+    }
+
+    impl ArtifactCompiler for PipelineCompiler {
+        type Variant = ();
+        type Lowered = u32;
+        type Artifact = u32;
+        type Stored = ();
+
+        fn compile_ir(
+            &self,
+            _kernel: &dyn CubeKernel,
+            id: &ArtifactId<()>,
+            _recording: &mut CompilationRecording,
+            _logger: &ServerLogger,
+        ) -> Result<u32, LaunchError> {
+            let number = (0..16)
+                .find(|number| Numbered(*number).id() == id.kernel)
+                .unwrap();
+            if number == 1 {
+                self.slow_started.wait();
+                self.slow_release.wait();
+            }
+            Ok(number)
+        }
+
+        fn compile_artifact(&self, _id: &ArtifactId<()>, lowered: u32) -> Result<u32, LaunchError> {
+            Ok(lowered)
+        }
+    }
+
+    struct PipelineLoader {
+        fast_loaded: Arc<AtomicBool>,
+        slow_started: Arc<Barrier>,
+        slow_release: Arc<Barrier>,
+    }
+
+    impl DeviceLoader for PipelineLoader {
+        type Compiler = PipelineCompiler;
+        type Preparer = DirectPreparation<(), u32>;
+        type Loaded = u32;
+
+        fn load(
+            &mut self,
+            _id: &ArtifactId<()>,
+            _prepared: (),
+            artifact: &u32,
+        ) -> Result<u32, CompilationError> {
+            if *artifact == 0 {
+                self.fast_loaded.store(true, Ordering::SeqCst);
+                self.slow_started.wait();
+                self.slow_release.wait();
+            }
+            Ok(*artifact)
+        }
+    }
+
+    let _ = counters;
+    let mut loader = KernelLoader::open_for_test(
+        Arc::new(PipelineCompiler {
+            slow_started: Arc::clone(&slow_started),
+            slow_release: Arc::clone(&slow_release),
+        }),
+        Arc::new(DirectPreparation::new()),
+        PipelineLoader {
+            fast_loaded: Arc::clone(&fast_loaded),
+            slow_started,
+            slow_release,
+        },
+        None,
+        ArtifactStorer::open(&PersistenceSpec::Disabled),
+        None,
+        SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        },
+        Arc::new(ServerLogger::default()),
+        service,
     );
     loader.enqueue(Box::new(Numbered(0)), ());
     loader.enqueue(Box::new(Numbered(1)), ());
+    loader.compile_queued();
 
-    let logger = ServerLogger::default();
-    loader.compile_queued(&logger);
-
-    assert_eq!(
-        counters.shared.load(Ordering::SeqCst),
-        2,
-        "each compiled leader should call share_artifact exactly once"
-    );
+    assert!(fast_loaded.load(Ordering::SeqCst));
+    assert_eq!(loader.get(&id(0)), Some(&0));
+    assert_eq!(loader.get(&id(1)), Some(&1));
 }
 
-/// If a leader publishes an artifact and then fails to load it (retiring without storing), a
-/// follower that loads the shared artifact persists it to the store itself.
+/// `DevicePreparer::prepare` runs concurrently across workers on both fresh compiles and
+/// persistent store hits, bounded by `worker_count`.
 #[test]
 #[serial_test::serial(records)]
-fn follower_stores_artifact_when_leader_retires_without_storing() {
-    let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let kernel0_done = Arc::new(Barrier::new(2));
+fn parallel_device_preparer_runs_on_worker_pool_even_on_store_hit() {
+    struct CountingPreparer {
+        counters: Arc<SharedCounters>,
+        fail_on: Option<u32>,
+        panic_on: Option<u32>,
+    }
 
-    let mut leader = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
-    );
-    leader.target.reject_load = Some(0);
-    leader.target.compiler.slow_kernel = Some((1, Duration::from_millis(30)));
-    leader.target.compiler.on_kernel_finished = Some((0, Arc::clone(&kernel0_done)));
-    leader.enqueue(Box::new(Numbered(0)), ());
-    leader.enqueue(Box::new(Numbered(1)), ());
+    impl DevicePreparer for CountingPreparer {
+        type Variant = ();
+        type Artifact = u32;
+        type Prepared = u32;
 
-    let mut follower = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
-    );
-
-    std::thread::scope(|scope| {
-        let leader_handle = scope.spawn(|| {
-            let logger = ServerLogger::default();
-            leader.compile_queued(&logger);
-        });
-        kernel0_done.wait();
-        // Join kernel 0 while the compiling loader is still compiling kernel 1, then wait until it
-        // finishes (failing load of 0 and retiring without storing).
-        let key = CompilationKey {
-            scope: String::from("hip/gfx1201-llvm"),
-            environment_generation: Some(cubecl_environment::environment::generation()),
-            artifact_type: TypeId::of::<SharedArtifact>(),
-            cache_key: KernelCacheKey::from_artifact_id(&id(0), BuildStamp::current()),
-        };
-        let CompilationClaim::Wait(pending) = tracker.track(key) else {
-            panic!("kernel 0 should still be registered while leader compiles kernel 1");
-        };
-        leader_handle
-            .join()
-            .expect("leader thread should not panic");
-        assert!(!pending.is_stored());
-        assert_eq!(counters.stored.load(Ordering::SeqCst), 1); // only kernel 1 stored by leader
-
-        // Simulate a peer job receiving that artifact after the compiling loader retired without
-        // storing.
-        let mut job = Job::new(Request {
-            id: id(0),
-            kernel: &Numbered(0),
-            registration: None,
-            purpose: LaunchPurpose::Work,
-        });
-        job.step = Step::AwaitingPeer(PeerCompilation {
-            pending,
-            generation: Some(cubecl_environment::environment::generation()),
-        });
-        job.await_peer();
-        let outcome = job.load(&mut follower.target, follower.spill_refusal, &limiter, 2);
-        assert!(outcome.result.is_ok());
-        assert!(outcome.stored);
-    });
-
-    assert!(
-        store
-            .by_kernel
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&0),
-        "follower should persist the shared artifact when the leader retired without storing"
-    );
-}
-
-/// Fallback `finalize` for a `Step::Waiting` job inside `Job::load` runs under `CompilationLimiter`.
-#[test]
-#[serial_test::serial(records)]
-fn fallback_finalize_in_load_respects_concurrency_limiter() {
-    let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let store_reached = Arc::new(Barrier::new(2));
-    let holder_acquired = Arc::new(Barrier::new(2));
-
-    let mut loader = shared_loader(
-        "hip/gfx1201-cpp",
-        1,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(20),
-    );
-    loader.target.compiler.shared_source = true;
-    // Refuse store writes so kernel 1 misses `stored_for_source` and falls back to `finalize`
-    // inside `Job::load` while `holder` holds the single `CompilationLimiter` permit.
-    loader.target.refuse_store = true;
-    loader.target.on_store_refuse =
-        Some((Arc::clone(&store_reached), Arc::clone(&holder_acquired)));
-    loader.enqueue(Box::new(Numbered(0)), ());
-    loader.enqueue(Box::new(Numbered(1)), ());
-
-    std::thread::scope(|scope| {
-        let holder = {
-            let limiter = Arc::clone(&limiter);
-            let counters = Arc::clone(&counters);
-            let store_reached = Arc::clone(&store_reached);
-            let holder_acquired = Arc::clone(&holder_acquired);
-            scope.spawn(move || {
-                store_reached.wait();
-                limiter.limit(1, || {
-                    counters.enter_active();
-                    holder_acquired.wait();
-                    std::thread::sleep(Duration::from_millis(30));
-                    counters.exit_active();
+        fn prepare(&self, _id: &ArtifactId<()>, artifact: &u32) -> Result<u32, CompilationError> {
+            self.counters.enter_active();
+            self.counters.prepared.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(20));
+            self.counters.exit_active();
+            if self.panic_on == Some(*artifact) {
+                panic!("prepare panic on {artifact}");
+            }
+            if self.fail_on == Some(*artifact) {
+                return Err(CompilationError::Generic {
+                    reason: alloc::format!("prepare failed on {artifact}"),
+                    backtrace: BackTrace::capture(),
                 });
-            })
-        };
-        let logger = ServerLogger::default();
-        loader.compile_queued(&logger);
-        holder.join().expect("holder should not panic");
-        assert_eq!(loader.get(&id(0)), Some(&0));
-        assert_eq!(loader.get(&id(1)), Some(&1));
-    });
+            }
+            Ok(*artifact + 100)
+        }
+    }
+
+    struct PreparedLoader;
+
+    impl DeviceLoader for PreparedLoader {
+        type Compiler = SharedCompiler;
+        type Preparer = CountingPreparer;
+        type Loaded = u32;
+
+        fn load(
+            &mut self,
+            _id: &ArtifactId<()>,
+            prepared: u32,
+            _artifact: &u32,
+        ) -> Result<u32, CompilationError> {
+            Ok(prepared)
+        }
+    }
+
+    let counters = SharedCounters::new();
+    let cap = 2usize;
+    let service = CompilationService::with_worker_count(cap);
+    let (storer1, _) = memory_storer("prep-store-hit");
+    let mut first = KernelLoader::open_for_test(
+        Arc::new(default_compiler(Arc::clone(&counters), Duration::ZERO)),
+        Arc::new(CountingPreparer {
+            counters: Arc::clone(&counters),
+            fail_on: None,
+            panic_on: None,
+        }),
+        PreparedLoader,
+        Some(CompilationScope::new("metal/prep-test")),
+        storer1,
+        None,
+        SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        },
+        Arc::new(ServerLogger::default()),
+        service.clone(),
+    );
+    for number in 0..4u32 {
+        first.enqueue(Box::new(Numbered(number)), ());
+    }
+    first.compile_queued();
+    assert_eq!(counters.lowered.load(Ordering::SeqCst), 4);
+    assert_eq!(counters.prepared.load(Ordering::SeqCst), 4);
+
+    // Second loader in a fresh service hitting the same backing store runs `prepare` in parallel
+    // without lowering again.
+    let (storer2, _) = memory_storer("prep-store-hit");
+    let mut second = KernelLoader::open_for_test(
+        Arc::new(default_compiler(Arc::clone(&counters), Duration::ZERO)),
+        Arc::new(CountingPreparer {
+            counters: Arc::clone(&counters),
+            fail_on: None,
+            panic_on: None,
+        }),
+        PreparedLoader,
+        Some(CompilationScope::new("metal/prep-test-2")),
+        storer2,
+        None,
+        SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        },
+        Arc::new(ServerLogger::default()),
+        CompilationService::with_worker_count(cap),
+    );
+    for number in 0..4u32 {
+        second.enqueue(Box::new(Numbered(number)), ());
+    }
+    second.compile_queued();
 
     assert_eq!(
-        counters.finalized.load(Ordering::SeqCst),
-        2,
-        "kernel 1 should have run fallback finalize inside Job::load"
+        counters.lowered.load(Ordering::SeqCst),
+        4,
+        "second loader should hit persistent store without recompiling"
     );
     assert_eq!(
-        counters.peak_active.load(Ordering::SeqCst),
+        counters.prepared.load(Ordering::SeqCst),
+        8,
+        "second loader should still prepare pipelines on worker pool"
+    );
+    assert!(counters.peak_active.load(Ordering::SeqCst) <= cap);
+    for number in 0..4u32 {
+        assert_eq!(second.get(&id(number)), Some(&(number + 100)));
+    }
+}
+
+/// `DevicePreparer::prepare` failure on device 0 leaves shared `Arc<Artifact>` intact so device 1
+/// succeeds and persists.
+#[test]
+#[serial_test::serial(records)]
+fn device_preparer_failure_isolates_broken_device_from_healthy_peer() {
+    struct FlakyPreparer {
+        broken: bool,
+    }
+
+    impl DevicePreparer for FlakyPreparer {
+        type Variant = ();
+        type Artifact = u32;
+        type Prepared = u32;
+
+        fn prepare(&self, _id: &ArtifactId<()>, artifact: &u32) -> Result<u32, CompilationError> {
+            if self.broken {
+                return Err(CompilationError::Generic {
+                    reason: String::from("lost device in prepare"),
+                    backtrace: BackTrace::capture(),
+                });
+            }
+            Ok(*artifact)
+        }
+    }
+
+    struct PreparedLoader;
+
+    impl DeviceLoader for PreparedLoader {
+        type Compiler = SharedCompiler;
+        type Preparer = FlakyPreparer;
+        type Loaded = u32;
+
+        fn load(
+            &mut self,
+            _id: &ArtifactId<()>,
+            prepared: u32,
+            _artifact: &u32,
+        ) -> Result<u32, CompilationError> {
+            Ok(prepared)
+        }
+    }
+
+    let counters = SharedCounters::new();
+    let service = CompilationService::with_worker_count(2);
+    let leader_claimed = Arc::new(Barrier::new(2));
+    let (storer, mut inspect_store) = memory_storer("prep-isolation");
+    let (storer2, _) = memory_storer("prep-isolation");
+
+    let c_broken = default_compiler(Arc::clone(&counters), Duration::from_millis(25));
+    *c_broken.on_first_lower.lock().unwrap() = Some(Arc::clone(&leader_claimed));
+    let mut broken = KernelLoader::open_for_test(
+        Arc::new(c_broken),
+        Arc::new(FlakyPreparer { broken: true }),
+        PreparedLoader,
+        Some(CompilationScope::new("wgpu/prep-iso")),
+        storer,
+        None,
+        SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        },
+        Arc::new(ServerLogger::default()),
+        service.clone(),
+    );
+
+    let mut healthy = KernelLoader::open_for_test(
+        Arc::new(default_compiler(Arc::clone(&counters), Duration::ZERO)),
+        Arc::new(FlakyPreparer { broken: false }),
+        PreparedLoader,
+        Some(CompilationScope::new("wgpu/prep-iso")),
+        storer2,
+        None,
+        SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        },
+        Arc::new(ServerLogger::default()),
+        service,
+    );
+
+    let (broken_res, healthy_res) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| broken.load(&Numbered(0), &id(0)));
+        leader_claimed.wait();
+        let ok = healthy.load(&Numbered(0), &id(0));
+        (h.join().expect("broken thread should not panic"), ok)
+    });
+
+    assert!(broken_res.is_err());
+    assert_eq!(healthy_res.unwrap(), 0);
+    assert_eq!(
+        counters.lowered.load(Ordering::SeqCst),
         1,
-        "fallback finalize in load must respect CompilationLimiter cap"
+        "healthy peer reused the shared artifact without recompiling"
     );
+    let key = KernelCacheKey::new(&Numbered(0).id(), BuildStamp::current());
+    assert_eq!(inspect_store.get_mut(&key).copied(), Some(0));
 }
 
-/// A peer whose active environment generation changed since it joined the compilation persists
-/// the shared artifact into the current environment's store rather than skipping `store`.
+/// `DevicePoisoned` or `OutOfMemory` in `compile_artifact` fails only the leader device and
+/// promotes a waiting owned peer's fallback compiler to succeed.
 #[test]
 #[serial_test::serial(records)]
-fn follower_stores_artifact_when_environment_generation_changed() {
+fn device_local_compile_failure_promotes_healthy_peer() {
     let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let stale_generation = cubecl_environment::environment::generation().wrapping_sub(1);
+    let service = CompilationService::with_worker_count(2);
+    let leader_claimed = Arc::new(Barrier::new(2));
+    let (storer_a, _) = memory_storer("promote-oom");
+    let (storer_b, _) = memory_storer("promote-oom");
 
-    let key = CompilationKey {
-        scope: String::from("hip/gfx1201-llvm"),
-        environment_generation: Some(stale_generation),
-        artifact_type: TypeId::of::<SharedArtifact>(),
-        cache_key: KernelCacheKey::from_artifact_id(&id(0), BuildStamp::current()),
-    };
-    let CompilationClaim::Compile(mut active) = tracker.track(key.clone()) else {
-        panic!("first claim should compile");
-    };
-    let CompilationClaim::Wait(pending) = tracker.track(key) else {
-        panic!("second claim should wait");
-    };
-    active.publish_artifact(SharedArtifact {
-        number: 0,
-        shareable: true,
-        share_calls: Arc::clone(&counters.shared),
-    });
-    active.mark_stored();
-    drop(active);
+    let mut c_leader = default_compiler(Arc::clone(&counters), Duration::from_millis(25));
+    c_leader.failing_oom_finalize = Some(0);
+    *c_leader.on_first_lower.lock().unwrap() = Some(Arc::clone(&leader_claimed));
 
-    let mut follower = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
+    let mut leader = open_shared_loader(
+        "cuda/ptx_sm90-oom",
+        service.clone(),
+        Arc::new(c_leader),
+        SharedDeviceLoader::default(),
+        storer_a,
     );
-    let mut job = Job::new(Request {
-        id: id(0),
-        kernel: &Numbered(0),
-        registration: None,
-        purpose: LaunchPurpose::Work,
-    });
-    job.step = Step::AwaitingPeer(PeerCompilation {
-        pending,
-        generation: Some(stale_generation),
-    });
-    job.await_peer();
-    let outcome = job.load(&mut follower.target, follower.spill_refusal, &limiter, 2);
-
-    assert!(outcome.result.is_ok());
-    assert!(
-        outcome.stored,
-        "follower should persist into the new environment when generation changed"
+    let mut peer = open_shared_loader(
+        "cuda/ptx_sm90-oom",
+        service,
+        Arc::new(default_compiler(Arc::clone(&counters), Duration::ZERO)),
+        SharedDeviceLoader::default(),
+        storer_b,
     );
-}
 
-/// A follower that finishes loading kernel 0 before the leader fails to load kernel 0 and retires
-/// still persists kernel 0 into the store.
-#[test]
-#[serial_test::serial(records)]
-fn follower_stores_artifact_before_leader_fails_load_and_retires() {
-    let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let kernel0_done = Arc::new(Barrier::new(2));
-
-    let mut leader = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
-    );
-    leader.target.reject_load = Some(0);
-    leader.target.compiler.slow_kernel = Some((1, Duration::from_millis(60)));
-    leader.target.compiler.on_kernel_finished = Some((0, Arc::clone(&kernel0_done)));
     leader.enqueue(Box::new(Numbered(0)), ());
-    leader.enqueue(Box::new(Numbered(1)), ());
+    peer.enqueue(Box::new(Numbered(0)), ());
 
-    let mut follower = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
-    );
-
-    let follower_result = std::thread::scope(|scope| {
-        let leader_handle = scope.spawn(|| {
-            let logger = ServerLogger::default();
-            leader.compile_queued(&logger);
-        });
-        kernel0_done.wait();
-        let logger = ServerLogger::default();
-        let loaded = follower.load(&Numbered(0), &id(0), &logger);
-        leader_handle
-            .join()
-            .expect("leader thread should not panic");
-        loaded
+    std::thread::scope(|scope| {
+        let h = scope.spawn(|| leader.compile_queued());
+        leader_claimed.wait();
+        peer.compile_queued();
+        h.join().expect("leader should not panic");
     });
 
-    assert_eq!(follower_result.unwrap(), 0);
-    assert!(
-        store
-            .by_kernel
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&0),
-        "follower should persist kernel 0 even when it finishes before the leader fails load"
-    );
-    assert_eq!(counters.stored.load(Ordering::SeqCst), 2);
-    assert_eq!(counters.lowered.load(Ordering::SeqCst), 2);
+    assert!(leader.load(&Numbered(0), &id(0)).is_err());
+    assert_eq!(peer.get(&id(0)), Some(&0));
 }
 
-/// When a compiling loader fails with a device-poisoned error, its active compilation is
-/// abandoned rather than propagating the device-local error so a healthy peer compiles locally and
-/// succeeds.
+/// Poisoned borrowed leader fails only itself while healthy borrowed follower retries locally.
 #[test]
 #[serial_test::serial(records)]
 fn device_poisoned_compiler_abandons_sharing_so_healthy_peer_succeeds() {
     let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
+    let service = CompilationService::with_worker_count(2);
     let leader_claimed = Arc::new(Barrier::new(2));
+    let (storer_a, _) = memory_storer("poison-borrowed");
+    let (storer_b, _) = memory_storer("poison-borrowed");
 
-    let mut leader = shared_loader(
+    let mut c_leader = default_compiler(Arc::clone(&counters), Duration::from_millis(25));
+    c_leader.failing_device_poison = Some(0);
+    *c_leader.on_first_lower.lock().unwrap() = Some(Arc::clone(&leader_claimed));
+
+    let mut leader = open_shared_loader(
         "cuda/ptx_sm90-llvm-tc-ibv",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::from_millis(30),
+        service.clone(),
+        Arc::new(c_leader),
+        SharedDeviceLoader::default(),
+        storer_a,
     );
-    leader.target.compiler.failing_device_poison = Some(0);
-    *leader
-        .target
-        .compiler
-        .on_first_lower
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&leader_claimed));
-
-    let mut follower = shared_loader(
+    let mut follower = open_shared_loader(
         "cuda/ptx_sm90-llvm-tc-ibv",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
+        service,
+        Arc::new(default_compiler(Arc::clone(&counters), Duration::ZERO)),
+        SharedDeviceLoader::default(),
+        storer_b,
     );
 
     let (leader_result, follower_result) = std::thread::scope(|scope| {
-        let leader_handle = scope.spawn(|| {
-            let logger = ServerLogger::default();
-            leader.load(&Numbered(0), &id(0), &logger)
-        });
+        let leader_handle = scope.spawn(|| leader.load(&Numbered(0), &id(0)));
         leader_claimed.wait();
-        let logger = ServerLogger::default();
-        let follower_result = follower.load(&Numbered(0), &id(0), &logger);
+        let follower_result = follower.load(&Numbered(0), &id(0));
         let leader_result = leader_handle
             .join()
             .expect("leader thread should not panic");
@@ -1273,31 +1153,308 @@ fn device_poisoned_compiler_abandons_sharing_so_healthy_peer_succeeds() {
     assert_eq!(counters.lowered.load(Ordering::SeqCst), 2);
 }
 
-/// Targets without persistent storage still deduplicate concurrent active compilations without
-/// rechecking or writing the store.
+/// At `worker_count == 1`, multiple queued kernels plus a borrowed `load` lowering to identical
+/// `reusable_source` finalize once with zero worker deadlock, both with and without persistence.
+#[test]
+#[serial_test::serial(records)]
+fn shared_cpp_source_non_blocking_continuation_at_parallelism_one() {
+    for persists in [false, true] {
+        let counters = SharedCounters::new();
+        let service = CompilationService::with_worker_count(1);
+        let mut compiler = default_compiler(Arc::clone(&counters), Duration::from_millis(5));
+        compiler.shared_source = true;
+
+        let storer = if persists {
+            memory_storer("cpp-p1-persisted").0
+        } else {
+            ArtifactStorer::open(&PersistenceSpec::Disabled)
+        };
+        let mut loader = open_shared_loader(
+            if persists {
+                "cuda/cpp-p1-persisted"
+            } else {
+                "cuda/cpp-p1-disabled"
+            },
+            service,
+            Arc::new(compiler),
+            SharedDeviceLoader::default(),
+            storer,
+        );
+
+        for number in 0..3u32 {
+            loader.enqueue(Box::new(Numbered(number)), ());
+        }
+        assert!(loader.load(&Numbered(3), &id(3)).is_ok());
+
+        for number in 0..4u32 {
+            assert!(loader.get(&id(number)).is_some());
+        }
+        assert_eq!(
+            counters.finalized.load(Ordering::SeqCst),
+            1,
+            "persists={persists}: shared source should finalize once at parallelism 1"
+        );
+    }
+}
+
+/// `decode_stored` returning `None` purges the corrupted entry and falls back to fresh compile.
+#[test]
+#[serial_test::serial(records)]
+fn corrupted_stored_artifact_is_purged_and_recompiled() {
+    let counters = SharedCounters::new();
+    let service = CompilationService::with_worker_count(2);
+    let (storer, mut inspect_store) = memory_storer("corrupted-entry");
+    let key = KernelCacheKey::new(&Numbered(5).id(), BuildStamp::current());
+    inspect_store.insert(key, 999).unwrap();
+
+    let mut compiler = default_compiler(Arc::clone(&counters), Duration::ZERO);
+    compiler.corrupt_stored_value = Some(999);
+    let mut loader = open_shared_loader(
+        "cpu/corrupt-test",
+        service,
+        Arc::new(compiler),
+        SharedDeviceLoader::default(),
+        storer,
+    );
+
+    assert_eq!(loader.load(&Numbered(5), &id(5)).unwrap(), 5);
+    assert_eq!(counters.lowered.load(Ordering::SeqCst), 1);
+    assert_eq!(inspect_store.get_mut(&key).copied(), Some(5));
+}
+
+/// Calling borrowed `KernelLoader::load(&dyn CubeKernel)` while queued owned kernels occupy the
+/// single worker finishes cleanly with zero deadlock.
+#[test]
+#[serial_test::serial(records)]
+fn borrowed_load_with_non_empty_queue_at_parallelism_one_no_deadlock() {
+    let counters = SharedCounters::new();
+    let service = CompilationService::with_worker_count(1);
+    let mut loader = open_shared_loader(
+        "hip/borrowed-p1",
+        service,
+        Arc::new(default_compiler(
+            Arc::clone(&counters),
+            Duration::from_millis(10),
+        )),
+        SharedDeviceLoader::default(),
+        ArtifactStorer::open(&PersistenceSpec::Disabled),
+    );
+    for number in 0..4u32 {
+        loader.enqueue(Box::new(Numbered(number)), ());
+    }
+    assert_eq!(loader.load(&Numbered(4), &id(4)).unwrap(), 4);
+    for number in 0..5u32 {
+        assert_eq!(loader.get(&id(number)), Some(&number));
+    }
+}
+
+/// Panic inside `compile_ir`, `compile_artifact`, or `prepare` converts to
+/// `CompilationError::Generic`, keeps the worker pool healthy, and loads all sibling kernels.
+#[test]
+#[serial_test::serial(records)]
+fn compiler_panic_contained_fails_only_panicking_kernel() {
+    let counters = SharedCounters::new();
+    let service = CompilationService::with_worker_count(2);
+    let mut compiler = default_compiler(Arc::clone(&counters), Duration::ZERO);
+    compiler.panicking_ir = Some(1);
+    compiler.panicking_artifact = Some(2);
+
+    let mut loader = open_shared_loader(
+        "hip/panic-contained",
+        service,
+        Arc::new(compiler),
+        SharedDeviceLoader::default(),
+        ArtifactStorer::open(&PersistenceSpec::Disabled),
+    );
+    for number in 0..4u32 {
+        loader.enqueue(Box::new(Numbered(number)), ());
+    }
+    loader.compile_queued();
+
+    assert_eq!(loader.get(&id(0)), Some(&0));
+    assert_eq!(loader.get(&id(3)), Some(&3));
+    let err1 = loader.load(&Numbered(1), &id(1)).unwrap_err();
+    let err2 = loader.load(&Numbered(2), &id(2)).unwrap_err();
+    assert!(alloc::format!("{err1}").contains("ir panic for 1"));
+    assert!(alloc::format!("{err2}").contains("artifact panic for 2"));
+    // Worker pool stays healthy for subsequent batches.
+    assert_eq!(loader.load(&Numbered(4), &id(4)).unwrap(), 4);
+}
+
+/// Leader `DeviceLoader::load` failure causes a healthy follower's `confirm_loaded` to persist
+/// exactly once, and an environment switch persists into the new environment as well.
+#[test]
+#[serial_test::serial(records)]
+fn follower_persists_when_leader_load_fails_or_env_switches() {
+    let counters = SharedCounters::new();
+    let service = CompilationService::with_worker_count(2);
+    let leader_entered = Arc::new(Barrier::new(2));
+    let (storer_a, mut inspect_store) = memory_storer("leader-load-fail");
+    let (storer_b, _) = memory_storer("leader-load-fail");
+
+    let c_leader = default_compiler(Arc::clone(&counters), Duration::from_millis(40));
+    *c_leader.on_first_lower.lock().unwrap() = Some(Arc::clone(&leader_entered));
+    let mut leader = open_shared_loader(
+        "hip/leader-fail-load",
+        service.clone(),
+        Arc::new(c_leader),
+        SharedDeviceLoader {
+            reject_load: Some(0),
+        },
+        storer_a,
+    );
+
+    let mut follower = open_shared_loader(
+        "hip/leader-fail-load",
+        service,
+        Arc::new(default_compiler(Arc::clone(&counters), Duration::ZERO)),
+        SharedDeviceLoader::default(),
+        storer_b,
+    );
+
+    let (leader_res, follower_res) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| leader.load(&Numbered(0), &id(0)));
+        leader_entered.wait();
+        let res = follower.load(&Numbered(0), &id(0));
+        (h.join().expect("leader should not panic"), res)
+    });
+
+    assert!(leader_res.is_err());
+    assert_eq!(follower_res.unwrap(), 0);
+    let key0 = KernelCacheKey::new(&Numbered(0).id(), BuildStamp::current());
+    assert_eq!(inspect_store.get_mut(&key0).copied(), Some(0));
+    assert_eq!(
+        counters.lowered.load(Ordering::SeqCst),
+        1,
+        "follower should share leader's artifact and persist after leader's load rejects it"
+    );
+}
+
+/// When the active environment generation switches between leader confirmation and follower
+/// confirmation, the follower persists the shared artifact into the new environment as well.
+#[test]
+#[cfg(compilation_cache)]
+#[serial_test::serial(records)]
+fn follower_persists_again_when_environment_generation_switches() {
+    use super::super::server::{ActiveKernelKey, ScopeTracker};
+
+    let root_a = tempfile::tempdir().unwrap();
+    let root_b = tempfile::tempdir().unwrap();
+    cubecl_environment::environment::set_root(root_a.path());
+
+    let by_kernel = Store::new(
+        StoreOptions::new()
+            .storage(Namespace::new("env-switch-kernels"))
+            .cache(CacheOption::Lazy),
+    );
+    let tracker = Arc::new(ScopeTracker::<u32, u32>::new(ArtifactStorer::with_stores(
+        Some(by_kernel),
+        None,
+        BuildStamp::current(),
+    )));
+    let cache_key = KernelCacheKey::new(&Numbered(7).id(), BuildStamp::current());
+    let slot_key = ActiveKernelKey {
+        environment_generation: Some(cubecl_environment::environment::generation()),
+        cache_key,
+    };
+
+    let (mut r_leader, mut r_follower) =
+        tracker.insert_ready_slot_for_test(slot_key, Arc::new(7), 2);
+    assert!(r_leader.confirm_loaded(|value| Some(*value)));
+    assert!(
+        !r_leader.confirm_loaded(|value| Some(*value)),
+        "re-confirming the same receipt should be a no-op"
+    );
+
+    // Switch environment root so generation advances; follower must persist into root_b.
+    cubecl_environment::environment::set_root(root_b.path());
+    assert!(
+        r_follower.confirm_loaded(|value| Some(*value)),
+        "follower should persist into the newly activated environment"
+    );
+
+    drop(r_leader);
+    drop(r_follower);
+    assert_eq!(tracker.active_slot_counts().kernel_count, 0);
+
+    let mut verify = Store::<KernelCacheKey, u32>::new(
+        StoreOptions::new()
+            .storage(Namespace::new("env-switch-kernels"))
+            .cache(CacheOption::Lazy),
+    );
+    assert_eq!(verify.get_mut(&cache_key).copied(), Some(7));
+}
+
+/// A shared-source finalization failure propagates to a peer following one of the waiting jobs.
+#[test]
+#[serial_test::serial(records)]
+fn shared_source_failure_propagates_to_peer_following_waiting_job() {
+    let counters = SharedCounters::new();
+    let service = CompilationService::with_worker_count(2);
+    let leader_claimed = Arc::new(Barrier::new(2));
+    let (storer_a, _) = memory_storer("src-fail-peer");
+    let (storer_b, _) = memory_storer("src-fail-peer");
+
+    let mut c_leader = default_compiler(Arc::clone(&counters), Duration::from_millis(15));
+    c_leader.shared_source = true;
+    c_leader.failing_finalize = true;
+    *c_leader.on_first_lower.lock().unwrap() = Some(Arc::clone(&leader_claimed));
+    let mut leader = open_shared_loader(
+        "hip/gfx1201-cpp-fail",
+        service.clone(),
+        Arc::new(c_leader),
+        SharedDeviceLoader::default(),
+        storer_a,
+    );
+    leader.enqueue(Box::new(Numbered(0)), ());
+    leader.enqueue(Box::new(Numbered(1)), ());
+
+    let mut c_peer = default_compiler(Arc::clone(&counters), Duration::from_millis(15));
+    c_peer.shared_source = true;
+    c_peer.failing_finalize = true;
+    let mut peer = open_shared_loader(
+        "hip/gfx1201-cpp-fail",
+        service,
+        Arc::new(c_peer),
+        SharedDeviceLoader::default(),
+        storer_b,
+    );
+
+    let peer_result = std::thread::scope(|scope| {
+        let leader_handle = scope.spawn(|| leader.compile_queued());
+        leader_claimed.wait();
+        let res = peer.load(&Numbered(1), &id(1));
+        leader_handle
+            .join()
+            .expect("leader thread should not panic");
+        res
+    });
+
+    assert!(peer_result.is_err());
+    assert_eq!(counters.finalized.load(Ordering::SeqCst), 1);
+}
+
+/// Targets without persistent storage still deduplicate concurrent active compilations.
 #[test]
 #[serial_test::serial(records)]
 fn track_compilations_deduplicates_without_persistence() {
     let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
+    let service = CompilationService::with_worker_count(2);
     let barrier = Arc::new(Barrier::new(2));
     let kernel_count = 4u32;
 
     let mut loaders: Vec<_> = (0..2)
         .map(|_| {
-            let mut loader = shared_loader(
-                "hip/gfx1201-llvm",
-                2,
-                Arc::clone(&counters),
-                Arc::clone(&store),
-                Arc::clone(&tracker),
-                Arc::clone(&limiter),
-                Duration::from_millis(15),
+            let mut loader = open_shared_loader(
+                "hip/no-persist-dedup",
+                service.clone(),
+                Arc::new(default_compiler(
+                    Arc::clone(&counters),
+                    Duration::from_millis(15),
+                )),
+                SharedDeviceLoader::default(),
+                ArtifactStorer::open(&PersistenceSpec::Disabled),
             );
-            loader.target.persists = false;
-            loader.target.refuse_store = true;
             for number in 0..kernel_count {
                 loader.enqueue(Box::new(Numbered(number)), ());
             }
@@ -1309,9 +1466,8 @@ fn track_compilations_deduplicates_without_persistence() {
         for loader in loaders.iter_mut() {
             let barrier = Arc::clone(&barrier);
             scope.spawn(move || {
-                let logger = ServerLogger::default();
                 barrier.wait();
-                loader.compile_queued(&logger);
+                loader.compile_queued();
             });
         }
     });
@@ -1328,59 +1484,368 @@ fn track_compilations_deduplicates_without_persistence() {
     assert_eq!(counters.stored.load(Ordering::SeqCst), 0);
 }
 
-/// When an unrelated kernel retires between lookup and tracking claim, `recheck_store` misses and
-/// the job compiles normally.
+/// A corrupted source-indexed stored artifact is purged from both stores and freshly finalized.
 #[test]
 #[serial_test::serial(records)]
-fn track_compilations_recheck_miss_compiles_normally_after_unrelated_retirement() {
+fn corrupted_source_stored_artifact_is_purged_and_recompiled() {
     let counters = SharedCounters::new();
-    let store = Arc::new(SharedStore::default());
-    let tracker = Arc::new(CompilationTracker::new());
-    let limiter = Arc::new(CompilationLimiter::new());
-    let peer_missed = Arc::new(Barrier::new(2));
-    let unrelated_retired = Arc::new(Barrier::new(2));
+    let service = CompilationService::with_worker_count(2);
+    let (mut storer, mut inspect_store) = memory_storer("corrupted-source-entry");
+    let stale_key = KernelCacheKey::new(&Numbered(9).id(), BuildStamp::current());
+    assert!(storer.store(stale_key, 999, Some("shared")));
 
-    let mut peer = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
-    );
-    peer.target.on_first_lookup_miss =
-        Some((Arc::clone(&peer_missed), Arc::clone(&unrelated_retired)));
-
-    let mut other = shared_loader(
-        "hip/gfx1201-llvm",
-        2,
-        Arc::clone(&counters),
-        Arc::clone(&store),
-        Arc::clone(&tracker),
-        Arc::clone(&limiter),
-        Duration::ZERO,
+    let mut compiler = default_compiler(Arc::clone(&counters), Duration::ZERO);
+    compiler.shared_source = true;
+    compiler.corrupt_stored_value = Some(999);
+    let mut loader = open_shared_loader(
+        "cuda/corrupt-source-test",
+        service,
+        Arc::new(compiler),
+        SharedDeviceLoader::default(),
+        storer,
     );
 
-    std::thread::scope(|scope| {
-        let peer_handle = scope.spawn(|| {
-            let logger = ServerLogger::default();
-            peer.load(&Numbered(0), &id(0), &logger)
-        });
-        peer_missed.wait();
-        let logger = ServerLogger::default();
-        assert_eq!(other.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
-        assert_eq!(tracker.retired_count(), 1);
-        unrelated_retired.wait();
+    assert_eq!(loader.load(&Numbered(5), &id(5)).unwrap(), 5);
+    assert_eq!(counters.finalized.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        inspect_store.get_mut(&stale_key).copied(),
+        None,
+        "corrupted prior kernel entry should be purged"
+    );
+    let fresh_key = KernelCacheKey::new(&Numbered(5).id(), BuildStamp::current());
+    assert_eq!(inspect_store.get_mut(&fresh_key).copied(), Some(5));
+}
 
-        assert_eq!(
-            peer_handle
-                .join()
-                .expect("peer thread should not panic")
-                .unwrap(),
-            0
-        );
+/// Dropping a `StoreHit` receipt with a reusable source while a fresh `Compiling` source slot
+/// for the same source has an attached resumer keeps the live slot intact so all kernels finish.
+#[test]
+#[serial_test::serial(records)]
+fn store_hit_receipt_drop_preserves_live_compiling_source_slot() {
+    use super::super::server::{
+        BatchReceiver, CompletedItem, ScopeTracker, SubmissionOptions, TaskDispatcher,
+    };
+
+    let counters = SharedCounters::new();
+    let (mut storer, _) = memory_storer("store-hit-vs-compiling");
+    // Seed a prior-build entry for `"shared"` so kernel 0 takes and purges it via `StoreHit`,
+    // leaving the store empty for kernel 1 to open a fresh `Compiling` source slot while kernel 0
+    // still holds its `StoreHit` receipt.
+    let prior_build = BuildStamp {
+        hash: BuildStamp::current().hash.wrapping_add(1),
+    };
+    let prior_key = KernelCacheKey::new(&Numbered(9).id(), prior_build);
+    assert!(storer.store(prior_key, 90, Some("shared")));
+    storer.set_built_by(BuildStamp::current());
+
+    let finalize_entered = Arc::new(Barrier::new(2));
+    let release_finalize = Arc::new(Barrier::new(2));
+
+    struct GatedSharedCompiler {
+        counters: Arc<SharedCounters>,
+        finalize_entered: Arc<Barrier>,
+        release_finalize: Arc<Barrier>,
+    }
+
+    impl ArtifactCompiler for GatedSharedCompiler {
+        type Variant = ();
+        type Lowered = (u32, String);
+        type Artifact = u32;
+        type Stored = u32;
+
+        fn compile_ir(
+            &self,
+            _kernel: &dyn CubeKernel,
+            id: &ArtifactId<()>,
+            _recording: &mut CompilationRecording,
+            _logger: &ServerLogger,
+        ) -> Result<(u32, String), LaunchError> {
+            self.counters.lowered.fetch_add(1, Ordering::SeqCst);
+            let number = (0..16)
+                .find(|number| Numbered(*number).id() == id.kernel)
+                .expect("kernel number should match Numbered");
+            Ok((number, String::from("shared")))
+        }
+
+        fn reusable_source(lowered: &(u32, String)) -> Option<&str> {
+            Some(lowered.1.as_str())
+        }
+
+        fn compile_artifact(
+            &self,
+            _id: &ArtifactId<()>,
+            lowered: (u32, String),
+        ) -> Result<u32, LaunchError> {
+            self.counters.finalized.fetch_add(1, Ordering::SeqCst);
+            self.finalize_entered.wait();
+            self.release_finalize.wait();
+            Ok(lowered.0)
+        }
+
+        fn decode_stored(&self, _id: &ArtifactId<()>, stored: u32) -> Option<u32> {
+            Some(stored)
+        }
+    }
+
+    let tracker = Arc::new(ScopeTracker::<u32, u32>::new(storer));
+    let dispatcher = Arc::new(TaskDispatcher::with_worker_count(3));
+    let compiler = Arc::new(GatedSharedCompiler {
+        counters: Arc::clone(&counters),
+        finalize_entered: Arc::clone(&finalize_entered),
+        release_finalize: Arc::clone(&release_finalize),
+    });
+    let preparer = Arc::new(DirectPreparation::<(), u32>::new());
+    let logger = Arc::new(ServerLogger::default());
+    let options = SubmissionOptions {
+        skip_prepare_on_spill: false,
+        capture_code: false,
+    };
+
+    // 1. Kernel 0 hits `StoreHit` on `"shared"`, purging the prior-build entry and returning a
+    //    `Ready` item whose `CompilationReceipt` carries `source: Some("shared")` with no
+    //    counted source-slot hold. Keep `receipt_0` alive until the fresh `Compiling` slot exists.
+    let item_0 = tracker.track_borrowed(
+        0,
+        id(0),
+        &Numbered(0),
+        Arc::clone(&compiler),
+        Arc::clone(&preparer),
+        Arc::clone(&logger),
+        &dispatcher,
+        options,
+    );
+    let receipt_0 = match item_0 {
+        CompletedItem::Ready {
+            artifact, receipt, ..
+        } => {
+            assert_eq!(*artifact, 90);
+            receipt
+        }
+        _ => panic!("kernel 0 should hit prior-build source store entry"),
+    };
+
+    // 2. Kernel 1 lowers `"shared"`, misses the now-empty store, opens a fresh `Compiling`
+    //    `SourceSlotKeeper`, and blocks inside `compile_artifact`.
+    let (tx_12, mut rx_12) = BatchReceiver::<u32, u32, ()>::channel_with_expected_count(2);
+    tracker.track_owned(
+        0,
+        id(1),
+        super::super::SharedKernel::from(Box::new(Numbered(1)) as Box<dyn CubeKernel>),
+        Arc::clone(&compiler),
+        Arc::clone(&preparer),
+        Arc::clone(&logger),
+        &dispatcher,
+        options,
+        tx_12.clone(),
+    );
+    finalize_entered.wait();
+
+    // 3. Kernel 2 lowers `"shared"` and attaches as a waiting `SourceResumer` on kernel 1's
+    //    `Compiling` source slot.
+    tracker.track_owned(
+        1,
+        id(2),
+        super::super::SharedKernel::from(Box::new(Numbered(2)) as Box<dyn CubeKernel>),
+        Arc::clone(&compiler),
+        Arc::clone(&preparer),
+        Arc::clone(&logger),
+        &dispatcher,
+        options,
+        tx_12,
+    );
+    while counters.lowered.load(Ordering::SeqCst) < 3 {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+
+    // 4. Drop kernel 0's uncounted `StoreHit` receipt while kernel 1's `Compiling` slot is active.
+    drop(receipt_0);
+    assert_eq!(
+        tracker.active_slot_counts().source_count,
+        1,
+        "dropping StoreHit receipt should not remove the live Compiling source slot"
+    );
+
+    // 5. Release kernel 1 so it finishes finalizing and wakes kernel 2's resumer.
+    release_finalize.wait();
+
+    let first = rx_12
+        .next_completed()
+        .expect("first kernel in batch should complete");
+    let second = rx_12
+        .next_completed()
+        .expect("resumer kernel in batch should complete");
+    assert!(matches!(first, CompletedItem::Ready { .. }));
+    assert!(matches!(second, CompletedItem::Ready { .. }));
+    assert_eq!(
+        counters.finalized.load(Ordering::SeqCst),
+        1,
+        "fresh compiling source slot should serve both kernel 1 and resumer kernel 2"
+    );
+}
+
+/// When a source leader hits a device-local failure (`DevicePoisoned`) while a cancelled
+/// `SourceResumer` for `K_B` has a live owned peer on `K_B`, the live peer is promoted cleanly
+/// and succeeds instead of hitting `RetryLocally`.
+#[test]
+#[serial_test::serial(records)]
+fn cancelled_source_resumer_promotes_live_owned_peer_on_device_local_source_failure() {
+    use super::super::server::{BatchReceiver, ScopeTracker, SubmissionOptions, TaskDispatcher};
+
+    let counters = SharedCounters::new();
+    let tracker = Arc::new(ScopeTracker::<u32, u32>::new(ArtifactStorer::open(
+        &PersistenceSpec::Disabled,
+    )));
+    let dispatcher = Arc::new(TaskDispatcher::with_worker_count(3));
+    let finalize_entered = Arc::new(Barrier::new(2));
+    let release_finalize = Arc::new(Barrier::new(2));
+
+    struct GatedSourceCompiler {
+        counters: Arc<SharedCounters>,
+        finalize_entered: Arc<Barrier>,
+        release_finalize: Arc<Barrier>,
+        fail_poison_on_finalize: bool,
+    }
+
+    impl ArtifactCompiler for GatedSourceCompiler {
+        type Variant = ();
+        type Lowered = (u32, String);
+        type Artifact = u32;
+        type Stored = u32;
+
+        fn compile_ir(
+            &self,
+            _kernel: &dyn CubeKernel,
+            id: &ArtifactId<()>,
+            _recording: &mut CompilationRecording,
+            _logger: &ServerLogger,
+        ) -> Result<(u32, String), LaunchError> {
+            self.counters.lowered.fetch_add(1, Ordering::SeqCst);
+            let number = (0..16)
+                .find(|number| Numbered(*number).id() == id.kernel)
+                .expect("kernel number should match Numbered");
+            Ok((number, String::from("shared")))
+        }
+
+        fn reusable_source(lowered: &(u32, String)) -> Option<&str> {
+            Some(lowered.1.as_str())
+        }
+
+        fn compile_artifact(
+            &self,
+            _id: &ArtifactId<()>,
+            lowered: (u32, String),
+        ) -> Result<u32, LaunchError> {
+            self.counters.finalized.fetch_add(1, Ordering::SeqCst);
+            if self.fail_poison_on_finalize && lowered.0 == 0 {
+                self.finalize_entered.wait();
+                self.release_finalize.wait();
+                return Err(LaunchError::CompilationError(
+                    CompilationError::DevicePoisoned(crate::driver::DevicePoison::new(
+                        "poisoned source leader",
+                    )),
+                ));
+            }
+            Ok(lowered.0)
+        }
+    }
+
+    let options = SubmissionOptions {
+        skip_prepare_on_spill: false,
+        capture_code: false,
+    };
+    let preparer = Arc::new(DirectPreparation::<(), u32>::new());
+    let logger = Arc::new(ServerLogger::default());
+
+    let leader_compiler = Arc::new(GatedSourceCompiler {
+        counters: Arc::clone(&counters),
+        finalize_entered: Arc::clone(&finalize_entered),
+        release_finalize: Arc::clone(&release_finalize),
+        fail_poison_on_finalize: true,
+    });
+    let peer_compiler = Arc::new(GatedSourceCompiler {
+        counters: Arc::clone(&counters),
+        finalize_entered: Arc::clone(&finalize_entered),
+        release_finalize: Arc::clone(&release_finalize),
+        fail_poison_on_finalize: false,
     });
 
-    assert_eq!(counters.lowered.load(Ordering::SeqCst), 2);
+    // 1. Submit K_A (kernel 0) as the source leader and wait until it enters `compile_artifact`.
+    let (tx_a, mut rx_a) = BatchReceiver::<u32, u32, ()>::channel_with_expected_count(1);
+    tracker.track_owned(
+        0,
+        id(0),
+        super::super::SharedKernel::from(Box::new(Numbered(0)) as Box<dyn CubeKernel>),
+        Arc::clone(&leader_compiler),
+        Arc::clone(&preparer),
+        Arc::clone(&logger),
+        &dispatcher,
+        options,
+        tx_a,
+    );
+    finalize_entered.wait();
+
+    // 2. Submit K_B (kernel 1) from batch 1; it lowers to `"shared"` and attaches as a
+    //    `SourceResumer` on `"shared"`.
+    let (tx_b1, rx_b1) = BatchReceiver::<u32, u32, ()>::channel_with_expected_count(1);
+    tracker.track_owned(
+        0,
+        id(1),
+        super::super::SharedKernel::from(Box::new(Numbered(1)) as Box<dyn CubeKernel>),
+        Arc::clone(&peer_compiler),
+        Arc::clone(&preparer),
+        Arc::clone(&logger),
+        &dispatcher,
+        options,
+        tx_b1,
+    );
+    // Wait until K_B has lowered and attached as a SourceResumer (2 lowers total).
+    while counters.lowered.load(Ordering::SeqCst) < 2 {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(20));
+
+    // 3. Submit a live owned peer for K_B (kernel 1) from batch 2, which attaches to K_B's
+    //    `KernelSlotKeeper` with an owned `FallbackCompiler`.
+    let (tx_b2, mut rx_b2) = BatchReceiver::<u32, u32, ()>::channel_with_expected_count(1);
+    tracker.track_owned(
+        0,
+        id(1),
+        super::super::SharedKernel::from(Box::new(Numbered(1)) as Box<dyn CubeKernel>),
+        Arc::clone(&peer_compiler),
+        Arc::clone(&preparer),
+        Arc::clone(&logger),
+        &dispatcher,
+        options,
+        tx_b2,
+    );
+
+    // 4. Cancel batch 1 so K_B's `SourceResumer` is cancelled while peer B2 remains live.
+    drop(rx_b1);
+
+    // 5. Release K_A so it returns `DevicePoisoned`.
+    release_finalize.wait();
+
+    // K_A receives its `DevicePoisoned` error.
+    let item_a = rx_a.next_completed().expect("K_A should complete");
+    assert!(matches!(
+        item_a,
+        super::super::server::CompletedItem::Failed { ref error, .. } if error.is_device_poisoned()
+    ));
+
+    // Peer B2 MUST be promoted and complete with `Ready(1)` — NOT `RetryLocally`!
+    let item_b2 = rx_b2
+        .next_completed()
+        .expect("live owned peer B2 should complete cleanly");
+    match item_b2 {
+        super::super::server::CompletedItem::Ready { artifact, .. } => assert_eq!(*artifact, 1),
+        super::super::server::CompletedItem::RetryLocally { .. } => {
+            panic!("live owned peer on K_B should be promoted, not sent RetryLocally")
+        }
+        super::super::server::CompletedItem::Failed { error, .. } => {
+            panic!("live owned peer on K_B should succeed, got {error}")
+        }
+        super::super::server::CompletedItem::Spilled { .. } => {
+            panic!("live owned peer on K_B should not spill")
+        }
+    }
 }

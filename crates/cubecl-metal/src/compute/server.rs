@@ -10,7 +10,7 @@ use crate::compute::driver::MetalBindings;
 use crate::compute::{Captures, Command, Window};
 use crate::{
     compute::context::MetalContext,
-    compute::pipelines::{MetalCompiledKernel, MetalPipelines},
+    compute::pipelines::{MetalCompiledKernel, MetalDeviceLoader},
     compute::stream::MetalEventStreamSyncer,
     memory::MetalStorage,
 };
@@ -31,7 +31,7 @@ use cubecl_core::{
     },
 };
 use cubecl_server::command::{CommandIssuer, DeviceStream, PeerLaunch, Refused};
-use cubecl_server::compiler::{ArtifactId, KernelLoader};
+use cubecl_server::compiler::{ArtifactId, KernelLoader, SharedKernel};
 use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::{
     execution::LaunchMode,
@@ -84,6 +84,7 @@ impl MetalComputeServer {
             device.clone(),
             (*utilities.properties).clone(),
             compilation_options,
+            logger.clone(),
         );
 
         let backend = MetalEventStreamSyncer::new(
@@ -360,7 +361,7 @@ impl Server for MetalComputeServer {
     }
 
     fn compile_queued(&mut self) {
-        self.context.compile_queued(&self.utilities.logger);
+        self.context.compile_queued();
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -580,9 +581,9 @@ impl CommandIssuer for MetalComputeServer {
 }
 
 impl DeferredRunner for MetalComputeServer {
-    type Target = MetalPipelines;
+    type Target = MetalDeviceLoader;
 
-    fn kernels(&mut self) -> &mut KernelLoader<MetalPipelines> {
+    fn kernels(&mut self) -> &mut KernelLoader<MetalDeviceLoader> {
         self.context.kernels_mut()
     }
 
@@ -594,7 +595,15 @@ impl DeferredRunner for MetalComputeServer {
         kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
     ) -> Result<MetalCompiledKernel, LaunchError> {
-        self.context.load(kernel, id, &self.utilities.logger)
+        self.context.load(kernel, id)
+    }
+
+    fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<()>,
+    ) -> Result<MetalCompiledKernel, LaunchError> {
+        self.context.load_owned(kernel, id)
     }
 
     unsafe fn dispatch_loaded(

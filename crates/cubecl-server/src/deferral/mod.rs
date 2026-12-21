@@ -10,8 +10,6 @@ mod deferrer;
 #[cfg(test)]
 mod fake_runner;
 mod runner;
-#[cfg(multi_threading)]
-mod shared_kernel;
 #[cfg(all(test, multi_threading))]
 mod tests;
 #[cfg(multi_threading)]
@@ -21,8 +19,8 @@ pub use deferred_server::DeferredServer;
 pub use runner::{DeferredRunner, LoadedOf};
 
 #[cfg(multi_threading)]
-use deferrer::LaunchDeferrer;
+use crate::compiler::SharedKernel;
 #[cfg(multi_threading)]
-use shared_kernel::SharedKernel;
+use deferrer::LaunchDeferrer;
 #[cfg(multi_threading)]
 use waker::RunnerWaker;

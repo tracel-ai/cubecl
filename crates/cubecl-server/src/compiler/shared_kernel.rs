@@ -1,5 +1,5 @@
-//! One kernel reached from two places: the loader's queue, which compiles it, and the launch
-//! waiting for it, which runs it.
+//! Reference-counted handle to a [`CubeKernel`] shared between queues, deferred launches, and
+//! worker tasks.
 
 use alloc::{boxed::Box, sync::Arc};
 use cubecl_ir::ElemType;
@@ -9,28 +9,30 @@ use crate::kernel::{CubeKernel, KernelDefinition, KernelMetadata, PrecompiledSou
 
 /// A kernel shared by every clone, answering as the kernel it was built from.
 ///
-/// A launch hands its kernel over as a box, and the loader's queue takes a box of its own, so a
-/// launch that waits for its kernel to compile keeps the same kernel through a clone.
-///
 /// # Guarantees
 ///
 /// Every clone answers [`id`](KernelMetadata::id), [`name`](KernelMetadata::name),
-/// [`define`](CubeKernel::define) and [`source`](CubeKernel::source) as the kernel it was built
-/// from.
+/// [`address_type`](KernelMetadata::address_type), [`define`](CubeKernel::define), and
+/// [`source`](CubeKernel::source) as the kernel it was built from.
 #[derive(Clone)]
 pub struct SharedKernel {
     kernel: Arc<dyn CubeKernel>,
 }
 
 impl SharedKernel {
-    /// A box of another clone, for a caller that takes the kernel by value.
-    pub fn to_boxed(&self) -> Box<dyn CubeKernel> {
-        Box::new(self.clone())
+    /// Wraps an already reference-counted kernel.
+    pub fn from_arc(kernel: Arc<dyn CubeKernel>) -> Self {
+        Self { kernel }
     }
 
-    /// The kernel, for a caller that only borrows it.
+    /// Borrows the underlying kernel.
     pub fn as_kernel(&self) -> &dyn CubeKernel {
-        self
+        self.kernel.as_ref()
+    }
+
+    /// Wraps a clone of this handle in a `Box` for callers taking an owned trait object.
+    pub fn to_boxed(&self) -> Box<dyn CubeKernel> {
+        Box::new(self.clone())
     }
 }
 
@@ -39,6 +41,12 @@ impl From<Box<dyn CubeKernel>> for SharedKernel {
         Self {
             kernel: Arc::from(kernel),
         }
+    }
+}
+
+impl From<Arc<dyn CubeKernel>> for SharedKernel {
+    fn from(kernel: Arc<dyn CubeKernel>) -> Self {
+        Self::from_arc(kernel)
     }
 }
 
@@ -78,7 +86,6 @@ impl core::fmt::Debug for SharedKernel {
 mod tests {
     use super::*;
 
-    /// A kernel only asked who it is.
     struct Named;
 
     impl KernelMetadata for Named {
@@ -110,7 +117,7 @@ mod tests {
 
     #[test]
     fn as_kernel_answers_as_the_wrapped_kernel() {
-        let shared = SharedKernel::from(Box::new(Named) as Box<dyn CubeKernel>);
+        let shared = SharedKernel::from_arc(Arc::new(Named));
         let kernel = shared.as_kernel();
 
         assert_eq!(kernel.id(), Named.id());

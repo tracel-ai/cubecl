@@ -1,14 +1,18 @@
 use cubecl_llvm::PlironOptions;
-use cubecl_server::compiler::{ArtifactId, KernelLoader};
+use cubecl_server::compiler::{
+    ArtifactId, ArtifactRoot, CompilationScope, DirectPreparation, KernelLoader, PersistenceSpec,
+    SharedKernel, TargetDescriptor,
+};
 use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::memory_management::relocation::{DeviceRelocator, RelocationReason};
 
 use crate::compute::{
     cpu_kernel::CpuCompiledKernel,
+    device_loader::CpuDeviceLoader,
     graph::{
         CUBE_COUNT_BYTES, GraphKeeper, PendingRecordedKernel, RecordedCount, decode_cube_count,
     },
-    kernel_compiler::{BufferAlignment, CpuKernelCompiler},
+    kernel_compiler::{BufferAlignment, CpuArtifactCompiler},
     schedule::{BindingsResource, CpuTaskEnqueuer, ScheduleTask},
 };
 use cubecl_common::backtrace::BackTrace;
@@ -61,7 +65,7 @@ pub struct CpuComputeServer {
     scheduler: SchedulerMultiStream<CpuTaskEnqueuer>,
     utilities: Arc<ServerUtilities>,
     /// The kernels compiled so far, and how to compile another.
-    kernels: KernelLoader<CpuKernelCompiler>,
+    kernels: KernelLoader<CpuDeviceLoader>,
     /// Captured software graphs owned by this server.
     graphs: GraphKeeper,
     /// Scratch Usage, Membership Usage: stream ids collected for alignment or pause without
@@ -112,8 +116,7 @@ impl CpuComputeServer {
     ///
     /// # Assumptions
     ///
-    /// - When persistent compilation caching is enabled, `store` was opened with a namespace
-    ///   covering `f16_evaluation` and `opt_level`.
+    /// - `fingerprint` is non-empty and identifies the host CPU target and `f16_evaluation`.
     pub fn new(
         memory_properties: MemoryDeviceProperties,
         memory_config: MemoryConfiguration,
@@ -121,9 +124,7 @@ impl CpuComputeServer {
         opt_level: OptimizationLevel,
         utilities: Arc<ServerUtilities>,
         captures: DeviceCaptures,
-        #[cfg(compilation_cache)] store: cubecl_server::compiler::ArtifactStore<
-            crate::compute::cache::CpuCacheEntry,
-        >,
+        fingerprint: String,
     ) -> Self {
         let backend = CpuTaskEnqueuer::new(
             memory_properties,
@@ -143,18 +144,37 @@ impl CpuComputeServer {
             },
         );
 
+        let namespace = cache_namespace(&fingerprint, opt_level);
+        #[cfg(compilation_cache)]
+        let persistence = PersistenceSpec::ByKernel {
+            root: ArtifactRoot::Cpu,
+            fingerprint: namespace.clone(),
+        };
+        #[cfg(not(compilation_cache))]
+        let persistence = PersistenceSpec::Disabled;
+        let keep_object = persistence.is_active();
+        let target = TargetDescriptor {
+            scope: Some(CompilationScope::from_root(ArtifactRoot::Cpu, &namespace)),
+            persistence,
+        };
+        let compiler = Arc::new(CpuArtifactCompiler::new(PlironOptions {
+            f16_evaluation,
+            opt_level,
+            keep_object,
+            ..Default::default()
+        }));
+        let kernels = KernelLoader::open(
+            compiler,
+            Arc::new(DirectPreparation::new()),
+            CpuDeviceLoader::new(),
+            target,
+            utilities.logger.clone(),
+        );
+
         Self {
             scheduler,
             utilities,
-            kernels: KernelLoader::new(CpuKernelCompiler::new(
-                PlironOptions {
-                    f16_evaluation,
-                    opt_level,
-                    ..Default::default()
-                },
-                #[cfg(compilation_cache)]
-                store,
-            )),
+            kernels,
             graphs: GraphKeeper::new(),
             streams_pool: Vec::new(),
             written_pool: Vec::new(),
@@ -830,9 +850,9 @@ impl CpuComputeServer {
 }
 
 impl DeferredRunner for CpuComputeServer {
-    type Target = CpuKernelCompiler;
+    type Target = CpuDeviceLoader;
 
-    fn kernels(&mut self) -> &mut KernelLoader<CpuKernelCompiler> {
+    fn kernels(&mut self) -> &mut KernelLoader<CpuDeviceLoader> {
         &mut self.kernels
     }
 
@@ -846,7 +866,15 @@ impl DeferredRunner for CpuComputeServer {
         kernel: &dyn CubeKernel,
         id: &ArtifactId<BufferAlignment>,
     ) -> Result<CpuCompiledKernel, LaunchError> {
-        self.kernels.load(kernel, id, self.scheduler.logger())
+        self.kernels.load(kernel, id)
+    }
+
+    fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<BufferAlignment>,
+    ) -> Result<CpuCompiledKernel, LaunchError> {
+        self.kernels.load_owned(kernel, id)
     }
 
     unsafe fn dispatch_loaded(
@@ -1035,10 +1063,11 @@ impl Server for CpuComputeServer {
     }
 
     fn compile_queued(&mut self) {
-        if self.kernels.queue_state().queued_count > 0 {
-            self.pause_execution();
-            self.kernels.compile_queued(self.scheduler.logger());
+        if self.kernels.queue_state().queued_count == 0 {
+            return;
         }
+        self.pause_execution();
+        self.kernels.compile_queued();
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -1279,6 +1308,13 @@ impl Server for CpuComputeServer {
 
 impl ServerCommunication for CpuComputeServer {}
 
+/// The persistent cache and sharing namespace for CPU compiled objects. Non-default LLVM
+/// optimization levels get their own namespace so lower-optimization binaries never serve
+/// default `O3` runs.
+fn cache_namespace(fingerprint: &str, opt_level: OptimizationLevel) -> String {
+    opt_level.tag_namespace(fingerprint, '-')
+}
+
 /// The kind of allocation a reservation on `stream_id` placed at `placement` makes, by the
 /// stream's `capture`.
 fn kind_at(capture: &StreamCapture, stream_id: StreamId, placement: Placement) -> AllocationKind {
@@ -1361,5 +1397,19 @@ mod contiguous_strides_tests {
     fn strides_are_row_major() {
         assert_eq!(contiguous_strides(&shape![7]), strides![1]);
         assert_eq!(contiguous_strides(&shape![2, 3, 4]), strides![12, 4, 1]);
+    }
+
+    #[test]
+    fn cache_namespace_separates_opt_levels() {
+        use cubecl_server::config::compilation::OptimizationLevel;
+
+        assert_eq!(
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O3),
+            "cpu-x86_64"
+        );
+        assert_ne!(
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O3),
+            super::cache_namespace("cpu-x86_64", OptimizationLevel::O1),
+        );
     }
 }

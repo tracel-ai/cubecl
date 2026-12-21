@@ -26,8 +26,8 @@ use cubecl_ir::{
 use cubecl_server::allocator::ContiguousMemoryLayoutPolicy;
 use cubecl_server::client::Client;
 use cubecl_server::compiler::{
-    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording, CompilationTarget,
-    KernelLoader,
+    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording, DeviceLoader,
+    DirectPreparation, KernelLoader, SharedKernel, TargetDescriptor,
 };
 use cubecl_server::config::{
     CubeClRuntimeConfig, RuntimeConfig, autotune::AutotuneConfig, compilation::CompilationConfig,
@@ -125,8 +125,9 @@ impl ArtifactCompiler for ParallelArtifactCompiler {
     type Variant = u32;
     type Lowered = ();
     type Artifact = ();
+    type Stored = ();
 
-    fn lower(
+    fn compile_ir(
         &self,
         _kernel: &dyn CubeKernel,
         _id: &ArtifactId<u32>,
@@ -137,43 +138,33 @@ impl ArtifactCompiler for ParallelArtifactCompiler {
         Ok(())
     }
 
-    fn finalize(&self, _id: &ArtifactId<u32>, _lowered: ()) -> Result<(), LaunchError> {
+    fn compile_artifact(&self, _id: &ArtifactId<u32>, _lowered: ()) -> Result<(), LaunchError> {
         Ok(())
     }
 }
 
 #[derive(Debug)]
-struct ParallelCompilationTarget;
+struct ParallelDeviceLoader;
 
-impl CompilationTarget for ParallelCompilationTarget {
+impl DeviceLoader for ParallelDeviceLoader {
     type Compiler = ParallelArtifactCompiler;
+    type Preparer = DirectPreparation<u32, ()>;
     type Loaded = ();
 
-    fn info(&self) -> cubecl_server::compiler::TargetInfo<'_, ParallelArtifactCompiler> {
-        cubecl_server::compiler::TargetInfo {
-            compiler: &ParallelArtifactCompiler,
-            persists: false,
-            compilation_scope: None,
-        }
-    }
-
-    fn stored(&mut self, _id: &ArtifactId<u32>) -> Option<()> {
-        None
-    }
-
-    fn load(&mut self, _id: &ArtifactId<u32>, _artifact: &()) -> Result<(), CompilationError> {
+    fn load(
+        &mut self,
+        _id: &ArtifactId<u32>,
+        _prepared: (),
+        _artifact: &(),
+    ) -> Result<(), CompilationError> {
         Ok(())
-    }
-
-    fn store(&mut self, _id: &ArtifactId<u32>, _artifact: (), _source: Option<&str>) -> bool {
-        false
     }
 }
 
 #[derive(Debug)]
 struct DeferralTestServer {
     utilities: Arc<ServerUtilities>,
-    kernels: KernelLoader<ParallelCompilationTarget>,
+    kernels: KernelLoader<ParallelDeviceLoader>,
     next_profile_id: u64,
 }
 
@@ -207,17 +198,24 @@ impl DeferralTestServer {
             TimingMethod::System,
             DeviceIdentity::default(),
         );
+        let logger = Arc::new(ServerLogger::default());
         let (utilities, _captures) = ServerUtilities::init(
             service,
             "deferral-test",
             device_props,
             TargetProperties::default(),
-            Arc::new(ServerLogger::default()),
+            Arc::clone(&logger),
             ContiguousMemoryLayoutPolicy::new(MEMORY_ALIGNMENT_BYTES as usize),
         );
         Self {
             utilities: Arc::new(utilities),
-            kernels: KernelLoader::new(ParallelCompilationTarget),
+            kernels: KernelLoader::open(
+                Arc::new(ParallelArtifactCompiler),
+                Arc::new(DirectPreparation::new()),
+                ParallelDeviceLoader,
+                TargetDescriptor::unshared(),
+                logger,
+            ),
             next_profile_id: 1,
         }
     }
@@ -308,8 +306,7 @@ impl Server for DeferralTestServer {
     }
 
     fn compile_queued(&mut self) {
-        let logger = self.utilities.logger.clone();
-        self.kernels.compile_queued(&logger);
+        self.kernels.compile_queued();
     }
 
     fn memory_report(&mut self, _stream_id: StreamId) -> Option<StreamMemoryReport> {
@@ -339,9 +336,9 @@ impl Server for DeferralTestServer {
 }
 
 impl DeferredRunner for DeferralTestServer {
-    type Target = ParallelCompilationTarget;
+    type Target = ParallelDeviceLoader;
 
-    fn kernels(&mut self) -> &mut KernelLoader<ParallelCompilationTarget> {
+    fn kernels(&mut self) -> &mut KernelLoader<ParallelDeviceLoader> {
         &mut self.kernels
     }
 
@@ -354,8 +351,15 @@ impl DeferredRunner for DeferralTestServer {
         kernel: &dyn CubeKernel,
         id: &ArtifactId<u32>,
     ) -> Result<LoadedOf<Self>, LaunchError> {
-        let logger = self.utilities.logger.clone();
-        self.kernels.load(kernel, id, &logger)
+        self.kernels.load(kernel, id)
+    }
+
+    fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<u32>,
+    ) -> Result<LoadedOf<Self>, LaunchError> {
+        self.kernels.load_owned(kernel, id)
     }
 
     unsafe fn dispatch_loaded(

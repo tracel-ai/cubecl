@@ -3932,9 +3932,9 @@ fn a_compilation_is_recorded_with_its_outcome() {
 
     let id = KernelId::new::<Recorded>().with_info(3u32);
     let stored = true;
-    CompilationRecording::new(&id).close(CompilationOutcome::Compiled, stored);
-    CompilationRecording::new(&id).close(CompilationOutcome::Loaded, false);
-    CompilationRecording::new(&id).close(CompilationOutcome::Rekeyed, stored);
+    CompilationRecording::open(&id).close(CompilationOutcome::Compiled, stored);
+    CompilationRecording::open(&id).close(CompilationOutcome::Loaded, false);
+    CompilationRecording::open(&id).close(CompilationOutcome::Rekeyed, stored);
 
     let database = Database::open_active().unwrap();
     let trips = Records::new(&database).read::<CompilationRecord>();
@@ -3972,7 +3972,7 @@ fn a_compilation_keeps_its_code_only_when_records_are_full() {
 
     for level in [RecordLevel::Basic, RecordLevel::Full] {
         recording_at(level);
-        let mut recording = CompilationRecording::new(&id);
+        let mut recording = CompilationRecording::open(&id);
         recording.source("source");
         recording.close(
             cubecl_server::compiler::CompilationOutcome::Compiled,
@@ -3999,9 +3999,7 @@ fn a_compilation_keeps_its_code_only_when_records_are_full() {
 fn a_compile_nothing_stored_leaves_no_session() {
     use cubecl_environment::persistence::{Database, Namespace, Store, StoreOptions};
     use cubecl_environment::records::{RecordLevel, Records};
-    use cubecl_server::compiler::{
-        CompilationOutcome, CompilationRecord, CompilationRecording, store_compiled,
-    };
+    use cubecl_server::compiler::{CompilationOutcome, CompilationRecord, CompilationRecording};
     use cubecl_server::id::KernelId;
 
     struct Unstored;
@@ -4012,11 +4010,11 @@ fn a_compile_nothing_stored_leaves_no_session() {
 
     let mut store: Store<u32, u32> =
         Store::new(StoreOptions::new().storage(Namespace::new("test/compiled")));
-    assert!(store_compiled(&mut store, 1, 1), "the store took it");
+    assert!(store.insert(1, 1).is_ok(), "the store took it");
 
     let id = KernelId::new::<Unstored>();
     let stored = false;
-    CompilationRecording::new(&id).close(CompilationOutcome::Compiled, stored);
+    CompilationRecording::open(&id).close(CompilationOutcome::Compiled, stored);
 
     let database = Database::open_active().unwrap();
     let records = Records::new(&database);
@@ -4053,7 +4051,7 @@ fn a_memory_snapshot_is_recorded_under_its_label() {
     struct Stored;
     let id = cubecl_server::id::KernelId::new::<Stored>();
     let stored = true;
-    cubecl_server::compiler::CompilationRecording::new(&id).close(
+    cubecl_server::compiler::CompilationRecording::open(&id).close(
         cubecl_server::compiler::CompilationOutcome::Compiled,
         stored,
     );
