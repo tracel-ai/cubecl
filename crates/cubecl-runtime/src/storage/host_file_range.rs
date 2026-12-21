@@ -24,10 +24,8 @@ impl HostFileRange {
     /// [`IoError::HostMemoryRefused`] when `bytes` is empty, not file-backed, or may alias
     /// mutable storage.
     pub fn new(bytes: Bytes) -> Result<Self, IoError> {
-        // Slice methods dereference Bytes and materialize the file before import.
-        let len = bytes.len();
         let refused = |reason: &str| IoError::HostMemoryRefused {
-            reason: format!("file range of {len} bytes: {reason}").into(),
+            reason: format!("file range of {} bytes: {reason}", bytes.len()).into(),
             backtrace: BackTrace::capture(),
         };
         if bytes.property() != AllocationProperty::File {
@@ -36,7 +34,7 @@ impl HostFileRange {
         if bytes.may_alias_mutable_storage() {
             return Err(refused("no other owner may write the file range"));
         }
-        if len == 0 {
+        if bytes.is_empty() {
             return Err(refused("the file range must be non-empty"));
         }
         Ok(Self { bytes })
