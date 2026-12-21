@@ -9,6 +9,7 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
+    TargetInfo,
 };
 use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
@@ -25,6 +26,9 @@ pub struct CudaModules {
     /// already compiled skips NVRTC. The LLVM backend emits PTX directly, so
     /// there is no source to keep it by.
     ptx_store: ArtifactStore<CudaArtifact>,
+    /// Target scope for cross-device in-flight compilation deduplication, including tensor-core
+    /// support and metadata parameter passing mode so incompatible targets never share artifacts.
+    scope: String,
 }
 
 /// A loaded CUDA function and what launching it needs.
@@ -43,6 +47,10 @@ pub struct CudaCompiledKernel {
 
 impl CudaModules {
     /// `backend` is which one compiles here; see [`cache_namespace`].
+    ///
+    /// # Assumptions
+    ///
+    /// `compiler`'s `options.arch` and `options.cpp` match the active device and `backend`.
     pub fn new(compiler: CudaArtifactCompiler, backend: CudaBackend) -> Self {
         let target = compiler.target();
         let fingerprint = cache_namespace(
@@ -51,15 +59,19 @@ impl CudaModules {
             target.options.ptx_version,
             target.options.opt_level,
         );
+        let ptx_store = ArtifactStore::with_sources(
+            StoreNames {
+                kernels: ArtifactRoot::Cuda,
+                sources: ArtifactRoot::CudaSources,
+            },
+            fingerprint,
+        );
+        let scope =
+            compilation_scope_for(ptx_store.scope(), target.arch, target.options.info_by_value);
 
         Self {
-            ptx_store: ArtifactStore::with_sources(
-                StoreNames {
-                    kernels: ArtifactRoot::Cuda,
-                    sources: ArtifactRoot::CudaSources,
-                },
-                fingerprint,
-            ),
+            ptx_store,
+            scope,
             compiler,
         }
     }
@@ -69,12 +81,12 @@ impl CompilationTarget for CudaModules {
     type Compiler = CudaArtifactCompiler;
     type Loaded = CudaCompiledKernel;
 
-    fn compiler(&self) -> &CudaArtifactCompiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
-        self.ptx_store.persists()
+    fn info(&self) -> TargetInfo<'_, CudaArtifactCompiler> {
+        TargetInfo {
+            compiler: &self.compiler,
+            persists: self.ptx_store.persists(),
+            compilation_scope: Some(&self.scope),
+        }
     }
 
     fn stored(&mut self, id: &ArtifactId<()>) -> Option<CudaArtifact> {
@@ -127,6 +139,25 @@ impl CompilationTarget for CudaModules {
     fn store(&mut self, id: &ArtifactId<()>, artifact: CudaArtifact, source: Option<&str>) -> bool {
         self.ptx_store.keep(&id.kernel, artifact, source)
     }
+}
+
+/// Builds the cross-device compilation scope from `store_scope`, `arch`, and `info_by_value`,
+/// distinguishing GPUs that share an SM version but differ in tensor-core support (such as
+/// `sm_75` GTX vs RTX/Tesla) or metadata parameter passing layout.
+fn compilation_scope_for(
+    store_scope: &str,
+    arch: cubecl_core::ir::nvidia::SmArch,
+    info_by_value: bool,
+) -> String {
+    let tc = match arch.tensor_cores() {
+        true => "tc",
+        false => "notc",
+    };
+    let info = match info_by_value {
+        true => "ibv",
+        false => "ibuf",
+    };
+    format!("{store_scope}-{tc}-{info}")
 }
 
 /// The namespace a backend's compiled artifacts live under.
@@ -230,8 +261,9 @@ fn dump_file_name(kernel_id: &KernelId, entrypoint: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DUMP_NAME_MAX_BYTES, cache_namespace, dump_file_name};
+    use super::{DUMP_NAME_MAX_BYTES, cache_namespace, compilation_scope_for, dump_file_name};
     use crate::compiler::CudaBackend;
+    use cubecl_core::ir::nvidia::SmArch;
     use cubecl_core::prelude::KernelId;
     use cubecl_llvm::nvptx::ptx_version::PtxVersion;
     use cubecl_server::config::compilation::OptimizationLevel;
@@ -343,6 +375,22 @@ mod tests {
         assert_eq!(
             dump_file_name(&id, "../dir/kernel.ptx"),
             id.entrypoint_name("___dir_kernel_ptx"),
+        );
+    }
+
+    #[test]
+    fn compilation_scope_separates_tensor_core_support() {
+        assert_ne!(
+            compilation_scope_for("cuda/ptx_sm75-llvm", SmArch::new(75, true), true),
+            compilation_scope_for("cuda/ptx_sm75-llvm", SmArch::new(75, false), true),
+        );
+    }
+
+    #[test]
+    fn compilation_scope_separates_info_by_value() {
+        assert_ne!(
+            compilation_scope_for("cuda/ptx_sm86-llvm", SmArch::new(86, true), true),
+            compilation_scope_for("cuda/ptx_sm86-llvm", SmArch::new(86, true), false),
         );
     }
 }

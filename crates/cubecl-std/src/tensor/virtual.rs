@@ -76,7 +76,15 @@ impl<E: Numeric, N: Size, IO: Clone> VectorizedExpand for VirtualTensorExpand<E,
     }
 }
 
-impl<E: Numeric, N: Size, IO: Clone> SliceOperator<Vector<E, N>> for VirtualTensor<E, N, IO> {}
+impl<E: Numeric, N: Size, IO: Clone> SliceOperator<Vector<E, N>> for VirtualTensor<E, N, IO> {
+    fn slice(&self, _: usize, _: usize) -> &[Vector<E, N>] {
+        unexpanded!()
+    }
+
+    fn slice_mut(&mut self, _: usize, _: usize) -> &mut [Vector<E, N>] {
+        unexpanded!()
+    }
+}
 impl<E: Numeric, N: Size, IO: Clone> SliceOperatorExpand<Vector<E, N>>
     for VirtualTensorExpand<E, N, IO>
 {
@@ -309,39 +317,21 @@ impl<E: Numeric, N: Size> VirtualTensor<E, N, ReadWrite> {
 /// rules, but it won't lead to any undefined behavior.
 #[cube(expand_base_traits = "VectorizedExpand")]
 pub trait VirtualTensorOperations<E: Numeric, N: Size>: Vectorized {
-    fn as_tensor_map(&self) -> ComptimeOption<TensorMap<E, Tiled>> {
-        unexpanded!()
-    }
+    fn as_tensor_map(&self) -> ComptimeOption<TensorMap<E, Tiled>>;
     /// Read the tensor at the given index.
-    fn read(&self, _index: usize) -> Vector<E, N> {
-        unexpanded!()
-    }
-    fn read_window(&self, _start: usize, _end: usize) -> &[Vector<E, N>] {
-        unexpanded!()
-    }
+    fn read(&self, _index: usize) -> Vector<E, N>;
+    fn read_window(&self, _start: usize, _end: usize) -> &[Vector<E, N>];
     /// Write the tensor at the given index.
     #[allow(unused)]
-    fn write(&mut self, _index: usize, value: Vector<E, N>) {
-        unexpanded!()
-    }
+    fn write(&mut self, _index: usize, value: Vector<E, N>);
     /// Get the shape of the tensor at the given axis.
-    fn shape(&self, _axis: usize) -> usize {
-        unexpanded!()
-    }
+    fn shape(&self, _axis: usize) -> usize;
     /// Get the stride of the tensor at the given axis.
-    fn stride(&self, _axis: usize) -> usize {
-        unexpanded!()
-    }
+    fn stride(&self, _axis: usize) -> usize;
     /// Get the rank of the tensor.
-    fn rank(&self) -> usize {
-        unexpanded!()
-    }
-    fn len(&self) -> usize {
-        unexpanded!()
-    }
-    fn buffer_len(&self) -> usize {
-        unexpanded!()
-    }
+    fn rank(&self) -> usize;
+    fn len(&self) -> usize;
+    fn buffer_len(&self) -> usize;
 }
 
 /// Making [virtual tensors](VirtualTensor) a proper [cube type](CubeType).
@@ -394,7 +384,35 @@ mod __cube_type {
 mod __tensor {
     use super::*;
 
-    impl<E: Numeric, N: Size> VirtualTensorOperations<E, N> for Tensor<Vector<E, N>> {}
+    impl<E: Numeric, N: Size> VirtualTensorOperations<E, N> for Tensor<Vector<E, N>> {
+        fn as_tensor_map(&self) -> ComptimeOption<TensorMap<E, Tiled>> {
+            unexpanded!()
+        }
+        fn read(&self, _index: usize) -> Vector<E, N> {
+            unexpanded!()
+        }
+        fn read_window(&self, _start: usize, _end: usize) -> &[Vector<E, N>] {
+            unexpanded!()
+        }
+        fn write(&mut self, _index: usize, _: Vector<E, N>) {
+            unexpanded!()
+        }
+        fn shape(&self, _axis: usize) -> usize {
+            unexpanded!()
+        }
+        fn stride(&self, _axis: usize) -> usize {
+            unexpanded!()
+        }
+        fn rank(&self) -> usize {
+            unexpanded!()
+        }
+        fn len(&self) -> usize {
+            unexpanded!()
+        }
+        fn buffer_len(&self) -> usize {
+            unexpanded!()
+        }
+    }
     impl<E: Numeric, N: Size> VirtualTensorOperationsExpand<E, N> for TensorExpand<Vector<E, N>> {
         fn __expand_read_method(
             &self,
@@ -466,7 +484,35 @@ mod __tensor {
 mod __tensor_map {
     use super::*;
 
-    impl<E: Numeric, N: Size> VirtualTensorOperations<E, N> for TensorMap<E, Tiled> {}
+    impl<E: Numeric, N: Size> VirtualTensorOperations<E, N> for TensorMap<E, Tiled> {
+        fn as_tensor_map(&self) -> ComptimeOption<TensorMap<E, Tiled>> {
+            unexpanded!()
+        }
+        fn read(&self, _index: usize) -> Vector<E, N> {
+            unexpanded!()
+        }
+        fn read_window(&self, _start: usize, _end: usize) -> &[Vector<E, N>] {
+            unexpanded!()
+        }
+        fn write(&mut self, _index: usize, _: Vector<E, N>) {
+            unexpanded!()
+        }
+        fn shape(&self, _axis: usize) -> usize {
+            unexpanded!()
+        }
+        fn stride(&self, _axis: usize) -> usize {
+            unexpanded!()
+        }
+        fn rank(&self) -> usize {
+            unexpanded!()
+        }
+        fn len(&self) -> usize {
+            unexpanded!()
+        }
+        fn buffer_len(&self) -> usize {
+            unexpanded!()
+        }
+    }
     impl<E: Numeric, N: Size> VirtualTensorOperationsExpand<E, N>
         for NativeExpand<TensorMap<E, Tiled>>
     {

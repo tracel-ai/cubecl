@@ -3,14 +3,15 @@ use crate::{
     paths::prelude_type,
 };
 use proc_macro2::TokenStream;
+use quote::format_ident;
 use quote::quote;
-use quote::{ToTokens, format_ident};
 use syn::{
     ConstParam, GenericArgument, Token, Type, TypeParam, TypePath, parse_quote, spanned::Spanned,
 };
 
-impl ToTokens for CubeTrait {
-    fn to_tokens(&self, tokens: &mut TokenStream) {
+impl CubeTrait {
+    pub fn to_tokens_mut(&mut self) -> TokenStream {
+        let span = self.original_trait.span();
         let original_body = &self.original_trait.items;
         let mut colon = self.original_trait.colon_token;
         let mut base_traits = self.original_trait.supertraits.clone();
@@ -20,16 +21,37 @@ impl ToTokens for CubeTrait {
         let unsafety = &self.unsafety;
         let name = &self.name;
         let generics = &self.generics;
+
+        let default_assoc_fns = self
+            .items
+            .iter_mut()
+            .filter_map(CubeTraitItem::default_func)
+            .map(|func| func.to_tokens_mut())
+            .collect::<Vec<_>>();
         let assoc_fns = self.items.iter().filter_map(CubeTraitItem::func);
         let assoc_methods = self
             .items
             .iter()
             .filter_map(CubeTraitItem::associated_method);
 
-        let has_expand = self
-            .items
-            .iter()
-            .any(|it| matches!(it, CubeTraitItem::Method(_)));
+        let has_method = self.items.iter().any(|it| {
+            matches!(
+                it,
+                CubeTraitItem::Method(_) | CubeTraitItem::DefaultMethod(_)
+            )
+        });
+        let all_default = self.items.iter().all(|it| {
+            matches!(
+                it,
+                CubeTraitItem::DefaultMethod(..)
+                    | CubeTraitItem::DefaultFn(..)
+                    | CubeTraitItem::Other(..)
+            )
+        });
+        // Methods need an expand, and a trait with all default fns must be implementable by an
+        // empty block which requires assuming an expand exists. This still breaks for default methods
+        // mixed with overridden associated fns but it's the best possible with the current model.
+        let has_expand = has_method || all_default;
 
         if has_expand {
             let cube_type = prelude_type("CubeType");
@@ -58,10 +80,10 @@ impl ToTokens for CubeTrait {
             }
 
             base_traits.push(parse_quote!(#cube_type<ExpandType: #expand_name #generic_args>));
-            colon = Some(Token![:](tokens.span()));
+            colon = Some(Token![:](span));
         }
 
-        let out = quote! {
+        let mut out = quote! {
             #(#attrs)*
             #[allow(clippy::too_many_arguments)]
             #vis #unsafety trait #name #generics #colon #base_traits #where_clause {
@@ -74,15 +96,21 @@ impl ToTokens for CubeTrait {
 
                 #(
                     #[allow(clippy::too_many_arguments)]
+                    #default_assoc_fns
+                )*
+
+                #(
+                    #[allow(clippy::too_many_arguments)]
                     #assoc_methods
                 )*
             }
         };
-        tokens.extend(out);
 
         if has_expand {
-            tokens.extend(self.generate_expand());
+            out.extend(self.generate_expand());
         }
+
+        out
     }
 }
 
@@ -103,7 +131,23 @@ impl CubeTrait {
                 method.plain_self();
                 method
             });
-        let supertraits = &self.expand_supertraits;
+        let default_methods = self
+            .items
+            .iter()
+            .filter_map(CubeTraitItem::default_method)
+            .cloned()
+            .map(|mut method| {
+                method.sig.plain_self();
+                method.to_tokens_mut()
+            });
+        let mut supertraits = self.expand_supertraits.clone();
+        if self.is_sized() {
+            supertraits.push(parse_quote!(Sized));
+        }
+        if self.items.iter().any(|it| it.has_owned_self()) {
+            let place_expand = prelude_type("PlaceExpand");
+            supertraits.push(parse_quote!(#place_expand));
+        }
         let colon = (!supertraits.is_empty()).then(|| quote![:]);
 
         quote! {
@@ -116,17 +160,31 @@ impl CubeTrait {
                     #[allow(clippy::too_many_arguments)]
                     #methods;
                 )*
+
+                #(
+                    #[allow(clippy::too_many_arguments)]
+                    #default_methods
+                )*
             }
         }
+    }
+
+    fn is_sized(&self) -> bool {
+        self.original_trait.supertraits.iter().any(|it| match it {
+            syn::TypeParamBound::Trait(trait_bound) => trait_bound.path.is_ident("Sized"),
+            _ => false,
+        })
     }
 }
 
 impl CubeTraitImpl {
     pub fn to_tokens_mut(&mut self) -> TokenStream {
-        let has_expand = self
+        let has_method = self
             .items
             .iter()
             .any(|it| matches!(it, CubeTraitImplItem::Method(_)));
+        let is_empty = self.items.is_empty();
+        let has_expand = has_method || is_empty || self.force_expand;
 
         let expand = if has_expand {
             self.generate_expand()
