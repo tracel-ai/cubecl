@@ -1,4 +1,4 @@
-//! Medium tests exercising cross-loader flight coordination and global concurrency limiting.
+//! Medium tests exercising cross-loader compilation sharing and global concurrency limiting.
 //!
 //! Every test serializes on the `records` fixture because `KernelLoader::compile` writes batch
 //! recordings to the active process-wide recording session.
@@ -266,7 +266,7 @@ fn shared_loader(
     parallelism: usize,
     counters: Arc<SharedCounters>,
     store: Arc<SharedStore>,
-    flights: Arc<FlightCoordinator>,
+    compilations: Arc<CompilationTracker>,
     limiter: Arc<CompilationLimiter>,
     delay: Duration,
 ) -> KernelLoader<SharedTarget> {
@@ -292,7 +292,7 @@ fn shared_loader(
         refuse_store: false,
     });
     loader.set_parallelism_count(parallelism);
-    loader.set_coordinators(flights, limiter);
+    loader.set_coordinators(compilations, limiter);
     loader.spill_refusal = SpillRefusal {
         everywhere: false,
         in_races: false,
@@ -307,7 +307,7 @@ fn shared_loader(
 fn concurrent_loaders_same_scope_compile_each_kernel_once() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let barrier = Arc::new(Barrier::new(4));
     let kernel_count = 16u32;
@@ -319,7 +319,7 @@ fn concurrent_loaders_same_scope_compile_each_kernel_once() {
                 4,
                 Arc::clone(&counters),
                 Arc::clone(&store),
-                Arc::clone(&flights),
+                Arc::clone(&tracker),
                 Arc::clone(&limiter),
                 Duration::from_millis(15),
             );
@@ -368,7 +368,7 @@ fn concurrent_loaders_same_scope_compile_each_kernel_once() {
 #[serial_test::serial(records)]
 fn concurrent_loaders_different_scopes_compile_independently() {
     let counters = SharedCounters::new();
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let barrier = Arc::new(Barrier::new(2));
     let kernel_count = 8u32;
@@ -378,7 +378,7 @@ fn concurrent_loaders_different_scopes_compile_independently() {
         2,
         Arc::clone(&counters),
         Arc::new(SharedStore::default()),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(10),
     );
@@ -387,7 +387,7 @@ fn concurrent_loaders_different_scopes_compile_independently() {
         2,
         Arc::clone(&counters),
         Arc::new(SharedStore::default()),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(10),
     );
@@ -419,7 +419,7 @@ fn concurrent_loaders_different_scopes_compile_independently() {
 #[serial_test::serial(records)]
 fn concurrent_loaders_respect_shared_concurrency_limit() {
     let counters = SharedCounters::new();
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let barrier = Arc::new(Barrier::new(2));
     let kernel_count = 8u32;
@@ -430,7 +430,7 @@ fn concurrent_loaders_respect_shared_concurrency_limit() {
         parallelism,
         Arc::clone(&counters),
         Arc::new(SharedStore::default()),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(15),
     );
@@ -439,7 +439,7 @@ fn concurrent_loaders_respect_shared_concurrency_limit() {
         parallelism,
         Arc::clone(&counters),
         Arc::new(SharedStore::default()),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(15),
     );
@@ -473,7 +473,7 @@ fn concurrent_loaders_respect_shared_concurrency_limit() {
 fn concurrent_loaders_overlapping_opposite_order_do_not_deadlock() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let barrier = Arc::new(Barrier::new(2));
     let kernel_count = 8u32;
@@ -483,7 +483,7 @@ fn concurrent_loaders_overlapping_opposite_order_do_not_deadlock() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(10),
     );
@@ -492,7 +492,7 @@ fn concurrent_loaders_overlapping_opposite_order_do_not_deadlock() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(10),
     );
@@ -529,7 +529,7 @@ fn concurrent_loaders_overlapping_opposite_order_do_not_deadlock() {
 fn concurrent_loaders_share_compilation_failure() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let barrier = Arc::new(Barrier::new(2));
 
@@ -540,7 +540,7 @@ fn concurrent_loaders_share_compilation_failure() {
                 2,
                 Arc::clone(&counters),
                 Arc::clone(&store),
-                Arc::clone(&flights),
+                Arc::clone(&tracker),
                 Arc::clone(&limiter),
                 Duration::from_millis(20),
             );
@@ -575,27 +575,27 @@ fn concurrent_loaders_share_compilation_failure() {
     );
 }
 
-/// Once a failed flight retires, a subsequent load retries compilation cleanly.
+/// Once a failed compilation retires, a subsequent load retries compilation cleanly.
 #[test]
 #[serial_test::serial(records)]
-fn loader_retries_compilation_after_failed_flight_retires() {
+fn loader_retries_compilation_after_failed_compilation_retires() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let mut loader = shared_loader(
         "hip/gfx1201-llvm",
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
     loader.target.compiler.failing = Some(3);
     let logger = ServerLogger::default();
     assert!(loader.load(&Numbered(3), &id(3), &logger).is_err());
-    assert_eq!(flights.retired_count(), 1);
+    assert_eq!(tracker.retired_count(), 1);
 
     loader.target.compiler.failing = None;
     assert_eq!(loader.load(&Numbered(3), &id(3), &logger).unwrap(), 3);
@@ -609,7 +609,7 @@ fn loader_retries_compilation_after_failed_flight_retires() {
 fn concurrent_loaders_unshareable_artifact_falls_back_cleanly() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let barrier = Arc::new(Barrier::new(2));
 
@@ -620,7 +620,7 @@ fn concurrent_loaders_unshareable_artifact_falls_back_cleanly() {
                 2,
                 Arc::clone(&counters),
                 Arc::clone(&store),
-                Arc::clone(&flights),
+                Arc::clone(&tracker),
                 Arc::clone(&limiter),
                 Duration::from_millis(15),
             );
@@ -656,7 +656,7 @@ fn concurrent_loaders_unshareable_artifact_falls_back_cleanly() {
 fn concurrent_loaders_shared_source_deduplicates_across_devices() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let leader_claimed = Arc::new(Barrier::new(2));
     let kernel_count = 4u32;
@@ -666,7 +666,7 @@ fn concurrent_loaders_shared_source_deduplicates_across_devices() {
         4,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(15),
     );
@@ -683,7 +683,7 @@ fn concurrent_loaders_shared_source_deduplicates_across_devices() {
         4,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(15),
     );
@@ -699,7 +699,7 @@ fn concurrent_loaders_shared_source_deduplicates_across_devices() {
             let logger = ServerLogger::default();
             leader.compile_queued(&logger);
         });
-        // Wait until `leader` has claimed all four flights and entered `lower`, then let
+        // Wait until `leader` has claimed all four compilations and entered `lower`, then let
         // `follower` join them concurrently while compilation is still in progress.
         leader_claimed.wait();
         let logger = ServerLogger::default();
@@ -726,13 +726,13 @@ fn concurrent_loaders_shared_source_deduplicates_across_devices() {
 }
 
 /// A peer arriving after a fast kernel finished compiling on the leader, but before the
-/// leader's batch has reached the store phase, still reuses the published flight slot.
+/// leader's batch has reached the store phase, still reuses the published compilation slot.
 #[test]
 #[serial_test::serial(records)]
 fn concurrent_loaders_late_peer_reuses_finished_unretired_artifact() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let kernel0_done = Arc::new(Barrier::new(2));
 
@@ -741,7 +741,7 @@ fn concurrent_loaders_late_peer_reuses_finished_unretired_artifact() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -755,7 +755,7 @@ fn concurrent_loaders_late_peer_reuses_finished_unretired_artifact() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -784,13 +784,13 @@ fn concurrent_loaders_late_peer_reuses_finished_unretired_artifact() {
 }
 
 /// If a peer stores and retires a kernel between this loader's initial store lookup and its
-/// flight claim, `claim_flights` re-checks the store and avoids recompiling.
+/// tracking claim, `track_compilations` re-checks the store and avoids recompiling.
 #[test]
 #[serial_test::serial(records)]
-fn claim_flights_rechecks_store_after_peer_retirement() {
+fn track_compilations_rechecks_store_after_peer_retirement() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let peer_missed = Arc::new(Barrier::new(2));
     let leader_retired = Arc::new(Barrier::new(2));
@@ -800,7 +800,7 @@ fn claim_flights_rechecks_store_after_peer_retirement() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -812,7 +812,7 @@ fn claim_flights_rechecks_store_after_peer_retirement() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -822,12 +822,12 @@ fn claim_flights_rechecks_store_after_peer_retirement() {
             let logger = ServerLogger::default();
             peer.load(&Numbered(0), &id(0), &logger)
         });
-        // Wait until peer has missed its initial store lookup and paused before claim_flights.
+        // Wait until peer has missed its initial store lookup and paused before track_compilations.
         peer_missed.wait();
         // Leader now compiles, stores, and retires kernel 0 while peer waits, then unblocks peer.
         let logger = ServerLogger::default();
         assert_eq!(leader.load(&Numbered(0), &id(0), &logger).unwrap(), 0);
-        assert_eq!(flights.retired_count(), 1);
+        assert_eq!(tracker.retired_count(), 1);
         leader_retired.wait();
 
         assert_eq!(
@@ -852,7 +852,7 @@ fn claim_flights_rechecks_store_after_peer_retirement() {
 fn shared_source_failure_propagates_to_peer_following_waiting_job() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let leader_claimed = Arc::new(Barrier::new(2));
 
@@ -861,7 +861,7 @@ fn shared_source_failure_propagates_to_peer_following_waiting_job() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(15),
     );
@@ -881,7 +881,7 @@ fn shared_source_failure_propagates_to_peer_following_waiting_job() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(15),
     );
@@ -906,20 +906,21 @@ fn shared_source_failure_propagates_to_peer_following_waiting_job() {
     assert_eq!(counters.finalized.load(Ordering::SeqCst), 1);
 }
 
-/// Publishing a compiled kernel calls `share_artifact` once per leader, never double-cloning.
+/// Publishing a compiled kernel calls `share_artifact` once per compiling job, never
+/// double-cloning.
 #[test]
 #[serial_test::serial(records)]
-fn compile_leaders_calls_share_artifact_once_per_published_kernel() {
+fn compile_missing_calls_share_artifact_once_per_published_kernel() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let mut loader = shared_loader(
         "hip/gfx1201-llvm",
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -943,7 +944,7 @@ fn compile_leaders_calls_share_artifact_once_per_published_kernel() {
 fn follower_stores_artifact_when_leader_retires_without_storing() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let kernel0_done = Arc::new(Barrier::new(2));
 
@@ -952,7 +953,7 @@ fn follower_stores_artifact_when_leader_retires_without_storing() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -967,7 +968,7 @@ fn follower_stores_artifact_when_leader_retires_without_storing() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -978,35 +979,36 @@ fn follower_stores_artifact_when_leader_retires_without_storing() {
             leader.compile_queued(&logger);
         });
         kernel0_done.wait();
-        // Join kernel 0 while leader is still compiling kernel 1, then wait until leader finishes
-        // (failing load of 0 and retiring without storing).
-        let key = FlightKey {
+        // Join kernel 0 while the compiling loader is still compiling kernel 1, then wait until it
+        // finishes (failing load of 0 and retiring without storing).
+        let key = CompilationKey {
             scope: String::from("hip/gfx1201-llvm"),
             environment_generation: Some(cubecl_environment::environment::generation()),
             artifact_type: TypeId::of::<SharedArtifact>(),
             cache_key: KernelCacheKey::from_artifact_id(&id(0), BuildStamp::current()),
         };
-        let FlightClaim::Follow(flight_follower) = flights.coordinate(key) else {
+        let CompilationClaim::Wait(pending) = tracker.track(key) else {
             panic!("kernel 0 should still be registered while leader compiles kernel 1");
         };
         leader_handle
             .join()
             .expect("leader thread should not panic");
-        assert!(!flight_follower.is_stored());
+        assert!(!pending.is_stored());
         assert_eq!(counters.stored.load(Ordering::SeqCst), 1); // only kernel 1 stored by leader
 
-        // Simulate follower job receiving that artifact after leader retired without storing.
+        // Simulate a peer job receiving that artifact after the compiling loader retired without
+        // storing.
         let mut job = Job::new(Request {
             id: id(0),
             kernel: &Numbered(0),
             registration: None,
             purpose: LaunchPurpose::Work,
         });
-        job.step = Step::Following(FollowedFlight {
-            follower: flight_follower,
+        job.step = Step::AwaitingPeer(PeerCompilation {
+            pending,
             generation: Some(cubecl_environment::environment::generation()),
         });
-        job.wait_flight();
+        job.await_peer();
         let outcome = job.load(&mut follower.target, follower.spill_refusal, &limiter, 2);
         assert!(outcome.result.is_ok());
         assert!(outcome.stored);
@@ -1028,7 +1030,7 @@ fn follower_stores_artifact_when_leader_retires_without_storing() {
 fn fallback_finalize_in_load_respects_concurrency_limiter() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let store_reached = Arc::new(Barrier::new(2));
     let holder_acquired = Arc::new(Barrier::new(2));
@@ -1038,7 +1040,7 @@ fn fallback_finalize_in_load_respects_concurrency_limiter() {
         1,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(20),
     );
@@ -1086,43 +1088,43 @@ fn fallback_finalize_in_load_respects_concurrency_limiter() {
     );
 }
 
-/// A follower whose active environment generation changed since it joined the peer flight persists
+/// A peer whose active environment generation changed since it joined the compilation persists
 /// the shared artifact into the current environment's store rather than skipping `store`.
 #[test]
 #[serial_test::serial(records)]
 fn follower_stores_artifact_when_environment_generation_changed() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let stale_generation = cubecl_environment::environment::generation().wrapping_sub(1);
 
-    let key = FlightKey {
+    let key = CompilationKey {
         scope: String::from("hip/gfx1201-llvm"),
         environment_generation: Some(stale_generation),
         artifact_type: TypeId::of::<SharedArtifact>(),
         cache_key: KernelCacheKey::from_artifact_id(&id(0), BuildStamp::current()),
     };
-    let FlightClaim::Lead(mut leader) = flights.coordinate(key.clone()) else {
-        panic!("first claim should lead");
+    let CompilationClaim::Compile(mut active) = tracker.track(key.clone()) else {
+        panic!("first claim should compile");
     };
-    let FlightClaim::Follow(flight_follower) = flights.coordinate(key) else {
-        panic!("second claim should follow");
+    let CompilationClaim::Wait(pending) = tracker.track(key) else {
+        panic!("second claim should wait");
     };
-    leader.publish_artifact(SharedArtifact {
+    active.publish_artifact(SharedArtifact {
         number: 0,
         shareable: true,
         share_calls: Arc::clone(&counters.shared),
     });
-    leader.mark_stored();
-    drop(leader);
+    active.mark_stored();
+    drop(active);
 
     let mut follower = shared_loader(
         "hip/gfx1201-llvm",
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -1132,11 +1134,11 @@ fn follower_stores_artifact_when_environment_generation_changed() {
         registration: None,
         purpose: LaunchPurpose::Work,
     });
-    job.step = Step::Following(FollowedFlight {
-        follower: flight_follower,
+    job.step = Step::AwaitingPeer(PeerCompilation {
+        pending,
         generation: Some(stale_generation),
     });
-    job.wait_flight();
+    job.await_peer();
     let outcome = job.load(&mut follower.target, follower.spill_refusal, &limiter, 2);
 
     assert!(outcome.result.is_ok());
@@ -1153,7 +1155,7 @@ fn follower_stores_artifact_when_environment_generation_changed() {
 fn follower_stores_artifact_before_leader_fails_load_and_retires() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let kernel0_done = Arc::new(Barrier::new(2));
 
@@ -1162,7 +1164,7 @@ fn follower_stores_artifact_before_leader_fails_load_and_retires() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -1177,7 +1179,7 @@ fn follower_stores_artifact_before_leader_fails_load_and_retires() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -1209,14 +1211,15 @@ fn follower_stores_artifact_before_leader_fails_load_and_retires() {
     assert_eq!(counters.lowered.load(Ordering::SeqCst), 2);
 }
 
-/// When a leader fails with a device-poisoned error, its flight is abandoned rather than
-/// propagating the device-local error so a healthy follower compiles locally and succeeds.
+/// When a compiling loader fails with a device-poisoned error, its active compilation is
+/// abandoned rather than propagating the device-local error so a healthy peer compiles locally and
+/// succeeds.
 #[test]
 #[serial_test::serial(records)]
-fn device_poisoned_leader_abandons_flight_so_healthy_follower_succeeds() {
+fn device_poisoned_compiler_abandons_sharing_so_healthy_peer_succeeds() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let leader_claimed = Arc::new(Barrier::new(2));
 
@@ -1225,7 +1228,7 @@ fn device_poisoned_leader_abandons_flight_so_healthy_follower_succeeds() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::from_millis(30),
     );
@@ -1242,7 +1245,7 @@ fn device_poisoned_leader_abandons_flight_so_healthy_follower_succeeds() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -1270,14 +1273,14 @@ fn device_poisoned_leader_abandons_flight_so_healthy_follower_succeeds() {
     assert_eq!(counters.lowered.load(Ordering::SeqCst), 2);
 }
 
-/// Targets without persistent storage still deduplicate concurrent in-flight compilations without
+/// Targets without persistent storage still deduplicate concurrent active compilations without
 /// rechecking or writing the store.
 #[test]
 #[serial_test::serial(records)]
-fn claim_flights_deduplicates_without_persistence() {
+fn track_compilations_deduplicates_without_persistence() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let barrier = Arc::new(Barrier::new(2));
     let kernel_count = 4u32;
@@ -1289,7 +1292,7 @@ fn claim_flights_deduplicates_without_persistence() {
                 2,
                 Arc::clone(&counters),
                 Arc::clone(&store),
-                Arc::clone(&flights),
+                Arc::clone(&tracker),
                 Arc::clone(&limiter),
                 Duration::from_millis(15),
             );
@@ -1325,14 +1328,14 @@ fn claim_flights_deduplicates_without_persistence() {
     assert_eq!(counters.stored.load(Ordering::SeqCst), 0);
 }
 
-/// When an unrelated kernel retires between lookup and flight claim, `recheck_store` misses and
+/// When an unrelated kernel retires between lookup and tracking claim, `recheck_store` misses and
 /// the job compiles normally.
 #[test]
 #[serial_test::serial(records)]
-fn claim_flights_recheck_miss_compiles_normally_after_unrelated_retirement() {
+fn track_compilations_recheck_miss_compiles_normally_after_unrelated_retirement() {
     let counters = SharedCounters::new();
     let store = Arc::new(SharedStore::default());
-    let flights = Arc::new(FlightCoordinator::new());
+    let tracker = Arc::new(CompilationTracker::new());
     let limiter = Arc::new(CompilationLimiter::new());
     let peer_missed = Arc::new(Barrier::new(2));
     let unrelated_retired = Arc::new(Barrier::new(2));
@@ -1342,7 +1345,7 @@ fn claim_flights_recheck_miss_compiles_normally_after_unrelated_retirement() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -1354,7 +1357,7 @@ fn claim_flights_recheck_miss_compiles_normally_after_unrelated_retirement() {
         2,
         Arc::clone(&counters),
         Arc::clone(&store),
-        Arc::clone(&flights),
+        Arc::clone(&tracker),
         Arc::clone(&limiter),
         Duration::ZERO,
     );
@@ -1367,7 +1370,7 @@ fn claim_flights_recheck_miss_compiles_normally_after_unrelated_retirement() {
         peer_missed.wait();
         let logger = ServerLogger::default();
         assert_eq!(other.load(&Numbered(1), &id(1), &logger).unwrap(), 1);
-        assert_eq!(flights.retired_count(), 1);
+        assert_eq!(tracker.retired_count(), 1);
         unrelated_retired.wait();
 
         assert_eq!(
