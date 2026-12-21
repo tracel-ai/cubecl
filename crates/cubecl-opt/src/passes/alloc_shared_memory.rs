@@ -57,7 +57,12 @@ impl Pass for AllocateSharedMemoryBlockPass {
 
         if !analysis.allocations.is_empty() {
             let size = allocs.iter().map(|it| it.end(ctx)).max().unwrap();
-            let alignment = allocs.iter().map(|it| it.smem.alignment).max().unwrap();
+            let alignment = allocs
+                .iter()
+                .map(|it| it.smem.alignment)
+                .max()
+                .unwrap()
+                .max(16);
 
             let entry = op.get_entry_block(ctx);
             let alloc = AllocSharedOp::new(ctx, size, alignment);

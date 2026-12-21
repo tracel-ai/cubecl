@@ -224,7 +224,10 @@ pub mod shared {
                 let smem = MemoryResource {
                     address_space: AddressSpace::Shared,
                     value_ty: declare.value_ty(ctx).get_type(ctx),
-                    alignment: declare.alignment(ctx).0,
+                    // Ensure shared-memory slices start at a 16-byte boundary so
+                    // vectorized and matrix-tile loads/stores never degrade to scalar
+                    // element-aligned accesses.
+                    alignment: declare.alignment(ctx).0.max(16),
                     root_ptr,
                 };
                 self.shared_memories.push((root_ptr, smem));

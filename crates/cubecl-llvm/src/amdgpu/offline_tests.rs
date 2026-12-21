@@ -7,8 +7,8 @@ use crate::shared::offline_kernels::{
     fence_send_kernel, fragment_registers_kernel, keep_largest_kernel, manual_product_kernel,
     narrow_input_scale_kernel, nested_calls_with_source_kernel, peer_tally_kernel,
     pick_held_kernel, plane_moves_kernel, register_lines_kernel, relay_kernel, scale_held_kernel,
-    scale_kernel, tally_kernel, tile_product_in_plane, tile_product_kernel,
-    transposed_stage_product_kernel,
+    scale_kernel, shared_tile_product_kernel, tally_kernel, tile_product_in_plane,
+    tile_product_kernel, transposed_stage_product_kernel,
 };
 use crate::target::LlvmTarget;
 use crate::{
@@ -910,4 +910,56 @@ fn streaming_buffer_attaches_nontemporal_load_metadata() {
         1,
         "only the streaming load should carry !nontemporal:\n{ir}"
     );
+}
+
+/// Shared-memory staged `16x16x16` FP16/BF16 WMMA loads on `gfx1151` should align
+/// `@cube_shared` to at least 16 bytes and emit vectorized LDS loads (`ds_load_b128` for
+/// 16-byte-aligned row strides like 40/72, `ds_load_b64` for 8-byte-aligned row strides like 36)
+/// without falling back to scalar `ds_load_u16` or spilling to scratch memory.
+#[test]
+fn shared_wmma_tile_loads_vectorize_lds_on_gfx1151() {
+    use half::{bf16, f16};
+    let arch = GfxArch::parse("gfx1151");
+    for (ldk, expected_loads) in [
+        (40usize, &["ds_load_b128"][..]),
+        (72, &["ds_load_b128"][..]),
+        (36, &["ds_load_b64", "ds_load_2addr_b64"][..]),
+    ] {
+        for (label, module) in [
+            (
+                "f16",
+                module_of(shared_tile_product_kernel::<f16, f32>(ldk), &arch),
+            ),
+            (
+                "bf16",
+                module_of(shared_tile_product_kernel::<bf16, f32>(ldk), &arch),
+            ),
+        ] {
+            let ir = module.ir.as_deref().expect("module_of should retain IR");
+            let shared_decl = ir
+                .lines()
+                .find(|line| line.contains("@cube_shared = external"))
+                .expect("the shared block global should be emitted");
+            assert!(
+                shared_decl.contains("align 16"),
+                "{label} ldk={ldk} expected @cube_shared align 16:\n{shared_decl}"
+            );
+            let asm = compile_to_object(ir, &arch, Assembly::Keep)
+                .expect("AMDGPU assembly compilation should succeed")
+                .1
+                .expect("assembly text should be kept");
+            assert!(
+                expected_loads.iter().any(|inst| asm.contains(inst)),
+                "{label} ldk={ldk} expected one of {expected_loads:?}:\n{asm}"
+            );
+            assert!(
+                !asm.contains("ds_load_u16") && !asm.contains("ds_read_u16"),
+                "{label} ldk={ldk} fell back to scalar LDS load:\n{asm}"
+            );
+            assert!(
+                !asm.contains("scratch_load") && !asm.contains("scratch_store"),
+                "{label} ldk={ldk} spilled VGPRs to scratch:\n{asm}"
+            );
+        }
+    }
 }
