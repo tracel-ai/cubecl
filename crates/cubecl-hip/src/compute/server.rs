@@ -12,7 +12,7 @@ use crate::compute::{Captures, Window};
 use crate::compute::{Command, context::HipContext, driver::Hip, stream::HipEventStreamSyncer};
 use cubecl_common::device::Device;
 use cubecl_common::{bytes::Bytes, profile::ProfileDuration};
-use cubecl_core::server::{DeviceCaptures, ServerStorage};
+use cubecl_core::server::{DeviceCaptures, ServerStorage, ServerStreamInterop};
 use cubecl_core::{
     MemoryConfiguration,
     device::DeviceId,
@@ -958,5 +958,63 @@ impl ServerStorage for HipComputeServer {
         self.streams.ensure_written([&binding].into_iter())?;
         let mut command = self.command(stream_id, [&binding].into_iter())?;
         Ok(command.managed_resource(binding)?)
+    }
+}
+
+impl ServerStreamInterop for HipComputeServer {
+    type RawStream = hipStream_t;
+    type RawBuffer = GpuResource;
+
+    unsafe fn enqueue_external<R>(
+        &mut self,
+        inputs: Vec<BufferBinding>,
+        outputs: Vec<BufferBinding>,
+        stream_id: StreamId,
+        f: impl FnOnce(
+            Self::RawStream,
+            &[Self::RawBuffer],
+            &[Self::RawBuffer],
+            bool,
+        ) -> Result<R, ServerError>,
+    ) -> Result<R, ServerError> {
+        if let Err(err) = self.streams.ensure_written(inputs.iter()) {
+            self.streams.taint(err.clone(), outputs.iter());
+            return Err(err);
+        }
+        let mut written = self.write_set();
+        written.extend(outputs.iter().cloned());
+        let mut outcome: Option<Result<R, ServerError>> = None;
+        let scope = ExecuteScope::over(self, stream_id, written).execute(|server| {
+            let mut command = server.command(stream_id, inputs.iter().chain(outputs.iter()))?;
+            let mut input_resources = Vec::with_capacity(inputs.len());
+            for binding in inputs {
+                input_resources.push(command.resource(binding)?);
+            }
+            let mut output_resources = Vec::with_capacity(outputs.len());
+            for binding in outputs {
+                output_resources.push(command.resource(binding)?);
+            }
+            let stream = command.stream();
+            let raw_stream = stream.sys;
+            let capturing = stream.capturing.is_recording();
+            let res = f(raw_stream, &input_resources, &output_resources, capturing);
+            match res {
+                Ok(value) => {
+                    outcome = Some(Ok(value));
+                    Ok(())
+                }
+                Err(err) => {
+                    outcome = Some(Err(err.clone()));
+                    Err(err)
+                }
+            }
+        });
+        scope.into_result()?;
+        outcome.unwrap_or_else(|| {
+            Err(ServerError::Generic {
+                reason: "enqueue_external callback did not produce a result".into(),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            })
+        })
     }
 }

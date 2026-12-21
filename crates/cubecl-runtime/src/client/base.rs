@@ -20,7 +20,7 @@ use crate::{
     server::{
         CommunicationSkips, CopyDescriptor, CubeCount, Handle, KernelArguments, MemoryLayout,
         MemoryLayoutDescriptor, PeerAccess, ProfileError, ReduceOperation, Server, ServerError,
-        ServerStorage, ServerUtilities,
+        ServerStorage, ServerStreamInterop, ServerUtilities,
     },
     storage::{HostImport, ManagedResource, StorageAllocator},
     throughput::{ThroughputError, ThroughputKey, ThroughputValue},
@@ -353,6 +353,56 @@ impl Client {
         handle: Handle,
     ) -> Result<ManagedResource<<S::Storage as StorageAllocator>::Resource>, ServerError> {
         Reader::new(self).resource::<S>(handle)
+    }
+
+    /// Run a native stream-ordered interop callback on this client's active
+    /// stream without host synchronization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServerError::ServiceMismatch`] when this client is not backed
+    /// by `S`, or [`ServerError::ForeignHandle`] when any handle belongs to
+    /// another device.
+    ///
+    /// # Safety
+    ///
+    /// See [`ServerStreamInterop::enqueue_external`].
+    pub unsafe fn enqueue_external<S: ServerStreamInterop, R: Send + 'static>(
+        &self,
+        inputs: &[Handle],
+        outputs: &[Handle],
+        f: impl FnOnce(S::RawStream, &[S::RawBuffer], &[S::RawBuffer], bool) -> Result<R, ServerError>
+        + Send
+        + 'static,
+    ) -> Result<R, ServerError> {
+        let stream_id = self.stream_id();
+        let mut input_bindings = Vec::with_capacity(inputs.len());
+        for handle in inputs {
+            let binding = handle.clone().binding();
+            super::locality::local(self.service_id(), &binding)?;
+            input_bindings.push(binding);
+        }
+        let mut output_bindings = Vec::with_capacity(outputs.len());
+        for handle in outputs {
+            let binding = handle.clone().binding();
+            super::locality::local(self.service_id(), &binding)?;
+            output_bindings.push(binding);
+        }
+        if core::any::TypeId::of::<S>() != self.service_id().service {
+            return Err(ServerError::ServiceMismatch {
+                client: alloc::format!("{}", self.service_id()),
+                requested: alloc::string::String::from(core::any::type_name::<S>()),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            });
+        }
+
+        super::call::answer_or_closed(self.device.submit_blocking(move |server| {
+            let server = (server as &mut dyn Any)
+                .downcast_mut::<S>()
+                .expect("the service id check above should match the server type");
+            // SAFETY: caller upholds `ServerStreamInterop::enqueue_external`.
+            unsafe { server.enqueue_external(input_bindings, output_bindings, stream_id, f) }
+        }))
     }
 
     /// Returns a resource handle containing the given data. [`create`](Self::create) takes

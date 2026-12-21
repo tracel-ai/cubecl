@@ -1261,6 +1261,46 @@ pub trait ServerStorage: Server {
     ) -> Result<ManagedResource<<Self::Storage as StorageAllocator>::Resource>, ServerError>;
 }
 
+/// Stream-ordered interop for running native backend calls (such as custom
+/// kernels, collective libraries, or transport callbacks) directly on the
+/// server's active stream without host synchronization and while remaining safe
+/// inside graph capture.
+///
+/// Kept off [`Server`] so that trait stays object-safe.
+pub trait ServerStreamInterop: Server {
+    /// Backend-native stream handle passed to the interop callback.
+    type RawStream;
+    /// Backend-native device buffer handle resolved for each binding.
+    type RawBuffer;
+
+    /// Invoke `f` with the active stream handle and resolved device buffers for
+    /// `inputs` and `outputs`, ordered behind the streams owning those buffers
+    /// and tracked by capture and failure bookkeeping.
+    ///
+    /// The final `bool` argument reports whether the stream is currently
+    /// recording a graph capture.
+    ///
+    /// # Safety
+    ///
+    /// `f` must only enqueue stream-ordered work on the supplied stream (or
+    /// capture-safe nodes while `capturing` is `true`), must not perform host
+    /// synchronization that would abort an active capture, must not retain the
+    /// raw stream or buffer handles beyond the call, and must only mutate the
+    /// memory represented by `outputs`.
+    unsafe fn enqueue_external<R>(
+        &mut self,
+        inputs: Vec<BufferBinding>,
+        outputs: Vec<BufferBinding>,
+        stream_id: StreamId,
+        f: impl FnOnce(
+            Self::RawStream,
+            &[Self::RawBuffer],
+            &[Self::RawBuffer],
+            bool,
+        ) -> Result<R, ServerError>,
+    ) -> Result<R, ServerError>;
+}
+
 /// An ID unique to any unordered combination of devices.
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub struct CommunicationId {

@@ -20,7 +20,7 @@ use crate::memory_management::{ManagedMemoryHandle, MemoryAllocationMode, Stream
 use crate::server::{
     BufferBinding, CommunicationTiming, ComputeWait, CopyDescriptor, CubeCount, Handle,
     KernelArguments, PeerAccess, ProfileError, ProfilingToken, Reduction, SendOutcome, SendReport,
-    Server, ServerCommunication, ServerError, ServerStorage, ServerUtilities,
+    Server, ServerCommunication, ServerError, ServerStorage, ServerStreamInterop, ServerUtilities,
 };
 use crate::storage::{HostImport, ManagedResource, StorageAllocator};
 
@@ -555,6 +555,30 @@ impl<S: DeferredRunner> ServerStorage for DeferredServer<S> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
+impl<S: DeferredRunner + ServerStreamInterop> ServerStreamInterop for DeferredServer<S> {
+    type RawStream = S::RawStream;
+    type RawBuffer = S::RawBuffer;
+
+    #[inline]
+    unsafe fn enqueue_external<R>(
+        &mut self,
+        inputs: Vec<BufferBinding>,
+        outputs: Vec<BufferBinding>,
+        stream_id: StreamId,
+        f: impl FnOnce(
+            Self::RawStream,
+            &[Self::RawBuffer],
+            &[Self::RawBuffer],
+            bool,
+        ) -> Result<R, ServerError>,
+    ) -> Result<R, ServerError> {
+        self.resolve_pending();
+        // SAFETY: caller upholds `ServerStreamInterop::enqueue_external`.
+        unsafe { self.inner.enqueue_external(inputs, outputs, stream_id, f) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,5 +659,76 @@ mod tests {
             .expect_err("a refusal no room fixes should be reported");
 
         assert!(server.inner().events.is_empty());
+    }
+
+    #[cfg(multi_threading)]
+    #[test]
+    fn enqueue_external_resolves_pending_launches_first() {
+        use crate::deferral::fake_runner::kernel;
+        use crate::execution::{IssuedLaunch, LaunchPurpose};
+
+        let mut server = server();
+        let stream = StreamId { value: 1 };
+        IssuedLaunch::unrecorded(LaunchPurpose::Work).run(|| {
+            // SAFETY: the fake server dispatches nothing to a device.
+            unsafe {
+                server.launch(
+                    kernel(1),
+                    CubeCount::Static(1, 1, 1),
+                    KernelArguments::default(),
+                    stream,
+                    LaunchMode::Execute,
+                );
+            }
+        });
+
+        // SAFETY: the fake server executes the closure synchronously with no device work.
+        let value = unsafe {
+            server.enqueue_external(Vec::new(), Vec::new(), stream, |s, ins, outs, capturing| {
+                assert_eq!(s, stream);
+                assert!(ins.is_empty() && outs.is_empty() && !capturing);
+                Ok(42usize)
+            })
+        }
+        .expect("enqueue_external should succeed on the fake server");
+
+        assert_eq!(value, 42);
+        assert_eq!(
+            server.inner().events,
+            [
+                Event::Launch(1, LaunchPurpose::Work, false),
+                Event::External(stream, 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn client_enqueue_external_runs_on_matching_server_and_rejects_mismatch() {
+        let id = DeviceId::new(u16::MAX - 3, 0);
+        let client =
+            cubecl_runtime::client::Client::try_init(id, DeferredServer::<FakeServer>::init(id))
+                .expect("the test device should have no server registered yet");
+
+        // SAFETY: the fake server executes the closure synchronously with no device work.
+        let value = unsafe {
+            client.enqueue_external::<DeferredServer<FakeServer>, _>(
+                &[],
+                &[],
+                |_, ins, outs, capturing| {
+                    assert!(ins.is_empty() && outs.is_empty() && !capturing);
+                    Ok(7usize)
+                },
+            )
+        }
+        .expect("matching server type should run enqueue_external");
+        assert_eq!(value, 7);
+
+        // SAFETY: the service-id check rejects before invoking the closure.
+        let err =
+            unsafe { client.enqueue_external::<FakeServer, _>(&[], &[], |_, _, _, _| Ok(())) };
+        assert!(
+            matches!(err, Err(ServerError::ServiceMismatch { .. })),
+            "mismatched server type should return ServiceMismatch: {err:?}"
+        );
     }
 }

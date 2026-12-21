@@ -31,7 +31,7 @@ use crate::memory_management::{
 use crate::server::{
     BufferBinding, CopyDescriptor, CubeCount, DeviceCaptures, IoError, KernelArguments,
     LaunchError, ProfileError, ProfilingToken, Server, ServerCommunication, ServerError,
-    ServerStorage, ServerUtilities,
+    ServerStorage, ServerStreamInterop, ServerUtilities,
 };
 use crate::storage::{BytesResource, BytesStorage, ManagedResource};
 use crate::stream::Placement;
@@ -166,6 +166,8 @@ pub enum Event {
     NonExecute(LaunchMode),
     /// Room made for a refused allocation, retried.
     Reclaim,
+    /// A stream-ordered external callback on the stream with `(inputs, outputs)` counts.
+    External(StreamId, usize, usize),
 }
 
 /// The fake server: records [`Event`]s, loads through a real [`KernelLoader`], and refuses the
@@ -487,5 +489,27 @@ impl DeferredRunner for FakeServer {
     fn reclaim_and_initialize(&mut self, _retry: AllocationRetry) -> Result<(), ServerError> {
         self.events.push(Event::Reclaim);
         Ok(())
+    }
+}
+
+impl ServerStreamInterop for FakeServer {
+    type RawStream = StreamId;
+    type RawBuffer = BufferBinding;
+
+    unsafe fn enqueue_external<R>(
+        &mut self,
+        inputs: Vec<BufferBinding>,
+        outputs: Vec<BufferBinding>,
+        stream_id: StreamId,
+        f: impl FnOnce(
+            Self::RawStream,
+            &[Self::RawBuffer],
+            &[Self::RawBuffer],
+            bool,
+        ) -> Result<R, ServerError>,
+    ) -> Result<R, ServerError> {
+        self.events
+            .push(Event::External(stream_id, inputs.len(), outputs.len()));
+        f(stream_id, &inputs, &outputs, false)
     }
 }
