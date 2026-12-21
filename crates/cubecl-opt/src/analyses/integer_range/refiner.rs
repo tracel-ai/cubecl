@@ -1,0 +1,545 @@
+use alloc::vec::Vec;
+use cubecl_ir::{
+    dialect::{
+        OperationPtrExt,
+        branch::{self, IsExitTerminator},
+        cf::BranchConditionalOp,
+        cmp::{
+            IEqualOp, INotEqualOp, SGreaterThanOp, SGreaterThanOrEqualOp, SLessThanOp,
+            SLessThanOrEqualOp, UGreaterThanOp, UGreaterThanOrEqualOp, ULessThanOp,
+            ULessThanOrEqualOp,
+        },
+        math::{SRemOp, URemOp},
+        scf,
+    },
+    interfaces::{ConstantAttr, control_flow::LoopBoundsInterface},
+    prelude::*,
+};
+use pliron::{
+    attribute::attr_cast,
+    basic_block::BasicBlock,
+    graph::{
+        dominance::DomInfo,
+        find_ancestor_op_of_op_in_region,
+        walkers::{IRNode, uninterruptible::immutable::walk_op},
+    },
+    region::Region,
+    value::DefiningEntity,
+};
+
+use super::domain::{Congruence, IntDomain, IntRange};
+
+/// Relation between two integer values, or divisibility of the first by the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PredicateKind {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    Divisible,
+}
+
+/// A fact `lhs kind rhs` about two values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Predicate {
+    pub kind: PredicateKind,
+    pub lhs: Value,
+    pub rhs: Value,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Scope {
+    Region(Ptr<Region>),
+    StrictlyAfter(Ptr<Operation>),
+    Subtree(Ptr<BasicBlock>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fact {
+    predicate: Predicate,
+    scope: Scope,
+}
+
+/// Narrows the range of a value with the conditions that dominate a use of it.
+///
+/// A condition holds in the arm it guards, and after an `if` whose other arm never continues.
+#[derive(Default)]
+pub(crate) struct PredicateRefiner {
+    facts: Vec<Fact>,
+    dom_info: DomInfo,
+}
+
+impl PredicateKind {
+    pub fn of_op(ctx: &Context, op: Ptr<Operation>) -> Option<Self> {
+        let id = op.dyn_op(ctx).get_opid();
+        let table = [
+            (SLessThanOp::get_opid_static(), Self::Lt),
+            (ULessThanOp::get_opid_static(), Self::Lt),
+            (SLessThanOrEqualOp::get_opid_static(), Self::Le),
+            (ULessThanOrEqualOp::get_opid_static(), Self::Le),
+            (SGreaterThanOp::get_opid_static(), Self::Gt),
+            (UGreaterThanOp::get_opid_static(), Self::Gt),
+            (SGreaterThanOrEqualOp::get_opid_static(), Self::Ge),
+            (UGreaterThanOrEqualOp::get_opid_static(), Self::Ge),
+            (IEqualOp::get_opid_static(), Self::Eq),
+            (INotEqualOp::get_opid_static(), Self::Ne),
+        ];
+        table
+            .into_iter()
+            .find(|(known, _)| *known == id)
+            .map(|(_, kind)| kind)
+    }
+
+    /// The relation that holds when this one does not, if it can be stated.
+    pub fn negate(&self) -> Option<Self> {
+        match self {
+            Self::Lt => Some(Self::Ge),
+            Self::Le => Some(Self::Gt),
+            Self::Gt => Some(Self::Le),
+            Self::Ge => Some(Self::Lt),
+            Self::Eq => Some(Self::Ne),
+            Self::Ne => Some(Self::Eq),
+            Self::Divisible => None,
+        }
+    }
+
+    /// The relation seen from the other operand.
+    pub fn mirror(&self) -> Option<Self> {
+        match self {
+            Self::Lt => Some(Self::Gt),
+            Self::Le => Some(Self::Ge),
+            Self::Gt => Some(Self::Lt),
+            Self::Ge => Some(Self::Le),
+            Self::Eq => Some(Self::Eq),
+            Self::Ne => Some(Self::Ne),
+            Self::Divisible => None,
+        }
+    }
+
+    /// Whether `lhs kind rhs` holds for every pair of values, or for none.
+    pub fn decide(&self, lhs: &IntDomain, rhs: &IntDomain) -> Option<bool> {
+        match self {
+            Self::Lt => Self::strictly_below(lhs, rhs),
+            Self::Gt => Self::strictly_below(rhs, lhs),
+            Self::Le => Self::weakly_below(lhs, rhs),
+            Self::Ge => Self::weakly_below(rhs, lhs),
+            Self::Eq => Self::equal(lhs, rhs),
+            Self::Ne => Self::equal(lhs, rhs).map(|equal| !equal),
+            Self::Divisible => None,
+        }
+    }
+
+    /// `subject` restricted to the values that satisfy `subject kind bound`.
+    pub fn narrow(&self, subject: &IntDomain, bound: &IntDomain) -> IntDomain {
+        let range = subject
+            .range
+            .intersect(&self.allowed(subject, bound))
+            .unwrap_or(subject.range);
+        let constant = bound.range.as_constant();
+        let range = match (self, constant) {
+            (Self::Ne, Some(value)) => range.excluding(value),
+            _ => range,
+        };
+        let congruence = match (self, constant.map(u128::try_from)) {
+            (Self::Divisible, Some(Ok(modulus @ 1..)))
+                if subject.congruence == Congruence::any() =>
+            {
+                Congruence::multiple_of(modulus)
+            }
+            _ => subject.congruence,
+        };
+        IntDomain {
+            range,
+            congruence,
+            ..*subject
+        }
+        .normalize()
+    }
+
+    fn allowed(&self, subject: &IntDomain, bound: &IntDomain) -> IntRange {
+        let (min, max) = (subject.type_min(), subject.type_max());
+        match self {
+            Self::Lt => IntRange {
+                min,
+                max: bound.range.max.saturating_sub(1),
+            },
+            Self::Le => IntRange {
+                min,
+                max: bound.range.max,
+            },
+            Self::Gt => IntRange {
+                min: bound.range.min.saturating_add(1),
+                max,
+            },
+            Self::Ge => IntRange {
+                min: bound.range.min,
+                max,
+            },
+            Self::Eq => bound.range,
+            Self::Ne | Self::Divisible => IntRange { min, max },
+        }
+    }
+
+    fn strictly_below(lhs: &IntDomain, rhs: &IntDomain) -> Option<bool> {
+        match (
+            lhs.range.max < rhs.range.min,
+            lhs.range.min >= rhs.range.max,
+        ) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        }
+    }
+
+    fn weakly_below(lhs: &IntDomain, rhs: &IntDomain) -> Option<bool> {
+        match (
+            lhs.range.max <= rhs.range.min,
+            lhs.range.min > rhs.range.max,
+        ) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        }
+    }
+
+    fn equal(lhs: &IntDomain, rhs: &IntDomain) -> Option<bool> {
+        let same_constant =
+            lhs.range.as_constant().is_some() && lhs.range.as_constant() == rhs.range.as_constant();
+        match (same_constant, lhs.range.intersect(&rhs.range).is_none()) {
+            (true, _) => Some(true),
+            (_, true) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+impl Predicate {
+    pub fn negate(&self) -> Option<Self> {
+        self.kind.negate().map(|kind| Self { kind, ..*self })
+    }
+
+    /// The relation this predicate states about `value`, and the value it is related to.
+    pub fn constraint_on(&self, value: Value) -> Option<(PredicateKind, Value)> {
+        match (self.lhs == value, self.rhs == value) {
+            (true, _) => Some((self.kind, self.rhs)),
+            (_, true) => self.kind.mirror().map(|kind| (kind, self.lhs)),
+            _ => None,
+        }
+    }
+}
+
+impl PredicateRefiner {
+    /// Gathers the conditions of every `if`, conditional branch and loop under `root`.
+    pub fn collect(&mut self, ctx: &Context, root: Ptr<Operation>) {
+        let mut found = Vec::new();
+        walk_op(
+            ctx,
+            &mut found,
+            &WALKCONFIG_ANY,
+            root,
+            |ctx, found, node| {
+                if let IRNode::Operation(op) = node {
+                    found.extend(Self::facts_of(ctx, op));
+                }
+            },
+        );
+        self.facts.extend(found);
+    }
+
+    /// `domain`, the range of `value`, narrowed by the facts that hold at `at`. `domains`
+    /// gives the range of the other value of a fact.
+    pub fn refine(
+        &mut self,
+        ctx: &Context,
+        value: Value,
+        at: Ptr<Operation>,
+        domain: IntDomain,
+        domains: &dyn Fn(Value) -> Option<IntDomain>,
+    ) -> IntDomain {
+        let Self { facts, dom_info } = self;
+        facts
+            .iter()
+            .filter_map(|fact| fact.predicate.constraint_on(value).map(|c| (fact, c)))
+            .filter(|(fact, _)| Self::holds_at(dom_info, ctx, fact.scope, at))
+            .fold(domain, |current, (_, (kind, other))| match domains(other) {
+                Some(bound) => kind.narrow(&current, &bound),
+                None => current,
+            })
+    }
+
+    /// Whether a fact states `value < bound` at `at`.
+    pub fn proves_lt(
+        &mut self,
+        ctx: &Context,
+        value: Value,
+        bound: Value,
+        at: Ptr<Operation>,
+    ) -> bool {
+        let Self { facts, dom_info } = self;
+        facts.iter().any(|fact| {
+            let states_lt = fact.predicate.constraint_on(value) == Some((PredicateKind::Lt, bound));
+            states_lt && Self::holds_at(dom_info, ctx, fact.scope, at)
+        })
+    }
+}
+
+impl PredicateRefiner {
+    fn facts_of(ctx: &Context, op: Ptr<Operation>) -> Vec<Fact> {
+        let mut facts = Self::loop_facts(ctx, op);
+        facts.extend(Self::if_facts(ctx, op));
+        facts.extend(Self::branch_facts(ctx, op));
+        facts
+    }
+
+    fn loop_facts(ctx: &Context, op: Ptr<Operation>) -> Vec<Fact> {
+        let Some(bounds) = op.cast::<dyn LoopBoundsInterface>(ctx) else {
+            return Vec::new();
+        };
+        let induction = bounds.induction_var(ctx);
+        let DefiningEntity::Block(body) = induction.defining_entity() else {
+            return Vec::new();
+        };
+        let Some(region) = body.deref(ctx).get_parent_region() else {
+            return Vec::new();
+        };
+        let predicates = [
+            Predicate {
+                kind: PredicateKind::Lt,
+                lhs: induction,
+                rhs: bounds.end(ctx),
+            },
+            Predicate {
+                kind: PredicateKind::Ge,
+                lhs: induction,
+                rhs: bounds.start(ctx),
+            },
+        ];
+        Self::facts_for(&predicates, true, Scope::Region(region))
+    }
+
+    fn if_facts(ctx: &Context, op: Ptr<Operation>) -> Vec<Fact> {
+        let Some((condition, arms)) = Self::arms_of(ctx, op) else {
+            return Vec::new();
+        };
+        let predicates = Self::predicates_of(ctx, condition);
+        let mut facts = Vec::new();
+        for (index, (region, block)) in arms.into_iter().enumerate() {
+            let holds_in_arm = index == 0;
+            facts.extend(Self::facts_for(
+                &predicates,
+                holds_in_arm,
+                Scope::Region(region),
+            ));
+            let survives = Self::exits(ctx, block);
+            facts.extend(Self::guard_facts(&predicates, survives, holds_in_arm, op));
+        }
+        facts
+    }
+
+    fn branch_facts(ctx: &Context, op: Ptr<Operation>) -> Vec<Fact> {
+        if !op.is_op::<BranchConditionalOp>(ctx) {
+            return Vec::new();
+        }
+        let predicates = Self::predicates_of(ctx, op.operand(ctx, 0));
+        let mut facts = Vec::new();
+        for index in 0..2 {
+            let successor = op.deref(ctx).get_successor(index);
+            let holds_in_successor = index == 0;
+            let single_entry = successor.uses(ctx).into_iter().count() == 1;
+            facts.extend(match single_entry {
+                true => Self::facts_for(&predicates, holds_in_successor, Scope::Subtree(successor)),
+                false => Vec::new(),
+            });
+            let survives = Self::exits(ctx, successor);
+            facts.extend(Self::guard_facts(
+                &predicates,
+                survives,
+                holds_in_successor,
+                op,
+            ));
+        }
+        facts
+    }
+
+    /// Facts for the code after `op` when the arm that exits is the one where `holds_in_arm`.
+    fn guard_facts(
+        predicates: &[Predicate],
+        exits: bool,
+        holds_in_arm: bool,
+        op: Ptr<Operation>,
+    ) -> Vec<Fact> {
+        match exits {
+            true => Self::facts_for(predicates, !holds_in_arm, Scope::StrictlyAfter(op)),
+            false => Vec::new(),
+        }
+    }
+
+    fn facts_for(predicates: &[Predicate], holds: bool, scope: Scope) -> Vec<Fact> {
+        predicates
+            .iter()
+            .filter_map(|predicate| match holds {
+                true => Some(*predicate),
+                false => predicate.negate(),
+            })
+            .map(|predicate| Fact { predicate, scope })
+            .collect()
+    }
+
+    /// The condition of a structured `if` and its `(region, block)` arms, then first.
+    fn arms_of(
+        ctx: &Context,
+        op: Ptr<Operation>,
+    ) -> Option<(Value, [(Ptr<Region>, Ptr<BasicBlock>); 2])> {
+        if let Some(if_op) = op.as_op::<scf::IfOp>(ctx) {
+            return Some((
+                if_op.condition(ctx),
+                [
+                    (if_op.then_region(ctx), if_op.then_block(ctx)),
+                    (if_op.else_region(ctx), if_op.else_block(ctx)),
+                ],
+            ));
+        }
+        let if_op = op.as_op::<branch::IfOp>(ctx)?;
+        Some((
+            if_op.condition(ctx),
+            [
+                (if_op.then_region(ctx), if_op.then_block(ctx)),
+                (if_op.else_region(ctx), if_op.else_block(ctx)),
+            ],
+        ))
+    }
+
+    /// The comparison that defines `condition`, plus the divisibility it states when it tests a
+    /// remainder against zero.
+    fn predicates_of(ctx: &Context, condition: Value) -> Vec<Predicate> {
+        let Some(def) = condition.defining_op() else {
+            return Vec::new();
+        };
+        let Some(kind) = PredicateKind::of_op(ctx, def) else {
+            return Vec::new();
+        };
+        let (lhs, rhs) = (def.operand(ctx, 0), def.operand(ctx, 1));
+        let mut predicates = vec![Predicate { kind, lhs, rhs }];
+        predicates.extend(Self::divisibility(ctx, def, kind));
+        predicates
+    }
+
+    fn divisibility(
+        ctx: &Context,
+        comparison: Ptr<Operation>,
+        kind: PredicateKind,
+    ) -> Option<Predicate> {
+        let rem = comparison.operand(ctx, 0).defining_op()?;
+        let is_rem = rem.is_op::<SRemOp>(ctx) || rem.is_op::<URemOp>(ctx);
+        let zero = const_operands(ctx, comparison).pop()??;
+        let tests_zero = attr_cast::<dyn ConstantAttr>(&*zero)?
+            .as_int(ctx)
+            .is_some_and(|int| int.is_zero());
+        (is_rem && tests_zero && kind == PredicateKind::Eq).then(|| Predicate {
+            kind: PredicateKind::Divisible,
+            lhs: rem.operand(ctx, 0),
+            rhs: rem.operand(ctx, 1),
+        })
+    }
+
+    /// Whether control never leaves `block` for the code that follows it.
+    fn exits(ctx: &Context, block: Ptr<BasicBlock>) -> bool {
+        block
+            .deref(ctx)
+            .get_terminator(ctx)
+            .is_some_and(|terminator| terminator.impls::<dyn IsExitTerminator>(ctx))
+    }
+
+    fn holds_at(dom_info: &mut DomInfo, ctx: &Context, scope: Scope, at: Ptr<Operation>) -> bool {
+        match scope {
+            Scope::Region(region) => find_ancestor_op_of_op_in_region(ctx, at, region).is_some(),
+            Scope::StrictlyAfter(op) => dom_info.op_strictly_dominates_op(ctx, op, at),
+            Scope::Subtree(block) => Self::in_subtree(dom_info, ctx, block, at),
+        }
+    }
+
+    fn in_subtree(
+        dom_info: &mut DomInfo,
+        ctx: &Context,
+        root: Ptr<BasicBlock>,
+        at: Ptr<Operation>,
+    ) -> bool {
+        let Some(region) = root.deref(ctx).get_parent_region() else {
+            return false;
+        };
+        let Some(block) = find_ancestor_op_of_op_in_region(ctx, at, region)
+            .and_then(|ancestor| ancestor.deref(ctx).get_parent_block())
+        else {
+            return false;
+        };
+        dom_info.get_dom_tree(ctx, region).dominates(&root, &block)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u32_domain(min: i128, max: i128) -> IntDomain {
+        IntDomain::with_range(IntRange::new(min, max), 32, false)
+    }
+
+    fn constant(value: i128) -> IntDomain {
+        IntDomain::singleton(value, 32, false)
+    }
+
+    #[test]
+    fn refine_lt_tightens_upper_bound() {
+        let narrowed = PredicateKind::Lt.narrow(&u32_domain(0, 100), &u32_domain(0, 10));
+        assert_eq!(narrowed.range, IntRange::new(0, 9));
+    }
+
+    #[test]
+    fn refine_ge_tightens_lower_bound() {
+        let narrowed = PredicateKind::Ge.narrow(&u32_domain(0, 100), &u32_domain(5, 50));
+        assert_eq!(narrowed.range, IntRange::new(5, 100));
+    }
+
+    #[test]
+    fn refine_eq_narrows_to_singleton() {
+        let narrowed = PredicateKind::Eq.narrow(&u32_domain(0, 100), &constant(7));
+        assert_eq!(narrowed, constant(7));
+    }
+
+    #[test]
+    fn refine_ne_trims_an_end() {
+        let narrowed = PredicateKind::Ne.narrow(&u32_domain(0, 5), &constant(0));
+        assert_eq!(narrowed.range, IntRange::new(1, 5));
+    }
+
+    #[test]
+    fn refine_divisible_updates_congruence() {
+        let narrowed = PredicateKind::Divisible.narrow(&u32_domain(0, 100), &constant(8));
+        assert_eq!(narrowed.congruence, Congruence::multiple_of(8));
+        assert_eq!(narrowed.range, IntRange::new(0, 96));
+    }
+
+    #[test]
+    fn refine_unreachable_guard_keeps_negated_predicate() {
+        assert_eq!(PredicateKind::Lt.negate(), Some(PredicateKind::Ge));
+        assert_eq!(PredicateKind::Ne.negate(), Some(PredicateKind::Eq));
+        assert_eq!(PredicateKind::Divisible.negate(), None);
+        let guarded = PredicateKind::Lt.negate().and_then(|kind| kind.negate());
+        assert_eq!(guarded, Some(PredicateKind::Lt));
+    }
+
+    #[test]
+    fn decide_reports_only_certain_outcomes() {
+        let (low, high) = (u32_domain(0, 3), u32_domain(4, 9));
+        assert_eq!(PredicateKind::Lt.decide(&low, &high), Some(true));
+        assert_eq!(PredicateKind::Ge.decide(&low, &high), Some(false));
+        assert_eq!(PredicateKind::Eq.decide(&low, &high), Some(false));
+        assert_eq!(PredicateKind::Lt.decide(&low, &u32_domain(2, 9)), None);
+        assert_eq!(
+            PredicateKind::Eq.decide(&constant(5), &constant(5)),
+            Some(true)
+        );
+    }
+}

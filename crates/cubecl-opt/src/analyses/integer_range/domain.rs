@@ -11,7 +11,9 @@ pub struct IntRange {
 /// The set of integers `x` with `x = remainder (mod modulus)`.
 ///
 /// A modulus of `0` is the exact constant `remainder`, and a modulus of `1` is every integer.
-/// Any other modulus keeps `remainder` in `0..modulus`.
+///
+/// # Assumptions
+/// `modulus == 0` or `0 <= remainder < modulus`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Congruence {
     pub modulus: u128,
@@ -26,6 +28,10 @@ pub struct Congruence {
 /// # Assumptions
 /// `bit_width` is in `1..=64`, `range` lies inside the type's range, and both operands of a
 /// binary function share `bit_width` and `signed`.
+///
+/// # Guarantees
+/// Every result contains all values the operation produces under wrapping two's-complement
+/// arithmetic. `shr` is arithmetic when `signed` and logical otherwise.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IntDomain {
     pub range: IntRange,
@@ -79,10 +85,27 @@ impl IntRange {
         self.contains(0)
     }
 
+    /// The range without `value` when it is one of the ends, else unchanged.
+    pub fn excluding(&self, value: i128) -> Self {
+        match (self.min == value, self.max == value) {
+            (true, false) => Self {
+                min: value + 1,
+                max: self.max,
+            },
+            (false, true) => Self {
+                min: self.min,
+                max: value - 1,
+            },
+            _ => *self,
+        }
+    }
+
     pub fn as_constant(&self) -> Option<i128> {
         (self.min == self.max).then_some(self.min)
     }
+}
 
+impl IntRange {
     fn hull(values: &[Option<i128>]) -> Option<Self> {
         let mut hull: Option<Self> = None;
         for value in values {
@@ -106,6 +129,10 @@ impl Congruence {
             modulus: 0,
             remainder: value,
         }
+    }
+
+    pub fn multiple_of(modulus: u128) -> Self {
+        Self::reduced(modulus, 0)
     }
 
     pub fn join(&self, other: &Self) -> Self {
@@ -139,11 +166,17 @@ impl Congruence {
                 .contains(self.remainder)
                 .then(|| IntRange::singleton(self.remainder));
         }
-        let min = range.min + (self.remainder - range.min).rem_euclid(modulus);
-        let max = range.max - (range.max - self.remainder).rem_euclid(modulus);
+        let min = range
+            .min
+            .checked_add(self.remainder.checked_sub(range.min)?.rem_euclid(modulus))?;
+        let max = range
+            .max
+            .checked_sub(range.max.checked_sub(self.remainder)?.rem_euclid(modulus))?;
         (min <= max).then_some(IntRange { min, max })
     }
+}
 
+impl Congruence {
     fn reduced(modulus: u128, remainder: i128) -> Self {
         match (modulus, i128::try_from(modulus)) {
             (0, _) => Self::constant(remainder),
@@ -256,6 +289,29 @@ impl IntDomain {
         .normalize()
     }
 
+    /// The values `start + k * step` that stay below `end`, for a loop whose `step` is positive.
+    pub fn induction(start: &Self, end: &Self, step: &Self) -> Self {
+        if step.range.min <= 0 {
+            return start.unknown();
+        }
+        let max = end.range.max.saturating_sub(1).max(start.range.min);
+        let congruence = match step.range.as_constant().map(u128::try_from) {
+            Some(Ok(stride)) => Congruence::multiple_of(stride).add(&start.congruence),
+            _ => Congruence::any(),
+        };
+        let range = IntRange {
+            min: start.range.min,
+            max,
+        };
+        start.exact(Some(range), congruence)
+    }
+
+    /// The domain of this value converted to another integer type, the full range of the target
+    /// when a value may not fit.
+    pub fn to_type(&self, bit_width: u8, signed: bool) -> Self {
+        Self::top(bit_width, signed).exact(Some(self.range), self.congruence)
+    }
+
     pub fn add(&self, other: &Self) -> Self {
         let range = IntRange::hull(&[
             self.range.min.checked_add(other.range.min),
@@ -355,7 +411,9 @@ impl IntDomain {
         }
         .normalize()
     }
+}
 
+impl IntDomain {
     fn unknown(&self) -> Self {
         Self::top(self.bit_width, self.signed)
     }
@@ -423,6 +481,13 @@ impl IntDomainState {
             (Self::Uninitialized, state) | (state, Self::Uninitialized) => *state,
             (Self::Top, _) | (_, Self::Top) => Self::Top,
             (Self::Bounded(left), Self::Bounded(right)) => Self::Bounded(left.join(right)),
+        }
+    }
+
+    pub fn widen(&self, next: &Self) -> Self {
+        match (self, next) {
+            (Self::Bounded(left), Self::Bounded(right)) => Self::Bounded(left.widen(right)),
+            _ => self.join(next),
         }
     }
 }
@@ -589,6 +654,35 @@ mod tests {
         assert_eq!(IntDomainState::Uninitialized.join(&state), state);
         assert_eq!(state.join(&IntDomainState::Top), IntDomainState::Top);
         assert_eq!(state.join(&state), state);
+    }
+
+    #[test]
+    fn induction_bounded_by_end_and_stride() {
+        let counter = IntDomain::induction(&constant(2), &u32_domain(0, 10), &constant(4));
+        assert_eq!(counter.range, IntRange::new(2, 6));
+        assert_eq!(
+            counter.congruence,
+            Congruence {
+                modulus: 4,
+                remainder: 2
+            }
+        );
+    }
+
+    #[test]
+    fn induction_non_positive_step_is_top() {
+        let counter = IntDomain::induction(&constant(0), &constant(10), &u32_domain(0, 1));
+        assert_eq!(counter, IntDomain::top(32, false));
+    }
+
+    #[test]
+    fn to_type_keeps_fitting_range_and_widens_otherwise() {
+        let narrow = u32_domain(0, 200).to_type(8, false);
+        assert_eq!(narrow.range, IntRange::new(0, 200));
+        assert_eq!(
+            u32_domain(0, 300).to_type(8, false),
+            IntDomain::top(8, false)
+        );
     }
 
     #[test]
