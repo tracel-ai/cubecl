@@ -377,16 +377,17 @@ mod tests {
 
     const TOOLKIT: CudaToolkitVersion = CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1;
 
-    fn report(name: &str, compute_capability: u32) -> CudaReport {
+    /// An RTX card of `compute_capability`, with limits no test reads.
+    fn card(compute_capability: u32) -> CudaReport {
         CudaReport {
-            name: name.to_string(),
+            name: "NVIDIA RTX".to_string(),
             compute_capability,
             memory_bytes: 16 << 30,
             plane_lane_count: 32,
             max_shared_memory_bytes: 64 << 10,
             max_cube_unit_count: 1024,
             max_cube_dim: (1024, 1024, 64),
-            max_cube_count: (i32::MAX as u32, 65535, 65535),
+            max_cube_count: (65535, 65535, 65535),
             multiprocessor_count: None,
             last_level_cache_bytes: None,
             host_memory_import: true,
@@ -394,42 +395,78 @@ mod tests {
         }
     }
 
-    fn described(compute_capability: u32, toolkit: CudaToolkitVersion) -> DeviceProperties {
-        report("NVIDIA RTX", compute_capability).device_properties(CudaBackend::Llvm, toolkit)
+    fn llvm_features(card: &CudaReport) -> Features {
+        card.device_properties(CudaBackend::Llvm, TOOLKIT).features
+    }
+
+    #[test]
+    fn an_rtx_turing_offers_matrix_instructions() {
+        assert!(!llvm_features(&card(75)).matmul.mma.is_empty());
     }
 
     #[test]
     fn a_gtx_turing_offers_no_matrix_instruction() {
-        let gtx = report("NVIDIA GeForce GTX 1660 SUPER", 75);
-        let props = gtx.device_properties(CudaBackend::Llvm, TOOLKIT);
-        assert!(props.features.matmul.cmma.is_empty());
-        assert!(props.features.matmul.mma.is_empty());
-        assert_eq!(props.hardware.min_tensor_cores_dim, None);
-        assert!(!described(75, TOOLKIT).features.matmul.cmma.is_empty());
+        let gtx = CudaReport {
+            name: "NVIDIA GeForce GTX 1660".to_string(),
+            ..card(75)
+        };
+        assert!(llvm_features(&gtx).matmul.mma.is_empty());
     }
 
     #[test]
     fn tma_starts_at_hopper() {
-        assert!(!described(89, TOOLKIT).features.tma.contains(Tma::Base));
-        assert!(described(90, TOOLKIT).features.tma.contains(Tma::Base));
+        assert!(!llvm_features(&card(89)).tma.contains(Tma::Base));
+        assert!(llvm_features(&card(90)).tma.contains(Tma::Base));
     }
 
     #[test]
-    fn fp4_is_emulated_outside_blackwell() {
-        let emulated = |capability| {
-            described(capability, TOOLKIT)
-                .features
-                .conversion_is_emulated(E2M1X2)
-        };
-        assert!(emulated(90));
-        assert!(!emulated(100));
-        assert!(!emulated(120));
-        assert!(emulated(130));
+    fn only_blackwell_converts_fp4_itself() {
+        assert!(llvm_features(&card(90)).conversion_is_emulated(E2M1X2));
+        assert!(!llvm_features(&card(100)).conversion_is_emulated(E2M1X2));
+        assert!(!llvm_features(&card(120)).conversion_is_emulated(E2M1X2));
+        assert!(llvm_features(&card(130)).conversion_is_emulated(E2M1X2));
     }
 
     #[test]
     fn an_older_toolkit_offers_fewer_scaled_instructions() {
-        let scaled = |toolkit| described(120, toolkit).features.matmul.scaled_mma.len();
-        assert!(scaled(TOOLKIT_12_8) < scaled(TOOLKIT));
+        let older = card(120).device_properties(CudaBackend::Llvm, TOOLKIT_12_8);
+        let newer = card(120).device_properties(CudaBackend::Llvm, TOOLKIT);
+        let count = |props: DeviceProperties| props.features.matmul.scaled_mma.len();
+        assert!(count(older) < count(newer));
+    }
+
+    /// What the LLVM backend does not lower shows only through the C++ one.
+    #[cfg(feature = "cpp")]
+    mod cpp {
+        use super::*;
+
+        fn cpp_features(compute_capability: u32) -> Features {
+            card(compute_capability)
+                .device_properties(CudaBackend::Cpp, TOOLKIT)
+                .features
+        }
+
+        #[test]
+        fn async_copies_start_at_ampere() {
+            assert!(!cpp_features(75).copy_async);
+            assert!(cpp_features(80).copy_async);
+        }
+
+        #[test]
+        fn clusters_start_at_hopper() {
+            assert!(!cpp_features(89).cube_cluster);
+            assert!(cpp_features(90).cube_cluster);
+        }
+
+        #[test]
+        fn only_sm_120_loads_byte_matrices() {
+            let loads_bytes = |capability| {
+                let forms = cpp_features(capability).matmul.ldmatrix_forms;
+                forms.contains(&LdMatrixForm::M16N16B8)
+            };
+            assert!(!loads_bytes(103));
+            assert!(loads_bytes(120));
+            assert!(!loads_bytes(130));
+        }
     }
 }

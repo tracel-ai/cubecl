@@ -111,27 +111,45 @@ impl MetalReport {
 mod tests {
     use super::*;
 
+    /// An Apple10 card on Metal 4.
+    fn card() -> MetalReport {
+        MetalReport {
+            name: "Apple M5".to_string(),
+            supports_apple7: true,
+            supports_apple10: true,
+            supports_metal4: true,
+            unified_memory: true,
+            max_buffer_bytes: 8 << 30,
+            recommended_working_set_bytes: 11 << 30,
+            max_shared_memory_bytes: 32 << 10,
+            max_cube_dim: (1024, 1024, 1024),
+            core_count: None,
+            physical: None,
+        }
+    }
+
+    fn offers_cube_matrices(card: MetalReport) -> bool {
+        !card.device_properties().features.matmul.cube_mma.is_empty()
+    }
+
     #[test]
-    fn cube_matrices_need_metal4_and_apple10() {
-        let offered = |supports_metal4, supports_apple10| {
-            let report = MetalReport {
-                name: "Apple M5".to_string(),
-                supports_apple7: true,
-                supports_apple10,
-                supports_metal4,
-                unified_memory: true,
-                max_buffer_bytes: 8 << 30,
-                recommended_working_set_bytes: 11 << 30,
-                max_shared_memory_bytes: 32 << 10,
-                max_cube_dim: (1024, 1024, 1024),
-                core_count: Some(10),
-                physical: None,
-            };
-            let props = report.device_properties();
-            !props.features.matmul.cube_mma.is_empty()
-        };
-        assert!(offered(true, true));
-        assert!(!offered(true, false));
-        assert!(!offered(false, true));
+    fn apple10_on_metal4_offers_cube_matrices() {
+        assert!(offers_cube_matrices(card()));
+    }
+
+    #[test]
+    fn cube_matrices_need_apple10() {
+        assert!(!offers_cube_matrices(MetalReport {
+            supports_apple10: false,
+            ..card()
+        }));
+    }
+
+    #[test]
+    fn cube_matrices_need_metal4() {
+        assert!(!offers_cube_matrices(MetalReport {
+            supports_metal4: false,
+            ..card()
+        }));
     }
 }
