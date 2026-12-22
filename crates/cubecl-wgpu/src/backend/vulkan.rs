@@ -18,6 +18,7 @@ use cubecl_server::compiler::CompilationError;
 use cubecl_server::kernel::CompiledKernel;
 use cubecl_spirv::{SpirvCompiler, SpirvKernel};
 use features::ExtendedFeatures;
+use plane_size::PlaneSizer;
 use tracel_ash::{
     khr::cooperative_matrix,
     nv::cooperative_matrix2,
@@ -40,6 +41,7 @@ use crate::{HostPtr, WgpuCompiler, WgpuMemory};
 
 mod features;
 pub(crate) mod host_memory;
+pub(crate) mod plane_size;
 
 pub type VkSpirvCompiler = SpirvCompiler;
 
@@ -135,6 +137,15 @@ fn request_device(
             .get_physical_device_features(adapter.raw_physical_device())
     };
 
+    let has_cooperative_matrix = extended_feat.cooperative_matrix.is_some();
+    let sizer = features.contains(Features::SUBGROUP).then(|| {
+        PlaneSizer::new(
+            adapter,
+            has_cooperative_matrix,
+            limits.max_compute_invocations_per_workgroup,
+        )
+    });
+
     let family_index = 0; //TODO
     let family_info = DeviceQueueCreateInfo::default()
         .queue_family_index(family_index)
@@ -164,6 +175,9 @@ fn request_device(
                 message: err.to_string(),
             })?
     };
+    // SAFETY: the device was just created, and wgpu enables `subgroupSizeControl` with `SUBGROUP`.
+    let sized = (sizer.flatten()).map(|sizer| unsafe { sizer.size(&vk_device) });
+    let vk_device = sized.unwrap_or(vk_device);
 
     // The default is MemoryHints::Performance, which tries to do some bigger
     // block allocations. However, we already batch allocations, so we

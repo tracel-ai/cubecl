@@ -88,12 +88,13 @@ impl SmArch {
     }
 
     /// Whether the die has tensor cores, decided by marketing name where compute capability alone
-    /// cannot tell: GTX-branded Turings report 7.5 like every other Turing and have none.
+    /// cannot tell: TU116 and TU117 report 7.5 like every other Turing and have none.
     ///
     /// # Guarantees
     ///
     /// Returns `false` below compute capability 7.0, `false` at 7.5 when `name` contains `"GTX"`
-    /// (case-insensitively), and `true` otherwise.
+    /// or has the model of a TU117 card sold without that brand as one of its words (both
+    /// case-insensitively), and `true` otherwise.
     pub fn has_tensor_cores(version: u32, name: &str) -> bool {
         has_tensor_cores(version, name)
     }
@@ -228,15 +229,27 @@ impl SmArch {
 const WMMA_SHAPES: [(u32, u32, u32); 3] = [(16, 16, 16), (32, 8, 16), (8, 32, 16)];
 const FP8_TYPES: [FloatKind; 2] = [FloatKind::E4M3, FloatKind::E5M2];
 const FP6_FP4_TYPES: [FloatKind; 3] = [FloatKind::E3M2, FloatKind::E2M3, FloatKind::E2M1];
+/// Matched as whole words, so that a `T4` or a `T10` is not taken for one of them.
+const UNBRANDED_TU117_MODELS: [&str; 9] = [
+    "T400", "T500", "T550", "T600", "T1000", "T1200", "T2000", "MX450", "MX550",
+];
 
 fn has_tensor_cores(version: u32, name: &str) -> bool {
     match version {
         // Tensor cores arrive with Volta.
         ..WMMA_MINIMUM_VERSION => false,
-        // The GTX-branded Turings are the only later dies without them.
-        75 => !name.to_uppercase().contains("GTX"),
+        // TU116 and TU117 are the only later dies without them.
+        75 => !is_tu11x(name),
         _ => true,
     }
+}
+
+fn is_tu11x(name: &str) -> bool {
+    let name = name.to_uppercase();
+    name.contains("GTX")
+        || name
+            .split_whitespace()
+            .any(|word| UNBRANDED_TU117_MODELS.contains(&word))
 }
 
 fn supported_cmma_combinations(version: u32, tensor_cores: bool) -> Vec<MmaConfig> {
@@ -632,6 +645,12 @@ mod tests {
         ));
         assert!(!SmArch::has_tensor_cores(75, "nvidia geforce gtx 1650"));
         assert!(SmArch::has_tensor_cores(75, "NVIDIA GeForce RTX 2060"));
+    }
+
+    #[test]
+    fn a_model_is_matched_as_a_whole_word() {
+        assert!(!SmArch::has_tensor_cores(75, "Quadro T1000"));
+        assert!(SmArch::has_tensor_cores(75, "Tesla T10"));
     }
 
     #[test]
