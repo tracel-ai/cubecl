@@ -414,6 +414,23 @@ mod tests {
     }
 
     #[test]
+    fn a_tu117_without_the_gtx_brand_offers_no_matrix_instruction() {
+        for name in [
+            "NVIDIA T400 4GB",
+            "NVIDIA T600 Laptop GPU",
+            "NVIDIA T1000 8GB",
+            "NVIDIA GeForce MX450",
+        ] {
+            let tu117 = CudaDeviceReport {
+                name: name.to_string(),
+                ..card(75)
+            };
+            let matmul = llvm_features(&tu117).matmul;
+            assert!(matmul.mma.is_empty() && matmul.cmma.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
     fn tma_starts_at_hopper() {
         assert!(!llvm_features(&card(89)).tma.contains(Tma::Base));
         assert!(llvm_features(&card(90)).tma.contains(Tma::Base));
