@@ -4,8 +4,8 @@ use crate::shared::offline_kernels::{
     ProductA, Wait, bf16_math_kernel, byte_permutes_kernel, carried_sum_around_walk_kernel,
     counted_walk_kernel, fence_poll_kernel, fence_send_kernel, fragment_registers_kernel,
     keep_largest_kernel, keep_largest_rounds_kernel, mma_rounds_kernel, nested_calls_kernel,
-    nested_calls_with_source_kernel, plane_moves_kernel, relay_kernel, scale_kernel,
-    strided_walk_kernel, struct_fields_kernel, tally_kernel, tile_product_kernel,
+    nested_calls_with_source_kernel, plane_moves_kernel, relay_kernel, repeated_walk_kernel,
+    scale_kernel, strided_walk_kernel, struct_fields_kernel, tally_kernel, tile_product_kernel,
 };
 use crate::target::LlvmTarget;
 use crate::{PlironArtifact, PlironCompiler, PlironOptions, nvptx::ptx_version::PtxVersion};
@@ -225,6 +225,15 @@ fn a_counter_in_a_variable_still_unrolls() {
         !ptx.contains("ld.local"),
         "the array is in local memory:\n{ptx}"
     );
+}
+
+/// Even when the counter reaches a local array index, a long loop should not expand into
+/// thousands of instructions.
+#[test]
+fn a_long_walk_over_a_small_local_array_stays_a_loop() {
+    let ptx = ptx_of(repeated_walk_kernel(), 60);
+    let adds = ptx.matches("add.f32").count();
+    assert!(loop_body(&ptx).is_some(), "fully unrolled into {adds} adds");
 }
 
 /// The address of a strided walk advances by an add each iteration. Rebuilding it from the loop

@@ -336,7 +336,7 @@ fn split_join_block(
 #[cfg(feature = "nvptx")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LoopShape {
-    /// A trip count known at compile time, and a body indexing a local array at an index that
+    /// A small trip count known at compile time, and a body indexing a local array at an index that
     /// can differ between turns.
     ConstantOverLocalArray,
     /// A body issuing bulk tensor copies: a pipeline's walk, which waits on each copy it issues
@@ -349,7 +349,7 @@ pub(crate) enum LoopShape {
 impl LoopShape {
     /// What this loop's target should be asked for, or `None` to leave it to LLVM's cost model.
     ///
-    /// A loop of a constant trip count that steps through a local array is worth unrolling
+    /// A short loop of a constant trip count that steps through a local array is worth unrolling
     /// completely on NVPTX, as NVVM does: once the index is a constant, a local array indexed by
     /// constants alone becomes registers instead of local memory. LLVM's NVPTX cost
     /// model stops short of that for a loop of more than a handful of steps (a top-k accumulator's
@@ -377,26 +377,41 @@ impl LoopShape {
         }
     }
 
-    /// The bounds are checked first: they are read off their definitions, where the array
-    /// check walks the body.
+    /// Check the bounds before walking the body for local array accesses.
     fn new(ctx: &Context, op: Ptr<Operation>, start: Value, end: Value, step: Value) -> Self {
-        let constant = |value: Value| {
-            value
-                .defining_op()
-                .is_some_and(|def| Operation::get_op::<ConstantOp>(def, ctx).is_some())
-        };
         if issues_bulk_copies(ctx, op) {
             LoopShape::IssuesBulkCopies
-        } else if constant(start)
-            && constant(end)
-            && constant(step)
-            && steps_through_local_array(ctx, op)
-        {
+        } else if small_constant_loop(ctx, start, end, step) && steps_through_local_array(ctx, op) {
             LoopShape::ConstantOverLocalArray
         } else {
             LoopShape::Other
         }
     }
+}
+
+/// Keep the hint for walks of up to 256 iterations, including the counted walk that
+/// promotes a 256-element array to registers. Revisiting even a tiny array thousands of
+/// times can make LLVM spend minutes unrolling the loop.
+#[cfg(feature = "nvptx")]
+fn small_constant_loop(ctx: &Context, start: Value, end: Value, step: Value) -> bool {
+    use cubecl_core::ir::interfaces::ConstantAttr;
+    use pliron::attribute::attr_cast;
+
+    const MAX_TRIPS: i128 = 256;
+    let bound = |value: Value| {
+        let attr = value
+            .defining_op()?
+            .as_op::<ConstantOp>(ctx)?
+            .get_attr_builtin_constant_value(ctx)?;
+        let value = attr_cast::<dyn ConstantAttr>(&**attr)?.as_const_val(ctx)?;
+        Some(value.as_i128())
+    };
+    let [Some(start), Some(end), Some(step)] = [start, end, step].map(bound) else {
+        return false;
+    };
+
+    // The upper bound is exclusive. Widen before subtracting or scaling 64-bit bounds.
+    step > 0 && start < end && end - start <= MAX_TRIPS * step
 }
 
 /// Whether the body of `looped` issues a bulk tensor copy, stopping at the first.
@@ -562,6 +577,28 @@ impl DialectConversion for CfToLlvmConversion {
 #[cfg(all(test, feature = "nvptx"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_unroll_limit_counts_iterations_of_a_half_open_range() {
+        let mut ctx = Context::default();
+        let ty = IntegerType::get(&ctx, 64, Signedness::Signed);
+        let mut small = |start, end, step| {
+            let [start, end, step] = [start, end, step].map(|n| {
+                let attr = IntegerAttr::new(ty, APInt::from_i64(n, bw(64)));
+                ConstantOp::new(&mut ctx, Box::new(attr)).get_result(&ctx)
+            });
+            small_constant_loop(&ctx, start, end, step)
+        };
+
+        assert!(small(-512, 512, 4));
+        assert!(!small(-512, 513, 4));
+        assert!(small(4096, 4100, 1));
+        assert!(!small(0, 4096, 1));
+        assert!(!small(0, 1, 0));
+        assert!(!small(0, 1, -1));
+        assert!(!small(i64::MIN, i64::MAX, 1));
+        assert!(small(0, i64::MAX, i64::MAX));
+    }
 
     #[test]
     fn only_nvptx_is_asked_to_unroll_a_constant_loop_over_a_local_array() {
