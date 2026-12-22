@@ -74,5 +74,3 @@ metal_op!(SyncPlaneStorageOp, |_, _| {
 
 // MSL has no way to fence its compiler's scheduler.
 metal_op!(ScheduleBarrierOp, |_, _| String::new());
-
-// Coop Matrices dialect

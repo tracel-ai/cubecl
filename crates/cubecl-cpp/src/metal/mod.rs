@@ -16,3 +16,4 @@ pub mod vector;
 pub use address_space::*;
 pub use attribute::*;
 pub use cubecl_core::ir::devices::metal::register_metal_features;
+use dialect::*;
