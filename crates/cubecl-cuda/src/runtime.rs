@@ -13,10 +13,9 @@ use cubecl_common::device::{Device, DeviceService};
 use cubecl_core::ir::AdapterLuid;
 use cubecl_core::{
     MemoryConfiguration,
-    cmma::MatrixLayout,
     device::{DeviceId, ServerUtilitiesHandle},
     ir::{
-        MmaLanes, MmaProperties, PciVendor, PhysicalDevice, TargetProperties,
+        PciVendor, PhysicalDevice, TargetProperties,
         nvidia::{CudaToolkitVersion, SmArch},
     },
     server::ServerUtilities,
@@ -154,17 +153,7 @@ impl Runtime for CudaRuntime {
     }
 
     fn target_properties() -> TargetProperties {
-        TargetProperties {
-            mma: MmaProperties {
-                register_size_bits: 32,
-                const_plane_lane_count: 32,
-                register_layout_a: MatrixLayout::RowMajor,
-                register_layout_b: MatrixLayout::ColMajor,
-                register_layout_acc: MatrixLayout::RowMajor,
-                lanes: MmaLanes::MmaSync,
-                ..MmaProperties::default()
-            },
-        }
+        CudaDeviceReport::target_properties()
     }
 
     fn enumerate_devices(_: u16) -> Vec<cubecl_core::device::DeviceId> {

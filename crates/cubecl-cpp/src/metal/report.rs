@@ -1,9 +1,10 @@
 //! What Metal says about a device, and the properties that follow from it.
 
-use crate::metal::{register_cube_mma_metal, register_metal_features};
+use crate::metal::{mma::mma_properties_metal, register_cube_mma_metal, register_metal_features};
 use cubecl_common::profile::TimingMethod;
 use cubecl_core::ir::{
     DeviceIdentity, DeviceProperties, HardwareProperties, MemoryDeviceProperties, PhysicalDevice,
+    TargetProperties,
 };
 
 /// Metal allows 31 buffer bindings; one is reserved for the per-kernel info buffer.
@@ -70,6 +71,14 @@ impl MetalDeviceReport {
             register_cube_mma_metal(&mut props)
         }
         props
+    }
+
+    /// The target properties of the kernels compiled for any Metal device: a simdgroup matrix
+    /// has one layout.
+    pub fn target_properties() -> TargetProperties {
+        TargetProperties {
+            mma: mma_properties_metal(),
+        }
     }
 }
 

@@ -3,10 +3,11 @@
 use crate::{compiler::CudaBackend, device::CUDA_MAX_BINDINGS};
 use cubecl_common::profile::TimingMethod;
 use cubecl_core::{
-    cmma::{LdMatrixForm, StMatrixForm},
+    cmma::{LdMatrixForm, MatrixLayout, StMatrixForm},
     ir::{
         ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
-        MemoryDeviceProperties, OpaqueType, PhysicalDevice, Type, VectorSize,
+        MemoryDeviceProperties, MmaLanes, MmaProperties, OpaqueType, PhysicalDevice,
+        TargetProperties, Type, VectorSize,
         features::{
             AtomicUsage, CmmaAccumulatorCast, ComplexUsage, Features, Plane, Tma, TypeUsage, Types,
         },
@@ -110,6 +111,22 @@ impl CudaDeviceReport {
             restrict_features(&mut props, GpuTarget::Nvptx { arch })
         }
         props
+    }
+
+    /// The target properties of the kernels compiled for any CUDA device: `mma.sync` lays its
+    /// operands alike on every architecture.
+    pub fn target_properties() -> TargetProperties {
+        TargetProperties {
+            mma: MmaProperties {
+                register_size_bits: 32,
+                const_plane_lane_count: 32,
+                register_layout_a: MatrixLayout::RowMajor,
+                register_layout_b: MatrixLayout::ColMajor,
+                register_layout_acc: MatrixLayout::RowMajor,
+                lanes: MmaLanes::MmaSync,
+                ..MmaProperties::default()
+            },
+        }
     }
 }
 
