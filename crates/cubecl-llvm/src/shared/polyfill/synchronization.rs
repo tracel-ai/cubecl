@@ -1,9 +1,14 @@
 //! Target-specific synchronization.
 
 use crate::prelude::*;
-use cubecl_core::ir::dialect::synchronization::{
-    FenceOp, MemoryOrder, ScheduleBarrierOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp,
-    SyncScope,
+use cubecl_core::ir::dialect::{
+    atomic::AtomicLoadOp,
+    memory::LoadOp,
+    plane::{AtomicUniformLoadOp, UniformLoadOp},
+    synchronization::{
+        FenceOp, MemoryOrder, ScheduleBarrierOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp,
+        SyncScope, SyncScopeAttr,
+    },
 };
 
 /// Only AMDGPU's scheduler takes a fence in the IR; elsewhere the barrier is nothing.
@@ -120,5 +125,29 @@ impl LowerOp for FenceOp {
         let fence = llvm::FenceOp::new(scope.ctx_mut(), ordering, sync_scope);
         scope.register(&fence);
         vec![]
+    }
+}
+
+#[op_interface_impl]
+impl LowerOp for UniformLoadOp {
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        scope.register(&SyncOp::new(
+            scope.ctx_mut(),
+            SyncScopeAttr::new(SyncScope::Cube),
+        ));
+        let ptr = self.ptr(scope.ctx());
+        vec![scope.register_with_result(&LoadOp::new(scope.ctx_mut(), ptr))]
+    }
+}
+
+#[op_interface_impl]
+impl LowerOp for AtomicUniformLoadOp {
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        scope.register(&SyncOp::new(
+            scope.ctx_mut(),
+            SyncScopeAttr::new(SyncScope::Cube),
+        ));
+        let ptr = self.ptr(scope.ctx());
+        vec![scope.register_with_result(&AtomicLoadOp::new(scope.ctx_mut(), ptr))]
     }
 }

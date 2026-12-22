@@ -1,15 +1,7 @@
 //! Atomics with explicit memory ordering.
 
 use crate::prelude::*;
-use cubecl_core::{
-    ir::dialect::{
-        atomic::AtomicLoadOp,
-        memory::LoadOp,
-        plane::{AtomicUniformLoadOp, UniformLoadOp},
-        synchronization::{SyncOp, SyncScope, SyncScopeAttr},
-    },
-    prelude::*,
-};
+use cubecl_core::prelude::*;
 
 #[cube_op(name = "cpu.ordered_atomic_load")]
 #[result_ty(argument)]
@@ -67,28 +59,4 @@ pub fn atomic_fetch_add_acq_rel(atomic: &Atomic<u32>, value: u32) -> u32 {
             OrderedAtomicFetchAddOp::new(scope.ctx_mut(), ptr, value, AtomicOrderingAttr::AcqRel);
         scope.register_with_result(&op).into()
     })
-}
-
-#[op_interface_impl]
-impl LowerOp for UniformLoadOp {
-    fn lower(&self, scope: &Scope) -> Vec<Value> {
-        scope.register(&SyncOp::new(
-            scope.ctx_mut(),
-            SyncScopeAttr::new(SyncScope::Cube),
-        ));
-        let ptr = self.ptr(scope.ctx());
-        vec![scope.register_with_result(&LoadOp::new(scope.ctx_mut(), ptr))]
-    }
-}
-
-#[op_interface_impl]
-impl LowerOp for AtomicUniformLoadOp {
-    fn lower(&self, scope: &Scope) -> Vec<Value> {
-        scope.register(&SyncOp::new(
-            scope.ctx_mut(),
-            SyncScopeAttr::new(SyncScope::Cube),
-        ));
-        let ptr = self.ptr(scope.ctx());
-        vec![scope.register_with_result(&AtomicLoadOp::new(scope.ctx_mut(), ptr))]
-    }
 }
