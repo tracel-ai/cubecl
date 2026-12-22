@@ -42,15 +42,14 @@ pub fn mul(this: &Tile, scale: &Tile) -> Tile {
 }
 
 /// Refuses `scale` where it varies along a dimension `values` does not span: a dimension the
-/// scales span without varying along it is read at its origin ([`scale_for`]), so a scale
-/// broadcasts by omission.
+/// scales span without varying along it, or in a window of one position, is read at the window's
+/// origin ([`scale_for`]), so a scale broadcasts by omission.
 fn check_scale_varies_within(scope: &Scope, values: &Space, scale: &TileExpand) {
     let projection = scale.clone().__expand_projection_method(scope);
-    let varied: Vec<Dimension> = scale
-        .placement()
-        .space
+    let space = &scale.placement().space;
+    let varied: Vec<Dimension> = space
         .dimensions()
-        .filter(|&dimension| projection.addresses(dimension))
+        .filter(|&dimension| varies_inside(&projection, space, dimension))
         .collect();
     assert!(
         varied.iter().all(|&dimension| values.contains(dimension)),
@@ -59,6 +58,12 @@ fn check_scale_varies_within(scope: &Scope, values: &Space, scale: &TileExpand) 
          the values'",
         values.dimensions().collect::<Vec<_>>()
     );
+}
+
+/// Whether scales laid out by `projection` hold more than one along `dimension` of their window
+/// `space`.
+fn varies_inside(projection: &Projection, space: &Space, dimension: Dimension) -> bool {
+    projection.addresses(dimension) && (space.is_dynamic(dimension) || space.extent(dimension) > 1)
 }
 
 /// [`Tile::factor`].
@@ -630,22 +635,30 @@ pub fn scale_coords(this: &Tile, coords: &Coords<u32>, #[comptime] values: &Spac
         if values.contains(dimension) {
             own.push(coords.at(values.position(dimension)));
         } else {
-            push_unspanned(&mut own, comptime!(&projection), dimension);
+            push_unspanned(
+                &mut own,
+                comptime!(varies_inside(
+                    &projection,
+                    &this.placement().space,
+                    dimension
+                )),
+                dimension,
+            );
         }
     }
     own
 }
 
 /// The coordinate of scales along `dimension`, which the values they scale do not span: the
-/// first, the scales `projection` lays out not varying along it.
+/// first, the scales not varying along it inside their window.
 #[cube]
 fn push_unspanned(
     own: &mut Coords<u32>,
-    #[comptime] projection: &Projection,
+    #[comptime] varies: bool,
     #[comptime] dimension: Dimension,
 ) {
     comptime!(assert!(
-        !projection.addresses(dimension),
+        !varies,
         "Tile::scale_for: these scales vary along {dimension:?}, which the values they \
          scale do not span"
     ));
@@ -1141,6 +1154,33 @@ mod tests {
             out,
             acc_dimensions,
         )
+    }
+
+    /// Values of `[M]` under scales of `[K, M]`, `held` of them along `K` in the window.
+    fn scaled_through_a_dimension_the_values_lack(held: usize) -> TileExpand {
+        let scope = test_scope();
+        let of_both = Projection::new(&[K, M], &[PhysicalAxisMap::of(K), PhysicalAxisMap::of(M)]);
+        let of_rows = Projection::new(&[M], &[PhysicalAxisMap::of(M)]);
+        let values = gathered(&scope, &[(M, 4)], of_rows);
+        let scales = gathered(&scope, &[(K, held), (M, 4)], of_both);
+        mul::expand(&scope, &values, &scales)
+    }
+
+    /// A window one position wide along a dimension the values lack holds one scale a value.
+    #[test]
+    fn a_scale_held_at_one_position_of_a_dimension_the_values_lack_is_carried() {
+        assert_eq!(
+            scaled_through_a_dimension_the_values_lack(1)
+                .carried_scales()
+                .depth(),
+            1
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the scales vary along")]
+    fn a_scale_varying_along_a_dimension_the_values_lack_is_refused() {
+        scaled_through_a_dimension_the_values_lack(2);
     }
 
     /// Groups of `8` along `K` nested under block scales vary across the values, so the reader
