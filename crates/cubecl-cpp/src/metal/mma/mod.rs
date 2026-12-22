@@ -1,7 +1,7 @@
 pub(crate) mod cube;
 pub mod manual;
 
-pub use manual::*;
+pub use cubecl_core::ir::devices::metal::mma_properties_metal;
 
 use core::cell::Ref;
 

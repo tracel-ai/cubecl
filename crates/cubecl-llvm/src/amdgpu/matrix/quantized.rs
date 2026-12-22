@@ -8,16 +8,20 @@
 //! reads as NaN, so it is cleared to a positive zero first. OCP NaN and infinity codes read as
 //! large finite values there, which a saturating quantizer never stores.
 
-use super::base::{MatrixForm, add, emit, store_fragment};
-use crate::amdgpu::fragment::{F32, I32, INSTRUCTION_M, INSTRUCTION_N, TILE_DEPTHS, WORD_BITS};
-use crate::amdgpu::mfma::CodeReading;
+use super::base::{MatrixElemUnsupported, add, emit, store_fragment};
+use crate::amdgpu::fragment::WORD_BITS;
 use crate::prelude::*;
 use crate::shared::matrix::elem_type;
 use crate::shared::matrix::{registers_as_vector, registers_value};
 use crate::shared::plane::bitcast;
-use cubecl_core::ir::{ElemType, amd::AmdMatrixCore, types::MatrixShape};
-use cubecl_core::ir::{dialect::matrix::MmaQuantizedOp, features::QuantizedMmaConfig};
-use cubecl_core::quant::scheme::{QuantValue, ScaleDtype};
+use cubecl_core::ir::{
+    devices::llvm::{
+        CodeReading, Sum,
+        instruction::{INSTRUCTION_M, INSTRUCTION_N},
+    },
+    dialect::matrix::MmaQuantizedOp,
+    types::MatrixShape,
+};
 use pliron::{attribute::boxed_attr_cast, builtin::attributes::FPSingleAttr};
 
 #[derive(Debug, Error)]
@@ -44,52 +48,25 @@ const CODES_PER_WORD: u32 = 4;
 const INTEGER_ZERO: i32 = 0;
 const FLOAT_ZERO: f32 = 0.0;
 
-/// What the codes' product sums in before it is scaled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sum {
-    /// Integer codes, summed in `i32`.
-    Integer,
-    /// 8-bit float codes, summed in `f32`.
-    Float,
+/// A zero sum, one lane of it.
+fn zero(sum: Sum, ctx: &mut Context, rw: &mut DialectConversionRewriter) -> Value {
+    match sum {
+        Sum::Integer => insert_i32_const(ctx, rw, INTEGER_ZERO),
+        Sum::Float => insert_f32_const(ctx, rw, FLOAT_ZERO),
+    }
 }
 
-impl Sum {
-    /// What a product of `codes` sums in.
-    fn of(codes: ElemType) -> Self {
-        match codes {
-            ElemType::Int(_) => Sum::Integer,
-            _ => Sum::Float,
-        }
-    }
-
-    /// The element the sum is held in.
-    fn elem(self) -> ElemType {
-        match self {
-            Sum::Integer => I32,
-            Sum::Float => F32,
-        }
-    }
-
-    /// A zero sum, one lane of it.
-    fn zero(self, ctx: &mut Context, rw: &mut DialectConversionRewriter) -> Value {
-        match self {
-            Sum::Integer => insert_i32_const(ctx, rw, INTEGER_ZERO),
-            Sum::Float => insert_f32_const(ctx, rw, FLOAT_ZERO),
-        }
-    }
-
-    /// `sum` as the `f32` vector `f32_ty` the accumulator is.
-    fn to_f32(
-        self,
-        ctx: &mut Context,
-        rw: &mut DialectConversionRewriter,
-        sum: Value,
-        f32_ty: TypeHandle,
-    ) -> Value {
-        match self {
-            Sum::Integer => sitofp(ctx, rw, sum, f32_ty),
-            Sum::Float => sum,
-        }
+/// `value`, summed as `sum` says, as the `f32` vector `f32_ty` the accumulator is.
+fn to_f32(
+    sum: Sum,
+    ctx: &mut Context,
+    rw: &mut DialectConversionRewriter,
+    value: Value,
+    f32_ty: TypeHandle,
+) -> Value {
+    match sum {
+        Sum::Integer => sitofp(ctx, rw, value, f32_ty),
+        Sum::Float => value,
     }
 }
 
@@ -117,7 +94,7 @@ pub fn mma_quantized(
 
     let sum = Sum::of(elem_type(ctx, a_elem));
     let sum_elem = sum.elem().to_type(ctx);
-    let form = match MatrixForm::any(ctx, a_elem, b_elem, sum_elem) {
+    let form = match MatrixElemUnsupported::form(ctx, a_elem, b_elem, sum_elem) {
         Ok(form) => form,
         Err(err) => return input_err!(op.loc(ctx), err),
     };
@@ -146,12 +123,12 @@ pub fn mma_quantized(
     let sums = vector_lanes(ctx, cd_ty);
     let sum_scalar = cube_type_to_llvm(ctx, sum_elem);
     let sum_ty = LlvmVectorType::get(ctx, sum_scalar, sums, VectorTypeKind::Fixed).into();
-    let zero = sum.zero(ctx, rw);
+    let zero = zero(sum, ctx, rw);
     let zero = insert_splat(ctx, rw, sum_ty, zero, sums as usize);
     let Some(product) = emit(ctx, rw, form, shape, (a_val, b_val, zero), sum_ty) else {
         return input_err!(op.loc(ctx), unsupported);
     };
-    let product = sum.to_f32(ctx, rw, product, cd_ty);
+    let product = to_f32(sum, ctx, rw, product, cd_ty);
 
     let scale = fmul(ctx, rw, scales_a, scales_b);
     let scale = match form.code_reading().product_factor() {
@@ -255,74 +232,9 @@ fn clear_negative_zero_word(word: u32) -> u32 {
     word & (nonzero | low_bits)
 }
 
-/// The value pairs whose codes an 8-bit float form multiplies.
-const FP8_PAIRS: [(QuantValue, QuantValue); 4] = [
-    (QuantValue::E4M3, QuantValue::E4M3),
-    (QuantValue::E4M3, QuantValue::E5M2),
-    (QuantValue::E5M2, QuantValue::E4M3),
-    (QuantValue::E5M2, QuantValue::E5M2),
-];
-
-/// The value pairs whose codes an 8-bit integer form multiplies: both are held in `i8`, so each
-/// pair lowers alike, and each is offered so a scheme of either finds its own.
-const INT8_PAIRS: [(QuantValue, QuantValue); 4] = [
-    (QuantValue::Q8S, QuantValue::Q8S),
-    (QuantValue::Q8S, QuantValue::Q8F),
-    (QuantValue::Q8F, QuantValue::Q8S),
-    (QuantValue::Q8F, QuantValue::Q8F),
-];
-
-/// Every scale type a block may be stored in: each is decoded to `f32` before the product.
-const SCALES: [ScaleDtype; 5] = [
-    ScaleDtype::F32,
-    ScaleDtype::F16,
-    ScaleDtype::BF16,
-    ScaleDtype::UE8M0,
-    ScaleDtype::UE4M3,
-];
-
-/// The block sizes along `k` offered.
-const BLOCK_KS: [usize; 3] = [32, 64, 128];
-
-/// Every quantized MMA `core` lowers: each value pair it has a form for, under every scale type
-/// and block, at a 16x16 output one or two instructions deep and within one block. The form is
-/// the one [`mma_quantized`] lowers to, chosen the same way.
-pub fn quantized_configs(core: AmdMatrixCore) -> Vec<QuantizedMmaConfig> {
-    let instruction_k = |a: QuantValue, b: QuantValue| {
-        let (a, b) = (ElemType::from_quant_value(a), ElemType::from_quant_value(b));
-        let form = MatrixForm::of(core, a, b, Sum::of(a).elem())?;
-        Some(form.instruction_k())
-    };
-    FP8_PAIRS
-        .into_iter()
-        .chain(INT8_PAIRS)
-        .filter_map(|(a, b)| Some((a, b, instruction_k(a, b)?)))
-        .flat_map(|(a, b, instruction_k)| {
-            SCALES.into_iter().flat_map(move |scales| {
-                TILE_DEPTHS.into_iter().flat_map(move |depth| {
-                    let k = depth * instruction_k;
-                    BLOCK_KS
-                        .into_iter()
-                        .filter(move |block_k| block_k.is_multiple_of(k))
-                        .map(move |block_k| QuantizedMmaConfig {
-                            a,
-                            b,
-                            scales,
-                            block_k: block_k as u32,
-                            m: INSTRUCTION_M as u32,
-                            n: INSTRUCTION_N as u32,
-                            k: k as u32,
-                        })
-                })
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cubecl_core::ir::amd::{AmdMfma, AmdWmma};
 
     /// FNUZ's one NaN, where OCP has its negative zero.
     const FNUZ_NAN: u8 = 0x80;
@@ -379,44 +291,5 @@ mod tests {
                 assert_eq!(fnuz * 2.0, ocp, "{format} {code:#04x}");
             }
         }
-    }
-
-    /// MI300 offers 8-bit floats and integers, MI200 integers only, RDNA4 both and RDNA3
-    /// integers, every tile lying within one block.
-    #[test]
-    fn each_core_offers_the_codes_it_multiplies() {
-        let offers =
-            |configs: &[QuantizedMmaConfig], value| configs.iter().any(|config| config.a == value);
-        for (core, has_fp8) in [
-            (AmdMatrixCore::Mfma(AmdMfma::Cdna3), true),
-            (AmdMatrixCore::Mfma(AmdMfma::Cdna2), false),
-            (AmdMatrixCore::Wmma(AmdWmma::Rdna4), true),
-            (AmdMatrixCore::Wmma(AmdWmma::Rdna3), false),
-        ] {
-            let configs = quantized_configs(core);
-            assert_eq!(offers(&configs, QuantValue::E4M3), has_fp8, "{core:?}");
-            assert!(offers(&configs, QuantValue::Q8S), "{core:?}");
-            assert!(
-                configs
-                    .iter()
-                    .all(|config| config.block_k.is_multiple_of(config.k)),
-                "{core:?}"
-            );
-        }
-        let cdna3 = quantized_configs(AmdMatrixCore::Mfma(AmdMfma::Cdna3));
-        assert!(cdna3.contains(&QuantizedMmaConfig {
-            a: QuantValue::E4M3,
-            b: QuantValue::E5M2,
-            scales: ScaleDtype::UE8M0,
-            block_k: 32,
-            m: 16,
-            n: 16,
-            k: 32,
-        }));
-        let fp8_depth = 32;
-        assert!(
-            cdna3.iter().all(|config| config.k >= fp8_depth),
-            "MI300's forms are 32 deep"
-        );
     }
 }

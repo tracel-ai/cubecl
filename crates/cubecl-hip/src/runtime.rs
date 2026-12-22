@@ -2,7 +2,6 @@ use crate::{
     compiler::{HipBackend, HipCompilationOptions},
     compute::{HipComputeServer, HipServer, communication, context::HipContext},
     device::AmdDevice,
-    report::HipDeviceReport,
 };
 use core::ffi::c_int;
 
@@ -12,7 +11,10 @@ use cubecl_core::ir::AdapterLuid;
 use cubecl_core::{
     MemoryConfiguration,
     device::{DeviceId, ServerUtilitiesHandle},
-    ir::{PciVendor, PhysicalDevice, TargetProperties, amd::AmdMatrixCore},
+    ir::{
+        PciVendor, PhysicalDevice, TargetProperties, amd::AmdMatrixCore,
+        devices::hip::HipDeviceReport,
+    },
     server::ServerUtilities,
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
 };
@@ -75,7 +77,7 @@ impl DeviceService for HipComputeServer {
         log::debug!("{report:?}");
         let backend = HipBackend::default();
         let device_props = report
-            .device_properties(backend)
+            .device_properties(backend.into())
             .unwrap_or_else(|err| panic!("{err}"));
         let mem_properties = device_props.memory.clone();
         let fingerprint = device_props.identity.fingerprint.clone();
@@ -84,7 +86,7 @@ impl DeviceService for HipComputeServer {
         // `Runtime::target_properties` is static, so it answers for whichever device came up
         // first, for a caller holding no device.
         let arch = report.arch();
-        let target_props = report.target_properties(backend);
+        let target_props = report.target_properties(backend.into());
         let _ = AMD_MATRIX_CORE.set(arch.matrix_core());
 
         let comp_opts = HipCompilationOptions {
@@ -154,7 +156,10 @@ impl Runtime for HipRuntime {
     }
 
     fn target_properties() -> TargetProperties {
-        HipBackend::default().target_properties(AMD_MATRIX_CORE.get().copied().flatten())
+        HipDeviceReport::matrix_core_target_properties(
+            AMD_MATRIX_CORE.get().copied().flatten(),
+            HipBackend::default().into(),
+        )
     }
 
     fn enumerate_devices(_: u16) -> Vec<cubecl_core::device::DeviceId> {

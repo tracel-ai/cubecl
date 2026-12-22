@@ -4,7 +4,9 @@
 //! kernel is built for have to be the same answer whichever one compiles it.
 
 use crate::{
-    CoordinatePart, ElemType, ElementIndex, ElementPositions, MmaLanes, MmaProperties, TypeHash,
+    CoordinatePart, ElemType, ElementIndex, ElementPositions, FloatKind, IntKind, MmaLanes,
+    MmaProperties, TypeHash,
+    features::MmaConfig,
     types::matrix::{MatrixIdent, MatrixLayout, MatrixShape},
 };
 use alloc::{string::String, vec, vec::Vec};
@@ -299,6 +301,358 @@ impl AMDArchitecture {
             norm if norm.starts_with("gfx94") => AMDArchitecture::GFX94,
             _ => AMDArchitecture::Other,
         }
+    }
+
+    /// The cooperative matrices rocWMMA has for this architecture.
+    pub fn supported_rocwmma_combinations(&self) -> Vec<MmaConfig> {
+        let combinations = match self {
+            AMDArchitecture::GFX12 => {
+                // Group types by their tile dimensions for readability
+                let tdims_16_16_32 = vec![(16, 16, 32)];
+                let types_16_16_32 = vec![
+                    (
+                        ElemType::Float(FloatKind::E5M2), // bfloat8_t / bf8
+                        ElemType::Float(FloatKind::F32),
+                        ElemType::Float(FloatKind::F32),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::E4M3), // float8_t / f8
+                        ElemType::Float(FloatKind::F32),
+                        ElemType::Float(FloatKind::F32),
+                    ),
+                ];
+
+                let tdims_16_16_16 = vec![(16, 16, 16)];
+                let types_16_16_16 = vec![
+                    (
+                        ElemType::Int(IntKind::I8),
+                        ElemType::Int(IntKind::I32),
+                        ElemType::Int(IntKind::I32),
+                    ),
+                    (
+                        ElemType::Int(IntKind::I8),
+                        ElemType::Int(IntKind::I8),
+                        ElemType::Int(IntKind::I32),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::F16),
+                        ElemType::Float(FloatKind::F32),
+                        ElemType::Float(FloatKind::F32),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::F16),
+                        ElemType::Float(FloatKind::F16),
+                        ElemType::Float(FloatKind::F32),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::F16),
+                        ElemType::Float(FloatKind::F16),
+                        ElemType::Float(FloatKind::F16),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::BF16),
+                        ElemType::Float(FloatKind::F32),
+                        ElemType::Float(FloatKind::F32),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::BF16),
+                        ElemType::Float(FloatKind::BF16),
+                        ElemType::Float(FloatKind::F32),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::BF16),
+                        ElemType::Float(FloatKind::BF16),
+                        ElemType::Float(FloatKind::BF16),
+                    ),
+                ];
+
+                // Combine all type-dimension pairs
+                types_16_16_32
+                    .into_iter()
+                    .map(|it| (it, tdims_16_16_32.clone()))
+                    .chain(
+                        types_16_16_16
+                            .into_iter()
+                            .map(|it| (it, tdims_16_16_16.clone())),
+                    )
+                    .collect()
+            }
+            AMDArchitecture::GFX11 => {
+                // For gfx11 the supported tile dimensions are always the same
+                //                                   m   n   k
+                let tdims = vec![(16, 16, 16), (16, 16, 32)];
+                let types = vec![
+                    (
+                        ElemType::Float(FloatKind::F16), // m / i
+                        ElemType::Float(FloatKind::F32), // n / o
+                        ElemType::Float(FloatKind::F32), // k / c
+                    ),
+                    (
+                        ElemType::Float(FloatKind::F16),
+                        ElemType::Float(FloatKind::F16),
+                        ElemType::Float(FloatKind::F32),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::F16),
+                        ElemType::Float(FloatKind::F16),
+                        ElemType::Float(FloatKind::F16),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::BF16),
+                        ElemType::Float(FloatKind::F32),
+                        ElemType::Float(FloatKind::F32),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::BF16),
+                        ElemType::Float(FloatKind::BF16),
+                        ElemType::Float(FloatKind::F32),
+                    ),
+                    (
+                        ElemType::Float(FloatKind::BF16),
+                        ElemType::Float(FloatKind::BF16),
+                        ElemType::Float(FloatKind::BF16),
+                    ),
+                ];
+                types.into_iter().map(|it| (it, tdims.clone())).collect()
+            }
+            AMDArchitecture::GFX908 => {
+                vec![
+                    (
+                        (
+                            ElemType::Float(FloatKind::F32), // m / i
+                            ElemType::Float(FloatKind::F32), // n / o
+                            ElemType::Float(FloatKind::F32),
+                        ), // k / c
+                        vec![
+                            //m  n   k
+                            (16, 16, 4),
+                            (16, 16, 8),
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 2),
+                            (32, 32, 4),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::F16),
+                            ElemType::Float(FloatKind::F32),
+                            ElemType::Float(FloatKind::F32),
+                        ),
+                        vec![
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::F16),
+                            ElemType::Float(FloatKind::F16),
+                            ElemType::Float(FloatKind::F32),
+                        ),
+                        vec![
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::F16),
+                            ElemType::Float(FloatKind::F16),
+                            ElemType::Float(FloatKind::F16),
+                        ),
+                        vec![
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::BF16),
+                            ElemType::Float(FloatKind::F32),
+                            ElemType::Float(FloatKind::F32),
+                        ),
+                        vec![
+                            (16, 16, 8),
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 4),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::BF16),
+                            ElemType::Float(FloatKind::BF16),
+                            ElemType::Float(FloatKind::F32),
+                        ),
+                        vec![
+                            (16, 16, 8),
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 4),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::BF16),
+                            ElemType::Float(FloatKind::BF16),
+                            ElemType::Float(FloatKind::BF16),
+                        ),
+                        vec![
+                            (16, 16, 8),
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 4),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                ]
+            }
+            AMDArchitecture::GFX90A | AMDArchitecture::GFX94 => {
+                vec![
+                    (
+                        (
+                            ElemType::Float(FloatKind::F32), // m / i
+                            ElemType::Float(FloatKind::F32), // n / o
+                            ElemType::Float(FloatKind::F32),
+                        ), // k / c
+                        vec![
+                            //m  n   k
+                            (16, 16, 4),
+                            (16, 16, 8),
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 2),
+                            (32, 32, 4),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::F16),
+                            ElemType::Float(FloatKind::F32),
+                            ElemType::Float(FloatKind::F32),
+                        ),
+                        vec![
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::F16),
+                            ElemType::Float(FloatKind::F16),
+                            ElemType::Float(FloatKind::F32),
+                        ),
+                        vec![
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::F16),
+                            ElemType::Float(FloatKind::F16),
+                            ElemType::Float(FloatKind::F16),
+                        ),
+                        vec![
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::BF16),
+                            ElemType::Float(FloatKind::F32),
+                            ElemType::Float(FloatKind::F32),
+                        ),
+                        vec![
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::BF16),
+                            ElemType::Float(FloatKind::BF16),
+                            ElemType::Float(FloatKind::F32),
+                        ),
+                        vec![
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                    (
+                        (
+                            ElemType::Float(FloatKind::BF16),
+                            ElemType::Float(FloatKind::BF16),
+                            ElemType::Float(FloatKind::BF16),
+                        ),
+                        vec![
+                            (16, 16, 16),
+                            (16, 16, 32),
+                            (32, 32, 8),
+                            (32, 32, 16),
+                            (32, 32, 32),
+                        ],
+                    ),
+                ]
+            }
+            // RDNA1 has no WMMA instructions; they arrive with RDNA3.
+            AMDArchitecture::GFX9
+            | AMDArchitecture::GFX101
+            | AMDArchitecture::GFX103
+            | AMDArchitecture::Other => vec![],
+        };
+        combinations
+            .into_iter()
+            .flat_map(|(ty, sizes)| sizes.into_iter().map(move |size| (ty, size)))
+            .map(|((i, o, c), (m, n, k))| MmaConfig {
+                a_type: i,
+                b_type: o,
+                cd_type: c,
+                m,
+                n,
+                k,
+            })
+            .collect()
     }
 }
 

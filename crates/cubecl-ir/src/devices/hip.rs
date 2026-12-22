@@ -1,19 +1,23 @@
-//! What the driver says about a device, and the properties that follow from it.
+//! What the HIP driver says about a device, and the properties that follow from it.
 
-use crate::{compiler::HipBackend, device::AMD_MAX_BINDINGS};
+use crate::{
+    DeviceIdentity, DeviceProperties, ElemType, FloatKind, FragmentPositions, HardwareProperties,
+    MemoryDeviceProperties, MmaProperties, PhysicalDevice, StridedRunRead, TargetProperties,
+    VectorSize,
+    amd::{AMDArchitecture, AmdMatrixCore, AmdWmma, GfxArch},
+    devices::{Codegen, llvm::GpuTarget},
+    features::{Features, MmaConfig, Plane, TypeUsage, Types},
+};
+use alloc::{format, string::String, vec, vec::Vec};
 use cubecl_common::profile::TimingMethod;
-use cubecl_core::ir::{
-    DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
-    MemoryDeviceProperties, PhysicalDevice, TargetProperties, VectorSize,
-    amd::GfxArch,
-    features::{Features, Plane, TypeUsage, Types},
-};
-#[cfg(feature = "cpp")]
-use cubecl_cpp::{
-    hip::{self, mma::HipCmmaCompiler},
-    shared::{register_mma_features, register_scaled_mma_features, register_wmma_features},
-};
-use cubecl_llvm::shared::lowered_features::{GpuTarget, restrict_features};
+
+/// The most buffers a kernel binds.
+///
+/// It is not clear if AMD has a limit on the number of bindings it can hold at
+/// any given time, but it's highly unlikely that it's more than this. We can
+/// also assume that we'll never have more than this many bindings in flight,
+/// so it's 'safe' to store only this many bindings.
+pub const AMD_MAX_BINDINGS: u32 = 1024;
 
 /// The least a buffer is aligned to, whatever the device asks for.
 const MIN_MEMORY_ALIGNMENT_BYTES: usize = 32;
@@ -74,13 +78,13 @@ impl HipDeviceReport {
         GfxArch::parse(&self.arch_name)
     }
 
-    /// What the device offers to kernels `backend` compiles.
+    /// What the device offers to kernels `codegen` compiles.
     ///
     /// # Guarantees
     ///
     /// - Asks no driver and reads no configuration: equal arguments give equal properties, on a
     ///   machine without the device too.
-    /// - Offers only what `backend` lowers.
+    /// - Offers only what `codegen` lowers.
     ///
     /// # Errors
     ///
@@ -88,7 +92,7 @@ impl HipDeviceReport {
     /// width.
     pub fn device_properties(
         &self,
-        backend: HipBackend,
+        codegen: Codegen,
     ) -> Result<DeviceProperties, HipDeviceReportError> {
         let arch = self.arch();
         self.check_arch(&arch)?;
@@ -110,18 +114,44 @@ impl HipDeviceReport {
         props.features.host_memory_import = self.host_memory_import;
 
         register_common(&mut props);
-        match backend {
-            #[cfg(feature = "cpp")]
-            HipBackend::Cpp => register_cpp(&arch, &mut props),
-            HipBackend::Llvm => register_llvm(&arch, &mut props),
+        match codegen {
+            Codegen::Cpp => register_cpp(&arch, &mut props),
+            Codegen::Llvm => register_llvm(&arch, &mut props),
         }
         Ok(props)
     }
 
-    /// The target properties of the kernels `backend` compiles for this device, where
-    /// `HipRuntime::target_properties` answers for the first device started.
-    pub fn target_properties(&self, backend: HipBackend) -> TargetProperties {
-        backend.target_properties(self.arch().matrix_core())
+    /// The target properties of the kernels `codegen` compiles for this device.
+    pub fn target_properties(&self, codegen: Codegen) -> TargetProperties {
+        Self::matrix_core_target_properties(self.arch().matrix_core(), codegen)
+    }
+
+    /// The target properties of a device whose matrix core is `core`: its manual MMA's register
+    /// layout, whether the compiler's fragment API states which lane holds which cell, and how its
+    /// fragment load reads a run laid across the rows of its memory. The LLVM lowering lays a
+    /// fragment out as the manual MMA does, so it states it; rocWMMA keeps it to itself. The LLVM
+    /// lowering loads a strided run one element at a time and a contiguous one in one access; HIP
+    /// C++ loads both one element at a time, so neither is slower there. A part without a matrix
+    /// core is laid out as RDNA3, whose plane width it shares.
+    pub fn matrix_core_target_properties(
+        core: Option<AmdMatrixCore>,
+        codegen: Codegen,
+    ) -> TargetProperties {
+        let core = core.unwrap_or(AmdMatrixCore::Wmma(AmdWmma::Rdna3));
+        let (fragment_positions, strided_run_read) = match codegen {
+            Codegen::Llvm => (
+                FragmentPositions::AsElementPositions,
+                StridedRunRead::ElementWise,
+            ),
+            Codegen::Cpp => (FragmentPositions::Hidden, StridedRunRead::Whole),
+        };
+        TargetProperties {
+            mma: MmaProperties {
+                fragment_positions,
+                strided_run_read,
+                ..core.mma_properties()
+            },
+        }
     }
 }
 
@@ -195,14 +225,53 @@ fn register_common(props: &mut DeviceProperties) {
 }
 
 /// The matrix instructions HIP C++ writes.
-#[cfg(feature = "cpp")]
 fn register_cpp(arch: &GfxArch, props: &mut DeviceProperties) {
     let family = arch.family();
-    let cmma = HipCmmaCompiler::RocWmma.supported_cmma_combinations(&family);
+    let cmma = family.supported_rocwmma_combinations();
     props.hardware.min_tensor_cores_dim = (!cmma.is_empty()).then_some(16);
-    register_wmma_features(cmma, props);
-    register_mma_features(hip::supported_mma_combinations(&family), props);
-    register_scaled_mma_features(hip::supported_scaled_mma_combinations(&family), props);
+    props.features.matmul.cmma.extend(cmma);
+    props
+        .features
+        .matmul
+        .mma
+        .extend(supported_mma_combinations(&family));
+}
+
+/// The manual MMA instructions HIP C++ writes for `arch`.
+fn supported_mma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
+    // Correctness is wrong.
+    const ENABLED: bool = true;
+
+    if !ENABLED {
+        return Vec::new();
+    }
+
+    // Reference: https://gpuopen.com/learn/wmma_on_rdna3/
+    // Feel free to add more if additional intrinsics are supported for execute
+    let mut result: Vec<MmaConfig> = vec![];
+    if arch.wmma_generation().is_some() {
+        // Types fully supported.
+        let types = vec![
+            (
+                ElemType::Float(FloatKind::F16),
+                ElemType::Float(FloatKind::F32),
+            ),
+            (
+                ElemType::Float(FloatKind::BF16),
+                ElemType::Float(FloatKind::F32),
+            ),
+        ];
+        let combinations = types.into_iter().map(|(ab_elem, cd_elem)| MmaConfig {
+            a_type: ab_elem,
+            b_type: ab_elem,
+            cd_type: cd_elem,
+            m: 16,
+            n: 16,
+            k: 16,
+        });
+        result.extend(combinations);
+    }
+    result
 }
 
 /// What cubecl-llvm lowers, matrix instructions included.
@@ -214,12 +283,14 @@ fn register_llvm(arch: &GfxArch, props: &mut DeviceProperties) {
     props.register_emulated_conversion(fp4);
 
     let matrix = arch.matrix_core();
-    restrict_features(props, GpuTarget::AmdGpu { matrix });
+    GpuTarget::AmdGpu { matrix }.restrict_features(props);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::amd::AmdMfma;
+    use alloc::string::ToString;
 
     /// A card of `arch_name`, with limits no test reads.
     fn card(arch_name: &str, plane_lane_count: u32) -> HipDeviceReport {
@@ -241,7 +312,7 @@ mod tests {
     }
 
     fn matrix_instruction_count(card: HipDeviceReport) -> usize {
-        let props = card.device_properties(HipBackend::Llvm).unwrap();
+        let props = card.device_properties(Codegen::Llvm).unwrap();
         props.features.matmul.mma.len()
     }
 
@@ -263,7 +334,7 @@ mod tests {
     #[test]
     fn target_properties_follow_the_described_architecture() {
         let lane_count = |card: HipDeviceReport| {
-            let target = card.target_properties(HipBackend::Llvm);
+            let target = card.target_properties(Codegen::Llvm);
             target.mma.const_plane_lane_count
         };
         assert_eq!(lane_count(card("gfx1201", 32)), 32);
@@ -276,7 +347,7 @@ mod tests {
             arch_name: "gfx1337".to_string(),
         };
         assert_eq!(
-            card("gfx1337", 32).device_properties(HipBackend::Llvm),
+            card("gfx1337", 32).device_properties(Codegen::Llvm),
             Err(expected)
         );
     }
@@ -289,8 +360,45 @@ mod tests {
             table_lane_count: 32,
         };
         assert_eq!(
-            card("gfx1151", 64).device_properties(HipBackend::Llvm),
+            card("gfx1151", 64).device_properties(Codegen::Llvm),
             Err(expected)
         );
+    }
+
+    /// The LLVM backend states which lane holds which cell of a fragment, on every matrix core;
+    /// HIP C++ keeps them hidden, as rocWMMA does.
+    #[test]
+    fn positions_are_stated_only_by_hip_llvm() {
+        let cores = [
+            None,
+            Some(AmdMatrixCore::Wmma(AmdWmma::Rdna3)),
+            Some(AmdMatrixCore::Wmma(AmdWmma::Rdna4)),
+            Some(AmdMatrixCore::Mfma(AmdMfma::Cdna3)),
+        ];
+        for core in cores {
+            let llvm = HipDeviceReport::matrix_core_target_properties(core, Codegen::Llvm).mma;
+            assert_eq!(
+                llvm.fragment_positions,
+                FragmentPositions::AsElementPositions,
+                "{core:?}"
+            );
+            let cpp = HipDeviceReport::matrix_core_target_properties(core, Codegen::Cpp).mma;
+            assert_eq!(
+                cpp.fragment_positions,
+                FragmentPositions::Hidden,
+                "{core:?}"
+            );
+        }
+    }
+
+    /// The LLVM lowering reads a strided run of a fragment element by element; HIP C++ reads
+    /// either run alike.
+    #[test]
+    fn only_the_llvm_backend_reads_a_strided_run_element_wise() {
+        let core = Some(AmdMatrixCore::Wmma(AmdWmma::Rdna3));
+        let llvm = HipDeviceReport::matrix_core_target_properties(core, Codegen::Llvm).mma;
+        assert_eq!(llvm.strided_run_read, StridedRunRead::ElementWise);
+        let cpp = HipDeviceReport::matrix_core_target_properties(core, Codegen::Cpp).mma;
+        assert_eq!(cpp.strided_run_read, StridedRunRead::Whole);
     }
 }

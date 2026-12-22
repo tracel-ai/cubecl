@@ -1,9 +1,6 @@
 //! Selecting between the HIP C++ backend and the LLVM backend.
 
-use cubecl_core::ir::{
-    FragmentPositions, MmaProperties, StridedRunRead, TargetProperties,
-    amd::{AmdMatrixCore, AmdWmma, GfxArch},
-};
+use cubecl_core::ir::{amd::GfxArch, devices::Codegen};
 use cubecl_core::prelude::KernelDefinition;
 #[cfg(feature = "cpp")]
 use cubecl_cpp::shared::CompilationOptions;
@@ -28,30 +25,12 @@ pub enum HipBackend {
     Llvm,
 }
 
-impl HipBackend {
-    /// The target properties of a device whose matrix core is `core`: its manual MMA's register
-    /// layout, whether the backend's fragment API states which lane holds which cell, and how its
-    /// fragment load reads a run laid across the rows of its memory. The LLVM lowering lays a
-    /// fragment out as the manual MMA does, so it states it; rocWMMA keeps it to itself. The LLVM
-    /// lowering loads a strided run one element at a time and a contiguous one in one access; HIP
-    /// C++ loads both one element at a time, so neither is slower there. A part without a matrix
-    /// core is laid out as RDNA3, whose plane width it shares.
-    pub fn target_properties(self, core: Option<AmdMatrixCore>) -> TargetProperties {
-        let core = core.unwrap_or(AmdMatrixCore::Wmma(AmdWmma::Rdna3));
-        let (fragment_positions, strided_run_read) = match self {
-            HipBackend::Llvm => (
-                FragmentPositions::AsElementPositions,
-                StridedRunRead::ElementWise,
-            ),
+impl From<HipBackend> for Codegen {
+    fn from(backend: HipBackend) -> Self {
+        match backend {
             #[cfg(feature = "cpp")]
-            HipBackend::Cpp => (FragmentPositions::Hidden, StridedRunRead::Whole),
-        };
-        TargetProperties {
-            mma: MmaProperties {
-                fragment_positions,
-                strided_run_read,
-                ..core.mma_properties()
-            },
+            HipBackend::Cpp => Codegen::Cpp,
+            HipBackend::Llvm => Codegen::Llvm,
         }
     }
 }
@@ -202,55 +181,6 @@ impl Compiler for HipCompiler {
             #[cfg(feature = "cpp")]
             HipCompiler::Cpp(compiler) => compiler.lang_tag(),
             HipCompiler::Llvm(compiler) => compiler.lang_tag(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cubecl_core::ir::amd::AmdMfma;
-
-    /// The LLVM backend states which lane holds which cell of a fragment, on every matrix core;
-    /// HIP C++ keeps them hidden, as rocWMMA does.
-    #[test]
-    fn positions_are_stated_only_by_hip_llvm() {
-        let cores = [
-            None,
-            Some(AmdMatrixCore::Wmma(AmdWmma::Rdna3)),
-            Some(AmdMatrixCore::Wmma(AmdWmma::Rdna4)),
-            Some(AmdMatrixCore::Mfma(AmdMfma::Cdna3)),
-        ];
-        for core in cores {
-            let llvm = HipBackend::Llvm.target_properties(core).mma;
-            assert_eq!(
-                llvm.fragment_positions,
-                FragmentPositions::AsElementPositions,
-                "{core:?}"
-            );
-            #[cfg(feature = "cpp")]
-            {
-                let cpp = HipBackend::Cpp.target_properties(core).mma;
-                assert_eq!(
-                    cpp.fragment_positions,
-                    FragmentPositions::Hidden,
-                    "{core:?}"
-                );
-            }
-        }
-    }
-
-    /// The LLVM lowering reads a strided run of a fragment element by element; HIP C++ reads
-    /// either run alike.
-    #[test]
-    fn only_the_llvm_backend_reads_a_strided_run_element_wise() {
-        let core = Some(AmdMatrixCore::Wmma(AmdWmma::Rdna3));
-        let llvm = HipBackend::Llvm.target_properties(core).mma;
-        assert_eq!(llvm.strided_run_read, StridedRunRead::ElementWise);
-        #[cfg(feature = "cpp")]
-        {
-            let cpp = HipBackend::Cpp.target_properties(core).mma;
-            assert_eq!(cpp.strided_run_read, StridedRunRead::Whole);
         }
     }
 }

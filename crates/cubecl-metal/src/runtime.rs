@@ -5,10 +5,9 @@ use crate::{
 use cubecl_common::device::{Device, DeviceService};
 use cubecl_core::{
     device::{DeviceId, ServerUtilitiesHandle},
-    ir::{PhysicalDevice, RegistryEntryId, TargetProperties},
+    ir::{PhysicalDevice, RegistryEntryId, TargetProperties, devices::metal::MetalDeviceReport},
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
 };
-use cubecl_cpp::metal::report::MetalDeviceReport;
 use cubecl_monitoring::{
     DevicePower, DeviceTemperature, DeviceUtilization, UtilizationUnavailable,
     gpu_utilization::CardCounters,

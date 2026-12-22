@@ -6,7 +6,6 @@ use crate::{
         context::{CudaContext, RetainedContext},
     },
     device::CudaDevice,
-    report::CudaDeviceReport,
 };
 use cubecl_common::device::{Device, DeviceService};
 #[cfg(windows)]
@@ -16,11 +15,14 @@ use cubecl_core::{
     device::{DeviceId, ServerUtilitiesHandle},
     ir::{
         PciVendor, PhysicalDevice, TargetProperties,
+        devices::cuda::CudaDeviceReport,
         nvidia::{CudaToolkitVersion, SmArch},
     },
     server::ServerUtilities,
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
 };
+#[cfg(feature = "cpp")]
+use cubecl_cpp::shared::{CompilationOptions, CppSupportedFeatures};
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_monitoring::{
     DevicePower, DeviceTemperature, DeviceUtilization, UtilizationUnavailable,
@@ -74,7 +76,7 @@ impl DeviceService for CudaComputeServer {
         let arch = report.arch();
         let backend = CudaBackend::default();
         let toolkit = CudaToolkitVersion(CUDA_VERSION);
-        let device_props = report.device_properties(backend, toolkit);
+        let device_props = report.device_properties(backend.into(), toolkit);
         let mem_properties = device_props.memory.clone();
 
         let retained = Arc::new(
@@ -87,7 +89,7 @@ impl DeviceService for CudaComputeServer {
 
         let comp_opts = CudaCompilationOptions {
             #[cfg(feature = "cpp")]
-            cpp: report.cpp_options(toolkit),
+            cpp: cpp_options(&report, toolkit),
             info_by_value: true,
             arch: Some(arch),
             ptx_version: PtxVersion::for_driver(driver_version),
@@ -236,6 +238,26 @@ impl Runtime for CudaRuntime {
     }
 }
 
+/// The options the C++ backend compiles this device's kernels with.
+#[cfg(feature = "cpp")]
+fn cpp_options(report: &CudaDeviceReport, toolkit: CudaToolkitVersion) -> CompilationOptions {
+    let version = report.compute_capability;
+    CompilationOptions {
+        warp_size: report.plane_lane_count as usize,
+        supports_features: CppSupportedFeatures {
+            fast_math: true,
+            dp4a: version >= 61,
+            grid_constants: version >= 70,
+            fast_tanh: version >= 75 && toolkit >= CudaToolkitVersion::V12_8,
+            clusters: version >= 90,
+            elect_sync: version >= 90,
+            byte_pair_conversion: report.arch().converts_fp4(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// Asks the driver everything a device's properties are decided from.
 ///
 /// # Assumptions
@@ -326,4 +348,50 @@ fn physical_device(device: CUdevice) -> PhysicalDevice {
             .map(|()| AdapterLuid::new(luid.map(|byte| byte as u8)));
     }
     physical
+}
+
+#[cfg(all(test, feature = "cpp"))]
+mod tests {
+    use super::*;
+
+    const TOOLKIT: CudaToolkitVersion = CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1;
+
+    /// An RTX card of `compute_capability`, with limits no test reads.
+    fn card(compute_capability: u32) -> CudaDeviceReport {
+        CudaDeviceReport {
+            name: "NVIDIA RTX".to_string(),
+            compute_capability,
+            memory_bytes: 16 << 30,
+            plane_lane_count: 32,
+            max_shared_memory_bytes: 64 << 10,
+            max_cube_unit_count: 1024,
+            max_cube_dim: (1024, 1024, 64),
+            max_cube_count: (65535, 65535, 65535),
+            multiprocessor_count: None,
+            last_level_cache_bytes: None,
+            host_memory_import: true,
+            physical: None,
+        }
+    }
+
+    #[test]
+    fn fast_tanh_needs_turing_and_toolkit_12_8() {
+        let has_fast_tanh = |capability, toolkit| {
+            let options = cpp_options(&card(capability), toolkit);
+            options.supports_features.fast_tanh
+        };
+        assert!(has_fast_tanh(75, CudaToolkitVersion::V12_8));
+        assert!(!has_fast_tanh(70, CudaToolkitVersion::V12_8));
+        assert!(!has_fast_tanh(75, CudaToolkitVersion(12070)));
+    }
+
+    #[test]
+    fn cluster_code_starts_at_hopper() {
+        let has_clusters = |capability| {
+            let options = cpp_options(&card(capability), TOOLKIT);
+            options.supports_features.clusters
+        };
+        assert!(!has_clusters(89));
+        assert!(has_clusters(90));
+    }
 }

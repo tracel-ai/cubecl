@@ -35,7 +35,7 @@ pub enum HipCmmaCompiler {
 impl HipCmmaCompiler {
     pub fn supported_cmma_combinations(&self, arch: &AMDArchitecture) -> SupportedMmaCombinations {
         match self {
-            HipCmmaCompiler::RocWmma => supported_wmma_combinations_rocwmma(arch),
+            HipCmmaCompiler::RocWmma => arch.supported_rocwmma_combinations(),
             HipCmmaCompiler::Intrinsics => supported_wmma_combinations_intrinsic(arch),
         }
     }

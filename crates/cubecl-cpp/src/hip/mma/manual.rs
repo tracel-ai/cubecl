@@ -1,20 +1,17 @@
 use cubecl_core::{
     cmma::MatrixIdent,
-    ir::{
-        ElemType, FloatKind, dialect::matrix::MmaManualOp, features::MmaConfig,
-        interfaces::TypedExt, prelude::*,
-    },
+    ir::{dialect::matrix::MmaManualOp, interfaces::TypedExt, prelude::*},
 };
 use itertools::Itertools;
 use pliron::{context::Context, value::Value};
 
 use crate::{
     hip::{
-        arch::{AMDArchitecture, AmdWmma},
+        arch::AmdWmma,
         hip_op,
         mma::{WmmaExecute, amd_wmma, compile_fragment_intrinsic},
     },
-    shared::{CppValue, SupportedMmaCombinations, SupportedScaledMmaCombinations, ty::TypeExtCPP},
+    shared::{CppValue, ty::TypeExtCPP},
 };
 
 hip_op!(MmaManualOp, compile_manual_mma);
@@ -99,46 +96,4 @@ pub(super) fn compile_manual_mma(op: &MmaManualOp, ctx: &Context) -> String {
     out.push_str("}}");
 
     out
-}
-
-pub fn supported_mma_combinations(arch: &AMDArchitecture) -> SupportedMmaCombinations {
-    // Correctness is wrong.
-    const ENABLED: bool = true;
-
-    if !ENABLED {
-        return Vec::new();
-    }
-
-    // Reference: https://gpuopen.com/learn/wmma_on_rdna3/
-    // Feel free to add more if additional intrinsics are supported for execute
-    let mut result: SupportedMmaCombinations = vec![];
-    if arch.wmma_generation().is_some() {
-        // Types fully supported.
-        let types = vec![
-            (
-                ElemType::Float(FloatKind::F16),
-                ElemType::Float(FloatKind::F32),
-            ),
-            (
-                ElemType::Float(FloatKind::BF16),
-                ElemType::Float(FloatKind::F32),
-            ),
-        ];
-        let combinations = types.into_iter().map(|(ab_elem, cd_elem)| MmaConfig {
-            a_type: ab_elem,
-            b_type: ab_elem,
-            cd_type: cd_elem,
-            m: 16,
-            n: 16,
-            k: 16,
-        });
-        result.extend(combinations);
-    }
-    result
-}
-
-pub fn supported_scaled_mma_combinations(
-    _arch: &AMDArchitecture,
-) -> SupportedScaledMmaCombinations {
-    vec![]
 }

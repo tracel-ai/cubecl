@@ -1,10 +1,7 @@
 use crate::{
     amdgpu::{
-        fragment::{
-            BF16, E4M3, E5M2, F16, F32, I8, I32, INSTRUCTION_M, INSTRUCTION_N, TILE_DEPTHS, U8,
-            fp8_name, fragment_slice, instruction_steps, shuffle,
-        },
-        mfma::{self, CodeReading, MfmaForm, emit_mfma},
+        fragment::{fp8_name, fragment_slice, instruction_steps, shuffle},
+        mfma::{self, emit_mfma},
         plane::lane_id,
     },
     prelude::*,
@@ -15,12 +12,15 @@ use pliron::location::Location;
 
 use cubecl_core::ir::{
     CoordinatePart, ElemType, ElementIndex,
-    amd::{AmdMatrixCore, AmdMfma, AmdWmma},
+    amd::{AmdMatrixCore, AmdWmma},
+    devices::llvm::{
+        CodeReading, INSTRUCTION_K, MatrixForm, WmmaForm,
+        instruction::{BF16, F16, F32, INSTRUCTION_M, INSTRUCTION_N},
+    },
     dialect::matrix::{
         CastOp, FillOp, LdMatrixOp, LoadOp, MmaManualOp, MultiplyAccumulateOp, RegistersOp,
         StMatrixOp, StoreOp,
     },
-    features::MmaConfig,
     types::{MatrixIdent, MatrixLayout, MatrixShape, matrix::MatrixType},
 };
 
@@ -65,6 +65,19 @@ impl MatrixElemUnsupported {
             cd: elem_type(ctx, cd),
         }
     }
+
+    /// The form multiplying these element types on the context's matrix core, FNUZ forms among
+    /// them, or why there is none.
+    pub(super) fn form(
+        ctx: &Context,
+        a: TypeHandle,
+        b: TypeHandle,
+        cd: TypeHandle,
+    ) -> core::result::Result<MatrixForm, Self> {
+        let (a_elem, b_elem, cd_elem) = (elem_type(ctx, a), elem_type(ctx, b), elem_type(ctx, cd));
+        MatrixForm::of(matrix_core(ctx), a_elem, b_elem, cd_elem)
+            .ok_or_else(|| Self::of(ctx, a, b, cd))
+    }
 }
 
 /// RDNA3 pads 16-bit accumulators to 32-bit registers.
@@ -72,118 +85,57 @@ fn pads_half_accumulator(generation: AmdWmma) -> bool {
     generation == AmdWmma::Rdna3
 }
 
-/// The depth of every WMMA form this lowering emits, on RDNA3 and RDNA4 alike.
-const INSTRUCTION_K: usize = 16;
-
-/// The WMMA instruction a tile's element types select.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WmmaForm {
-    /// `f16` or `bf16` operands, accumulating in their own type or `f32`.
-    Half { ab: ElemType, cd: ElemType },
-    /// `e4m3` or `e5m2` operands, each side its own format, accumulating in `f32`. RDNA4 only.
-    Fp8 { a: ElemType, b: ElemType },
-    /// 8-bit integer operands, each side signed or not, accumulating in `i32`.
-    Int8 { a_signed: bool, b_signed: bool },
-}
-
-impl WmmaForm {
-    /// The form multiplying `a` by `b` into `cd` on `generation`, where it has one.
-    pub fn of(generation: AmdWmma, a: ElemType, b: ElemType, cd: ElemType) -> Option<Self> {
-        match (a, b, cd) {
-            (F16 | BF16, _, _) if b == a && (cd == a || cd == F32) => {
-                Some(WmmaForm::Half { ab: a, cd })
-            }
-            (E4M3 | E5M2, E4M3 | E5M2, F32) if generation == AmdWmma::Rdna4 => {
-                Some(WmmaForm::Fp8 { a, b })
-            }
-            (I8 | U8, I8 | U8, I32) => Some(WmmaForm::Int8 {
-                a_signed: a == I8,
-                b_signed: b == I8,
-            }),
-            _ => None,
-        }
-    }
-
-    /// Every tile `generation` lowers: each form at a 16x16 output, one or two instructions deep.
-    pub fn configs(generation: AmdWmma) -> Vec<MmaConfig> {
-        let halves =
-            [(F16, F16), (F16, F32), (BF16, BF16), (BF16, F32)].map(|(ab, cd)| (ab, ab, cd));
-        let fp8 = [E4M3, E5M2].map(|a| [E4M3, E5M2].map(|b| (a, b, F32)));
-        let int8 = [I8, U8].map(|a| [I8, U8].map(|b| (a, b, I32)));
-        let elems = halves
-            .into_iter()
-            .chain(fp8.into_iter().flatten())
-            .chain(int8.into_iter().flatten());
-
-        elems
-            .filter(|&(a, b, cd)| Self::of(generation, a, b, cd).is_some())
-            .flat_map(|(a, b, cd)| {
-                TILE_DEPTHS.map(|depth| MmaConfig {
-                    a_type: a,
-                    b_type: b,
-                    cd_type: cd,
-                    m: INSTRUCTION_M as u32,
-                    n: INSTRUCTION_N as u32,
-                    k: (depth * INSTRUCTION_K) as u32,
-                })
-            })
-            .collect()
+/// The form multiplying B by A where this one multiplies A by B.
+fn swapped(form: WmmaForm) -> WmmaForm {
+    match form {
+        WmmaForm::Half { .. } => form,
+        WmmaForm::Fp8 { a, b } => WmmaForm::Fp8 { a: b, b: a },
+        WmmaForm::Int8 { a_signed, b_signed } => WmmaForm::Int8 {
+            a_signed: b_signed,
+            b_signed: a_signed,
+        },
     }
 }
 
-impl WmmaForm {
-    /// The form multiplying B by A where this one multiplies A by B.
-    fn swapped(self) -> Self {
-        match self {
-            WmmaForm::Half { .. } => self,
-            WmmaForm::Fp8 { a, b } => WmmaForm::Fp8 { a: b, b: a },
-            WmmaForm::Int8 { a_signed, b_signed } => WmmaForm::Int8 {
-                a_signed: b_signed,
-                b_signed: a_signed,
-            },
+/// The intrinsic's name up to its overloaded types.
+fn wmma_intrinsic(form: WmmaForm) -> String {
+    let shape = format!("{INSTRUCTION_M}x{INSTRUCTION_N}x{INSTRUCTION_K}");
+    match form {
+        WmmaForm::Half { ab, cd } => {
+            format!(
+                "llvm.amdgcn.wmma.{}.{shape}.{}",
+                half_name(cd),
+                half_name(ab)
+            )
         }
+        WmmaForm::Fp8 { a, b } => {
+            format!(
+                "llvm.amdgcn.wmma.f32.{shape}.{}.{}",
+                fp8_name(a),
+                fp8_name(b)
+            )
+        }
+        WmmaForm::Int8 { .. } => format!("llvm.amdgcn.wmma.i32.{shape}.iu8"),
     }
+}
 
-    /// The intrinsic's name up to its overloaded types.
-    fn intrinsic(&self) -> String {
-        let shape = format!("{INSTRUCTION_M}x{INSTRUCTION_N}x{INSTRUCTION_K}");
-        match *self {
-            WmmaForm::Half { ab, cd } => {
-                format!(
-                    "llvm.amdgcn.wmma.{}.{shape}.{}",
-                    half_name(cd),
-                    half_name(ab)
-                )
-            }
-            WmmaForm::Fp8 { a, b } => {
-                format!(
-                    "llvm.amdgcn.wmma.f32.{shape}.{}.{}",
-                    fp8_name(a),
-                    fp8_name(b)
-                )
-            }
-            WmmaForm::Int8 { .. } => format!("llvm.amdgcn.wmma.i32.{shape}.iu8"),
-        }
-    }
-
-    /// The `i1` operands the intrinsic takes around its fragments.
-    ///
-    /// Every 16-bit accumulator form takes `op_sel` last: RDNA3 selects a register half with it,
-    /// RDNA4 packs its accumulators and requires it to be 0. The integer forms take each
-    /// operand's signedness ahead of it, and a clamp last, off: an `i32` sum wraps.
-    fn flags(&self) -> WmmaFlags {
-        match *self {
-            WmmaForm::Half { cd, .. } if cd != F32 => WmmaFlags {
-                last: Some(false),
-                ..WmmaFlags::default()
-            },
-            WmmaForm::Half { .. } | WmmaForm::Fp8 { .. } => WmmaFlags::default(),
-            WmmaForm::Int8 { a_signed, b_signed } => WmmaFlags {
-                before_a: Some(a_signed),
-                before_b: Some(b_signed),
-                last: Some(false),
-            },
-        }
+/// The `i1` operands the intrinsic takes around its fragments.
+///
+/// Every 16-bit accumulator form takes `op_sel` last: RDNA3 selects a register half with it,
+/// RDNA4 packs its accumulators and requires it to be 0. The integer forms take each
+/// operand's signedness ahead of it, and a clamp last, off: an `i32` sum wraps.
+fn flags(form: WmmaForm) -> WmmaFlags {
+    match form {
+        WmmaForm::Half { cd, .. } if cd != F32 => WmmaFlags {
+            last: Some(false),
+            ..WmmaFlags::default()
+        },
+        WmmaForm::Half { .. } | WmmaForm::Fp8 { .. } => WmmaFlags::default(),
+        WmmaForm::Int8 { a_signed, b_signed } => WmmaFlags {
+            before_a: Some(a_signed),
+            before_b: Some(b_signed),
+            last: Some(false),
+        },
     }
 }
 
@@ -573,73 +525,6 @@ pub(crate) fn store(
     Ok(())
 }
 
-/// The instruction a tile's element types select on the part's matrix core.
-#[derive(Clone, Copy, Debug)]
-pub enum MatrixForm {
-    Wmma(WmmaForm),
-    Mfma(MfmaForm, AmdMfma),
-}
-
-impl MatrixForm {
-    /// The form a plain MMA of these element types lowers to on the context's matrix core, or
-    /// why there is none. A form reading its 8-bit floats as FNUZ is none: it would read OCP
-    /// bytes at half their value and a negative zero as NaN.
-    pub fn plain(
-        ctx: &Context,
-        a: TypeHandle,
-        b: TypeHandle,
-        cd: TypeHandle,
-    ) -> core::result::Result<Self, MatrixElemUnsupported> {
-        let form = Self::any(ctx, a, b, cd)?;
-        match form.code_reading() {
-            CodeReading::Ocp => Ok(form),
-            CodeReading::Fnuz => Err(MatrixElemUnsupported::of(ctx, a, b, cd)),
-        }
-    }
-
-    /// How the form reads its 8-bit float bytes.
-    pub fn code_reading(&self) -> CodeReading {
-        match self {
-            MatrixForm::Wmma(_) => CodeReading::Ocp,
-            MatrixForm::Mfma(form, _) => form.code_reading(),
-        }
-    }
-
-    /// The form multiplying these element types on the context's matrix core, FNUZ forms among
-    /// them, or why there is none.
-    pub fn any(
-        ctx: &Context,
-        a: TypeHandle,
-        b: TypeHandle,
-        cd: TypeHandle,
-    ) -> core::result::Result<Self, MatrixElemUnsupported> {
-        let (a_elem, b_elem, cd_elem) = (elem_type(ctx, a), elem_type(ctx, b), elem_type(ctx, cd));
-        Self::of(matrix_core(ctx), a_elem, b_elem, cd_elem)
-            .ok_or_else(|| MatrixElemUnsupported::of(ctx, a, b, cd))
-    }
-
-    /// The form multiplying `a` by `b` into `cd` on `core`, FNUZ forms among them, where it has
-    /// one.
-    pub fn of(core: AmdMatrixCore, a: ElemType, b: ElemType, cd: ElemType) -> Option<Self> {
-        match core {
-            AmdMatrixCore::Wmma(generation) => {
-                WmmaForm::of(generation, a, b, cd).map(MatrixForm::Wmma)
-            }
-            AmdMatrixCore::Mfma(generation) => {
-                MfmaForm::of(generation, a, b, cd).map(|form| MatrixForm::Mfma(form, generation))
-            }
-        }
-    }
-
-    /// How deep one instruction is.
-    pub fn instruction_k(&self) -> usize {
-        match self {
-            MatrixForm::Wmma(_) => INSTRUCTION_K,
-            MatrixForm::Mfma(form, generation) => form.instruction_k(*generation),
-        }
-    }
-}
-
 /// Emits the instructions of `form` for a tile, or `None` where no whole number of them makes
 /// its shape.
 pub fn emit(
@@ -658,8 +543,9 @@ pub fn emit(
     }
 }
 
-/// The plain form multiplying these element types on the context's matrix core, or its refusal
-/// at `loc`.
+/// The form a plain MMA of these element types lowers to on the context's matrix core, or its
+/// refusal at `loc`. A form reading its 8-bit floats as FNUZ is refused: it would read OCP bytes
+/// at half their value and a negative zero as NaN.
 fn plain_form(
     ctx: &Context,
     loc: Location,
@@ -667,7 +553,12 @@ fn plain_form(
     b: TypeHandle,
     cd: TypeHandle,
 ) -> Result<MatrixForm> {
-    MatrixForm::plain(ctx, a, b, cd).map_err(|err| pliron::input_error!(loc, err))
+    MatrixElemUnsupported::form(ctx, a, b, cd)
+        .and_then(|form| match form.code_reading() {
+            CodeReading::Ocp => Ok(form),
+            CodeReading::Fnuz => Err(MatrixElemUnsupported::of(ctx, a, b, cd)),
+        })
+        .map_err(|err| pliron::input_error!(loc, err))
 }
 
 /// The product of `operands` by `form`, or the refusal at `loc` where no whole number of its
@@ -708,7 +599,7 @@ fn emit_wmma(
 ) -> Option<Value> {
     let steps = instruction_steps(shape, INSTRUCTION_K)?;
     let (form, a_val, b_val) = match matrix_core(ctx) {
-        AmdMatrixCore::Wmma(_) => (form.swapped(), b_val, a_val),
+        AmdMatrixCore::Wmma(_) => (swapped(form), b_val, a_val),
         AmdMatrixCore::Mfma(_) => (form, a_val, b_val),
     };
     let slice_width = matrix_core(ctx).frag_ab_elems_at_depth(INSTRUCTION_K);
@@ -718,7 +609,7 @@ fn emit_wmma(
     let cd_ty = c_val.get_type(ctx);
 
     // The flags are the same for every instruction, so each is built once.
-    let flags = form.flags();
+    let flags = flags(form);
     let mut flag = |value: Option<bool>| value.map(|value| insert_bool_const(ctx, rw, value));
     let (before_a, before_b, last) = (flag(flags.before_a), flag(flags.before_b), flag(flags.last));
 
@@ -735,7 +626,7 @@ fn emit_wmma(
 
         let name = format!(
             "{}.{}.{}",
-            form.intrinsic(),
+            wmma_intrinsic(form),
             llvm_mangled_ty(ctx, cd_ty),
             llvm_mangled_ty(ctx, arg_ty),
         );
@@ -960,6 +851,7 @@ pub(crate) fn mma_manual(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cubecl_core::ir::devices::llvm::instruction::{E4M3, E5M2};
     use cubecl_core::ir::types::MatrixScope;
     use cubecl_core::ir::types::scalar::{Float16Type, Float32Type};
 
@@ -1015,45 +907,13 @@ mod tests {
     }
 
     #[test]
-    fn fp8_is_an_rdna4_form() {
-        assert_eq!(
-            WmmaForm::of(AmdWmma::Rdna4, E5M2, E4M3, F32),
-            Some(WmmaForm::Fp8 { a: E5M2, b: E4M3 })
-        );
-        assert_eq!(WmmaForm::of(AmdWmma::Rdna3, E4M3, E4M3, F32), None);
-        assert_eq!(WmmaForm::of(AmdWmma::Rdna4, E4M3, E4M3, F16), None);
-    }
-
-    #[test]
-    fn each_integer_operand_keeps_its_own_sign() {
-        for generation in [AmdWmma::Rdna3, AmdWmma::Rdna4] {
-            assert_eq!(
-                WmmaForm::of(generation, U8, I8, I32),
-                Some(WmmaForm::Int8 {
-                    a_signed: false,
-                    b_signed: true
-                })
-            );
-        }
-        assert_eq!(WmmaForm::of(AmdWmma::Rdna4, I8, I8, F32), None);
-    }
-
-    #[test]
-    fn a_half_form_takes_matching_operands() {
-        assert!(WmmaForm::of(AmdWmma::Rdna4, F16, F16, F16).is_some());
-        assert!(WmmaForm::of(AmdWmma::Rdna4, BF16, BF16, F32).is_some());
-        assert_eq!(WmmaForm::of(AmdWmma::Rdna4, F16, BF16, F32), None);
-        assert_eq!(WmmaForm::of(AmdWmma::Rdna4, BF16, BF16, F16), None);
-    }
-
-    #[test]
     fn the_intrinsic_names_each_operand_format() {
         let fp8 = WmmaForm::Fp8 { a: E4M3, b: E5M2 };
-        assert_eq!(fp8.intrinsic(), "llvm.amdgcn.wmma.f32.16x16x16.fp8.bf8");
+        assert_eq!(wmma_intrinsic(fp8), "llvm.amdgcn.wmma.f32.16x16x16.fp8.bf8");
         let half = WmmaForm::Half { ab: BF16, cd: BF16 };
-        assert_eq!(half.intrinsic(), "llvm.amdgcn.wmma.bf16.16x16x16.bf16");
+        assert_eq!(wmma_intrinsic(half), "llvm.amdgcn.wmma.bf16.16x16x16.bf16");
         assert_eq!(
-            half.flags().last,
+            flags(half).last,
             Some(false),
             "a 16-bit accumulator takes op_sel"
         );
@@ -1062,25 +922,13 @@ mod tests {
             b_signed: false,
         };
         assert_eq!(
-            int8.flags(),
+            flags(int8),
             WmmaFlags {
                 before_a: Some(true),
                 before_b: Some(false),
                 last: Some(false),
             }
         );
-    }
-
-    #[test]
-    fn rdna4_offers_fp8_and_both_generations_offer_int8() {
-        let rdna3 = WmmaForm::configs(AmdWmma::Rdna3);
-        let rdna4 = WmmaForm::configs(AmdWmma::Rdna4);
-        // Four half forms and four integer sign pairs, plus four fp8 pairs on RDNA4, each at
-        // two depths.
-        assert_eq!(rdna3.len(), 8 * 2);
-        assert_eq!(rdna4.len(), 12 * 2);
-        assert!(rdna3.iter().all(|config| config.a_type != E4M3));
-        assert!(rdna4.iter().all(|config| config.m == 16 && config.n == 16));
     }
 
     #[test]
@@ -1091,9 +939,9 @@ mod tests {
             b_signed: false,
         };
 
-        assert_eq!(fp8.swapped(), WmmaForm::Fp8 { a: E5M2, b: E4M3 });
+        assert_eq!(swapped(fp8), WmmaForm::Fp8 { a: E5M2, b: E4M3 });
         assert_eq!(
-            int8.swapped(),
+            swapped(int8),
             WmmaForm::Int8 {
                 a_signed: false,
                 b_signed: true

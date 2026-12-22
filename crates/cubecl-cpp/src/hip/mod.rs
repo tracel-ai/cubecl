@@ -10,4 +10,3 @@ pub mod ty;
 pub mod unary;
 
 use dialect::*;
-pub use mma::manual::{supported_mma_combinations, supported_scaled_mma_combinations};
