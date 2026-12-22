@@ -8,7 +8,7 @@ use cubecl_core::{
     ir::{PhysicalDevice, RegistryEntryId, TargetProperties},
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
 };
-use cubecl_cpp::metal::{mma::mma_properties_metal, report::MetalReport};
+use cubecl_cpp::metal::{mma::mma_properties_metal, report::MetalDeviceReport};
 use cubecl_monitoring::{
     DevicePower, DeviceTemperature, DeviceUtilization, UtilizationUnavailable,
     gpu_utilization::CardCounters,
@@ -134,16 +134,16 @@ impl Runtime for MetalRuntime {
 }
 
 /// Asks Metal everything a device's properties are decided from.
-fn read_report(metal_device: &ProtocolObject<dyn MTLDevice>) -> MetalReport {
+fn read_report(metal_device: &ProtocolObject<dyn MTLDevice>) -> MetalDeviceReport {
     let threads = metal_device.maxThreadsPerThreadgroup();
-    MetalReport {
+    MetalDeviceReport {
         name: metal_device.name().to_string(),
         supports_apple7: metal_device.supportsFamily(MTLGPUFamily::Apple7),
         supports_apple10: metal_device.supportsFamily(MTLGPUFamily::Apple10),
         supports_metal4: metal_device.supportsFamily(MTLGPUFamily::Metal4),
         unified_memory: metal_device.hasUnifiedMemory(),
         max_buffer_bytes: metal_device.maxBufferLength() as u64,
-        recommended_working_set_bytes: metal_device.recommendedMaxWorkingSetSize(),
+        recommended_max_working_set_bytes: metal_device.recommendedMaxWorkingSetSize(),
         max_shared_memory_bytes: metal_device.maxThreadgroupMemoryLength(),
         max_cube_dim: (
             threads.width as u32,

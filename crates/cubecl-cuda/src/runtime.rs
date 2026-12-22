@@ -6,7 +6,7 @@ use crate::{
         context::{CudaContext, RetainedContext},
     },
     device::CudaDevice,
-    report::CudaReport,
+    report::CudaDeviceReport,
 };
 use cubecl_common::device::{Device, DeviceService};
 #[cfg(windows)]
@@ -257,7 +257,7 @@ impl Runtime for CudaRuntime {
 ///
 /// If the driver cannot describe its own device: `DeviceService::init` returns `Self`, so there
 /// is nowhere to report this to and nothing that follows would be meaningful.
-fn read_report(device: CUdevice) -> CudaReport {
+fn read_report(device: CUdevice) -> CudaDeviceReport {
     // SAFETY: `device` is a valid device the driver handed out, and each query is read-only.
     let query =
         |attribute| unsafe { cudarc::driver::result::device::get_attribute(device, attribute) };
@@ -276,7 +276,7 @@ fn read_report(device: CUdevice) -> CudaReport {
     };
 
     use CUdevice_attribute::*;
-    CudaReport {
+    CudaDeviceReport {
         name: device_name(device),
         compute_capability: 10 * figure(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
             + figure(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR),

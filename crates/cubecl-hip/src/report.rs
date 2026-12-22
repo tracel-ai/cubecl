@@ -24,7 +24,7 @@ const MIN_MEMORY_ALIGNMENT_BYTES: usize = 32;
 ///
 /// - Every figure is in the driver's own units and counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HipReport {
+pub struct HipDeviceReport {
     /// The full `gcnArchName`, target-feature suffix included. HIP RTC compiles for it as its
     /// `--offload-arch`, so the code object it emits carries this exact string and a loader
     /// rejects it on a device that differs by so much as `xnack`.
@@ -54,7 +54,7 @@ pub struct HipReport {
 
 /// Why a report describes no device kernels can be generated for.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum HipReportError {
+pub enum HipDeviceReportError {
     #[error("the architecture table does not know {arch_name:?}")]
     UnknownArchitecture { arch_name: String },
     #[error(
@@ -68,7 +68,7 @@ pub enum HipReportError {
     },
 }
 
-impl HipReport {
+impl HipDeviceReport {
     /// The architecture kernels are generated for.
     pub fn arch(&self) -> GfxArch {
         GfxArch::parse(&self.arch_name)
@@ -84,13 +84,14 @@ impl HipReport {
     ///
     /// # Errors
     ///
-    /// [`HipReportError`], since every kernel would be generated for a wrong or unknown width.
+    /// [`HipDeviceReportError`], since every kernel would be generated for a wrong or unknown
+    /// width.
     pub fn device_properties(
         &self,
         backend: HipBackend,
-    ) -> Result<DeviceProperties, HipReportError> {
+    ) -> Result<DeviceProperties, HipDeviceReportError> {
         let arch = self.arch();
-        self.check_wavefront(&arch)?;
+        self.check_arch(&arch)?;
 
         let mut props = DeviceProperties::new(
             Features {
@@ -118,13 +119,13 @@ impl HipReport {
     }
 }
 
-impl HipReport {
-    fn check_wavefront(&self, arch: &GfxArch) -> Result<(), HipReportError> {
+impl HipDeviceReport {
+    fn check_arch(&self, arch: &GfxArch) -> Result<(), HipDeviceReportError> {
         let arch_name = self.arch_name.clone();
         match arch.plane_dim() {
-            None => Err(HipReportError::UnknownArchitecture { arch_name }),
+            None => Err(HipDeviceReportError::UnknownArchitecture { arch_name }),
             Some(lane_count) if lane_count == self.plane_lane_count => Ok(()),
-            Some(table_lane_count) => Err(HipReportError::WavefrontMismatch {
+            Some(table_lane_count) => Err(HipDeviceReportError::WavefrontMismatch {
                 arch_name,
                 reported_lane_count: self.plane_lane_count,
                 table_lane_count,
@@ -215,8 +216,8 @@ mod tests {
     use super::*;
 
     /// A card of `arch_name`, with limits no test reads.
-    fn card(arch_name: &str, plane_lane_count: u32) -> HipReport {
-        HipReport {
+    fn card(arch_name: &str, plane_lane_count: u32) -> HipDeviceReport {
+        HipDeviceReport {
             arch_name: arch_name.to_string(),
             name: "AMD Radeon".to_string(),
             memory_bytes: 16 << 30,
@@ -233,7 +234,7 @@ mod tests {
         }
     }
 
-    fn matrix_instruction_count(card: HipReport) -> usize {
+    fn matrix_instruction_count(card: HipDeviceReport) -> usize {
         let props = card.device_properties(HipBackend::Llvm).unwrap();
         props.features.matmul.mma.len()
     }
@@ -255,7 +256,7 @@ mod tests {
 
     #[test]
     fn an_unknown_architecture_is_refused() {
-        let expected = HipReportError::UnknownArchitecture {
+        let expected = HipDeviceReportError::UnknownArchitecture {
             arch_name: "gfx1337".to_string(),
         };
         assert_eq!(
@@ -266,7 +267,7 @@ mod tests {
 
     #[test]
     fn a_wavefront_the_table_disagrees_with_is_refused() {
-        let expected = HipReportError::WavefrontMismatch {
+        let expected = HipDeviceReportError::WavefrontMismatch {
             arch_name: "gfx1151".to_string(),
             reported_lane_count: 64,
             table_lane_count: 32,

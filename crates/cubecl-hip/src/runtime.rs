@@ -2,7 +2,7 @@ use crate::{
     compiler::{HipBackend, HipCompilationOptions},
     compute::{HipComputeServer, HipServer, communication, context::HipContext},
     device::AmdDevice,
-    report::HipReport,
+    report::HipDeviceReport,
 };
 use core::ffi::c_int;
 
@@ -59,7 +59,7 @@ impl DeviceService for HipComputeServer {
         let device = AmdDevice::from_id(device_id);
         // SAFETY: Calling HIP FFI to set the active device and configure spin-wait scheduling
         // for the current thread. An index naming no device is refused by the call, whose status
-        // is checked below.
+        // is checked before the flags are set.
         unsafe {
             let status = cubecl_hip_sys::hipSetDevice(device.index as cubecl_hip_sys::hipDevice_t);
             checked("hipSetDevice", status).unwrap_or_else(|err| {
@@ -300,7 +300,7 @@ fn marketing_name(props: &cubecl_hip_sys::hipDeviceProp_tR0600) -> String {
 ///
 /// If the driver cannot describe its own device: `DeviceService::init` returns `Self`, so there
 /// is nowhere to report this to and nothing that follows would be meaningful.
-fn read_report(index: i32) -> HipReport {
+fn read_report(index: i32) -> HipDeviceReport {
     let props = device_properties(index)
         .unwrap_or_else(|err| panic!("the driver could not describe device {index}: {err}"));
 
@@ -316,7 +316,7 @@ fn read_report(index: i32) -> HipReport {
     };
     let dim = |figures: [c_int; 3]| (figures[0] as u32, figures[1] as u32, figures[2] as u32);
 
-    HipReport {
+    HipDeviceReport {
         arch_name: arch_name(&props),
         name: marketing_name(&props),
         memory_bytes,

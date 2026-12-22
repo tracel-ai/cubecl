@@ -22,7 +22,7 @@ const CONSTANT_BUFFER_ALIGNMENT_BYTES: u64 = 256;
 ///
 /// - The device supports Metal 3.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MetalReport {
+pub struct MetalDeviceReport {
     pub name: String,
     pub supports_apple7: bool,
     pub supports_apple10: bool,
@@ -31,7 +31,7 @@ pub struct MetalReport {
     pub max_buffer_bytes: u64,
     /// The working set Metal recommends a device stay under before it starts paging, around two
     /// thirds of unified memory on Apple silicon. Metal states no total.
-    pub recommended_working_set_bytes: u64,
+    pub recommended_max_working_set_bytes: u64,
     pub max_shared_memory_bytes: usize,
     pub max_cube_dim: (u32, u32, u32),
     /// `None` where the I/O Registry does not state it.
@@ -40,7 +40,7 @@ pub struct MetalReport {
     pub physical: Option<PhysicalDevice>,
 }
 
-impl MetalReport {
+impl MetalDeviceReport {
     /// What the device offers to the kernels of the native Metal runtime.
     ///
     /// # Guarantees
@@ -73,14 +73,14 @@ impl MetalReport {
     }
 }
 
-impl MetalReport {
+impl MetalDeviceReport {
     fn memory_properties(&self) -> MemoryDeviceProperties {
         let alignment = match self.supports_apple7 {
             true => APPLE7_ALIGNMENT_BYTES,
             false => CONSTANT_BUFFER_ALIGNMENT_BYTES,
         };
         MemoryDeviceProperties::new(self.max_buffer_bytes, alignment)
-            .with_max_memory(self.recommended_working_set_bytes)
+            .with_max_memory(self.recommended_max_working_set_bytes)
     }
 
     fn hardware_properties(&self) -> HardwareProperties {
@@ -112,15 +112,15 @@ mod tests {
     use super::*;
 
     /// An Apple10 card on Metal 4.
-    fn card() -> MetalReport {
-        MetalReport {
+    fn card() -> MetalDeviceReport {
+        MetalDeviceReport {
             name: "Apple M5".to_string(),
             supports_apple7: true,
             supports_apple10: true,
             supports_metal4: true,
             unified_memory: true,
             max_buffer_bytes: 8 << 30,
-            recommended_working_set_bytes: 11 << 30,
+            recommended_max_working_set_bytes: 11 << 30,
             max_shared_memory_bytes: 32 << 10,
             max_cube_dim: (1024, 1024, 1024),
             core_count: None,
@@ -128,7 +128,7 @@ mod tests {
         }
     }
 
-    fn offers_cube_matrices(card: MetalReport) -> bool {
+    fn offers_cube_matrices(card: MetalDeviceReport) -> bool {
         !card.device_properties().features.matmul.cube_mma.is_empty()
     }
 
@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn cube_matrices_need_apple10() {
-        assert!(!offers_cube_matrices(MetalReport {
+        assert!(!offers_cube_matrices(MetalDeviceReport {
             supports_apple10: false,
             ..card()
         }));
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn cube_matrices_need_metal4() {
-        assert!(!offers_cube_matrices(MetalReport {
+        assert!(!offers_cube_matrices(MetalDeviceReport {
             supports_metal4: false,
             ..card()
         }));

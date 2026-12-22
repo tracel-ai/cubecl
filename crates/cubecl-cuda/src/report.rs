@@ -35,7 +35,7 @@ const TOOLKIT_12_8: CudaToolkitVersion = CudaToolkitVersion(12080);
 ///
 /// - Every figure is in the driver's own units.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CudaReport {
+pub struct CudaDeviceReport {
     /// The marketing name, the only signal for tensor cores on Turing.
     pub name: String,
     /// `10 * major + minor`: 8.6 is `86`.
@@ -55,7 +55,7 @@ pub struct CudaReport {
     pub physical: Option<PhysicalDevice>,
 }
 
-impl CudaReport {
+impl CudaDeviceReport {
     /// The architecture kernels are generated for.
     pub fn arch(&self) -> SmArch {
         SmArch::new(
@@ -113,7 +113,7 @@ impl CudaReport {
     }
 }
 
-impl CudaReport {
+impl CudaDeviceReport {
     /// The options the C++ backend compiles this device's kernels with.
     #[cfg(feature = "cpp")]
     pub(crate) fn cpp_options(&self, toolkit: CudaToolkitVersion) -> CompilationOptions {
@@ -378,8 +378,8 @@ mod tests {
     const TOOLKIT: CudaToolkitVersion = CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1;
 
     /// An RTX card of `compute_capability`, with limits no test reads.
-    fn card(compute_capability: u32) -> CudaReport {
-        CudaReport {
+    fn card(compute_capability: u32) -> CudaDeviceReport {
+        CudaDeviceReport {
             name: "NVIDIA RTX".to_string(),
             compute_capability,
             memory_bytes: 16 << 30,
@@ -395,7 +395,7 @@ mod tests {
         }
     }
 
-    fn llvm_features(card: &CudaReport) -> Features {
+    fn llvm_features(card: &CudaDeviceReport) -> Features {
         card.device_properties(CudaBackend::Llvm, TOOLKIT).features
     }
 
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn a_gtx_turing_offers_no_matrix_instruction() {
-        let gtx = CudaReport {
+        let gtx = CudaDeviceReport {
             name: "NVIDIA GeForce GTX 1660".to_string(),
             ..card(75)
         };
