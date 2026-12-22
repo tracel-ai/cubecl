@@ -1,6 +1,7 @@
 use alloc::{collections::BTreeSet, vec::Vec};
 use core::{num::NonZeroU64, ptr::NonNull};
 
+use super::vulkan_device::{self, PlaneSizer};
 use ash::vk::{
     self, API_VERSION_1_1, BufferDeviceAddressInfo, BufferUsageFlags,
     KHR_GET_PHYSICAL_DEVICE_PROPERTIES2_NAME, MemoryAllocateFlags, MemoryAllocateFlagsInfo,
@@ -18,7 +19,6 @@ use cubecl_server::compiler::CompilationError;
 use cubecl_server::kernel::CompiledKernel;
 use cubecl_spirv::{SpirvCompiler, SpirvKernel};
 use features::ExtendedFeatures;
-use plane_size::PlaneSizer;
 use tracel_ash::{
     khr::cooperative_matrix,
     nv::cooperative_matrix2,
@@ -41,7 +41,6 @@ use crate::{HostPtr, WgpuCompiler, WgpuMemory};
 
 mod features;
 pub(crate) mod host_memory;
-pub(crate) mod plane_size;
 
 pub type VkSpirvCompiler = SpirvCompiler;
 
@@ -146,9 +145,8 @@ fn request_device(
         )
     });
 
-    let family_index = 0; //TODO
     let family_info = DeviceQueueCreateInfo::default()
-        .queue_family_index(family_index)
+        .queue_family_index(vulkan_device::QUEUE_FAMILY)
         .queue_priorities(&[1.0]);
     let family_infos = [family_info];
 
@@ -168,56 +166,28 @@ fn request_device(
     info = info.enabled_features(&supported_feat);
     info = extended_feat.add_to_device_create(info.into()).into();
 
-    let vk_device = unsafe {
-        ash.raw_instance()
-            .create_device(adapter.raw_physical_device(), &info, None)
-            .map_err(|err| crate::WgpuInitError::RequestDevice {
-                message: err.to_string(),
-            })?
-    };
-    // SAFETY: the device was just created, and wgpu enables `subgroupSizeControl` with `SUBGROUP`.
-    let sized = (sizer.flatten()).map(|sizer| unsafe { sizer.size(&vk_device) });
-    let vk_device = sized.unwrap_or(vk_device);
-
-    // The default is MemoryHints::Performance, which tries to do some bigger
-    // block allocations. However, we already batch allocations, so we
-    // can use MemoryHints::MemoryUsage to lower memory usage.
-    let memory_hints = wgpu::MemoryHints::MemoryUsage;
-    let device = unsafe {
-        adapter
-            .device_from_raw(
-                vk_device,
-                None,
-                &extensions,
-                features,
-                &limits,
-                &memory_hints,
-                family_info.queue_family_index,
-                0,
-            )
-            .map_err(|err| crate::WgpuInitError::RequestDevice {
-                message: err.to_string(),
-            })?
-    };
-
     let descriptor = DeviceDescriptor {
         label: None,
         required_features: features,
         required_limits: limits,
-        memory_hints,
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
         trace: wgpu::Trace::Off,
         // SAFETY: Enabling experimental passthrough shaders.
         experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
     };
 
+    // SAFETY: the Vulkan adapter came from `wgpu_adapter`. The native extensions
+    // above add to the device features and queue requested by wgpu.
     unsafe {
-        Ok(Some(
-            wgpu_adapter
-                .create_device_from_hal(device, &descriptor)
-                .map_err(|err| crate::WgpuInitError::RequestDevice {
-                    message: err.to_string(),
-                })?,
-        ))
+        vulkan_device::create_device(
+            wgpu_adapter,
+            adapter,
+            &descriptor,
+            &extensions,
+            &info,
+            sizer.flatten(),
+        )
+        .map(Some)
     }
 }
 
