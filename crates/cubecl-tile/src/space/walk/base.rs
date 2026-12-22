@@ -167,17 +167,18 @@ impl Walk {
         intrinsic!(|_| self.with_unroll())
     }
 
-    /// This walk, which steps `dimension` alone and in order, over the run its operands are cut to
-    /// along it ([`Tile::within`](crate::Tile::within) from the walk's first region): every
-    /// region but the last lies inside the run, so a ring over it
-    /// ([`Stages::walk`](crate::Stages::walk)) fills those unchecked and bounds only the last, as
-    /// over a run an index places ([`Region::walk_within`](crate::Region::walk_within)). A
-    /// [`range`](Self::range) of it keeps the run.
+    /// This walk, which steps `dimension` alone and in order (other dimensions may be distributed
+    /// one tile per worker on the grid), over the run its operands are cut to along it
+    /// ([`Tile::within`](crate::Tile::within) from the walk's first region): every region but the
+    /// last lies inside the run, so a ring over it ([`Stages::walk`](crate::Stages::walk)) fills
+    /// those unchecked and bounds only the last, as over a run an index places
+    /// ([`Region::walk_within`](crate::Region::walk_within)). A [`range`](Self::range) of it keeps
+    /// the run.
     ///
     /// # Panics
     ///
-    /// At expansion, where the walk's level steps another dimension than `dimension`, or steps it
-    /// back.
+    /// At expansion, where the walk's level does not step `dimension`, steps another dimension as
+    /// well, or steps `dimension` back.
     pub fn over_run(self, #[comptime] dimension: Dimension) -> Walk {
         intrinsic!(|_| self.with_run(dimension))
     }
@@ -629,15 +630,24 @@ impl Iterable for WalkExpand {
     type Item = RegionExpand;
 
     fn expand(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+        self.expand_with_likely_uniform(scope, false, body)
+    }
+
+    fn expand_with_likely_uniform(
+        self,
+        scope: &Scope,
+        likely_uniform: bool,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+    ) {
         match self.expansion() {
             WalkExpansion::Bounded { sure, most } => self.expand_bounded(scope, body, sure, most),
-            WalkExpansion::Strided => self.expand_strided(scope, body),
-            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll),
+            WalkExpansion::Strided => self.expand_strided(scope, body, likely_uniform),
+            WalkExpansion::Steps => self.expand_steps(scope, body, self.unroll, likely_uniform),
         }
     }
 
     fn expand_unroll(self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
-        self.expand_steps(scope, body, true)
+        self.expand_steps(scope, body, true, false)
     }
 
     /// The region count when it is a constant, so a single region needs no loop.
@@ -738,7 +748,7 @@ impl WalkExpand {
     /// This walk, stepping the run along `dimension`.
     fn with_run(mut self, dimension: Dimension) -> Self {
         assert!(
-            self.level.dimensions().eq([dimension]) && !self.level.is_reversed(dimension),
+            self.level.steps_alone_in_order(dimension),
             "Walk::over_run: a walk over a run along {dimension:?} steps that dimension alone, in order"
         );
         self.run = Some(dimension);
@@ -813,16 +823,22 @@ impl WalkExpand {
         step: NativeExpand<usize>,
     ) {
         let taken = self.__expand_takes_step_method(scope, step);
-        if_expand(scope, taken, |scope| {
+        if_expand(scope, taken, false, |scope| {
             body(scope, self.__expand_region_method(scope, step))
         });
     }
 
     /// `body` over the regions of a walk whose units take its one dimension in turns, as a
     /// stride from the unit's place.
-    fn expand_strided(&self, scope: &Scope, body: &mut dyn FnMut(&Scope, RegionExpand)) {
+    fn expand_strided(
+        &self,
+        scope: &Scope,
+        body: &mut dyn FnMut(&Scope, RegionExpand),
+        likely_uniform: bool,
+    ) {
         let (first, lines, units) = self.__expand_stride_method(scope);
-        range_stepped::expand(scope, first, lines, units).expand(scope, &mut |scope, tile| {
+        let tiles = range_stepped::expand(scope, first, lines, units);
+        tiles.expand_with_likely_uniform(scope, likely_uniform, &mut |scope, tile| {
             body(scope, self.__expand_region_at_tile_method(scope, tile))
         });
     }
@@ -833,6 +849,7 @@ impl WalkExpand {
         scope: &Scope,
         body: &mut dyn FnMut(&Scope, RegionExpand),
         unroll: bool,
+        likely_uniform: bool,
     ) {
         let start = 0usize.into_expand(scope);
         let total = self.__expand_total_method(scope);
@@ -841,7 +858,7 @@ impl WalkExpand {
         if unroll {
             range.expand_unroll(scope, &mut each)
         } else {
-            range.expand(scope, &mut each)
+            range.expand_with_likely_uniform(scope, likely_uniform, &mut each)
         }
     }
 }
@@ -1098,5 +1115,104 @@ mod tests {
                 filler_count: 1,
             }
         );
+    }
+
+    fn root_for(space: Space, levels: Vec<Level>, scope: &Scope) -> RegionExpand {
+        use crate::space::partition::base::Partitioning;
+
+        let partitioning = Partitioning::new(space, levels);
+        let space_expand = Space::__expand_with_sizes(
+            scope,
+            &partitioning.space().clone(),
+            Sequence::<usize>::__expand_new(scope),
+        );
+        Region::__expand_rooted(scope, &space_expand, partitioning.levels().to_vec(), 0)
+    }
+
+    #[test]
+    fn over_run_accepts_interleaved_cube_walk_with_fixed_grid_and_batch_dims() {
+        use crate::space::partition::levels::Levels;
+        use crate::test_scope::test_scope;
+
+        const Q: Dimension = Dimension(0);
+        const G: Dimension = Dimension(1);
+        const S: Dimension = Dimension(2);
+        const B: Dimension = Dimension(3);
+
+        let scope = test_scope();
+        let space = Space::new(&[(B, 2), (Q, 16), (G, 4), (S, 128)]);
+        let levels = Levels::leaf(&[(Q, 16), (G, 4), (S, 32), (B, 1)])
+            .cubes(&[Q, G, S])
+            .across(S, 4)
+            .interleaved(S)
+            .batches(&[B])
+            .reversed(Q)
+            .build();
+        let root = root_for(space, levels, &scope);
+        let walk = root.__expand_walk_method(&scope).with_run(S);
+        assert_eq!(walk.run(), Some(S));
+    }
+
+    #[test]
+    #[should_panic = "Walk::over_run"]
+    fn over_run_rejects_reversed_interleaved_dimension() {
+        use crate::space::partition::levels::Levels;
+        use crate::test_scope::test_scope;
+
+        const Q: Dimension = Dimension(0);
+        const S: Dimension = Dimension(1);
+
+        let scope = test_scope();
+        let space = Space::new(&[(Q, 16), (S, 128)]);
+        let levels = Levels::leaf(&[(Q, 16), (S, 32)])
+            .cubes(&[Q, S])
+            .across(S, 4)
+            .interleaved(S)
+            .reversed(S)
+            .build();
+        let root = root_for(space, levels, &scope);
+        let _ = root.__expand_walk_method(&scope).with_run(S);
+    }
+
+    #[test]
+    #[should_panic = "Walk::over_run"]
+    fn over_run_rejects_grid_dimension_not_stepped() {
+        use crate::space::partition::levels::Levels;
+        use crate::test_scope::test_scope;
+
+        const Q: Dimension = Dimension(0);
+        const S: Dimension = Dimension(1);
+
+        let scope = test_scope();
+        let space = Space::new(&[(Q, 16), (S, 128)]);
+        let levels = Levels::leaf(&[(Q, 16), (S, 32)])
+            .cubes(&[Q, S])
+            .across(S, 4)
+            .interleaved(S)
+            .build();
+        let root = root_for(space, levels, &scope);
+        let _ = root.__expand_walk_method(&scope).with_run(Q);
+    }
+
+    #[test]
+    #[should_panic = "Walk::over_run"]
+    fn over_run_rejects_level_stepping_two_dimensions() {
+        use crate::space::Coverage;
+        use crate::test_scope::test_scope;
+
+        const Q: Dimension = Dimension(0);
+        const S: Dimension = Dimension(1);
+
+        let scope = test_scope();
+        let space = Space::new(&[(Q, 64), (S, 128)]);
+        let level = Level::new(
+            Coverage::Distribute(ComputeScope::Cube),
+            &[
+                (Q, 16, Count::AllAcross(2), Spread::Contiguous),
+                (S, 32, Count::AllAcross(4), Spread::Contiguous),
+            ],
+        );
+        let root = root_for(space, vec![level], &scope);
+        let _ = root.__expand_walk_method(&scope).with_run(S);
     }
 }

@@ -132,6 +132,7 @@ fn opening_a_table_drops_the_earlier_layouts_only() {
         hardware: "cuda_l4",
         tuner: "matmul",
         refuses_register_spills: false,
+        opt_level: crate::config::compilation::OptimizationLevel::O3,
     });
 
     let mut left = persistence::Database::open_active()
@@ -213,6 +214,46 @@ fn a_stored_tune_leaves_the_tunes_of_older_lists() {
     assert!(tracker.store_tune(KEY.to_string(), CURRENT.into(), tune_at(2)));
 
     assert_eq!(stored(table), [pair(KEY, STALE), pair(KEY, CURRENT)]);
+}
+
+#[test]
+#[serial_test::serial]
+fn an_unmeasured_tune_from_a_stale_generation_is_ignored() {
+    let mut tracker = tracker_over("tune-cache-tests/unmeasured-stale");
+    let stale = tracker.table.generation.wrapping_add(u32::MAX / 2);
+
+    tracker.track_unmeasured_tune(KEY.to_string(), 1, stale);
+
+    assert!(matches!(
+        tracker.decided(&KEY.to_string()),
+        TuneAnswer::Miss
+    ));
+}
+
+#[test]
+#[serial_test::serial]
+fn an_unmeasured_tune_after_an_environment_switch_is_ignored() {
+    let mut tracker = tracker_over("tune-cache-tests/unmeasured-switched");
+    let stale = tracker.table.generation.wrapping_add(u32::MAX / 2);
+    tracker.table.generation = stale;
+
+    tracker.track_unmeasured_tune(KEY.to_string(), 1, stale);
+
+    assert!(tracker.keys.is_empty());
+}
+
+#[test]
+#[serial_test::serial]
+fn an_unmeasured_tune_for_the_current_generation_is_recorded() {
+    let mut tracker = tracker_over("tune-cache-tests/unmeasured-current");
+    let current = tracker.table.generation;
+
+    tracker.track_unmeasured_tune(KEY.to_string(), 1, current);
+
+    assert!(matches!(
+        tracker.decided(&KEY.to_string()),
+        TuneAnswer::Hit { winner_index: 1 }
+    ));
 }
 
 /// A tracker over the in-memory table `table`.

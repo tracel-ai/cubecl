@@ -1,9 +1,9 @@
 #![allow(clippy::approx_constant)]
 
+use alloc::vec::Vec;
 use core::f64::consts::PI;
 use cubecl_runtime::runtime::Runtime;
 
-use alloc::vec::Vec;
 use core::fmt::Display;
 
 use crate::{self as cubecl, as_type};
@@ -532,6 +532,25 @@ test_unary_impl!(test_tanh, F, Vector::tanh, [
         expected: as_type![F: 0.244_918_66, 0.462_117_17, 0.635_148_94, -0.244_918_66, 0.995_054_8, -0.999_329_3, 0.124_353, -0.635_148_94]
     }
 ]);
+
+// `tanh` is `±1` for large `|x|` in every float type, never NaN, also past where `e^|x|`
+// overflows (88.7 in `f32`, 11.1 in `f16`). NaN stays NaN.
+test_unary_impl!(test_tanh_large, F, Vector::tanh, [
+    {
+        input_vectorization: 1,
+        out_vectorization: 1,
+        input: as_type![F: 15., 30., 89., 1000., f64::INFINITY, -15., -30., -89.,
+            -1000., f64::NEG_INFINITY, f64::NAN, 4.],
+        expected: as_type![F: 1., 1., 1., 1., 1., -1., -1., -1., -1., -1., f64::NAN, 0.999_329_3]
+    },
+    {
+        input_vectorization: 4,
+        out_vectorization: 4,
+        input: as_type![F: 15., 30., 89., 1000., f64::INFINITY, -15., -30., -89.,
+            -1000., f64::NEG_INFINITY, f64::NAN, 4.],
+        expected: as_type![F: 1., 1., 1., 1., 1., -1., -1., -1., -1., -1., f64::NAN, 0.999_329_3]
+    }
+], 1e-3);
 
 test_unary_impl!(test_exp, F, Vector::exp, [
     {
@@ -1176,48 +1195,148 @@ pub fn test_log1p_f32_edges<R: Runtime>(client: Client) {
     assert!(actual[3].is_nan());
 }
 
-pub fn test_expm1_f32<R: Runtime>(client: Client) {
-    #[cube(launch_unchecked)]
-    fn test_function<In: Size, Out: Size>(
-        input: &[Vector<f32, In>],
-        output: &mut [Vector<f32, Out>],
-    ) {
-        if ABSOLUTE_POS < input.len() {
-            output[ABSOLUTE_POS] = Vector::cast_from(input[ABSOLUTE_POS].exp_m1());
-        }
+#[cube(launch_unchecked)]
+fn expm1_f32_kernel<In: Size, Out: Size>(
+    input: &[Vector<f32, In>],
+    output: &mut [Vector<f32, Out>],
+) {
+    if ABSOLUTE_POS < input.len() {
+        output[ABSOLUTE_POS] = Vector::cast_from(input[ABSOLUTE_POS].exp_m1());
     }
+}
 
-    let input = &[0.0f32, 1.0e-7, 10.0, -1.0e-7];
-    let expected = [
-        0.0f32.exp_m1(),
-        1.0e-7f32.exp_m1(),
-        10.0f32.exp_m1(),
-        (-1.0e-7f32).exp_m1(),
+fn run_expm1_f32(client: &Client, input: &[f32], vectorization: usize) -> Vec<f32> {
+    let output_handle = client.empty(core::mem::size_of_val(input));
+    let input_handle = client.create_from_slice(f32::as_bytes(input));
+
+    unsafe {
+        expm1_f32_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d((input.len() / vectorization) as u32),
+            vectorization,
+            vectorization,
+            BufferArg::from_raw_parts(input_handle, input.len()),
+            BufferArg::from_raw_parts(output_handle.clone(), input.len()),
+        )
+    };
+
+    let actual = client.read_one_unchecked(output_handle);
+    f32::from_bytes(&actual).to_vec()
+}
+
+pub fn test_expm1_f32<R: Runtime>(client: Client) {
+    // Both signs, from where `expm1(x) == x` in f32, through the range where `exp(x) - 1`
+    // cancels most of its bits, to values where `exp(x)` is far from one.
+    let input = &[
+        1.0e-7f32, -1.0e-7, 1.5e-5, -1.5e-5, 3.0e-4, -7.0e-4, 1.0e-2, -3.0e-2, 0.25, -0.4, 2.0,
+        -3.0, 10.0, -20.0, 0.75, -0.9,
     ];
 
-    for &(input_vectorization, out_vectorization) in &[(1usize, 1usize), (2, 2), (4, 4)] {
-        let output_handle = client.empty(input.len() * core::mem::size_of::<f32>());
-        let input_handle = client.create_from_slice(f32::as_bytes(input));
+    for vectorization in [1usize, 2, 4] {
+        let actual = run_expm1_f32(&client, input, vectorization);
+        for (&x, &actual) in input.iter().zip(actual.iter()) {
+            assert!(
+                ordered_f32_bits(actual).abs_diff(ordered_f32_bits(x.exp_m1())) <= 4,
+                "expm1({x}) with vectorization {vectorization}: actual={actual}, expected={}",
+                x.exp_m1()
+            );
+        }
+    }
+}
 
-        unsafe {
-            test_function::launch_unchecked(
-                &client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d((input.len() / input_vectorization) as u32),
-                input_vectorization,
-                out_vectorization,
-                BufferArg::from_raw_parts(input_handle, input.len()),
-                BufferArg::from_raw_parts(output_handle.clone(), expected.len()),
-            )
-        };
+#[cube(launch_unchecked)]
+fn expm1_f64_kernel(input: &[f64], output: &mut [f64]) {
+    if ABSOLUTE_POS < input.len() {
+        output[ABSOLUTE_POS] = input[ABSOLUTE_POS].exp_m1();
+    }
+}
 
-        let actual = client.read_one_unchecked(output_handle);
-        let actual = f32::from_bytes(&actual);
+fn ordered_f64_bits(value: f64) -> i64 {
+    let bits = value.to_bits() as i64;
+    if bits < 0 { i64::MIN - bits } else { bits }
+}
 
-        assert_eq!(actual[0], 0.0);
-        assert_f32_ulp_le(actual[1], expected[1], 2);
-        assert_f32_ulp_le(actual[2], expected[2], 2);
-        assert_f32_ulp_le(actual[3], expected[3], 2);
+pub fn test_expm1_f64<R: Runtime>(client: Client) {
+    if !client
+        .properties()
+        .supports_type(cubecl_ir::ElemType::Float(cubecl_ir::FloatKind::F64))
+    {
+        return;
+    }
+    // The f32 series would leave f64 millions of ulp off near |x| = 0.5 (`expm1(-0.49)`); the
+    // longer f64 series keeps every magnitude within a few ulp. Only the series range
+    // `|x| < 0.5` is checked: past it the polyfill is `exp(x) - 1`, and f64 `exp` isn't exact on
+    // every backend that reports f64 support (wgpu gave `expm1(0.5) = -1`).
+    let input = &[
+        1.0e-300f64,
+        -1.0e-17,
+        1.5e-5,
+        -1.3e-5,
+        3.0e-4,
+        -7.0e-4,
+        1.0e-2,
+        -3.0e-2,
+        0.25,
+        -0.4,
+        0.49,
+        -0.49,
+        0.4999,
+        -0.4999,
+        0.0,
+        -0.0,
+    ];
+    let output_handle = client.empty(core::mem::size_of_val(input));
+    let input_handle = client.create_from_slice(f64::as_bytes(input));
+
+    unsafe {
+        expm1_f64_kernel::launch_unchecked(
+            &client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(input.len() as u32),
+            BufferArg::from_raw_parts(input_handle, input.len()),
+            BufferArg::from_raw_parts(output_handle.clone(), input.len()),
+        )
+    };
+
+    let actual = client.read_one_unchecked(output_handle);
+    let actual = f64::from_bytes(&actual);
+    for (&x, &actual) in input.iter().zip(actual.iter()) {
+        assert!(
+            ordered_f64_bits(actual).abs_diff(ordered_f64_bits(x.exp_m1())) <= 4,
+            "expm1({x}): actual={actual}, expected={}",
+            x.exp_m1()
+        );
+    }
+}
+
+pub fn test_expm1_f32_edges<R: Runtime>(client: Client) {
+    let input = &[
+        0.0f32,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        100.0,
+        -100.0,
+        f32::MIN_POSITIVE,
+    ];
+
+    for vectorization in [1usize, 2, 4] {
+        let actual = run_expm1_f32(&client, input, vectorization);
+
+        assert_eq!(actual[0], 0.0, "expm1(0)");
+        assert_eq!(actual[1], 0.0, "expm1(-0)");
+        assert_eq!(actual[2], f32::INFINITY, "expm1(inf)");
+        assert_eq!(actual[3], -1.0, "expm1(-inf)");
+        assert!(
+            actual[4].is_nan(),
+            "expm1(NaN) should be NaN, got {}",
+            actual[4]
+        );
+        assert_eq!(actual[5], f32::INFINITY, "expm1(100)");
+        assert_eq!(actual[6], -1.0, "expm1(-100)");
+        assert_f32_ulp_le(actual[7], f32::MIN_POSITIVE, 4);
     }
 }
 
@@ -1335,6 +1454,113 @@ fn non_finite_constants_kernel<F: Float>(scalars: &mut [F], vectors: &mut [Vecto
         vectors[0] = Vector::new(F::new(f64::INFINITY));
         vectors[1] = Vector::new(F::new(f64::NEG_INFINITY));
         vectors[2] = Vector::new(F::new(f64::NAN));
+    }
+}
+
+#[cube(launch_unchecked)]
+fn erf_f32_kernel<In: Size, Out: Size>(input: &[Vector<f32, In>], output: &mut [Vector<f32, Out>]) {
+    if ABSOLUTE_POS < input.len() {
+        output[ABSOLUTE_POS] = Vector::cast_from(input[ABSOLUTE_POS].erf());
+    }
+}
+
+fn run_erf_f32(client: &Client, input: &[f32], vectorization: usize) -> Vec<f32> {
+    let output_handle = client.empty(core::mem::size_of_val(input));
+    let input_handle = client.create_from_slice(f32::as_bytes(input));
+
+    unsafe {
+        erf_f32_kernel::launch_unchecked(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d((input.len() / vectorization) as u32),
+            vectorization,
+            vectorization,
+            BufferArg::from_raw_parts(input_handle, input.len()),
+            BufferArg::from_raw_parts(output_handle.clone(), input.len()),
+        )
+    };
+
+    let actual = client.read_one_unchecked(output_handle);
+    f32::from_bytes(&actual).to_vec()
+}
+
+/// `erf` of both signs against the exact value rounded to f32, on both sides of `0.84375`, where
+/// the polyfill changes form.
+pub fn test_erf_f32<R: Runtime>(client: Client) {
+    let positive: &[(f32, f32)] = &[
+        (0.0, 0.0),
+        (1.0e-30, 1.1283791e-30),
+        (1.0e-10, 1.1283792e-10),
+        (1.0e-6, 1.1283792e-6),
+        (1.27e-6, 1.4330416e-6),
+        (0.0001, 0.000112837915),
+        (0.001, 0.0011283788),
+        (0.0207, 0.023354113),
+        (0.0314, 0.035419464),
+        (0.1, 0.112462915),
+        (0.3, 0.32862678),
+        (0.4706588, 0.4943409),
+        (0.5, 0.5204999),
+        (0.7, 0.6778012),
+        (0.8, 0.74210095),
+        (0.84, 0.7651427),
+        (0.84374994, 0.7672256),
+        (0.84375, 0.7672257),
+        (0.85, 0.7706681),
+        (1.0, 0.8427008),
+        (1.2, 0.91031396),
+        (1.5, 0.96610516),
+        (2.0, 0.9953223),
+        (2.5, 0.999593),
+        (3.5, 0.9999993),
+        (4.0, 1.0),
+        (5.0, 1.0),
+        (5.9, 1.0),
+        (6.1, 1.0),
+        (10.0, 1.0),
+    ];
+    let cases: Vec<(f32, f32)> = positive
+        .iter()
+        .flat_map(|&(x, expected)| [(x, expected), (-x, -expected)])
+        .collect();
+    let input: Vec<f32> = cases.iter().map(|&(x, _)| x).collect();
+
+    for vectorization in [1usize, 2, 4] {
+        let actual = run_erf_f32(&client, &input, vectorization);
+        for (&(x, expected), &actual) in cases.iter().zip(actual.iter()) {
+            // The polyfill is within 1 ulp below `0.84375`, but targets with a native `erf` run
+            // this too. Above, 5 ulp is the polyfill's `3e-7`.
+            let max_ulp = if x.abs() < 0.84375 { 2 } else { 5 };
+            assert!(
+                ordered_f32_bits(actual).abs_diff(ordered_f32_bits(expected)) <= max_ulp,
+                "erf({x}) with vectorization {vectorization}: actual={actual}, expected={expected}"
+            );
+        }
+    }
+}
+
+pub fn test_erf_f32_edges<R: Runtime>(client: Client) {
+    // WGSL, Vulkan and Metal may ignore the sign of a zero.
+    let keeps_zero_sign = !["wgpu", "metal"]
+        .iter()
+        .any(|runtime| client.name().starts_with(runtime));
+    let input = &[f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -0.0];
+
+    for vectorization in [1usize, 2, 4] {
+        let actual = run_erf_f32(&client, input, vectorization);
+
+        assert_eq!(actual[0], 1.0, "erf(inf)");
+        assert_eq!(actual[1], -1.0, "erf(-inf)");
+        assert!(
+            actual[2].is_nan(),
+            "erf(NaN) should be NaN, got {}",
+            actual[2]
+        );
+        assert_eq!(actual[3], 0.0, "erf(-0)");
+        assert!(
+            actual[3].is_sign_negative() || !keeps_zero_sign,
+            "erf(-0) should be -0"
+        );
     }
 }
 
@@ -1559,6 +1785,7 @@ macro_rules! testgen_unary {
             add_test!(test_sinh);
             add_test!(test_cosh);
             add_test!(test_tanh);
+            add_test!(test_tanh_large);
             add_test!(test_exp);
             add_test!(test_exp2);
             add_test!(test_ln);
@@ -1597,6 +1824,18 @@ macro_rules! testgen_unary {
             }
 
             #[$crate::runtime_tests::test_log::test]
+            fn test_expm1_f64() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::unary::test_expm1_f64::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_expm1_f32_edges() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::unary::test_expm1_f32_edges::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
             fn test_log1p_f32() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::unary::test_log1p_f32::<TestRuntime>(client);
@@ -1606,6 +1845,18 @@ macro_rules! testgen_unary {
             fn test_log1p_f32_edges() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::unary::test_log1p_f32_edges::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_erf_f32() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::unary::test_erf_f32::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_erf_f32_edges() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::unary::test_erf_f32_edges::<TestRuntime>(client);
             }
         }
     };

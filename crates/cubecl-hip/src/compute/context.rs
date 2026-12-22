@@ -11,17 +11,18 @@ use super::storage::gpu::GpuResource;
 use crate::compiler::{HipBackend, HipCompilationOptions};
 use crate::compute::artifact::HipArtifactCompiler;
 use crate::compute::events::{EventProfiler, Hip};
-use crate::compute::modules::{HipCompiledKernel, HipModules};
+use crate::compute::modules::{HipCompiledKernel, HipDeviceLoader};
 use crate::compute::status::checked;
 use crate::compute::stream::Stream;
 use cubecl_core::{ir::DeviceProperties, prelude::*};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_hip_sys::hipStream_t;
 use cubecl_server::command::CONNECT_ELEMENT_SIZE;
-use cubecl_server::compiler::{ArtifactId, KernelLoader};
+use cubecl_server::compiler::{ArtifactId, DirectPreparation, KernelLoader, SharedKernel};
 use cubecl_server::device_events::EventApi;
 use cubecl_server::kernel::CubeKernel;
 use cubecl_server::logging::ServerLogger;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct HipContext {
@@ -34,13 +35,13 @@ pub struct HipContext {
     /// See [`CollectiveServer::connect_element`](cubecl_server::command::CollectiveServer::connect_element).
     pub connect_element: GpuResource,
     /// The modules loaded on the device, and how to load another.
-    kernels: KernelLoader<HipModules>,
+    kernels: KernelLoader<HipDeviceLoader>,
     pub profiler: EventProfiler,
 }
 
 impl HipContext {
     /// `fingerprint` and `backend` name where compiled kernels are stored; see
-    /// [`HipModules::new`].
+    /// [`HipDeviceLoader::target_descriptor`].
     ///
     /// An environment switch drops every loaded kernel, so the new
     /// environment's store is filled rather than bypassed. The modules those
@@ -55,17 +56,32 @@ impl HipContext {
         properties: DeviceProperties,
         fingerprint: String,
         backend: HipBackend,
+        logger: Arc<ServerLogger>,
     ) -> Self {
-        let compiler = HipArtifactCompiler::new(properties, compilation_options);
+        let compiler = Arc::new(HipArtifactCompiler::new(properties, compilation_options));
+        let target =
+            HipDeviceLoader::target_descriptor(&fingerprint, backend, compiler.options().opt_level);
+        let kernels = KernelLoader::open(
+            compiler,
+            Arc::new(DirectPreparation::new()),
+            HipDeviceLoader::new(),
+            target,
+            logger,
+        );
         Self {
             comm_stream: Hip::stream_create_non_blocking()
-                .expect("Can create the communication stream."),
+                .expect("the communication stream should be created"),
             transfer_stream: Hip::stream_create_non_blocking()
-                .expect("Can create the transfer stream."),
-            connect_element: connect_element().expect("Can allocate the connect element."),
-            kernels: KernelLoader::new(HipModules::new(compiler, fingerprint, backend)),
+                .expect("the transfer stream should be created"),
+            connect_element: connect_element().expect("the connect element should allocate"),
+            kernels,
             profiler: EventProfiler::default(),
         }
+    }
+
+    /// The loader every kernel of the device loads through.
+    pub fn kernels_mut(&mut self) -> &mut KernelLoader<HipDeviceLoader> {
+        &mut self.kernels
     }
 
     /// Loads `kernel`, whose id is `id`, on the device, compiling it first
@@ -74,20 +90,23 @@ impl HipContext {
         &mut self,
         kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
-        logger: &ServerLogger,
     ) -> Result<HipCompiledKernel, LaunchError> {
-        self.kernels.load(kernel, id, logger)
+        self.kernels.load(kernel, id)
+    }
+
+    /// Loads an owned `kernel`, whose id is `id`, on the device, compiling it on the compilation
+    /// service when no store holds it.
+    pub fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<()>,
+    ) -> Result<HipCompiledKernel, LaunchError> {
+        self.kernels.load_owned(kernel, id)
     }
 
     /// Compiles every queued kernel now, rather than inside the next launch.
-    pub fn compile_queued(&mut self, logger: &ServerLogger) {
-        self.kernels.compile_queued(logger);
-    }
-
-    /// Queues `kernel` to be compiled with others, by the next kernel
-    /// loaded for a launch.
-    pub fn queue_kernel(&mut self, kernel: Box<dyn CubeKernel>) {
-        self.kernels.enqueue(kernel, ());
+    pub fn compile_queued(&mut self) {
+        self.kernels.compile_queued();
     }
 
     /// Executes a task on the given stream.

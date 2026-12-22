@@ -60,20 +60,6 @@ impl<B: EventStreamSyncer> Aligner<B> {
         tainter.pool_mut().get_or_create(&stream_id)?;
         let pinned = self.update_shared_bindings(tainter, stream_id, handles);
         self.apply_origins(tainter, stream_id)?;
-        let recording = B::capturing_mut(
-            tainter
-                .pool_mut()
-                .get_mut(&stream_id)
-                .expect("the stream should have just been created")
-                .stream_mut(),
-        )
-        .is_recording();
-        // The release of pinned memory goes through this stream when the resolved streams are
-        // dropped, where a failure could not be returned. A recording stream retains pinned
-        // memory on its capture instead and never uses the release stream.
-        if !pinned.is_empty() && !recording {
-            tainter.pool_mut().get_or_create_special(0)?;
-        }
         let cursor = tainter
             .pool_mut()
             .get_mut(&stream_id)
@@ -277,7 +263,7 @@ mod tests {
     fn a_failed_device_wait_leaves_last_synced_unchanged() {
         let mut backend = GatedStreamSyncer::new(Arc::new(AtomicBool::new(true)));
         backend.poisoned = true;
-        let pool = StreamPool::new(EventStreamCreator::new(backend), MAX_STREAM_COUNT, 1);
+        let pool = StreamPool::new(EventStreamCreator::new(backend), MAX_STREAM_COUNT);
         let mut tainter = PoolTainter::new(pool, Arc::new(ServerLogger::default()));
         tainter.pool_mut().get_or_create(&STREAM).unwrap();
         tainter.pool_mut().get_or_create(&OTHER).unwrap();

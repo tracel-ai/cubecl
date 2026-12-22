@@ -251,7 +251,7 @@ extern "C" fn record_symbol_sizes(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::shared::llvm_module::{LlvmModule, TargetMachine};
+    use crate::shared::{llvm_module::LlvmModule, target_machine::TargetMachine};
     use llvm_sys::target_machine::LLVMCodeGenFileType;
     use std::sync::Mutex;
 
@@ -262,7 +262,12 @@ mod tests {
     /// The object code of the LLVM IR `ir` for the host, as the engine emits it for `jit`.
     fn object(jit: &Jit, ir: &str) -> Vec<u8> {
         let module = LlvmModule::new(ir).unwrap();
-        let machine = TargetMachine::native(&module, jit.code_model()).unwrap();
+        let machine = TargetMachine::native(
+            &module,
+            jit.code_model(),
+            cubecl_runtime::config::compilation::OptimizationLevel::O3,
+        )
+        .unwrap();
         machine
             .emit(module, LLVMCodeGenFileType::LLVMObjectFile)
             .unwrap()

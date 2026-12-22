@@ -34,6 +34,7 @@ mod procedural;
 pub(crate) mod quant;
 mod quantized_decode;
 mod ragged;
+mod rebased;
 mod recursive;
 mod reduce;
 mod reduce_scaled;
@@ -61,6 +62,7 @@ mod top_values;
 mod vector_tile;
 mod wgmma;
 mod wide_window;
+mod widened;
 mod written_operands;
 
 use cubecl::prelude::*;

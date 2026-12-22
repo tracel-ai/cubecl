@@ -1,7 +1,7 @@
 use alloc::vec;
 use core::f64::consts::PI;
 
-use cubecl_ir::{Type, cube_op, interfaces::TypedExt, prelude::*};
+use cubecl_ir::{FloatKind, Type, cube_op, interfaces::TypedExt, prelude::*};
 use num_traits::One;
 
 use crate::prelude::*;
@@ -48,6 +48,111 @@ fn signed_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Ve
     remainder + select_many(adjust, rhs, zero)
 }
 
+const F32_FRACTION_BITS: u32 = f32::MANTISSA_DIGITS - 1;
+const F32_HEADROOM: u32 = u32::BITS - f32::MANTISSA_DIGITS;
+
+/// Truncating `f32` remainder using integer significand reduction.
+///
+/// Avoids rounding errors in `x - trunc(x / y) * y` when the quotient
+/// is large or close to an integer. See [LLVM libc's fmod algorithm].
+///
+/// [LLVM libc's fmod algorithm]: https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/libc/src/__support/FPUtil/generic/FMod.h#L60-L78
+///
+/// # Assumptions
+///
+/// Both operands have IEEE binary32 lanes.
+///
+/// # Guarantees
+///
+/// Returns NaN if either operand is NaN, the dividend is infinite, or the divisor is zero.
+/// Otherwise, the remainder is exact and has the dividend's sign, even when it is zero.
+#[cube]
+pub fn f32_remainder<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
+    let sign = Vector::new(0x8000_0000u32);
+    let lhs_bits = Vector::<u32, N>::reinterpret(lhs);
+    let x = lhs_bits & !sign;
+    let y = Vector::<u32, N>::reinterpret(rhs) & !sign;
+
+    let (x_sig, x_scale) = f32_parts(x);
+    let (y_sig, y_scale) = f32_parts(y);
+    let gap = x_scale.max(y_scale) - y_scale;
+    // Even lanes discarded below must have a nonzero divisor.
+    let residue = reduce_significand(x_sig, y_sig.max(Vector::one()), gap);
+    let result = f32_magnitude(residue, y_scale) | (lhs_bits & sign);
+    let result = select_many(x.less_than(&y), lhs_bits, result);
+
+    let inf = Vector::new(comptime!(f32::INFINITY.to_bits()));
+    let nan = Vector::new(comptime!(f32::NAN.to_bits()));
+    let invalid = x
+        .greater_equal(&inf)
+        .or(y.greater_than(&inf))
+        .or(y.equal(&Vector::zero()));
+    Vector::reinterpret(select_many(invalid, nan, result))
+}
+
+/// For a finite magnitude, `value = significand * 2^(scale - 149)`.
+/// Leaving one exponent unit in the significand supplies the implicit bit for
+/// normals. Subnormals already contain their significand and have scale zero.
+#[cube]
+fn f32_parts<N: Size>(bits: Vector<u32, N>) -> (Vector<u32, N>, Vector<u32, N>) {
+    let shift = Vector::new(F32_FRACTION_BITS);
+    let scale = (bits >> shift).max(Vector::one()) - Vector::one();
+    (bits - (scale << shift), scale)
+}
+
+/// Undo `f32_parts`, normalizing the residue as far as its scale allows.
+#[cube]
+fn f32_magnitude<N: Size>(residue: Vector<u32, N>, scale: Vector<u32, N>) -> Vector<u32, N> {
+    let shift = (residue.leading_zeros() - Vector::new(F32_HEADROOM)).min(scale);
+    let bits = (residue << shift) + ((scale - shift) << Vector::new(F32_FRACTION_BITS));
+    select_many(residue.equal(&Vector::zero()), Vector::zero(), bits)
+}
+
+/// Reduce (value * 2^gap) modulo a nonzero divisor. Each residue fits in
+/// 24 bits, leaving room to shift by eight without overflowing u32.
+#[cube]
+fn reduce_significand<N: Size>(
+    mut value: Vector<u32, N>,
+    divisor: Vector<u32, N>,
+    mut gap: Vector<u32, N>,
+) -> Vector<u32, N> {
+    // All lanes run for the largest gap. Even equal exponents need one reduction.
+    let mut max_gap = 1u32;
+    #[unroll]
+    for lane in 0..gap.vector_size() {
+        max_gap = max_gap.max(gap.extract(lane));
+    }
+    // A finished lane shifts by zero, so repeating `value % divisor` leaves it unchanged.
+    for _ in range_stepped(0u32, max_gap, F32_HEADROOM) {
+        let step = gap.min(Vector::new(F32_HEADROOM));
+        value = (value << step) % divisor;
+        gap -= step;
+    }
+    value
+}
+
+/// Floor modulo using the target's truncating remainder for `f32`.
+///
+/// # Guarantees
+///
+/// For `f32`, add the divisor only when a nonzero remainder has the opposite sign.
+/// This addition follows the target's subnormal handling. Other types use a floored quotient.
+#[cube]
+pub fn float_mod_floor<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> Vector<F, N> {
+    let dtype = elem_type_of::<F>().comptime();
+    if comptime!(dtype == ElemType::Float(FloatKind::F32)) {
+        let r = lhs % rhs;
+        // Float comparisons can flush a subnormal remainder to zero on GPUs.
+        let bits = Vector::<u32, N>::reinterpret(r);
+        let sign = Vector::new(0x8000_0000u32);
+        let nonzero = (bits & !sign).not_equal(&Vector::zero());
+        let signs_differ = (bits ^ Vector::<u32, N>::reinterpret(rhs)).greater_equal(&sign);
+        select_many(nonzero.vec_and(signs_differ), r + rhs, r)
+    } else {
+        lhs - rhs * (lhs / rhs).floor()
+    }
+}
+
 /// Lower NaN-preserving clamp to the corresponding binary operations.
 pub fn expand_clamp_nan(scope: &Scope, input: Value, min: Value, max: Value) -> Value {
     use cubecl_ir::dialect::cmp::{FMaxNanOp, FMinNanOp};
@@ -87,10 +192,40 @@ fn max_nan_fallback<F: Float, N: Size>(lhs: Vector<F, N>, rhs: Vector<F, N>) -> 
     select_many(lhs.is_nan(), lhs, value)
 }
 
+/// The error function: a polynomial below `|x| = 0.84375`, where `1 - erfc(x)` would cancel, and
+/// Abramowitz and Stegun's 7.1.26 above.
+///
+/// # Guarantees
+///
+/// - `erf(±inf) = ±1` and `erf(NaN)` is NaN.
+/// - `erf(-0) = -0` wherever the target keeps the sign of a zero.
+/// - Below `0.84375`, a result that isn't subnormal is within 1 ulp of the exact value in f32, and
+///   within `2e-10` of it relative to its size in f64.
+/// - Above, it is within `3e-7` of the exact value in f32 and `1.5e-7` in f64, given an accurate
+///   `exp`. The two forms differ by less than that where they meet, so the result can decrease by
+///   a few ulp there.
 #[cube]
 pub fn erf<F: Float, N: Size>(x: Vector<F, N>) -> Vector<F, N> {
-    let erf = erf_positive(x.abs());
-    select_many(x.less_than(&Vector::new(F::new(0.0))), -erf, erf)
+    let z = x * x;
+    // Fit of `erf(x) / x - 1` in `z = x²` on `[0, 0.84375²]`, to 1.3e-10. Adding `x` back last,
+    // rather than having `2/√π` as the constant term, keeps the rounding within 1 ulp with or
+    // without fused multiply-adds.
+    let mut poly = Vector::new(F::new(8.889_625_671_492_797e-5));
+    poly = poly * z + Vector::new(F::new(-8.255_120_935_085_116e-4));
+    poly = poly * z + Vector::new(F::new(5.210_120_412_519_779e-3));
+    poly = poly * z + Vector::new(F::new(-2.686_276_842_168_637_5e-2));
+    poly = poly * z + Vector::new(F::new(1.128_375_163_966_491_7e-1));
+    poly = poly * z + Vector::new(F::new(-3.761_263_712_948_759_7e-1));
+    poly = poly * z + Vector::new(F::new(1.283_791_669_667_695e-1));
+
+    let abs = x.abs();
+    let erf = erf_positive(abs);
+    let signed = select_many(x.less_than(&Vector::new(F::new(0.0))), -erf, erf);
+    select_many(
+        abs.less_than(&Vector::new(F::new(0.84375))),
+        x * poly + x,
+        signed,
+    )
 }
 
 /// An approximation of the error function: <https://en.wikipedia.org/wiki/Error_function#Numerical_approximations>
@@ -262,13 +397,38 @@ pub fn log1p<T: Float, N: Size>(x: Vector<T, N>) -> Vector<T, N> {
     select_many(near_zero, series, (x + Vector::one()).ln())
 }
 
+/// `exp(x) - 1` without losing precision for small `|x|`.
+///
+/// For `|x| < 0.5` this uses the Taylor series `x + x^2/2! + ... + x^n/n!` in Horner form, whose
+/// truncation error there is below `0.5^n / (n + 1)!` relative to the result. `n` follows the
+/// precision of `T`: `9` (about `5e-10`) is enough for f32 and narrower types, while f64 takes
+/// `n = 15` (about `1.5e-18`, under its epsilon of `2.2e-16`). Outside that range `exp(x)` is far
+/// enough from one that `exp(x) - 1` keeps full precision. The series doesn't rely on the rounding
+/// of `exp(x) - 1`, so compilers that fold `(a + 1) - 1` can't change the result. `0`, `-0`, `inf`
+/// (`inf`), `-inf` (`-1`) and `NaN` (`NaN`) are kept.
 #[cube]
 pub fn expm1<T: Float, N: Size>(x: Vector<T, N>) -> Vector<T, N> {
-    let sq = x * x;
-    let a = sq * Vector::new(T::new(0.5));
-    let b = sq * x * Vector::new(T::new(1.0 / 6.0));
-    let taylor = x + a + b;
-    let is_small = x.abs().less_than(&Vector::new(T::new(1e-5)));
+    let mut p = Vector::new(T::new(1.0 / 362_880.0));
+    if T::size_bits().comptime() > 32 {
+        // Six more terms, from x^15/15! down to x^9/9!, keep f64 within a few ulp.
+        p = Vector::new(T::new(1.0 / 1_307_674_368_000.0));
+        p = p * x + Vector::new(T::new(1.0 / 87_178_291_200.0));
+        p = p * x + Vector::new(T::new(1.0 / 6_227_020_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 479_001_600.0));
+        p = p * x + Vector::new(T::new(1.0 / 39_916_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 3_628_800.0));
+        p = p * x + Vector::new(T::new(1.0 / 362_880.0));
+    }
+    p = p * x + Vector::new(T::new(1.0 / 40_320.0));
+    p = p * x + Vector::new(T::new(1.0 / 5_040.0));
+    p = p * x + Vector::new(T::new(1.0 / 720.0));
+    p = p * x + Vector::new(T::new(1.0 / 120.0));
+    p = p * x + Vector::new(T::new(1.0 / 24.0));
+    p = p * x + Vector::new(T::new(1.0 / 6.0));
+    p = p * x + Vector::new(T::new(0.5));
+    p = p * x + Vector::one();
+    let taylor = x * p;
+    let is_small = x.abs().less_than(&Vector::new(T::new(0.5)));
     select_many(is_small, taylor, x.exp() - Vector::one())
 }
 
@@ -294,7 +454,8 @@ fn simple_pow<T: Float, N: Size>(base: Vector<T, N>, exp: Vector<T, N>) -> Vecto
 
 #[cube]
 pub fn powf<T: Float, N: Size>(base: Vector<T, N>, exp: Vector<T, N>) -> Vector<T, N> {
-    let modulo = exp.mod_floor(Vector::new(T::new(2.0)));
+    // Halving and doubling are exact for integer exponents. Avoid a general remainder for parity.
+    let modulo = exp - (exp * Vector::new(T::new(0.5))).floor() * Vector::new(T::new(2.0));
     let is_even = modulo.equal(&Vector::zero());
     let is_odd = modulo.equal(&Vector::one());
     let is_neg_base = base.less_than(&Vector::zero());

@@ -461,6 +461,11 @@ impl Decoder {
             E::cast_from(scale * lift)
         }
     }
+
+    /// The lift multiplier still applied alongside a scale (`1.0` when decoded at value).
+    pub fn decode_lift(&self) -> comptime_type!(f32) {
+        comptime!(self.split.decode_lift(self.decode))
+    }
 }
 
 /// Whether `values` values from `offset` on are whole words of placed `e2m1` codes, which byte

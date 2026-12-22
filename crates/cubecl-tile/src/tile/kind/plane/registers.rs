@@ -104,8 +104,9 @@ fn cells_per_line(contracted_per_step: usize, vector_size: usize) -> usize {
 pub fn assert_whole_cells(contracted_per_step: usize, vector_size: usize, site: &str) {
     assert!(
         !holds_partials(contracted_per_step, vector_size),
-        "{site}: the block holds each cell as {vector_size} partials, summed only at its drain; \
-         open it without `SoftwareMatmul::partials` to read its cells"
+        "{site}: the block holds each cell as {vector_size} partials, summed only at its drain. \
+         `SoftwareMatmul::partials` asks for them, and so does a gathered or computed operand \
+         whose step contracts several values; open it without either to read its cells"
     );
 }
 

@@ -4,13 +4,15 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::compiler::{CudaBackend, CudaCompilationOptions, CudaCompiler, CudaRepresentation};
+use crate::compute::context::RetainedContext;
 use crate::compute::events::driver_error;
+#[cfg(feature = "cpp")]
 use crate::install::{cccl_include_path, include_path};
 use cubecl_core::{
-    ir::{DeviceProperties, settings::DebugInfo},
+    ir::{DeviceProperties, nvidia::SmArch, settings::DebugInfo},
     prelude::*,
 };
-use cubecl_cpp::cuda::arch::CudaArchitecture;
+#[cfg(feature = "cpp")]
 use cubecl_cpp::{formatter::format_cpp, shared::signature::source_forbids_contraction};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::compiler::{
@@ -21,57 +23,130 @@ use cubecl_server::driver::DriverError;
 use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInformation};
 use cubecl_server::logging::ServerLogger;
 use cubecl_server::validation::{validate_cube_dim, validate_shared_memory, validate_units};
-use cudarc::driver::sys::{self, CUctx_st, CUjit_option, CUjitInputType, CUlinkState};
-use std::ffi::{CStr, CString, c_char, c_void};
+use cudarc::driver::sys::{self, CUjit_option, CUjitInputType, CUlinkState};
+#[cfg(feature = "cpp")]
+use std::ffi::CString;
+use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
+#[cfg(feature = "cpp")]
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// How much of the assembler's log a failed assembly reports.
 const ASSEMBLER_LOG_BYTES: usize = 16 * 1024;
 
-#[derive(Debug, Clone, Copy)]
-struct DriverContext(*mut CUctx_st);
-
-// SAFETY: a CUDA context is a driver handle, not memory this process reads: any thread may make
-// it current, and the driver API it is used through is thread-safe.
-unsafe impl Send for DriverContext {}
-// SAFETY: as for `Send`; sharing the handle shares nothing but the right to make it current.
-unsafe impl Sync for DriverContext {}
-
 /// Compiles kernels for one CUDA device, through whichever backend the build
 /// selected: C++ through NVRTC, or LLVM straight to PTX.
 #[derive(Debug)]
-pub(crate) struct CudaArtifactCompiler {
+pub struct CudaArtifactCompiler {
     properties: DeviceProperties,
     options: CudaCompilationOptions,
-    arch: CudaArchitecture,
-    /// The CUDA context to assemble PTX on.
-    context: DriverContext,
+    arch: SmArch,
+    /// Retained CUDA primary context kept alive for as long as any compilation worker may
+    /// assemble PTX on it, even if the owning compute server drops first.
+    context: Arc<RetainedContext>,
+}
+
+/// The compilation options and target architecture a [`CudaArtifactCompiler`] compiles for.
+#[derive(Debug, Clone, Copy)]
+pub struct CudaArtifactTarget<'a> {
+    pub options: &'a CudaCompilationOptions,
+    pub arch: SmArch,
 }
 
 impl CudaArtifactCompiler {
-    pub(crate) fn new(
+    pub fn new(
         properties: DeviceProperties,
         options: CudaCompilationOptions,
-        arch: CudaArchitecture,
-        context: *mut CUctx_st,
+        arch: SmArch,
+        context: Arc<RetainedContext>,
     ) -> Self {
         Self {
             properties,
             options,
             arch,
-            context: DriverContext(context),
+            context,
         }
     }
 
-    /// The options kernels are compiled with.
-    pub(crate) fn options(&self) -> &CudaCompilationOptions {
-        &self.options
+    /// The compilation options and target architecture kernels are compiled for.
+    pub fn target(&self) -> CudaArtifactTarget<'_> {
+        CudaArtifactTarget {
+            options: &self.options,
+            arch: self.arch,
+        }
     }
 
-    /// The architecture kernels are compiled for.
-    pub(crate) fn arch(&self) -> &CudaArchitecture {
-        &self.arch
+    /// Assembles `ptx` into the machine code of this context's device, with the line table of
+    /// the PTX's `.loc` directives if `line_info` is set, and the assembler's verbose log.
+    ///
+    /// # Errors
+    ///
+    /// The driver call that failed, with the assembler's log when it wrote one: PTX the
+    /// assembler rejects, or a kernel past the device's limits.
+    pub fn assemble(&self, ptx: &[c_char], line_info: bool) -> Result<Assembled, CompilationError> {
+        let mut log = vec![0u8; ASSEMBLER_LOG_BYTES];
+        let mut info = vec![0u8; ASSEMBLER_LOG_BYTES];
+        let mut options = vec![
+            CUjit_option::CU_JIT_ERROR_LOG_BUFFER,
+            CUjit_option::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+            CUjit_option::CU_JIT_INFO_LOG_BUFFER,
+            CUjit_option::CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+            CUjit_option::CU_JIT_LOG_VERBOSE,
+        ];
+        // The driver reads a size or flag option's value as the number itself, not through a
+        // pointer.
+        let mut values = vec![
+            log.as_mut_ptr() as *mut c_void,
+            log.len() as *mut c_void,
+            info.as_mut_ptr() as *mut c_void,
+            info.len() as *mut c_void,
+            std::ptr::without_provenance_mut(1),
+        ];
+        if line_info {
+            options.push(CUjit_option::CU_JIT_GENERATE_LINE_INFO);
+            values.push(std::ptr::without_provenance_mut(1));
+        }
+
+        // SAFETY: `self.context` retains the device's primary context for as long as this compiler
+        // lives, and any thread may make it current. `log`, `options` and `values` outlive the
+        // link state, which reads the options and writes the log and how much of it it filled.
+        let assembled = unsafe {
+            cudarc::driver::result::ctx::set_current(self.context.context())
+                .map_err(|err| driver_error("cuCtxSetCurrent", err))?;
+            let mut state = MaybeUninit::uninit();
+            sys::cuLinkCreate_v2(
+                options.len() as u32,
+                options.as_mut_ptr(),
+                values.as_mut_ptr(),
+                state.as_mut_ptr(),
+            )
+            .result()
+            .map_err(|err| driver_error("cuLinkCreate", err))?;
+            let state = state.assume_init();
+            let assembled = Self::link(state, ptx);
+            let _ = sys::cuLinkDestroy(state);
+            assembled
+        };
+
+        let cubin = assembled.map_err(|err| match CompilationError::from(err) {
+            CompilationError::Generic { reason, backtrace } => {
+                let log = CStr::from_bytes_until_nul(&log).map_or("", |log| {
+                    log.to_str().unwrap_or("the assembler's log is not UTF-8")
+                });
+                CompilationError::Generic {
+                    reason: format!("[Assembly Error] {reason}\n{log}"),
+                    backtrace,
+                }
+            }
+            poisoned => poisoned,
+        })?;
+        let log = CStr::from_bytes_until_nul(&info)
+            .map(|info| info.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        warn_on_unreported_spills(&log);
+
+        Ok(Assembled { cubin, log })
     }
 }
 
@@ -149,8 +224,9 @@ impl ArtifactCompiler for CudaArtifactCompiler {
     type Variant = ();
     type Lowered = CompiledKernel<CudaCompiler>;
     type Artifact = CudaArtifact;
+    type Stored = CudaArtifact;
 
-    fn lower(
+    fn compile_ir(
         &self,
         kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
@@ -162,13 +238,11 @@ impl ArtifactCompiler for CudaArtifactCompiler {
         validate_cube_dim(&self.properties, &id.kernel)?;
         validate_units(&self.properties, &id.kernel)?;
 
+        let mut options = self.options.clone();
+        options.keep_ir |= logger.compilation_source_activated() || recording.keeps_source();
+
         let mut lowered = CompiledKernel::lower(kernel, recording, |definition| {
-            CompiledKernel::compile(
-                kernel,
-                definition,
-                &mut CudaCompiler::default(),
-                &self.options,
-            )
+            CompiledKernel::compile(kernel, definition, &mut CudaCompiler::default(), &options)
         })?;
 
         validate_shared_memory(
@@ -182,6 +256,7 @@ impl ArtifactCompiler for CudaArtifactCompiler {
                 _ => "cpp",
             };
             lowered.debug_info = Some(DebugInformation::new(extension, id.kernel.clone()));
+            #[cfg(feature = "cpp")]
             if extension == "cpp"
                 && let Ok(formatted) = format_cpp(&lowered.source)
             {
@@ -196,14 +271,15 @@ impl ArtifactCompiler for CudaArtifactCompiler {
     /// The C++ source NVRTC compiles, which is slow enough that PTX already
     /// compiled from the same text is worth reusing. The LLVM backend's
     /// output is already PTX, so it has none.
-    fn source(lowered: &Self::Lowered) -> Option<&str> {
+    fn reusable_source(lowered: &Self::Lowered) -> Option<&str> {
         match backend_of(lowered) {
+            #[cfg(feature = "cpp")]
             CudaBackend::Cpp => Some(&lowered.source),
             CudaBackend::Llvm => None,
         }
     }
 
-    fn finalize(
+    fn compile_artifact(
         &self,
         id: &ArtifactId<Self::Variant>,
         mut lowered: Self::Lowered,
@@ -219,6 +295,7 @@ impl ArtifactCompiler for CudaArtifactCompiler {
             // A precompiled kernel has no representation to read the size
             // from: it declares its shared memory statically, so the launch
             // reserves none.
+            #[cfg(feature = "cpp")]
             (CudaBackend::Cpp, repr) => (
                 self.compile_to_ptx(&lowered.source)?,
                 repr.as_ref()
@@ -252,81 +329,17 @@ impl ArtifactCompiler for CudaArtifactCompiler {
     fn spill_report(artifact: &CudaArtifact) -> Option<SpillReport> {
         report_in_assembler_log(&artifact.assembler_log)
     }
+
+    fn encode_stored(&self, artifact: &CudaArtifact) -> Option<CudaArtifact> {
+        Some(artifact.clone())
+    }
+
+    fn decode_stored(&self, _id: &ArtifactId<()>, stored: CudaArtifact) -> Option<CudaArtifact> {
+        Some(stored)
+    }
 }
 
 impl CudaArtifactCompiler {
-    /// Assembles `ptx` into the machine code of this context's device, with the line table of
-    /// the PTX's `.loc` directives if `line_info` is set, and the assembler's verbose log.
-    ///
-    /// # Errors
-    ///
-    /// The driver call that failed, with the assembler's log when it wrote one: PTX the
-    /// assembler rejects, or a kernel past the device's limits.
-    pub fn assemble(&self, ptx: &[c_char], line_info: bool) -> Result<Assembled, CompilationError> {
-        let mut log = vec![0u8; ASSEMBLER_LOG_BYTES];
-        let mut info = vec![0u8; ASSEMBLER_LOG_BYTES];
-        let mut options = vec![
-            CUjit_option::CU_JIT_ERROR_LOG_BUFFER,
-            CUjit_option::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
-            CUjit_option::CU_JIT_INFO_LOG_BUFFER,
-            CUjit_option::CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
-            CUjit_option::CU_JIT_LOG_VERBOSE,
-        ];
-        // The driver reads a size or flag option's value as the number itself, not through a
-        // pointer.
-        let mut values = vec![
-            log.as_mut_ptr() as *mut c_void,
-            log.len() as *mut c_void,
-            info.as_mut_ptr() as *mut c_void,
-            info.len() as *mut c_void,
-            std::ptr::without_provenance_mut(1),
-        ];
-        if line_info {
-            options.push(CUjit_option::CU_JIT_GENERATE_LINE_INFO);
-            values.push(std::ptr::without_provenance_mut(1));
-        }
-
-        // SAFETY: the context is the device's, valid for the server's life, and any thread may
-        // make it current. `log`, `options` and `values` outlive the link state, which reads the
-        // options and writes the log and how much of it it filled.
-        let assembled = unsafe {
-            cudarc::driver::result::ctx::set_current(self.context.0)
-                .map_err(|err| driver_error("cuCtxSetCurrent", err))?;
-            let mut state = MaybeUninit::uninit();
-            sys::cuLinkCreate_v2(
-                options.len() as u32,
-                options.as_mut_ptr(),
-                values.as_mut_ptr(),
-                state.as_mut_ptr(),
-            )
-            .result()
-            .map_err(|err| driver_error("cuLinkCreate", err))?;
-            let state = state.assume_init();
-            let assembled = Self::link(state, ptx);
-            let _ = sys::cuLinkDestroy(state);
-            assembled
-        };
-
-        let cubin = assembled.map_err(|err| match CompilationError::from(err) {
-            CompilationError::Generic { reason, backtrace } => {
-                let log = CStr::from_bytes_until_nul(&log).map_or("", |log| {
-                    log.to_str().unwrap_or("the assembler's log is not UTF-8")
-                });
-                CompilationError::Generic {
-                    reason: format!("[Assembly Error] {reason}\n{log}"),
-                    backtrace,
-                }
-            }
-            poisoned => poisoned,
-        })?;
-        let log = CStr::from_bytes_until_nul(&info)
-            .map(|info| info.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        warn_on_unreported_spills(&log);
-
-        Ok(Assembled { cubin, log })
-    }
-
     /// Assembles `ptx` with the link `state`, and copies out the machine code it yields.
     ///
     /// # Safety
@@ -364,12 +377,10 @@ impl CudaArtifactCompiler {
     ///
     /// [`CompilationError::Generic`] carrying the compiler's own log, and the source that
     /// produced it, so a kernel the compiler refuses says why.
+    #[cfg(feature = "cpp")]
     fn compile_to_ptx(&self, source: &str) -> Result<Vec<c_char>, CompilationError> {
-        let arch = if self.arch.version >= 90 {
-            format!("--gpu-architecture=sm_{}a", self.arch)
-        } else {
-            format!("--gpu-architecture=sm_{}", self.arch)
-        };
+        let version = self.arch.version();
+        let arch = format!("--gpu-architecture={}", self.arch.target_cpu());
 
         let include_path = include_path();
         let include_option = format!("--include-path={}", include_path.to_str().unwrap());
@@ -398,9 +409,8 @@ impl CudaArtifactCompiler {
             if cudarc::nvrtc::result::compile_program(program, &options).is_err() {
                 // On newer minor architectures (e.g. B300 sm_103a running on a CUDA 12.8 NVRTC
                 // that only knows sm_100a), retry once with the major architecture target.
-                if self.arch.version > 90 && !self.arch.version.is_multiple_of(10) {
-                    let major_arch =
-                        format!("--gpu-architecture=sm_{}a", (self.arch.version / 10) * 10);
+                if version > 90 && !version.is_multiple_of(10) {
+                    let major_arch = format!("--gpu-architecture=sm_{}a", (version / 10) * 10);
                     let mut fallback_opts =
                         vec![major_arch.as_str(), include_option.as_str(), "-lineinfo"];
                     if cccl_include_path.exists() {
@@ -461,6 +471,7 @@ impl CudaArtifactCompiler {
 /// NVRTC like a transpiled kernel, and the LLVM backend has no route for text.
 fn backend_of(lowered: &CompiledKernel<CudaCompiler>) -> CudaBackend {
     match &lowered.repr {
+        #[cfg(feature = "cpp")]
         Some(CudaRepresentation::Cpp(_)) => CudaBackend::Cpp,
         Some(CudaRepresentation::Llvm(_)) => CudaBackend::Llvm,
         None => CudaBackend::default(),

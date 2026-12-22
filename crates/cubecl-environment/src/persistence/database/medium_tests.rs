@@ -352,7 +352,7 @@ fn a_standalone_file_reopened_writable_is_no_longer_standalone() {
 #[serial_test::serial]
 fn a_cancelled_open_releases_the_location() {
     let location = "cancelled.db";
-    let (sender, receiver) = async_channel::bounded(1);
+    let (sender, receiver) = crate::future::channel::bounded(1);
     DATABASES
         .lock()
         .insert(location.to_string(), DatabaseState::Opening(vec![sender]));

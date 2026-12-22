@@ -7,7 +7,6 @@ use cubecl::prelude::*;
 
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn, Layout, LayoutExpand};
 
-use crate::layout::projection::axis_map::Composition;
 use crate::layout::storage::vector_tile::VectorTile;
 use crate::space::base::Space;
 use crate::space::coords::Coords;
@@ -65,7 +64,7 @@ impl TileMatrix {
     pub fn batch(
         bound: &Coords<u32>,
         #[comptime] space: &Space,
-        #[comptime] composition: Composition,
+        #[comptime] window_sizes_dimensions: bool,
         #[comptime] load: &VectorTile,
         #[comptime] dimensions: MatrixDimensions,
         i: usize,
@@ -74,24 +73,18 @@ impl TileMatrix {
         // Rounded up like the buffer's own load count, so a checked read covers a partial last
         // load.
         let counts = load.as_stated().counts(space);
-        // A row, or a column, steps the innermost dimension of its group, so a load may reach along
-        // that dimension and no other: the loads of a group are then consecutive rows (or columns),
-        // in order. A dimension of one inside a group steps nothing, so the innermost is the last
-        // one past one.
-        let row_edge = comptime!(TileMatrix::innermost_past_one(
-            space,
-            dimensions.row_split..dimensions.col_split
-        ));
-        let col_edge = comptime!(TileMatrix::innermost_past_one(
-            space,
-            dimensions.col_split..rank
-        ));
+        // A row, or a column, steps its group in linear order, so a load may consume a contiguous
+        // trailing prefix of dimensions in each group and no batch dimension.
         comptime!(assert!(
-            (0..rank).all(|p| counts[p] == space.extent_at(p)
-                || Some(p) == row_edge
-                || Some(p) == col_edge),
-            "TileMatrix::batch: a load of {:?} over {space:?} reaches along a dimension that is neither the \
-             innermost of the matrix's rows nor of its columns",
+            (0..dimensions.row_split).all(|p| counts[p] == space.extent_at(p))
+                && TileMatrix::load_runs_along_group(
+                    space,
+                    &counts,
+                    dimensions.row_split..dimensions.col_split
+                )
+                && TileMatrix::load_runs_along_group(space, &counts, dimensions.col_split..rank),
+            "TileMatrix::batch: a load of {:?} over {space:?} reaches along a dimension that is not \
+             a contiguous trailing run of the matrix's rows or columns",
             load.extents()
         ));
         let rows = comptime!(
@@ -100,8 +93,12 @@ impl TileMatrix {
                 .product::<usize>()
         );
         let cols = comptime!(counts[dimensions.col_split..rank].iter().product::<usize>());
-        let extents =
-            Self::leading_extents(bound, comptime!(space), composition, dimensions.row_split);
+        let extents = Self::leading_extents(
+            bound,
+            comptime!(space),
+            window_sizes_dimensions,
+            dimensions.row_split,
+        );
 
         Self::new(
             extents.unravel(i.cast::<u32>()),
@@ -165,6 +162,61 @@ impl TileMatrix {
         coords
     }
 
+    /// The logical coordinate, in scalars, of the first value of load `(row, col)` of matrix `i`,
+    /// where `load` gives each column dimension's step per load.
+    pub fn value_coords_in_loads(
+        row: u32,
+        col: u32,
+        i: usize,
+        #[comptime] space: &Space,
+        #[comptime] dimensions: MatrixDimensions,
+        #[comptime] load: &VectorTile,
+    ) -> Coords<u32> {
+        let rank = space.rank();
+        let mut coords = Coords::<u32>::new();
+        let batches = Coords::constant(comptime!(
+            (0..dimensions.row_split)
+                .map(|p| space.extent_at(p))
+                .collect::<Vec<_>>()
+        ))
+        .unravel(i.cast::<u32>());
+        #[unroll]
+        for p in 0..batches.len() {
+            coords.push(batches.at(p));
+        }
+        let rows = Coords::constant(comptime!(
+            (dimensions.row_split..dimensions.col_split)
+                .map(|p| space.extent_at(p))
+                .collect::<Vec<_>>()
+        ))
+        .unravel(row);
+        #[unroll]
+        for p in 0..rows.len() {
+            coords.push(rows.at(p));
+        }
+        let col_counts = comptime!(
+            (dimensions.col_split..rank)
+                .map(|p| {
+                    space
+                        .extent_at(p)
+                        .div_ceil(load.extent_along(space.dimension_at(p)))
+                })
+                .collect::<Vec<_>>()
+        );
+        let cols = Coords::constant(col_counts).unravel(col);
+        let n = cols.len();
+        #[unroll]
+        for p in 0..n {
+            let step = load.extent_along(space.dimension_at(dimensions.col_split + p));
+            if step > 1 {
+                coords.push(cols.at(p).times(comptime!(step as u32)));
+            } else {
+                coords.push(cols.at(p));
+            }
+        }
+        coords
+    }
+
     /// The tile's whole logical box as one `rows x cols` matrix; `cols` is in scalars.
     pub fn whole(
         #[comptime] space: &Space,
@@ -191,18 +243,17 @@ impl TileMatrix {
     fn leading_extents(
         bound: &Coords<u32>,
         #[comptime] space: &Space,
-        #[comptime] composition: Composition,
+        #[comptime] window_sizes_dimensions: bool,
         #[comptime] upto: usize,
     ) -> Coords<u32> {
         let mut out = Coords::<u32>::new();
 
         #[unroll]
         for p in 0..upto {
-            // A partition's windows tile, so the window still sizes every dimension.
-            if comptime!(composition != Composition::Disjoint) {
-                out.push(comptime!(space.extent_at(p) as u32));
-            } else {
+            if window_sizes_dimensions {
                 out.push(bound.at(p));
+            } else {
+                out.push(comptime!(space.extent_at(p) as u32));
             }
         }
 
@@ -211,10 +262,26 @@ impl TileMatrix {
 }
 
 impl TileMatrix {
-    /// The last position of `group` whose dimension reaches past one in `space`: the dimension a
-    /// row (or a column) of that group steps.
-    fn innermost_past_one(space: &Space, group: core::ops::Range<usize>) -> Option<usize> {
-        group.rev().find(|&p| space.extent_at(p) > 1)
+    /// Whether `counts` consumes a contiguous trailing prefix of `group`'s dimensions in `space`:
+    /// every dimension strictly inside the outermost divided one is consumed whole (`count == 1`).
+    fn load_runs_along_group(
+        space: &Space,
+        counts: &[usize],
+        group: core::ops::Range<usize>,
+    ) -> bool {
+        let mut stopped = false;
+        for p in group.rev() {
+            let extent = space.extent_at(p);
+            let count = counts[p];
+            if !stopped && count == 1 {
+                continue;
+            }
+            if stopped && count != extent {
+                return false;
+            }
+            stopped = true;
+        }
+        true
     }
 }
 
@@ -259,6 +326,23 @@ pub fn matrix_packed<T: Numeric, W: Size>(
 }
 
 #[cube]
+pub fn matrix_words<WP: Size>(
+    this: &Tile,
+    #[comptime] dimensions: MatrixDimensions,
+    i: usize,
+) -> MatrixView<'_, Vector<u32, WP>> {
+    let overhangs = this.overhangs();
+    let guard = comptime!(if overhangs {
+        Guard::Checked
+    } else {
+        Guard::Proved
+    });
+    let g = this.mem("matrix_words");
+    let layout = g.batch_matrix(&this.placement().space, dimensions, i);
+    g.words_view::<WP, Coords2d, ProjectedMatrix>(layout, guard)
+}
+
+#[cube]
 pub fn fragment_matrix_packed<T: Numeric, W: Size>(
     this: &Tile,
     #[comptime] rows: usize,
@@ -267,4 +351,40 @@ pub fn fragment_matrix_packed<T: Numeric, W: Size>(
     let g = this.mem("fragment_matrix");
     let layout = g.whole_matrix(&this.placement().space, rows, cols);
     g.packed::<T, W, Coords2d, ProjectedMatrix>(layout, comptime!(Guard::Checked))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::dimension::Dimension;
+
+    const N: Dimension = Dimension(0);
+    const KB: Dimension = Dimension(1);
+    const KI: Dimension = Dimension(2);
+
+    #[test]
+    fn load_runs_along_group_accepts_contiguous_multi_dim_and_rejects_gaps() {
+        let space = Space::new(&[(N, 8), (KB, 4), (KI, 16)]);
+        // 1D load along KI: counts = [8, 4, 1].
+        assert!(TileMatrix::load_runs_along_group(&space, &[8, 4, 1], 1..3));
+        // 2-block load spanning KI (whole) and KB (partial): counts = [8, 2, 1].
+        assert!(TileMatrix::load_runs_along_group(&space, &[8, 2, 1], 1..3));
+        // Gap: skips KI while dividing KB: counts = [8, 2, 16].
+        assert!(!TileMatrix::load_runs_along_group(
+            &space,
+            &[8, 2, 16],
+            1..3
+        ));
+        // Partial KI and partial KB together: counts = [8, 2, 2].
+        assert!(!TileMatrix::load_runs_along_group(&space, &[8, 2, 2], 1..3));
+        // Partial KI with whole KB (gap along KI): counts = [8, 1, 2].
+        assert!(!TileMatrix::load_runs_along_group(&space, &[8, 1, 2], 1..3));
+        // Extent-1 innermost dimension does not block dividing its neighbour.
+        let unit_inner = Space::new(&[(N, 8), (KB, 4), (KI, 1)]);
+        assert!(TileMatrix::load_runs_along_group(
+            &unit_inner,
+            &[8, 2, 1],
+            1..3
+        ));
+    }
 }

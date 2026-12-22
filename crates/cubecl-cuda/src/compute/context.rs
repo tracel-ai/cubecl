@@ -1,14 +1,16 @@
 use crate::compiler::{CudaBackend, CudaCompilationOptions};
 use crate::compute::artifact::CudaArtifactCompiler;
 use crate::compute::events::{EventProfiler, driver_error, poisons_device};
-use crate::compute::modules::{CudaCompiledKernel, CudaModules};
+use crate::compute::modules::{CudaCompiledKernel, CudaDeviceLoader};
 use crate::compute::storage::gpu::GpuResource;
 use crate::compute::stream::Stream;
-use cubecl_core::{ir::DeviceProperties, prelude::*};
-use cubecl_cpp::cuda::arch::CudaArchitecture;
+use cubecl_core::{
+    ir::{DeviceProperties, nvidia::SmArch},
+    prelude::*,
+};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_server::command::CONNECT_ELEMENT_SIZE;
-use cubecl_server::compiler::{ArtifactId, KernelLoader};
+use cubecl_server::compiler::{ArtifactId, DirectPreparation, KernelLoader, SharedKernel};
 use cubecl_server::kernel::CubeKernel;
 use cubecl_server::logging::ServerLogger;
 use cudarc::driver::DriverError;
@@ -31,14 +33,14 @@ pub struct CudaContext {
     /// setting a group up never fails to allocate on one device after joining on the others.
     pub connect_element: GpuResource,
     /// The modules loaded on the device, and how to load another.
-    kernels: KernelLoader<CudaModules>,
+    kernels: KernelLoader<CudaDeviceLoader>,
     /// The options kernels are compiled with.
     compilation_options: CudaCompilationOptions,
     pub profiler: EventProfiler,
 }
 
 impl CudaContext {
-    /// `backend` is which one compiles here; see [`CudaModules::new`].
+    /// `backend` is which one compiles here; see [`CudaDeviceLoader::target_descriptor`].
     ///
     /// An environment switch drops every loaded kernel, so the new
     /// environment's PTX store is filled rather than bypassed. The modules
@@ -48,20 +50,31 @@ impl CudaContext {
     /// environments a handful of times at startup pays a bounded price; one
     /// that switches repeatedly grows its resident modules without bound — see
     /// [`cubecl_environment::environment::activate`].
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         compilation_options: CudaCompilationOptions,
         properties: DeviceProperties,
         retained: Arc<RetainedContext>,
-        arch: CudaArchitecture,
+        arch: SmArch,
         backend: CudaBackend,
         comm_stream: CUstream,
         transfer_stream: CUstream,
+        logger: Arc<ServerLogger>,
     ) -> Self {
-        let compiler = CudaArtifactCompiler::new(
+        let compiler = Arc::new(CudaArtifactCompiler::new(
             properties,
             compilation_options.clone(),
             arch,
-            retained.context(),
+            Arc::clone(&retained),
+        ));
+        let target = CudaDeviceLoader::target_descriptor(compiler.target(), backend);
+        let loader = CudaDeviceLoader::new(Arc::clone(&compiler));
+        let kernels = KernelLoader::open(
+            compiler,
+            Arc::new(DirectPreparation::new()),
+            loader,
+            target,
+            logger,
         );
 
         Self {
@@ -74,8 +87,8 @@ impl CudaContext {
                 cudarc::driver::result::malloc_sync(CONNECT_ELEMENT_SIZE as usize)
             }
             .map(|ptr| GpuResource::new(ptr, core::ptr::null_mut(), CONNECT_ELEMENT_SIZE))
-            .expect("Can allocate the element communicators connect over."),
-            kernels: KernelLoader::new(CudaModules::new(compiler, backend)),
+            .expect("the element communicators connect over should allocate"),
+            kernels,
             compilation_options,
             profiler: EventProfiler::default(),
         }
@@ -92,10 +105,23 @@ impl CudaContext {
         self.retained.clone()
     }
 
-    /// Switches the current CUDA context to this context.
+    /// Makes this context the calling thread's current CUDA context.
+    ///
+    /// The server calls it before every command, so a thread already on it
+    /// skips the switch. The driver is asked rather than a flag kept here:
+    /// code outside the runtime can change the thread's context between two
+    /// commands.
     pub fn unsafe_set_current(&self) -> Result<(), DriverError> {
+        if cudarc::driver::result::ctx::get_current()? == Some(self.retained.context()) {
+            return Ok(());
+        }
         // SAFETY: `self.retained` keeps the context alive for as long as `self` is.
         unsafe { cudarc::driver::result::ctx::set_current(self.retained.context()) }
+    }
+
+    /// The loader every kernel of the device loads through.
+    pub fn kernels_mut(&mut self) -> &mut KernelLoader<CudaDeviceLoader> {
+        &mut self.kernels
     }
 
     /// Loads `kernel`, whose id is `id`, on the device, compiling it first
@@ -104,20 +130,23 @@ impl CudaContext {
         &mut self,
         kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
-        logger: &ServerLogger,
     ) -> Result<CudaCompiledKernel, LaunchError> {
-        self.kernels.load(kernel, id, logger)
+        self.kernels.load(kernel, id)
+    }
+
+    /// Loads an owned `kernel`, whose id is `id`, on the device, compiling it on the compilation
+    /// service when no store holds it.
+    pub fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<()>,
+    ) -> Result<CudaCompiledKernel, LaunchError> {
+        self.kernels.load_owned(kernel, id)
     }
 
     /// Compiles every queued kernel now, rather than inside the next launch.
-    pub fn compile_queued(&mut self, logger: &ServerLogger) {
-        self.kernels.compile_queued(logger);
-    }
-
-    /// Queues `kernel` to be compiled with others, by the next kernel
-    /// loaded for a launch.
-    pub fn queue_kernel(&mut self, kernel: Box<dyn CubeKernel>) {
-        self.kernels.enqueue(kernel, ());
+    pub fn compile_queued(&mut self) {
+        self.kernels.compile_queued();
     }
 
     pub fn execute_task(

@@ -6,17 +6,21 @@ use crate::logging::ServerLogger;
 use crate::memory_management::{ErrorGraph, FailureId};
 use crate::server::{BufferBinding, ServerError};
 use crate::stream::{PoolTainter, StreamCapture, StreamPool, Tainter};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use cubecl_runtime::server::DeviceCaptures;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 
 pub const MAX_STREAM_COUNT: u8 = 4;
 
 pub struct GatedStreamSyncer {
     pub gate: Arc<AtomicBool>,
     pub captures: DeviceCaptures,
-    /// Whether a stream's wait on another's event fails, as on a poisoned device.
+    /// Whether every wait on an event fails, as on a poisoned device.
     pub poisoned: bool,
+    /// Told, as each host wait starts, the place in creation order of the stream waited on.
+    pub waits: Option<Sender<usize>>,
+    created_count: AtomicUsize,
 }
 
 impl GatedStreamSyncer {
@@ -26,6 +30,8 @@ impl GatedStreamSyncer {
             gate,
             captures: DeviceCaptures::default(),
             poisoned: false,
+            waits: None,
+            created_count: AtomicUsize::new(0),
         }
     }
 
@@ -39,12 +45,17 @@ impl GatedStreamSyncer {
 pub struct GatedStream {
     gate: Arc<AtomicBool>,
     poisoned: bool,
+    waits: Option<Sender<usize>>,
+    index: usize,
     pub capturing: StreamCapture,
 }
 
 #[derive(Debug)]
 pub struct GatedEvent {
     gate: Arc<AtomicBool>,
+    poisoned: bool,
+    waits: Option<Sender<usize>>,
+    stream_index: usize,
 }
 
 impl Tainter for GatedStream {
@@ -66,6 +77,8 @@ impl EventStreamSyncer for GatedStreamSyncer {
         Ok(GatedStream {
             gate: self.gate.clone(),
             poisoned: self.poisoned,
+            waits: self.waits.clone(),
+            index: self.created_count.fetch_add(1, Ordering::Relaxed),
             capturing: StreamCapture::new(&self.captures),
         })
     }
@@ -73,21 +86,26 @@ impl EventStreamSyncer for GatedStreamSyncer {
     fn flush(stream: &mut Self::Stream) -> Self::Event {
         GatedEvent {
             gate: stream.gate.clone(),
+            poisoned: stream.poisoned,
+            waits: stream.waits.clone(),
+            stream_index: stream.index,
         }
     }
 
     fn sync_device(stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
-        match stream.poisoned {
-            true => Err(crate::driver::DevicePoison::new("the test device").into()),
-            false => Ok(()),
-        }
+        ensure_healthy(stream.poisoned)
     }
 
     fn sync_host(event: Self::Event) -> Result<(), ServerError> {
+        if let Some(waits) = &event.waits {
+            waits
+                .send(event.stream_index)
+                .expect("the test should listen for the waits");
+        }
         while !event.gate.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        Ok(())
+        ensure_healthy(event.poisoned)
     }
 
     fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
@@ -99,12 +117,18 @@ impl EventStreamSyncer for GatedStreamSyncer {
     }
 }
 
+fn ensure_healthy(poisoned: bool) -> Result<(), ServerError> {
+    match poisoned {
+        true => Err(crate::driver::DevicePoison::new("the test device").into()),
+        false => Ok(()),
+    }
+}
+
 /// The streams and failures of an open [`GatedStreamSyncer`].
 pub fn tainter() -> PoolTainter<EventStreamCreator<GatedStreamSyncer>> {
     let pool = StreamPool::new(
         EventStreamCreator::new(GatedStreamSyncer::open()),
         MAX_STREAM_COUNT,
-        1,
     );
     PoolTainter::new(pool, Arc::new(ServerLogger::default()))
 }

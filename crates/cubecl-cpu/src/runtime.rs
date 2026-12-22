@@ -1,5 +1,9 @@
 use crate::processor_times::ProcessorTimes;
-use crate::{compute::affinity, compute::server::CpuServer, device::CpuDevice};
+use crate::{
+    compute::affinity,
+    compute::server::{CpuComputeServer, CpuServer},
+    device::CpuDevice,
+};
 use cubecl_common::{device::DeviceService, profile::TimingMethod};
 use cubecl_core::{
     MemoryConfiguration,
@@ -163,7 +167,7 @@ fn host_vector_registers() -> HostVectorRegisters {
     }
 }
 
-impl DeviceService for CpuServer {
+impl DeviceService for CpuComputeServer {
     fn init(device_id: cubecl_common::device::DeviceId) -> Self {
         let options = RuntimeOptions::default();
         let mut system = System::new();
@@ -175,10 +179,10 @@ impl DeviceService for CpuServer {
             .cgroup_limits()
             .map(|g| g.total_memory)
             .unwrap_or(system.total_memory()) as usize;
-        let logger = cubecl_environment::sync::Arc::new(ServerLogger::default());
+        let logger = cubecl_common::sync::Arc::new(ServerLogger::default());
 
         let available_parallelism = std::thread::available_parallelism()
-            .expect("Can't get available parallelism on this platform")
+            .expect("the platform should report its available parallelism")
             .get();
         let available_parallelism = available_parallelism as u32;
         let max_cube_dim = (
@@ -195,10 +199,12 @@ impl DeviceService for CpuServer {
         // resident. GPU-like floor when the topology cannot be read.
         let max_shared_memory_size = affinity::l1d_cache_size().unwrap_or(64 * 1024);
         let native_f16 = host_has_f16_arithmetic();
-        let f16_evaluation = CubeClRuntimeConfig::get()
+        let runtime_config = CubeClRuntimeConfig::get();
+        let f16_evaluation = runtime_config
             .compilation
             .f16_evaluation
             .unwrap_or_else(|| F16Evaluation::for_native_f16(native_f16));
+        let opt_level = runtime_config.compilation.opt_level;
         let vector_registers = host_vector_registers();
         let load_width = vector_registers.width;
         let topology = HardwareProperties {
@@ -257,30 +263,26 @@ impl DeviceService for CpuServer {
         if !native_f16 {
             device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::F16));
         }
+        // CPUs have no general scalar or vector bf16 arithmetic instructions, so LLVM emulates
+        // bf16 arithmetic via f32 conversions.
+        device_props.register_emulated_arithmetic(ElemType::Float(FloatKind::BF16));
 
         let (utilities, captures) = ServerUtilities::init(
-            cubecl_common::device::ServiceId::of::<Self>(device_id),
+            cubecl_common::device::ServiceId::of::<CpuServer>(device_id),
             "cpu",
             device_props,
             CpuRuntime::target_properties(),
             logger,
             ContiguousMemoryLayoutPolicy::new(ALIGNMENT as usize),
         );
-        #[cfg(compilation_cache)]
-        let store = cubecl_server::compiler::ArtifactStore::new(
-            cubecl_server::compiler::ArtifactRoot::Cpu,
-            &fingerprint,
-        );
-
-        CpuServer::new(
-            device_id,
+        CpuComputeServer::new(
             mem_properties,
             options.memory_config,
             f16_evaluation,
+            opt_level,
             Arc::new(utilities),
             captures,
-            #[cfg(compilation_cache)]
-            store,
+            fingerprint,
         )
     }
 
@@ -342,6 +344,15 @@ mod tests {
         );
         // Emulated or not, f16 keeps every usage: kernels in f16 still run.
         assert_eq!(client.properties().type_usage(f16), TypeUsage::all());
+    }
+
+    #[test]
+    fn test_bf16_arithmetic_is_emulated() {
+        let client = CpuRuntime::client(&CpuDevice);
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        assert!(client.properties().features.arithmetic_is_emulated(bf16));
+        // Emulated or not, bf16 keeps every usage: kernels in bf16 still run.
+        assert_eq!(client.properties().type_usage(bf16), TypeUsage::all());
     }
 
     /// The host is described from what the system and LLVM report, the same name the server

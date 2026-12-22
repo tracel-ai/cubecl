@@ -9,6 +9,7 @@ mod storage;
 pub(super) mod mem_manager;
 pub(crate) mod pipelines;
 pub(super) mod poll;
+pub(crate) mod preparer;
 pub(super) mod schedule;
 mod server;
 pub(super) mod stream;

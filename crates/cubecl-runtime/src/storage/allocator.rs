@@ -1,4 +1,4 @@
-use super::{HostRange, StorageHandle, StorageId};
+use super::{HostImport, StorageHandle, StorageId};
 use crate::server::IoError;
 use alloc::format;
 use cubecl_environment::backtrace::BackTrace;
@@ -44,8 +44,8 @@ pub trait StorageAllocator: Send {
     /// # Errors
     ///
     /// [`IoError::HostMemoryRefused`] when this storage imports no host memory, which is the
-    /// default, or the driver refuses to pin it.
-    fn import_host_memory(&mut self, host: &HostRange) -> Result<StorageHandle, IoError> {
+    /// default, or no atomic range, or the driver refuses to pin it.
+    fn import_host_memory(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
         Err(IoError::HostMemoryRefused {
             reason: format!("this storage imports no host memory ({host:?})").into(),
             backtrace: BackTrace::capture(),
@@ -58,6 +58,16 @@ pub trait StorageAllocator: Send {
 
     /// Releases every deallocation still deferred.
     fn flush(&mut self);
+
+    /// Waits for the device's work queued before each release a [`flush`](Self::flush) started,
+    /// then completes those releases.
+    ///
+    /// # Errors
+    ///
+    /// When the driver fails the wait.
+    fn complete_releases(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
 
     /// The bytes this storage holds from the device right now: allocated and
     /// not yet returned. A deallocation still waiting on [`flush`](Self::flush)

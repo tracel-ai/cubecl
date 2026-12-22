@@ -1,52 +1,29 @@
-//! The half of Metal's compilation any thread can do: from a kernel to the
-//! MSL, and the library and pipeline the device builds from it.
+//! Device-independent Metal compilation from a kernel to Metal Shading Language (MSL).
 
 use crate::MetalCompiler;
-use crate::compute::pipelines::MetalCompiledKernel;
 use cubecl_core::{ir::DeviceProperties, prelude::*};
-use cubecl_cpp::shared::signature::source_forbids_contraction;
-use cubecl_environment::backtrace::BackTrace;
-use cubecl_server::compiler::CompilationError;
 use cubecl_server::compiler::{ArtifactCompiler, ArtifactId, CompilationRecording};
 use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInformation};
 use cubecl_server::logging::ServerLogger;
 use cubecl_server::validation::{validate_cube_dim, validate_shared_memory, validate_units};
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
-use objc2_metal::{
-    MTLCompileOptions, MTLComputePipelineDescriptor, MTLComputePipelineState, MTLDevice,
-    MTLLibrary, MTLPipelineOption,
-};
 
-/// Compiles kernels to MSL for one Metal device, and has the device build
-/// their pipelines.
-///
-/// The device is shared by every thread compiling at once: Metal's device
-/// and the pipeline states it creates are thread-safe.
+/// Compiles kernels to Metal Shading Language (MSL) independently of any specific Metal device.
 #[derive(Debug)]
-pub(crate) struct MetalArtifactCompiler {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
+pub struct MetalArtifactCompiler {
     properties: DeviceProperties,
     options: cubecl_cpp::shared::CompilationOptions,
 }
 
 impl MetalArtifactCompiler {
-    pub(crate) fn new(
-        device: Retained<ProtocolObject<dyn MTLDevice>>,
+    /// Creates a device-independent MSL compiler for `properties` and `options`.
+    pub fn new(
         properties: DeviceProperties,
         options: cubecl_cpp::shared::CompilationOptions,
     ) -> Self {
         Self {
-            device,
             properties,
             options,
         }
-    }
-
-    /// The device kernels are compiled and loaded for.
-    pub(crate) fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
-        &self.device
     }
 }
 
@@ -57,27 +34,19 @@ pub struct MslCacheEntry {
     pub entrypoint_name: String,
     pub cube_dim: (u32, u32, u32),
     pub source: String,
-    /// See [`MetalCompiledKernel::io`];
+    /// See [`MetalCompiledKernel::io`](crate::compute::pipelines::MetalCompiledKernel::io);
     /// defaulted for entries persisted before the field existed.
     #[serde(default)]
     pub io: Option<Vec<BufferIOAttr>>,
 }
 
-/// MSL, and the pipeline finalizing built from it.
-#[derive(Debug)]
-pub struct MetalArtifact {
-    /// What the store keeps.
-    pub entry: MslCacheEntry,
-    /// `None` for MSL read from the store, which is built when it is loaded.
-    pub pipeline: Option<MetalCompiledKernel>,
-}
-
 impl ArtifactCompiler for MetalArtifactCompiler {
     type Variant = ();
     type Lowered = CompiledKernel<MetalCompiler>;
-    type Artifact = MetalArtifact;
+    type Artifact = MslCacheEntry;
+    type Stored = MslCacheEntry;
 
-    fn lower(
+    fn compile_ir(
         &self,
         kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
@@ -114,110 +83,25 @@ impl ArtifactCompiler for MetalArtifactCompiler {
         Ok(lowered)
     }
 
-    /// Has the device build the library and the pipeline too: the driver's
-    /// compilation from MSL is most of what a Metal kernel costs.
-    fn finalize(
+    fn compile_artifact(
         &self,
         _id: &ArtifactId<()>,
         mut lowered: Self::Lowered,
-    ) -> Result<MetalArtifact, LaunchError> {
+    ) -> Result<MslCacheEntry, LaunchError> {
         let cube_dim = lowered.cube_dim;
-        let entry = MslCacheEntry {
+        Ok(MslCacheEntry {
             io: lowered.io.take(),
             entrypoint_name: lowered.entrypoint_name,
             cube_dim: (cube_dim.x, cube_dim.y, cube_dim.z),
             source: lowered.source,
-        };
-        let pipeline = self.build(&entry)?;
-        Ok(MetalArtifact {
-            entry,
-            pipeline: Some(pipeline),
-        })
-    }
-}
-
-impl MetalArtifactCompiler {
-    /// Has the device build `entry`'s library and pipeline.
-    pub fn build(&self, entry: &MslCacheEntry) -> Result<MetalCompiledKernel, CompilationError> {
-        let cube_dim = entry.cube_dim.into();
-        let pipeline = self.create_pipeline(&entry.source, &entry.entrypoint_name, cube_dim)?;
-        Ok(MetalCompiledKernel {
-            pipeline,
-            cube_dim,
-            io: entry.io.clone().map(std::sync::Arc::from),
         })
     }
 
-    /// Creates a compute pipeline from MSL source code.
-    fn create_pipeline(
-        &self,
-        source: &str,
-        entrypoint_name: &str,
-        cube_dim: CubeDim,
-    ) -> Result<Retained<ProtocolObject<dyn MTLComputePipelineState>>, CompilationError> {
-        use objc2_metal::MTLDevice;
+    fn encode_stored(&self, artifact: &MslCacheEntry) -> Option<MslCacheEntry> {
+        Some(artifact.clone())
+    }
 
-        let source_ns = NSString::from_str(source);
-
-        // The driver's default options, as wgpu-msl compiles the same MSL with: its newest
-        // language version and fast math, so the two Metal runtimes give the same results. Fast
-        // math contracts whatever the source's pragma says, so a kernel that turned contraction
-        // off compiles without it.
-        let options = MTLCompileOptions::new();
-        #[allow(deprecated)]
-        options.setFastMathEnabled(!source_forbids_contraction(source));
-        let library = self
-            .device
-            .newLibraryWithSource_options_error(&source_ns, Some(&options))
-            .map_err(|err| CompilationError::Generic {
-                reason: format!("Failed to compile MSL: {:?}", err.localizedDescription()),
-                backtrace: BackTrace::capture(),
-            })?;
-
-        let entrypoint_ns = NSString::from_str(entrypoint_name);
-        let function = library.newFunctionWithName(&entrypoint_ns).ok_or_else(|| {
-            CompilationError::Generic {
-                reason: format!("Function '{}' not found in library", entrypoint_name),
-                backtrace: BackTrace::capture(),
-            }
-        })?;
-
-        // Every pipeline can be replayed from an indirect command buffer, which
-        // is what a captured graph is: whether a launch ends up in one is not
-        // known when its kernel is compiled.
-        let descriptor = MTLComputePipelineDescriptor::new();
-        descriptor.setComputeFunction(Some(&function));
-        descriptor.setSupportIndirectCommandBuffers(true);
-        let pipeline = self
-            .device
-            .newComputePipelineStateWithDescriptor_options_reflection_error(
-                &descriptor,
-                MTLPipelineOption::None,
-                None,
-            )
-            .map_err(|err| CompilationError::Generic {
-                reason: format!(
-                    "Failed to create compute pipeline: {:?}",
-                    err.localizedDescription()
-                ),
-                backtrace: BackTrace::capture(),
-            })?;
-
-        // A kernel's register and shared-memory use can cap its threadgroup size below the
-        // device limit; exceeding it fails the dispatch on the GPU, so reject it at compile time.
-        let max_units = pipeline.maxTotalThreadsPerThreadgroup();
-        let requested = (cube_dim.x as usize) * (cube_dim.y as usize) * (cube_dim.z as usize);
-        if requested > max_units {
-            return Err(CompilationError::Generic {
-                reason: format!(
-                    "Cube dim {}x{}x{} ({requested} units) exceeds this kernel's limit of \
-                     {max_units} threads per threadgroup",
-                    cube_dim.x, cube_dim.y, cube_dim.z
-                ),
-                backtrace: BackTrace::capture(),
-            });
-        }
-
-        Ok(pipeline)
+    fn decode_stored(&self, _id: &ArtifactId<()>, stored: MslCacheEntry) -> Option<MslCacheEntry> {
+        Some(stored)
     }
 }

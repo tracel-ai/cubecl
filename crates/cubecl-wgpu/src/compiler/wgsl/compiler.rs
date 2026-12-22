@@ -4,7 +4,9 @@ use crate::compiler::wgsl::{
     builtin::{LowerBuiltinsPass, WorkgroupLayout},
     lower::LowerOpsWgslPass,
     metadata::declare_info,
-    rewrite_args, shared_memory_size, types,
+    rewrite_args, shared_memory_size,
+    to_wgsl::OpToWgsl,
+    types,
 };
 use cubecl_server::kernel::BufferIOAttr;
 
@@ -167,6 +169,7 @@ impl WgslCompiler {
         func_passes.add_pass(SimpleCSEPass::without_memory());
         func_passes.add_pass(SimplifyOpsPass::default());
         func_passes.add_pass(DCEPass);
+        func_passes.add_pass(Mem2RegPass);
         func_passes.add_pass(RemoveStackMoves);
         func_passes.add_pass(DCEPass);
         func_passes.add_pass(SROAPass);
@@ -199,11 +202,13 @@ impl WgslCompiler {
 
         verify_operation(module.get_operation(), &ctx)?;
 
+        let source = module.to_wgsl(&ctx);
+
         Ok(ComputeShader {
             buffers,
             io,
             shared_memory_size,
-            ctx,
+            source,
         })
     }
 }

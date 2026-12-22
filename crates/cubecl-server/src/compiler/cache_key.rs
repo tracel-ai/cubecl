@@ -1,8 +1,19 @@
-//! What names a compiled artifact in a compilation store.
+//! What names a compiled artifact in memory and in a compilation store.
 
 use crate::id::KernelId;
 use cubecl_common::hash::{StableHash, StableHasher};
 use cubecl_environment::environment::BuildStamp;
+
+/// Which artifact a launch needs: its kernel, and what the launch adds to it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ArtifactId<V> {
+    /// The kernel.
+    pub kernel: KernelId,
+    /// What the launch decides about the artifact that the kernel id does not: the buffer
+    /// alignment the code is specialized for, or the binding layout a pipeline is built with.
+    /// `()` when the kernel id says everything.
+    pub variant: V,
+}
 
 /// Key for an entry in the persistent compilation cache.
 ///
@@ -58,10 +69,7 @@ impl KernelCacheKey {
 
     /// The key of an artifact id (kernel and variant), as the executable
     /// `built_by` compiled it.
-    pub fn from_artifact_id<V: core::hash::Hash>(
-        id: &super::ArtifactId<V>,
-        built_by: BuildStamp,
-    ) -> Self {
+    pub fn from_artifact_id<V: core::hash::Hash>(id: &ArtifactId<V>, built_by: BuildStamp) -> Self {
         Self::new(&id.kernel, built_by).in_variant(StableHasher::hash_one(&id.variant))
     }
 

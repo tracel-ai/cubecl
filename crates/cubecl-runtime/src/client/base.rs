@@ -22,12 +22,11 @@ use crate::{
         MemoryLayoutDescriptor, PeerAccess, ProfileError, ReduceOperation, Server, ServerError,
         ServerStorage, ServerUtilities,
     },
-    storage::{ManagedResource, StorageAllocator},
+    storage::{HostImport, ManagedResource, StorageAllocator},
     throughput::{ThroughputError, ThroughputKey, ThroughputValue},
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::any::Any;
-use core::ops::Range;
 use cubecl_common::{
     bytes::Bytes,
     device::{DeviceId, ServiceId},
@@ -300,15 +299,21 @@ impl Client {
 
     /// Reads the buffer `source` describes lazily, async variant.
     ///
-    /// On native targets the returned future is immediately ready and yields a lazy [`Bytes`]
-    /// whose device-to-host copy is deferred to first access (see [`read_lazy`](Self::read_lazy)).
+    /// # Guarantees
+    ///
+    /// - Submits the check when called with no device barrier (ordering against subsequent
+    ///   launches and writes) and awaits any deferred launches queued ahead of `source`.
+    /// - Dropping the returned future before resolution skips the check without cancelling
+    ///   preceding launches.
+    /// - Yields a lazy [`Bytes`] carrying [`read_lazy`](Self::read_lazy)'s deferred-copy and
+    ///   handle-retention guarantees.
     ///
     /// # Errors
     ///
-    /// [`ServerError::ForeignHandle`] for a source of another device, and the failure the
-    /// source carries when queued. A device fault is not
-    /// detected here: the copy is deferred, so it surfaces as an error on first access to the
-    /// returned [`Bytes`].
+    /// [`ServerError::ForeignHandle`] for a source of another device, the failure the source
+    /// carries once preceding launches have been checked, or a [`ServerError`] if the server drops
+    /// or a preceding batch panics while waiting. A device fault is not detected here: the copy is
+    /// deferred, so it surfaces as an error on first access to the returned [`Bytes`].
     #[cfg(not(target_family = "wasm"))]
     pub fn read_lazy_async(
         &self,
@@ -339,8 +344,10 @@ impl Client {
     /// # Errors
     ///
     /// [`ServerError::ForeignHandle`] for a handle of another device,
-    /// [`ServerError::ServiceMismatch`] when the server is not an `S`, and the failure the
-    /// buffer carries.
+    /// [`ServerError::ServiceMismatch`] when the server is not an `S`,
+    /// [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused) for
+    /// [imported](Self::import_host_memory) host memory, which whoever holds the raw resource
+    /// could write, and the failure the buffer carries.
     pub fn get_resource<S: ServerStorage>(
         &self,
         handle: Handle,
@@ -490,8 +497,9 @@ impl Client {
         BufferCreator::new(self).empty_contiguous(size)
     }
 
-    /// A handle to `range` of `host`, the [`HostRange`](crate::storage::HostRange) this device's
-    /// kernels read in place: nothing is copied to the device.
+    /// A handle to `host`, a [`HostRange`](crate::storage::HostRange) or a
+    /// [`HostAtomicRange`](crate::storage::HostAtomicRange) this device's kernels read in place:
+    /// nothing is copied to the device.
     ///
     /// One device may import several ranges of a memory, and each device imports on its own:
     /// [sharing](Self::share_with_peers) an import and collectives refuse it.
@@ -504,17 +512,18 @@ impl Client {
     ///
     /// # Assumptions
     ///
-    /// No [resource](Self::get_resource) of the handle outlives its device's service, which lets go
-    /// of the import as it closes.
+    /// - For a [`HostAtomicRange`](crate::storage::HostAtomicRange), those of the type.
     ///
     /// # Guarantees
     ///
     /// - `host` stays pinned and alive until the last work reading the handle completes. Once
-    ///   nothing holds the handle, a binding of it or a graph reading it, an import or
-    ///   [cleanup](Self::memory_cleanup) on the stream that imported it queues the release behind
-    ///   that work, and a later one lets go of `host` once the release completes, unpinning it
-    ///   when no other device still imports it. Dropping the caller's own `host` frees nothing
-    ///   the devices still read.
+    ///   nothing holds the handle, a binding of it or a graph reading it, an import on the stream
+    ///   that imported it queues the release behind that work, and a later import or cleanup lets
+    ///   go of `host` once the release completes; a [cleanup](Self::memory_cleanup) waits for
+    ///   that work and lets go of it itself. Letting go unpins `host` when no other device still
+    ///   imports it. A driver that refuses the unpin, or cannot say whether the work completed on
+    ///   a device that still runs, leaks `host` pinned. Dropping the caller's own `host` frees
+    ///   nothing the devices still read.
     /// - The handle is never [mutable in place](Handle::can_mut), and a [write](Self::write) to
     ///   it, or a launch that may write it, fails the handle.
     /// - A graph records kernels reading an import made before the recording.
@@ -523,14 +532,10 @@ impl Client {
     ///
     /// [`IoError::HostMemoryRefused`](crate::server::IoError::HostMemoryRefused) when the device
     /// lacks [`Features::host_memory_import`], when a stream of the device records a graph, when
-    /// `host` and `range` make no [`HostRange`](crate::storage::HostRange), or when the driver
-    /// refuses it, such as past a limit on the memory it pins.
-    pub fn import_host_memory(
-        &self,
-        host: &Arc<Bytes>,
-        range: Range<u64>,
-    ) -> Result<Handle, ServerError> {
-        BufferCreator::new(self).import_host_memory(host, range)
+    /// the driver refuses it, such as past a limit on the memory it pins, or for a
+    /// [`HostAtomicRange`](crate::storage::HostAtomicRange) on a runtime that imports none.
+    pub fn import_host_memory(&self, host: impl Into<HostImport>) -> Result<Handle, ServerError> {
+        BufferCreator::new(self).import_host_memory(host.into())
     }
 
     /// Reserves `shape` in the storage, and returns a tensor handle for it.
@@ -1102,7 +1107,8 @@ impl Client {
     /// # Errors
     ///
     /// Refused while a stream records a graph: releasing memory waits on the
-    /// device, and a wait on a stream that records aborts its capture.
+    /// device, and a wait on a stream that records aborts its capture. The
+    /// driver's failure to wait for the work before a host memory import's release.
     pub fn memory_cleanup(&self) -> Result<(), ServerError> {
         BufferCreator::new(self).cleanup()
     }
@@ -1195,11 +1201,11 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Whatever `probe` reports, [`Disabled`](ThroughputError::Disabled) where the configuration
-    /// turns probes off and nothing is cached for `key`, or [`Launch`](ThroughputError::Launch)
-    /// where the device could
-    /// not be taken, or, on a device handle that runs work on a thread of its own, where `probe`
-    /// panicked.
+    /// Whatever `probe` reports, [`Disabled`](ThroughputError::Disabled) where live probes are
+    /// disabled by configuration or suppressed on the calling thread (as during candidate planning
+    /// with `autotune.disable_races`) and nothing is cached for `key`, or
+    /// [`Launch`](ThroughputError::Launch) where the device could not be taken, or, on a device
+    /// handle that runs work on a thread of its own, where `probe` panicked.
     pub fn measure_throughput(
         &self,
         key: ThroughputKey,

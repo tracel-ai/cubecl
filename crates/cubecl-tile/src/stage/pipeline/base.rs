@@ -7,7 +7,7 @@ use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
 use super::payload::base::{Payload, PayloadExpand, StageRequest, StageSpec};
-use super::payload::pair::OperandPair;
+use super::payload::pair::{OperandPair, share_page_table};
 use super::plan::StagePlan;
 use crate::layout::row_arrangement::stage_order::StageOrder;
 use crate::operand::copy_engine::CopyEngine;
@@ -19,7 +19,7 @@ use crate::stage::base::StageStorage;
 use crate::stage::pipeline::async_stage;
 use crate::stage::pipeline::async_stage::AsyncStage;
 use crate::stage::pipeline::payload::pair::StagedOperands;
-use crate::stage::pipeline::pipelining::{PipelineBoundary, Pipelining};
+use crate::stage::pipeline::pipelining::Pipelining;
 use crate::stage::pipeline::plan::Refill;
 use crate::stage::pipeline::room::{RingFill, RingRoom};
 use crate::stage::pipeline::schedule;
@@ -54,9 +54,9 @@ pub struct Stages<T: CubeType> {
     /// Planes that only fill these slots.
     #[cube(comptime)]
     fillers: usize,
-    /// The stages in flight at once ([`Pipelining`]).
+    /// The pipelining setting these stages were built for ([`Pipelining`]).
     #[cube(comptime)]
-    in_flight: usize,
+    pipelining: Pipelining,
     /// Whether the stages waiting behind the one contracted are held in the units' registers,
     /// one register buffer each, rather than in slots.
     #[cube(comptime)]
@@ -78,7 +78,7 @@ impl<T: CubeType> Stages<T> {
     /// the ring out for the stages' [`Pipelining`] on the device the kernel expands for.
     pub fn ring(&self) -> comptime_type!(RingShape) {
         comptime!(RingShape {
-            in_flight: self.in_flight,
+            in_flight: self.pipelining.stage_count(),
             slot_count: self.depth,
             held: self.held,
         })
@@ -399,6 +399,11 @@ impl Stages<OperandPair> {
 
 #[cube]
 impl<T: CubeType> Stages<T> {
+    /// The pipelining setting these stages were built for.
+    pub(crate) fn pipelining(&self) -> comptime_type!(Pipelining) {
+        comptime!(self.pipelining)
+    }
+
     /// [`role`](Stages::role) in a cube that sets planes aside to fill: theirs past the units
     /// that read the slots.
     fn role_beside_fillers(&self) -> Role {
@@ -413,6 +418,7 @@ impl<T: CubeType> Stages<T> {
     fn wrap(
         slots: Sequence<Slot<T>>,
         sources: T,
+        #[comptime] pipelining: Pipelining,
         #[comptime] ring: RingShape,
         #[comptime] fillers: usize,
     ) -> Stages<T> {
@@ -425,7 +431,7 @@ impl<T: CubeType> Stages<T> {
             sources,
             depth: ring.slot_count,
             fillers,
-            in_flight: ring.in_flight,
+            pipelining,
             held: ring.held,
         }
     }
@@ -447,16 +453,6 @@ impl RingShape {
     /// The register buffers the waiting stages are held in: none where they wait in slots.
     pub fn register_buffer_count(&self) -> usize {
         if self.held { self.in_flight - 1 } else { 0 }
-    }
-}
-
-impl RingShape {
-    /// The boundary between this ring's stages: marked only where more than one is in flight.
-    pub fn boundary(&self) -> PipelineBoundary {
-        match self.in_flight {
-            1 => PipelineBoundary::UNPIPELINED,
-            _ => PipelineBoundary::BETWEEN_STEPS,
-        }
     }
 }
 
@@ -589,7 +585,7 @@ impl<P: Payload<P> + Clone + CubeType<ExpandType: Clone>> Stages<P> {
             spec.clone(),
             ring.slot_count,
         );
-        Stages::wrap(slots, sources.clone(), ring, plan.fillers())
+        Stages::wrap(slots, sources.clone(), pipelining, ring, plan.fillers())
     }
 
     /// The rendezvous of `count` slots as `plan` says.
@@ -1058,22 +1054,34 @@ impl Stages<OperandPair> {
         let staged = self.slots.index(slot);
         let operands = comptime!(staged.data().staged);
         let (lhs_staged, rhs_staged) = comptime!((operands.lhs(), operands.rhs()));
-        register_fetch_staged(
-            lhs_staged,
-            &staged.data().lhs,
-            &sources.lhs,
-            region,
-            lhs,
-            lhs_scales,
-        );
-        register_fetch_staged(
-            rhs_staged,
-            &staged.data().rhs,
-            &sources.rhs,
-            region,
-            rhs,
-            rhs_scales,
-        );
+        let shared = share_page_table(&sources.lhs, &sources.rhs);
+        if comptime!(lhs_staged && rhs_staged && shared) {
+            register_fetch_shared_pair(
+                &staged.data().lhs,
+                &staged.data().rhs,
+                &sources.lhs,
+                &sources.rhs,
+                region,
+                lhs,
+                rhs,
+                lhs_scales,
+                rhs_scales,
+            );
+        } else {
+            register_fetch_separate_pair(
+                lhs_staged,
+                rhs_staged,
+                &staged.data().lhs,
+                &staged.data().rhs,
+                &sources.lhs,
+                &sources.rhs,
+                region,
+                lhs,
+                rhs,
+                lhs_scales,
+                rhs_scales,
+            );
+        }
     }
 
     /// Write what [`fetch`](Stages::fetch) read of `sources` at `region` into slot `slot`; the
@@ -1231,6 +1239,50 @@ impl<T: CubeType> StagesExpand<T> {
     pub(crate) fn sources(&self) -> &<T as CubeType>::ExpandType {
         &self.sources
     }
+}
+
+/// Fetch both operands of a pair sharing one global page table into register buffers, reusing
+/// `lhs`'s pinned entry on `rhs`.
+#[cube]
+fn register_fetch_shared_pair<Lhs: Numeric, Rhs: Numeric>(
+    dst_lhs: &Tile,
+    dst_rhs: &Tile,
+    src_lhs: &Tile,
+    src_rhs: &Tile,
+    region: &Region,
+    lhs: &mut Array<Vector<Lhs, FL>>,
+    rhs: &mut Array<Vector<Rhs, FR>>,
+    lhs_scales: &mut Array<u32>,
+    rhs_scales: &mut Array<u32>,
+) {
+    let lhs_cut = src_lhs.at(region);
+    let entry = lhs_cut.pinned_page_entry();
+    register_fetch_from(dst_lhs, &lhs_cut, lhs, lhs_scales);
+    register_fetch_from(
+        dst_rhs,
+        &src_rhs.with_page_entry(&entry).at(region),
+        rhs,
+        rhs_scales,
+    );
+}
+
+/// Fetch each staged operand of a pair into its register buffers independently.
+#[cube]
+fn register_fetch_separate_pair<Lhs: Numeric, Rhs: Numeric>(
+    #[comptime] lhs_staged: bool,
+    #[comptime] rhs_staged: bool,
+    dst_lhs: &Tile,
+    dst_rhs: &Tile,
+    src_lhs: &Tile,
+    src_rhs: &Tile,
+    region: &Region,
+    lhs: &mut Array<Vector<Lhs, FL>>,
+    rhs: &mut Array<Vector<Rhs, FR>>,
+    lhs_scales: &mut Array<u32>,
+    rhs_scales: &mut Array<u32>,
+) {
+    register_fetch_staged(lhs_staged, dst_lhs, src_lhs, region, lhs, lhs_scales);
+    register_fetch_staged(rhs_staged, dst_rhs, src_rhs, region, rhs, rhs_scales);
 }
 
 #[cfg(test)]

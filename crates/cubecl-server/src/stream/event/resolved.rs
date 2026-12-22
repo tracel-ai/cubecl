@@ -10,8 +10,7 @@ use cubecl_environment::stream::StreamId;
 ///
 /// - No lookup creates a stream: resolving created the current one.
 /// - Once dropped, the memory of other streams the current stream's work binds stays alive until
-///   that work is done: until a release event the current stream's work precedes, or, while it
-///   records, for the life of the graph it seals into.
+///   that work is done, or, while it records, for the life of the graph it seals into.
 pub struct ResolvedStreams<'a, B: EventStreamSyncer> {
     tainter: &'a mut PoolTainter<EventStreamCreator<B>>,
     gc: &'a GarbageCollector<B>,
