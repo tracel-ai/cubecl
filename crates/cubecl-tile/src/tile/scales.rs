@@ -994,6 +994,49 @@ mod tests {
         contract_with_decoded_partner(32);
     }
 
+    /// Held fragments name no element, so a sum of them against packed values takes the one the
+    /// values' fill decodes into.
+    #[test]
+    fn a_rescaled_sum_of_held_fragments_takes_the_decoded_element() {
+        use crate::ops::matmul::instruction::Instruction;
+        use crate::ops::matmul::instruction::tests::{F16, rdna, sum_is_next_a};
+        use crate::tile::accumulator::base::Scratch;
+        use cubecl::quant::scheme::QuantValue;
+
+        const D: Dimension = Dimension(3);
+        let scope = test_scope();
+        scope.device_properties(std::sync::Arc::new(rdna()));
+        scope.state_mut().target_properties = sum_is_next_a();
+        let query = Tile::__expand_shared::<half::f16>(
+            &scope,
+            Space::new(&[(M, 16), (D, 16)]),
+            StageStorage::STRIDED,
+        );
+        let held = Tile::__expand_placed_accumulator::<f32>(
+            &scope,
+            Space::new(&[(M, 16), (K, 16)]),
+            0,
+            Vec::new(),
+            &query,
+        );
+        let out = shared(&scope, &[(M, 16), (N, 16)]);
+        let values = packed(&scope, &[(N, 16), (K, 16)], Field::Quant(QuantValue::E2M1));
+
+        let sum = out.__expand_rescaled_accumulator_with_decoded_method::<f32>(
+            &scope,
+            &held,
+            &values,
+            crate::Semiring::SumProd,
+            Scratch::None,
+            Some(F16),
+        );
+
+        assert!(matches!(
+            sum.__expand_sum_instruction_method(&scope),
+            Instruction::Mma { .. }
+        ));
+    }
+
     fn contract_with_decoded_partner(k: usize) {
         use crate::Levels;
         use crate::ops::matmul::instruction::tests::{F16, rdna};

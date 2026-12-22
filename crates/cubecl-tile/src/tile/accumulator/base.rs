@@ -207,6 +207,7 @@ pub fn rescaled_accumulator<EA: Numeric>(
     rhs: &Tile,
     #[comptime] semiring: Semiring,
     #[comptime] scratch: Scratch,
+    #[comptime] decoded: Option<ElemType>,
 ) -> Tile {
     let sum = opened_accumulator::<EA>(
         this,
@@ -214,7 +215,7 @@ pub fn rescaled_accumulator<EA: Numeric>(
         rhs,
         semiring,
         comptime!(OpenedBy::RescaledAccumulator),
-        comptime!(None),
+        decoded,
     );
     let instruction = sum.sum_instruction();
     let bounced = comptime!(instruction.takes_scratch());
