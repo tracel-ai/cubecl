@@ -9,6 +9,7 @@ pub mod general;
 pub mod mma;
 pub mod plane;
 pub mod properties;
+pub mod report;
 pub mod signature;
 pub mod ty;
 pub mod unary;
