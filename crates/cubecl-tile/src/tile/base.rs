@@ -539,6 +539,32 @@ impl Tile {
         smem_slots::smem_slots_accumulation::<A>(self, writers, reused)
     }
 
+    /// [`smem_slots_accumulation_reused`](Tile::smem_slots_accumulation_reused) whose writers
+    /// drain scalar (`width = 1`) cells directly into the lane-major layout that
+    /// [`source`](SmemSlotsAccumulation::source) sums at `self`'s vector width, avoiding an
+    /// intermediate staging buffer and extra cube barrier when accumulators drain scalars into a
+    /// vectorized destination.
+    ///
+    /// # Assumptions
+    ///
+    /// As [`smem_slots_accumulation_reused`](Tile::smem_slots_accumulation_reused).
+    ///
+    /// # Guarantees
+    ///
+    /// - [`sink_tile`](SmemSlotsAccumulation::sink_tile) and each writer's drain sink have vector
+    ///   width `1`.
+    /// - [`source`](SmemSlotsAccumulation::source) reads summed lines at `self.vector_size()`.
+    /// - Shares the same unpadded lane-major buffer size (`writers * cells * size_of::<A>()`) and
+    ///   entry-barrier gating (`reused`) as
+    ///   [`smem_slots_accumulation_reused`](Tile::smem_slots_accumulation_reused).
+    pub fn smem_slots_accumulation_scalar_reused<A: Numeric>(
+        &self,
+        #[comptime] writers: usize,
+        #[comptime] reused: bool,
+    ) -> SmemSlotsAccumulation<A> {
+        smem_slots::smem_slots_accumulation_with_sink_width::<A>(self, writers, 1usize, reused)
+    }
+
     /// This tile's own box at this depth.
     pub fn space(&self) -> comptime_type!(Space) {
         comptime!(self.place.space.clone())

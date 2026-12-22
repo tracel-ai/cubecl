@@ -49,12 +49,25 @@ pub struct SmemSlotsAccumulation<A: Numeric> {
     /// Reads the sum of the slots back at the opened tile's element; valid only once every
     /// writer has drained.
     source: Tile,
+    /// Line width writers drain into each slot at (dividing `like.vector_size()`).
+    #[cube(comptime)]
+    sink_width: VectorSize,
 }
 
 #[cube]
 pub fn smem_slots_accumulation<A: Numeric>(
     this: &Tile,
     #[comptime] writers: usize,
+    #[comptime] reused: bool,
+) -> SmemSlotsAccumulation<A> {
+    smem_slots_accumulation_with_sink_width::<A>(this, writers, this.vector_size(), reused)
+}
+
+#[cube]
+pub fn smem_slots_accumulation_with_sink_width<A: Numeric>(
+    this: &Tile,
+    #[comptime] writers: usize,
+    #[comptime] sink_width: VectorSize,
     #[comptime] reused: bool,
 ) -> SmemSlotsAccumulation<A> {
     comptime!(assert!(
@@ -64,6 +77,10 @@ pub fn smem_slots_accumulation<A: Numeric>(
     let define!(Served) = this.element();
     let space = comptime!(this.placement().space.clone());
     let width = this.vector_size();
+    comptime!(assert!(
+        sink_width > 0 && width.is_multiple_of(sink_width),
+        "SmemSlotsAccumulation: sink_width ({sink_width}) should divide source width ({width})"
+    ));
     let form = comptime!(StageForm::dense(
         &space,
         width,
@@ -99,6 +116,7 @@ pub fn smem_slots_accumulation<A: Numeric>(
         values,
         like: this.clone(),
         source: source.nested_like(this),
+        sink_width,
     }
 }
 
@@ -119,6 +137,13 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
     pub fn source(&self) -> &Tile {
         &self.source
     }
+
+    /// A sink tile over the box at the accumulator's drain width (`sink_width`), suitable for
+    /// opening a register or fragment accumulator that drains into [`drain`](Self::drain) without
+    /// allocating an intermediate staging buffer.
+    pub fn sink_tile(&self) -> Tile {
+        self.sink_of_writer(0usize)
+    }
 }
 
 #[cube]
@@ -126,29 +151,38 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
     /// The sink `writer` drains into: its own slot, each cell it is handed replaced.
     fn sink_of_writer(&self, writer: usize) -> Tile {
         let space = comptime!(self.like.placement().space.clone());
-        let width = self.like.vector_size();
-        let form = comptime!(StageForm::dense(
+        let read_width = self.like.vector_size();
+        let sink_width = self.sink_width;
+        let read_form = comptime!(StageForm::dense(
             &space,
-            width,
+            read_width,
             StageStorage::STRIDED,
-            LineBytes(A::size().comptime() * width)
+            LineBytes(A::size().comptime() * read_width)
         ));
-        let lines = form.cells();
-        let slot = comptime!(lines * width);
+        let read_lines = read_form.cells();
+        let sink_form = comptime!(StageForm::dense(
+            &space,
+            sink_width,
+            StageStorage::STRIDED,
+            LineBytes(A::size().comptime() * sink_width)
+        ));
+        let ratio = comptime!(read_width / sink_width);
+        let slot = comptime!(read_lines * read_width);
         let units = self.like.units();
         let sink = Memory::smem_backed::<A>(
             &space,
-            width,
+            sink_width,
             comptime!(Level::copied_by_cube(units)),
             Backing::new_WriteCall(RawCall::of::<A>(smem_slot_sink::<A>(
                 &self.values,
                 writer * slot,
-                lines,
-                width,
+                read_lines,
+                sink_width,
+                ratio,
             ))),
             comptime!(Packing::Plain),
-            form.clone(),
-            RuntimeMap::integral(form.physical_rank()),
+            sink_form.clone(),
+            RuntimeMap::integral(sink_form.physical_rank()),
             ComptimeOption::new_None(),
             comptime!(Write::Replace),
             comptime!(Overhang::Masked),
@@ -161,13 +195,24 @@ impl<A: Numeric> SmemSlotsAccumulation<A> {
     fn store_line<W: Size>(
         values: &mut Shared<[A]>,
         start: usize,
-        #[comptime] lines: usize,
+        #[comptime] read_lines: usize,
+        #[comptime] ratio: usize,
         index: usize,
         value: Vector<A, W>,
     ) {
-        #[unroll]
-        for j in 0..W::value() {
-            values[writer_lane_cell(start, lines, j, index)] = value.extract(j);
+        if ratio == 1 {
+            #[unroll]
+            for j in 0..W::value() {
+                values[writer_lane_cell(start, read_lines, j, index)] = value.extract(j);
+            }
+        } else {
+            let read_line = index / ratio;
+            let lane_base = (index % ratio) * W::value();
+            #[unroll]
+            for j in 0..W::value() {
+                values[writer_lane_cell_at(start, read_lines, lane_base + j, read_line)] =
+                    value.extract(j);
+            }
         }
     }
 
@@ -195,6 +240,18 @@ fn writer_lane_cell(
     slot_start: usize,
     #[comptime] lines: usize,
     #[comptime] lane: usize,
+    line: usize,
+) -> usize {
+    slot_start + line + lane * lines
+}
+
+/// The cell runtime `lane` of `line` occupies in a writer's lane-major slot starting at
+/// `slot_start` (used when writers drain at a narrower width than readers sum).
+#[cube(harness)]
+fn writer_lane_cell_at(
+    slot_start: usize,
+    #[comptime] lines: usize,
+    lane: usize,
     line: usize,
 ) -> usize {
     slot_start + line + lane * lines
@@ -261,20 +318,23 @@ fn sum_writers_split<A: Numeric>(
 // of distinct widths in one kernel never alias each other's scope slot.
 define_size!(SlotWidth);
 
-/// The sink that replaces cells of the slot holding `lines` lines `width` scalars wide starting
-/// at `start` in `values`.
+/// The sink that replaces cells of the slot holding `read_lines * ratio` lines `sink_width`
+/// scalars wide starting at `start` in `values`, writing directly into the reader's lane-major
+/// layout of `read_lines` lines `sink_width * ratio` scalars wide.
 #[cube]
 fn smem_slot_sink<E: Numeric>(
     values: &Shared<[E]>,
     start: usize,
-    #[comptime] lines: usize,
-    #[comptime] width: VectorSize,
+    #[comptime] read_lines: usize,
+    #[comptime] sink_width: VectorSize,
+    #[comptime] ratio: usize,
 ) -> ErasedTensor<E, WriteOnly> {
     intrinsic!(|_| ErasedTensorExpand::new(SmemSlot::<E> {
         values: ExpandTypeClone::clone_unchecked(values),
         start,
-        lines,
-        width,
+        read_lines,
+        width: sink_width,
+        ratio,
         _e: PhantomData,
     }))
 }
@@ -298,13 +358,15 @@ fn smem_slots_sum_source<A: Numeric, T: Numeric>(
 }
 
 /// A backing that replaces cells of one lane-major slot of a shared buffer, in lines `width`
-/// scalars wide.
+/// scalars wide, laid out for readers summing `read_lines` lines `width * ratio` scalars wide.
 struct SmemSlot<E: Numeric> {
     values: <Shared<[E]> as CubeType>::ExpandType,
     start: NativeExpand<usize>,
-    /// Lines a slot holds.
-    lines: usize,
+    /// Reader lines a slot holds.
+    read_lines: usize,
     width: VectorSize,
+    /// Reader width divided by writer width (`>= 1`).
+    ratio: usize,
     _e: PhantomData<E>,
 }
 
@@ -314,7 +376,7 @@ impl<E: Numeric> ErasedTensorOperationsExpand<E> for SmemSlot<E> {
     }
 
     fn __expand_lines_method(&self, scope: &Scope) -> NativeExpand<usize> {
-        self.lines.__expand_runtime_method(scope)
+        (self.read_lines * self.ratio).__expand_runtime_method(scope)
     }
 
     fn __expand_write_line_method(
@@ -328,7 +390,8 @@ impl<E: Numeric> ErasedTensorOperationsExpand<E> for SmemSlot<E> {
             scope,
             &mut self.values,
             self.start,
-            self.lines,
+            self.read_lines,
+            self.ratio,
             index,
             value.into(),
         );
@@ -549,6 +612,85 @@ mod tests {
                 .max()
                 .unwrap_or(0);
             assert_eq!(max_depth, expected_depth, "writers={writers}");
+        }
+    }
+
+    /// Scalar writers (`sink_width = 1`) draining into a vectorized (`read_width > 1`) slots
+    /// accumulator map every `(writer, scalar_index)` onto the exact same lane-major cell that
+    /// `SmemSlotsSum` reads at `(writer, scalar_index / read_width, scalar_index % read_width)`.
+    #[test]
+    fn scalar_sink_lane_major_slot_layout_matches_vectorized_reader() {
+        for (writers, read_lines, read_width) in [(1, 8, 1), (4, 16, 4), (8, 32, 8), (3, 7, 2)] {
+            let total = writers * read_lines * read_width;
+            let mut seen = vec![false; total];
+            for writer in 0..writers {
+                let slot_start = writer * read_lines * read_width;
+                for scalar_idx in 0..(read_lines * read_width) {
+                    let read_line = scalar_idx / read_width;
+                    let lane = scalar_idx % read_width;
+                    let w_idx = writer_lane_cell_at(slot_start, read_lines, lane, read_line);
+                    let r_idx = slot_lane_cell(writer, read_width, read_lines, lane, read_line);
+                    assert_eq!(w_idx, r_idx);
+                    assert!(w_idx < total);
+                    assert!(!seen[w_idx], "duplicate slot cell {w_idx}");
+                    seen[w_idx] = true;
+                }
+            }
+            assert!(seen.into_iter().all(|v| v));
+        }
+    }
+
+    #[cube]
+    fn open_scalar_slots_for_test(#[comptime] read_width: usize, #[comptime] reused: bool) {
+        let space = comptime!(crate::space::base::Space::new(&[
+            (crate::space::dimension::Dimension(0), 4),
+            (crate::space::dimension::Dimension(1), 8),
+        ]));
+        let form = comptime!(StageForm::dense(
+            &space,
+            read_width,
+            StageStorage::STRIDED,
+            LineBytes(4 * read_width),
+        ));
+        let lines = form.cells();
+        let shared = Shared::<[f32]>::new_slice(comptime!(lines * read_width * 2));
+        let tile = Memory::smem_backed::<f32>(
+            &space,
+            read_width,
+            comptime!(Level::copied_by_cube(32)),
+            Backing::new_ReadCall(RawCall::of::<f32>(smem_slots_sum_source::<f32, f32>(
+                &shared, 2usize, lines, read_width,
+            ))),
+            comptime!(Packing::Plain),
+            form.clone(),
+            RuntimeMap::integral(form.physical_rank()),
+            ComptimeOption::new_None(),
+            comptime!(Write::Replace),
+            comptime!(Overhang::Never),
+        );
+        let acc = tile.smem_slots_accumulation_scalar_reused::<f32>(2usize, reused);
+        let sink = acc.sink_tile();
+        let sink_w = sink.vector_size();
+        let src_w = acc.source().vector_size();
+        comptime!(assert_eq!(sink_w, 1));
+        comptime!(assert_eq!(src_w, read_width));
+    }
+
+    #[test]
+    fn smem_slots_scalar_sink_drains_scalar_and_reads_vectorized() {
+        use cubecl::ir::dialect::synchronization::SyncOp;
+        use cubecl::ir::pliron::op::Op;
+        use cubecl::ir::rewrite::visit_all_ops_of_type;
+
+        for (read_width, reused, expected_syncs) in [(4, false, 0), (8, true, 1)] {
+            let scope = test_scope();
+            open_scalar_slots_for_test::expand(&scope, read_width, reused);
+            let mut syncs = 0usize;
+            let module = scope.state().module.get_operation();
+            visit_all_ops_of_type::<SyncOp, _>(scope.ctx(), &mut syncs, module, |_, n, _| {
+                *n += 1;
+            });
+            assert_eq!(syncs, expected_syncs);
         }
     }
 }
