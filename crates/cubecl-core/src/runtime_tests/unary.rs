@@ -1508,6 +1508,12 @@ pub fn test_half_functions_round_once<
             };
             let actual = client.read_one_unchecked(output);
             let actual = F::from_bytes(&actual);
+            // A kernel that fails to compile can read back empty, which `zip` would accept.
+            assert_eq!(
+                actual.len(),
+                len,
+                "{function:?} with vector size {vector_size}: wrong read-back length"
+            );
 
             for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
                 let ulps = ordered_half_bits(a).abs_diff(ordered_half_bits(e));
