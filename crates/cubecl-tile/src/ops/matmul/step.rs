@@ -263,7 +263,9 @@ fn kept_widest_line(
     cell: [usize; 2],
     sum: ElemType,
 ) -> [usize; 2] {
-    if instruction != Instruction::Cmma || instruction.hides_cell_positions(target) {
+    if !matches!(instruction, Instruction::Cmma | Instruction::Mma { .. })
+        || instruction.hides_cell_positions(target)
+    {
         return instruction.widest_line(target, cell, sum);
     }
     let view = WidestLineView { target, cell, sum };

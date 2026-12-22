@@ -61,10 +61,11 @@ impl Instruction {
 
     /// The widest line along the rows (`m`) and along the columns (`n`) of an `m × n` sum held in
     /// `sum` that this instruction's units write out of their registers on `target`, where the
-    /// sum bounces no cell: a cmma fragment whose positions the target states writes the lines
-    /// its units hold, alone or regrouped across units in registers ([`CellLines::widest`]). One
-    /// along each side for every other case: a fragment that hides its positions bounces, and
-    /// the other forms write their cells one at a time.
+    /// sum bounces no cell: a cmma fragment whose positions the target states, or a manual-mma
+    /// fragment drained through [`store_cells`](crate::tile::kind::plane::cells::store_cells),
+    /// writes the lines its units hold, alone or regrouped across units in registers
+    /// ([`CellLines::widest`]). One along each side for every other case: a fragment that hides
+    /// its positions bounces, and the other forms write their cells one at a time.
     ///
     /// # Guarantees
     ///
@@ -81,7 +82,12 @@ impl Instruction {
                 Self::Cmma if !self.hides_cell_positions(target) => target
                     .mma
                     .element_positions_of(MatrixIdent::Accumulator, (m, n, m).into(), sum),
-                Self::Cmma | Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => None,
+                Self::Mma { .. } => {
+                    target
+                        .mma
+                        .element_positions_of(MatrixIdent::Accumulator, (m, n, m).into(), sum)
+                }
+                Self::Cmma | Self::Registers { .. } | Self::Wgmma => None,
             };
         let lanes = target.mma.const_plane_lane_count as usize;
         let elems = target.mma.elems_per_lane(MatrixIdent::Accumulator, m * n);
@@ -1166,7 +1172,18 @@ pub(crate) mod tests {
             [4, 4]
         );
         assert_eq!(widest(Instruction::Cmma, amd(rdna3, Hidden)), [1, 1]);
-        assert_eq!(widest(mma(), amd(rdna4, AsElementPositions)), [1, 1]);
+        assert_eq!(widest(mma(), amd(rdna4, AsElementPositions)), [8, 8]);
+        assert_eq!(
+            Instruction::Registers {
+                config: SoftwareMatmul::with_register_budget(64),
+            }
+            .widest_line(&amd(rdna4, AsElementPositions), [16, 16], F32),
+            [1, 1]
+        );
+        let mut nvidia = TargetProperties::default();
+        nvidia.mma.const_plane_lane_count = 32;
+        nvidia.mma.lanes = cubecl_ir::MmaLanes::MmaSync;
+        assert_eq!(mma().widest_line(&nvidia, [16, 8], F32), [1, 2]);
     }
 
     /// What a rescaled sum over `shape` contracts through on `device`.
