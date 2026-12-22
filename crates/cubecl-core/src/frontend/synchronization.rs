@@ -170,10 +170,10 @@ pub mod sync_async_proxy_shared {
     }
 }
 
-/// Barrier, then load `reference` with the result marked workgroup-uniform —
-/// mirrors WGSL's `workgroupUniformLoad`. Lets a workgroup-shared value gate
-/// control flow that contains barriers. Non-WGSL backends lower it to
-/// [`sync_cube`] plus a plain load.
+/// Load `reference` between two barriers, with the result marked workgroup-uniform:
+/// WGSL's `workgroupUniformLoad`. Lets a workgroup-shared value gate
+/// control flow that contains barriers. Non-WGSL backends lower it to a plain
+/// load between two [`sync_cube`].
 ///
 /// Use [`workgroup_uniform_load_atomic`] for `Atomic<E>`.
 ///
@@ -203,7 +203,7 @@ pub mod workgroup_uniform_load {
     }
 }
 
-/// Atomic counterpart of [`workgroup_uniform_load`]: barrier + atomic load,
+/// Atomic counterpart of [`workgroup_uniform_load`]: an atomic load between two barriers,
 /// returning the underlying numeric (WGSL's atomic `workgroupUniformLoad`
 /// overload).
 ///

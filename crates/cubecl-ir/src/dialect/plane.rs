@@ -204,12 +204,12 @@ pub struct UniformLoadOp {
     #[operand(ptr_read, make_visible)]
     pub ptr: Value,
 }
-synchronizes!(UniformLoadOp, SyncScope::Plane);
+synchronizes!(UniformLoadOp, SyncScope::Cube);
 
 #[op_interface_impl]
 impl UniformOpInterface for UniformLoadOp {
     fn uniformity(&self, _ctx: &Context, operands: &[Uniformity]) -> Uniformity {
-        operands[0].max(Uniformity::Plane)
+        operands[0].max(Uniformity::Cube)
     }
 }
 
@@ -221,11 +221,11 @@ pub struct AtomicUniformLoadOp {
     #[operand(ptr_read, make_visible)]
     pub ptr: Value,
 }
-synchronizes!(AtomicUniformLoadOp, SyncScope::Plane);
+synchronizes!(AtomicUniformLoadOp, SyncScope::Cube);
 
 #[op_interface_impl]
 impl UniformOpInterface for AtomicUniformLoadOp {
     fn uniformity(&self, _ctx: &Context, _operands: &[Uniformity]) -> Uniformity {
-        Uniformity::Plane
+        Uniformity::Cube
     }
 }
