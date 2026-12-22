@@ -1,25 +1,12 @@
-//! What the AMDGPU matrix lowerings share, WMMA and MFMA alike: the element types they name,
-//! the 16x16 output every form they emit writes, how a tile deeper than one instruction is cut
-//! into instructions, and the slices of a fragment that feed each one.
+//! What the AMDGPU matrix lowerings share, WMMA and MFMA alike: how a tile deeper than one
+//! instruction is cut into instructions, and the slices of a fragment that feed each one.
 
 use crate::prelude::*;
-use cubecl_core::ir::{ElemType, FloatKind, IntKind, UIntKind, types::MatrixShape};
-
-pub const F16: ElemType = ElemType::Float(FloatKind::F16);
-pub const BF16: ElemType = ElemType::Float(FloatKind::BF16);
-pub const F32: ElemType = ElemType::Float(FloatKind::F32);
-pub const E4M3: ElemType = ElemType::Float(FloatKind::E4M3);
-pub const E5M2: ElemType = ElemType::Float(FloatKind::E5M2);
-pub const I8: ElemType = ElemType::Int(IntKind::I8);
-pub const U8: ElemType = ElemType::UInt(UIntKind::U8);
-pub const I32: ElemType = ElemType::Int(IntKind::I32);
-
-/// The output every form either lowering emits writes.
-pub const INSTRUCTION_M: usize = 16;
-pub const INSTRUCTION_N: usize = 16;
-
-/// How many instructions deep the tiles either lowering offers are: one, or two in a row.
-pub const TILE_DEPTHS: [usize; 2] = [1, 2];
+use cubecl_core::ir::{
+    ElemType,
+    devices::llvm::instruction::{E4M3, E5M2, INSTRUCTION_M, INSTRUCTION_N},
+    types::MatrixShape,
+};
 
 /// The bits of a `bf16` lane, which the intrinsics declare as an integer of this width.
 pub const HALF_BITS: u32 = 16;

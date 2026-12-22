@@ -5,10 +5,10 @@ extern crate alloc;
 pub mod compiler;
 mod compute;
 mod device;
-pub mod report;
 mod runtime;
 
 pub use compiler::{CudaCompilationOptions, CudaCompiler, CudaRepresentation};
+pub use cubecl_core::ir::devices::cuda::CUDA_MAX_BINDINGS;
 pub use device::*;
 pub use runtime::*;
 
@@ -72,7 +72,7 @@ mod tests {
     pub use half::f16;
 
     // The complex types are the C++ backend's: the LLVM backend does not lower them, so it does
-    // not advertise them (see `restrict_features`) and the tests for them are not generated.
+    // not advertise them (see `declare_support`) and the tests for them are not generated.
     // `testgen_complex_validation` runs either way -- it asserts that an unadvertised complex
     // operation is refused, which is what the LLVM backend must do and what the C++ backend
     // never reaches.

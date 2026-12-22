@@ -1,21 +1,18 @@
-//! What the driver says about a device, and the properties that follow from it.
+//! What the CUDA driver says about a device, and the properties that follow from it.
 
-use crate::{compiler::CudaBackend, device::CUDA_MAX_BINDINGS};
-use cubecl_common::profile::TimingMethod;
-use cubecl_core::{
-    cmma::{LdMatrixForm, StMatrixForm},
-    ir::{
-        ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
-        MemoryDeviceProperties, OpaqueType, PhysicalDevice, Type, VectorSize,
-        features::{
-            AtomicUsage, CmmaAccumulatorCast, ComplexUsage, Features, Plane, Tma, TypeUsage, Types,
-        },
-        nvidia::{CudaToolkitVersion, SmArch},
+use crate::{
+    ComplexKind, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
+    MemoryDeviceProperties, MmaLanes, MmaProperties, OpaqueType, PhysicalDevice, TargetProperties,
+    Type, VectorSize,
+    devices::{Codegen, llvm::GpuTarget},
+    features::{
+        AtomicUsage, CmmaAccumulatorCast, ComplexUsage, Features, Plane, Tma, TypeUsage, Types,
     },
+    nvidia::{CudaToolkitVersion, SmArch},
+    types::{LdMatrixForm, MatrixLayout, StMatrixForm},
 };
-#[cfg(feature = "cpp")]
-use cubecl_cpp::shared::{CompilationOptions, CppSupportedFeatures};
-use cubecl_llvm::shared::lowered_features::{GpuTarget, restrict_features};
+use alloc::{format, string::String};
+use cubecl_common::profile::TimingMethod;
 
 const F16: ElemType = ElemType::Float(FloatKind::F16);
 const BF16: ElemType = ElemType::Float(FloatKind::BF16);
@@ -23,11 +20,17 @@ const F32: ElemType = ElemType::Float(FloatKind::F32);
 const F64: ElemType = ElemType::Float(FloatKind::F64);
 const E2M1X2: ElemType = ElemType::Float(FloatKind::E2M1x2);
 
+/// The most buffers a kernel binds.
+///
+/// It is not clear if CUDA has a limit on the number of bindings it can hold at
+/// any given time, but it's highly unlikely that it's more than this. We can
+/// also assume that we'll never have more than this many bindings in flight,
+/// so it's 'safe' to store only this many bindings.
+pub const CUDA_MAX_BINDINGS: u32 = 1024;
+
 /// The row alignment `cuMemAllocPitch` returns, on every part since at least the GTX 700 series.
 /// The texture alignment the driver reports is not guaranteed to be the same.
 const MEMORY_ALIGNMENT_BYTES: u64 = 512;
-
-const TOOLKIT_12_8: CudaToolkitVersion = CudaToolkitVersion(12080);
 
 /// What the CUDA driver says about a device, before anything is decided from it.
 ///
@@ -64,16 +67,16 @@ impl CudaDeviceReport {
         )
     }
 
-    /// What the device offers to kernels `backend` compiles, built against `toolkit`.
+    /// What the device offers to kernels `codegen` compiles, built against `toolkit`.
     ///
     /// # Guarantees
     ///
     /// - Asks no driver and reads no configuration: equal arguments give equal properties, on a
     ///   machine without the device too.
-    /// - Offers only what `backend` lowers.
+    /// - Offers only what `codegen` lowers.
     pub fn device_properties(
         &self,
-        backend: CudaBackend,
+        codegen: Codegen,
         toolkit: CudaToolkitVersion,
     ) -> DeviceProperties {
         let arch = self.arch();
@@ -106,34 +109,30 @@ impl CudaDeviceReport {
         register_fp4(arch, toolkit, &mut props);
         register_matrix_instructions(arch, toolkit, &mut props);
 
-        if backend == CudaBackend::Llvm {
-            restrict_features(&mut props, GpuTarget::Nvptx { arch })
+        if codegen == Codegen::Llvm {
+            GpuTarget::Nvptx { arch }.declare_support(&mut props)
         }
         props
+    }
+
+    /// The target properties of the kernels compiled for any CUDA device: `mma.sync` lays its
+    /// operands alike on every architecture.
+    pub fn target_properties() -> TargetProperties {
+        TargetProperties {
+            mma: MmaProperties {
+                register_size_bits: 32,
+                const_plane_lane_count: 32,
+                register_layout_a: MatrixLayout::RowMajor,
+                register_layout_b: MatrixLayout::ColMajor,
+                register_layout_acc: MatrixLayout::RowMajor,
+                lanes: MmaLanes::MmaSync,
+                ..MmaProperties::default()
+            },
+        }
     }
 }
 
 impl CudaDeviceReport {
-    /// The options the C++ backend compiles this device's kernels with.
-    #[cfg(feature = "cpp")]
-    pub(crate) fn cpp_options(&self, toolkit: CudaToolkitVersion) -> CompilationOptions {
-        let version = self.compute_capability;
-        CompilationOptions {
-            warp_size: self.plane_lane_count as usize,
-            supports_features: CppSupportedFeatures {
-                fast_math: true,
-                dp4a: version >= 61,
-                grid_constants: version >= 70,
-                fast_tanh: version >= 75 && toolkit >= TOOLKIT_12_8,
-                clusters: version >= 90,
-                elect_sync: version >= 90,
-                byte_pair_conversion: converts_fp4(self.arch()),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-
     fn memory_properties(&self) -> MemoryDeviceProperties {
         // Pages are a quarter of the device by policy; `cuMemAlloc` itself
         // serves a single buffer up to the whole device.
@@ -189,12 +188,6 @@ fn tensor_cores_per_sm(arch: SmArch) -> Option<u32> {
         80..=130 => Some(4), // Ampere, Ada, Hopper, Blackwell (B200 sm_100, B300 sm_103, RTX 50 sm_120)
         _ => None,           // Unknown or unsupported architecture
     }
-}
-
-/// Whether the part converts FP4 and FP6 itself. They are explicitly not marked as forward
-/// compatible, only compatible within a major version, so each new major is added by hand.
-fn converts_fp4(arch: SmArch) -> bool {
-    matches!(arch.version() / 10, 10..=12)
 }
 
 /// What every CUDA device offers.
@@ -303,7 +296,7 @@ fn register_vector_f32_atomics(
     toolkit: CudaToolkitVersion,
     props: &mut DeviceProperties,
 ) {
-    if arch.version() < 90 || toolkit <= TOOLKIT_12_8 {
+    if arch.version() < 90 || toolkit <= CudaToolkitVersion::V12_8 {
         return;
     }
     for vec in [2, 4] {
@@ -342,7 +335,7 @@ fn register_sm_120_matrix_forms(arch: SmArch, props: &mut DeviceProperties) {
 fn register_fp4(arch: SmArch, toolkit: CudaToolkitVersion, props: &mut DeviceProperties) {
     let stored = TypeUsage::Conversion | TypeUsage::Buffer;
     props.register_type_usage(E2M1X2, stored);
-    if !converts_fp4(arch) {
+    if !arch.converts_fp4() {
         // Both compilers decode it in software: cuda_fp4.h's own path, cubecl-llvm's codec.
         // Emulated, a packed reader decodes the word's bits as `f16` pairs rather than code by
         // code.
@@ -352,7 +345,7 @@ fn register_fp4(arch: SmArch, toolkit: CudaToolkitVersion, props: &mut DevicePro
     props.register_type_usage(ElemType::Float(FloatKind::E2M1), TypeUsage::Conversion);
     props.register_type_usage(ElemType::Float(FloatKind::E2M3), stored);
     props.register_type_usage(ElemType::Float(FloatKind::E3M2), stored);
-    if toolkit >= TOOLKIT_12_8 {
+    if toolkit >= CudaToolkitVersion::V12_8 {
         props.features.tma.insert(Tma::SwizzleAtomicity);
     }
 }
@@ -374,6 +367,7 @@ fn register_matrix_instructions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::ToString;
 
     const TOOLKIT: CudaToolkitVersion = CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1;
 
@@ -396,7 +390,7 @@ mod tests {
     }
 
     fn llvm_features(card: &CudaDeviceReport) -> Features {
-        card.device_properties(CudaBackend::Llvm, TOOLKIT).features
+        card.device_properties(Codegen::Llvm, TOOLKIT).features
     }
 
     #[test]
@@ -446,20 +440,19 @@ mod tests {
 
     #[test]
     fn an_older_toolkit_offers_fewer_scaled_instructions() {
-        let older = card(120).device_properties(CudaBackend::Llvm, TOOLKIT_12_8);
-        let newer = card(120).device_properties(CudaBackend::Llvm, TOOLKIT);
+        let older = card(120).device_properties(Codegen::Llvm, CudaToolkitVersion::V12_8);
+        let newer = card(120).device_properties(Codegen::Llvm, TOOLKIT);
         let count = |props: DeviceProperties| props.features.matmul.scaled_mma.len();
         assert!(count(older) < count(newer));
     }
 
     /// What the LLVM backend does not lower shows only through the C++ one.
-    #[cfg(feature = "cpp")]
     mod cpp {
         use super::*;
 
         fn cpp_features(compute_capability: u32) -> Features {
             card(compute_capability)
-                .device_properties(CudaBackend::Cpp, TOOLKIT)
+                .device_properties(Codegen::Cpp, TOOLKIT)
                 .features
         }
 
@@ -473,27 +466,6 @@ mod tests {
         fn clusters_start_at_hopper() {
             assert!(!cpp_features(89).cube_cluster);
             assert!(cpp_features(90).cube_cluster);
-        }
-
-        #[test]
-        fn fast_tanh_needs_turing_and_toolkit_12_8() {
-            let has_fast_tanh = |capability, toolkit| {
-                let options = card(capability).cpp_options(toolkit);
-                options.supports_features.fast_tanh
-            };
-            assert!(has_fast_tanh(75, TOOLKIT_12_8));
-            assert!(!has_fast_tanh(70, TOOLKIT_12_8));
-            assert!(!has_fast_tanh(75, CudaToolkitVersion(12070)));
-        }
-
-        #[test]
-        fn cluster_code_starts_at_hopper() {
-            let has_clusters = |capability| {
-                let options = card(capability).cpp_options(TOOLKIT);
-                options.supports_features.clusters
-            };
-            assert!(!has_clusters(89));
-            assert!(has_clusters(90));
         }
 
         #[test]

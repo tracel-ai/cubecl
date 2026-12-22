@@ -1,6 +1,6 @@
 //! Selecting between the CUDA C++ backend and the LLVM backend.
 
-use cubecl_core::ir::nvidia::SmArch;
+use cubecl_core::ir::{devices::Codegen, nvidia::SmArch};
 use cubecl_core::prelude::KernelDefinition;
 #[cfg(feature = "cpp")]
 use cubecl_cpp::shared::CompilationOptions;
@@ -24,6 +24,16 @@ pub enum CudaBackend {
     /// Lower through pliron and LLVM to PTX.
     #[cfg_attr(not(feature = "cpp"), default)]
     Llvm,
+}
+
+impl From<CudaBackend> for Codegen {
+    fn from(backend: CudaBackend) -> Self {
+        match backend {
+            #[cfg(feature = "cpp")]
+            CudaBackend::Cpp => Codegen::Cpp,
+            CudaBackend::Llvm => Codegen::Llvm,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

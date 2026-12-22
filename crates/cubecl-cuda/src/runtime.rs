@@ -6,22 +6,23 @@ use crate::{
         context::{CudaContext, RetainedContext},
     },
     device::CudaDevice,
-    report::CudaDeviceReport,
 };
 use cubecl_common::device::{Device, DeviceService};
 #[cfg(windows)]
 use cubecl_core::ir::AdapterLuid;
 use cubecl_core::{
     MemoryConfiguration,
-    cmma::MatrixLayout,
     device::{DeviceId, ServerUtilitiesHandle},
     ir::{
-        MmaLanes, MmaProperties, PciVendor, PhysicalDevice, TargetProperties,
+        PciVendor, PhysicalDevice, TargetProperties,
+        devices::cuda::CudaDeviceReport,
         nvidia::{CudaToolkitVersion, SmArch},
     },
     server::ServerUtilities,
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
 };
+#[cfg(feature = "cpp")]
+use cubecl_cpp::shared::{CompilationOptions, CppSupportedFeatures};
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_monitoring::{
     DevicePower, DeviceTemperature, DeviceUtilization, UtilizationUnavailable,
@@ -75,7 +76,7 @@ impl DeviceService for CudaComputeServer {
         let arch = report.arch();
         let backend = CudaBackend::default();
         let toolkit = CudaToolkitVersion(CUDA_VERSION);
-        let device_props = report.device_properties(backend, toolkit);
+        let device_props = report.device_properties(backend.into(), toolkit);
         let mem_properties = device_props.memory.clone();
 
         let retained = Arc::new(
@@ -88,7 +89,7 @@ impl DeviceService for CudaComputeServer {
 
         let comp_opts = CudaCompilationOptions {
             #[cfg(feature = "cpp")]
-            cpp: report.cpp_options(toolkit),
+            cpp: cpp_options(report.arch(), report.plane_lane_count, toolkit),
             info_by_value: true,
             arch: Some(arch),
             ptx_version: PtxVersion::for_driver(driver_version),
@@ -154,17 +155,7 @@ impl Runtime for CudaRuntime {
     }
 
     fn target_properties() -> TargetProperties {
-        TargetProperties {
-            mma: MmaProperties {
-                register_size_bits: 32,
-                const_plane_lane_count: 32,
-                register_layout_a: MatrixLayout::RowMajor,
-                register_layout_b: MatrixLayout::ColMajor,
-                register_layout_acc: MatrixLayout::RowMajor,
-                lanes: MmaLanes::MmaSync,
-                ..MmaProperties::default()
-            },
-        }
+        CudaDeviceReport::target_properties()
     }
 
     fn enumerate_devices(_: u16) -> Vec<cubecl_core::device::DeviceId> {
@@ -244,6 +235,30 @@ impl Runtime for CudaRuntime {
             })
         };
         Some(description)
+    }
+}
+
+/// The options the C++ backend compiles this device's kernels with.
+#[cfg(feature = "cpp")]
+fn cpp_options(
+    arch: SmArch,
+    plane_lane_count: u32,
+    toolkit: CudaToolkitVersion,
+) -> CompilationOptions {
+    let version = arch.version();
+    CompilationOptions {
+        warp_size: plane_lane_count as usize,
+        supports_features: CppSupportedFeatures {
+            fast_math: true,
+            dp4a: version >= 61,
+            grid_constants: version >= 70,
+            fast_tanh: version >= 75 && toolkit >= CudaToolkitVersion::V12_8,
+            clusters: version >= 90,
+            elect_sync: version >= 90,
+            byte_pair_conversion: arch.converts_fp4(),
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
@@ -337,4 +352,40 @@ fn physical_device(device: CUdevice) -> PhysicalDevice {
             .map(|()| AdapterLuid::new(luid.map(|byte| byte as u8)));
     }
     physical
+}
+
+#[cfg(all(test, feature = "cpp"))]
+mod tests {
+    use super::*;
+
+    const TOOLKIT: CudaToolkitVersion = CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1;
+
+    const TENSOR_CORES: bool = true;
+    const PLANE_LANE_COUNT: u32 = 32;
+
+    fn options(compute_capability: u32, toolkit: CudaToolkitVersion) -> CompilationOptions {
+        let arch = SmArch::new(compute_capability, TENSOR_CORES);
+        cpp_options(arch, PLANE_LANE_COUNT, toolkit)
+    }
+
+    #[test]
+    fn fast_tanh_needs_turing_and_toolkit_12_8() {
+        let has_fast_tanh = |capability, toolkit| {
+            let options = options(capability, toolkit);
+            options.supports_features.fast_tanh
+        };
+        assert!(has_fast_tanh(75, CudaToolkitVersion::V12_8));
+        assert!(!has_fast_tanh(70, CudaToolkitVersion::V12_8));
+        assert!(!has_fast_tanh(75, CudaToolkitVersion(12070)));
+    }
+
+    #[test]
+    fn cluster_code_starts_at_hopper() {
+        let has_clusters = |capability| {
+            let options = options(capability, TOOLKIT);
+            options.supports_features.clusters
+        };
+        assert!(!has_clusters(89));
+        assert!(has_clusters(90));
+    }
 }

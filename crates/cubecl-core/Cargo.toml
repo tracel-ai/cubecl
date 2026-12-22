@@ -21,6 +21,7 @@ workspace = true
 
 [features]
 amd = ["cubecl-ir/amd"]
+apple = ["cubecl-ir/apple"]
 default = ["cubecl-runtime/default", "cubecl-ir/default"]
 export_tests = [
     "tempfile",

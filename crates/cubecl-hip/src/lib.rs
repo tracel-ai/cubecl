@@ -6,7 +6,6 @@ extern crate alloc;
 pub mod compiler;
 pub mod compute;
 pub mod device;
-pub mod report;
 pub mod runtime;
 pub use compiler::{HipCompilationOptions, HipCompiler, HipRepresentation};
 pub use device::*;
