@@ -163,6 +163,17 @@ impl ToSpirvDialectOp for plane::BroadcastOp {
     }
 }
 
+/// `workgroup_uniform_load` waits on both sides of its load: the value a unit wrote is published
+/// before anyone reads it, and nobody writes again before everyone has.
+fn workgroup_barrier(ctx: &mut Context) -> ControlBarrierOp {
+    ControlBarrierOp::new(
+        ctx,
+        Scope::Workgroup,
+        Scope::Workgroup,
+        MemorySemantics::ACQUIRE_RELEASE | MemorySemantics::WORKGROUP_MEMORY,
+    )
+}
+
 #[op_interface_impl]
 impl ToSpirvDialectOp for plane::UniformLoadOp {
     fn to_spirv_dialect(
@@ -173,15 +184,7 @@ impl ToSpirvDialectOp for plane::UniformLoadOp {
     ) -> Result<()> {
         let op = self.get_operation();
         let uniformity = op_dyn_uniformity(ctx, op);
-        // `workgroup_uniform_load` is a barrier plus a load: WGSL's
-        // `workgroupUniformLoad` synchronises, and callers rely on that to
-        // publish a value written by one unit before the rest read it.
-        let sync = ControlBarrierOp::new(
-            ctx,
-            Scope::Workgroup,
-            Scope::Workgroup,
-            MemorySemantics::ACQUIRE_RELEASE | MemorySemantics::WORKGROUP_MEMORY,
-        );
+        let sync = workgroup_barrier(ctx);
         rewriter.append_op(ctx, &sync);
         let ptr = self.ptr(ctx);
         let align = self.result_type(ctx).align(ctx) as u32;
@@ -189,6 +192,8 @@ impl ToSpirvDialectOp for plane::UniformLoadOp {
         let new_op = ops::LoadOp::new(ctx, out_ty, ptr, MemoryAccess::ALIGNED, Some(align));
         decorate_uniform(ctx, new_op.get_operation(), uniformity);
         rewriter.append_op(ctx, &new_op);
+        let sync = workgroup_barrier(ctx);
+        rewriter.append_op(ctx, &sync);
         rewriter.replace_operation(ctx, op, new_op.get_operation());
         Ok(())
     }
@@ -204,15 +209,7 @@ impl ToSpirvDialectOp for plane::AtomicUniformLoadOp {
     ) -> Result<()> {
         let op = self.get_operation();
         let uniformity = op_dyn_uniformity(ctx, op);
-        // `workgroup_uniform_load` is a barrier plus a load: WGSL's
-        // `workgroupUniformLoad` synchronises, and callers rely on that to
-        // publish a value written by one unit before the rest read it.
-        let sync = ControlBarrierOp::new(
-            ctx,
-            Scope::Workgroup,
-            Scope::Workgroup,
-            MemorySemantics::ACQUIRE_RELEASE | MemorySemantics::WORKGROUP_MEMORY,
-        );
+        let sync = workgroup_barrier(ctx);
         rewriter.append_op(ctx, &sync);
         let ptr = self.ptr(ctx);
         let semantics = semantics_r(ctx, ptr);
@@ -220,6 +217,8 @@ impl ToSpirvDialectOp for plane::AtomicUniformLoadOp {
         let new_op = ops::AtomicLoadOp::new(ctx, out_ty, ptr, Scope::Subgroup, semantics);
         decorate_uniform(ctx, new_op.get_operation(), uniformity);
         rewriter.append_op(ctx, &new_op);
+        let sync = workgroup_barrier(ctx);
+        rewriter.append_op(ctx, &sync);
         rewriter.replace_operation(ctx, op, new_op.get_operation());
         Ok(())
     }

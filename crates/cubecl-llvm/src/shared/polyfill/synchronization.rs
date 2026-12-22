@@ -131,23 +131,31 @@ impl LowerOp for FenceOp {
 #[op_interface_impl]
 impl LowerOp for UniformLoadOp {
     fn lower(&self, scope: &Scope) -> Vec<Value> {
-        scope.register(&SyncOp::new(
-            scope.ctx_mut(),
-            SyncScopeAttr::new(SyncScope::Cube),
-        ));
-        let ptr = self.ptr(scope.ctx());
-        vec![scope.register_with_result(&LoadOp::new(scope.ctx_mut(), ptr))]
+        load_between_barriers(scope, |scope| {
+            let ptr = self.ptr(scope.ctx());
+            scope.register_with_result(&LoadOp::new(scope.ctx_mut(), ptr))
+        })
     }
 }
 
 #[op_interface_impl]
 impl LowerOp for AtomicUniformLoadOp {
     fn lower(&self, scope: &Scope) -> Vec<Value> {
-        scope.register(&SyncOp::new(
-            scope.ctx_mut(),
-            SyncScopeAttr::new(SyncScope::Cube),
-        ));
-        let ptr = self.ptr(scope.ctx());
-        vec![scope.register_with_result(&AtomicLoadOp::new(scope.ctx_mut(), ptr))]
+        load_between_barriers(scope, |scope| {
+            let ptr = self.ptr(scope.ctx());
+            scope.register_with_result(&AtomicLoadOp::new(scope.ctx_mut(), ptr))
+        })
     }
+}
+
+/// The second barrier keeps a unit from writing the location before every unit has read it.
+fn load_between_barriers(scope: &Scope, load: impl FnOnce(&Scope) -> Value) -> Vec<Value> {
+    let barrier = || {
+        let scope_attr = SyncScopeAttr::new(SyncScope::Cube);
+        scope.register(&SyncOp::new(scope.ctx_mut(), scope_attr));
+    };
+    barrier();
+    let value = load(scope);
+    barrier();
+    vec![value]
 }
