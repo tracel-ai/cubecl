@@ -384,7 +384,34 @@ impl Tile {
         #[comptime] semiring: Semiring,
         #[comptime] scratch: Scratch,
     ) -> Tile {
-        accumulator::rescaled_accumulator::<EA>(self, lhs, rhs, semiring, scratch)
+        self.rescaled_accumulator_with_decoded::<EA>(lhs, rhs, semiring, scratch, comptime!(None))
+    }
+
+    /// Open a [`rescaled_accumulator`](Self::rescaled_accumulator) before staging, declaring the
+    /// element the fill decodes operands into, which a sum contracting fragments already held
+    /// needs: they name no element of their own.
+    ///
+    /// # Assumptions
+    ///
+    /// - As [`accumulator_with_decoded`](Self::accumulator_with_decoded)'s.
+    ///
+    /// # Guarantees
+    ///
+    /// - As [`accumulator_with_decoded`](Self::accumulator_with_decoded)'s, against
+    ///   [`rescaled_accumulator`](Self::rescaled_accumulator).
+    ///
+    /// # Panics
+    ///
+    /// - As [`accumulator`](Self::accumulator)'s.
+    pub fn rescaled_accumulator_with_decoded<EA: Numeric>(
+        &self,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] semiring: Semiring,
+        #[comptime] scratch: Scratch,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Tile {
+        accumulator::rescaled_accumulator::<EA>(self, lhs, rhs, semiring, scratch, decoded)
     }
 
     /// What this output sums `lhs · rhs` into under `semiring`, at the element `EA`, opened at
