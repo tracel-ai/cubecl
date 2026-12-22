@@ -1,4 +1,4 @@
-//! What a device advertises, narrowed to what the LLVM backend lowers for it.
+//! What the LLVM backend declares it lowers for a device, out of what the device has.
 //!
 //! A GPU device report states each generation's hardware features, whichever backend compiles for
 //! them. The LLVM backend runs ordinary kernels: arithmetic, memory, shared memory, the plane
@@ -25,7 +25,7 @@ use crate::{
 const HALF: ElemType = ElemType::Float(FloatKind::F16);
 const BF16: ElemType = ElemType::Float(FloatKind::BF16);
 
-/// The GPU target a device's features are narrowed for, with what its lowering depends on.
+/// The GPU target the LLVM backend declares its support for, with what its lowering depends on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuTarget {
     /// `arch` is the part's architecture.
@@ -40,7 +40,7 @@ impl GpuTarget {
     /// Narrows `props` to what the LLVM backend lowers for this target: the matrix forms it has
     /// register shapes for, and nothing that neither target lowers. It also adds what only this
     /// backend lowers, which the report behind `props` never states: Hopper's plane group MMA.
-    pub fn restrict_features(self, props: &mut DeviceProperties) {
+    pub fn declare_support(self, props: &mut DeviceProperties) {
         props.features.matmul.wgmma.clear();
         // The quantized MMA lowers through AMDGPU's plain one alone, so only that target offers it.
         props.features.matmul.quantized_mma.clear();
@@ -288,7 +288,7 @@ fn restrict_common(props: &mut DeviceProperties) {
 #[cfg(all(test, feature = "amd"))]
 mod tests {
     use super::*;
-    use crate::devices::llvm::filter::offline::device_properties;
+    use crate::devices::llvm::support::offline::device_properties;
     use crate::{
         IntKind, Type,
         amd::GfxArch,
@@ -303,7 +303,7 @@ mod tests {
         GpuTarget::AmdGpu {
             matrix: GfxArch::parse("gfx1201").matrix_core(),
         }
-        .restrict_features(&mut props);
+        .declare_support(&mut props);
         assert!(!props.features.copy_async);
     }
 
@@ -413,7 +413,7 @@ mod tests {
         let mut props = device_properties();
         props.register_type_usage(bf16, TypeUsage::all());
         props.register_atomic_type_usage(Type::atomic(bf16), AtomicUsage::all());
-        GpuTarget::AmdGpu { matrix: None }.restrict_features(&mut props);
+        GpuTarget::AmdGpu { matrix: None }.declare_support(&mut props);
         assert!(props.features.types.elem.contains_key(&bf16));
         assert!(
             props
@@ -429,14 +429,14 @@ mod tests {
     #[test]
     fn amdgpu_offers_narrow_bindings() {
         let mut props = device_properties();
-        GpuTarget::AmdGpu { matrix: None }.restrict_features(&mut props);
+        GpuTarget::AmdGpu { matrix: None }.declare_support(&mut props);
         assert!(props.features.narrow_bindings);
     }
 
     fn restricted_for(arch: &str) -> DeviceProperties {
         let mut props = advertising_every_matrix_form();
         let matrix = GfxArch::parse(arch).matrix_core();
-        GpuTarget::AmdGpu { matrix }.restrict_features(&mut props);
+        GpuTarget::AmdGpu { matrix }.declare_support(&mut props);
         props
     }
 
@@ -475,7 +475,7 @@ mod tests {
 #[cfg(all(test, feature = "nvidia"))]
 mod nvptx_tests {
     use super::*;
-    use crate::devices::llvm::filter::offline::device_properties;
+    use crate::devices::llvm::support::offline::device_properties;
     use crate::features::MmaConfig;
 
     /// NVPTX keeps element-indexed addresses, so a property claiming otherwise is taken away.
@@ -486,7 +486,7 @@ mod nvptx_tests {
         GpuTarget::Nvptx {
             arch: SmArch::new(80, true),
         }
-        .restrict_features(&mut props);
+        .declare_support(&mut props);
         assert!(!props.features.narrow_bindings);
     }
 
@@ -514,7 +514,7 @@ mod nvptx_tests {
         GpuTarget::Nvptx {
             arch: SmArch::new(80, true),
         }
-        .restrict_features(&mut props);
+        .declare_support(&mut props);
         assert_eq!(props.features.matmul.cmma.len(), 1);
         assert!(props.features.matmul.cmma.contains(&config(16, 16, 8)));
         assert_eq!(props.features.matmul.mma.len(), 2);
@@ -548,7 +548,7 @@ mod nvptx_tests {
         GpuTarget::Nvptx {
             arch: SmArch::new(80, true),
         }
-        .restrict_features(&mut props);
+        .declare_support(&mut props);
         assert_eq!(props.features.matmul.cmma.len(), 2);
         assert!(props.features.matmul.cmma.iter().all(|c| c.cd_type == f32));
         assert_eq!(props.features.matmul.mma.len(), 1);
@@ -559,7 +559,7 @@ mod nvptx_tests {
 #[cfg(all(test, feature = "nvidia"))]
 mod nvptx_tma_tests {
     use super::*;
-    use crate::devices::llvm::filter::offline::device_properties;
+    use crate::devices::llvm::support::offline::device_properties;
     use crate::features::Tma;
 
     fn restricted(tma: &[Tma]) -> DeviceProperties {
@@ -574,7 +574,7 @@ mod nvptx_tma_tests {
         GpuTarget::Nvptx {
             arch: SmArch::new(90, true),
         }
-        .restrict_features(&mut props);
+        .declare_support(&mut props);
         props
     }
 
@@ -602,7 +602,7 @@ mod nvptx_tma_tests {
             GpuTarget::Nvptx {
                 arch: SmArch::new(90, true),
             }
-            .restrict_features(&mut props);
+            .declare_support(&mut props);
             assert_eq!(props.features.copy_async, advertised);
         }
     }
@@ -617,7 +617,7 @@ mod nvptx_tma_tests {
         GpuTarget::Nvptx {
             arch: SmArch::new(80, true),
         }
-        .restrict_features(&mut props);
+        .declare_support(&mut props);
         assert!(!props.features.copy_async);
     }
 
@@ -627,7 +627,7 @@ mod nvptx_tma_tests {
         for (sm, expected) in [(80, false), (90, true), (100, false)] {
             let mut props = device_properties();
             let arch = SmArch::new(sm, true);
-            GpuTarget::Nvptx { arch }.restrict_features(&mut props);
+            GpuTarget::Nvptx { arch }.declare_support(&mut props);
             assert_eq!(!props.features.matmul.wgmma.is_empty(), expected, "sm_{sm}");
         }
     }
@@ -654,7 +654,7 @@ mod nvptx_tma_tests {
         GpuTarget::Nvptx {
             arch: SmArch::new(120, true),
         }
-        .restrict_features(&mut props);
+        .declare_support(&mut props);
         for kind in [FloatKind::E2M3, FloatKind::E3M2] {
             assert!(
                 !props
@@ -679,7 +679,7 @@ mod nvptx_tma_tests {
         props.features.matmul.scaled_mma.extend(
             arch.supported_scaled_mma_combinations(CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1),
         );
-        GpuTarget::Nvptx { arch }.restrict_features(&mut props);
+        GpuTarget::Nvptx { arch }.declare_support(&mut props);
         let kept = &props.features.matmul.scaled_mma;
         let has = |a, b, scales, factor, k| {
             kept.iter().any(|c| {

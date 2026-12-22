@@ -110,7 +110,7 @@ impl CudaDeviceReport {
         register_matrix_instructions(arch, toolkit, &mut props);
 
         if codegen == Codegen::Llvm {
-            GpuTarget::Nvptx { arch }.restrict_features(&mut props)
+            GpuTarget::Nvptx { arch }.declare_support(&mut props)
         }
         props
     }

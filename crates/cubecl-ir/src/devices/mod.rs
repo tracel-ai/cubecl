@@ -1,5 +1,9 @@
 //! What a card offers the kernels compiled for it, computed from what its driver reports, with no
 //! driver call.
+//!
+//! What is offered is a promise each backend makes before it compiles anything: a consumer picks
+//! its kernels off it. It is declared here and kept by the backend, so a feature is added here
+//! together with the code that lowers it.
 
 mod codegen;
 

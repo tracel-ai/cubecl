@@ -1,7 +1,6 @@
-//! What the LLVM backend lowers: the filter narrowing a device's properties to it, and the
-//! instruction forms its lowering and that filter both read.
+//! What the LLVM backend declares it lowers, and the instruction forms that declaration and the
+//! lowering both read.
 
-mod filter;
 #[cfg(feature = "amd")]
 pub mod instruction;
 #[cfg(feature = "amd")]
@@ -10,15 +9,16 @@ mod matrix;
 mod mfma;
 #[cfg(feature = "amd")]
 mod quantized;
+mod support;
 #[cfg(feature = "amd")]
 mod wmma;
 
-pub(super) use filter::GpuTarget;
 #[cfg(feature = "amd")]
 pub use matrix::*;
 #[cfg(feature = "amd")]
 pub use mfma::*;
 #[cfg(feature = "amd")]
 pub use quantized::*;
+pub(super) use support::GpuTarget;
 #[cfg(feature = "amd")]
 pub use wmma::*;

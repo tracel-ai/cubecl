@@ -242,7 +242,7 @@ fn register_llvm(arch: &GfxArch, props: &mut DeviceProperties) {
     props.register_emulated_conversion(fp4);
 
     let matrix = arch.matrix_core();
-    GpuTarget::AmdGpu { matrix }.restrict_features(props);
+    GpuTarget::AmdGpu { matrix }.declare_support(props);
 }
 
 #[cfg(test)]
