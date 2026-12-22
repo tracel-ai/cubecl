@@ -62,7 +62,6 @@ llvm-sys = { workspace = true }
 
 [build-dependencies]
 cc = { workspace = true }
-tracel-llvm-bundler = { workspace = true }
 
 [dev-dependencies]
 cubecl-core = { workspace = true, default-features = true, features = [

@@ -163,7 +163,9 @@ Instead, it rewrites the function into a new Rust function that is semantically 
 ```
 
 CubeCL's IR and compiler passes are written in Rust with [pliron](https://github.com/pliron-org/pliron).
-For the LLVM targets, the build fetches a prebuilt LLVM, so you don't need to install it yourself.
+For the LLVM targets, install LLVM 23.1 so `llvm-config` is on `PATH` or set `LLVM_SYS_231_PREFIX` to
+its prefix; the [tracel-llvm releases](https://github.com/tracel-ai/tracel-llvm/releases) provide
+ready-made bundles, and distro packages work too.
 
 A few useful properties fall out of this design.
 Comptime is essentially Rust running at expansion time, so `comptime!` blocks are ordinary Rust whose results are baked into the IR as constants.

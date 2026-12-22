@@ -7,15 +7,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("cargo::rerun-if-env-changed=LLVM_SYS_231_PREFIX");
 
-    // The install llvm-sys resolves and links. cubecl-llvm emits no link
-    // directives of its own: rustc bundles `static` native libraries into the
-    // rlib of the crate whose build script emitted them, which put the LLVM
-    // archives before the crates (pliron-llvm, llvm-sys) that reference their
-    // symbols, and the linker never scans an archive twice. llvm-sys sits
-    // deepest in the graph, so its rlib is scanned last and everything
-    // resolves there.
-    let prefix = llvm_prefix()?;
-
     // C++ shims for the LLVM APIs that the C API does not bind, and the features that need them.
     let shims: Vec<&str> = [
         (
@@ -43,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .collect();
 
     if !shims.is_empty() {
+        let llvm = Llvm::resolve()?;
         let mut shim = cc::Build::new();
         shim.cpp(true);
         for file in &shims {
@@ -50,9 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             shim.file(file);
         }
 
-        shim.flags(tracel_llvm_bundler::config::get_cxxflags_args(Some(
-            &prefix,
-        ))?);
+        shim.flags(llvm.cxxflags()?);
 
         // The LLVM headers have multiple warning under `cc`'s default `-Wall -Wextra`
         shim.warnings(false);
@@ -64,8 +54,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         // lld ships in the LLVM install's lib directory; llvm-sys only links
         // the libraries its own llvm-config reports for LLVM itself.
-        let libdir = tracel_llvm_bundler::config::get_libdir(Some(&prefix))?;
-        println!("cargo:rustc-link-search=native={libdir}");
+        let libdir = std::env::var_os("DEP_LLVM_23_LIBDIR").ok_or_else(no_llvm)?;
+        println!(
+            "cargo:rustc-link-search=native={}",
+            std::path::Path::new(&libdir).display()
+        );
         println!("cargo:rustc-link-lib=static=lldELF");
         println!("cargo:rustc-link-lib=static=lldCommon");
     }
@@ -81,35 +74,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The LLVM install prefix llvm-sys will resolve, in its own order:
-/// `LLVM_SYS_231_PREFIX` (the variable llvm-sys 231 reads), else the
-/// `llvm-config` on `PATH`, else the bundled toolchain. In the last case
-/// llvm-sys cannot find an LLVM on its own, so warn with the exact fix; the
-/// C++ shims are compiled against the bundled headers meanwhile.
-fn llvm_prefix() -> Result<std::ffi::OsString, Box<dyn std::error::Error>> {
-    if let Some(prefix) = std::env::var_os("LLVM_SYS_231_PREFIX") {
-        return Ok(prefix);
+/// The LLVM install llvm-sys resolved and linked, as exported by its build
+/// script to direct dependents through `links = "llvm-23"` metadata.
+///
+/// cubecl-llvm emits no link directives of its own: rustc bundles `static`
+/// native libraries into the rlib of the crate whose build script emitted
+/// them, which put the LLVM archives before the crates (pliron-llvm, llvm-sys)
+/// that reference their symbols, and the linker never scans an archive twice.
+/// llvm-sys sits deepest in the graph, so its rlib is scanned last and
+/// everything resolves there. Compiling the shims against the install llvm-sys
+/// exports keeps headers and linked libraries consistent by construction.
+struct Llvm {
+    /// The `llvm-config` binary llvm-sys resolved.
+    config: std::ffi::OsString,
+}
+
+impl Llvm {
+    fn resolve() -> Result<Self, Box<dyn std::error::Error>> {
+        // Emitted on llvm-sys's linking path only: when it resolved no LLVM,
+        // its own compile_error fires and this message carries the exact fix.
+        let config = std::env::var_os("DEP_LLVM_23_CONFIG_PATH").ok_or_else(no_llvm)?;
+        Ok(Self { config })
     }
-    let llvm_config = if cfg!(target_os = "windows") {
-        "llvm-config.exe"
-    } else {
-        "llvm-config"
-    };
-    if let Some(prefix) = std::process::Command::new(llvm_config)
-        .arg("--prefix")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-    {
-        return Ok(std::ffi::OsString::from(prefix.trim()));
+
+    /// The C++ flags of the install, as individual compiler arguments.
+    fn cxxflags(&self) -> Result<Vec<std::ffi::OsString>, Box<dyn std::error::Error>> {
+        let includedir = self.query("--includedir")?;
+        let flags = self.query("--cxxflags")?;
+        Ok(split_flags(&flags, &includedir))
     }
-    let bundled = tracel_llvm_bundler::config::llvm_path()?.into_os_string();
-    println!(
-        "cargo:warning=llvm-sys links LLVM itself and found none: set LLVM_SYS_231_PREFIX={} or put its bin/ on PATH",
-        std::path::Path::new(&bundled).display()
+
+    fn query(&self, arg: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let output = std::process::Command::new(&self.config).arg(arg).output()?;
+        if !output.status.success() {
+            return Err(std::io::Error::other(format!(
+                "`{} {arg}` exited with {}: {}",
+                std::path::Path::new(&self.config).display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            ))
+            .into());
+        }
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    }
+}
+
+/// The error carried when llvm-sys resolved no LLVM install.
+fn no_llvm() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "llvm-sys resolved no LLVM install: set LLVM_SYS_231_PREFIX to an LLVM 23.1 \
+         prefix, or put its bin/ on PATH",
+    )
+}
+
+/// Splits a raw `llvm-config --cxxflags` output into individual compiler
+/// arguments, keeping `-I<includedir>` a single argument even when the path
+/// contains spaces.
+fn split_flags(flags: &str, includedir: &str) -> Vec<std::ffi::OsString> {
+    let include_flag = format!("-I{includedir}");
+    let mut args = vec![std::ffi::OsString::from(&include_flag)];
+    args.extend(
+        flags
+            .replace(&include_flag, " ")
+            .split_whitespace()
+            .map(std::ffi::OsString::from),
     );
-    Ok(bundled)
+    args
 }
 
 include!("build/frame_pointers.rs");
