@@ -4,7 +4,7 @@ use crate::{compiler::HipBackend, device::AMD_MAX_BINDINGS};
 use cubecl_common::profile::TimingMethod;
 use cubecl_core::ir::{
     DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
-    MemoryDeviceProperties, PhysicalDevice, VectorSize,
+    MemoryDeviceProperties, PhysicalDevice, TargetProperties, VectorSize,
     amd::GfxArch,
     features::{Features, Plane, TypeUsage, Types},
 };
@@ -116,6 +116,12 @@ impl HipDeviceReport {
             HipBackend::Llvm => register_llvm(&arch, &mut props),
         }
         Ok(props)
+    }
+
+    /// The target properties of the kernels `backend` compiles for this device, where
+    /// `HipRuntime::target_properties` answers for the first device started.
+    pub fn target_properties(&self, backend: HipBackend) -> TargetProperties {
+        backend.target_properties(self.arch().matrix_core())
     }
 }
 
@@ -252,6 +258,16 @@ mod tests {
     #[test]
     fn rdna2_offers_no_matrix_instruction() {
         assert_eq!(matrix_instruction_count(card("gfx1030", 32)), 0);
+    }
+
+    #[test]
+    fn target_properties_follow_the_described_architecture() {
+        let lane_count = |card: HipDeviceReport| {
+            let target = card.target_properties(HipBackend::Llvm);
+            target.mma.const_plane_lane_count
+        };
+        assert_eq!(lane_count(card("gfx1201", 32)), 32);
+        assert_eq!(lane_count(card("gfx942", 64)), 64);
     }
 
     #[test]

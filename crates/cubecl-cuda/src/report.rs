@@ -459,6 +459,27 @@ mod tests {
         }
 
         #[test]
+        fn fast_tanh_needs_turing_and_toolkit_12_8() {
+            let has_fast_tanh = |capability, toolkit| {
+                let options = card(capability).cpp_options(toolkit);
+                options.supports_features.fast_tanh
+            };
+            assert!(has_fast_tanh(75, TOOLKIT_12_8));
+            assert!(!has_fast_tanh(70, TOOLKIT_12_8));
+            assert!(!has_fast_tanh(75, CudaToolkitVersion(12070)));
+        }
+
+        #[test]
+        fn cluster_code_starts_at_hopper() {
+            let has_clusters = |capability| {
+                let options = card(capability).cpp_options(TOOLKIT);
+                options.supports_features.clusters
+            };
+            assert!(!has_clusters(89));
+            assert!(has_clusters(90));
+        }
+
+        #[test]
         fn only_sm_120_loads_byte_matrices() {
             let loads_bytes = |capability| {
                 let forms = cpp_features(capability).matmul.ldmatrix_forms;

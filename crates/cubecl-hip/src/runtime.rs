@@ -84,7 +84,7 @@ impl DeviceService for HipComputeServer {
         // `Runtime::target_properties` is static, so it answers for whichever device came up
         // first, for a caller holding no device.
         let arch = report.arch();
-        let target_props = backend.target_properties(arch.matrix_core());
+        let target_props = report.target_properties(backend);
         let _ = AMD_MATRIX_CORE.set(arch.matrix_core());
 
         let comp_opts = HipCompilationOptions {
