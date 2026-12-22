@@ -110,7 +110,8 @@ pub enum DecodeSite {
     /// multiplied in `f32` and rounded once.
     Registers,
     /// An instruction's fragment: a float code read lifted to its value, or placed where the
-    /// split is narrow, multiplied in the fragment's element.
+    /// split is narrow, multiplied in the fragment's element, or in `f32` where the device
+    /// emulates `bf16` and the product is exact ([`Decoder::decode_exact_products`]).
     ///
     /// # Assumptions
     ///
@@ -481,8 +482,9 @@ impl Decoder {
     ) -> Vector<O, NF> {
         let truncates = truncates_exact_casts::<O>();
         if comptime!(truncates) {
-            let values = self.decode::<f32, I, WP, NF>(line, offset);
-            cast_exact::<f32, O, NF>(values * Vector::new(self.scale::<f32>(scale)))
+            cast_exact::<f32, O, NF>(
+                self.decode::<f32, I, WP, NF>(line, offset) * Vector::new(self.scale::<f32>(scale)),
+            )
         } else {
             self.scaled::<O, O, NF>(self.decode::<O, I, WP, NF>(line, offset), scale)
         }
@@ -924,64 +926,111 @@ mod tests {
         assert_eq!(decoded, [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, -6.0]);
     }
 
-    /// The eight `e2m1` codes of `word` under `scale` as a fragment takes them, `bf16` two to a
-    /// word.
+    /// `values`, each lane read on its own as a fragment's register is filled.
+    #[cube]
+    fn widened_a_lane(values: Vector<bf16, Const<8>>) -> Vector<f32, Const<8>> {
+        let mut widened = Vector::<f32, Const<8>>::empty();
+        #[unroll]
+        for lane in 0..8usize {
+            widened.insert(lane, f32::cast_from(values.extract(lane)));
+        }
+        widened
+    }
+
+    /// The eight `e2m1` codes of `word` under `scale`, landing in a `bf16` fragment.
     #[cube(harness)]
-    fn e2m1_word_in_bf16_fragment(word: u32, scale: f32) -> (u32, u32, u32, u32) {
+    fn e2m1_word_in_bf16_fragment(word: u32, scale: f32) -> Vector<f32, Const<8>> {
         let packing = comptime!(Packing::Packed {
             field: Field::Quant(QuantValue::E2M1),
         });
         let decoder = Decoder::new(packing, comptime!(DecodeSite::Fragment));
-        let values = decoder.decode_exact_products::<bf16, u32, Const<1>, Const<8>>(
-            Vector::new(word),
-            0usize,
-            scale,
-        );
-        let pairs = Vector::<u32, Const<4>>::reinterpret(values);
-        (
-            pairs.extract(0usize),
-            pairs.extract(1usize),
-            pairs.extract(2usize),
-            pairs.extract(3usize),
+        widened_a_lane(
+            decoder.decode_exact_products::<bf16, u32, Const<1>, Const<8>>(
+                Vector::new(word),
+                0usize,
+                scale,
+            ),
         )
     }
 
-    /// Every `e2m1` code under each of `scales` lands in a `bf16` fragment as the product `f32`
-    /// rounds to.
-    fn assert_bf16_fragment_products(scales: impl IntoIterator<Item = f32>) {
+    /// `values`, which `bf16` holds exactly, cast to it.
+    #[cube(harness)]
+    fn f16_line_in_bf16(values: Vector<f16, Const<8>>) -> Vector<f32, Const<8>> {
+        widened_a_lane(cast_exact::<f16, bf16, Const<8>>(values))
+    }
+
+    fn computes_bf16() -> bool {
         let client = cubecl_runtime::test_client();
         let usage = (client.properties().features).type_usage(ElemType::Float(FloatKind::BF16));
-        if !usage.contains(TypeUsage::Conversion) || !usage.contains(TypeUsage::Arithmetic) {
+        let computes =
+            usage.contains(TypeUsage::Conversion) && usage.contains(TypeUsage::Arithmetic);
+        if !computes {
             eprintln!("skipped: the device computes no bf16");
+        }
+        computes
+    }
+
+    /// The products of the eight codes from `first` on and `scale`, in the order of their codes.
+    fn code_products(first: u8, scale: f32) -> Vec<f32> {
+        (first..first + 8)
+            .map(|code| e2m1::from_bits(code).to_f32() * scale)
+            .collect()
+    }
+
+    /// Whether `got` holds the values of `want` bit for bit, any NaN standing for another.
+    fn same_values(got: &[f32], want: &[f32]) -> bool {
+        got.len() == want.len()
+            && (got.iter().zip(want))
+                .all(|(g, w)| g.to_bits() == w.to_bits() || (g.is_nan() && w.is_nan()))
+    }
+
+    /// Every `e2m1` code under each of `scales` lands in a `bf16` fragment as its exact product.
+    fn assert_bf16_fragment_products(scales: impl IntoIterator<Item = f32>) {
+        if !computes_bf16() {
             return;
         }
         for scale in scales {
             for (word, first) in [(0x7654_3210u32, 0u8), (0xFEDC_BA98, 8)] {
-                let (a, b, c, d) = e2m1_word_in_bf16_fragment::harness::<TestRuntime>(word, scale);
-                let got = [a, b, c, d].map(|pair| [pair as u16, (pair >> 16) as u16]);
-                let want: Vec<u16> = (first..first + 8)
-                    .map(|code| bf16::from_f32(e2m1::from_bits(code).to_f32() * scale).to_bits())
-                    .collect();
-                assert_eq!(
-                    got.as_flattened(),
-                    want,
-                    "scale {scale:e}, word {word:#010x}"
+                let got = e2m1_word_in_bf16_fragment::harness::<TestRuntime>(word, scale);
+                let want = code_products(first, scale);
+                assert!(
+                    same_values(&got, &want),
+                    "scale {scale:e}, word {word:#010x}: got {got:?}, want {want:?}"
                 );
             }
         }
     }
 
+    /// Both ends of the range, whose products are subnormal or overflow, and values between.
     #[test]
     fn a_bf16_fragment_holds_e2m1_codes_under_power_of_two_scales() {
-        assert_bf16_fragment_products((2..=252).step_by(25).map(|exp| f32::from_bits(exp << 23)));
+        let exponents = [1u32, 2, 3, 64, 126, 127, 128, 200, 252, 253, 254];
+        assert_bf16_fragment_products(exponents.map(|exponent| f32::from_bits(exponent << 23)));
+    }
+
+    /// What the `ue8m0` byte `255` decodes to.
+    #[test]
+    fn a_bf16_fragment_keeps_a_nan_scale() {
+        assert_bf16_fragment_products([f32::NAN]);
     }
 
     #[test]
     fn a_bf16_fragment_holds_e2m1_codes_under_e4m3_scales() {
-        assert_bf16_fragment_products(
-            (1..0x7f)
-                .step_by(9)
-                .map(|bits| e4m3::from_bits(bits).to_f32()),
-        );
+        let scales = (1..0x7f).step_by(9);
+        assert_bf16_fragment_products(scales.map(|bits| e4m3::from_bits(bits).to_f32()));
+    }
+
+    /// The products of `e2m1` codes and `e4m3` scales, already multiplied in `f16`.
+    #[test]
+    fn an_f16_line_bf16_holds_is_cast_to_its_values() {
+        if !computes_bf16() {
+            return;
+        }
+        for (first, scale) in [(0u8, 448.0f32), (8, 0.8125), (8, 2f32.powi(-9))] {
+            let want = code_products(first, scale);
+            let line: Vec<f16> = want.iter().map(|&value| f16::from_f32(value)).collect();
+            let got = f16_line_in_bf16::harness::<TestRuntime>(&line);
+            assert!(same_values(&got, &want), "got {got:?}, want {want:?}");
+        }
     }
 }

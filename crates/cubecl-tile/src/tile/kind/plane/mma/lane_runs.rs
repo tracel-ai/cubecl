@@ -743,7 +743,7 @@ fn load_plain_run<T: Numeric, N: Size>(
 }
 
 /// [`load_lane_runs()`] of `e2m1` codes under one level of block scales: the run read as the stored
-/// words it is, each word decoded to eight values and multiplied by its block's scale in `T`,
+/// words it is, each word decoded to eight values and multiplied by its block's scale,
 /// exact under [`lane_runs_decline()`]'s conditions.
 #[cube]
 fn load_e2m1_run<T: Numeric, N: Size>(
