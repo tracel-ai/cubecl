@@ -736,8 +736,11 @@ fn try_create_compute_server<C: WgpuCompiler>(
     let plane_size = backend::vulkan::plane_size::PlaneSizer::plane_size(&setup.device);
     #[cfg(not(feature = "spirv"))]
     let plane_size: Option<u32> = None;
-    adapter_info.subgroup_min_size = plane_size.unwrap_or(adapter_info.subgroup_min_size);
-    adapter_info.subgroup_max_size = plane_size.unwrap_or(adapter_info.subgroup_max_size);
+    #[cfg(feature = "spirv")]
+    {
+        adapter_info.subgroup_min_size = plane_size.unwrap_or(adapter_info.subgroup_min_size);
+        adapter_info.subgroup_max_size = plane_size.unwrap_or(adapter_info.subgroup_max_size);
+    }
 
     // WebGPU states no capacity. `register_features` fills it in where the
     // backend's own API states one and this build enabled that backend:
