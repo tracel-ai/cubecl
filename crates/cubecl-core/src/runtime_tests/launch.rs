@@ -5,6 +5,8 @@ use alloc::string::{String, ToString};
 
 use crate::{self as cubecl, as_bytes};
 use cubecl::prelude::*;
+use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig, compilation::KernelNames};
+use cubecl_runtime::id::entrypoint_base;
 use cubecl_runtime::server::{
     ArgumentOverflow, Handle, LaunchError, ResourceLimitError, ServerError,
 };
@@ -168,19 +170,21 @@ pub fn test_kernel_comptime_name_disambiguation<R: Runtime>(client: Client) {
     let def2 = k2.define();
 
     assert_ne!(
-        def1.settings.kernel_name, def2.settings.kernel_name,
-        "Kernels with distinct comptime arguments must have distinct kernel names"
+        def1.settings.dump_name(),
+        def2.settings.dump_name(),
+        "Kernels with distinct comptime arguments must have distinct dump names"
     );
-    assert!(
-        def1.settings
-            .kernel_name
-            .starts_with("kernel_with_comptime_")
-    );
-    assert!(
-        def2.settings
-            .kernel_name
-            .starts_with("kernel_with_comptime_")
-    );
+    let base = alloc::format!("{}_kernel_with_comptime_", entrypoint_base(module_path!()));
+    for def in [&def1, &def2] {
+        assert!(def.settings.dump_name().starts_with(&base));
+    }
+    // Only the default mode names entry points by their comptime arguments too.
+    if CubeClRuntimeConfig::get().compilation.kernel_names == KernelNames::Full {
+        assert_ne!(
+            def1.settings.kernel_name, def2.settings.kernel_name,
+            "Kernels with distinct comptime arguments must have distinct kernel names"
+        );
+    }
 }
 
 pub fn test_kernel_with_generics<R: Runtime, F: Float + CubeElement>(client: Client) {

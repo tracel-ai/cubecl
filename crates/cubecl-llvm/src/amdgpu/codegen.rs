@@ -93,7 +93,7 @@ impl AmdGpuEmitter {
         entrypoint: &str,
         arch: &GfxArch,
         entry: AmdGpuEntry,
-        options: EmitOptions,
+        options: EmitOptions<'_>,
     ) -> Result<AmdGpuModule, String> {
         let llvm_ctx = LLVMContext::default();
 
@@ -104,12 +104,12 @@ impl AmdGpuEmitter {
         let module = LlvmModule::from_pliron(llvm_ctx, converted)?;
         check_debug_info(&module, entrypoint, options.debug_info);
         finalize(&module, entrypoint, arch, &entry)?;
-        let dump = KernelDump::new(entrypoint);
-        let ir = module.print_if_needed(options.keep_ir, &dump);
-        let (object, asm) = compile(module, arch, options.opt_level, Assembly::wanted(&dump))?;
+        let dump = options.dump;
+        let ir = module.print_if_needed(options.keep_ir, dump);
+        let (object, asm) = compile(module, arch, options.opt_level, Assembly::wanted(dump))?;
 
-        dump_optional(&dump, "amdgpu.ll", ir.as_deref());
-        dump_optional(&dump, "amdgpu.s", asm.as_deref());
+        dump_optional(dump, "amdgpu.ll", ir.as_deref());
+        dump_optional(dump, "amdgpu.s", asm.as_deref());
 
         let code_object = Bytes::from_bytes_vec(LldLinker.link(&object, entrypoint)?);
 

@@ -37,10 +37,12 @@ use std::marker::PhantomData;
 /// Target-independent code generation options for GPU emitters.
 #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
 #[derive(Clone, Copy, Debug)]
-pub struct EmitOptions {
+pub struct EmitOptions<'a> {
     pub debug_info: DebugInfo,
     pub opt_level: OptimizationLevel,
     pub keep_ir: bool,
+    /// The kernel's dump.
+    pub dump: &'a KernelDump,
 }
 
 /// Raw LLVM module and context handles owned directly by [`LlvmModule`].

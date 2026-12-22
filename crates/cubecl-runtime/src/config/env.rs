@@ -55,6 +55,8 @@ impl EnvOverrider {
                 .unwrap_or(config.compilation.refuse_register_spills_in_races);
         config.compilation.opt_level = env_parsed("CUBECL_JIT_OPT_LEVEL", optimization_level)
             .unwrap_or(config.compilation.opt_level);
+        config.compilation.kernel_names =
+            env_variant("CUBECL_KERNEL_NAMES").unwrap_or(config.compilation.kernel_names);
 
         config.throughput.disable_cache = disabled_by(
             env_bool("CUBECL_THROUGHPUT_CACHE"),

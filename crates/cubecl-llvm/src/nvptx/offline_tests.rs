@@ -647,7 +647,8 @@ fn a_complete_wait_waits_for_the_writes() {
 fn a_tensor_map_is_a_grid_constant_parameter() {
     let ptx = ptx_of(crate::shared::offline_kernels::tma_tile_load_kernel(), 90);
     assert!(
-        ptx.contains(".param .align 64 .b8 tma_tile_load"),
+        ptx.lines()
+            .any(|line| line.contains(".param .align 64 .b8 ") && line.contains("tma_tile_load")),
         "the map is passed by value:\n{ptx}"
     );
     assert!(
