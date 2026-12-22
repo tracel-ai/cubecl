@@ -2,6 +2,7 @@ use cubecl_core::ir::{
     AddressSpace,
     attributes::BufferIOAttr,
     dialect::synchronization::{FenceOp, SyncOp, SyncScope},
+    interfaces::{TypeExt, TypedExt},
     prelude::*,
     types::{
         AtomicType, PointerType,
@@ -50,10 +51,30 @@ pub fn detect_msl_device_coherence(ctx: &mut Context, module_op: Ptr<Operation>)
     ctx.set_aux_ty(MetalDeviceCoherence(needs_coherence));
 }
 
-fn needs_device_coherence(ctx: &Context, idx: usize) -> bool {
+pub(crate) fn needs_device_coherence(ctx: &Context, idx: usize) -> bool {
     ctx.try_aux_ty::<MetalDeviceCoherence>()
         .is_some_and(|coherence| coherence.0)
         && find_global_io(ctx, idx) == BufferIOAttr::ReadWrite
+}
+
+/// Whether `value` is a pointer into a global buffer qualified with `coherent(device)`.
+pub(crate) fn is_coherent_device_ptr(ctx: &Context, value: Value) -> bool {
+    matches!(
+        value.get_type(ctx).as_ptr(ctx).address_space,
+        AddressSpace::Global(idx) if needs_device_coherence(ctx, idx)
+    )
+}
+
+/// The MSL type string of `value` reinterpreted as a pointer to its scalar element,
+/// preserving address space and `coherent(device)` qualification.
+pub(crate) fn scalar_ptr_ty(ctx: &Context, value: Value) -> String {
+    let PointerType {
+        inner,
+        address_space,
+    } = value.get_type(ctx).as_ptr(ctx);
+    PointerType::get(ctx, inner.scalar_ty(ctx), address_space)
+        .to_handle()
+        .to_cpp(ctx)
 }
 
 macro_rules! metal_ty {
