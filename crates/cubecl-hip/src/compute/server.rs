@@ -7,7 +7,7 @@
 //! forgot it would be silent.
 
 use super::storage::gpu::{GpuResource, GpuStorage};
-use crate::compute::modules::{HipCompiledKernel, HipModules};
+use crate::compute::modules::{HipCompiledKernel, HipDeviceLoader};
 use crate::compute::{Captures, Window};
 use crate::compute::{Command, context::HipContext, driver::Hip, stream::HipEventStreamSyncer};
 use cubecl_common::device::Device;
@@ -29,7 +29,7 @@ use cubecl_environment::future::DynFut;
 use cubecl_environment::stream::StreamId;
 use cubecl_hip_sys::hipStream_t;
 use cubecl_server::command::{CollectiveServer, Collectives, CommandIssuer, PeerLaunch, Refused};
-use cubecl_server::compiler::{ArtifactId, KernelLoader};
+use cubecl_server::compiler::{ArtifactId, KernelLoader, SharedKernel};
 use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::device::AmdDevice;
 use cubecl_server::{
@@ -202,7 +202,7 @@ impl Server for HipComputeServer {
     }
 
     fn compile_queued(&mut self) {
-        self.ctx.compile_queued(self.streams.logger());
+        self.ctx.compile_queued();
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -804,9 +804,9 @@ impl CommandIssuer for HipComputeServer {
 }
 
 impl DeferredRunner for HipComputeServer {
-    type Target = HipModules;
+    type Target = HipDeviceLoader;
 
-    fn kernels(&mut self) -> &mut KernelLoader<HipModules> {
+    fn kernels(&mut self) -> &mut KernelLoader<HipDeviceLoader> {
         self.ctx.kernels_mut()
     }
 
@@ -818,7 +818,15 @@ impl DeferredRunner for HipComputeServer {
         kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
     ) -> Result<HipCompiledKernel, LaunchError> {
-        self.ctx.load_kernel(kernel, id, self.streams.logger())
+        self.ctx.load_kernel(kernel, id)
+    }
+
+    fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<()>,
+    ) -> Result<HipCompiledKernel, LaunchError> {
+        self.ctx.load_owned_kernel(kernel, id)
     }
 
     unsafe fn dispatch_loaded(

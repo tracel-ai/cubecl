@@ -6,7 +6,7 @@ mod hyperbolic;
 mod logarithm;
 mod trigonometry;
 
-pub use exponential::exp;
+pub use exponential::{exp, exp2, powf};
 pub use hyperbolic::tanh;
 pub use logarithm::ln;
-pub use trigonometry::{cos, sin};
+pub use trigonometry::{atan, atan2, cos, sin};

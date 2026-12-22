@@ -4,6 +4,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::compiler::{CudaBackend, CudaCompilationOptions, CudaCompiler, CudaRepresentation};
+use crate::compute::context::RetainedContext;
 use crate::compute::events::driver_error;
 #[cfg(feature = "cpp")]
 use crate::install::{cccl_include_path, include_path};
@@ -22,25 +23,17 @@ use cubecl_server::driver::DriverError;
 use cubecl_server::kernel::{BufferIOAttr, CompiledKernel, CubeKernel, DebugInformation};
 use cubecl_server::logging::ServerLogger;
 use cubecl_server::validation::{validate_cube_dim, validate_shared_memory, validate_units};
-use cudarc::driver::sys::{self, CUctx_st, CUjit_option, CUjitInputType, CUlinkState};
+use cudarc::driver::sys::{self, CUjit_option, CUjitInputType, CUlinkState};
 #[cfg(feature = "cpp")]
 use std::ffi::CString;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::MaybeUninit;
 #[cfg(feature = "cpp")]
 use std::str::FromStr;
+use std::sync::Arc;
 
 /// How much of the assembler's log a failed assembly reports.
 const ASSEMBLER_LOG_BYTES: usize = 16 * 1024;
-
-#[derive(Debug, Clone, Copy)]
-struct DriverContext(*mut CUctx_st);
-
-// SAFETY: a CUDA context is a driver handle, not memory this process reads: any thread may make
-// it current, and the driver API it is used through is thread-safe.
-unsafe impl Send for DriverContext {}
-// SAFETY: as for `Send`; sharing the handle shares nothing but the right to make it current.
-unsafe impl Sync for DriverContext {}
 
 /// Compiles kernels for one CUDA device, through whichever backend the build
 /// selected: C++ through NVRTC, or LLVM straight to PTX.
@@ -49,8 +42,9 @@ pub struct CudaArtifactCompiler {
     properties: DeviceProperties,
     options: CudaCompilationOptions,
     arch: SmArch,
-    /// The CUDA context to assemble PTX on.
-    context: DriverContext,
+    /// Retained CUDA primary context kept alive for as long as any compilation worker may
+    /// assemble PTX on it, even if the owning compute server drops first.
+    context: Arc<RetainedContext>,
 }
 
 /// The compilation options and target architecture a [`CudaArtifactCompiler`] compiles for.
@@ -65,13 +59,13 @@ impl CudaArtifactCompiler {
         properties: DeviceProperties,
         options: CudaCompilationOptions,
         arch: SmArch,
-        context: *mut CUctx_st,
+        context: Arc<RetainedContext>,
     ) -> Self {
         Self {
             properties,
             options,
             arch,
-            context: DriverContext(context),
+            context,
         }
     }
 
@@ -114,11 +108,11 @@ impl CudaArtifactCompiler {
             values.push(std::ptr::without_provenance_mut(1));
         }
 
-        // SAFETY: the context is the device's, valid for the server's life, and any thread may
-        // make it current. `log`, `options` and `values` outlive the link state, which reads the
-        // options and writes the log and how much of it it filled.
+        // SAFETY: `self.context` retains the device's primary context for as long as this compiler
+        // lives, and any thread may make it current. `log`, `options` and `values` outlive the
+        // link state, which reads the options and writes the log and how much of it it filled.
         let assembled = unsafe {
-            cudarc::driver::result::ctx::set_current(self.context.0)
+            cudarc::driver::result::ctx::set_current(self.context.context())
                 .map_err(|err| driver_error("cuCtxSetCurrent", err))?;
             let mut state = MaybeUninit::uninit();
             sys::cuLinkCreate_v2(
@@ -230,8 +224,9 @@ impl ArtifactCompiler for CudaArtifactCompiler {
     type Variant = ();
     type Lowered = CompiledKernel<CudaCompiler>;
     type Artifact = CudaArtifact;
+    type Stored = CudaArtifact;
 
-    fn lower(
+    fn compile_ir(
         &self,
         kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
@@ -276,7 +271,7 @@ impl ArtifactCompiler for CudaArtifactCompiler {
     /// The C++ source NVRTC compiles, which is slow enough that PTX already
     /// compiled from the same text is worth reusing. The LLVM backend's
     /// output is already PTX, so it has none.
-    fn source(lowered: &Self::Lowered) -> Option<&str> {
+    fn reusable_source(lowered: &Self::Lowered) -> Option<&str> {
         match backend_of(lowered) {
             #[cfg(feature = "cpp")]
             CudaBackend::Cpp => Some(&lowered.source),
@@ -284,7 +279,7 @@ impl ArtifactCompiler for CudaArtifactCompiler {
         }
     }
 
-    fn finalize(
+    fn compile_artifact(
         &self,
         id: &ArtifactId<Self::Variant>,
         mut lowered: Self::Lowered,
@@ -333,6 +328,14 @@ impl ArtifactCompiler for CudaArtifactCompiler {
     /// assembled by the driver, so both report.
     fn spill_report(artifact: &CudaArtifact) -> Option<SpillReport> {
         report_in_assembler_log(&artifact.assembler_log)
+    }
+
+    fn encode_stored(&self, artifact: &CudaArtifact) -> Option<CudaArtifact> {
+        Some(artifact.clone())
+    }
+
+    fn decode_stored(&self, _id: &ArtifactId<()>, stored: CudaArtifact) -> Option<CudaArtifact> {
+        Some(stored)
     }
 }
 

@@ -42,9 +42,14 @@ impl LaunchValues {
     /// Sets the per-axis values and every builtin that combines them, for a cube of
     /// `cube_dim`.
     fn derive(&self, scope: &Scope, builtins: &mut BuiltinValues, cube_dim: Dim3) {
-        let [unit_x, unit_y, unit_z] = self.unit_pos;
-        let [cube_x, cube_y, cube_z] = self.cube_pos;
-        let [count_x, count_y, count_z] = self.cube_count;
+        // The registers are signless, and the math derived from them is `u32`.
+        let as_u32 = |value: Value| {
+            u32::__expand_cast_from(scope, NativeExpand::<u32>::from(value)).value(scope)
+        };
+        let [unit_x, unit_y, unit_z] = self.unit_pos.map(as_u32);
+        let [cube_x, cube_y, cube_z] = self.cube_pos.map(as_u32);
+        let [count_x, count_y, count_z] = self.cube_count.map(as_u32);
+        let unit_pos_plane = as_u32(self.unit_pos_plane);
 
         let axes = [
             (Builtin::UnitPosX, unit_x),
@@ -56,7 +61,7 @@ impl LaunchValues {
             (Builtin::CubeCountX, count_x),
             (Builtin::CubeCountY, count_y),
             (Builtin::CubeCountZ, count_z),
-            (Builtin::UnitPosPlane, self.unit_pos_plane),
+            (Builtin::UnitPosPlane, unit_pos_plane),
         ];
         for (builtin, value) in axes {
             builtins.set(builtin, value);
