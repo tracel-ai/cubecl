@@ -168,6 +168,8 @@ pub struct DecodeFacts {
     pub e4m3_conversion: ConversionSupport,
     /// How the device converts `e5m2` values.
     pub e5m2_conversion: ConversionSupport,
+    /// How the device converts `bf16` values.
+    pub bf16_conversion: ConversionSupport,
 }
 
 impl DecodeFacts {
@@ -193,6 +195,7 @@ impl DecodeFacts {
                 ),
                 e4m3_conversion: ConversionSupport::of_features(&device.features, FloatKind::E4M3),
                 e5m2_conversion: ConversionSupport::of_features(&device.features, FloatKind::E5M2),
+                bf16_conversion: ConversionSupport::of_features(&device.features, FloatKind::BF16),
             })
     }
 
@@ -462,10 +465,73 @@ impl Decoder {
         }
     }
 
+    /// The `NF` values of the stored `line` from `offset` on under `scale`, as `O`, every product
+    /// one `O` holds exactly.
+    ///
+    /// # Assumptions
+    ///
+    /// - `O` holds every product exactly, as it does an `e2m1` code's under an `e4m3` or a
+    ///   power-of-two scale: a product it does not hold is truncated rather than rounded where
+    ///   the device emulates its conversion.
+    pub fn decode_exact_products<O: Numeric, I: Numeric, WP: Size, NF: Size>(
+        &self,
+        line: Vector<I, WP>,
+        #[comptime] offset: usize,
+        scale: f32,
+    ) -> Vector<O, NF> {
+        let truncates = truncates_exact_casts::<O>();
+        if comptime!(truncates) {
+            let values = self.decode::<f32, I, WP, NF>(line, offset);
+            cast_exact::<f32, O, NF>(values * Vector::new(self.scale::<f32>(scale)))
+        } else {
+            self.scaled::<O, O, NF>(self.decode::<O, I, WP, NF>(line, offset), scale)
+        }
+    }
+
     /// The lift multiplier still applied alongside a scale (`1.0` when decoded at value).
     pub fn decode_lift(&self) -> comptime_type!(f32) {
         comptime!(self.split.decode_lift(self.decode))
     }
+}
+
+/// Whether a cast to `O` of a value it holds exactly takes the top half of the value's `f32`:
+/// `O` is `bf16` and the device emulates the conversion, whose rounding such a value never needs.
+#[allow(clippy::extra_unused_type_parameters)] // Read by the expansion.
+#[cube]
+fn truncates_exact_casts<O: Numeric>() -> comptime_type!(bool) {
+    intrinsic!(|scope| {
+        let facts = DecodeFacts::of_scope(scope);
+        O::elem_type(scope) == ElemType::Float(FloatKind::BF16)
+            && facts.bf16_conversion == ConversionSupport::Emulated
+    })
+}
+
+/// `values` as `O`, which holds each of them exactly.
+#[cube]
+pub fn cast_exact<F: Numeric, O: Numeric, V: Size>(values: Vector<F, V>) -> Vector<O, V> {
+    let truncates = truncates_exact_casts::<O>();
+    let lanes = V::value();
+    if comptime!(truncates && lanes.is_multiple_of(2)) {
+        truncated_to_bf16::<O, V>(Vector::<f32, V>::cast_from(values))
+    } else {
+        Vector::<O, V>::cast_from(values)
+    }
+}
+
+/// The top halves of `values`, an even count of them, two to a word: their `bf16` where it holds
+/// each exactly.
+#[cube]
+fn truncated_to_bf16<O: Numeric, V: Size>(values: Vector<f32, V>) -> Vector<O, V> {
+    let lanes = V::value();
+    let size!(P) = comptime!(lanes / 2);
+    let bits = Vector::<u32, V>::reinterpret(values);
+    let mut pairs = Vector::<u32, P>::empty();
+    #[unroll]
+    for p in 0..comptime!(lanes / 2) {
+        let low = bits.extract(2 * p) >> 16u32;
+        pairs.insert(p, low | (bits.extract(2 * p + 1) & 0xffff_0000u32));
+    }
+    Vector::<O, V>::reinterpret(pairs)
 }
 
 /// Whether `values` values from `offset` on are whole words of placed `e2m1` codes, which byte
@@ -532,6 +598,8 @@ fn consecutive_at<F: Numeric, I: Numeric, WP: Size, NF: Size>(
 mod tests {
     use super::*;
     use cubecl::quant::scheme::QuantValue;
+    use cubecl::{e2m1, e4m3};
+    use half::bf16;
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
@@ -551,6 +619,7 @@ mod tests {
             e2m1_conversion: ConversionSupport::Emulated,
             e4m3_conversion: ConversionSupport::Native,
             e5m2_conversion: ConversionSupport::Native,
+            bf16_conversion: ConversionSupport::Native,
         }
     }
 
@@ -853,5 +922,66 @@ mod tests {
             true,
         );
         assert_eq!(decoded, [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, -6.0]);
+    }
+
+    /// The eight `e2m1` codes of `word` under `scale` as a fragment takes them, `bf16` two to a
+    /// word.
+    #[cube(harness)]
+    fn e2m1_word_in_bf16_fragment(word: u32, scale: f32) -> (u32, u32, u32, u32) {
+        let packing = comptime!(Packing::Packed {
+            field: Field::Quant(QuantValue::E2M1),
+        });
+        let decoder = Decoder::new(packing, comptime!(DecodeSite::Fragment));
+        let values = decoder.decode_exact_products::<bf16, u32, Const<1>, Const<8>>(
+            Vector::new(word),
+            0usize,
+            scale,
+        );
+        let pairs = Vector::<u32, Const<4>>::reinterpret(values);
+        (
+            pairs.extract(0usize),
+            pairs.extract(1usize),
+            pairs.extract(2usize),
+            pairs.extract(3usize),
+        )
+    }
+
+    /// Every `e2m1` code under each of `scales` lands in a `bf16` fragment as the product `f32`
+    /// rounds to.
+    fn assert_bf16_fragment_products(scales: impl IntoIterator<Item = f32>) {
+        let client = cubecl_runtime::test_client();
+        let usage = (client.properties().features).type_usage(ElemType::Float(FloatKind::BF16));
+        if !usage.contains(TypeUsage::Conversion) || !usage.contains(TypeUsage::Arithmetic) {
+            eprintln!("skipped: the device computes no bf16");
+            return;
+        }
+        for scale in scales {
+            for (word, first) in [(0x7654_3210u32, 0u8), (0xFEDC_BA98, 8)] {
+                let (a, b, c, d) = e2m1_word_in_bf16_fragment::harness::<TestRuntime>(word, scale);
+                let got = [a, b, c, d].map(|pair| [pair as u16, (pair >> 16) as u16]);
+                let want: Vec<u16> = (first..first + 8)
+                    .map(|code| bf16::from_f32(e2m1::from_bits(code).to_f32() * scale).to_bits())
+                    .collect();
+                assert_eq!(
+                    got.as_flattened(),
+                    want,
+                    "scale {scale:e}, word {word:#010x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_bf16_fragment_holds_e2m1_codes_under_power_of_two_scales() {
+        assert_bf16_fragment_products((2..=252).step_by(25).map(|exp| f32::from_bits(exp << 23)));
+    }
+
+    #[test]
+    fn a_bf16_fragment_holds_e2m1_codes_under_e4m3_scales() {
+        assert_bf16_fragment_products(
+            (1..0x7f)
+                .step_by(9)
+                .map(|bits| e4m3::from_bits(bits).to_f32()),
+        );
     }
 }
