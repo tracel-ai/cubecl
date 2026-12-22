@@ -616,10 +616,11 @@ pub fn plane_tile_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     rhs: &Tile,
     #[comptime] out: &Space,
     #[comptime] fragments: FragmentLoads,
+    #[comptime] load: Option<DeepLoad>,
 ) {
     match this {
         PlaneTile::Cmma(d) => cmma_mma::<E, EL, ER>(d, lhs, rhs, out),
-        PlaneTile::Mma(d) => manual_mma::<E, EL, ER>(d, lhs, rhs, out, fragments),
+        PlaneTile::Mma(d) => manual_mma::<E, EL, ER>(d, lhs, rhs, out, fragments, load),
         PlaneTile::Wgmma(d) => wgmma_mma::<E, EL, ER>(d, lhs, rhs, out),
         PlaneTile::Registers(d) => registers_mma::<E, EL, ER>(d, lhs, rhs, out),
     }
@@ -712,6 +713,7 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     rhs: &Tile,
     #[comptime] out: &Space,
     #[comptime] fragments: FragmentLoads,
+    #[comptime] load: Option<DeepLoad>,
 ) {
     let (m, n) = comptime!((d.m(), d.n()));
     let k = manual_mma_depth(&*d, lhs, out);
@@ -720,7 +722,8 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     assert_block_scaled_in_memory::<EL>(lhs, form, MatrixIdent::A, shape);
     assert_block_scaled_in_memory::<ER>(rhs, form, MatrixIdent::B, shape);
     let steps = lane_run_steps::<EL>(shape);
-    let load = deep_load(lhs, rhs);
+    let default_load = deep_load(lhs, rhs);
+    let load = comptime!(load.unwrap_or(default_load));
     let (lhs_layout, rhs_layout) = comptime!(window_layouts(
         &lhs.placement().space,
         &rhs.placement().space
@@ -732,7 +735,7 @@ fn manual_mma<E: Numeric, EL: Numeric, ER: Numeric>(
     refuse_factor_for_mma_where(lhs, comptime!(refuses && !lhs_run));
     refuse_factor_for_mma_where(rhs, comptime!(refuses && !rhs_run));
     flattened_k(lhs, rhs, out);
-    d.mma::<E, EL, ER>(lhs, rhs, k, fragments)
+    d.mma::<E, EL, ER>(lhs, rhs, k, fragments, load)
 }
 
 /// Asserts that `factor` fits the block-scaled instruction `form`, where there is one and

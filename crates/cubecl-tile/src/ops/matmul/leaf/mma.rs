@@ -34,6 +34,7 @@ pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
     rhs: &Tile,
     #[comptime] k: usize,
     #[comptime] fragments: FragmentLoads,
+    #[comptime] load: DeepLoad,
 ) {
     let spec = comptime!(this.spec());
     let shape = comptime!(MmaShape { k, ..spec.shape });
@@ -41,7 +42,6 @@ pub fn mma<A: Numeric, L: Numeric, R: Numeric>(
         &lhs.placement().space,
         &rhs.placement().space
     ));
-    let load = deep_load(lhs, rhs);
     let keys = lhs.rhs_keys();
     let lhs_spec = comptime!(MmaFragmentSpec {
         shape,
