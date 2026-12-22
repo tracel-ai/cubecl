@@ -269,9 +269,9 @@ fn factor_fragments_in_cells<A: Numeric, B: Numeric>(
     }
 }
 
-/// [`factor_fragments`] for a single accumulator (`Descent::Here`): loads one manual-MMA operand
-/// fragment when both factors lie in memory so `deep_load` preserves `CodeRuns` for packed
-/// operands, and returns the factor unchanged otherwise.
+/// [`factor_fragments`] for one fragment of accumulator, alone or a cell of a grid: loads one
+/// manual-MMA operand fragment when both factors lie in memory so `deep_load` preserves `CodeRuns`
+/// for packed operands, and returns the factor unchanged otherwise.
 #[cube]
 pub fn factor_fragment_here<A: Numeric, B: Numeric>(
     this: &Tile,

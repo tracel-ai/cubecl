@@ -340,8 +340,8 @@ impl Descent {
     /// single-use fragments live simultaneously (e.g., 32 value tiles in `O += P · V` attention or
     /// 16 key tiles in recurrent chunk scan) while keeping `ldmatrix` paired loads intact.
     ///
-    /// A cell that contracts a held factor against a window takes both for loaded a step at a time,
-    /// so a factor streamed beside one held in lane runs loads its own lane runs before it.
+    /// A contraction of fragments against a window loads the window a step at a time, so where the
+    /// grid's factors load in lane runs, the streamed one loads its fragments before it.
     fn cells<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
         acc: &Tile,
         lhs: &Tile,
