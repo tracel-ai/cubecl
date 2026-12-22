@@ -13,7 +13,7 @@ mod quantized;
 #[cfg(feature = "amd")]
 mod wmma;
 
-pub use filter::*;
+pub(super) use filter::GpuTarget;
 #[cfg(feature = "amd")]
 pub use matrix::*;
 #[cfg(feature = "amd")]

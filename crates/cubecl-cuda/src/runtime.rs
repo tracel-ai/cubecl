@@ -89,7 +89,7 @@ impl DeviceService for CudaComputeServer {
 
         let comp_opts = CudaCompilationOptions {
             #[cfg(feature = "cpp")]
-            cpp: cpp_options(&report, toolkit),
+            cpp: cpp_options(report.arch(), report.plane_lane_count, toolkit),
             info_by_value: true,
             arch: Some(arch),
             ptx_version: PtxVersion::for_driver(driver_version),
@@ -240,10 +240,14 @@ impl Runtime for CudaRuntime {
 
 /// The options the C++ backend compiles this device's kernels with.
 #[cfg(feature = "cpp")]
-fn cpp_options(report: &CudaDeviceReport, toolkit: CudaToolkitVersion) -> CompilationOptions {
-    let version = report.compute_capability;
+fn cpp_options(
+    arch: SmArch,
+    plane_lane_count: u32,
+    toolkit: CudaToolkitVersion,
+) -> CompilationOptions {
+    let version = arch.version();
     CompilationOptions {
-        warp_size: report.plane_lane_count as usize,
+        warp_size: plane_lane_count as usize,
         supports_features: CppSupportedFeatures {
             fast_math: true,
             dp4a: version >= 61,
@@ -251,7 +255,7 @@ fn cpp_options(report: &CudaDeviceReport, toolkit: CudaToolkitVersion) -> Compil
             fast_tanh: version >= 75 && toolkit >= CudaToolkitVersion::V12_8,
             clusters: version >= 90,
             elect_sync: version >= 90,
-            byte_pair_conversion: report.arch().converts_fp4(),
+            byte_pair_conversion: arch.converts_fp4(),
             ..Default::default()
         },
         ..Default::default()
@@ -356,28 +360,18 @@ mod tests {
 
     const TOOLKIT: CudaToolkitVersion = CudaToolkitVersion::FIRST_WITH_PTX_ISA_9_1;
 
-    /// An RTX card of `compute_capability`, with limits no test reads.
-    fn card(compute_capability: u32) -> CudaDeviceReport {
-        CudaDeviceReport {
-            name: "NVIDIA RTX".to_string(),
-            compute_capability,
-            memory_bytes: 16 << 30,
-            plane_lane_count: 32,
-            max_shared_memory_bytes: 64 << 10,
-            max_cube_unit_count: 1024,
-            max_cube_dim: (1024, 1024, 64),
-            max_cube_count: (65535, 65535, 65535),
-            multiprocessor_count: None,
-            last_level_cache_bytes: None,
-            host_memory_import: true,
-            physical: None,
-        }
+    const TENSOR_CORES: bool = true;
+    const PLANE_LANE_COUNT: u32 = 32;
+
+    fn options(compute_capability: u32, toolkit: CudaToolkitVersion) -> CompilationOptions {
+        let arch = SmArch::new(compute_capability, TENSOR_CORES);
+        cpp_options(arch, PLANE_LANE_COUNT, toolkit)
     }
 
     #[test]
     fn fast_tanh_needs_turing_and_toolkit_12_8() {
         let has_fast_tanh = |capability, toolkit| {
-            let options = cpp_options(&card(capability), toolkit);
+            let options = options(capability, toolkit);
             options.supports_features.fast_tanh
         };
         assert!(has_fast_tanh(75, CudaToolkitVersion::V12_8));
@@ -388,7 +382,7 @@ mod tests {
     #[test]
     fn cluster_code_starts_at_hopper() {
         let has_clusters = |capability| {
-            let options = cpp_options(&card(capability), TOOLKIT);
+            let options = options(capability, TOOLKIT);
             options.supports_features.clusters
         };
         assert!(!has_clusters(89));

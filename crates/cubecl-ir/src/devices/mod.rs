@@ -9,6 +9,8 @@ pub use codegen::*;
 pub mod cuda;
 #[cfg(feature = "amd")]
 pub mod hip;
+#[cfg(feature = "amd")]
+mod hip_matrix;
 #[cfg(any(feature = "amd", feature = "nvidia"))]
 pub mod llvm;
 #[cfg(feature = "apple")]

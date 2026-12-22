@@ -16,7 +16,7 @@ use crate::shared::matrix::{registers_as_vector, registers_value};
 use crate::shared::plane::bitcast;
 use cubecl_core::ir::{
     devices::llvm::{
-        CodeReading, Sum,
+        CodeReading, CodeSum,
         instruction::{INSTRUCTION_M, INSTRUCTION_N},
     },
     dialect::matrix::MmaQuantizedOp,
@@ -49,24 +49,24 @@ const INTEGER_ZERO: i32 = 0;
 const FLOAT_ZERO: f32 = 0.0;
 
 /// A zero sum, one lane of it.
-fn zero(sum: Sum, ctx: &mut Context, rw: &mut DialectConversionRewriter) -> Value {
+fn zero(sum: CodeSum, ctx: &mut Context, rw: &mut DialectConversionRewriter) -> Value {
     match sum {
-        Sum::Integer => insert_i32_const(ctx, rw, INTEGER_ZERO),
-        Sum::Float => insert_f32_const(ctx, rw, FLOAT_ZERO),
+        CodeSum::Integer => insert_i32_const(ctx, rw, INTEGER_ZERO),
+        CodeSum::Float => insert_f32_const(ctx, rw, FLOAT_ZERO),
     }
 }
 
 /// `value`, summed as `sum` says, as the `f32` vector `f32_ty` the accumulator is.
 fn to_f32(
-    sum: Sum,
+    sum: CodeSum,
     ctx: &mut Context,
     rw: &mut DialectConversionRewriter,
     value: Value,
     f32_ty: TypeHandle,
 ) -> Value {
     match sum {
-        Sum::Integer => sitofp(ctx, rw, value, f32_ty),
-        Sum::Float => value,
+        CodeSum::Integer => sitofp(ctx, rw, value, f32_ty),
+        CodeSum::Float => value,
     }
 }
 
@@ -92,7 +92,7 @@ pub fn mma_quantized(
     let (cd_ty, _) = registers_as_vector(ctx, operands_info, c);
     let (scales_ty, _) = registers_as_vector(ctx, operands_info, scales_a);
 
-    let sum = Sum::of(elem_type(ctx, a_elem));
+    let sum = CodeSum::of(elem_type(ctx, a_elem));
     let sum_elem = sum.elem().to_type(ctx);
     let form = match MatrixElemUnsupported::form(ctx, a_elem, b_elem, sum_elem) {
         Ok(form) => form,

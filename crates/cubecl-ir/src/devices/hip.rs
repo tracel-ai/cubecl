@@ -4,11 +4,11 @@ use crate::{
     DeviceIdentity, DeviceProperties, ElemType, FloatKind, FragmentPositions, HardwareProperties,
     MemoryDeviceProperties, MmaProperties, PhysicalDevice, StridedRunRead, TargetProperties,
     VectorSize,
-    amd::{AMDArchitecture, AmdMatrixCore, AmdWmma, GfxArch},
-    devices::{Codegen, llvm::GpuTarget},
-    features::{Features, MmaConfig, Plane, TypeUsage, Types},
+    amd::{AmdMatrixCore, AmdWmma, GfxArch},
+    devices::{Codegen, hip_matrix::HipCppMatrices, llvm::GpuTarget},
+    features::{Features, Plane, TypeUsage, Types},
 };
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{format, string::String};
 use cubecl_common::profile::TimingMethod;
 
 /// The most buffers a kernel binds.
@@ -227,51 +227,10 @@ fn register_common(props: &mut DeviceProperties) {
 /// The matrix instructions HIP C++ writes.
 fn register_cpp(arch: &GfxArch, props: &mut DeviceProperties) {
     let family = arch.family();
-    let cmma = family.supported_rocwmma_combinations();
+    let HipCppMatrices { cmma, mma } = HipCppMatrices::of(&family);
     props.hardware.min_tensor_cores_dim = (!cmma.is_empty()).then_some(16);
     props.features.matmul.cmma.extend(cmma);
-    props
-        .features
-        .matmul
-        .mma
-        .extend(supported_mma_combinations(&family));
-}
-
-/// The manual MMA instructions HIP C++ writes for `arch`.
-fn supported_mma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
-    // Correctness is wrong.
-    const ENABLED: bool = true;
-
-    if !ENABLED {
-        return Vec::new();
-    }
-
-    // Reference: https://gpuopen.com/learn/wmma_on_rdna3/
-    // Feel free to add more if additional intrinsics are supported for execute
-    let mut result: Vec<MmaConfig> = vec![];
-    if arch.wmma_generation().is_some() {
-        // Types fully supported.
-        let types = vec![
-            (
-                ElemType::Float(FloatKind::F16),
-                ElemType::Float(FloatKind::F32),
-            ),
-            (
-                ElemType::Float(FloatKind::BF16),
-                ElemType::Float(FloatKind::F32),
-            ),
-        ];
-        let combinations = types.into_iter().map(|(ab_elem, cd_elem)| MmaConfig {
-            a_type: ab_elem,
-            b_type: ab_elem,
-            cd_type: cd_elem,
-            m: 16,
-            n: 16,
-            k: 16,
-        });
-        result.extend(combinations);
-    }
-    result
+    props.features.matmul.mma.extend(mma);
 }
 
 /// What cubecl-llvm lowers, matrix instructions included.

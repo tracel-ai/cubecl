@@ -80,7 +80,15 @@ impl MetalDeviceReport {
     /// has one layout.
     pub fn target_properties() -> TargetProperties {
         TargetProperties {
-            mma: mma_properties_metal(),
+            mma: MmaProperties {
+                register_size_bits: 32,
+                const_plane_lane_count: 32,
+                register_layout_a: MatrixLayout::RowMajor,
+                register_layout_b: MatrixLayout::RowMajor,
+                register_layout_acc: MatrixLayout::RowMajor,
+                lanes: MmaLanes::Simdgroup,
+                ..MmaProperties::default()
+            },
         }
     }
 }
@@ -218,19 +226,6 @@ fn register_cube_mma_metal(props: &mut DeviceProperties) {
         });
     }
     props.features.matmul.cube_mma_in_place = true;
-}
-
-/// How a lane's registers map onto an operand's cells, as [`MmaLanes::Simdgroup`] states it.
-pub fn mma_properties_metal() -> MmaProperties {
-    MmaProperties {
-        register_size_bits: 32,
-        const_plane_lane_count: 32,
-        register_layout_a: MatrixLayout::RowMajor,
-        register_layout_b: MatrixLayout::RowMajor,
-        register_layout_acc: MatrixLayout::RowMajor,
-        lanes: MmaLanes::Simdgroup,
-        ..MmaProperties::default()
-    }
 }
 
 /// The shapes and types of the simdgroup matrix, which one instruction runs as a cooperative

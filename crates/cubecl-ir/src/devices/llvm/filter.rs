@@ -1,13 +1,13 @@
 //! What a device advertises, narrowed to what the LLVM backend lowers for it.
 //!
-//! A GPU runtime's properties come from its C++ backend, which gained each generation's hardware
-//! features as they shipped. The LLVM backend runs ordinary kernels: arithmetic, memory, shared
-//! memory, the plane operations, the two barriers and the matrix instructions it has register
-//! shapes for, plus the copy engine's unit copies (`cp.async`), Hopper's TMA and plane group MMA
-//! and Blackwell's block-scaled fp4 and fp8 MMA on NVPTX. Everything else is taken away here rather than
-//! left to fail at compile time, because a consumer picks its algorithm off these properties:
-//! cubek's matmul selectors ask for `mma` before they ask anything else, and an advertisement that
-//! cannot be honoured is a launch that fails rather than one that falls back.
+//! A GPU device report states each generation's hardware features, whichever backend compiles for
+//! them. The LLVM backend runs ordinary kernels: arithmetic, memory, shared memory, the plane
+//! operations, the two barriers and the matrix instructions it has register shapes for, plus the
+//! copy engine's unit copies (`cp.async`), Hopper's TMA and plane group MMA and Blackwell's
+//! block-scaled fp4 and fp8 MMA on NVPTX. Everything else is taken away here rather than left to
+//! fail at compile time, because a consumer picks its algorithm off these properties: cubek's
+//! matmul selectors ask for `mma` before they ask anything else, and an advertisement that cannot
+//! be honoured is a launch that fails rather than one that falls back.
 //! The CPU runtime builds its properties from what this backend lowers, so it has nothing to
 //! narrow.
 
@@ -37,10 +37,9 @@ pub enum GpuTarget {
 }
 
 impl GpuTarget {
-    /// Narrows `props` to what the LLVM backend lowers for `target`: the matrix forms that target
-    /// has register shapes for, and nothing that neither target lowers. It also adds what only this
-    /// backend lowers, which the C++ backend that built `props` never advertised: Hopper's
-    /// plane group MMA.
+    /// Narrows `props` to what the LLVM backend lowers for this target: the matrix forms it has
+    /// register shapes for, and nothing that neither target lowers. It also adds what only this
+    /// backend lowers, which the report behind `props` never states: Hopper's plane group MMA.
     pub fn restrict_features(self, props: &mut DeviceProperties) {
         props.features.matmul.wgmma.clear();
         // The quantized MMA lowers through AMDGPU's plain one alone, so only that target offers it.

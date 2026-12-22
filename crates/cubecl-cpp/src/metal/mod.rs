@@ -1,5 +1,4 @@
 pub mod address_space;
-pub mod arch;
 pub mod atomic;
 pub mod attribute;
 pub mod binary;

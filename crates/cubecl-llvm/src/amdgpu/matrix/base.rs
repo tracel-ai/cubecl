@@ -14,8 +14,8 @@ use cubecl_core::ir::{
     CoordinatePart, ElemType, ElementIndex,
     amd::{AmdMatrixCore, AmdWmma},
     devices::llvm::{
-        CodeReading, INSTRUCTION_K, MatrixForm, WmmaForm,
-        instruction::{BF16, F16, F32, INSTRUCTION_M, INSTRUCTION_N},
+        CodeReading, MatrixForm, WmmaForm,
+        instruction::{BF16, F16, F32, INSTRUCTION_K, INSTRUCTION_M, INSTRUCTION_N},
     },
     dialect::matrix::{
         CastOp, FillOp, LdMatrixOp, LoadOp, MmaManualOp, MultiplyAccumulateOp, RegistersOp,

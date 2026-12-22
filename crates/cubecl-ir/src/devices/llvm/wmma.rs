@@ -1,11 +1,9 @@
 use super::instruction::{
-    BF16, E4M3, E5M2, F16, F32, I8, I32, INSTRUCTION_M, INSTRUCTION_N, TILE_DEPTHS, U8,
+    BF16, E4M3, E5M2, F16, F32, I8, I32, INSTRUCTION_K, INSTRUCTION_M, INSTRUCTION_N, TILE_DEPTHS,
+    U8,
 };
 use crate::{ElemType, amd::AmdWmma, features::MmaConfig};
 use alloc::vec::Vec;
-
-/// The depth of every WMMA form this lowering emits, on RDNA3 and RDNA4 alike.
-pub const INSTRUCTION_K: usize = 16;
 
 /// The WMMA instruction a tile's element types select.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

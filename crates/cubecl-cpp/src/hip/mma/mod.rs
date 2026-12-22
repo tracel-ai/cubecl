@@ -15,12 +15,8 @@ use rocwmma_compiler::*;
 pub use wmma_intrinsics_compiler::*;
 
 use crate::{
-    hip::{
-        arch::{AMDArchitecture, AmdWmma},
-        hip_op,
-        ty::hip_ty,
-    },
-    shared::{DeclareMatrixOp, SupportedMmaCombinations, ty::TypeToCPP, wmma_api_base},
+    hip::{arch::AmdWmma, hip_op, ty::hip_ty},
+    shared::{DeclareMatrixOp, ty::TypeToCPP, wmma_api_base},
     target::Hip,
 };
 
@@ -33,13 +29,6 @@ pub enum HipCmmaCompiler {
 }
 
 impl HipCmmaCompiler {
-    pub fn supported_cmma_combinations(&self, arch: &AMDArchitecture) -> SupportedMmaCombinations {
-        match self {
-            HipCmmaCompiler::RocWmma => arch.supported_rocwmma_combinations(),
-            HipCmmaCompiler::Intrinsics => supported_wmma_combinations_intrinsic(arch),
-        }
-    }
-
     pub fn imports(&self) -> String {
         match self {
             HipCmmaCompiler::RocWmma => compile_rocwmma_includes(),

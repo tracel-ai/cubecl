@@ -1,6 +1,6 @@
 use super::{
-    CodeReading, INSTRUCTION_K, MfmaForm, Sum, WmmaForm,
-    instruction::{INSTRUCTION_M, INSTRUCTION_N, TILE_DEPTHS},
+    CodeReading, CodeSum, MfmaForm, WmmaForm,
+    instruction::{INSTRUCTION_K, INSTRUCTION_M, INSTRUCTION_N, TILE_DEPTHS},
 };
 use crate::{
     ElemType,
@@ -82,7 +82,7 @@ impl MatrixForm {
     pub fn quantized_configs(core: AmdMatrixCore) -> Vec<QuantizedMmaConfig> {
         let instruction_k = |a: QuantValue, b: QuantValue| {
             let (a, b) = (ElemType::from_quant_value(a), ElemType::from_quant_value(b));
-            let form = Self::of(core, a, b, Sum::of(a).elem())?;
+            let form = Self::of(core, a, b, CodeSum::of(a).elem())?;
             Some(form.instruction_k())
         };
         FP8_PAIRS
