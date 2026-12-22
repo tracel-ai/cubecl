@@ -1,4 +1,7 @@
-use std::fs::File;
+use std::{
+    fs::{File, Metadata},
+    path::Path,
+};
 
 /// A file held open and read at positions: reads of it on several threads
 /// at once each fill their own buffer from their own offset.
@@ -40,12 +43,30 @@ impl HeldFile {
         return read_exact_at(&mut self.locked(), offset, buf);
     }
 
-    /// The held file's metadata.
-    pub fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
-        #[cfg(any(unix, windows))]
-        return self.file.metadata();
-        #[cfg(not(any(unix, windows)))]
-        return self.locked().metadata();
+    /// The held file's metadata while `path` still names it.
+    #[cfg(unix)]
+    pub fn metadata_at(&self, path: &Path) -> Option<Metadata> {
+        use std::os::unix::fs::MetadataExt;
+
+        let current = std::fs::metadata(path).ok()?;
+        let held = self.file.metadata().ok()?;
+        ((current.dev(), current.ino()) == (held.dev(), held.ino())).then_some(held)
+    }
+
+    /// The held file's metadata while `path` still names it.
+    #[cfg(windows)]
+    pub fn metadata_at(&self, path: &Path) -> Option<Metadata> {
+        let current = File::open(path).ok()?;
+        if file_id(&self.file)? != file_id(&current)? {
+            return None;
+        }
+        self.file.metadata().ok()
+    }
+
+    /// Without a way to verify file identity, read from the held file.
+    #[cfg(not(any(unix, windows)))]
+    pub fn metadata_at(&self, _path: &Path) -> Option<Metadata> {
+        None
     }
 
     /// A new handle to the same open file description.
@@ -55,6 +76,29 @@ impl HeldFile {
         #[cfg(not(any(unix, windows)))]
         return self.locked().try_clone();
     }
+}
+
+/// Use the full 128-bit identifier because a 64-bit file index can collide on `ReFS`.
+#[cfg(windows)]
+fn file_id(file: &File) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the borrowed file keeps the handle live and the buffer matches FileIdInfo.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    // MS-FSCC 2.4.26 reserves an all-zero ID for filesystems without 128-bit IDs.
+    let id = info.FileId.Identifier;
+    (ok != 0 && id != [0; 16]).then_some((info.VolumeSerialNumber, id))
 }
 
 #[cfg(not(any(unix, windows)))]
