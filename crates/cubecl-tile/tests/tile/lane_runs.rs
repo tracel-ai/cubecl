@@ -883,6 +883,21 @@ fn column_fragments_share_one_lane_run_of_a() {
     Nvfp4::new(WINDOW).columns(4).check();
 }
 
+/// **Rows of fragments share one lane run of `b`.** Two and four fragments of rows on one plane,
+/// alone and beside a second column, each loading its own rows of `a` in the order of `k` the
+/// shared `b` holds.
+#[test]
+fn row_fragments_share_one_lane_run_of_b() {
+    let client = cubecl::test_device().client();
+    if skip_without_instruction(&client) {
+        return;
+    }
+    let (rows, _) = fragment_edges(&client, First::Activation);
+    Nvfp4::new(2 * WINDOW).rows(2 * rows).check();
+    Nvfp4::new(WINDOW).rows(4 * rows).check();
+    Nvfp4::new(WINDOW).rows(2 * rows).columns(2).check();
+}
+
 /// Fewer rows than a fragment's, one fragment and a grid of them: the units past the product's
 /// rows read its last row again, into accumulator rows that drain nowhere.
 #[test]

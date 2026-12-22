@@ -4,7 +4,7 @@
 use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
-use super::base::plane_tile_mma;
+use super::base::{factor_fragment_here, plane_tile_mma};
 use super::leaf::{Side, deep_load, memory};
 use crate::ops::matmul::instruction::{FragmentSource, Instruction};
 use crate::ops::matmul::mma_io::LoadMethod;
@@ -316,11 +316,32 @@ impl Descent {
         }
     }
 
+    /// The factor filling the instruction's `A` where `in_a`, its `B` otherwise, as the cell `acc`
+    /// contracts it: loaded there out of `lhs · rhs`'s windows where `loads`, else `held`, what the
+    /// grid holds of it.
+    fn cell_factor<Lhs: Numeric, Rhs: Numeric>(
+        acc: &Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+        held: Tile,
+        #[comptime] in_a: bool,
+        #[comptime] loads: bool,
+    ) -> Tile {
+        if loads {
+            factor_fragment_here::<Lhs, Rhs>(acc, lhs, rhs, in_a)
+        } else {
+            held
+        }
+    }
+
     /// [`Descent::Cells`]: each operand's fragments loaded once where more than one cell reuses
     /// them, then every cell of the grid. On manual-mma grids with a single fragment row (`m == 1`)
     /// or column (`n == 1`), streaming the non-reused side per cell avoids holding up to `n` or `m`
     /// single-use fragments live simultaneously (e.g., 32 value tiles in `O += P · V` attention or
     /// 16 key tiles in recurrent chunk scan) while keeping `ldmatrix` paired loads intact.
+    ///
+    /// A cell that contracts a held factor against a window takes both for loaded a step at a time,
+    /// so a factor streamed beside one held in lane runs loads its own lane runs before it.
     fn cells<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
         acc: &Tile,
         lhs: &Tile,
@@ -335,26 +356,40 @@ impl Descent {
         ));
         let load = deep_load(lhs, rhs);
         let keys = lhs.rhs_keys();
-        let lhs = Self::maybe_load_operand::<Lhs>(
-            lhs,
-            acc,
-            instruction,
-            load,
-            comptime!(!manual_mma || n_tiles > 1),
-        );
-        let rhs = Self::maybe_load_operand::<Rhs>(
+        let holds_lhs = comptime!(!manual_mma || n_tiles > 1);
+        let holds_rhs = comptime!(!manual_mma || m_tiles > 1 || loads_b_pairs);
+        let in_runs = comptime!(load != DeepLoad::Steps);
+        let held_lhs = Self::maybe_load_operand::<Lhs>(lhs, acc, instruction, load, holds_lhs);
+        let held_rhs = Self::maybe_load_operand::<Rhs>(
             rhs,
             acc,
             comptime!(instruction.reading_keys(keys)),
             load,
-            comptime!(!manual_mma || m_tiles > 1 || loads_b_pairs),
+            holds_rhs,
         );
         for cell in acc.walk().unrolled() {
             let mut acc_cell = acc.at(&cell);
+            let (lhs_window, rhs_window) = (lhs.at(&cell), rhs.at(&cell));
+            let lhs_cell = Self::cell_factor::<Lhs, Rhs>(
+                &acc_cell,
+                &lhs_window,
+                &rhs_window,
+                held_lhs.at(&cell),
+                true,
+                comptime!(in_runs && !holds_lhs),
+            );
+            let rhs_cell = Self::cell_factor::<Lhs, Rhs>(
+                &acc_cell,
+                &lhs_window,
+                &rhs_window,
+                held_rhs.at(&cell),
+                false,
+                comptime!(in_runs && !holds_rhs),
+            );
             Self::contract::<E, Lhs, Rhs>(
                 &mut acc_cell,
-                &lhs.at(&cell),
-                &rhs.at(&cell),
+                &lhs_cell,
+                &rhs_cell,
                 FragmentLoads::Whole,
             );
         }

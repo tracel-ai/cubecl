@@ -273,7 +273,7 @@ fn factor_fragments_in_cells<A: Numeric, B: Numeric>(
 /// fragment when both factors lie in memory so `deep_load` preserves `CodeRuns` for packed
 /// operands, and returns the factor unchanged otherwise.
 #[cube]
-fn factor_fragment_here<A: Numeric, B: Numeric>(
+pub fn factor_fragment_here<A: Numeric, B: Numeric>(
     this: &Tile,
     a: &Tile,
     b: &Tile,
