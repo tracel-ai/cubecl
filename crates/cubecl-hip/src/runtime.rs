@@ -62,9 +62,13 @@ impl DeviceService for HipComputeServer {
         // is checked below.
         unsafe {
             let status = cubecl_hip_sys::hipSetDevice(device.index as cubecl_hip_sys::hipDevice_t);
+            checked("hipSetDevice", status).unwrap_or_else(|err| {
+                panic!(
+                    "the current thread could not be given device {}: {err}",
+                    device.index
+                )
+            });
             hipSetDeviceFlags(hipDeviceScheduleSpin);
-            checked("hipSetDevice", status)
-                .expect("the current thread should have its device set before anything is issued");
         }
 
         let report = read_report(device.index as i32);
@@ -72,7 +76,7 @@ impl DeviceService for HipComputeServer {
         let backend = HipBackend::default();
         let device_props = report
             .device_properties(backend)
-            .unwrap_or_else(|mismatch| panic!("{mismatch}"));
+            .unwrap_or_else(|err| panic!("{err}"));
         let mem_properties = device_props.memory.clone();
         let fingerprint = device_props.identity.fingerprint.clone();
 

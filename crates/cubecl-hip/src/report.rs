@@ -52,18 +52,20 @@ pub struct HipReport {
     pub physical: Option<PhysicalDevice>,
 }
 
-/// The architecture table generates code for another wavefront width than the device runs, or
-/// does not know the architecture.
+/// Why a report describes no device kernels can be generated for.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "the driver reports a wavefront of {reported_lane_count} for {arch_name:?}, but the \
-     architecture table generates code for {table_lane_count:?}"
-)]
-pub struct WavefrontMismatch {
-    pub arch_name: String,
-    pub reported_lane_count: u32,
-    /// `None` where the table does not know the architecture.
-    pub table_lane_count: Option<u32>,
+pub enum HipReportError {
+    #[error("the architecture table does not know {arch_name:?}")]
+    UnknownArchitecture { arch_name: String },
+    #[error(
+        "the driver reports a wavefront of {reported_lane_count} for {arch_name:?}, but the \
+         architecture table generates code for {table_lane_count}"
+    )]
+    WavefrontMismatch {
+        arch_name: String,
+        reported_lane_count: u32,
+        table_lane_count: u32,
+    },
 }
 
 impl HipReport {
@@ -82,11 +84,11 @@ impl HipReport {
     ///
     /// # Errors
     ///
-    /// [`WavefrontMismatch`], since every kernel would be generated for the wrong width.
+    /// [`HipReportError`], since every kernel would be generated for a wrong or unknown width.
     pub fn device_properties(
         &self,
         backend: HipBackend,
-    ) -> Result<DeviceProperties, WavefrontMismatch> {
+    ) -> Result<DeviceProperties, HipReportError> {
         let arch = self.arch();
         self.check_wavefront(&arch)?;
 
@@ -117,16 +119,17 @@ impl HipReport {
 }
 
 impl HipReport {
-    fn check_wavefront(&self, arch: &GfxArch) -> Result<(), WavefrontMismatch> {
-        let table_lane_count = arch.plane_dim();
-        if table_lane_count == Some(self.plane_lane_count) {
-            return Ok(());
+    fn check_wavefront(&self, arch: &GfxArch) -> Result<(), HipReportError> {
+        let arch_name = self.arch_name.clone();
+        match arch.plane_dim() {
+            None => Err(HipReportError::UnknownArchitecture { arch_name }),
+            Some(lane_count) if lane_count == self.plane_lane_count => Ok(()),
+            Some(table_lane_count) => Err(HipReportError::WavefrontMismatch {
+                arch_name,
+                reported_lane_count: self.plane_lane_count,
+                table_lane_count,
+            }),
         }
-        Err(WavefrontMismatch {
-            arch_name: self.arch_name.clone(),
-            reported_lane_count: self.plane_lane_count,
-            table_lane_count,
-        })
     }
 
     fn memory_properties(&self) -> MemoryDeviceProperties {
@@ -211,7 +214,8 @@ fn register_llvm(arch: &GfxArch, props: &mut DeviceProperties) {
 mod tests {
     use super::*;
 
-    fn report(arch_name: &str, plane_lane_count: u32) -> HipReport {
+    /// A card of `arch_name`, with limits no test reads.
+    fn card(arch_name: &str, plane_lane_count: u32) -> HipReport {
         HipReport {
             arch_name: arch_name.to_string(),
             name: "AMD Radeon".to_string(),
@@ -219,7 +223,7 @@ mod tests {
             plane_lane_count,
             multiprocessor_count: None,
             max_shared_memory_bytes: 64 << 10,
-            max_cube_count: (i32::MAX as u32, 65535, 65535),
+            max_cube_count: (65535, 65535, 65535),
             max_cube_unit_count: 1024,
             max_cube_dim: (1024, 1024, 1024),
             alignment_bytes: 256,
@@ -229,30 +233,47 @@ mod tests {
         }
     }
 
+    fn matrix_instruction_count(card: HipReport) -> usize {
+        let props = card.device_properties(HipBackend::Llvm).unwrap();
+        props.features.matmul.mma.len()
+    }
+
     #[test]
-    fn an_architecture_with_a_matrix_core_offers_its_instructions() {
-        let props = report("gfx1201", 32).device_properties(HipBackend::Llvm);
-        let props = props.expect("gfx1201 is in the table");
-        assert!(!props.features.matmul.cmma.is_empty());
+    fn rdna4_offers_matrix_instructions() {
+        assert!(matrix_instruction_count(card("gfx1201", 32)) > 0);
+    }
+
+    #[test]
+    fn cdna3_offers_matrix_instructions() {
+        assert!(matrix_instruction_count(card("gfx942", 64)) > 0);
+    }
+
+    #[test]
+    fn rdna2_offers_no_matrix_instruction() {
+        assert_eq!(matrix_instruction_count(card("gfx1030", 32)), 0);
     }
 
     #[test]
     fn an_unknown_architecture_is_refused() {
-        let refused = report("gfx1337:xnack-", 32).device_properties(HipBackend::Llvm);
-        let expected = WavefrontMismatch {
-            arch_name: "gfx1337:xnack-".to_string(),
-            reported_lane_count: 32,
-            table_lane_count: None,
+        let expected = HipReportError::UnknownArchitecture {
+            arch_name: "gfx1337".to_string(),
         };
-        assert_eq!(refused, Err(expected));
+        assert_eq!(
+            card("gfx1337", 32).device_properties(HipBackend::Llvm),
+            Err(expected)
+        );
     }
 
     #[test]
-    fn a_width_the_table_disagrees_with_is_refused() {
-        let refused = report("gfx1151", 64).device_properties(HipBackend::Llvm);
+    fn a_wavefront_the_table_disagrees_with_is_refused() {
+        let expected = HipReportError::WavefrontMismatch {
+            arch_name: "gfx1151".to_string(),
+            reported_lane_count: 64,
+            table_lane_count: 32,
+        };
         assert_eq!(
-            refused.map_err(|mismatch| mismatch.table_lane_count),
-            Err(Some(32))
+            card("gfx1151", 64).device_properties(HipBackend::Llvm),
+            Err(expected)
         );
     }
 }
