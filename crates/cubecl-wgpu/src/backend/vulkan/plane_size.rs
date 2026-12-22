@@ -15,9 +15,9 @@ static SIZED_DEVICES: Mutex<BTreeMap<u64, SizedDevice>> = Mutex::new(BTreeMap::n
 /// What a device's replaced commands need: the size they ask for and the driver's own commands.
 #[derive(Clone, Copy)]
 struct SizedDevice {
-    plane_size: u32,
-    create_compute_pipelines: vk::PFN_vkCreateComputePipelines,
-    destroy_device: vk::PFN_vkDestroyDevice,
+    pub plane_size: u32,
+    pub create_compute_pipelines: vk::PFN_vkCreateComputePipelines,
+    pub destroy_device: vk::PFN_vkDestroyDevice,
 }
 
 /// Creates every compute pipeline of a Vulkan device at one plane size.
@@ -63,7 +63,7 @@ impl PlaneSizer {
     ///
     /// # Safety
     ///
-    /// `device` is live and was created with the `subgroupSizeControl` feature.
+    /// `device` is live, was created with the `subgroupSizeControl` feature and is not sized yet.
     pub unsafe fn size(&self, device: &ash::Device) -> ash::Device {
         let mut commands = device.fp_v1_0().clone();
         let sized = SizedDevice {
@@ -119,6 +119,10 @@ fn sized_device(device: vk::Device) -> Option<SizedDevice> {
 ///
 /// Full planes are not required: wgpu creates pipelines of its own whose workgroup is one unit,
 /// and Vulkan refuses the flag on a workgroup that is no multiple of the size.
+///
+/// # Safety
+///
+/// The arguments are valid for `vkCreateComputePipelines`.
 unsafe extern "system" fn create_compute_pipelines(
     device: vk::Device,
     cache: vk::PipelineCache,
@@ -150,6 +154,10 @@ unsafe extern "system" fn create_compute_pipelines(
 }
 
 /// `vkDestroyDevice`, forgetting the device first: its handle may name another one afterwards.
+///
+/// # Safety
+///
+/// The arguments are valid for `vkDestroyDevice`.
 unsafe extern "system" fn destroy_device(
     device: vk::Device,
     allocator: *const vk::AllocationCallbacks<'_>,
