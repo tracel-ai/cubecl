@@ -94,6 +94,9 @@ pub struct CompilationConfig {
     /// `balanced`, `full` or `aggressive`, in any case.
     #[serde(default)]
     pub opt_level: OptimizationLevel,
+    /// How `#[cube(launch)]` kernels name their entry points. Set by `CUBECL_KERNEL_NAMES`.
+    #[serde(default)]
+    pub kernel_names: KernelNames,
 }
 
 /// Races refuse a spilling candidate's warmup unless told otherwise: enough to measure the
@@ -120,6 +123,7 @@ impl Default for CompilationConfig {
             refuse_register_spills: Default::default(),
             refuse_register_spills_in_races: refuse_register_spills_in_races_by_default(),
             opt_level: Default::default(),
+            kernel_names: Default::default(),
         }
     }
 }
@@ -237,6 +241,45 @@ impl OptimizationLevel {
 impl core::fmt::Display for OptimizationLevel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// How a `#[cube(launch)]` kernel names its entry point, shown for `fn my_kernel<F: Float>` in
+/// module `my_crate::ops`, launched with `f32`. Dumps are filed under the full name in every mode.
+#[derive(
+    Default, Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum KernelNames {
+    /// `my_crate_ops_my_kernel_f_f32_1a2b3c4d`: the type suffixes and a hash of the kernel id.
+    #[default]
+    #[serde(rename = "full")]
+    Full,
+    /// `my_crate_ops_my_kernel_f_f32`: the type suffixes alone.
+    #[serde(rename = "typed")]
+    Typed,
+    /// `my_crate_ops_my_kernel`: the module path and function name alone.
+    #[serde(rename = "plain")]
+    Plain,
+}
+
+impl KernelNames {
+    /// The mode's name, as configuration files write it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Typed => "typed",
+            Self::Plain => "plain",
+        }
+    }
+
+    /// The namespace of compiled kernels stored under `base`. A compiled kernel holds its entry
+    /// point name, so each mode has its own; [`Full`](Self::Full) keeps `base`, so caches written
+    /// before the mode existed stay valid.
+    pub fn tag_namespace(self, base: &str) -> alloc::string::String {
+        match self {
+            Self::Full => base.into(),
+            names => alloc::format!("{base}-names-{}", names.as_str()),
+        }
     }
 }
 
@@ -421,6 +464,26 @@ mod tests {
     #[test]
     fn the_default_level_keeps_its_namespace() {
         assert_eq!(OptimizationLevel::O3.tag_namespace("base", '-'), "base");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn kernel_names_deserialize_from_toml() {
+        let config =
+            |text: &str| -> crate::config::CubeClRuntimeConfig { toml::from_str(text).unwrap() };
+
+        assert_eq!(config("").compilation.kernel_names, KernelNames::Full);
+        for names in [KernelNames::Full, KernelNames::Typed, KernelNames::Plain] {
+            let text = alloc::format!("[compilation]\nkernel_names = \"{}\"", names.as_str());
+            assert_eq!(config(&text).compilation.kernel_names, names);
+        }
+    }
+
+    #[test]
+    fn only_shorter_kernel_names_tag_their_namespace() {
+        assert_eq!(KernelNames::Full.tag_namespace("base"), "base");
+        assert_eq!(KernelNames::Typed.tag_namespace("base"), "base-names-typed");
+        assert_eq!(KernelNames::Plain.tag_namespace("base"), "base-names-plain");
     }
 
     #[test]

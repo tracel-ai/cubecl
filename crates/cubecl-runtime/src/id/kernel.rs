@@ -1,5 +1,6 @@
 use super::Info;
-use crate::config::short_type_name;
+use crate::config::compilation::KernelNames;
+use crate::config::{CubeClRuntimeConfig, RuntimeConfig, short_type_name};
 use alloc::format;
 use alloc::string::String;
 use core::{
@@ -13,7 +14,7 @@ use cubecl_common::{
 };
 use cubecl_ir::{
     AddressType,
-    settings::{DebugInfo, Dim3, ExecutionMode, FloatContraction, NarrowBindings},
+    settings::{DebugInfo, Dim3, ExecutionMode, FloatContraction, KernelSettings, NarrowBindings},
 };
 use derive_more::{Eq, PartialEq};
 
@@ -131,6 +132,33 @@ impl KernelId {
     /// one type get entry points of their own.
     pub fn entrypoint_name(&self, base: &str) -> String {
         entrypoint_name(self, base)
+    }
+
+    /// `settings` with the entry point name `compilation.kernel_names` gives a `#[cube(launch)]`
+    /// kernel. `module_path` is the module the macro generates for the kernel, named after its
+    /// function, and the settings' kernel name is that function's name with its type suffixes.
+    pub fn name_entry_point(&self, settings: KernelSettings, module_path: &str) -> KernelSettings {
+        let names = CubeClRuntimeConfig::get().compilation.kernel_names;
+        self.name_entry_point_in(names, settings, module_path)
+    }
+
+    fn name_entry_point_in(
+        &self,
+        names: KernelNames,
+        mut settings: KernelSettings,
+        module_path: &str,
+    ) -> KernelSettings {
+        let typed = match module_path.rsplit_once("::") {
+            Some((parent, _)) => format!("{}_{}", entrypoint_base(parent), settings.kernel_name),
+            None => settings.kernel_name.clone(),
+        };
+        let full = self.entrypoint_name(&typed);
+        (settings.kernel_name, settings.full_name) = match names {
+            KernelNames::Full => (full, None),
+            KernelNames::Typed => (typed, Some(full)),
+            KernelNames::Plain => (entrypoint_base(module_path), Some(full)),
+        };
+        settings
     }
 
     /// The same id with `info` as its comptime arguments, which tell apart kernels of one type
@@ -271,6 +299,11 @@ fn stable_format(id: &KernelId) -> String {
 
 fn entrypoint_name(id: &KernelId, base: &str) -> String {
     format!("{base}_{:08x}", stable_hash(id) as u32)
+}
+
+/// `module_path` as part of an entry point name: `_` for `::`, without `r#`.
+pub fn entrypoint_base(module_path: &str) -> String {
+    module_path.replace("::", "_").replace("r#", "")
 }
 
 fn debug_kernel_id(id: &KernelId, f: &mut Formatter<'_>) -> core::fmt::Result {
@@ -426,6 +459,27 @@ mod tests {
                 .entrypoint_name("kernel")
                 .starts_with("kernel_")
         );
+    }
+
+    #[test]
+    fn each_mode_names_the_entry_point() {
+        let id = KernelId::new::<()>().with_info(1u32);
+        let settings =
+            KernelSettings::new(Dim3::new_single(), ExecutionMode::Checked, AddressType::U32)
+                .kernel_name("my_kernel_f_f32");
+        let named =
+            |names| id.name_entry_point_in(names, settings.clone(), "my_crate::ops::my_kernel");
+        let full = id.entrypoint_name("my_crate_ops_my_kernel_f_f32");
+
+        assert_eq!(named(KernelNames::Full).full_name, None);
+        for (names, entry) in [
+            (KernelNames::Full, full.as_str()),
+            (KernelNames::Typed, "my_crate_ops_my_kernel_f_f32"),
+            (KernelNames::Plain, "my_crate_ops_my_kernel"),
+        ] {
+            assert_eq!(named(names).kernel_name, entry);
+            assert_eq!(named(names).dump_name(), full);
+        }
     }
 
     #[test]

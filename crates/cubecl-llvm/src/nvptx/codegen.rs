@@ -18,12 +18,9 @@ use crate::{
         target_machine::{TargetMachine, TargetSpec},
     },
 };
-use cubecl_core::{
-    codegen::KernelDump,
-    ir::{
-        nvidia::SmArch,
-        settings::{DebugInfo, Dim3},
-    },
+use cubecl_core::ir::{
+    nvidia::SmArch,
+    settings::{DebugInfo, Dim3},
 };
 use cubecl_runtime::config::compilation::OptimizationLevel;
 use llvm_sys::target_machine::{LLVMCodeGenFileType, LLVMCodeModel, LLVMRelocMode};
@@ -126,7 +123,7 @@ impl NvptxEmitter {
         entrypoint: &str,
         target: NvptxTarget,
         entry: NvptxEntry,
-        options: EmitOptions,
+        options: EmitOptions<'_>,
     ) -> Result<NvptxModule, String> {
         let eff_arch = effective_arch(&target.arch, target.ptx_version);
         let llvm_ctx = LLVMContext::default();
@@ -137,8 +134,8 @@ impl NvptxEmitter {
         check_debug_info(&module, entrypoint, options.debug_info);
         finalize(&module, entrypoint, &eff_arch, &entry)?;
         // Written before the compile, so a kernel LLVM aborts on leaves its module behind.
-        let dump = KernelDump::new(entrypoint);
-        let ir = module.print_if_needed(options.keep_ir, &dump);
+        let dump = options.dump;
+        let ir = module.print_if_needed(options.keep_ir, dump);
         if let Some(ir) = &ir {
             dump.write("nvptx.ll", || ir);
         }

@@ -183,6 +183,8 @@ pub struct KernelSettings {
     pub address_type: AddressType,
     /// The name of the kernel
     pub kernel_name: String,
+    /// The full name, with the hash of the kernel id, where the kernel name leaves it out.
+    pub full_name: Option<String>,
     /// The source-level debug data to include
     pub debug_info: DebugInfo,
     /// CUDA Cluster dim, if any
@@ -201,6 +203,7 @@ impl KernelSettings {
             cube_dim,
             address_type,
             kernel_name: String::new(),
+            full_name: None,
             debug_info: DebugInfo::None,
             cluster_dim: None,
             execution_mode,
@@ -227,6 +230,13 @@ impl KernelSettings {
     pub fn kernel_name<S: AsRef<str>>(mut self, name: S) -> Self {
         self.kernel_name = name.as_ref().to_string();
         self
+    }
+
+    /// The name the kernel's dump is filed under, unique per variant whatever names its entry
+    /// point.
+    #[must_use]
+    pub fn dump_name(&self) -> &str {
+        self.full_name.as_deref().unwrap_or(&self.kernel_name)
     }
 
     /// Include full debug data, whatever the cargo profile asks for.

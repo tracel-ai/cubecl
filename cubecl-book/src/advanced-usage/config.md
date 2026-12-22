@@ -92,6 +92,13 @@ own and `chain` elsewhere.
 its IR after every compiler pass and its final source (C++, SPIR-V, LLVM IR, PTX or assembly).
 Use it to see what the compiler did to a kernel. Unset, nothing is written.
 
+**Kernel names** (`kernel_names`): how a `#[cube(launch)]` kernel names its entry point, the
+symbol a profiler shows. Each name starts with the kernel's module path. For `fn my_kernel<F:
+Float>` in module `my_crate::ops`, launched with `f32`: `full` (default) gives
+`my_crate_ops_my_kernel_f_f32_1a2b3c4d`, `typed` gives `my_crate_ops_my_kernel_f_f32` and `plain`
+gives `my_crate_ops_my_kernel`. Dumps keep the `full` name, and each mode caches compiled kernels
+apart.
+
 **Debug info** (`debug_info`): the most source-level debug data a kernel may carry. Kernels carry
 line tables when the cargo profile sets `debug` (`dev` does by default), and full debug data when
 `#[cube(debug_symbols)]` is set. This key can only lower that level, for example to measure
@@ -253,6 +260,8 @@ CubeCL supports several environment variables to override configuration at runti
   - `"none"`, `"line-tables"`, `"full"`
 - `CUBECL_SPIRV_DEBUG_FORMAT`: Sets `compilation.spirv_debug_format`.
   - `"auto"`, `"op-line"`, `"non-semantic"`
+- `CUBECL_KERNEL_NAMES`: Sets `compilation.kernel_names`.
+  - `"full"`, `"typed"`, `"plain"`
 - `CUBECL_TIME_PASSES`: Sets `compilation.time_passes`.
   - `"1"`/`"true"`/`"on"`, `"0"`/`"false"`/`"off"`
 - `CUBECL_REFUSE_REGISTER_SPILLS`: Sets `compilation.refuse_register_spills`.
@@ -267,7 +276,7 @@ CubeCL supports several environment variables to override configuration at runti
   working directory and its parents.
 - `CUBECL_SOURCE_CACHE`: Sets `compilation.source_cache` to the given directory.
 - `CUBECL_CUDA_DUMP_PTX`: The `cuda` runtime writes the PTX of each kernel it loads to the given
-  directory, one `<entry point>.ptx` file per kernel. The entry point ends with a hash of the
+  directory, one `<entry point>.ptx` file per kernel. The file name ends with a hash of the
   kernel id, so each comptime variant of a kernel gets its own file.
 - `CUBECL_ENVIRONMENT`: Sets `environment.name`, the environment to activate.
 - `CUBECL_ENVIRONMENT_RECORDS`: Sets `environment.records.level`, how much the
