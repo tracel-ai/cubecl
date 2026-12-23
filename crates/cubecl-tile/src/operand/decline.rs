@@ -139,6 +139,23 @@ impl Display for LineMisfit {
     }
 }
 
+/// What kind of cause a [`Decline`] has, which a caller groups refusals by.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DeclineClass {
+    /// The device runs no such kernel.
+    CardLacks,
+    /// The operands' elements, schemes or layout are not ones the kernel takes.
+    Format,
+    /// Extents the kernel does not take.
+    Shape,
+    /// A cube holding `needed` bytes of shared memory, where the device gives at most `limit`.
+    SharedMemory { needed: usize, limit: usize },
+    /// A setting listed for one kind of input, asked about another.
+    NotItsInput,
+    /// A cause none of the others says.
+    Other,
+}
+
 /// Why a launch cannot run as described, or an operand cannot be bound to it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Decline {
@@ -193,6 +210,14 @@ pub enum Decline {
     },
     /// A routine does not serve the problem, for the reason `why`.
     Unserved { why: &'static str },
+    /// The device runs no such kernel, as `why` says.
+    CardLacks { why: &'static str },
+    /// The kernel does not take the operands' elements, schemes or layout, as `why` says.
+    FormatUnserved { why: &'static str },
+    /// The kernel does not take the problem's extents, as `why` says.
+    ShapeUnserved { why: &'static str },
+    /// A setting listed for one kind of input, asked about another, as `why` says.
+    NotItsInput { why: &'static str },
     /// A cube shaped `shape` along x, y and z, past the `most` the device spawns along one of them:
     /// a cube legal in units can still be too long on a dimension.
     CubeShapePastDevice {
@@ -346,6 +371,45 @@ impl Decline {
         }
     }
 
+    /// The kind of cause this is.
+    pub fn class(&self) -> DeclineClass {
+        match self {
+            Decline::CardLacks { .. }
+            | Decline::PlanesUnavailable
+            | Decline::ImprecisePlaneDim { .. }
+            | Decline::DeliveryNotOnDevice(_)
+            | Decline::FillersWithoutBarriers { .. }
+            | Decline::CubePastDevice { .. }
+            | Decline::CubeShapePastDevice { .. } => DeclineClass::CardLacks,
+            Decline::FormatUnserved { .. } | Decline::IdentityEdgeOfPackedValues => {
+                DeclineClass::Format
+            }
+            Decline::ShapeUnserved { .. }
+            | Decline::NoUnits
+            | Decline::NoCubes
+            | Decline::GridPastDevice { .. }
+            | Decline::CheckedInsideStorageTile { .. } => DeclineClass::Shape,
+            &Decline::SharedMemoryPastDevice { bytes, most } => DeclineClass::SharedMemory {
+                needed: bytes,
+                limit: most,
+            },
+            Decline::NotItsInput { .. } => DeclineClass::NotItsInput,
+            _ => DeclineClass::Other,
+        }
+    }
+
+    /// The sentence a routine or a kernel refused with, whatever its class.
+    pub fn why(&self) -> Option<&'static str> {
+        match self {
+            Decline::Unserved { why }
+            | Decline::CardLacks { why }
+            | Decline::FormatUnserved { why }
+            | Decline::ShapeUnserved { why }
+            | Decline::NotItsInput { why } => Some(*why),
+            _ => None,
+        }
+    }
+
     /// Whether this is [`Broken`](Self::Broken): a test that skips what a device does not run
     /// fails on it.
     pub fn is_broken(&self) -> bool {
@@ -453,7 +517,11 @@ impl Display for Decline {
                     "contract gather: lhs vectorized along {dimension:?}: {why}"
                 )
             }
-            Decline::Unserved { why } => f.write_str(why),
+            Decline::Unserved { why }
+            | Decline::CardLacks { why }
+            | Decline::FormatUnserved { why }
+            | Decline::ShapeUnserved { why }
+            | Decline::NotItsInput { why } => f.write_str(why),
             Decline::CubeShapePastDevice { shape, most } => write!(
                 f,
                 "Launcher: a cube shaped {shape:?}, but the device spawns at most {most:?}"
