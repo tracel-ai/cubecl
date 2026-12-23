@@ -9,32 +9,31 @@ use cubecl_common::{
 use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
 use cubecl_server::{
     allocator::{ContiguousMemoryLayoutPolicy, PitchedMemoryLayoutPolicy},
+    command::{Command, CommandIssuer},
+    config::{CubeClRuntimeConfig, RuntimeConfig},
     device::DescribedDevice,
     execution::LaunchMode,
-    info_memory::StagedInfo,
     kernel::CubeKernel,
     logging::ServerLogger,
     memory_management::{
-        Cleanup, ErrorGraph, ManagedMemoryHandle, MemoryAllocationMode, PageUpdate,
-        StreamMemoryReport,
-        relocation::{DeviceRelocator, RelocationReason},
+        AllocationFailure, ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport,
     },
-    metadata_cache::CacheMode,
     server::{
         BufferBinding, CopyDescriptor, CubeCount, Handle, IoError, KernelArguments, LaunchError,
         ProfileError, ProfilingToken, Server, ServerCommunication, ServerError, ServerStorage,
         ServerUtilities,
     },
-    storage::{HostImport, ManagedResource, StorageAllocator},
+    storage::{HostImport, ManagedResource},
+    stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
     validation::{validate_cube_dim, validate_units},
 };
 
 use crate::{
     card::{Card, InfoUpload},
+    driver::DescribedDriver,
     registry::CardRegistrar,
-    relocator::DescribedRelocator,
     storage::CountingStorage,
-    stream::DescribedStreams,
+    stream::DescribedStreamSyncer,
 };
 
 /// The server of one described card: it counts memory and checks launches, and runs nothing.
@@ -42,8 +41,8 @@ pub struct DescribedServer {
     utilities: Arc<ServerUtilities>,
     service: ServiceId,
     info_upload: InfoUpload,
-    streams: DescribedStreams,
-    failures: ErrorGraph,
+    streams: MultiStream<DescribedStreamSyncer>,
+    context: (),
 }
 
 impl core::fmt::Debug for DescribedServer {
@@ -59,7 +58,7 @@ impl DescribedServer {
         let logger = Arc::new(ServerLogger::default());
         let memory_properties = card.properties.memory.clone();
         let alignment = memory_properties.alignment as usize;
-        let (mut utilities, _captures) = ServerUtilities::init(
+        let (mut utilities, captures) = ServerUtilities::init(
             service,
             card.name,
             card.properties,
@@ -72,24 +71,41 @@ impl DescribedServer {
         }
         utilities.runs_kernels = false;
 
+        let streams = MultiStream::new(
+            logger.clone(),
+            DescribedStreamSyncer::new(card.name, memory_properties, logger, captures),
+            CubeClRuntimeConfig::get().streaming.max_stream_count,
+        );
+
         Self {
             utilities: Arc::new(utilities),
             service,
             info_upload: card.info_upload,
-            streams: DescribedStreams::new(card.name, memory_properties, logger),
-            failures: ErrorGraph::default(),
+            streams,
+            context: (),
         }
+    }
+
+    fn command<'a>(
+        &mut self,
+        stream_id: StreamId,
+        handles: impl Iterator<Item = &'a BufferBinding>,
+    ) -> Result<Command<'_, DescribedDriver>, ServerError> {
+        let streams = self.streams.resolve(stream_id, handles)?;
+        Ok(Command::new(&mut self.context, streams, self.service))
     }
 
     fn refuse(&mut self, error: ServerError, stream_id: StreamId) {
         log::error!("{}: {error}", self.utilities.name);
-        self.streams.stream(stream_id).refusals.push(error);
+        if let Ok(mut streams) = self.streams.resolve(stream_id, [].into_iter()) {
+            streams.current_mut().refusals.push(error);
+        }
     }
 
     fn take_refusals(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         let mut errors: Vec<ServerError> = self
             .streams
-            .get_mut(stream_id)
+            .get_mut(&stream_id)
             .map(|stream| stream.refusals.drain(..).collect())
             .unwrap_or_default();
         match errors.len() {
@@ -115,67 +131,6 @@ impl DescribedServer {
             0 => Ok(()),
             _ => Err(self.never_computed()),
         }
-    }
-
-    /// Reserves as a real card's server does.
-    fn reserve(&mut self, size: u64, stream_id: StreamId) -> Result<ManagedMemoryHandle, IoError> {
-        self.relocator(stream_id).relocate_when_wanted();
-        match self.try_reserve(size, stream_id) {
-            Err(error) if error.may_succeed_after_reclaim() => self.retry(size, stream_id, &error),
-            reserved => reserved,
-        }
-    }
-
-    fn retry(
-        &mut self,
-        size: u64,
-        stream_id: StreamId,
-        error: &IoError,
-    ) -> Result<ManagedMemoryHandle, IoError> {
-        self.make_room(error, stream_id);
-        self.try_reserve(size, stream_id)
-    }
-
-    fn try_reserve(
-        &mut self,
-        size: u64,
-        stream_id: StreamId,
-    ) -> Result<ManagedMemoryHandle, IoError> {
-        self.streams
-            .stream(stream_id)
-            .memory
-            .reserve(size, PageUpdate::Allow, &mut self.failures)
-    }
-
-    fn make_room(&mut self, error: &IoError, stream_id: StreamId) {
-        match error {
-            IoError::PageSizesExhausted { .. } => self
-                .relocator(stream_id)
-                .relocate(RelocationReason::ArenaFull),
-            // The retry reports what is still missing.
-            _ => drop(self.clean_up(stream_id)),
-        }
-    }
-
-    fn clean_up(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        self.streams.stream(stream_id).info.clear_unpinned();
-        self.relocator(stream_id).reclaim()
-    }
-
-    fn relocator(&mut self, stream_id: StreamId) -> DescribedRelocator<'_> {
-        DescribedRelocator::new(&mut self.streams, stream_id, &mut self.failures)
-    }
-
-    fn bind(
-        &mut self,
-        reserved: ManagedMemoryHandle,
-        memory: ManagedMemoryHandle,
-        stream_id: StreamId,
-    ) {
-        self.streams
-            .stream(stream_id)
-            .memory
-            .bind(reserved, memory, 0, &mut self.failures);
     }
 
     /// What a launch is refused for before anything is compiled.
@@ -226,18 +181,51 @@ impl DescribedServer {
         }
     }
 
-    /// Counts the card memory a real server uploads a launch's info to.
-    fn count_info(&mut self, words: Vec<u64>, stream_id: StreamId) -> Result<(), IoError> {
-        if words.is_empty() {
-            return Ok(());
+    /// Takes the memory a real server takes to enqueue the launch: its buffers', resolved, and
+    /// its info's.
+    fn launch_checked(
+        &mut self,
+        kernel: &dyn CubeKernel,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) -> Result<(), ServerError> {
+        self.check_launch(kernel, &count, &bindings)?;
+        let info_upload = self.info_upload;
+        let mut command = self.command(stream_id, bindings.buffers())?;
+        for binding in bindings.buffers() {
+            command.resource(binding.clone())?;
         }
-        let info = &mut self.streams.stream(stream_id).info;
-        match info.stage(&words, CacheMode::Normal, PageUpdate::Allow)? {
-            StagedInfo::Hit(_) => {}
-            StagedInfo::Miss { slot, keep: true } => info.keep(words, slot),
-            StagedInfo::Miss { slot, keep: false } => info.release(slot),
+        let words = info_upload.words(bindings.info);
+        if !words.is_empty() {
+            command.info_resource(words)?;
         }
         Ok(())
+    }
+}
+
+impl ScopedWriter for DescribedServer {
+    type Streams = MultiStream<DescribedStreamSyncer>;
+
+    fn write_streams(&mut self) -> &mut Self::Streams {
+        &mut self.streams
+    }
+
+    fn capturing_mut(&mut self, stream: StreamId) -> Option<&mut StreamCapture> {
+        self.streams
+            .get_mut(&stream)
+            .map(|stream| &mut stream.capturing)
+    }
+}
+
+impl CommandIssuer for DescribedServer {
+    type Driver = DescribedDriver;
+
+    fn issue_command(
+        &mut self,
+        stream_id: StreamId,
+    ) -> Result<Command<'_, DescribedDriver>, ServerError> {
+        self.command(stream_id, [].into_iter())
     }
 }
 
@@ -264,10 +252,12 @@ impl Server for DescribedServer {
         size: u64,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        self.reserve(size, stream_id)
-            .map(|reserved| self.bind(reserved, memory, stream_id))
-            .map_err(ServerError::Io)
-            .inspect_err(|error| self.refuse(error.clone(), stream_id))
+        let initialized = match self.try_initialize_memory(memory, size, stream_id) {
+            Ok(()) => Ok(()),
+            Err(AllocationFailure::Reclaimable(retry)) => self.reclaim_and_initialize(retry),
+            Err(AllocationFailure::Failed(error)) => Err(error),
+        };
+        initialized.inspect_err(|error| self.refuse(error.clone(), stream_id))
     }
 
     fn import_host_memory(
@@ -275,15 +265,7 @@ impl Server for DescribedServer {
         host: HostImport,
         stream_id: StreamId,
     ) -> Result<Handle, ServerError> {
-        let handle = Handle::new(self.service, stream_id, host.size_bytes());
-        let memory = &mut self.streams.stream(stream_id).memory;
-        // A reservation is what releases freed imports otherwise, and a loop of imports makes none.
-        memory.cleanup(Cleanup::Periodic, &mut self.failures);
-        let storage = memory.storage().import_host_memory(&host)?;
-        let reserved = memory.adopt_import(storage);
-        self.bind(reserved, handle.memory.clone(), stream_id);
-
-        Ok(handle)
+        Ok(self.issue_command(stream_id)?.import_host_memory(&host)?)
     }
 
     fn logger(&self) -> Arc<ServerLogger> {
@@ -341,36 +323,39 @@ impl Server for DescribedServer {
         stream_id: StreamId,
         _launch_mode: LaunchMode,
     ) {
-        let launched = self
-            .check_launch(kernel.as_ref(), &count, &bindings)
-            .and_then(|()| {
-                self.count_info(self.info_upload.words(bindings.info), stream_id)
-                    .map_err(ServerError::Io)
-            });
-        if let Err(error) = launched {
+        let written = self.written_buffers(&bindings, None);
+        let outcome = ExecuteScope::launching(
+            self,
+            kernel.id(),
+            stream_id,
+            bindings.buffers_read(None),
+            written,
+        )
+        .execute(|server| server.launch_checked(kernel.as_ref(), count, bindings, stream_id));
+        // A skipped launch reads what an earlier refusal left unwritten, which was reported.
+        if let ScopedOutcome::Failed(error) = outcome {
             self.refuse(error, stream_id);
         }
     }
 
-    fn flush(&mut self, _stream_id: StreamId) -> Result<(), ServerError> {
+    fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let mut command = self.issue_command(stream_id)?;
+        command.flush_drops();
+        command.flush_storage();
         Ok(())
     }
 
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
-        let stream = self.streams.stream(stream_id);
-        Some(StreamMemoryReport {
-            stream: stream_id,
-            pools: stream.memory.memory_report(),
-            auxiliary: vec![stream.info.report()],
-        })
+        self.streams.get_mut(&stream_id)?;
+        Some(self.issue_command(stream_id).ok()?.memory_report())
     }
 
     fn stream_ids(&self) -> Vec<StreamId> {
-        self.streams.ids().collect()
+        self.streams.stream_ids().collect()
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        self.clean_up(stream_id)
+        self.issue_command(stream_id)?.memory_cleanup()
     }
 
     fn start_profile(&mut self, _stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
@@ -391,7 +376,9 @@ impl Server for DescribedServer {
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
-        self.streams.stream(stream_id).memory.mode(mode);
+        if let Ok(mut command) = self.issue_command(stream_id) {
+            command.allocation_mode(mode);
+        }
     }
 }
 

@@ -47,8 +47,8 @@
 //! ```
 
 mod card;
+mod driver;
 mod registry;
-mod relocator;
 mod runtime;
 mod server;
 mod storage;

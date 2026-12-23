@@ -1,91 +1,187 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::AtomicU64},
-};
+use std::sync::{Arc, atomic::AtomicU64};
 
-use cubecl_environment::stream::StreamId;
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
-    config::{CubeClRuntimeConfig, RuntimeConfig},
+    command::DeviceStream,
     info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
-    memory_management::{MemoryConfiguration, MemoryManagement, MemoryManagementOptions},
-    server::ServerError,
+    memory_management::{
+        ErrorGraph, FailureId, MemoryConfiguration, MemoryManagement, MemoryManagementOptions,
+        drop_queue::{FlushingPolicy, PendingDropQueue, StreamSyncer},
+    },
+    server::{BufferBinding, DeviceCaptures, ServerError},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 
 use crate::storage::CountingStorage;
 
-/// What one stream slot of a described card holds.
+/// The fence of a stream that runs nothing: always reached.
+#[derive(Debug)]
+pub struct IdleFence;
+
+impl StreamSyncer for IdleFence {
+    fn sync_host(self) -> Result<(), ServerError> {
+        Ok(())
+    }
+
+    fn is_reached(&self) -> Result<bool, ServerError> {
+        Ok(true)
+    }
+}
+
+/// What one stream of a described card holds.
+#[derive(Debug)]
 pub struct DescribedStream {
-    pub memory: MemoryManagement<CountingStorage>,
-    pub info: InfoMemory<CountingStorage>,
-    /// What was refused since the slot's last sync, in arrival order.
+    pub device_memory: MemoryManagement<CountingStorage>,
+    /// Counted apart from the card: staging memory is the host's.
+    pub host_memory: MemoryManagement<CountingStorage>,
+    pub drop_queue: PendingDropQueue<IdleFence>,
+    pub capturing: StreamCapture,
+    pub info_memory: InfoMemory<CountingStorage>,
+    /// What was refused since the stream's last sync, in arrival order.
     pub refusals: Vec<ServerError>,
 }
 
-/// The streams of a described card: one memory per slot, created on first use, as a real card's
-/// server pools its streams, over one count of the card's bytes.
-pub struct DescribedStreams {
+impl Tainter for DescribedStream {
+    fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
+        self.device_memory.failure(&binding.memory, binding.range())
+    }
+
+    fn taint(&mut self, binding: &BufferBinding, failure: FailureId, failures: &mut ErrorGraph) {
+        self.device_memory
+            .taint(&binding.memory, binding.range(), failure, failures)
+    }
+
+    fn written(&mut self, binding: &BufferBinding, failures: &mut ErrorGraph) {
+        self.device_memory
+            .written(&binding.memory, binding.range(), failures)
+    }
+}
+
+impl DeviceStream for DescribedStream {
+    type Fence = IdleFence;
+    type DeviceStorage = CountingStorage;
+    type HostStorage = CountingStorage;
+    type Signal = ();
+
+    fn device_memory(&self) -> &MemoryManagement<CountingStorage> {
+        &self.device_memory
+    }
+
+    fn device_memory_mut(&mut self) -> &mut MemoryManagement<CountingStorage> {
+        &mut self.device_memory
+    }
+
+    fn host_memory(&mut self) -> &mut MemoryManagement<CountingStorage> {
+        &mut self.host_memory
+    }
+
+    fn drop_queue(&mut self) -> &mut PendingDropQueue<IdleFence> {
+        &mut self.drop_queue
+    }
+
+    fn capturing(&self) -> &StreamCapture {
+        &self.capturing
+    }
+
+    fn capturing_mut(&mut self) -> &mut StreamCapture {
+        &mut self.capturing
+    }
+
+    fn info_memory(&self) -> &InfoMemory<CountingStorage> {
+        &self.info_memory
+    }
+
+    fn info_memory_mut(&mut self) -> &mut InfoMemory<CountingStorage> {
+        &mut self.info_memory
+    }
+
+    fn signal(&self) {}
+
+    fn fence(_signal: ()) -> IdleFence {
+        IdleFence
+    }
+}
+
+/// Creates the streams of a described card, over one count of the card's bytes.
+pub struct DescribedStreamSyncer {
     name: &'static str,
     properties: MemoryDeviceProperties,
     logger: Arc<ServerLogger>,
     card_bytes: Arc<AtomicU64>,
-    /// Keyed by slot, iterated in slot order.
-    slots: BTreeMap<u64, DescribedStream>,
+    captures: DeviceCaptures,
 }
 
-impl DescribedStreams {
+impl DescribedStreamSyncer {
     pub fn new(
         name: &'static str,
         properties: MemoryDeviceProperties,
         logger: Arc<ServerLogger>,
+        captures: DeviceCaptures,
     ) -> Self {
         Self {
             name,
             properties,
             logger,
             card_bytes: Arc::default(),
-            slots: BTreeMap::new(),
+            captures,
         }
     }
+}
 
-    /// The stream of the slot `stream_id` falls in.
-    pub fn stream(&mut self, stream_id: StreamId) -> &mut DescribedStream {
-        let slot = slot_of(stream_id);
+impl EventStreamSyncer for DescribedStreamSyncer {
+    type Stream = DescribedStream;
+    type Event = ();
+
+    fn create_stream(&self) -> Result<DescribedStream, ServerError> {
         let storage = || {
             // The whole card, or Metal's recommended working set: no driver reserves any of it.
             let capacity_bytes = self.properties.max_memory().unwrap_or(u64::MAX);
             CountingStorage::new(capacity_bytes, self.card_bytes.clone())
         };
-        self.slots.entry(slot).or_insert_with(|| DescribedStream {
-            memory: MemoryManagement::from_configuration(
+
+        Ok(DescribedStream {
+            device_memory: MemoryManagement::from_configuration(
                 storage(),
                 &self.properties,
                 MemoryConfiguration::default(),
                 self.logger.clone(),
                 MemoryManagementOptions::new(self.name),
             ),
-            info: InfoMemory::new(storage(), &self.properties, SlotReuse::StreamOrdered),
+            host_memory: MemoryManagement::staging(
+                CountingStorage::new(u64::MAX, Arc::default()),
+                &MemoryDeviceProperties::new(
+                    self.properties.max_page_size,
+                    self.properties.alignment,
+                ),
+                self.logger.clone(),
+                "Pinned CPU Memory",
+            ),
+            drop_queue: PendingDropQueue::new(FlushingPolicy::default()),
+            capturing: StreamCapture::new(&self.captures),
+            info_memory: InfoMemory::new(storage(), &self.properties, SlotReuse::StreamOrdered),
             refusals: Vec::new(),
         })
     }
 
-    /// The stream of the slot `stream_id` falls in, when it was created.
-    pub fn get_mut(&mut self, stream_id: StreamId) -> Option<&mut DescribedStream> {
-        self.slots.get_mut(&slot_of(stream_id))
+    fn handle_cursor(stream: &DescribedStream, binding: &BufferBinding) -> u64 {
+        stream
+            .device_memory
+            .get_cursor(binding.memory.clone())
+            .unwrap_or(u64::MAX)
     }
 
-    pub fn all(&self) -> impl Iterator<Item = &DescribedStream> {
-        self.slots.values()
+    fn flush(_stream: &mut DescribedStream) {}
+
+    fn sync_device(_stream: &mut DescribedStream, _event: ()) -> Result<(), ServerError> {
+        Ok(())
     }
 
-    /// One id per slot created.
-    pub fn ids(&self) -> impl Iterator<Item = StreamId> {
-        self.slots.keys().map(|&value| StreamId { value })
+    fn sync_host(_event: ()) -> Result<(), ServerError> {
+        Ok(())
     }
-}
 
-fn slot_of(stream_id: StreamId) -> u64 {
-    let slot_count = CubeClRuntimeConfig::get().streaming.max_stream_count;
-    stream_id.value % u64::from(slot_count)
+    fn capturing_mut(stream: &mut DescribedStream) -> &mut StreamCapture {
+        &mut stream.capturing
+    }
 }
