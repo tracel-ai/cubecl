@@ -90,6 +90,7 @@ impl DescribedRuntime {
         let devices = Self::describe_group(CardGroup {
             cards: vec![card],
             transport: None,
+            peer_access: Default::default(),
         })?;
         Ok(devices[0].clone())
     }

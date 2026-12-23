@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use cubecl_ir::devices::card::CardReport;
 use cubecl_server::{
-    server::DeviceTransport,
+    server::{DeviceTransport, PeerAccess},
     throughput::{ThroughputKey, ThroughputValue},
 };
 
@@ -21,4 +23,7 @@ pub struct CardGroup {
     pub cards: Vec<CardDescription>,
     /// What moves data between the cards, `None` where only the host does.
     pub transport: Option<DeviceTransport>,
+    /// What the kernels of one card do with the memory of another, keyed by their positions in
+    /// `cards`, the launching one first. A pair left out has [`PeerAccess::None`].
+    pub peer_access: BTreeMap<(usize, usize), PeerAccess>,
 }

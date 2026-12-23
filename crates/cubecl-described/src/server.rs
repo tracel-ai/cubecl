@@ -1,4 +1,7 @@
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use cubecl_common::{
     bytes::Bytes,
@@ -6,12 +9,12 @@ use cubecl_common::{
     future::DynFut,
     profile::ProfileDuration,
 };
-use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
+use cubecl_environment::{backtrace::BackTrace, collections::HashMap, stream::StreamId};
 use cubecl_server::{
     allocator::{ContiguousMemoryLayoutPolicy, PitchedMemoryLayoutPolicy},
     command::{
-        Captures, CollectiveServer, Collectives, Command, CommandIssuer, DeviceResource, Refused,
-        Window,
+        Captures, CollectiveServer, Collectives, Command, CommandIssuer, DeviceResource,
+        PeerLaunch, Refused, Window,
     },
     config::{CubeClRuntimeConfig, RuntimeConfig},
     device::DescribedDevice,
@@ -24,9 +27,10 @@ use cubecl_server::{
         AllocationFailure, ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport,
     },
     server::{
-        BufferBinding, CopyDescriptor, CubeCount, DeviceTransport, Handle, IoError,
-        KernelArguments, LaunchError, ProfileError, ProfilingToken, SendOutcome, SendReport,
-        Server, ServerCommunication, ServerError, ServerStorage, ServerUtilities,
+        BufferBinding, ComputeWait, CopyDescriptor, CubeCount, DeviceTransport, Handle, IoError,
+        KernelArguments, LaunchError, PeerAccess, ProfileError, ProfilingToken, Reduction,
+        SendOutcome, SendReport, Server, ServerCommunication, ServerError, ServerStorage,
+        ServerUtilities,
     },
     storage::{HostImport, ManagedResource},
     stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
@@ -52,6 +56,7 @@ pub struct DescribedServer {
     reported_capacity_bytes: Option<u64>,
     card_bytes: Arc<CardBytes>,
     collectives: Collectives<DescribedDriver, NoEvents>,
+    peer_access: HashMap<DeviceId, PeerAccess>,
     /// Times nothing, since no communication is ever asked to be timed.
     profiler: EventProfiler<NoEvents>,
 }
@@ -84,7 +89,11 @@ impl DescribedServer {
         utilities.stated_throughputs = card.throughputs;
         utilities.device_transport = DeviceTransport::configured(|| card.transport);
 
-        let card_bytes = Arc::<CardBytes>::default();
+        // Apart from every other card's, and never zero.
+        let card_bytes = Arc::new(CardBytes {
+            next_address: AtomicU64::new((u64::from(service.device.index_id) + 1) << 44),
+            ..CardBytes::default()
+        });
         let syncer = DescribedStreamSyncer::new(
             card.name,
             memory_properties,
@@ -111,6 +120,7 @@ impl DescribedServer {
             reported_capacity_bytes: card.reported_capacity_bytes,
             card_bytes,
             collectives: Collectives::new(service.device),
+            peer_access: card.peer_access,
             profiler: EventProfiler::default(),
         }
     }
@@ -259,7 +269,14 @@ impl DescribedServer {
         bindings: KernelArguments,
         stream_id: StreamId,
     ) {
+        let peers = PeerLaunch::new(&bindings, None);
         let written = self.written_buffers(&bindings, None);
+        // A peer's input that carries a failure stops the launch, as one of this card would.
+        if let Some(error) = peers.input_failure() {
+            peers.failed(&error);
+            self.fail_writing(stream_id, written, error);
+            return;
+        }
         let outcome = ExecuteScope::launching(
             self,
             kernel.id(),
@@ -268,10 +285,18 @@ impl DescribedServer {
             written,
         )
         .execute(|server| server.launch_checked(kernel.as_ref(), count, bindings, stream_id));
-        // A skipped launch reads what an earlier refusal left unwritten, which was reported.
-        if let ScopedOutcome::Failed(error) = outcome {
-            self.refuse(error, stream_id);
+        match outcome {
+            ScopedOutcome::Executed(()) => peers.enqueued(),
+            // A skipped launch reads what an earlier refusal left unwritten, which was reported.
+            ScopedOutcome::Skipped(error) => peers.failed(&error),
+            ScopedOutcome::Failed(error) => self.refuse_launch(&peers, error, stream_id),
         }
+    }
+
+    /// Refuses a launch that failed, whose peer destinations carry the failure to their owners.
+    fn refuse_launch(&mut self, peers: &PeerLaunch, error: ServerError, stream_id: StreamId) {
+        peers.failed(&error);
+        self.refuse(error, stream_id);
     }
 
     fn launch_checked(
@@ -350,6 +375,90 @@ impl DeviceService for DescribedServer {
 }
 
 impl ServerCommunication for DescribedServer {
+    fn sync_collective(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        CollectiveServer::sync_collective(self, stream_id)
+    }
+
+    fn comm_init(&mut self, device_ids: Vec<DeviceId>) -> Result<(), ServerError> {
+        CollectiveServer::comm_init(self, device_ids)
+    }
+
+    fn all_reduce(
+        &mut self,
+        src: BufferBinding,
+        dst: BufferBinding,
+        reduction: Reduction,
+        stream_id: StreamId,
+        device_ids: Vec<DeviceId>,
+        wait: ComputeWait,
+    ) -> Result<(), ServerError> {
+        CollectiveServer::all_reduce(self, src, dst, reduction, stream_id, device_ids, wait)
+    }
+
+    fn all_gather(
+        &mut self,
+        src: BufferBinding,
+        dst: BufferBinding,
+        stream_id: StreamId,
+        device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        CollectiveServer::all_gather(self, src, dst, stream_id, device_ids)
+    }
+
+    fn reduce_scatter(
+        &mut self,
+        src: BufferBinding,
+        dst: BufferBinding,
+        reduction: Reduction,
+        stream_id: StreamId,
+        device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        CollectiveServer::reduce_scatter(self, src, dst, reduction, stream_id, device_ids)
+    }
+
+    fn broadcast(
+        &mut self,
+        src: Option<BufferBinding>,
+        dst: BufferBinding,
+        stream_id: StreamId,
+        root: DeviceId,
+        device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        CollectiveServer::broadcast(self, src, dst, stream_id, root, device_ids)
+    }
+
+    fn all_to_all(
+        &mut self,
+        src: BufferBinding,
+        dst: BufferBinding,
+        stream_id: StreamId,
+        device_ids: Vec<DeviceId>,
+    ) -> Result<(), ServerError> {
+        CollectiveServer::all_to_all(self, src, dst, stream_id, device_ids)
+    }
+
+    fn peer_access(&mut self, peer: DeviceId) -> PeerAccess {
+        let access = self.peer_access.get(&peer);
+        access.copied().unwrap_or(PeerAccess::None)
+    }
+
+    fn peer_address(&mut self, binding: BufferBinding) -> Result<u64, ServerError> {
+        // A peer reads these bytes with nothing ordering it behind a failed write here.
+        self.streams.ensure_written([&binding].into_iter())?;
+        let stream_id = binding.stream;
+        Ok(self.issue_command(stream_id)?.resource(binding)?)
+    }
+
+    fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {
+        let Some(stream_id) = written.first().map(|binding| binding.stream) else {
+            return;
+        };
+        match error {
+            Some(error) => self.fail_writing(stream_id, written, error),
+            None => self.streams.written(written.iter()),
+        }
+    }
+
     fn send(
         &mut self,
         desc: CopyDescriptor,
@@ -403,8 +512,9 @@ impl CollectiveServer for DescribedServer {
 
     fn transfer_stream(&self) {}
 
+    // Nothing is ever read or written there.
     fn connect_element(&self) -> &DeviceResource<DescribedDriver> {
-        &()
+        &0
     }
 }
 
@@ -637,7 +747,7 @@ impl ServerStorage for DescribedServer {
         &mut self,
         binding: BufferBinding,
         _stream_id: StreamId,
-    ) -> Result<ManagedResource<()>, ServerError> {
+    ) -> Result<ManagedResource<u64>, ServerError> {
         self.streams.ensure_written([&binding].into_iter())?;
         Err(self.never_computed())
     }
@@ -659,7 +769,9 @@ mod tests {
     };
     use cubecl_server::{
         runtime::Runtime,
-        server::{DeviceTransport, Handle, IoError, ServerError, TransportProvider},
+        server::{
+            DeviceTransport, Handle, IoError, ReduceOperation, ServerError, TransportProvider,
+        },
         storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
         throughput::{
             CachedThroughput, LinkKey, LinkRoute, ThroughputError, ThroughputKey, ThroughputMode,
@@ -720,6 +832,13 @@ mod tests {
             unsafe { BufferArg::from_raw_parts(input.clone(), 2) },
             unsafe { BufferArg::from_raw_parts(output.clone(), 2) },
         );
+    }
+
+    #[cube(launch)]
+    fn copy_from_peer(input: &Peer<[f32]>, output: &mut [f32]) {
+        if ABSOLUTE_POS < output.len() {
+            output[ABSOLUTE_POS] = input[ABSOLUTE_POS];
+        }
     }
 
     /// 600 MiB, in pieces no larger than a page of the card.
@@ -945,6 +1064,7 @@ mod tests {
                 provider: TransportProvider::Rccl,
                 reduces: [ElemType::Float(FloatKind::F32)].into(),
             }),
+            peer_access: Default::default(),
         };
         let devices =
             DescribedRuntime::describe_group(group).expect("the reports should describe cards");
@@ -983,5 +1103,39 @@ mod tests {
             .map(|_| ())
             .expect_err("the send was refused");
         assert!(holds_a_launch_refusal(&error), "{error}");
+    }
+
+    #[test]
+    #[should_panic(expected = "access to the memory of")]
+    fn a_pair_without_stated_access_binds_no_peer_buffer() {
+        let [first, second] = group_of_two();
+        let shared = first
+            .share_with_peers(&first.empty(8))
+            .expect("the card shares its memory");
+        let output = second.empty(8);
+
+        copy_from_peer::launch(
+            &second,
+            CubeCount::new_single(),
+            CubeDim::new_1d(2),
+            unsafe { PeerArg::from_raw_parts(&shared, 2) },
+            unsafe { BufferArg::from_raw_parts(output, 2) },
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot reduce")]
+    fn a_reduction_the_transport_does_not_state_is_refused() {
+        let [mut first, second] = group_of_two();
+        let ids = [&first, &second].map(|card| card.service_id().device);
+        let (src, dst) = (first.empty(8), first.empty(8));
+
+        first.all_reduce(
+            src,
+            dst,
+            ElemType::Float(FloatKind::F16),
+            ids.to_vec(),
+            ReduceOperation::Sum,
+        );
     }
 }
