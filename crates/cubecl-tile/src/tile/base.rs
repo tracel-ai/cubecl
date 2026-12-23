@@ -366,13 +366,14 @@ impl Tile {
     /// ([`with_scratch`](Tile::with_scratch)); held otherwise, it takes none. It takes of its
     /// operands' scales what [`accumulator`](Tile::accumulator) takes.
     ///
-    /// `decoded` is the element the fill decodes operands into, `None` where it decodes none. A
-    /// sum of fragments already held against values the fill decodes needs it: held fragments
-    /// name no element.
+    /// `decoded` is the element the fill decodes operands into, unread for an operand it does not
+    /// decode.
     ///
     /// # Assumptions
     ///
     /// - As [`accumulator_with_decoded`](Tile::accumulator_with_decoded)'s.
+    /// - `decoded` is given where one operand is fragments already held and the fill decodes the
+    ///   other: held fragments name no element.
     ///
     /// # Guarantees
     ///
