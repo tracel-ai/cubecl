@@ -136,7 +136,8 @@ impl DecodeSite {
         }
     }
 
-    /// Whether values landing here are multiplied in their own element rather than in `f32`.
+    /// Whether [`Decoder::scaled`] multiplies values landing here in their own element rather than
+    /// in `f32`.
     fn multiplies_in_element(self) -> bool {
         matches!(self, DecodeSite::Fragment | DecodeSite::Accumulator { .. })
     }
@@ -506,12 +507,11 @@ fn truncates_exact_casts<O: Numeric>() -> comptime_type!(bool) {
     )
 }
 
-/// `values` as `O`, which holds each of them exactly, a NaN as a quiet one.
+/// An even number of `values` as `O`, which holds each of them exactly. A NaN among them is quiet.
 #[cube]
 pub fn cast_exact<F: Numeric, O: Numeric, V: Size>(values: Vector<F, V>) -> Vector<O, V> {
     let truncates = truncates_exact_casts::<O>();
-    let lanes = V::value();
-    if comptime!(truncates && lanes.is_multiple_of(2)) {
+    if comptime!(truncates) {
         top_halves::<O, V>(Vector::cast_from(values))
     } else {
         Vector::<O, V>::cast_from(values)
@@ -991,12 +991,53 @@ mod tests {
         }
     }
 
-    /// Both ends of `ue8m0`'s range, whose products are subnormal or overflow, and values between.
+    /// The scales whose products are all normal, up to those that overflow.
     #[test]
     fn a_bf16_fragment_holds_e2m1_codes_under_power_of_two_scales() {
-        let exponents = [1u32, 2, 3, 64, 126, 127, 128, 200, 252, 253, 254];
-        let normal = exponents.map(|exponent| f32::from_bits(exponent << 23));
-        assert_bf16_fragment_products([2f32.powi(-127)].into_iter().chain(normal));
+        let exponents = [2u32, 3, 64, 126, 127, 128, 200, 252, 253, 254];
+        assert_bf16_fragment_products(exponents.map(|exponent| f32::from_bits(exponent << 23)));
+    }
+
+    #[cube(harness)]
+    fn halved(value: f32) -> f32 {
+        value * 0.5
+    }
+
+    /// `ue8m0`'s two least scales, on a device that keeps `f32` subnormals.
+    #[test]
+    fn a_bf16_fragment_holds_subnormal_products() {
+        if halved::harness::<TestRuntime>(f32::MIN_POSITIVE) == 0.0 {
+            eprintln!("skipped: the device flushes f32 subnormals");
+            return;
+        }
+        assert_bf16_fragment_products([2f32.powi(-127), 2f32.powi(-126)]);
+    }
+
+    #[cube(harness)]
+    fn top_halves_a_lane<N: Size>(values: Vector<f32, N>) -> Vector<f32, N> {
+        widened_a_lane::<N>(top_halves::<bf16, N>(values))
+    }
+
+    /// Checked on every device, the ones whose casts never take it included.
+    #[test]
+    fn the_top_halves_of_a_line_are_its_values_in_order() {
+        if !computes(FloatKind::BF16) {
+            return;
+        }
+        let line = [
+            1.0,
+            -6.0,
+            0.0,
+            2f32.powi(-126),
+            -0.5,
+            448.0,
+            f32::INFINITY,
+            -3.0,
+        ];
+        let whole = top_halves_a_lane::harness::<TestRuntime, Const<8>>(&line);
+        assert!(same_values(&whole, &line), "got {whole:?}");
+        let pair = top_halves_a_lane::harness::<TestRuntime, Const<2>>(&line[..2]);
+        assert!(same_values(&pair, &line[..2]), "got {pair:?}");
     }
 
     /// What the `ue8m0` byte `255` decodes to.

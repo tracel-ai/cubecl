@@ -904,6 +904,8 @@ fn load_e2m1_run_e4m3_f16<T: Numeric, N: Size, WP: Size>(
                     .decode::<f16, u32, Const<1>, Const<8>>(Vector::new(line.extract(w)), 0usize);
                 let scale_f16 = scales_f16.extract(word / scale_read);
                 let scaled_f16 = codes_f16 * Vector::<f16, Const<8>>::new(scale_f16);
+                // Exact in `T`, unchecked on this hot path: `lane_runs_decline` admits one level
+                // of 8-bit scales.
                 let decoded = cast_exact::<f16, T, Const<8>>(scaled_f16);
                 store_decoded_word::<T, N>(fragment, decoded, word, held_row, run);
             }
