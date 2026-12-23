@@ -45,6 +45,7 @@ pub struct DescribedServer {
     utilities: Arc<ServerUtilities>,
     service: ServiceId,
     info_upload: InfoUpload,
+    metal: bool,
     streams: MultiStream<DescribedStreamSyncer>,
     context: (),
     graphs: Captures<DescribedDriver>,
@@ -74,7 +75,7 @@ impl DescribedServer {
             logger.clone(),
             PitchedMemoryLayoutPolicy::new(alignment),
         );
-        if card.contiguous {
+        if card.metal {
             utilities.layout_policy = Box::new(ContiguousMemoryLayoutPolicy::new(alignment));
         }
         utilities.runs_kernels = false;
@@ -99,6 +100,7 @@ impl DescribedServer {
             utilities: Arc::new(utilities),
             service,
             info_upload: card.info_upload,
+            metal: card.metal,
             streams,
             context: (),
             graphs: Captures::default(),
@@ -202,8 +204,28 @@ impl DescribedServer {
         }
     }
 
-    /// Takes the memory a real server takes to enqueue the launch: its buffers', resolved, and
-    /// its info's.
+    fn dispatch(
+        &mut self,
+        kernel: Box<dyn CubeKernel>,
+        count: CubeCount,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) {
+        let written = self.written_buffers(&bindings, None);
+        let outcome = ExecuteScope::launching(
+            self,
+            kernel.id(),
+            stream_id,
+            bindings.buffers_read(None),
+            written,
+        )
+        .execute(|server| server.launch_checked(kernel.as_ref(), count, bindings, stream_id));
+        // A skipped launch reads what an earlier refusal left unwritten, which was reported.
+        if let ScopedOutcome::Failed(error) = outcome {
+            self.refuse(error, stream_id);
+        }
+    }
+
     fn launch_checked(
         &mut self,
         kernel: &dyn CubeKernel,
@@ -212,6 +234,17 @@ impl DescribedServer {
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
         self.check_launch(kernel, &count, &bindings)?;
+        self.take_launch_memory(bindings, stream_id)
+    }
+
+    /// Takes the memory a real server takes to enqueue a launch: its buffers', resolved, and
+    /// its info's.
+    fn take_launch_memory(
+        &mut self,
+        bindings: KernelArguments,
+        stream_id: StreamId,
+    ) -> Result<(), ServerError> {
+        bindings.check_arguments()?;
         let info_upload = self.info_upload;
         let mut command = self.command(stream_id, bindings.buffers())?;
         for binding in bindings.buffers() {
@@ -342,20 +375,16 @@ impl Server for DescribedServer {
         count: CubeCount,
         bindings: KernelArguments,
         stream_id: StreamId,
-        _launch_mode: LaunchMode,
+        launch_mode: LaunchMode,
     ) {
-        let written = self.written_buffers(&bindings, None);
-        let outcome = ExecuteScope::launching(
-            self,
-            kernel.id(),
-            stream_id,
-            bindings.buffers_read(None),
-            written,
-        )
-        .execute(|server| server.launch_checked(kernel.as_ref(), count, bindings, stream_id));
-        // A skipped launch reads what an earlier refusal left unwritten, which was reported.
-        if let ScopedOutcome::Failed(error) = outcome {
-            self.refuse(error, stream_id);
+        match launch_mode {
+            LaunchMode::Execute => self.dispatch(kernel, count, bindings, stream_id),
+            // A planning run's launch claims nothing: what fails here the recorded run reports.
+            LaunchMode::Resolve if !self.metal => {
+                drop(self.take_launch_memory(bindings, stream_id))
+            }
+            // A discarded launch touches no buffer and no info, Metal's planning runs included.
+            LaunchMode::Resolve | LaunchMode::Compile | LaunchMode::Queue => {}
         }
     }
 

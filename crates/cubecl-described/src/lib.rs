@@ -12,6 +12,7 @@
 //! It differs from the card:
 //!
 //! - A compile failure is never found, so passing here does not prove the card accepts it.
+//! - A launch a pass discards, to compile or queue its kernel, is not checked.
 //! - Refusals surface at the stream's next sync.
 //! - Memory figures are estimates: a driver reserves nothing here, and a real peak can be
 //!   higher. The memory available counts what other processes hold only as far as the free

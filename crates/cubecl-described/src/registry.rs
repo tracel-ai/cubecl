@@ -55,7 +55,7 @@ impl CardRegistrar {
             None => description.max_memory,
             Some(free) => Some(description.max_memory.map_or(free, |total| total.min(free))),
         };
-        let (kind, contiguous, info_upload) = match report {
+        let (kind, metal, info_upload) = match report {
             CardReport::Hip { .. } => ("hip", false, InfoUpload::Whole),
             CardReport::Cuda { .. } => ("cuda", false, InfoUpload::DynamicTail),
             CardReport::Metal { .. } => ("metal", true, InfoUpload::Nothing),
@@ -75,7 +75,7 @@ impl CardRegistrar {
             name,
             properties,
             target_properties,
-            contiguous,
+            metal,
             info_upload,
             description,
             capacity_bytes,

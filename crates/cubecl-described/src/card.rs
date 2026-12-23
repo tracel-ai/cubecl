@@ -9,8 +9,8 @@ pub struct Card {
     pub name: &'static str,
     pub properties: DeviceProperties,
     pub target_properties: TargetProperties,
-    /// The card's runtime lays buffers out without a pitch.
-    pub contiguous: bool,
+    /// Apple's runtime, which departs from HIP and CUDA.
+    pub metal: bool,
     pub info_upload: InfoUpload,
     pub description: DeviceDescription,
     /// What its server may hold, `None` where the report bounds nothing.
