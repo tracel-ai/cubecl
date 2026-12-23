@@ -40,7 +40,6 @@ use crate::{
 /// The server of one described card: it counts memory and checks launches, and runs nothing.
 pub struct DescribedServer {
     utilities: Arc<ServerUtilities>,
-    service: ServiceId,
     info_upload: InfoUpload,
     metal: bool,
     streams: MultiStream<DescribedStreamSyncer>,
@@ -95,7 +94,6 @@ impl DescribedServer {
 
         Self {
             utilities: Arc::new(utilities),
-            service,
             info_upload: card.info_upload,
             metal: card.metal,
             streams,
@@ -112,7 +110,11 @@ impl DescribedServer {
         handles: impl Iterator<Item = &'a BufferBinding>,
     ) -> Result<Command<'_, DescribedDriver>, ServerError> {
         let streams = self.streams.resolve(stream_id, handles)?;
-        Ok(Command::new(&mut self.context, streams, self.service))
+        Ok(Command::new(
+            &mut self.context,
+            streams,
+            self.utilities.service,
+        ))
     }
 
     fn is_recording(&mut self, stream_id: StreamId) -> bool {
