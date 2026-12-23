@@ -366,44 +366,22 @@ impl Tile {
     /// ([`with_scratch`](Tile::with_scratch)); held otherwise, it takes none. It takes of its
     /// operands' scales what [`accumulator`](Tile::accumulator) takes.
     ///
+    /// `decoded` is the element the fill decodes operands into, `None` where it decodes none. A
+    /// sum of fragments already held against values the fill decodes needs it: held fragments
+    /// name no element.
+    ///
     /// # Assumptions
     ///
-    /// - As [`accumulator`](Tile::accumulator)'s.
+    /// - As [`accumulator_with_decoded`](Tile::accumulator_with_decoded)'s.
     ///
     /// # Guarantees
     ///
-    /// - As [`accumulator`](Tile::accumulator)'s.
+    /// - As [`accumulator_with_decoded`](Tile::accumulator_with_decoded)'s.
     ///
     /// # Panics
     ///
     /// - As [`accumulator`](Tile::accumulator)'s.
     pub fn rescaled_accumulator<EA: Numeric>(
-        &self,
-        lhs: &Tile,
-        rhs: &Tile,
-        #[comptime] semiring: Semiring,
-        #[comptime] scratch: Scratch,
-    ) -> Tile {
-        self.rescaled_accumulator_with_decoded::<EA>(lhs, rhs, semiring, scratch, comptime!(None))
-    }
-
-    /// Open a [`rescaled_accumulator`](Self::rescaled_accumulator) before staging, declaring the
-    /// element the fill decodes operands into, which a sum contracting fragments already held
-    /// needs: they name no element of their own.
-    ///
-    /// # Assumptions
-    ///
-    /// - As [`accumulator_with_decoded`](Self::accumulator_with_decoded)'s.
-    ///
-    /// # Guarantees
-    ///
-    /// - As [`accumulator_with_decoded`](Self::accumulator_with_decoded)'s, against
-    ///   [`rescaled_accumulator`](Self::rescaled_accumulator).
-    ///
-    /// # Panics
-    ///
-    /// - As [`accumulator`](Self::accumulator)'s.
-    pub fn rescaled_accumulator_with_decoded<EA: Numeric>(
         &self,
         lhs: &Tile,
         rhs: &Tile,

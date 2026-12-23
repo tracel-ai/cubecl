@@ -1058,7 +1058,7 @@ mod tests {
         );
         let out = shared(&scope, &[(M, 16), (N, 16)]);
 
-        let sum = out.__expand_rescaled_accumulator_with_decoded_method::<f32>(
+        let sum = out.__expand_rescaled_accumulator_method::<f32>(
             &scope,
             &held,
             &values(&scope, &[(N, 16), (K, 16)]),
