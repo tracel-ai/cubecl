@@ -18,10 +18,8 @@ impl<'a> ThroughputMeasurer<'a> {
         probe: impl FnOnce() -> Result<ThroughputValue, ThroughputError> + Send,
     ) -> Result<ThroughputValue, ThroughputError> {
         // Before the cache opens: what it holds was measured on a device.
-        let utilities = self.client.utilities();
-        if !utilities.runs_kernels {
-            let stated = utilities.stated_throughputs.get(&key).copied();
-            return stated.ok_or(ThroughputError::Disabled);
+        if !self.client.utilities().runs_kernels {
+            return Err(ThroughputError::Disabled);
         }
 
         let cache = ThroughputCache::get_for_device(self.client.name(), self.client.properties());

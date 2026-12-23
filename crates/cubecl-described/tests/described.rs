@@ -3,17 +3,13 @@ use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
 use cubecl_described::{CardReport, DescribedRuntime};
 use cubecl_environment::{future::block_on, stream::StreamId};
-use cubecl_ir::{
-    ElemType, FloatKind,
-    devices::{Codegen, hip::HipDeviceReport},
-};
+use cubecl_ir::devices::{Codegen, hip::HipDeviceReport};
 use cubecl_server::{
     device::DescribedDevice,
     memory_management::{MemoryScope, StreamMemoryReport},
     runtime::{DeviceKind, Runtime},
     server::Handle,
     storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
-    throughput::{ThroughputKey, ThroughputValue},
     tune::{LocalTuner, Tunable, TunableSet, TuneGroup},
 };
 use std::collections::HashSet;
@@ -441,25 +437,4 @@ fn the_memory_peak_holds_what_no_report_saw() {
     assert!(after < before + TEMPORARY_BYTES, "{before} then {after}");
     let next = client.take_memory_peak_bytes().expect("a described card");
     assert!(next < peak, "{next} after {peak}");
-}
-
-#[test]
-fn a_card_answers_the_throughputs_it_was_described_with() {
-    let elem = ElemType::Float(FloatKind::F32);
-    let key = ThroughputKey::compute(None, elem, elem);
-    let value = ThroughputValue {
-        ops_count: 1000,
-        ..ThroughputValue::ZERO
-    };
-    let report = CardReport::Hip {
-        report: report(1 << 30),
-        codegen: Codegen::Llvm,
-    };
-    let device = DescribedRuntime::describe_with_throughputs(report, None, [(key, value)])
-        .expect("the report should describe a card");
-    let client = DescribedRuntime::client(&device);
-
-    let measured = client.measure_throughput(key, || unreachable!("no kernel runs"));
-
-    assert_eq!(measured.expect("the card was told it"), value);
 }

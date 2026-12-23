@@ -1,9 +1,7 @@
-use cubecl_environment::collections::HashMap;
 use cubecl_ir::{DeviceProperties, TargetProperties};
 use cubecl_server::{
     runtime::DeviceDescription,
     server::{DeviceTransport, MetadataBindingInfo},
-    throughput::{ThroughputKey, ThroughputValue},
 };
 
 /// What a server of one described card starts from.
@@ -23,7 +21,6 @@ pub struct Card {
     /// What the available memory counts down from, `None` where the card's server answers no
     /// figure.
     pub reported_capacity_bytes: Option<u64>,
-    pub throughputs: HashMap<ThroughputKey, ThroughputValue>,
     pub transport: Option<DeviceTransport>,
 }
 

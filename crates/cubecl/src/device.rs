@@ -230,31 +230,6 @@ impl Device {
             .map(Self::Described)
     }
 
-    /// [`described`](Self::described) for a card whose `throughputs` are known, as
-    /// [`describe_with_throughputs`](cubecl_described::DescribedRuntime::describe_with_throughputs).
-    ///
-    /// # Errors
-    ///
-    /// As [`described`](Self::described).
-    #[cfg(feature = "described")]
-    pub fn described_with_throughputs(
-        report: cubecl_described::CardReport,
-        free_bytes: Option<u64>,
-        throughputs: impl IntoIterator<
-            Item = (
-                cubecl_runtime::throughput::ThroughputKey,
-                cubecl_runtime::throughput::ThroughputValue,
-            ),
-        >,
-    ) -> Result<Self, cubecl_described::DescribeError> {
-        cubecl_described::DescribedRuntime::describe_with_throughputs(
-            report,
-            free_bytes,
-            throughputs,
-        )
-        .map(Self::Described)
-    }
-
     /// Devices for cards described together, as
     /// [`describe_group`](cubecl_described::DescribedRuntime::describe_group).
     ///

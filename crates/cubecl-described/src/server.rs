@@ -81,7 +81,6 @@ impl DescribedServer {
             utilities.layout_policy = Box::new(ContiguousMemoryLayoutPolicy::new(alignment));
         }
         utilities.runs_kernels = false;
-        utilities.stated_throughputs = card.throughputs;
         utilities.device_transport = DeviceTransport::configured(|| card.transport);
 
         let card_bytes = Arc::<CardBytes>::default();
@@ -1005,7 +1004,6 @@ mod tests {
                 codegen: Codegen::Llvm,
             },
             free_bytes: None,
-            throughputs: Vec::new(),
         };
         let group = CardGroup {
             cards: vec![card.clone(), card],

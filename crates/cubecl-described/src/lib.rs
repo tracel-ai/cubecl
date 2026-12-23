@@ -26,7 +26,6 @@
 //! - A collective takes elements the card's library may not: only a reduction's are checked,
 //!   against those the transport states.
 //! - Memory is not shared with peers.
-//! - Nothing is measured: a throughput is known only where the card was described with it.
 //! - Refusals surface at the stream's next sync, or as the capture that records them ends.
 //! - Memory figures are estimates: a driver reserves nothing here, and a real peak can be
 //!   higher. The memory available counts what other processes hold only as far as the free

@@ -66,11 +66,7 @@ impl CardRegistrar {
 impl CardRegistrar {
     /// The card of `description` and the kind of its runtime, not yet named or linked.
     fn describe(description: CardDescription) -> Result<(&'static str, Card), DescribeError> {
-        let CardDescription {
-            report,
-            free_bytes,
-            throughputs,
-        } = description;
+        let CardDescription { report, free_bytes } = description;
         let properties = report.to_device_properties()?;
         let target_properties = report.to_target_properties();
         let mut description = Self::description(&report);
@@ -96,7 +92,6 @@ impl CardRegistrar {
             description,
             capacity_bytes,
             reported_capacity_bytes,
-            throughputs: throughputs.into_iter().collect(),
             transport: None,
         };
 
@@ -138,7 +133,6 @@ mod tests {
             cards: vec![CardDescription {
                 report,
                 free_bytes: None,
-                throughputs: Vec::new(),
             }],
             transport: None,
         };
