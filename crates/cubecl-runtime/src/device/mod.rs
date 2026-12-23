@@ -8,6 +8,7 @@
 
 mod cpu;
 mod cuda;
+mod described;
 mod hardware_identity;
 mod hip;
 mod index;
@@ -16,6 +17,7 @@ mod wgpu;
 
 pub use cpu::CpuDevice;
 pub use cuda::CudaDevice;
+pub use described::DescribedDevice;
 pub use hardware_identity::HardwareIdentity;
 pub use hip::AmdDevice;
 pub use metal::MetalDevice;

@@ -737,6 +737,18 @@ pub enum ServerError {
     )]
     Skipped,
 
+    /// The bytes asked about were never computed: the device runs no kernel and holds no
+    /// data. Apart from the other variants, so a caller can tell this from a device that
+    /// failed.
+    #[error("{device} runs no kernel, so no bytes were computed\nBacktrace:\n{backtrace}")]
+    NeverComputed {
+        /// The name of the device asked.
+        device: String,
+        /// The backtrace for this error.
+        #[cfg_attr(serializable, serde(skip))]
+        backtrace: BackTrace,
+    },
+
     /// More than one thing went wrong at once, and the caller is owed all of
     /// them: a read naming buffers that several distinct failures claim, or a
     /// capture that was both doomed and abandoned.

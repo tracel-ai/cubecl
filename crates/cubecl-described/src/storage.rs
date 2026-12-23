@@ -1,0 +1,89 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+use cubecl_environment::{backtrace::BackTrace, collections::HashMap};
+use cubecl_server::{
+    server::IoError,
+    storage::{HostImport, StorageAllocator, StorageHandle, StorageId, StorageUtilization},
+};
+
+/// Counts the bytes a card would hold, and holds none.
+#[derive(Debug)]
+pub struct CountingStorage {
+    capacity_bytes: u64,
+    /// The bytes of every storage of the card, this one's included.
+    card_bytes: Arc<AtomicU64>,
+    allocated_bytes: u64,
+    /// Keyed by allocation.
+    sizes: HashMap<StorageId, u64>,
+    /// The host memory each import keeps alive, which takes none of the card.
+    imports: HashMap<StorageId, HostImport>,
+}
+
+impl CountingStorage {
+    pub(crate) fn new(capacity_bytes: u64, card_bytes: Arc<AtomicU64>) -> Self {
+        Self {
+            capacity_bytes,
+            card_bytes,
+            allocated_bytes: 0,
+            sizes: HashMap::default(),
+            imports: HashMap::default(),
+        }
+    }
+
+    fn handle(id: StorageId, size_bytes: u64) -> StorageHandle {
+        StorageHandle::new(
+            id,
+            StorageUtilization {
+                offset_bytes: 0,
+                size_bytes,
+            },
+        )
+    }
+}
+
+impl StorageAllocator for CountingStorage {
+    type Resource = ();
+
+    fn get(&mut self, _handle: &StorageHandle) -> Self::Resource {}
+
+    fn allocate_bytes(&mut self, size: u64) -> Result<StorageHandle, IoError> {
+        // Pages a discarding process mode leaves unbacked never get here, so it can miss an out
+        // of memory. One thread runs a server, so nothing allocates between the check and the count.
+        let held_bytes = self.card_bytes.load(Ordering::Relaxed);
+        if size > self.capacity_bytes.saturating_sub(held_bytes) {
+            return Err(IoError::OutOfMemory {
+                size,
+                backtrace: BackTrace::capture(),
+            });
+        }
+        let id = StorageId::new();
+        self.card_bytes.fetch_add(size, Ordering::Relaxed);
+        self.allocated_bytes += size;
+        self.sizes.insert(id, size);
+
+        Ok(Self::handle(id, size))
+    }
+
+    fn import_host_memory(&mut self, host: &HostImport) -> Result<StorageHandle, IoError> {
+        let id = StorageId::new();
+        self.imports.insert(id, host.clone());
+
+        Ok(Self::handle(id, host.size_bytes()))
+    }
+
+    fn deallocate(&mut self, id: StorageId) {
+        self.imports.remove(&id);
+        let size = self.sizes.remove(&id).unwrap_or(0);
+        self.card_bytes.fetch_sub(size, Ordering::Relaxed);
+        self.allocated_bytes -= size;
+    }
+
+    fn flush(&mut self) {}
+
+    fn bytes_allocated(&self) -> u64 {
+        self.allocated_bytes
+    }
+}
