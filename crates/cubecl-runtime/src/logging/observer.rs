@@ -67,8 +67,9 @@ pub trait ExecutionObserver: Send + Sync {
 
     /// Observes which candidate a tuner ran for a call, on the thread that
     /// made it, after the candidate ran: a tuner a candidate calls is observed
-    /// before the one that ran the candidate. A call another thread is
-    /// reporting as an observation ends may still arrive.
+    /// before the one that ran the candidate. A tuner called inside a race, or
+    /// by a candidate that then fails, is reported too. A call another thread
+    /// is reporting as an observation ends may still arrive.
     ///
     /// `tuner` is the tuner's name, `place` the device and stream the call was
     /// made on, `key` what the tuner was asked, of the type it is keyed by,
