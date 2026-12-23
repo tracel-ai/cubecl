@@ -215,6 +215,20 @@ impl Device {
         cubecl_described::DescribedRuntime::describe(report).map(Self::Described)
     }
 
+    /// [`described`](Self::described) for a card with `free_bytes` of its memory free.
+    ///
+    /// # Errors
+    ///
+    /// As [`described`](Self::described).
+    #[cfg(feature = "described")]
+    pub fn described_with_free_bytes(
+        report: cubecl_described::CardReport,
+        free_bytes: u64,
+    ) -> Result<Self, cubecl_described::DescribeError> {
+        cubecl_described::DescribedRuntime::describe_with_free_bytes(report, free_bytes)
+            .map(Self::Described)
+    }
+
     /// The CPU device.
     pub fn cpu() -> Result<Self, DeviceUnavailable> {
         Self::named(RuntimeId::Cpu, Self::Cpu(CpuDevice))
@@ -640,6 +654,8 @@ impl Device {
             Self::Wgpu(ref device) => <cubecl_wgpu::WgpuRuntime>::description(device),
             #[cfg(feature = "cpu")]
             Self::Cpu(ref device) => cubecl_cpu::CpuRuntime::description(device),
+            #[cfg(feature = "described")]
+            Self::Described(ref device) => cubecl_described::DescribedRuntime::description(device),
             #[allow(unreachable_patterns)]
             _ => None,
         }

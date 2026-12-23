@@ -1,6 +1,9 @@
 use cubecl_common::device::DeviceId;
 use cubecl_ir::{TargetProperties, devices::card::CardReport};
-use cubecl_server::{device::DescribedDevice, runtime::Runtime};
+use cubecl_server::{
+    device::DescribedDevice,
+    runtime::{DeviceDescription, Runtime},
+};
 use cubecl_zspace::{Shape, Strides, striding::has_pitched_row_major_strides};
 
 use crate::{
@@ -28,6 +31,18 @@ impl DescribedRuntime {
     pub fn describe(report: CardReport) -> Result<DescribedDevice, DescribeError> {
         CardRegistrar::register(report)
     }
+
+    /// [`describe`](Self::describe) for a card with `free_bytes` free: its server holds no more.
+    ///
+    /// # Errors
+    ///
+    /// [`DescribeError`]
+    pub fn describe_with_free_bytes(
+        report: CardReport,
+        free_bytes: u64,
+    ) -> Result<DescribedDevice, DescribeError> {
+        CardRegistrar::register_with_free_bytes(report, free_bytes)
+    }
 }
 
 impl Runtime for DescribedRuntime {
@@ -43,6 +58,10 @@ impl Runtime for DescribedRuntime {
     fn target_properties() -> TargetProperties {
         // Each card states its own to its server.
         TargetProperties::default()
+    }
+
+    fn description(device: &Self::Device) -> Option<DeviceDescription> {
+        CardRegistrar::card(device).map(|card| card.description)
     }
 
     fn enumerate_devices(_type_id: u16) -> Vec<DeviceId> {

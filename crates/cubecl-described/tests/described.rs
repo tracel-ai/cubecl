@@ -7,7 +7,7 @@ use cubecl_ir::devices::{Codegen, hip::HipDeviceReport};
 use cubecl_server::{
     device::DescribedDevice,
     memory_management::{MemoryScope, StreamMemoryReport},
-    runtime::Runtime,
+    runtime::{DeviceKind, Runtime},
     server::Handle,
     storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
     tune::{LocalTuner, Tunable, TunableSet, TuneGroup},
@@ -327,4 +327,46 @@ fn a_graph_output_is_placed_apart_from_its_temporaries() {
 
     assert!(reserved_bytes(&captured) >= reserved_bytes(&eager) + (100 << 20));
     drop((graph, output, captured_output));
+}
+
+#[test]
+fn a_described_card_is_described_from_its_report() {
+    let device = card(1 << 30);
+
+    let description = DescribedRuntime::description(&device).expect("the card is described");
+
+    assert_eq!(description.name, "AMD Radeon");
+    assert_eq!(description.kind, DeviceKind::Discrete);
+    assert_eq!(description.max_memory, Some(1 << 30));
+}
+
+#[test]
+fn the_memory_available_is_what_the_card_does_not_hold() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let before = client.memory_available();
+
+    let held = client.empty(1 << 20);
+
+    let after = client
+        .memory_available()
+        .expect("the card states its memory");
+    assert_eq!(before, Some(1 << 30));
+    assert!(after <= (1 << 30) - (1 << 20));
+    drop(held);
+}
+
+#[test]
+fn a_card_described_with_free_memory_has_no_more_available() {
+    let device = DescribedRuntime::describe_with_free_bytes(
+        CardReport::Hip {
+            report: report(1 << 30),
+            codegen: Codegen::Llvm,
+        },
+        1 << 29,
+    )
+    .expect("the report should describe a card");
+
+    let client = DescribedRuntime::client(&device);
+
+    assert_eq!(client.memory_available(), Some(1 << 29));
 }

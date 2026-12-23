@@ -14,7 +14,8 @@
 //! - A compile failure is never found, so passing here does not prove the card accepts it.
 //! - Refusals surface at the stream's next sync.
 //! - Memory figures are estimates: a driver reserves nothing here, and a real peak can be
-//!   higher.
+//!   higher. The memory available counts what other processes hold only as far as the free
+//!   figure the card was described with says.
 //! - The memory the driver takes for a graph or for compiled code is unknown, and not counted.
 //!
 //! [`DescribedServer`] and [`CountingStorage`] are public only as the runtime's associated types.

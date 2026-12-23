@@ -1,7 +1,10 @@
 use std::sync::Mutex;
 
 use cubecl_ir::devices::{card::CardReport, hip::HipDeviceReportError};
-use cubecl_server::device::DescribedDevice;
+use cubecl_server::{
+    device::DescribedDevice,
+    runtime::{DeviceDescription, DeviceKind},
+};
 
 use crate::card::{Card, InfoUpload};
 
@@ -23,8 +26,35 @@ pub struct CardRegistrar;
 
 impl CardRegistrar {
     pub fn register(report: CardReport) -> Result<DescribedDevice, DescribeError> {
+        Self::add(report, None)
+    }
+
+    pub fn register_with_free_bytes(
+        report: CardReport,
+        free_bytes: u64,
+    ) -> Result<DescribedDevice, DescribeError> {
+        Self::add(report, Some(free_bytes))
+    }
+
+    pub fn card(device: &DescribedDevice) -> Option<Card> {
+        CARDS
+            .lock()
+            .expect("the card registry should not be poisoned")
+            .get(device.index)
+            .cloned()
+    }
+}
+
+impl CardRegistrar {
+    fn add(report: CardReport, free_bytes: Option<u64>) -> Result<DescribedDevice, DescribeError> {
         let properties = report.to_device_properties()?;
         let target_properties = report.to_target_properties();
+        let mut description = Self::description(&report);
+        description.max_memory = properties.memory.max_memory();
+        let capacity_bytes = match free_bytes {
+            None => description.max_memory,
+            Some(free) => Some(description.max_memory.map_or(free, |total| total.min(free))),
+        };
         let (kind, contiguous, info_upload) = match report {
             CardReport::Hip { .. } => ("hip", false, InfoUpload::Whole),
             CardReport::Cuda { .. } => ("cuda", false, InfoUpload::DynamicTail),
@@ -47,17 +77,27 @@ impl CardRegistrar {
             target_properties,
             contiguous,
             info_upload,
+            description,
+            capacity_bytes,
         });
 
         Ok(DescribedDevice::new(index))
     }
 
-    pub fn card(device: &DescribedDevice) -> Option<Card> {
-        CARDS
-            .lock()
-            .expect("the card registry should not be poisoned")
-            .get(device.index)
-            .cloned()
+    /// The card as its driver would name it, its memory left to its properties.
+    fn description(report: &CardReport) -> DeviceDescription {
+        let (name, integrated, physical) = match report {
+            CardReport::Hip { report, .. } => (&report.name, report.integrated, &report.physical),
+            CardReport::Cuda { report, .. } => (&report.name, false, &report.physical),
+            CardReport::Metal { report } => (&report.name, report.unified_memory, &report.physical),
+        };
+        let kind = match integrated {
+            true => DeviceKind::Integrated,
+            false => DeviceKind::Discrete,
+        };
+        let mut description = DeviceDescription::new(name.clone(), kind);
+        description.physical = physical.clone();
+        description
     }
 }
 

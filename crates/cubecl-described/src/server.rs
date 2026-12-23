@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use cubecl_common::{
     bytes::Bytes,
@@ -45,6 +48,9 @@ pub struct DescribedServer {
     streams: MultiStream<DescribedStreamSyncer>,
     context: (),
     graphs: Captures<DescribedDriver>,
+    capacity_bytes: Option<u64>,
+    /// The bytes every storage of the card holds.
+    card_bytes: Arc<AtomicU64>,
 }
 
 impl core::fmt::Debug for DescribedServer {
@@ -73,9 +79,19 @@ impl DescribedServer {
         }
         utilities.runs_kernels = false;
 
-        let streams = MultiStream::new(
+        let card_bytes = Arc::<AtomicU64>::default();
+        let syncer = DescribedStreamSyncer::new(
+            card.name,
+            memory_properties,
             logger.clone(),
-            DescribedStreamSyncer::new(card.name, memory_properties, logger, captures),
+            captures,
+            // The whole card, or Metal's recommended working set: no driver reserves any of it.
+            card.capacity_bytes.unwrap_or(u64::MAX),
+            card_bytes.clone(),
+        );
+        let streams = MultiStream::new(
+            logger,
+            syncer,
             CubeClRuntimeConfig::get().streaming.max_stream_count,
         );
 
@@ -86,6 +102,8 @@ impl DescribedServer {
             streams,
             context: (),
             graphs: Captures::default(),
+            capacity_bytes: card.capacity_bytes,
+            card_bytes,
         }
     }
 
@@ -419,6 +437,12 @@ impl Server for DescribedServer {
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         self.issue_command(stream_id)?.memory_cleanup()
+    }
+
+    fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
+        let held_bytes = self.card_bytes.load(Ordering::Relaxed);
+        self.capacity_bytes
+            .map(|capacity_bytes| capacity_bytes.saturating_sub(held_bytes))
     }
 
     fn start_profile(&mut self, _stream_id: StreamId) -> Result<ProfilingToken, ServerError> {

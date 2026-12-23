@@ -1,5 +1,5 @@
 use cubecl_ir::{DeviceProperties, TargetProperties};
-use cubecl_server::server::MetadataBindingInfo;
+use cubecl_server::{runtime::DeviceDescription, server::MetadataBindingInfo};
 
 /// What a server of one described card starts from.
 #[derive(Clone, Debug)]
@@ -12,6 +12,9 @@ pub struct Card {
     /// The card's runtime lays buffers out without a pitch.
     pub contiguous: bool,
     pub info_upload: InfoUpload,
+    pub description: DeviceDescription,
+    /// What its server may hold, `None` where the report bounds nothing.
+    pub capacity_bytes: Option<u64>,
 }
 
 /// Which words of a launch's info the card's runtime uploads to card memory.

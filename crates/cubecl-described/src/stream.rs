@@ -108,6 +108,7 @@ pub struct DescribedStreamSyncer {
     name: &'static str,
     properties: MemoryDeviceProperties,
     logger: Arc<ServerLogger>,
+    capacity_bytes: u64,
     card_bytes: Arc<AtomicU64>,
     captures: DeviceCaptures,
 }
@@ -118,12 +119,15 @@ impl DescribedStreamSyncer {
         properties: MemoryDeviceProperties,
         logger: Arc<ServerLogger>,
         captures: DeviceCaptures,
+        capacity_bytes: u64,
+        card_bytes: Arc<AtomicU64>,
     ) -> Self {
         Self {
             name,
             properties,
             logger,
-            card_bytes: Arc::default(),
+            capacity_bytes,
+            card_bytes,
             captures,
         }
     }
@@ -134,11 +138,7 @@ impl EventStreamSyncer for DescribedStreamSyncer {
     type Event = ();
 
     fn create_stream(&self) -> Result<DescribedStream, ServerError> {
-        let storage = || {
-            // The whole card, or Metal's recommended working set: no driver reserves any of it.
-            let capacity_bytes = self.properties.max_memory().unwrap_or(u64::MAX);
-            CountingStorage::new(capacity_bytes, self.card_bytes.clone())
-        };
+        let storage = || CountingStorage::new(self.capacity_bytes, self.card_bytes.clone());
 
         Ok(DescribedStream {
             device_memory: MemoryManagement::from_configuration(
