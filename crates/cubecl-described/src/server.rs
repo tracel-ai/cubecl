@@ -719,17 +719,16 @@ mod tests {
     fn a_sync_is_clean_after_a_capture_that_was_retried() {
         let client = client();
         let input = client.empty(1 << 20);
-        let mut kept = Vec::new();
+        let mut _kept = None;
         let mut run_count = 0;
 
         let captured = client.capture(|| {
             run_count += 1;
             let temporary = client.empty(1 << 20);
             launch_copy(&client, &input, &temporary, CubeDim::new_1d(2));
-            // The third run is the first recording: keeping its temporary refuses it.
-            if run_count == 3 {
-                kept.push(temporary);
-            }
+            // The third run is the first recording: keeping its temporary refuses it. The next
+            // run lets it go, or it would hold the room the second recording needs.
+            _kept = (run_count == 3).then_some(temporary);
         });
 
         captured.expect("the retry records the work");
