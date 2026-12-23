@@ -480,6 +480,13 @@ fn cuda_graph_holds_another_streams_input_until_it_drops() {
     graph_streams::a_graph_holds_another_streams_input_until_it_drops::<CudaRuntime>();
 }
 
+/// See [`graph_streams::another_stream_reads_a_recording_streams_memory`].
+#[test]
+fn cuda_another_stream_reads_a_recording_streams_memory() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    graph_streams::another_stream_reads_a_recording_streams_memory::<CudaRuntime>();
+}
+
 /// See [`cubecl_core::runtime_tests::host_memory::test_graph_sees_host_store_to_atomic_range`].
 #[test]
 fn cuda_graph_sees_host_store_to_imported_atomic_range() {
