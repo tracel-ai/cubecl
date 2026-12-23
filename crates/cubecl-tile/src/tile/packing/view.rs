@@ -875,6 +875,15 @@ mod tests {
         assert_eq!(bf16, [0x3F80]);
     }
 
+    /// The bits of each value, a subnormal, an infinity and a NaN among them.
+    #[test]
+    fn a_bf16_line_packs_the_top_half_of_each_value() {
+        let values = [1.0, -6.0, 2f32.powi(-128), f32::NEG_INFINITY, 0.0, f32::NAN];
+        let field = Field::Float(FloatKind::BF16);
+        let words = pack_line::harness::<TestRuntime, Const<3>, Const<6>>(&values, field);
+        assert_eq!(words, [0xC0C0_3F80, 0xFF80_0020, 0x7FC0_0000]);
+    }
+
     /// Eight 4-bit codes to a word, the first in its low bits, a negative one its low bits alone.
     #[test]
     fn a_line_packs_its_first_value_into_the_low_bits() {

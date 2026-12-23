@@ -12,7 +12,7 @@ use half::f16;
 
 use crate::operand::packing::E2M1_PER_WORD;
 use crate::operand::packing::{Field, Packing};
-use crate::tile::packing::view::values_at_decoded;
+use crate::tile::packing::view::{pack_line, values_at_decoded};
 
 /// How a stored field reads back on a device ([`DecodeFacts::decode`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -466,14 +466,12 @@ impl Decoder {
         }
     }
 
-    /// The `NF` values of the stored `line` from `offset` on under `scale`, as `O`, every product
-    /// one `O` holds exactly.
+    /// The `NF` values of the stored `line` from `offset` on under `scale`, as `O`.
     ///
     /// # Assumptions
     ///
-    /// - `O` holds every product exactly, as it does an `e2m1` code's under an `e4m3` or a
-    ///   power-of-two scale: a product it does not hold is truncated rather than rounded where
-    ///   the device emulates its conversion.
+    /// - `O` holds every product exactly, or as the infinity it overflows `f32` to, as it does an
+    ///   `e2m1` code's under an `e4m3` or a power-of-two scale.
     pub fn decode_exact_products<O: Numeric, I: Numeric, WP: Size, NF: Size>(
         &self,
         line: Vector<I, WP>,
@@ -498,42 +496,35 @@ impl Decoder {
 
 /// Whether a cast to `O` of a value it holds exactly takes the top half of the value's `f32`:
 /// `O` is `bf16` and the device emulates the conversion, whose rounding such a value never needs.
-#[allow(clippy::extra_unused_type_parameters)] // Read by the expansion.
 #[cube]
 fn truncates_exact_casts<O: Numeric>() -> comptime_type!(bool) {
-    intrinsic!(|scope| {
-        let facts = DecodeFacts::of_scope(scope);
-        O::elem_type(scope) == ElemType::Float(FloatKind::BF16)
+    let element = elem_type_of::<O>();
+    let facts = decode_facts();
+    comptime!(
+        element == ElemType::Float(FloatKind::BF16)
             && facts.bf16_conversion == ConversionSupport::Emulated
-    })
+    )
 }
 
-/// `values` as `O`, which holds each of them exactly.
+/// `values` as `O`, which holds each of them exactly, a NaN as a quiet one.
 #[cube]
 pub fn cast_exact<F: Numeric, O: Numeric, V: Size>(values: Vector<F, V>) -> Vector<O, V> {
     let truncates = truncates_exact_casts::<O>();
     let lanes = V::value();
     if comptime!(truncates && lanes.is_multiple_of(2)) {
-        truncated_to_bf16::<O, V>(Vector::<f32, V>::cast_from(values))
+        top_halves::<O, V>(Vector::cast_from(values))
     } else {
         Vector::<O, V>::cast_from(values)
     }
 }
 
-/// The top halves of `values`, an even count of them, two to a word: their `bf16` where it holds
-/// each exactly.
+/// The top half of each of an even number of `values`, read as the `bf16` it is.
 #[cube]
-fn truncated_to_bf16<O: Numeric, V: Size>(values: Vector<f32, V>) -> Vector<O, V> {
+fn top_halves<O: Numeric, V: Size>(values: Vector<f32, V>) -> Vector<O, V> {
     let lanes = V::value();
     let size!(P) = comptime!(lanes / 2);
-    let bits = Vector::<u32, V>::reinterpret(values);
-    let mut pairs = Vector::<u32, P>::empty();
-    #[unroll]
-    for p in 0..comptime!(lanes / 2) {
-        let low = bits.extract(2 * p) >> 16u32;
-        pairs.insert(p, low | (bits.extract(2 * p + 1) & 0xffff_0000u32));
-    }
-    Vector::<O, V>::reinterpret(pairs)
+    let field = comptime!(Field::Float(FloatKind::BF16));
+    Vector::<O, V>::reinterpret(pack_line::<P, V>(values, field))
 }
 
 /// Whether `values` values from `offset` on are whole words of placed `e2m1` codes, which byte
@@ -928,44 +919,43 @@ mod tests {
 
     /// `values`, each lane read on its own as a fragment's register is filled.
     #[cube]
-    fn widened_a_lane(values: Vector<bf16, Const<8>>) -> Vector<f32, Const<8>> {
-        let mut widened = Vector::<f32, Const<8>>::empty();
+    fn widened_a_lane<N: Size>(values: Vector<bf16, N>) -> Vector<f32, N> {
+        let lanes = N::value();
+        let mut widened = Vector::<f32, N>::empty();
         #[unroll]
-        for lane in 0..8usize {
+        for lane in 0..lanes {
             widened.insert(lane, f32::cast_from(values.extract(lane)));
         }
         widened
     }
 
-    /// The eight `e2m1` codes of `word` under `scale`, landing in a `bf16` fragment.
+    /// The `N` first `e2m1` codes of `word` under `scale`, landing in a `bf16` fragment.
     #[cube(harness)]
-    fn e2m1_word_in_bf16_fragment(word: u32, scale: f32) -> Vector<f32, Const<8>> {
+    fn e2m1_word_in_bf16_fragment<N: Size>(word: u32, scale: f32) -> Vector<f32, N> {
         let packing = comptime!(Packing::Packed {
             field: Field::Quant(QuantValue::E2M1),
         });
         let decoder = Decoder::new(packing, comptime!(DecodeSite::Fragment));
-        widened_a_lane(
-            decoder.decode_exact_products::<bf16, u32, Const<1>, Const<8>>(
-                Vector::new(word),
-                0usize,
-                scale,
-            ),
-        )
+        widened_a_lane::<N>(decoder.decode_exact_products::<bf16, u32, Const<1>, N>(
+            Vector::new(word),
+            0usize,
+            scale,
+        ))
     }
 
     /// `values`, which `bf16` holds exactly, cast to it.
     #[cube(harness)]
-    fn f16_line_in_bf16(values: Vector<f16, Const<8>>) -> Vector<f32, Const<8>> {
-        widened_a_lane(cast_exact::<f16, bf16, Const<8>>(values))
+    fn f16_line_in_bf16<N: Size>(values: Vector<f16, N>) -> Vector<f32, N> {
+        widened_a_lane::<N>(cast_exact::<f16, bf16, N>(values))
     }
 
-    fn computes_bf16() -> bool {
+    fn computes(kind: FloatKind) -> bool {
         let client = cubecl_runtime::test_client();
-        let usage = (client.properties().features).type_usage(ElemType::Float(FloatKind::BF16));
+        let usage = (client.properties().features).type_usage(ElemType::Float(kind));
         let computes =
             usage.contains(TypeUsage::Conversion) && usage.contains(TypeUsage::Arithmetic);
         if !computes {
-            eprintln!("skipped: the device computes no bf16");
+            eprintln!("skipped: the device computes no {kind:?}");
         }
         computes
     }
@@ -986,12 +976,12 @@ mod tests {
 
     /// Every `e2m1` code under each of `scales` lands in a `bf16` fragment as its exact product.
     fn assert_bf16_fragment_products(scales: impl IntoIterator<Item = f32>) {
-        if !computes_bf16() {
+        if !computes(FloatKind::BF16) {
             return;
         }
         for scale in scales {
             for (word, first) in [(0x7654_3210u32, 0u8), (0xFEDC_BA98, 8)] {
-                let got = e2m1_word_in_bf16_fragment::harness::<TestRuntime>(word, scale);
+                let got = e2m1_word_in_bf16_fragment::harness::<TestRuntime, Const<8>>(word, scale);
                 let want = code_products(first, scale);
                 assert!(
                     same_values(&got, &want),
@@ -1001,11 +991,12 @@ mod tests {
         }
     }
 
-    /// Both ends of the range, whose products are subnormal or overflow, and values between.
+    /// Both ends of `ue8m0`'s range, whose products are subnormal or overflow, and values between.
     #[test]
     fn a_bf16_fragment_holds_e2m1_codes_under_power_of_two_scales() {
         let exponents = [1u32, 2, 3, 64, 126, 127, 128, 200, 252, 253, 254];
-        assert_bf16_fragment_products(exponents.map(|exponent| f32::from_bits(exponent << 23)));
+        let normal = exponents.map(|exponent| f32::from_bits(exponent << 23));
+        assert_bf16_fragment_products([2f32.powi(-127)].into_iter().chain(normal));
     }
 
     /// What the `ue8m0` byte `255` decodes to.
@@ -1023,13 +1014,13 @@ mod tests {
     /// The products of `e2m1` codes and `e4m3` scales, already multiplied in `f16`.
     #[test]
     fn an_f16_line_bf16_holds_is_cast_to_its_values() {
-        if !computes_bf16() {
+        if !computes(FloatKind::BF16) || !computes(FloatKind::F16) {
             return;
         }
         for (first, scale) in [(0u8, 448.0f32), (8, 0.8125), (8, 2f32.powi(-9))] {
             let want = code_products(first, scale);
             let line: Vec<f16> = want.iter().map(|&value| f16::from_f32(value)).collect();
-            let got = f16_line_in_bf16::harness::<TestRuntime>(&line);
+            let got = f16_line_in_bf16::harness::<TestRuntime, Const<8>>(&line);
             assert!(same_values(&got, &want), "got {got:?}, want {want:?}");
         }
     }

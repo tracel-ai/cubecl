@@ -367,8 +367,7 @@ pub fn lane_run_steps<T: Numeric>(#[comptime] shape: MmaShape) -> comptime_type!
 /// # Assumptions
 ///
 /// - A power-of-two (UE8M0) scale, and its product with every code, lies within `T`'s range
-///   (about `2^-24..2^15` for `f16`), as [`DecodeSite::Fragment`] multiplies them in `T`;
-///   outside it the product overflows or underflows.
+///   (about `2^-24..2^15` for `f16`), as its fragment holds the product in `T`.
 #[cube]
 pub fn lane_runs_decline<T: Numeric>(
     src: &Tile,
