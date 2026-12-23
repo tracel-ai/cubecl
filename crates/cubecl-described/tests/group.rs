@@ -1,8 +1,6 @@
 //! The execution observer is process wide, so the tests that install one have a binary to
 //! themselves.
 
-use cubecl_core as cubecl;
-use cubecl_core::prelude::*;
 use cubecl_described::{CardDescription, CardGroup, CardReport, DescribedRuntime};
 use cubecl_environment::future::block_on;
 use cubecl_ir::{
