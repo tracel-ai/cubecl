@@ -202,6 +202,10 @@ impl<'a, D: Driver> Command<'a, D> {
 
     /// Block until no host wait on an event of the current stream is left to the background, which
     /// a capture window needs before it opens.
+    ///
+    /// # Guarantees
+    ///
+    /// As [`ResolvedStreams::settle_releases`].
     pub fn settle_releases(&self) {
         self.streams.settle_releases();
     }

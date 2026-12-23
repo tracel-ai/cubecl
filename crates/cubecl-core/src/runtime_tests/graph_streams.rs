@@ -36,7 +36,7 @@ fn halve_and_add(input: f32, rounds: u32) -> f32 {
 
 const ELEMENTS: usize = 4;
 /// Some tenths of a second of [`add_slowly`], far longer than planning one launch.
-const SLOW_ROUNDS: u32 = 50_000_000;
+const SLOW_ROUNDS: u32 = 200_000_000;
 const LAUNCHES: usize = 10;
 
 /// A graph keeps the memory of another stream its launches read for as long as it lives, and
@@ -102,32 +102,44 @@ pub fn a_recording_opens_after_its_streams_releases<R: Runtime>() {
         )
     });
     let output_bytes = ELEMENTS * core::mem::size_of::<f32>();
-
-    // Releases go in order, so this one holds back those of the planning run below.
-    StreamId { value: 3_200_004 }.executes(|| {
-        let output = client.empty(output_bytes);
+    let (slow, recording) = (StreamId { value: 3_200_004 }, StreamId { value: 3_200_005 });
+    let slow_output = slow.executes(|| client.empty(output_bytes));
+    let output = recording.executes(|| client.empty(output_bytes));
+    let run_slowly = |rounds: u32| {
         add_slowly::launch(
             &client,
             CubeCount::new_single(),
             CubeDim::new_1d(ELEMENTS as u32),
             unsafe { BufferArg::from_raw_parts(slow_input.clone(), ELEMENTS) },
-            unsafe { BufferArg::from_raw_parts(output, ELEMENTS) },
-            SLOW_ROUNDS,
-        );
-        client.flush().unwrap();
+            unsafe { BufferArg::from_raw_parts(slow_output.clone(), ELEMENTS) },
+            rounds,
+        )
+    };
+    let run = || {
+        add_one::launch(
+            &client,
+            CubeCount::new_single(),
+            CubeDim::new_1d(ELEMENTS as u32),
+            unsafe { BufferArg::from_raw_parts(input.clone(), ELEMENTS) },
+            unsafe { BufferArg::from_raw_parts(output.clone(), ELEMENTS) },
+        )
+    };
+    // Compiled first: a compilation would outlast the slow launch.
+    slow.executes(|| {
+        run_slowly(1);
+        client.read_one(slow_output.clone()).unwrap();
+    });
+    recording.executes(|| {
+        run();
+        client.read_one(output.clone()).unwrap();
     });
 
-    StreamId { value: 3_200_005 }.executes(|| {
-        let output = client.empty(output_bytes);
-        let run = || {
-            add_one::launch(
-                &client,
-                CubeCount::new_single(),
-                CubeDim::new_1d(ELEMENTS as u32),
-                unsafe { BufferArg::from_raw_parts(input.clone(), ELEMENTS) },
-                unsafe { BufferArg::from_raw_parts(output.clone(), ELEMENTS) },
-            )
-        };
+    // Releases go in order, so this one holds back those of the planning run below.
+    slow.executes(|| {
+        run_slowly(SLOW_ROUNDS);
+        client.flush().unwrap();
+    });
+    recording.executes(|| {
         client.graph_prepare().unwrap();
         run();
         client.graph_end_run().unwrap();
@@ -141,7 +153,7 @@ pub fn a_recording_opens_after_its_streams_releases<R: Runtime>() {
         let graph = client.stop_capture().expect("the recording seals");
 
         unsafe { graph.replay() }.expect("replay enqueues");
-        let read = client.read_one(output).unwrap();
+        let read = client.read_one(output.clone()).unwrap();
         assert_eq!(f32::from_bytes(&read), &[2.0, 3.0, 4.0, 5.0]);
     });
 }
