@@ -126,6 +126,19 @@ impl DescribedServer {
 
     fn refuse(&mut self, error: ServerError, stream_id: StreamId) {
         log::error!("{}: {error}", self.utilities.name);
+        // A recording's refusal dooms its graph, which reports it as the capture ends.
+        if !self.dooms_graph(stream_id) {
+            self.keep_refusal(error, stream_id);
+        }
+    }
+
+    fn dooms_graph(&mut self, issuer: StreamId) -> bool {
+        self.streams.get_mut(&issuer).is_some_and(|stream| {
+            stream.capturing.is_recording() && stream.capturing.is_owned_by(issuer)
+        })
+    }
+
+    fn keep_refusal(&mut self, error: ServerError, stream_id: StreamId) {
         if let Ok(mut streams) = self.streams.resolve(stream_id, [].into_iter()) {
             streams.current_mut().refusals.push(error);
         }
@@ -662,7 +675,7 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_refused_in_a_capture_fails_it() {
+    fn a_capture_that_failed_reports_at_its_end_alone() {
         let client = client();
         let input = client.empty(8);
         let output = client.empty(8);
@@ -671,6 +684,30 @@ mod tests {
             client.capture(|| launch_copy(&client, &input, &output, CubeDim::new_1d(100_000)));
 
         assert!(captured.is_err(), "the recording misses the refused launch");
+        block_on(client.sync()).expect("the capture reported the refusal");
+    }
+
+    #[test]
+    fn a_sync_is_clean_after_a_capture_that_was_retried() {
+        let client = client();
+        let input = client.empty(1 << 20);
+        let mut kept = Vec::new();
+        let mut run_count = 0;
+
+        let captured = client.capture(|| {
+            run_count += 1;
+            let temporary = client.empty(1 << 20);
+            launch_copy(&client, &input, &temporary, CubeDim::new_1d(2));
+            // The third run is the first recording: keeping its temporary refuses it.
+            if run_count == 3 {
+                kept.push(temporary);
+            }
+        });
+
+        captured.expect("the retry records the work");
+        // Two planning runs, a refused recording, one more planning run, a recording.
+        assert_eq!(run_count, 5);
+        block_on(client.sync()).expect("a retried capture leaves nothing to report");
     }
 
     #[test]
