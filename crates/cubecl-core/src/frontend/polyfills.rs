@@ -732,8 +732,8 @@ pub mod bitwise {
 pub mod plane {
     use super::*;
     use crate::prelude::{
-        CUBE_DIM, CubeAdd, CubeMul, CubePartialOrd, PLANE_DIM, UNIT_POS_PLANE, max, min,
-        plane_shuffle_up, plane_shuffle_xor, select,
+        CUBE_DIM, CubeAdd, CubeMul, CubePartialOrd, PLANE_DIM, UNIT_POS, UNIT_POS_PLANE, max, min,
+        plane_broadcast, plane_shuffle_down, plane_shuffle_up, plane_shuffle_xor, select,
     };
 
     #[cube]
@@ -772,33 +772,48 @@ pub mod plane {
     }
 
     #[cube]
-    fn plane_dim_checked() -> u32 {
-        min(PLANE_DIM, CUBE_DIM)
+    fn active_in_plane() -> u32 {
+        let plane_base = UNIT_POS - UNIT_POS_PLANE;
+        min(PLANE_DIM, CUBE_DIM - plane_base)
     }
 
     #[cube]
     pub fn plane_reduce<T: Scalar, N: Size, Op: PlaneOp<T, N>>(val: Vector<T, N>) -> Vector<T, N> {
-        let plane_dim = plane_dim_checked();
+        let active = active_in_plane();
         let mut acc = val;
         let mut offset = 1;
-        while offset < plane_dim {
-            acc = Op::apply(acc, plane_shuffle_xor(acc, offset));
-            offset *= 2;
+        // Full power-of-2 planes keep the butterfly XOR loop strictly within active lanes.
+        if active == PLANE_DIM && (PLANE_DIM & (PLANE_DIM - 1)) == 0 {
+            while offset < PLANE_DIM {
+                acc = Op::apply(acc, plane_shuffle_xor(acc, offset));
+                offset *= 2;
+            }
+            acc
+        } else {
+            // Partial or non-power-of-2 planes: keep shuffles unconditional across active lanes
+            // and guard only the accumulation so inactive lanes are never combined.
+            while offset < active {
+                let other = plane_shuffle_down(acc, offset);
+                if UNIT_POS_PLANE + offset < active {
+                    acc = Op::apply(acc, other);
+                }
+                offset *= 2;
+            }
+            plane_broadcast(acc, 0u32)
         }
-        acc
     }
 
     #[cube]
     pub fn plane_reduce_inclusive<T: Scalar, N: Size, Op: PlaneOp<T, N>>(
         val: Vector<T, N>,
     ) -> Vector<T, N> {
-        let plane_dim = plane_dim_checked();
+        let active = active_in_plane();
         let mut acc = val;
         let mut offset = 1;
-        while offset < plane_dim {
-            let tmp = Op::apply(acc, plane_shuffle_up(acc, offset));
+        while offset < active {
+            let other = plane_shuffle_up(acc, offset);
             if UNIT_POS_PLANE >= offset {
-                acc = tmp;
+                acc = Op::apply(acc, other);
             }
             offset *= 2;
         }
