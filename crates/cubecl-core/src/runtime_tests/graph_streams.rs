@@ -21,12 +21,17 @@ fn add_one(input: &[f32], output: &mut [f32]) {
 #[cube(launch)]
 fn add_slowly(input: &[f32], output: &mut [f32], rounds: u32) {
     if ABSOLUTE_POS < output.len() {
-        let mut value = input[ABSOLUTE_POS];
-        for _ in 0..rounds {
-            value = value * 0.5 + input[ABSOLUTE_POS];
-        }
-        output[ABSOLUTE_POS] = value;
+        output[ABSOLUTE_POS] = halve_and_add(input[ABSOLUTE_POS], rounds);
     }
+}
+
+#[cube]
+fn halve_and_add(input: f32, rounds: u32) -> f32 {
+    let mut value = input;
+    for _ in 0..rounds {
+        value = value * 0.5 + input;
+    }
+    value
 }
 
 const ELEMENTS: usize = 4;
@@ -103,7 +108,7 @@ pub fn a_recording_opens_after_its_streams_releases<R: Runtime>() {
         let output = client.empty(output_bytes);
         add_slowly::launch(
             &client,
-            CubeCount::Static(1, 1, 1),
+            CubeCount::new_single(),
             CubeDim::new_1d(ELEMENTS as u32),
             unsafe { BufferArg::from_raw_parts(slow_input.clone(), ELEMENTS) },
             unsafe { BufferArg::from_raw_parts(output, ELEMENTS) },
@@ -117,7 +122,7 @@ pub fn a_recording_opens_after_its_streams_releases<R: Runtime>() {
         let run = || {
             add_one::launch(
                 &client,
-                CubeCount::Static(1, 1, 1),
+                CubeCount::new_single(),
                 CubeDim::new_1d(ELEMENTS as u32),
                 unsafe { BufferArg::from_raw_parts(input.clone(), ELEMENTS) },
                 unsafe { BufferArg::from_raw_parts(output.clone(), ELEMENTS) },

@@ -95,9 +95,8 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
     pub fn settle(&self) {
         let (settled, wait) = std::sync::mpsc::sync_channel(1);
         // Either end failing means the thread is gone, and it waits on nothing.
-        if self.sender().send(GcMessage::Settle(settled)).is_ok() {
-            let _ = wait.recv();
-        }
+        let _ = self.sender().send(GcMessage::Settle(settled));
+        let _ = wait.recv();
     }
 }
 
@@ -106,8 +105,7 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
         // Runs from `ResolvedStreams::drop`; if the collector thread panicked, leaking `pinned`
         // avoids a double-panic abort and prevents releasing memory whose event never completed.
         if let Err(err) = self.sender().send(GcMessage::Release(task)) {
-            log::error!("the stream garbage collector stopped; leaking pinned shared bindings");
-            core::mem::forget(err.0);
+            leak_unsent(err.0);
         }
     }
 
@@ -116,6 +114,11 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
             .as_ref()
             .expect("the sender should live until the collector is dropped")
     }
+}
+
+fn leak_unsent<E>(message: GcMessage<E>) {
+    log::error!("the stream garbage collector stopped; leaking pinned shared bindings");
+    core::mem::forget(message);
 }
 
 /// Wait `task`'s event and release what it pins.
