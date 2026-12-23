@@ -17,6 +17,16 @@ fn kernel_test_sync_cube(out: &mut [u32], #[comptime] units: usize) {
     }
 }
 
+// Preserve two rows where possible. An odd CPU worker limit must still
+// launch one unit for every output element checked by the test.
+fn sync_test_dim(units: u32) -> CubeDim {
+    if units.is_multiple_of(2) {
+        CubeDim::new_2d(units / 2, 2)
+    } else {
+        CubeDim::new_1d(units)
+    }
+}
+
 pub fn test_sync_cube<R: Runtime>(client: Client) {
     // Clamp the cube dim to the device's limit (e.g. the core count on CPU).
     let max_units = client.properties().hardware.max_units_per_cube;
@@ -297,7 +307,7 @@ pub fn test_sync_cube_shared<R: Runtime>(client: Client) {
     kernel_test_sync_cube_shared::launch::<f32>(
         &client,
         CubeCount::Static(1, 1, 1),
-        CubeDim::new_2d(max_cube_count / 2, 2),
+        sync_test_dim(max_cube_count),
         unsafe { BufferArg::from_raw_parts(handle.clone(), max_cube_count as usize) },
     );
 
@@ -386,7 +396,7 @@ pub fn test_workgroup_uniform_load<R: Runtime>(client: Client) {
     kernel_test_workgroup_uniform_load::launch(
         &client,
         CubeCount::Static(1, 1, 1),
-        CubeDim::new_2d(max_cube_count / 2, 2),
+        sync_test_dim(max_cube_count),
         unsafe { BufferArg::from_raw_parts(handle.clone(), max_cube_count as usize) },
     );
 
@@ -426,7 +436,7 @@ pub fn test_workgroup_uniform_load_atomic<R: Runtime>(client: Client) {
     kernel_test_workgroup_uniform_load_atomic::launch(
         &client,
         CubeCount::Static(1, 1, 1),
-        CubeDim::new_2d(max_cube_count / 2, 2),
+        sync_test_dim(max_cube_count),
         unsafe { BufferArg::from_raw_parts(handle.clone(), max_cube_count as usize) },
     );
 
@@ -449,17 +459,15 @@ fn kernel_test_workgroup_uniform_load_vec<N: Size>(out: &mut [Vector<f32, N>]) {
 pub fn test_workgroup_uniform_load_vec<R: Runtime>(client: Client) {
     let lanes = 4usize;
     let max_cube_count = std::cmp::min(64, client.properties().hardware.max_units_per_cube);
-    let output = client.create_from_slice(f32::as_bytes(&vec![
-        0.0f32;
-        max_cube_count as usize * lanes
-    ]));
+    let scalars = max_cube_count as usize * lanes;
+    let output = client.create_from_slice(f32::as_bytes(&vec![0.0f32; scalars]));
 
     kernel_test_workgroup_uniform_load_vec::launch(
         &client,
         CubeCount::Static(1, 1, 1),
-        CubeDim::new_2d(max_cube_count / 2, 2),
+        sync_test_dim(max_cube_count),
         lanes,
-        unsafe { BufferArg::from_raw_parts(output.clone(), 64) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), scalars) },
     );
 
     let actual = client.read_one_unchecked(output);
@@ -508,7 +516,7 @@ pub fn test_workgroup_uniform_load_synchronizes<R: Runtime>(client: Client) {
     kernel_test_workgroup_uniform_load_synchronizes::launch(
         &client,
         CubeCount::Static(1, 1, 1),
-        CubeDim::new_2d(units / 2, 2),
+        sync_test_dim(units),
         unsafe { BufferArg::from_raw_parts(handle.clone(), units as usize) },
     );
 
@@ -548,7 +556,7 @@ pub fn test_workgroup_uniform_load_atomic_synchronizes<R: Runtime>(client: Clien
     kernel_test_workgroup_uniform_load_atomic_synchronizes::launch(
         &client,
         CubeCount::Static(1, 1, 1),
-        CubeDim::new_2d(units / 2, 2),
+        sync_test_dim(units),
         unsafe { BufferArg::from_raw_parts(handle.clone(), units as usize) },
     );
 
