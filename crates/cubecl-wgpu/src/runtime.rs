@@ -706,6 +706,7 @@ fn adapter_fingerprint(
     vendor: u32,
     device: u32,
     name: &str,
+    plane_size: Option<u32>,
 ) -> String {
     let prefix = match backend {
         wgpu::Backend::Vulkan if options.supports_vulkan_compiler => "spirv",
@@ -713,10 +714,15 @@ fn adapter_fingerprint(
         wgpu::Backend::Metal => "wgsl_metal",
         _ => "wgsl",
     };
-    if vendor == 0 && device == 0 && !name.is_empty() {
+    let identity = if vendor == 0 && device == 0 && !name.is_empty() {
         format!("{prefix}_{name}")
     } else {
         format!("{prefix}_{vendor}_{device}")
+    };
+    // Measurements at a requested Vulkan width cannot be reused at the driver's default.
+    match (backend, plane_size) {
+        (wgpu::Backend::Vulkan, Some(size)) => format!("{identity}_plane{size}"),
+        _ => identity,
     }
 }
 
@@ -824,18 +830,6 @@ fn try_create_compute_server<C: WgpuCompiler>(
         TimingMethod::System
     };
 
-    // The adapter's vendor/device pair, which is what `WgpuServer` keys its
-    // SPIR-V store on. Reported unconditionally, even in a WGSL-only build that
-    // persists no compiled code: the measurement caches (autotune, throughput)
-    // are named by it beside the adapter name, which alone is not an identity.
-    // A requested plane size is part of it, since what was measured under the driver's own choice
-    // does not hold at another width.
-    let requested_plane = plane_size.map_or_else(String::new, |size| format!("_plane{size}"));
-    let fingerprint = format!(
-        "spirv_{}_{}{requested_plane}",
-        adapter_info.vendor, adapter_info.device
-    );
-
     let mut device_props = DeviceProperties::new(
         Default::default(),
         mem_props,
@@ -843,7 +837,8 @@ fn try_create_compute_server<C: WgpuCompiler>(
         time_measurement,
         DeviceIdentity {
             name: adapter_info.name.clone(),
-            fingerprint,
+            // Compiler selection finishes in register_features below.
+            fingerprint: String::new(),
             physical: backend::physical_device(&setup.adapter, &adapter_info),
         },
     );
@@ -876,6 +871,7 @@ fn try_create_compute_server<C: WgpuCompiler>(
         adapter_info.vendor,
         adapter_info.device,
         &adapter_info.name,
+        plane_size,
     );
     #[cfg(feature = "spirv")]
     if device_props.features.host_memory_import {
@@ -1436,16 +1432,41 @@ mod device_tests {
         };
         let wgsl = WgpuCompilationOptions::default();
         assert_eq!(
-            adapter_fingerprint(wgpu::Backend::Metal, &msl, 0, 0, "Apple M4"),
+            adapter_fingerprint(wgpu::Backend::Metal, &msl, 0, 0, "Apple M4", None),
             "msl_Apple M4"
         );
         assert_eq!(
-            adapter_fingerprint(wgpu::Backend::Metal, &wgsl, 0, 0, "Apple M4"),
+            adapter_fingerprint(wgpu::Backend::Metal, &wgsl, 0, 0, "Apple M4", None),
             "wgsl_metal_Apple M4"
         );
         assert_eq!(
-            adapter_fingerprint(wgpu::Backend::Vulkan, &spirv, 0x1002, 0x1586, "AMD"),
+            adapter_fingerprint(wgpu::Backend::Vulkan, &spirv, 0x1002, 0x1586, "AMD", None),
             "spirv_4098_5510"
         );
+    }
+
+    #[test]
+    fn adapter_fingerprint_separates_vulkan_plane_sizes() {
+        for (supports_vulkan_compiler, prefix) in [(true, "spirv"), (false, "wgsl")] {
+            let options = WgpuCompilationOptions {
+                supports_vulkan_compiler,
+                ..Default::default()
+            };
+            for (vendor, device, id) in [(0x1002, 0x1586, "4098_5510"), (0, 0, "AMD")] {
+                let key = |size| {
+                    adapter_fingerprint(
+                        wgpu::Backend::Vulkan,
+                        &options,
+                        vendor,
+                        device,
+                        "AMD",
+                        size,
+                    )
+                };
+                assert_eq!(key(None), format!("{prefix}_{id}"));
+                assert_eq!(key(Some(32)), format!("{prefix}_{id}_plane32"));
+                assert_eq!(key(Some(64)), format!("{prefix}_{id}_plane64"));
+            }
+        }
     }
 }
