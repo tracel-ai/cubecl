@@ -93,6 +93,9 @@ pub fn a_graph_holds_another_streams_input_until_it_drops<R: Runtime>() {
 
 /// A recording seals although memory its planning run bound was still waiting to be released when
 /// its window was asked for: the wait on this stream's work is over before the window opens.
+///
+/// Recorded on two streams: HIP shares its few hardware queues between streams, and on the queue
+/// of the slow launch the planning run ends only after it, with nothing left to release.
 pub fn a_recording_opens_after_its_streams_releases<R: Runtime>() {
     let client = R::client(&Default::default());
     let (input, slow_input) = StreamId { value: 3_200_003 }.executes(|| {
@@ -102,9 +105,8 @@ pub fn a_recording_opens_after_its_streams_releases<R: Runtime>() {
         )
     });
     let output_bytes = ELEMENTS * core::mem::size_of::<f32>();
-    let (slow, recording) = (StreamId { value: 3_200_004 }, StreamId { value: 3_200_005 });
+    let slow = StreamId { value: 3_200_004 };
     let slow_output = slow.executes(|| client.empty(output_bytes));
-    let output = recording.executes(|| client.empty(output_bytes));
     let run_slowly = |rounds: u32| {
         add_slowly::launch(
             &client,
@@ -115,7 +117,7 @@ pub fn a_recording_opens_after_its_streams_releases<R: Runtime>() {
             rounds,
         )
     };
-    let run = || {
+    let run = |output: &Handle| {
         add_one::launch(
             &client,
             CubeCount::new_single(),
@@ -129,31 +131,35 @@ pub fn a_recording_opens_after_its_streams_releases<R: Runtime>() {
         run_slowly(1);
         client.read_one(slow_output.clone()).unwrap();
     });
-    recording.executes(|| {
-        run();
-        client.read_one(output.clone()).unwrap();
-    });
 
-    // Releases go in order, so this one holds back those of the planning run below.
-    slow.executes(|| {
-        run_slowly(SLOW_ROUNDS);
-        client.flush().unwrap();
-    });
-    recording.executes(|| {
-        client.graph_prepare().unwrap();
-        run();
-        client.graph_end_run().unwrap();
-        client.start_capture().unwrap();
-        // Holds the window open past a release still waiting, which would void the recording.
-        let start = Instant::now();
-        while input.memory.is_bound() && start.elapsed() < Duration::from_secs(10) {
-            std::thread::yield_now();
-        }
-        run();
-        let graph = client.stop_capture().expect("the recording seals");
+    for recording in [3_200_005, 3_200_006].map(|value| StreamId { value }) {
+        let output = recording.executes(|| {
+            let output = client.empty(output_bytes);
+            run(&output);
+            client.read_one(output.clone()).unwrap();
+            output
+        });
+        // Releases go in order, so this one holds back those of the planning run below.
+        slow.executes(|| {
+            run_slowly(SLOW_ROUNDS);
+            client.flush().unwrap();
+        });
+        recording.executes(|| {
+            client.graph_prepare().unwrap();
+            run(&output);
+            client.graph_end_run().unwrap();
+            client.start_capture().unwrap();
+            // Holds the window open past a release still waiting, which would void the recording.
+            let start = Instant::now();
+            while input.memory.is_bound() && start.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            run(&output);
+            let graph = client.stop_capture().expect("the recording seals");
 
-        unsafe { graph.replay() }.expect("replay enqueues");
-        let read = client.read_one(output.clone()).unwrap();
-        assert_eq!(f32::from_bytes(&read), &[2.0, 3.0, 4.0, 5.0]);
-    });
+            unsafe { graph.replay() }.expect("replay enqueues");
+            let read = client.read_one(output).unwrap();
+            assert_eq!(f32::from_bytes(&read), &[2.0, 3.0, 4.0, 5.0]);
+        });
+    }
 }
