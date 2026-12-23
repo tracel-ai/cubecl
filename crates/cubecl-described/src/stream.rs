@@ -111,6 +111,7 @@ pub struct DescribedStreamSyncer {
     capacity_bytes: u64,
     card_bytes: Arc<AtomicU64>,
     captures: DeviceCaptures,
+    releases_at_flush: bool,
 }
 
 impl DescribedStreamSyncer {
@@ -121,6 +122,7 @@ impl DescribedStreamSyncer {
         captures: DeviceCaptures,
         capacity_bytes: u64,
         card_bytes: Arc<AtomicU64>,
+        releases_at_flush: bool,
     ) -> Self {
         Self {
             name,
@@ -129,6 +131,7 @@ impl DescribedStreamSyncer {
             capacity_bytes,
             card_bytes,
             captures,
+            releases_at_flush,
         }
     }
 }
@@ -138,7 +141,13 @@ impl EventStreamSyncer for DescribedStreamSyncer {
     type Event = ();
 
     fn create_stream(&self) -> Result<DescribedStream, ServerError> {
-        let storage = || CountingStorage::new(self.capacity_bytes, self.card_bytes.clone());
+        let storage = || {
+            CountingStorage::new(
+                self.capacity_bytes,
+                self.card_bytes.clone(),
+                self.releases_at_flush,
+            )
+        };
 
         Ok(DescribedStream {
             device_memory: MemoryManagement::from_configuration(
@@ -149,7 +158,7 @@ impl EventStreamSyncer for DescribedStreamSyncer {
                 MemoryManagementOptions::new(self.name),
             ),
             host_memory: MemoryManagement::staging(
-                CountingStorage::new(u64::MAX, Arc::default()),
+                CountingStorage::new(u64::MAX, Arc::default(), false),
                 &MemoryDeviceProperties::new(
                     self.properties.max_page_size,
                     self.properties.alignment,

@@ -20,16 +20,26 @@ pub struct CountingStorage {
     sizes: HashMap<StorageId, u64>,
     /// The host memory each import keeps alive, which takes none of the card.
     imports: HashMap<StorageId, HostImport>,
+    /// HIP and CUDA give a page back at the next flush, Metal at once.
+    releases_at_flush: bool,
+    /// Deallocated and not yet given back.
+    deallocations: Vec<StorageId>,
 }
 
 impl CountingStorage {
-    pub(crate) fn new(capacity_bytes: u64, card_bytes: Arc<AtomicU64>) -> Self {
+    pub(crate) fn new(
+        capacity_bytes: u64,
+        card_bytes: Arc<AtomicU64>,
+        releases_at_flush: bool,
+    ) -> Self {
         Self {
             capacity_bytes,
             card_bytes,
             allocated_bytes: 0,
             sizes: HashMap::default(),
             imports: HashMap::default(),
+            releases_at_flush,
+            deallocations: Vec::new(),
         }
     }
 
@@ -75,13 +85,20 @@ impl StorageAllocator for CountingStorage {
     }
 
     fn deallocate(&mut self, id: StorageId) {
-        self.imports.remove(&id);
-        let size = self.sizes.remove(&id).unwrap_or(0);
-        self.card_bytes.fetch_sub(size, Ordering::Relaxed);
-        self.allocated_bytes -= size;
+        self.deallocations.push(id);
+        if !self.releases_at_flush {
+            self.flush();
+        }
     }
 
-    fn flush(&mut self) {}
+    fn flush(&mut self) {
+        for id in self.deallocations.drain(..) {
+            self.imports.remove(&id);
+            let size = self.sizes.remove(&id).unwrap_or(0);
+            self.card_bytes.fetch_sub(size, Ordering::Relaxed);
+            self.allocated_bytes -= size;
+        }
+    }
 
     fn bytes_allocated(&self) -> u64 {
         self.allocated_bytes

@@ -89,6 +89,7 @@ impl DescribedServer {
             // The whole card, or Metal's recommended working set: no driver reserves any of it.
             card.capacity_bytes.unwrap_or(u64::MAX),
             card_bytes.clone(),
+            !card.metal,
         );
         let streams = MultiStream::new(
             logger,
