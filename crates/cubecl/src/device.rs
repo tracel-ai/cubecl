@@ -68,6 +68,7 @@ pub enum Device {
 /// build that can read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
+#[non_exhaustive]
 pub enum RuntimeId {
     /// The CUDA runtime.
     Cuda = 0,
