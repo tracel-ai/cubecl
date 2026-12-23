@@ -22,6 +22,8 @@ impl MathLibrary for Ocml {
     /// ocml has no `bf16` functions, so a `bf16` call evaluates the `f32` one.
     fn symbol(&self, base: &str, width: FloatWidth) -> Option<(String, FloatWidth)> {
         let width = match width {
+            // Vectorized half asin can return garbage at the endpoints on gfx1151.
+            FloatWidth::F16 if base == "asin" => FloatWidth::F32,
             FloatWidth::BF16 => FloatWidth::F32,
             width => width,
         };
@@ -48,6 +50,10 @@ mod tests {
 
     #[test]
     fn a_symbol_is_named_for_the_width_it_answers_at() {
+        assert_eq!(
+            Ocml.symbol("asin", FloatWidth::F16),
+            Some(("__ocml_asin_f32".to_string(), FloatWidth::F32))
+        );
         assert_eq!(
             Ocml.symbol("atan2", FloatWidth::F32),
             Some(("__ocml_atan2_f32".to_string(), FloatWidth::F32))
