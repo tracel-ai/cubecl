@@ -17,7 +17,7 @@ use cubecl_server::{
     },
     memory_management::MemoryScope,
     runtime::Runtime,
-    server::{Collective, DeviceTransport, PeerAccess, ReduceOperation, TransportProvider},
+    server::{Collective, DeviceTransport, ReduceOperation, TransportProvider},
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -35,21 +35,7 @@ impl ExecutionObserver for Communications {
     }
 }
 
-/// Every ordered pair of two of `card_count` cards.
-fn pairs(card_count: usize) -> impl Iterator<Item = (usize, usize)> {
-    (0..card_count)
-        .flat_map(move |from| (0..card_count).map(move |to| (from, to)))
-        .filter(|(from, to)| from != to)
-}
-
-#[cube(launch)]
-fn copy_from_peer(input: &Peer<[f32]>, output: &mut [f32]) {
-    if ABSOLUTE_POS < output.len() {
-        output[ABSOLUTE_POS] = input[ABSOLUTE_POS];
-    }
-}
-
-/// The clients of `card_count` equal cards of 1 GiB, linked by a transport and by peer access.
+/// The clients of `card_count` equal cards of 1 GiB, linked by a transport.
 fn group(card_count: usize) -> Vec<Client> {
     let report = HipDeviceReport {
         arch_name: "gfx1201".into(),
@@ -66,25 +52,17 @@ fn group(card_count: usize) -> Vec<Client> {
         host_memory_import: true,
         physical: None,
     };
-    let card = CardDescription {
-        report: CardReport::Hip {
-            report,
-            codegen: Codegen::Llvm,
-        },
-        free_bytes: None,
-        throughputs: Vec::new(),
-    };
-    let devices = DescribedRuntime::describe_group(CardGroup {
-        cards: vec![card; card_count],
-        transport: Some(DeviceTransport {
-            provider: TransportProvider::Rccl,
-            reduces: [ElemType::Float(FloatKind::F32)].into(),
-        }),
-        peer_access: pairs(card_count)
-            .map(|pair| (pair, PeerAccess::MemoryAndAtomics))
-            .collect(),
-    })
-    .expect("the reports should describe cards");
+    let card = CardDescription::from(CardReport::Hip {
+        report,
+        codegen: Codegen::Llvm,
+    });
+    let mut group = CardGroup::from(vec![card; card_count]);
+    group.transport = Some(DeviceTransport {
+        provider: TransportProvider::Rccl,
+        reduces: [ElemType::Float(FloatKind::F32)].into(),
+    });
+    let devices =
+        DescribedRuntime::describe_group(group).expect("the reports should describe cards");
 
     devices.iter().map(DescribedRuntime::client).collect()
 }
@@ -165,23 +143,4 @@ fn a_group_all_reduce_is_counted_once_over_its_members_and_waits_for_no_value() 
         *observer.0.lock().expect("no observation panics"),
         [counted]
     );
-}
-
-#[test]
-fn a_kernel_binds_the_buffer_a_peer_shared() {
-    let cards = group(2);
-    let shared = cards[0]
-        .share_with_peers(&cards[0].empty(8))
-        .expect("the card shares its memory");
-    let output = cards[1].empty(8);
-
-    copy_from_peer::launch(
-        &cards[1],
-        CubeCount::new_single(),
-        CubeDim::new_1d(2),
-        unsafe { PeerArg::from_raw_parts(&shared, 2) },
-        unsafe { BufferArg::from_raw_parts(output, 2) },
-    );
-
-    block_on(cards[1].sync()).expect("the launch should be accepted");
 }

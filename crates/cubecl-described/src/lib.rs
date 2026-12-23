@@ -6,9 +6,9 @@
 //! A graph is captured as on the card, its working set and outputs counted and held until it
 //! is dropped. A replay runs nothing.
 //!
-//! Cards [described as a group](DescribedRuntime::describe_group) reach each other as the group
-//! states: collectives and transfers over its transport, and peer buffers over its links. They
-//! are checked and leave their destinations written, move nothing, and wait for no work.
+//! Cards [described as a group](DescribedRuntime::describe_group) run collectives and transfers
+//! over the transport the group states. They are checked and leave their destinations written,
+//! move nothing, and wait for no work.
 //!
 //! It refuses reads, checks, buffer syncs, resources, profiles, and what the card's limits
 //! forbid. A read of a buffer a refusal left unwritten answers that refusal, as on

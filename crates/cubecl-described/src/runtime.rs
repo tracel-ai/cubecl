@@ -31,11 +31,7 @@ impl DescribedRuntime {
     ///
     /// [`DescribeError`]
     pub fn describe(report: CardReport) -> Result<DescribedDevice, DescribeError> {
-        Self::describe_alone(CardDescription {
-            report,
-            free_bytes: None,
-            throughputs: Vec::new(),
-        })
+        Self::describe_alone(report.into())
     }
 
     /// [`describe`](Self::describe) for a card with `free_bytes` free: its server holds no
@@ -49,9 +45,8 @@ impl DescribedRuntime {
         free_bytes: u64,
     ) -> Result<DescribedDevice, DescribeError> {
         Self::describe_alone(CardDescription {
-            report,
             free_bytes: Some(free_bytes),
-            throughputs: Vec::new(),
+            ..report.into()
         })
     }
 
@@ -87,11 +82,7 @@ impl DescribedRuntime {
 
 impl DescribedRuntime {
     fn describe_alone(card: CardDescription) -> Result<DescribedDevice, DescribeError> {
-        let devices = Self::describe_group(CardGroup {
-            cards: vec![card],
-            transport: None,
-            peer_access: Default::default(),
-        })?;
+        let devices = Self::describe_group(vec![card].into())?;
         Ok(devices[0].clone())
     }
 }

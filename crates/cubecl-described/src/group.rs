@@ -1,13 +1,12 @@
-use std::collections::BTreeMap;
-
 use cubecl_ir::devices::card::CardReport;
 use cubecl_server::{
-    server::{DeviceTransport, PeerAccess},
+    server::DeviceTransport,
     throughput::{ThroughputKey, ThroughputValue},
 };
 
 /// One card of a group.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CardDescription {
     pub report: CardReport,
     /// As for [`describe_with_free_bytes`](crate::DescribedRuntime::describe_with_free_bytes).
@@ -18,12 +17,31 @@ pub struct CardDescription {
 
 /// Cards described together, which reach each other as stated here.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CardGroup {
     /// The cards, their devices ascending in this order.
     pub cards: Vec<CardDescription>,
     /// What moves data between the cards, `None` where only the host does.
     pub transport: Option<DeviceTransport>,
-    /// What the kernels of one card do with the memory of another, keyed by their positions in
-    /// `cards`, the launching one first. A pair left out has [`PeerAccess::None`].
-    pub peer_access: BTreeMap<(usize, usize), PeerAccess>,
+}
+
+impl From<CardReport> for CardDescription {
+    /// A card with nothing known beyond its report.
+    fn from(report: CardReport) -> Self {
+        Self {
+            report,
+            free_bytes: None,
+            throughputs: Vec::new(),
+        }
+    }
+}
+
+impl From<Vec<CardDescription>> for CardGroup {
+    /// Cards which reach each other through the host alone.
+    fn from(cards: Vec<CardDescription>) -> Self {
+        Self {
+            cards,
+            transport: None,
+        }
+    }
 }

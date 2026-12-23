@@ -1,9 +1,8 @@
-use cubecl_common::device::DeviceId;
 use cubecl_environment::collections::HashMap;
 use cubecl_ir::{DeviceProperties, TargetProperties};
 use cubecl_server::{
     runtime::DeviceDescription,
-    server::{DeviceTransport, MetadataBindingInfo, PeerAccess},
+    server::{DeviceTransport, MetadataBindingInfo},
     throughput::{ThroughputKey, ThroughputValue},
 };
 
@@ -26,8 +25,6 @@ pub struct Card {
     pub reported_capacity_bytes: Option<u64>,
     pub throughputs: HashMap<ThroughputKey, ThroughputValue>,
     pub transport: Option<DeviceTransport>,
-    /// Its access to the memory of the other cards of its group.
-    pub peer_access: HashMap<DeviceId, PeerAccess>,
 }
 
 /// Which words of a launch's info the card's runtime uploads to card memory.

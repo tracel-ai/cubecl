@@ -1,7 +1,5 @@
 use std::sync::Mutex;
 
-use cubecl_common::device::Device;
-use cubecl_environment::collections::HashMap;
 use cubecl_ir::devices::{card::CardReport, hip::HipDeviceReportError};
 use cubecl_server::{
     device::DescribedDevice,
@@ -23,8 +21,6 @@ pub enum DescribeError {
     Hip(#[from] HipDeviceReportError),
     #[error("a process describes at most {limit_count} cards")]
     TooManyCards { limit_count: usize },
-    #[error("a link names card {position} of a group of {card_count}")]
-    UnknownCard { position: usize, card_count: usize },
 }
 
 /// Registers described cards and answers them by device.
@@ -39,14 +35,6 @@ impl CardRegistrar {
             .into_iter()
             .map(Self::describe)
             .collect::<Result<Vec<_>, _>>()?;
-        let card_count = described.len();
-        let mut linked = group.peer_access.keys().flat_map(|&(from, to)| [from, to]);
-        if let Some(position) = linked.find(|&position| position >= card_count) {
-            return Err(DescribeError::UnknownCard {
-                position,
-                card_count,
-            });
-        }
 
         let mut cards = CARDS
             .lock()
@@ -56,16 +44,10 @@ impl CardRegistrar {
         if first + described.len() > limit_count {
             return Err(DescribeError::TooManyCards { limit_count });
         }
-        for (position, (kind, mut card)) in described.into_iter().enumerate() {
+        for (kind, mut card) in described {
             // Leaked once per card: a server's name is `'static`, and a card outlives its servers.
             card.name = Box::leak(format!("described-{kind}-{}", cards.len()).into_boxed_str());
             card.transport = group.transport.clone();
-            card.peer_access = group
-                .peer_access
-                .iter()
-                .filter(|((from, _), _)| *from == position)
-                .map(|(&(_, to), &access)| (DescribedDevice::new(first + to).to_id(), access))
-                .collect();
             cards.push(card);
         }
 
@@ -116,7 +98,6 @@ impl CardRegistrar {
             reported_capacity_bytes,
             throughputs: throughputs.into_iter().collect(),
             transport: None,
-            peer_access: HashMap::default(),
         };
 
         Ok((kind, card))
@@ -160,7 +141,6 @@ mod tests {
                 throughputs: Vec::new(),
             }],
             transport: None,
-            peer_access: Default::default(),
         };
         let devices = CardRegistrar::register(group).expect("the report should describe a card");
         let device = devices[0].clone();
