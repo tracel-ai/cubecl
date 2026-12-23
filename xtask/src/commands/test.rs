@@ -53,6 +53,14 @@ pub(crate) fn handle_command(
             None,
             "device tables",
         )?;
+        // The facade's described devices, behind a feature no default turns on.
+        build_helpers::custom_crates_tests(
+            vec!["cubecl"],
+            vec!["--features", "described", "--lib"],
+            None,
+            None,
+            "described devices",
+        )?;
         // cubecl-cpp with its CUDA and HIP targets enabled alongside the default Metal one.
         build_helpers::custom_crates_tests(
             vec!["cubecl-cpp"],
