@@ -25,4 +25,4 @@ pub(crate) use installer::{issue, timing_requested};
 
 pub(crate) use reported::ReportedExecution;
 
-use installer::OBSERVERS;
+pub(crate) use installer::OBSERVERS;

@@ -5,6 +5,7 @@ use core::hash::Hash;
 use cubecl_environment::sync::{Mutex, RwLock};
 
 use crate::client::Client;
+use crate::logging::{ExecutionPlace, StreamRole};
 use crate::tune::cache::tracker::TuneAnswer;
 use crate::tune::execute::set_initializer::SetInitializer;
 use crate::tune::execute::tuner::Tuner;
@@ -93,38 +94,81 @@ impl<AK: AutotuneKey, ID: Hash + Eq + Clone> TuneExecutor<AK, ID> {
         let key = operations.generate_key(&inputs);
         let tuner = self.tuners.lock().open(id, self.name, client, &operations);
 
-        // Fast path: a cached hit skips straight to the winner. A miss falls through to
-        // `tune`, which reads the store.
-        if let TuneAnswer::Hit { winner_index } = tuner.reset_and_answer(&key) {
-            // `autotune-checks` cross-checks the candidates of every launch, a hit's included:
-            // nothing reports a hit's checks, so a mismatch there panics.
-            check_candidates(&operations, &inputs, client, false);
-            return execute_winner(&operations, &key, winner_index, inputs);
-        }
+        let (served, output) = run_tuned(&tuner, client, &operations, &key, inputs);
+        self.report_choice(client, &operations, &key, served);
+        output
+    }
+}
 
-        #[cfg(persistence)]
-        let generation = cubecl_environment::environment::generation();
-        let checks = |collect| check_candidates(&operations, &inputs, client, collect);
-        match tuner.tune::<I, Out, Id>(&key, &inputs, &operations, client, checks) {
-            TuneAnswer::Hit { winner_index } => {
-                execute_winner(&operations, &key, winner_index, inputs)
-            }
-            TuneAnswer::Miss => elect_and_execute(
-                &tuner,
-                &operations,
-                &key,
-                inputs,
-                #[cfg(persistence)]
-                generation,
-            ),
-            // Still waiting (e.g. on wasm), stopped on a lost device, or its candidates' kernels
-            // queued under a `CompileOnly` override, where an operation only queues its kernels:
-            // the candidates run in the plan's order, the one the measurement follows, so the
-            // best ranked candidate that launches runs rather than the first declared.
-            TuneAnswer::Pending | TuneAnswer::Compiled => {
-                run_in_plan_order(&operations, &key, inputs)
-            }
-        }
+impl<AK: AutotuneKey, ID> TuneExecutor<AK, ID> {
+    /// Tells an installed observer the candidate at `served` ran for `key`.
+    fn report_choice<I: TuneInputs, Out: 'static, Id>(
+        &self,
+        client: &Client,
+        operations: &TunableSet<AK, I, Out, Id>,
+        key: &AK,
+        served: usize,
+    ) {
+        let Some(observer) = crate::logging::OBSERVERS.installed() else {
+            return;
+        };
+        let order = operations.order_candidates(key);
+        let candidates: Vec<&str> = order
+            .iter()
+            .map(|&index| operations.function_at(index).name())
+            .collect();
+        let winner = order
+            .iter()
+            .position(|&index| index == served)
+            .expect("the run order should list every candidate");
+        let place = ExecutionPlace {
+            service: client.service_id(),
+            stream: StreamRole::Compute(client.stream_id()),
+        };
+        observer.observe_tune(self.name, place, key, &candidates, winner);
+    }
+}
+
+/// Runs the candidate `tuner` elects for `key` on `inputs`, answering its index and output.
+fn run_tuned<'a, AK: AutotuneKey, I: TuneInputs, Out, Id>(
+    tuner: &Tuner<AK>,
+    client: &Client,
+    operations: &TunableSet<AK, I, Out, Id>,
+    key: &AK,
+    inputs: <I as TuneInputs>::At<'a>,
+) -> (usize, Out)
+where
+    <I as TuneInputs>::At<'a>: Clone + Send,
+    Out: AutotuneOutput,
+    Id: Send + Sync,
+{
+    // Fast path: a cached hit skips straight to the winner. A miss falls through to
+    // `tune`, which reads the store.
+    if let TuneAnswer::Hit { winner_index } = tuner.reset_and_answer(key) {
+        // `autotune-checks` cross-checks the candidates of every launch, a hit's included:
+        // nothing reports a hit's checks, so a mismatch there panics.
+        check_candidates(operations, &inputs, client, false);
+        return execute_winner(operations, key, winner_index, inputs);
+    }
+
+    #[cfg(persistence)]
+    let generation = cubecl_environment::environment::generation();
+    let checks = |collect| check_candidates(operations, &inputs, client, collect);
+    match tuner.tune::<I, Out, Id>(key, &inputs, operations, client, checks) {
+        TuneAnswer::Hit { winner_index } => execute_winner(operations, key, winner_index, inputs),
+        TuneAnswer::Miss => elect_and_execute(
+            tuner,
+            operations,
+            key,
+            inputs,
+            #[cfg(persistence)]
+            generation,
+        ),
+        // Still waiting (e.g. on wasm), stopped on a lost device, or its candidates' kernels
+        // queued under a `CompileOnly` override, where an operation only queues its kernels:
+        // the candidates run in the plan's order, the one the measurement follows, so the
+        // best ranked candidate that launches runs rather than the first declared.
+        TuneAnswer::Pending | TuneAnswer::Compiled => run_in_plan_order(operations, key, inputs),
     }
 }
 
@@ -213,7 +257,7 @@ fn elect_and_execute<'a, AK: AutotuneKey, I: TuneInputs, Out: 'static, Id>(
     key: &AK,
     inputs: <I as TuneInputs>::At<'a>,
     #[cfg(persistence)] generation: u32,
-) -> Out
+) -> (usize, Out)
 where
     <I as TuneInputs>::At<'a>: Clone,
 {
@@ -227,7 +271,7 @@ where
         #[cfg(persistence)]
         generation,
     );
-    output
+    (winner_index, output)
 }
 
 /// Runs the candidates in `order` directly as the call's work, returning the winning index and its
@@ -254,7 +298,7 @@ fn run_in_plan_order<'a, AK: AutotuneKey, I: TuneInputs, Out: 'static, Id>(
     operations: &TunableSet<AK, I, Out, Id>,
     key: &AK,
     inputs: <I as TuneInputs>::At<'a>,
-) -> Out
+) -> (usize, Out)
 where
     <I as TuneInputs>::At<'a>: Clone,
 {
@@ -263,14 +307,14 @@ where
     )
 }
 
-/// Runs the candidates in `order`, the key's run order, and hands back the first output, or every
-/// candidate's error when none launches. A candidate that fails to launch is skipped, as the
+/// Runs the candidates in `order`, the key's run order, and hands back the first index and output,
+/// or every candidate's error when none launches. A candidate that fails to launch is skipped, as the
 /// measurement skips it.
 fn execute_in_plan_order<'a, AK: AutotuneKey, I: TuneInputs, Out: 'static, Id>(
     operations: &TunableSet<AK, I, Out, Id>,
     order: &[usize],
     inputs: <I as TuneInputs>::At<'a>,
-) -> Result<Out, Vec<AutotuneError>>
+) -> Result<(usize, Out), Vec<AutotuneError>>
 where
     <I as TuneInputs>::At<'a>: Clone,
 {
@@ -279,7 +323,6 @@ where
         // is the tune's to drop, not the work's failure.
         crate::execution::run_provisionally(|| execute_candidate(operations, index, inputs.clone()))
     })
-    .map(|(_, output)| output)
 }
 
 /// Executes the candidate at `index` in `operations` on `inputs`.
@@ -315,11 +358,11 @@ fn execute_winner<'a, AK: AutotuneKey, I: TuneInputs, Out: 'static, Id>(
     key: &AK,
     decided: usize,
     inputs: <I as TuneInputs>::At<'a>,
-) -> Out {
+) -> (usize, Out) {
     let spare = I::spare(&inputs);
     let decided_run = execute_candidate(operations, decided, inputs);
     let rejection = match decided_run {
-        Ok(output) => return output,
+        Ok(output) => return (decided, output),
         Err(rejection) => rejection,
     };
     log::debug!("The candidate decided for {key} rejected a call of it: {rejection}");
@@ -332,7 +375,6 @@ fn execute_winner<'a, AK: AutotuneKey, I: TuneInputs, Out: 'static, Id>(
     first_served(others, |index| {
         execute_candidate(operations, index, spare.clone())
     })
-    .map(|(_, output)| output)
     .unwrap_or_else(|failures| {
         panic!(
             "Some autotune candidate for {key} should serve this call.\n{rejection}\n{failures:?}"
@@ -385,7 +427,7 @@ mod tests {
                 ()
             )
             .ok(),
-            Some(1)
+            Some((1, 1))
         );
     }
 
@@ -404,7 +446,7 @@ mod tests {
                 ()
             )
             .ok(),
-            Some(2)
+            Some((2, 2))
         );
     }
 
@@ -422,7 +464,7 @@ mod tests {
                 ()
             )
             .ok(),
-            Some(1)
+            Some((1, 1))
         );
     }
 
@@ -441,7 +483,7 @@ mod tests {
                 ()
             )
             .ok(),
-            Some(0)
+            Some((0, 0))
         );
     }
 
@@ -463,14 +505,14 @@ mod tests {
             .with(fails("decided").group(&group, |_| 2))
             .with(answers("planned_second", 2).group(&group, |_| 1));
 
-        assert_eq!(execute_winner(&operations, &FakeAutotuneKey, 1, ()), 2);
+        assert_eq!(execute_winner(&operations, &FakeAutotuneKey, 1, ()), (2, 2));
     }
 
     #[test]
     fn a_winner_that_serves_the_call_runs_alone() {
         let operations = set().with(answers("other", 0)).with(answers("decided", 1));
 
-        assert_eq!(execute_winner(&operations, &FakeAutotuneKey, 1, ()), 1);
+        assert_eq!(execute_winner(&operations, &FakeAutotuneKey, 1, ()), (1, 1));
     }
 
     #[test]

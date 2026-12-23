@@ -1,11 +1,13 @@
-use super::{Execution, Measurement, TimingRequest};
+use core::any::Any;
+
+use super::{Execution, ExecutionPlace, Measurement, TimingRequest};
 
 /// Notified of every execution the process issues, on the thread that issued it.
 ///
 /// One trait for every kind of [`Execution`]: an implementer matches the kinds
 /// it cares about. Every method runs inside the launch path, before the work
 /// reaches the server, under the lock that guards the installed observer, so
-/// each must be cheap.
+/// each must be cheap. [`observe_tune`](Self::observe_tune) alone holds no lock.
 ///
 /// # Assumptions
 ///
@@ -62,4 +64,23 @@ pub trait ExecutionObserver: Send + Sync {
     /// implementation.
     #[allow(unused_variables)]
     fn observe_measurement(&self, execution: &Execution, measurement: Measurement) {}
+
+    /// Observes which candidate a tuner ran for a call, on the thread that
+    /// made it, after the candidate ran: a tuner a candidate calls is observed
+    /// before the one that ran the candidate. A call another thread is
+    /// reporting as an observation ends may still arrive.
+    ///
+    /// `tuner` is the tuner's name, `place` the device and stream the call was
+    /// made on, `key` what the tuner was asked, of the type it is keyed by,
+    /// `candidates` every candidate's name in the order the key's plan runs
+    /// them, and `winner` the position there of the one that served the call.
+    fn observe_tune(
+        &self,
+        _tuner: &'static str,
+        _place: ExecutionPlace,
+        _key: &dyn Any,
+        _candidates: &[&str],
+        _winner: usize,
+    ) {
+    }
 }

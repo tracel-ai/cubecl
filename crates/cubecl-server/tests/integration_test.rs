@@ -26,7 +26,7 @@ use cubecl_server::server::{
 };
 use cubecl_server::{
     local_tuner,
-    tune::{BoundReach, LocalTuner, TunableSet},
+    tune::{BoundReach, LocalTuner, TunableSet, TuneGroup},
 };
 use dummy::*;
 use std::sync::Arc;
@@ -676,6 +676,64 @@ fn a_launch_reaches_the_observer_with_its_shape() {
             bindings: vec![binding; 3],
         }]
     );
+}
+
+#[test_log::test]
+#[serial_test::serial]
+fn a_tuned_call_reaches_the_observer_with_the_candidate_that_served_it() {
+    use cubecl_server::tune::Tunable;
+
+    type Seen = (String, Vec<String>, usize, StreamRole);
+    /// Hears one tuner on one device, since other tests tune beside this one.
+    struct Choices(Client, std::sync::Mutex<Vec<Seen>>);
+    impl ExecutionObserver for Choices {
+        fn observe(&self, _execution: &Execution) {}
+
+        fn observe_tune(
+            &self,
+            tuner: &'static str,
+            place: ExecutionPlace,
+            key: &dyn std::any::Any,
+            candidates: &[&str],
+            winner: usize,
+        ) {
+            if tuner == "observed-choice" && place.service == self.0.service_id() {
+                self.1.lock().unwrap().push((
+                    key.downcast_ref::<String>().unwrap().clone(),
+                    candidates.iter().map(ToString::to_string).collect(),
+                    winner,
+                    place.stream,
+                ));
+            }
+        }
+    }
+
+    let client = Client::load::<DummyServer>(DEVICE_WITHOUT_KERNELS);
+    let tuner = LocalTuner::<String, u8>::new("observed-choice");
+    let set = tuner.init(&0, || {
+        let group = TuneGroup::<String>::new("ordered", |_| 1);
+        TunableSet::new(|_: &()| "asked".to_string(), |_: &String, _: &()| {})
+            .with(Tunable::new("serves", |_: ()| Ok::<(), String>(())).group(&group, |_| 0))
+            .with(
+                Tunable::new("fails", |_: ()| Err::<(), _>("does not launch here"))
+                    .group(&group, |_| 1),
+            )
+    });
+    let observer = std::sync::Arc::new(Choices(client.clone(), Default::default()));
+
+    let watching = ExecutionObservation::new(observer.clone());
+    // The second call takes the cached choice.
+    tuner.execute(&0, &client, set.clone(), ());
+    tuner.execute(&0, &client, set, ());
+    drop(watching);
+
+    let choice: Seen = (
+        "asked".to_string(),
+        vec!["fails".to_string(), "serves".to_string()],
+        1,
+        StreamRole::Compute(StreamId::current()),
+    );
+    assert_eq!(*observer.1.lock().unwrap(), [choice.clone(), choice]);
 }
 
 /// A profile the server refuses, as one is inside a graph capture window,
