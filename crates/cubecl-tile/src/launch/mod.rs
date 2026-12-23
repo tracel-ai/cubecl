@@ -14,7 +14,7 @@ pub use crate::operand::boundary::BoundaryPolicy;
 pub use crate::operand::copy_engine::{
     CopyEngine, MemoryKind, MoveDestination, MoveFill, MoveSource, TensorMapFacts,
 };
-pub use crate::operand::decline::{Decline, LhsVectorMisfit};
+pub use crate::operand::decline::{Decline, DeclineClass, LhsVectorMisfit};
 pub use crate::spec::vectorization::{MaskedExtent, VectorRequirement, Vectorization};
 pub use arg::accumulate::{AccumulateArg, AccumulateArgLaunch};
 pub use arg::destination::{
