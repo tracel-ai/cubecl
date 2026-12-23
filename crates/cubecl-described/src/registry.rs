@@ -1,9 +1,11 @@
 use std::sync::Mutex;
 
+use cubecl_environment::collections::HashMap;
 use cubecl_ir::devices::{card::CardReport, hip::HipDeviceReportError};
 use cubecl_server::{
     device::DescribedDevice,
     runtime::{DeviceDescription, DeviceKind},
+    throughput::{ThroughputKey, ThroughputValue},
 };
 
 use crate::card::{Card, InfoUpload};
@@ -29,6 +31,7 @@ impl CardRegistrar {
     pub fn register(
         report: CardReport,
         free_bytes: Option<u64>,
+        throughputs: HashMap<ThroughputKey, ThroughputValue>,
     ) -> Result<DescribedDevice, DescribeError> {
         let properties = report.to_device_properties()?;
         let target_properties = report.to_target_properties();
@@ -66,6 +69,7 @@ impl CardRegistrar {
             description,
             capacity_bytes,
             reported_capacity_bytes,
+            throughputs,
         });
 
         Ok(DescribedDevice::new(index))
@@ -112,8 +116,8 @@ mod tests {
 
     /// What a card of `report` uploads of an info of two static words and one dynamic.
     fn uploaded(report: CardReport) -> Vec<u64> {
-        let device =
-            CardRegistrar::register(report, None).expect("the report should describe a card");
+        let device = CardRegistrar::register(report, None, HashMap::default())
+            .expect("the report should describe a card");
         let card = CardRegistrar::card(&device).expect("the card was just registered");
         let info = MetadataBindingInfo::new(vec![1, 2, 3], 2);
         card.info_upload.words(info)

@@ -74,6 +74,7 @@ impl DescribedServer {
             utilities.layout_policy = Box::new(ContiguousMemoryLayoutPolicy::new(alignment));
         }
         utilities.runs_kernels = false;
+        utilities.stated_throughputs = card.throughputs;
 
         let card_bytes = Arc::<CardBytes>::default();
         let syncer = DescribedStreamSyncer::new(
