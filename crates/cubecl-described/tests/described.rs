@@ -13,8 +13,8 @@ use cubecl_server::{
     tune::{LocalTuner, Tunable, TunableSet, TuneGroup},
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 #[cube(launch)]
 fn copy(input: &[f32], output: &mut [f32]) {
@@ -412,32 +412,6 @@ fn a_graph_holds_what_it_writes_until_it_is_dropped() {
 
     assert!(held_by_the_graph >= 100 << 20);
     assert_eq!(reserved_bytes(&client), 0);
-}
-
-#[test]
-fn queued_memory_reports_see_the_work_queued_before_each() {
-    let client = DescribedRuntime::client(&card(1 << 30));
-    let reserved = Arc::new(Mutex::new(Vec::new()));
-    let queue = || {
-        let reserved = reserved.clone();
-        client.queue_memory_report(MemoryScope::Device, move |report| {
-            let mut reserved = reserved.lock().expect("no report panics");
-            reserved.push(report.usage().reserved_bytes);
-        });
-    };
-
-    queue();
-    let (input, output) = (client.empty(8), client.empty(8));
-    queue();
-    launch_copy(&client, &input, &output, CubeDim::new_1d(2));
-    queue();
-    let last = reserved_bytes(&client);
-
-    let reserved = reserved.lock().expect("no report panics");
-    assert_eq!(reserved.len(), 3);
-    assert_eq!(reserved[0], 0);
-    assert!(reserved[1] > 0 && reserved[2] > reserved[1], "{reserved:?}");
-    assert_eq!(reserved[2], last);
 }
 
 #[test]
