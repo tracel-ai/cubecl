@@ -118,6 +118,12 @@ impl DescribedServer {
         Ok(Command::new(&mut self.context, streams, self.service))
     }
 
+    fn is_recording(&mut self, stream_id: StreamId) -> bool {
+        self.streams
+            .get_mut(&stream_id)
+            .is_some_and(|stream| stream.capturing.is_recording())
+    }
+
     fn refuse(&mut self, error: ServerError, stream_id: StreamId) {
         log::error!("{}: {error}", self.utilities.name);
         if let Ok(mut streams) = self.streams.resolve(stream_id, [].into_iter()) {
@@ -246,7 +252,11 @@ impl DescribedServer {
     ) -> Result<(), ServerError> {
         bindings.check_arguments()?;
         let info_upload = self.info_upload;
-        let mut command = self.command(stream_id, bindings.buffers())?;
+        // Handing over the buffers of other streams pins them until a collector thread lets go,
+        // which would leave the counts to timing: only a graph needs them held.
+        let recording = self.is_recording(stream_id);
+        let held = bindings.buffers().filter(move |_| recording);
+        let mut command = self.command(stream_id, held)?;
         for binding in bindings.buffers() {
             command.resource(binding.clone())?;
         }

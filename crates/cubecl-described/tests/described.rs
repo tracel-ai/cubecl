@@ -12,6 +12,7 @@ use cubecl_server::{
     storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
     tune::{LocalTuner, Tunable, TunableSet, TuneGroup},
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -369,4 +370,24 @@ fn a_card_described_with_free_memory_has_no_more_available() {
     let client = DescribedRuntime::client(&device);
 
     assert_eq!(client.memory_available(), Some(1 << 29));
+}
+
+#[test]
+fn a_buffer_shared_by_two_streams_is_counted_the_same_every_run() {
+    let reserved: HashSet<u64> = (0..50)
+        .map(|_| {
+            let client = DescribedRuntime::client(&card(1 << 30));
+            let (first, second) = (on_stream(&client, 1), on_stream(&client, 2));
+            let shared = first.empty(100 << 20);
+            let output = second.empty(8);
+            launch_copy(&second, &shared, &output, CubeDim::new_1d(2));
+            drop(shared);
+            let again = first.empty(100 << 20);
+            let reserved = reserved_bytes(&first);
+            drop((again, output));
+            reserved
+        })
+        .collect();
+
+    assert_eq!(reserved.len(), 1, "{reserved:?}");
 }
