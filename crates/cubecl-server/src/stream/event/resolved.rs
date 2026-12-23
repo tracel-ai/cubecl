@@ -79,6 +79,12 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
         self.tainter.parts().pool.stream_ids()
     }
 
+    /// Block until the memory of other streams that finished resolutions bound is released, so no
+    /// event of the current stream is waited on behind its back.
+    pub fn settle_releases(&self) {
+        self.gc.settle();
+    }
+
     /// Every created stream; never creates one.
     pub fn all(&self) -> impl Iterator<Item = &B::Stream> {
         self.tainter

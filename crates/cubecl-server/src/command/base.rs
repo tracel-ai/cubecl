@@ -200,6 +200,12 @@ impl<'a, D: Driver> Command<'a, D> {
         stream.drop_queue().flush(|| D::Stream::fence(signal));
     }
 
+    /// Block until no host wait on an event of the current stream is left to the background, which
+    /// a capture window needs before it opens.
+    pub fn settle_releases(&self) {
+        self.streams.settle_releases();
+    }
+
     /// Set the [`MemoryAllocationMode`] for the current stream.
     pub fn allocation_mode(&mut self, mode: MemoryAllocationMode) {
         self.streams.current_mut().device_memory_mut().mode(mode)

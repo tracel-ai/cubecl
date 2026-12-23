@@ -357,7 +357,9 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         let stream = self.stream();
         let signal = stream.signal();
         stream.drop_queue().drain(|| D::Stream::fence(signal));
+        self.command.settle_releases();
 
+        let stream = self.stream();
         if let Err(err) = D::begin(stream) {
             stream.info_memory_mut().capture_discard();
             stream.capturing_mut().abort();

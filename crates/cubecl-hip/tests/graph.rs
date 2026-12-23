@@ -487,11 +487,11 @@ fn hip_graph_holds_another_streams_input_until_it_drops() {
     graph_streams::a_graph_holds_another_streams_input_until_it_drops::<HipRuntime>();
 }
 
-/// See [`graph_streams::another_stream_reads_a_recording_streams_memory`].
+/// See [`graph_streams::a_recording_opens_after_its_streams_releases`].
 #[test]
-fn hip_another_stream_reads_a_recording_streams_memory() {
+fn hip_a_recording_opens_after_its_streams_releases() {
     let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    graph_streams::another_stream_reads_a_recording_streams_memory::<HipRuntime>();
+    graph_streams::a_recording_opens_after_its_streams_releases::<HipRuntime>();
 }
 
 fn host_floats(values: &[f32]) -> Arc<Bytes> {

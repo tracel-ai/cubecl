@@ -13,6 +13,14 @@ pub struct GcTask<E> {
     pub event: E,
 }
 
+/// What the collector's thread is handed, in the order it takes them.
+enum GcMessage<E> {
+    /// Memory to release once its event is reached.
+    Release(GcTask<E>),
+    /// Answered once every release before it is done.
+    Settle(SyncSender<()>),
+}
+
 /// The thread that waits each [`GcTask`]'s event and then releases what it holds, joined when
 /// dropped.
 ///
@@ -21,19 +29,20 @@ pub struct GcTask<E> {
 /// them, as a process exiting does.
 pub struct GarbageCollector<B: EventStreamSyncer> {
     /// `None` once dropped, which ends the thread's loop.
-    sender: Option<SyncSender<GcTask<B::Event>>>,
+    sender: Option<SyncSender<GcMessage<B::Event>>>,
     thread: Option<cubecl_environment::thread::JoinHandle<()>>,
 }
 
 impl<B: EventStreamSyncer> GarbageCollector<B> {
     /// A collector with its thread started.
     pub fn new() -> Self {
-        let (sender, recv) = std::sync::mpsc::sync_channel::<GcTask<B::Event>>(8);
+        let (sender, recv) = std::sync::mpsc::sync_channel(8);
         let thread = cubecl_environment::thread::spawn(move || {
-            while let Ok(task) = recv.recv() {
-                match B::sync_host(task.event) {
-                    Ok(()) => core::mem::drop(task.pinned),
-                    Err(err) => release_or_leak(task.pinned, &err),
+            while let Ok(message) = recv.recv() {
+                match message {
+                    GcMessage::Release(task) => release::<B>(task),
+                    // The caller waits on the other end, unless it is unwinding.
+                    GcMessage::Settle(settled) => drop(settled.send(())),
                 }
             }
         });
@@ -78,21 +87,42 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
             event,
         });
     }
+
+    /// Block until everything collected so far is released, so the thread waits on no event.
+    ///
+    /// A recording stream needs it before its window opens: HIP up to 7.2 voids a recording when
+    /// the host waits on any event of its stream, one recorded before the window included.
+    pub fn settle(&self) {
+        let (settled, wait) = std::sync::mpsc::sync_channel(1);
+        // Either end failing means the thread is gone, and it waits on nothing.
+        if self.sender().send(GcMessage::Settle(settled)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
 }
 
 impl<B: EventStreamSyncer> GarbageCollector<B> {
     fn collect(&self, task: GcTask<B::Event>) {
         // Runs from `ResolvedStreams::drop`; if the collector thread panicked, leaking `pinned`
         // avoids a double-panic abort and prevents releasing memory whose event never completed.
-        if let Err(err) = self
-            .sender
+        if let Err(err) = self.sender().send(GcMessage::Release(task)) {
+            log::error!("the stream garbage collector stopped; leaking pinned shared bindings");
+            core::mem::forget(err.0);
+        }
+    }
+
+    fn sender(&self) -> &SyncSender<GcMessage<B::Event>> {
+        self.sender
             .as_ref()
             .expect("the sender should live until the collector is dropped")
-            .send(task)
-        {
-            log::error!("the stream garbage collector stopped; leaking pinned shared bindings");
-            core::mem::forget(err.0.pinned);
-        }
+    }
+}
+
+/// Wait `task`'s event and release what it pins.
+fn release<B: EventStreamSyncer>(task: GcTask<B::Event>) {
+    match B::sync_host(task.event) {
+        Ok(()) => core::mem::drop(task.pinned),
+        Err(err) => release_or_leak(task.pinned, &err),
     }
 }
 
@@ -157,6 +187,32 @@ mod tests {
     #[test]
     fn a_poisoned_device_releases_the_memory_after_the_host_wait() {
         assert_held_until_the_gate_opens(true);
+    }
+
+    #[test]
+    fn settling_waits_for_what_was_collected() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut backend = GatedStreamSyncer::new(gate.clone());
+        let (entered, waits) = channel();
+        backend.waits = Some(entered);
+        let mut tainter = tainter(backend);
+        tainter.pool_mut().get_or_create(&STREAM).unwrap();
+        let handle = Handle::new(service(), PRODUCER, 10);
+        let observer = handle.memory.clone();
+        let mut pinned = SharedMemoryBindings::default();
+        pinned.push(handle.binding().memory);
+        let collector = GarbageCollector::new();
+        collector.collect_pinned(&mut tainter, &STREAM, &mut pinned);
+        let opener = std::thread::spawn(move || {
+            let waited = waits.recv_timeout(WAIT_TIMEOUT);
+            gate.store(true, Ordering::Release);
+            waited
+        });
+
+        collector.settle();
+
+        assert!(observer.is_free(), "released before settling returned");
+        assert!(opener.join().unwrap().is_ok(), "its event was waited on");
     }
 
     fn assert_held_until_the_gate_opens(poisoned: bool) {
