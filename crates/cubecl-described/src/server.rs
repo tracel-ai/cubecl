@@ -198,7 +198,7 @@ impl DescribedServer {
         count: &CubeCount,
         bindings: &KernelArguments,
     ) -> Result<(), ServerError> {
-        self.check_grid(kernel, count, bindings)?;
+        self.check_grid(kernel, count)?;
         // No kernel is compiled to answer what it writes, so the caller's declaration stands.
         match bindings
             .forbidden_writes(Some(&bindings.declared_io))
@@ -214,15 +214,9 @@ impl DescribedServer {
     }
 
     /// The device's own check of the grid and the cube against the card's.
-    fn check_grid(
-        &self,
-        kernel: &dyn CubeKernel,
-        count: &CubeCount,
-        bindings: &KernelArguments,
-    ) -> Result<(), LaunchError> {
+    fn check_grid(&self, kernel: &dyn CubeKernel, count: &CubeCount) -> Result<(), LaunchError> {
         let properties = &self.utilities.properties;
         let id = kernel.id();
-        bindings.check_arguments()?;
         validate_cube_dim(properties, &id)?;
         validate_units(properties, &id)?;
 

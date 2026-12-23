@@ -18,6 +18,14 @@
 //!
 //! - A compile failure is never found, so passing here does not prove the card accepts it.
 //! - A launch a pass discards, to compile or queue its kernel, is not checked.
+//! - A compiler checks a kernel's shared memory, so a hand-written kernel declaring more than
+//!   the card gives is accepted.
+//! - A grid read from a buffer is never read, so never checked.
+//! - A launch binding imported host memory is refused unless the buffer is declared read only,
+//!   even when the kernel only reads it.
+//! - A collective takes elements the card's library may not: only a reduction's are checked,
+//!   against those the transport states.
+//! - Memory is not shared with peers.
 //! - Nothing is measured: a throughput is known only where the card was described with it.
 //! - Refusals surface at the stream's next sync, or as the capture that records them ends.
 //! - Memory figures are estimates: a driver reserves nothing here, and a real peak can be

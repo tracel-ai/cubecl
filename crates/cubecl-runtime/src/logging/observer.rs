@@ -5,9 +5,10 @@ use super::{Execution, ExecutionPlace, Measurement, TimingRequest};
 /// Notified of every execution the process issues, on the thread that issued it.
 ///
 /// One trait for every kind of [`Execution`]: an implementer matches the kinds
-/// it cares about. Every method runs inside the launch path, before the work
-/// reaches the server, under the lock that guards the installed observer, so
-/// each must be cheap. [`observe_tune`](Self::observe_tune) alone holds no lock.
+/// it cares about. Every method other than [`observe_tune`](Self::observe_tune)
+/// runs inside the launch path, before the work reaches the server, under the
+/// lock that guards the installed observer, so each must be cheap.
+/// `observe_tune` holds no lock.
 ///
 /// # Assumptions
 ///

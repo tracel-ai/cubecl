@@ -38,7 +38,8 @@ pub struct DescribedStream {
     pub drop_queue: PendingDropQueue<IdleFence>,
     pub capturing: StreamCapture,
     pub info_memory: InfoMemory<CountingStorage>,
-    /// What was refused since the stream's last sync, in arrival order.
+    /// What was refused since the stream's last sync, in arrival order. Kept apart from the
+    /// memory, since a failed allocation leaves no buffer to carry its error to the sync.
     pub refusals: Vec<ServerError>,
 }
 
