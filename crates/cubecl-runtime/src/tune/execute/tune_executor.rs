@@ -130,9 +130,9 @@ impl<AK: AutotuneKey, ID: Hash + Eq + Clone> TuneExecutor<AK, ID> {
 
 /// Under the `autotune-checks` feature, the cross-check of every candidate of `operations` on
 /// `inputs`, collected where `collect`: each raced contained, with the device held and its launches
-/// executed, as a measurement races it. `None` without the feature, and where the process discards
-/// launches or the candidates only gather kernels: a check is the call's work, which such a pass
-/// exists to skip.
+/// executed, as a measurement races it. `None` without the feature, on a device that runs no
+/// kernel, and where the process discards launches or the candidates only gather kernels: a check
+/// is the call's work, which such a pass exists to skip.
 #[cfg_attr(
     not(feature = "autotune-checks"),
     allow(unused_variables, clippy::unnecessary_wraps)
@@ -154,7 +154,10 @@ where
         use alloc::string::ToString;
         use alloc::vec::IntoIter;
 
-        if ProcessMode::current().discards_launches() || CandidateGathering::is_open() {
+        if ProcessMode::current().discards_launches()
+            || CandidateGathering::is_open()
+            || !client.utilities().runs_kernels
+        {
             return None;
         }
         let sampler = CandidateSampler::new(client, operations.device_access());

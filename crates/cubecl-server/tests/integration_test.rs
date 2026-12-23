@@ -4366,6 +4366,49 @@ fn a_prune_keeping_the_used_tunes_removes_the_rest_of_their_table() {
     );
 }
 
+/// A tune stored by a device of the same hardware was measured on a card, so a device that runs
+/// no kernel neither reads it nor writes its own.
+#[test_log::test]
+#[cfg(all(feature = "std", persistence))]
+#[serial_test::serial]
+fn a_device_running_no_kernel_leaves_the_stored_tune_alone() {
+    use cubecl_environment::persistence::Database;
+    use cubecl_environment::records::{RecordLevel, Records};
+    use cubecl_server::execution::{ProcessMode, ProcessModeOverride, StatisticsCollector};
+    use cubecl_server::tune::TuneRecord;
+
+    let root = tempfile::tempdir().unwrap();
+    rooted_at(root.path());
+    recording_at(RecordLevel::Basic);
+    let measuring = test_client(&DummyDevice);
+    let described = Client::load::<DummyServer>(DEVICE_WITHOUT_KERNELS);
+    let tune_on = |client: &Client| {
+        let set = Arc::new(dummy::identified_addition_set(
+            client.clone(),
+            addition_shapes(),
+            Arc::default(),
+        ));
+        let handles = vec![
+            client.create_from_slice(&[0, 1, 2]),
+            client.create_from_slice(&[4, 4, 4]),
+            client.empty(3),
+        ];
+        ProcessTuner::new("no-kernel").tune(&set, client, &handles)
+    };
+    tune_on(&measuring);
+
+    let collector = StatisticsCollector::new();
+    let counted = ProcessModeOverride::new(ProcessMode::Execute, &collector);
+    tune_on(&described);
+    drop(counted);
+
+    assert_eq!(collector.statistics().autotune.loaded_count, 0);
+    let database = Database::open_active().unwrap();
+    let tunes = Records::new(&database).read::<TuneRecord<String>>();
+    assert_eq!(tunes.len(), 1);
+    assert_eq!(autotune_rows(&database, &tunes[0].record.table), 1);
+}
+
 /// How many rows `namespace` holds.
 #[cfg(all(feature = "std", persistence))]
 fn autotune_rows(database: &cubecl_environment::persistence::Database, namespace: &str) -> u64 {

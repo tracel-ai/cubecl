@@ -91,6 +91,9 @@ impl<'a> LinkProber<'a> {
 
         #[cfg(not(target_family = "wasm"))]
         {
+            if !self.members.iter().all(Client::runs_kernels) {
+                return Err(ThroughputError::Disabled);
+            }
             // Before the cache: a route the members no longer take would answer the rate of one
             // they took before.
             if !self.supports(key.route) || key.bytes > MAX_BYTES {

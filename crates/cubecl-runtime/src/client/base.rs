@@ -640,6 +640,11 @@ impl Client {
         self.utilities.device_transport.is_some()
     }
 
+    /// Whether launches run on the device. Where none do, nothing is measured on it.
+    pub fn runs_kernels(&self) -> bool {
+        self.utilities.runs_kernels
+    }
+
     /// Whether a [`CommunicationSkipGuard`](crate::benchmark::CommunicationSkipGuard) holds the device, so
     /// its collectives queue nothing.
     pub fn skips_communication(&self) -> bool {
@@ -1203,7 +1208,8 @@ impl Client {
     ///
     /// Whatever `probe` reports, [`Disabled`](ThroughputError::Disabled) where live probes are
     /// disabled by configuration or suppressed on the calling thread (as during candidate planning
-    /// with `autotune.disable_races`) and nothing is cached for `key`, or
+    /// with `autotune.disable_races`) and nothing is cached for `key`, always on a device that
+    /// runs no kernel, or
     /// [`Launch`](ThroughputError::Launch) where the device could not be taken, or, on a device
     /// handle that runs work on a thread of its own, where `probe` panicked.
     pub fn measure_throughput(
