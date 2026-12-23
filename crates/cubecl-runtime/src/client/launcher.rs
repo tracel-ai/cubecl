@@ -8,7 +8,7 @@ use super::{
 use crate::{
     execution::{IssuedLaunch, LaunchMode, LaunchPurpose},
     kernel::CubeKernel,
-    logging::{ExecutionKind, ExecutionPlace, ReportedExecution, StreamRole},
+    logging::{ExecutionKind, ExecutionPlace, LaunchShape, ReportedExecution, StreamRole},
     server::{CubeCount, KernelArguments, ProfileError, Server, ServerError},
 };
 use alloc::{boxed::Box, sync::Arc};
@@ -62,7 +62,7 @@ impl<'a> Launcher<'a> {
         // issued for: a race's launch loads a kernel the work may never pick,
         // and the server records only the work's.
         let issued = IssuedLaunch::new(LaunchPurpose::issued());
-        match self.issue_timed(kernel.as_ref(), launch_mode) {
+        match self.issue_timed(kernel.as_ref(), &count, &bindings, launch_mode) {
             Some(execution) => unsafe {
                 self.launch_timed(execution, kernel, count, bindings, issued, launch_mode)
             },
@@ -138,6 +138,8 @@ impl Launcher<'_> {
     fn issue_timed(
         &self,
         kernel: &dyn CubeKernel,
+        count: &CubeCount,
+        bindings: &KernelArguments,
         launch_mode: LaunchMode,
     ) -> Option<ReportedExecution> {
         let timed = !launch_mode.discards_launch();
@@ -147,6 +149,7 @@ impl Launcher<'_> {
                 stream: StreamRole::Compute(self.stream_id),
             },
             name: kernel.name(),
+            shape: LaunchShape::new(count, bindings),
         });
         execution.filter(|execution| timed && execution.wants_timing())
     }

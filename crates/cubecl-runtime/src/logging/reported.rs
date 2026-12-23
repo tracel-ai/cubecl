@@ -114,6 +114,10 @@ mod tests {
                     stream: StreamRole::Compute(StreamId { value: 0 }),
                 },
                 name: "a_kernel",
+                shape: crate::logging::LaunchShape {
+                    cube_count: None,
+                    bindings: alloc::vec::Vec::new(),
+                },
             },
         };
         ReportedExecution::new(execution, Arc::new(Silent), timing)
