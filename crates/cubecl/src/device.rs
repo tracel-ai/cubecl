@@ -254,6 +254,20 @@ impl Device {
         .map(Self::Described)
     }
 
+    /// Devices for cards described together, as
+    /// [`describe_group`](cubecl_described::DescribedRuntime::describe_group).
+    ///
+    /// # Errors
+    ///
+    /// As [`described`](Self::described).
+    #[cfg(feature = "described")]
+    pub fn described_group(
+        group: cubecl_described::CardGroup,
+    ) -> Result<alloc::vec::Vec<Self>, cubecl_described::DescribeError> {
+        let devices = cubecl_described::DescribedRuntime::describe_group(group)?;
+        Ok(devices.into_iter().map(Self::Described).collect())
+    }
+
     /// The CPU device.
     pub fn cpu() -> Result<Self, DeviceUnavailable> {
         Self::named(RuntimeId::Cpu, Self::Cpu(CpuDevice))

@@ -9,9 +9,13 @@ use cubecl_common::{
 use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
 use cubecl_server::{
     allocator::{ContiguousMemoryLayoutPolicy, PitchedMemoryLayoutPolicy},
-    command::{Captures, Command, CommandIssuer, Refused, Window},
+    command::{
+        Captures, CollectiveServer, Collectives, Command, CommandIssuer, DeviceResource, Refused,
+        Window,
+    },
     config::{CubeClRuntimeConfig, RuntimeConfig},
     device::DescribedDevice,
+    device_events::EventProfiler,
     execution::LaunchMode,
     id::GraphId,
     kernel::CubeKernel,
@@ -20,9 +24,9 @@ use cubecl_server::{
         AllocationFailure, ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport,
     },
     server::{
-        BufferBinding, CopyDescriptor, CubeCount, Handle, IoError, KernelArguments, LaunchError,
-        ProfileError, ProfilingToken, Server, ServerCommunication, ServerError, ServerStorage,
-        ServerUtilities,
+        BufferBinding, CopyDescriptor, CubeCount, DeviceTransport, Handle, IoError,
+        KernelArguments, LaunchError, ProfileError, ProfilingToken, SendOutcome, SendReport,
+        Server, ServerCommunication, ServerError, ServerStorage, ServerUtilities,
     },
     storage::{HostImport, ManagedResource},
     stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
@@ -31,7 +35,7 @@ use cubecl_server::{
 
 use crate::{
     card::{Card, InfoUpload},
-    driver::DescribedDriver,
+    driver::{DescribedDriver, NoEvents},
     registry::CardRegistrar,
     storage::{CardBytes, CountingStorage},
     stream::DescribedStreamSyncer,
@@ -47,6 +51,9 @@ pub struct DescribedServer {
     graphs: Captures<DescribedDriver>,
     reported_capacity_bytes: Option<u64>,
     card_bytes: Arc<CardBytes>,
+    collectives: Collectives<DescribedDriver, NoEvents>,
+    /// Times nothing, since no communication is ever asked to be timed.
+    profiler: EventProfiler<NoEvents>,
 }
 
 impl core::fmt::Debug for DescribedServer {
@@ -75,6 +82,7 @@ impl DescribedServer {
         }
         utilities.runs_kernels = false;
         utilities.stated_throughputs = card.throughputs;
+        utilities.device_transport = DeviceTransport::configured(|| card.transport);
 
         let card_bytes = Arc::<CardBytes>::default();
         let syncer = DescribedStreamSyncer::new(
@@ -102,6 +110,8 @@ impl DescribedServer {
             graphs: Captures::default(),
             reported_capacity_bytes: card.reported_capacity_bytes,
             card_bytes,
+            collectives: Collectives::new(service.device),
+            profiler: EventProfiler::default(),
         }
     }
 
@@ -339,7 +349,64 @@ impl DeviceService for DescribedServer {
     }
 }
 
-impl ServerCommunication for DescribedServer {}
+impl ServerCommunication for DescribedServer {
+    fn send(
+        &mut self,
+        desc: CopyDescriptor,
+        stream_id: StreamId,
+        device_id_dst: DeviceId,
+        report: SendReport,
+    ) -> Result<(), ServerError> {
+        CollectiveServer::send(self, desc, stream_id, device_id_dst, report)
+    }
+
+    fn recv(
+        &mut self,
+        handle: Handle,
+        stream_id: StreamId,
+        device_id_src: DeviceId,
+        outcome: SendOutcome,
+    ) -> Result<(), ServerError> {
+        CollectiveServer::recv(self, handle, stream_id, device_id_src, outcome)
+    }
+}
+
+impl CollectiveServer for DescribedServer {
+    type Driver = DescribedDriver;
+    type Events = NoEvents;
+
+    fn device_id(&self) -> DeviceId {
+        self.utilities.service.device
+    }
+
+    fn collectives(&mut self) -> &mut Collectives<DescribedDriver, NoEvents> {
+        &mut self.collectives
+    }
+
+    fn profiler(&mut self) -> &mut EventProfiler<NoEvents> {
+        &mut self.profiler
+    }
+
+    fn streams(&mut self) -> &mut MultiStream<DescribedStreamSyncer> {
+        &mut self.streams
+    }
+
+    fn command<'a>(
+        &mut self,
+        stream_id: StreamId,
+        handles: impl Iterator<Item = &'a BufferBinding>,
+    ) -> Result<Command<'_, DescribedDriver>, ServerError> {
+        DescribedServer::command(self, stream_id, handles)
+    }
+
+    fn comm_stream(&self) {}
+
+    fn transfer_stream(&self) {}
+
+    fn connect_element(&self) -> &DeviceResource<DescribedDriver> {
+        &()
+    }
+}
 
 impl Server for DescribedServer {
     fn initialize_memory(
@@ -586,10 +653,13 @@ mod tests {
     use cubecl_common::bytes::Bytes;
     use cubecl_core::{self as cubecl, prelude::*};
     use cubecl_environment::{future::block_on, stream::StreamId};
-    use cubecl_ir::devices::{Codegen, hip::HipDeviceReport};
+    use cubecl_ir::{
+        ElemType, FloatKind,
+        devices::{Codegen, hip::HipDeviceReport},
+    };
     use cubecl_server::{
         runtime::Runtime,
-        server::{Handle, IoError, ServerError},
+        server::{DeviceTransport, Handle, IoError, ServerError, TransportProvider},
         storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
         throughput::{
             CachedThroughput, LinkKey, LinkRoute, ThroughputError, ThroughputKey, ThroughputMode,
@@ -598,7 +668,7 @@ mod tests {
     };
     use cubecl_std::throughput::{measure_link_throughput, transfer_route};
 
-    use crate::{CardReport, DescribedRuntime};
+    use crate::{CardDescription, CardGroup, CardReport, DescribedRuntime};
 
     #[cube(launch)]
     fn copy(input: &[f32], output: &mut [f32]) {
@@ -607,9 +677,8 @@ mod tests {
         }
     }
 
-    /// A client of a new card of 1 GiB.
-    fn client() -> Client {
-        let report = HipDeviceReport {
+    fn report() -> HipDeviceReport {
+        HipDeviceReport {
             arch_name: "gfx1201".into(),
             name: "AMD Radeon".into(),
             memory_bytes: 1 << 30,
@@ -623,9 +692,13 @@ mod tests {
             integrated: false,
             host_memory_import: true,
             physical: None,
-        };
+        }
+    }
+
+    /// A client of a new card of 1 GiB.
+    fn client() -> Client {
         let device = DescribedRuntime::describe(CardReport::Hip {
-            report,
+            report: report(),
             codegen: Codegen::Llvm,
         })
         .expect("the report should describe a card");
@@ -855,5 +928,60 @@ mod tests {
             matches!(measured, Err(ThroughputError::Disabled)),
             "{measured:?}"
         );
+    }
+
+    fn group_of_two() -> [Client; 2] {
+        let card = CardDescription {
+            report: CardReport::Hip {
+                report: report(),
+                codegen: Codegen::Llvm,
+            },
+            free_bytes: None,
+            throughputs: Vec::new(),
+        };
+        let group = CardGroup {
+            cards: vec![card.clone(), card],
+            transport: Some(DeviceTransport {
+                provider: TransportProvider::Rccl,
+                reduces: [ElemType::Float(FloatKind::F32)].into(),
+            }),
+        };
+        let devices =
+            DescribedRuntime::describe_group(group).expect("the reports should describe cards");
+        [0, 1].map(|rank| DescribedRuntime::client(&devices[rank]))
+    }
+
+    #[test]
+    fn a_transferred_buffer_reads_as_never_computed() {
+        let [mut first, second] = group_of_two();
+        let buffer = first.empty(1 << 20);
+
+        let moved = first.to_client(buffer, &second);
+
+        block_on(second.sync()).expect("nothing was refused");
+        let error = second
+            .read_one(moved)
+            .map(|_| ())
+            .expect_err("no kernel ran");
+        assert!(
+            matches!(error, ServerError::NeverComputed { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_refused_launch_reaches_the_card_its_output_is_sent_to() {
+        let [mut first, second] = group_of_two();
+        let input = first.empty(8);
+        let output = first.empty(8);
+        launch_copy(&first, &input, &output, CubeDim::new_1d(100_000));
+
+        let moved = first.to_client(output, &second);
+
+        let error = second
+            .read_one(moved)
+            .map(|_| ())
+            .expect_err("the send was refused");
+        assert!(holds_a_launch_refusal(&error), "{error}");
     }
 }

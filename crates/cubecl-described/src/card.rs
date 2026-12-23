@@ -2,7 +2,7 @@ use cubecl_environment::collections::HashMap;
 use cubecl_ir::{DeviceProperties, TargetProperties};
 use cubecl_server::{
     runtime::DeviceDescription,
-    server::MetadataBindingInfo,
+    server::{DeviceTransport, MetadataBindingInfo},
     throughput::{ThroughputKey, ThroughputValue},
 };
 
@@ -24,6 +24,7 @@ pub struct Card {
     /// figure.
     pub reported_capacity_bytes: Option<u64>,
     pub throughputs: HashMap<ThroughputKey, ThroughputValue>,
+    pub transport: Option<DeviceTransport>,
 }
 
 /// Which words of a launch's info the card's runtime uploads to card memory.

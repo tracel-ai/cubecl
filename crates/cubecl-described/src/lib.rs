@@ -6,6 +6,9 @@
 //! A graph is captured as on the card, its working set and outputs counted and held until it
 //! is dropped. A replay runs nothing.
 //!
+//! Cards [described as a group](DescribedRuntime::describe_group) with a transport send buffers to
+//! each other, which moves nothing and waits for no work.
+//!
 //! It refuses reads, checks, buffer syncs, resources, profiles, collectives, and what the
 //! card's limits forbid. A read of a buffer a refusal left unwritten answers that refusal, as on
 //! a card.
@@ -57,6 +60,7 @@
 
 mod card;
 mod driver;
+mod group;
 mod registry;
 mod runtime;
 mod server;
@@ -64,6 +68,7 @@ mod storage;
 mod stream;
 
 pub use cubecl_ir::devices::card::CardReport;
+pub use group::{CardDescription, CardGroup};
 pub use registry::DescribeError;
 pub use runtime::DescribedRuntime;
 pub use server::DescribedServer;

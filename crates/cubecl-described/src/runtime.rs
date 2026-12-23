@@ -1,5 +1,4 @@
 use cubecl_common::device::DeviceId;
-use cubecl_environment::collections::HashMap;
 use cubecl_ir::{TargetProperties, devices::card::CardReport};
 use cubecl_server::{
     device::DescribedDevice,
@@ -9,6 +8,7 @@ use cubecl_server::{
 use cubecl_zspace::{Shape, Strides, striding::has_pitched_row_major_strides};
 
 use crate::{
+    group::{CardDescription, CardGroup},
     registry::{CardRegistrar, DescribeError},
     server::DescribedServer,
 };
@@ -31,7 +31,11 @@ impl DescribedRuntime {
     ///
     /// [`DescribeError`]
     pub fn describe(report: CardReport) -> Result<DescribedDevice, DescribeError> {
-        CardRegistrar::register(report, None, HashMap::default())
+        Self::describe_alone(CardDescription {
+            report,
+            free_bytes: None,
+            throughputs: Vec::new(),
+        })
     }
 
     /// [`describe`](Self::describe) for a card with `free_bytes` free: its server holds no
@@ -44,7 +48,11 @@ impl DescribedRuntime {
         report: CardReport,
         free_bytes: u64,
     ) -> Result<DescribedDevice, DescribeError> {
-        CardRegistrar::register(report, Some(free_bytes), HashMap::default())
+        Self::describe_alone(CardDescription {
+            report,
+            free_bytes: Some(free_bytes),
+            throughputs: Vec::new(),
+        })
     }
 
     /// [`describe`](Self::describe) for a card whose `throughputs` are known: its client
@@ -59,7 +67,31 @@ impl DescribedRuntime {
         free_bytes: Option<u64>,
         throughputs: impl IntoIterator<Item = (ThroughputKey, ThroughputValue)>,
     ) -> Result<DescribedDevice, DescribeError> {
-        CardRegistrar::register(report, free_bytes, throughputs.into_iter().collect())
+        Self::describe_alone(CardDescription {
+            report,
+            free_bytes,
+            throughputs: throughputs.into_iter().collect(),
+        })
+    }
+
+    /// New devices for the cards of `group`, in its order and ascending, which reach each other
+    /// as it states. A card outside the group is reached through the host.
+    ///
+    /// # Errors
+    ///
+    /// [`DescribeError`], with none of the cards described.
+    pub fn describe_group(group: CardGroup) -> Result<Vec<DescribedDevice>, DescribeError> {
+        CardRegistrar::register(group)
+    }
+}
+
+impl DescribedRuntime {
+    fn describe_alone(card: CardDescription) -> Result<DescribedDevice, DescribeError> {
+        let devices = Self::describe_group(CardGroup {
+            cards: vec![card],
+            transport: None,
+        })?;
+        Ok(devices[0].clone())
     }
 }
 

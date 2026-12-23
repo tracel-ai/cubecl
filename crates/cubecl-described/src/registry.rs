@@ -1,14 +1,15 @@
 use std::sync::Mutex;
 
-use cubecl_environment::collections::HashMap;
 use cubecl_ir::devices::{card::CardReport, hip::HipDeviceReportError};
 use cubecl_server::{
     device::DescribedDevice,
     runtime::{DeviceDescription, DeviceKind},
-    throughput::{ThroughputKey, ThroughputValue},
 };
 
-use crate::card::{Card, InfoUpload};
+use crate::{
+    card::{Card, InfoUpload},
+    group::{CardDescription, CardGroup},
+};
 
 /// Every card this process described, at its device's index. None is ever removed.
 static CARDS: Mutex<Vec<Card>> = Mutex::new(Vec::new());
@@ -27,12 +28,49 @@ pub enum DescribeError {
 pub struct CardRegistrar;
 
 impl CardRegistrar {
-    /// Registers the card of `report`, holding no more than `free_bytes` when given.
-    pub fn register(
-        report: CardReport,
-        free_bytes: Option<u64>,
-        throughputs: HashMap<ThroughputKey, ThroughputValue>,
-    ) -> Result<DescribedDevice, DescribeError> {
+    /// Registers the cards of `group` at consecutive devices, or none of them.
+    pub fn register(group: CardGroup) -> Result<Vec<DescribedDevice>, DescribeError> {
+        let described = group
+            .cards
+            .into_iter()
+            .map(Self::describe)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut cards = CARDS
+            .lock()
+            .expect("the card registry should not be poisoned");
+        let first = cards.len();
+        let limit_count = usize::from(u16::MAX);
+        if first + described.len() > limit_count {
+            return Err(DescribeError::TooManyCards { limit_count });
+        }
+        for (kind, mut card) in described {
+            // Leaked once per card: a server's name is `'static`, and a card outlives its servers.
+            card.name = Box::leak(format!("described-{kind}-{}", cards.len()).into_boxed_str());
+            card.transport = group.transport.clone();
+            cards.push(card);
+        }
+
+        Ok((first..cards.len()).map(DescribedDevice::new).collect())
+    }
+
+    pub fn card(device: &DescribedDevice) -> Option<Card> {
+        CARDS
+            .lock()
+            .expect("the card registry should not be poisoned")
+            .get(device.index)
+            .cloned()
+    }
+}
+
+impl CardRegistrar {
+    /// The card of `description` and the kind of its runtime, not yet named or linked.
+    fn describe(description: CardDescription) -> Result<(&'static str, Card), DescribeError> {
+        let CardDescription {
+            report,
+            free_bytes,
+            throughputs,
+        } = description;
         let properties = report.to_device_properties()?;
         let target_properties = report.to_target_properties();
         let mut description = Self::description(&report);
@@ -49,19 +87,8 @@ impl CardRegistrar {
         };
         let reported_capacity_bytes =
             capacity_bytes.filter(|_| reads_free_bytes || free_bytes.is_some());
-
-        let mut cards = CARDS
-            .lock()
-            .expect("the card registry should not be poisoned");
-        let index = cards.len();
-        let limit_count = usize::from(u16::MAX);
-        if index >= limit_count {
-            return Err(DescribeError::TooManyCards { limit_count });
-        }
-        // Leaked once per card: a server's name is `'static`, and a card outlives its servers.
-        let name = Box::leak(format!("described-{kind}-{index}").into_boxed_str());
-        cards.push(Card {
-            name,
+        let card = Card {
+            name: kind,
             properties,
             target_properties,
             metal,
@@ -69,22 +96,13 @@ impl CardRegistrar {
             description,
             capacity_bytes,
             reported_capacity_bytes,
-            throughputs,
-        });
+            throughputs: throughputs.into_iter().collect(),
+            transport: None,
+        };
 
-        Ok(DescribedDevice::new(index))
+        Ok((kind, card))
     }
 
-    pub fn card(device: &DescribedDevice) -> Option<Card> {
-        CARDS
-            .lock()
-            .expect("the card registry should not be poisoned")
-            .get(device.index)
-            .cloned()
-    }
-}
-
-impl CardRegistrar {
     /// The card as its driver would name it, its memory left to its properties.
     fn description(report: &CardReport) -> DeviceDescription {
         let (name, integrated, physical) = match report {
@@ -116,8 +134,16 @@ mod tests {
 
     /// What a card of `report` uploads of an info of two static words and one dynamic.
     fn uploaded(report: CardReport) -> Vec<u64> {
-        let device = CardRegistrar::register(report, None, HashMap::default())
-            .expect("the report should describe a card");
+        let group = CardGroup {
+            cards: vec![CardDescription {
+                report,
+                free_bytes: None,
+                throughputs: Vec::new(),
+            }],
+            transport: None,
+        };
+        let devices = CardRegistrar::register(group).expect("the report should describe a card");
+        let device = devices[0].clone();
         let card = CardRegistrar::card(&device).expect("the card was just registered");
         let info = MetadataBindingInfo::new(vec![1, 2, 3], 2);
         card.info_upload.words(info)
