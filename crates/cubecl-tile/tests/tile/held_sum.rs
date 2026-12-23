@@ -105,6 +105,7 @@ fn scaled_and_drained_across<L: Size>(
                 &rhs_p,
                 Semiring::SumProd,
                 Scratch::None,
+                comptime!(None),
             );
             sum.zero();
             for stage in plane.walk() {

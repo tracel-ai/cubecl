@@ -366,13 +366,18 @@ impl Tile {
     /// ([`with_scratch`](Tile::with_scratch)); held otherwise, it takes none. It takes of its
     /// operands' scales what [`accumulator`](Tile::accumulator) takes.
     ///
+    /// `decoded` is the element the fill decodes operands into, unread for an operand it does not
+    /// decode.
+    ///
     /// # Assumptions
     ///
-    /// - As [`accumulator`](Tile::accumulator)'s.
+    /// - As [`accumulator_with_decoded`](Tile::accumulator_with_decoded)'s.
+    /// - `decoded` is given where one operand is fragments already held and the fill decodes the
+    ///   other: held fragments name no element.
     ///
     /// # Guarantees
     ///
-    /// - As [`accumulator`](Tile::accumulator)'s.
+    /// - As [`accumulator_with_decoded`](Tile::accumulator_with_decoded)'s.
     ///
     /// # Panics
     ///
@@ -383,8 +388,9 @@ impl Tile {
         rhs: &Tile,
         #[comptime] semiring: Semiring,
         #[comptime] scratch: Scratch,
+        #[comptime] decoded: Option<ElemType>,
     ) -> Tile {
-        accumulator::rescaled_accumulator::<EA>(self, lhs, rhs, semiring, scratch)
+        accumulator::rescaled_accumulator::<EA>(self, lhs, rhs, semiring, scratch, decoded)
     }
 
     /// What this output sums `lhs · rhs` into under `semiring`, at the element `EA`, opened at
