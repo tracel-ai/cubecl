@@ -17,6 +17,7 @@ use std::{
 };
 
 use custom_channel::DeviceClient;
+pub use custom_channel::sleep_when_idle;
 
 // For debugging and benchmarking.
 //
@@ -1173,6 +1174,26 @@ mod custom_channel {
     /// to avoid stalling the producer's critical path.
     const SLEEP_STEP_CLIENT: Duration = Duration::from_micros(75);
 
+    /// Set by [`sleep_when_idle`]; read only by threads that found nothing to do.
+    static SLEEPS_WHEN_IDLE: AtomicBool = AtomicBool::new(false);
+    /// Spins of a thread that sleeps when idle, on either end of a channel.
+    const SPIN_BUDGET_SLEEPING: u32 = 64;
+    /// The park of a server that sleeps when idle; a full buffer still wakes it at once.
+    const PARK_STEP_SLEEPING: Duration = Duration::from_millis(1);
+
+    /// Makes every channel of this process sleep instead of spinning while it waits.
+    pub fn sleep_when_idle() {
+        SLEEPS_WHEN_IDLE.store(true, Ordering::Relaxed);
+    }
+
+    /// How long a waiting thread spins, then yields, before it sleeps.
+    fn budgets(spin: u32, yields: u32) -> (u32, u32) {
+        match SLEEPS_WHEN_IDLE.load(Ordering::Relaxed) {
+            true => (SPIN_BUDGET_SLEEPING, SPIN_BUDGET_SLEEPING),
+            false => (spin, spin + yields),
+        }
+    }
+
     /// The client-side handle used to enqueue tasks.
     pub struct DeviceClient {
         state: Arc<State>,
@@ -1245,9 +1266,10 @@ mod custom_channel {
                 }
 
                 // The queue is full; back off until the server flushes/swaps buffers.
-                if idle_count < SPIN_BUDGET_CLIENT {
+                let (spin_end, yield_end) = budgets(SPIN_BUDGET_CLIENT, YIELD_BUDGET_CLIENT);
+                if idle_count < spin_end {
                     spin_loop();
-                } else if idle_count < SPIN_BUDGET_CLIENT + YIELD_BUDGET_CLIENT {
+                } else if idle_count < yield_end {
                     std::thread::yield_now();
                 } else {
                     std::thread::sleep(SLEEP_STEP_CLIENT);
@@ -1426,7 +1448,8 @@ mod custom_channel {
                     continue;
                 }
 
-                if idle_count < SPIN_BUDGET_SERVER {
+                let (spin_end, yield_end) = budgets(SPIN_BUDGET_SERVER, YIELD_BUDGET_SERVER);
+                if idle_count < spin_end {
                     spin_loop();
                 } else {
                     // Past the hot window, so this costs nothing on the fast
@@ -1439,7 +1462,7 @@ mod custom_channel {
                     {
                         return;
                     }
-                    if idle_count < SPIN_BUDGET_SERVER + YIELD_BUDGET_SERVER {
+                    if idle_count < yield_end {
                         std::thread::yield_now();
                     } else {
                         self.park();
@@ -1468,7 +1491,10 @@ mod custom_channel {
         fn park(&self) {
             self.state.parked.store(true, Ordering::SeqCst);
             if (self.state.enqueued_count.load(Ordering::SeqCst) as usize) < CHANNEL_MAX_TASK {
-                std::thread::park_timeout(PARK_STEP_SERVER);
+                std::thread::park_timeout(match SLEEPS_WHEN_IDLE.load(Ordering::Relaxed) {
+                    true => PARK_STEP_SLEEPING,
+                    false => PARK_STEP_SERVER,
+                });
             }
             self.state.parked.store(false, Ordering::SeqCst);
         }

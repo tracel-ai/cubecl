@@ -85,12 +85,12 @@ pub mod device;
 
 /// Device handle module.
 pub mod device_handle {
-    #[cfg(feature = "std")]
-    pub use super::device::handle::ProcessCpus;
     pub use super::device::handle::{
         CallError, CallResultExt, DeviceHandle, ServiceCloseError, ServiceCreationError,
         SpawnedCall,
     };
+    #[cfg(feature = "std")]
+    pub use super::device::handle::{ProcessCpus, sleep_when_idle};
 }
 
 /// Module for benchmark timings
