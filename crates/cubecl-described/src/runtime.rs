@@ -29,7 +29,7 @@ impl DescribedRuntime {
     ///
     /// [`DescribeError`]
     pub fn describe(report: CardReport) -> Result<DescribedDevice, DescribeError> {
-        CardRegistrar::register(report)
+        CardRegistrar::register(report, None)
     }
 
     /// [`describe`](Self::describe) for a card with `free_bytes` free: its server holds no
@@ -42,7 +42,7 @@ impl DescribedRuntime {
         report: CardReport,
         free_bytes: u64,
     ) -> Result<DescribedDevice, DescribeError> {
-        CardRegistrar::register_with_free_bytes(report, free_bytes)
+        CardRegistrar::register(report, Some(free_bytes))
     }
 }
 

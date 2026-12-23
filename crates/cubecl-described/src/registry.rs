@@ -25,28 +25,11 @@ pub enum DescribeError {
 pub struct CardRegistrar;
 
 impl CardRegistrar {
-    pub fn register(report: CardReport) -> Result<DescribedDevice, DescribeError> {
-        Self::add(report, None)
-    }
-
-    pub fn register_with_free_bytes(
+    /// Registers the card of `report`, holding no more than `free_bytes` when given.
+    pub fn register(
         report: CardReport,
-        free_bytes: u64,
+        free_bytes: Option<u64>,
     ) -> Result<DescribedDevice, DescribeError> {
-        Self::add(report, Some(free_bytes))
-    }
-
-    pub fn card(device: &DescribedDevice) -> Option<Card> {
-        CARDS
-            .lock()
-            .expect("the card registry should not be poisoned")
-            .get(device.index)
-            .cloned()
-    }
-}
-
-impl CardRegistrar {
-    fn add(report: CardReport, free_bytes: Option<u64>) -> Result<DescribedDevice, DescribeError> {
         let properties = report.to_device_properties()?;
         let target_properties = report.to_target_properties();
         let mut description = Self::description(&report);
@@ -88,6 +71,16 @@ impl CardRegistrar {
         Ok(DescribedDevice::new(index))
     }
 
+    pub fn card(device: &DescribedDevice) -> Option<Card> {
+        CARDS
+            .lock()
+            .expect("the card registry should not be poisoned")
+            .get(device.index)
+            .cloned()
+    }
+}
+
+impl CardRegistrar {
     /// The card as its driver would name it, its memory left to its properties.
     fn description(report: &CardReport) -> DeviceDescription {
         let (name, integrated, physical) = match report {
@@ -119,7 +112,8 @@ mod tests {
 
     /// What a card of `report` uploads of an info of two static words and one dynamic.
     fn uploaded(report: CardReport) -> Vec<u64> {
-        let device = CardRegistrar::register(report).expect("the report should describe a card");
+        let device =
+            CardRegistrar::register(report, None).expect("the report should describe a card");
         let card = CardRegistrar::card(&device).expect("the card was just registered");
         let info = MetadataBindingInfo::new(vec![1, 2, 3], 2);
         card.info_upload.words(info)
