@@ -1011,15 +1011,39 @@ mod tests {
     /// values' fill decodes into.
     #[test]
     fn a_rescaled_sum_of_held_fragments_takes_the_decoded_element() {
-        use crate::ops::matmul::instruction::Instruction;
-        use crate::ops::matmul::instruction::tests::{F16, rdna, sum_is_next_a};
-        use crate::tile::accumulator::base::Scratch;
+        use crate::ops::matmul::instruction::tests::F16;
         use cubecl::quant::scheme::QuantValue;
+
+        rescaled_sum_runs_on_fragments(F16, |scope, space| {
+            packed(scope, space, Field::Quant(QuantValue::E2M1))
+        });
+    }
+
+    #[test]
+    fn a_rescaled_sum_against_values_staged_as_stored_keeps_their_element() {
+        use cubecl::ir::{ElemType, FloatKind};
+
+        rescaled_sum_runs_on_fragments(ElemType::Float(FloatKind::F32), |scope, space| {
+            Tile::__expand_shared::<half::f16>(scope, Space::new(space), StageStorage::STRIDED)
+        });
+    }
+
+    /// Opens a rescaled sum of held `f16` fragments against `values`, naming `decoded`, on a
+    /// device whose fragments multiply `f16`.
+    fn rescaled_sum_runs_on_fragments(
+        decoded: cubecl::ir::ElemType,
+        values: impl Fn(&Scope, &[(Dimension, usize)]) -> TileExpand,
+    ) {
+        use crate::ops::matmul::instruction::Instruction;
+        use crate::ops::matmul::instruction::tests::rdna;
+        use crate::tile::accumulator::base::Scratch;
+        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
 
         const D: Dimension = Dimension(3);
         let scope = test_scope();
         scope.device_properties(std::sync::Arc::new(rdna()));
-        scope.state_mut().target_properties = sum_is_next_a();
+        scope.state_mut().target_properties.mma =
+            AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties();
         let query = Tile::__expand_shared::<half::f16>(
             &scope,
             Space::new(&[(M, 16), (D, 16)]),
@@ -1033,15 +1057,14 @@ mod tests {
             &query,
         );
         let out = shared(&scope, &[(M, 16), (N, 16)]);
-        let values = packed(&scope, &[(N, 16), (K, 16)], Field::Quant(QuantValue::E2M1));
 
         let sum = out.__expand_rescaled_accumulator_with_decoded_method::<f32>(
             &scope,
             &held,
-            &values,
+            &values(&scope, &[(N, 16), (K, 16)]),
             crate::Semiring::SumProd,
             Scratch::None,
-            Some(F16),
+            Some(decoded),
         );
 
         assert!(matches!(
