@@ -1062,6 +1062,19 @@ impl Client {
         MemoryReporter::new(self).report(scope)
     }
 
+    /// [`memory_report`](Self::memory_report) without waiting for it: the report is taken in
+    /// the order of the work queued on the device, and handed to `sink`. A later blocking call
+    /// returns only once `sink` ran.
+    ///
+    /// `sink` runs where the server does, so it must not call the device back.
+    pub fn queue_memory_report(
+        &self,
+        scope: MemoryScope,
+        sink: impl FnOnce(MemoryReport) + Send + 'static,
+    ) {
+        MemoryReporter::new(self).queue_report(scope, sink);
+    }
+
     /// Bytes the device could still allocate, as its driver reports them at
     /// the moment of the call, so a caller can size its work to what is
     /// there. What the [memory report](Self::memory_report) counts is
