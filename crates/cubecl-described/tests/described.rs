@@ -391,3 +391,21 @@ fn a_buffer_shared_by_two_streams_is_counted_the_same_every_run() {
 
     assert_eq!(reserved.len(), 1, "{reserved:?}");
 }
+
+#[test]
+fn a_graph_holds_what_it_writes_until_it_is_dropped() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let target = client.empty(100 << 20);
+    let (graph, ()) = client
+        .capture(|| client.write(&target, Bytes::from_bytes_vec(vec![0; 4])))
+        .expect("a described card records a write");
+    drop(target);
+
+    client.memory_cleanup().expect("nothing records a graph");
+    let held_by_the_graph = reserved_bytes(&client);
+    drop(graph);
+    client.memory_cleanup().expect("nothing records a graph");
+
+    assert!(held_by_the_graph >= 100 << 20);
+    assert_eq!(reserved_bytes(&client), 0);
+}

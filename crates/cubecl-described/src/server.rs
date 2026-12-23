@@ -223,6 +223,19 @@ impl DescribedServer {
         }
     }
 
+    /// Backs the destination of a write, and marks its page for the graph a recording seals.
+    fn back_destination(
+        &mut self,
+        destination: BufferBinding,
+        stream_id: StreamId,
+    ) -> Result<(), ServerError> {
+        let recording = self.is_recording(stream_id);
+        let held = [&destination].into_iter().filter(move |_| recording);
+        let mut command = self.command(stream_id, held)?;
+        command.resource(destination)?;
+        Ok(())
+    }
+
     fn dispatch(
         &mut self,
         kernel: Box<dyn CubeKernel>,
@@ -365,9 +378,23 @@ impl Server for DescribedServer {
     }
 
     fn write(&mut self, descriptors: Vec<(CopyDescriptor, Bytes)>, stream_id: StreamId) {
-        for (descriptor, _) in descriptors {
-            if let Err(error) = descriptor.handle.ensure_device_writable() {
-                self.refuse(error.into(), stream_id);
+        for (descriptor, data) in descriptors {
+            let writable = descriptor
+                .handle
+                .ensure_device_writable()
+                .map_err(ServerError::from);
+            let mut written = self.write_set();
+            written.push(descriptor.handle.clone());
+            // Whatever else fails stays on the buffer, for its reads to report, as on a card.
+            ExecuteScope::over(self, stream_id, written).execute(|server| {
+                writable.clone()?;
+                match data.is_empty() {
+                    true => Ok(()),
+                    false => server.back_destination(descriptor.handle, stream_id),
+                }
+            });
+            if let Err(error) = writable {
+                self.refuse(error, stream_id);
             }
         }
     }
