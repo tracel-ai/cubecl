@@ -7,7 +7,8 @@
 //! is dropped. A replay runs nothing.
 //!
 //! It refuses reads, checks, buffer syncs, resources, profiles, collectives, and what the
-//! card's limits forbid.
+//! card's limits forbid. A read of a buffer a refusal left unwritten answers that refusal, as on
+//! a card.
 //!
 //! It differs from the card:
 //!

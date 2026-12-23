@@ -168,8 +168,14 @@ impl DescribedServer {
         }
     }
 
-    /// Accepts a question about no buffer, and refuses one about any.
-    fn expect_no_buffer(&self, buffer_count: usize) -> Result<(), ServerError> {
+    /// Accepts a question about no buffer. One about a buffer a failure left unwritten answers
+    /// that failure, as on a card, and about any other that nothing computed it.
+    fn answer_for<'a>(
+        &self,
+        handles: impl ExactSizeIterator<Item = &'a BufferBinding>,
+    ) -> Result<(), ServerError> {
+        let buffer_count = handles.len();
+        self.streams.ensure_written(handles)?;
         match buffer_count {
             0 => Ok(()),
             _ => Err(self.never_computed()),
@@ -373,7 +379,7 @@ impl Server for DescribedServer {
         _stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
         let result = self
-            .expect_no_buffer(descriptors.len())
+            .answer_for(descriptors.iter().map(|descriptor| &descriptor.handle))
             .map(|()| Vec::new());
         Box::pin(async move { result })
     }
@@ -407,7 +413,7 @@ impl Server for DescribedServer {
     ) -> DynFut<Result<(), ServerError>> {
         let result = match handles.is_empty() {
             true => self.take_refusals(stream_id),
-            false => Err(self.never_computed()),
+            false => self.answer_for(handles.iter()),
         };
         Box::pin(async move { result })
     }
@@ -417,7 +423,7 @@ impl Server for DescribedServer {
         handles: Vec<BufferBinding>,
         _stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        self.expect_no_buffer(handles.len())
+        self.answer_for(handles.iter())
     }
 
     unsafe fn launch(
@@ -554,9 +560,10 @@ impl ServerStorage for DescribedServer {
 
     fn get_resource(
         &mut self,
-        _binding: BufferBinding,
+        binding: BufferBinding,
         _stream_id: StreamId,
     ) -> Result<ManagedResource<()>, ServerError> {
+        self.streams.ensure_written([&binding].into_iter())?;
         Err(self.never_computed())
     }
 }
@@ -700,6 +707,47 @@ mod tests {
         let error = block_on(client.sync()).expect_err("the cube is past the card's");
         assert!(matches!(error, ServerError::Launch(_)), "{error}");
         block_on(client.sync()).expect("a refusal should be reported once");
+    }
+
+    fn holds_a_launch_refusal(error: &ServerError) -> bool {
+        match error {
+            ServerError::Launch(_) => true,
+            ServerError::Several { errors, .. } => errors.iter().any(holds_a_launch_refusal),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn a_read_after_a_refused_launch_answers_the_refusal() {
+        let client = client();
+        let input = client.empty(8);
+        let output = client.empty(8);
+
+        launch_copy(&client, &input, &output, CubeDim::new_1d(100_000));
+
+        let error = client
+            .read_one(output)
+            .map(|_| ())
+            .expect_err("the launch that was to write it was refused");
+        assert!(holds_a_launch_refusal(&error), "{error}");
+    }
+
+    #[test]
+    fn a_read_after_a_good_launch_answers_never_computed() {
+        let client = client();
+        let input = client.empty(8);
+        let output = client.empty(8);
+
+        launch_copy(&client, &input, &output, CubeDim::new_1d(2));
+
+        let error = client
+            .read_one(output)
+            .map(|_| ())
+            .expect_err("no kernel ran");
+        assert!(
+            matches!(error, ServerError::NeverComputed { .. }),
+            "{error}"
+        );
     }
 
     #[test]
