@@ -9,10 +9,11 @@ use cubecl_common::{
 use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
 use cubecl_server::{
     allocator::{ContiguousMemoryLayoutPolicy, PitchedMemoryLayoutPolicy},
-    command::{Command, CommandIssuer},
+    command::{Captures, Command, CommandIssuer, Refused, Window},
     config::{CubeClRuntimeConfig, RuntimeConfig},
     device::DescribedDevice,
     execution::LaunchMode,
+    id::GraphId,
     kernel::CubeKernel,
     logging::ServerLogger,
     memory_management::{
@@ -43,6 +44,7 @@ pub struct DescribedServer {
     info_upload: InfoUpload,
     streams: MultiStream<DescribedStreamSyncer>,
     context: (),
+    graphs: Captures<DescribedDriver>,
 }
 
 impl core::fmt::Debug for DescribedServer {
@@ -83,6 +85,7 @@ impl DescribedServer {
             info_upload: card.info_upload,
             streams,
             context: (),
+            graphs: Captures::default(),
         }
     }
 
@@ -345,6 +348,66 @@ impl Server for DescribedServer {
         Ok(())
     }
 
+    fn graph_prepare(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let mut command = self.issue_command(stream_id)?;
+        Window::on(&mut command).prepare(stream_id)
+    }
+
+    fn graph_prepare_retry(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        let mut command = self.issue_command(stream_id)?;
+        Window::on(&mut command).prepare_retry(stream_id)
+    }
+
+    fn graph_end_run(&mut self, stream_id: StreamId) -> Result<bool, ServerError> {
+        let mut command = self.issue_command(stream_id)?;
+        Window::on(&mut command).end_run(stream_id)
+    }
+
+    fn graph_start_run(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let mut command = self.issue_command(stream_id)?;
+        Window::on(&mut command).start_run(stream_id)
+    }
+
+    fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
+        let mut command = self.issue_command(stream_id)?;
+        Window::on(&mut command).begin()
+    }
+
+    fn end_capture(&mut self, stream_id: StreamId) -> Result<GraphId, ServerError> {
+        let id = GraphId::new();
+        let instantiated = {
+            let mut command = self.issue_command(stream_id)?;
+            Window::on(&mut command).instantiate(stream_id, id)
+        };
+        // A refused recording never runs, so what its launches were to write was never written.
+        instantiated
+            .map(|graph| {
+                self.graphs.insert(id, graph);
+                id
+            })
+            .map_err(|Refused { error, written }| {
+                self.streams.taint(error.clone(), written.iter());
+                error
+            })
+    }
+
+    fn replay(&mut self, graph: GraphId, stream_id: StreamId) -> Result<(), ServerError> {
+        let mut written = self.write_set();
+        self.graphs.extend_written(graph, &mut written);
+        ExecuteScope::over(self, stream_id, written)
+            .execute(|server| {
+                let mut streams = server.streams.resolve(stream_id, [].into_iter())?;
+                server.graphs.replay(graph, streams.current_mut())
+            })
+            .into_result()
+    }
+
+    fn graph_destroy(&mut self, graph: GraphId, stream_id: StreamId) {
+        // No replay is in flight to wait for, since none runs anything.
+        let stream = self.streams.get_mut(&stream_id);
+        self.graphs.destroy(graph, stream);
+    }
+
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
         self.streams.get_mut(&stream_id)?;
         Some(self.issue_command(stream_id).ok()?.memory_report())
@@ -533,6 +596,18 @@ mod tests {
         let error = block_on(client.sync()).expect_err("the cube is past the card's");
         assert!(matches!(error, ServerError::Launch(_)), "{error}");
         block_on(client.sync()).expect("a refusal should be reported once");
+    }
+
+    #[test]
+    fn a_launch_refused_in_a_capture_fails_it() {
+        let client = client();
+        let input = client.empty(8);
+        let output = client.empty(8);
+
+        let captured =
+            client.capture(|| launch_copy(&client, &input, &output, CubeDim::new_1d(100_000)));
+
+        assert!(captured.is_err(), "the recording misses the refused launch");
     }
 
     #[test]

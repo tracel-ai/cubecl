@@ -3,8 +3,11 @@
 //! [`DescribedRuntime`] describes a CUDA, HIP or Metal [`CardReport`] as a device. The
 //! host's code runs as it would for the card, and no kernel is compiled or run.
 //!
-//! It refuses reads, checks, buffer syncs, resources, profiles, captures, collectives, and
-//! what the card's limits forbid.
+//! A graph is captured as on the card, its working set and outputs counted and held until it
+//! is dropped. A replay runs nothing.
+//!
+//! It refuses reads, checks, buffer syncs, resources, profiles, collectives, and what the
+//! card's limits forbid.
 //!
 //! It differs from the card:
 //!
@@ -12,6 +15,7 @@
 //! - Refusals surface at the stream's next sync.
 //! - Memory figures are estimates: a driver reserves nothing here, and a real peak can be
 //!   higher.
+//! - The memory the driver takes for a graph or for compiled code is unknown, and not counted.
 //!
 //! [`DescribedServer`] and [`CountingStorage`] are public only as the runtime's associated types.
 //!

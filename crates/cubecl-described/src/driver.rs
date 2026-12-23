@@ -1,9 +1,9 @@
 use cubecl_common::bytes::Bytes;
 use cubecl_server::{
-    command::{CopyLayout, DeviceResource, Driver, HostResource},
+    command::{CopyLayout, DeviceResource, Driver, GraphDriver, HostResource},
     id::KernelId,
     memory_management::ManagedMemoryBinding,
-    server::{IoError, LaunchError},
+    server::{IoError, LaunchError, ServerError},
 };
 
 use crate::stream::{DescribedStream, DescribedStreamSyncer};
@@ -60,6 +60,27 @@ impl Driver for DescribedDriver {
         _count: (u32, u32, u32),
         _args: &mut (),
     ) -> Result<(), LaunchError> {
+        Ok(())
+    }
+}
+
+impl GraphDriver for DescribedDriver {
+    type Executable = ();
+
+    fn begin(_stream: &mut DescribedStream) -> Result<(), ServerError> {
+        Ok(())
+    }
+
+    fn instantiate(
+        _stream: &mut DescribedStream,
+        doomed: Option<ServerError>,
+    ) -> Result<(), ServerError> {
+        doomed.map_or(Ok(()), Err)
+    }
+
+    fn upload(_exec: &(), _stream: &mut DescribedStream) {}
+
+    fn replay(_exec: &(), _stream: &mut DescribedStream) -> Result<(), ServerError> {
         Ok(())
     }
 }

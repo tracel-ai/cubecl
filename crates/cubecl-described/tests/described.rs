@@ -282,3 +282,49 @@ fn a_launch_counts_its_info_on_the_card() {
 
     assert!(reserved_bytes(&client) > buffers_only);
 }
+
+/// Copies `input` through a temporary dropped before the output is allocated.
+fn copy_through_a_temporary(client: &Client, input: &Handle) -> Handle {
+    let temporary = client.empty(100 << 20);
+    launch_copy(client, input, &temporary, CubeDim::new_1d(2));
+    drop(temporary);
+    let output = client.empty(100 << 20);
+    launch_copy(client, input, &output, CubeDim::new_1d(2));
+    output
+}
+
+#[test]
+fn a_graph_holds_its_working_set_until_it_is_dropped() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let input = client.empty(100 << 20);
+    let (graph, output) = client
+        .capture(|| copy_through_a_temporary(&client, &input))
+        .expect("a described card records a graph");
+    // SAFETY: no kernel runs, so the replay touches no buffer.
+    unsafe { graph.replay() }.expect("a replay runs nothing");
+    drop((input, output));
+
+    client.memory_cleanup().expect("nothing records a graph");
+    let held_by_the_graph = reserved_bytes(&client);
+    drop(graph);
+    client.memory_cleanup().expect("nothing records a graph");
+
+    assert!(held_by_the_graph >= 100 << 20);
+    assert_eq!(reserved_bytes(&client), 0);
+}
+
+#[test]
+fn a_graph_output_is_placed_apart_from_its_temporaries() {
+    let eager = DescribedRuntime::client(&card(1 << 30));
+    let input = eager.empty(100 << 20);
+    let output = copy_through_a_temporary(&eager, &input);
+    let captured = DescribedRuntime::client(&card(1 << 30));
+    let captured_input = captured.empty(100 << 20);
+
+    let (graph, captured_output) = captured
+        .capture(|| copy_through_a_temporary(&captured, &captured_input))
+        .expect("a described card records a graph");
+
+    assert!(reserved_bytes(&captured) >= reserved_bytes(&eager) + (100 << 20));
+    drop((graph, output, captured_output));
+}
