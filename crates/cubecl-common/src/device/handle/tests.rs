@@ -52,6 +52,25 @@ fn test_spawn_returns_the_result() {
 }
 
 #[test]
+fn test_a_sleeping_channel_runs_what_is_sent_to_it() {
+    sleep_when_idle();
+    let context = DeviceFixture::new(
+        DeviceHandle::<TestDeviceState<1>>::new,
+        DeviceHandle::<TestDeviceState<1>>::shutdown,
+    );
+
+    for round in 1..=3 {
+        for _ in 0..100 {
+            context.submit(|state| state.counter += 1);
+        }
+        // Long enough for the server to have parked.
+        std::thread::sleep(core::time::Duration::from_millis(5));
+        let count = context.submit_blocking(|state| state.counter).unwrap();
+        assert_eq!(count, round * 100);
+    }
+}
+
+#[test]
 fn test_recursive_execution_different_state() {
     let context = DeviceFixture::new(
         DeviceHandle::<TestDeviceState<1>>::new,
