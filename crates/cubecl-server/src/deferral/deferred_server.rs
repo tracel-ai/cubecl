@@ -367,6 +367,12 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     }
 
     #[inline]
+    fn take_memory_peak_bytes(&mut self) -> Option<u64> {
+        self.resolve_pending();
+        self.inner.take_memory_peak_bytes()
+    }
+
+    #[inline]
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError> {
         self.resolve_pending();
         let result = self.inner.start_profile(stream_id);

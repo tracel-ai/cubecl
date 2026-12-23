@@ -1,4 +1,4 @@
-use std::sync::{Arc, atomic::AtomicU64};
+use std::sync::Arc;
 
 use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
@@ -13,7 +13,7 @@ use cubecl_server::{
     stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 
-use crate::storage::CountingStorage;
+use crate::storage::{CardBytes, CountingStorage};
 
 /// The fence of a stream that runs nothing: always reached.
 #[derive(Debug)]
@@ -109,7 +109,7 @@ pub struct DescribedStreamSyncer {
     properties: MemoryDeviceProperties,
     logger: Arc<ServerLogger>,
     capacity_bytes: u64,
-    card_bytes: Arc<AtomicU64>,
+    card_bytes: Arc<CardBytes>,
     captures: DeviceCaptures,
     releases_at_flush: bool,
 }
@@ -121,7 +121,7 @@ impl DescribedStreamSyncer {
         logger: Arc<ServerLogger>,
         captures: DeviceCaptures,
         capacity_bytes: u64,
-        card_bytes: Arc<AtomicU64>,
+        card_bytes: Arc<CardBytes>,
         releases_at_flush: bool,
     ) -> Self {
         Self {

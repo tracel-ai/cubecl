@@ -1204,6 +1204,14 @@ pub trait Server:
         None
     }
 
+    /// The most device bytes held at once, over every stream, since the last take or since the
+    /// service started. The next take counts from what is held now.
+    ///
+    /// `None` where the server does not count them.
+    fn take_memory_peak_bytes(&mut self) -> Option<u64> {
+        None
+    }
+
     /// Enable collecting timestamps.
     fn start_profile(&mut self, stream_id: StreamId) -> Result<ProfilingToken, ServerError>;
 

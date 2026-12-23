@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 use cubecl_common::{
     bytes::Bytes,
@@ -36,7 +33,7 @@ use crate::{
     card::{Card, InfoUpload},
     driver::DescribedDriver,
     registry::CardRegistrar,
-    storage::CountingStorage,
+    storage::{CardBytes, CountingStorage},
     stream::DescribedStreamSyncer,
 };
 
@@ -50,8 +47,7 @@ pub struct DescribedServer {
     context: (),
     graphs: Captures<DescribedDriver>,
     reported_capacity_bytes: Option<u64>,
-    /// The bytes every storage of the card holds.
-    card_bytes: Arc<AtomicU64>,
+    card_bytes: Arc<CardBytes>,
 }
 
 impl core::fmt::Debug for DescribedServer {
@@ -80,7 +76,7 @@ impl DescribedServer {
         }
         utilities.runs_kernels = false;
 
-        let card_bytes = Arc::<AtomicU64>::default();
+        let card_bytes = Arc::<CardBytes>::default();
         let syncer = DescribedStreamSyncer::new(
             card.name,
             memory_properties,
@@ -530,9 +526,14 @@ impl Server for DescribedServer {
     }
 
     fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
-        let held_bytes = self.card_bytes.load(Ordering::Relaxed);
+        let held_bytes = self.card_bytes.held.load(Ordering::Relaxed);
         self.reported_capacity_bytes
             .map(|capacity_bytes| capacity_bytes.saturating_sub(held_bytes))
+    }
+
+    fn take_memory_peak_bytes(&mut self) -> Option<u64> {
+        let held_bytes = self.card_bytes.held.load(Ordering::Relaxed);
+        Some(self.card_bytes.peak.swap(held_bytes, Ordering::Relaxed))
     }
 
     fn start_profile(&mut self, _stream_id: StreamId) -> Result<ProfilingToken, ServerError> {

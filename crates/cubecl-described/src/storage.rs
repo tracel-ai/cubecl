@@ -9,12 +9,20 @@ use cubecl_server::{
     storage::{HostImport, StorageAllocator, StorageHandle, StorageId, StorageUtilization},
 };
 
+/// The bytes of every storage of one card.
+#[derive(Debug, Default)]
+pub struct CardBytes {
+    pub held: AtomicU64,
+    /// The most held at once since it was last taken.
+    pub peak: AtomicU64,
+}
+
 /// Counts the bytes a card would hold, and holds none.
 #[derive(Debug)]
 pub struct CountingStorage {
     capacity_bytes: u64,
-    /// The bytes of every storage of the card, this one's included.
-    card_bytes: Arc<AtomicU64>,
+    /// Shared with the card's other storages.
+    card_bytes: Arc<CardBytes>,
     allocated_bytes: u64,
     /// Keyed by allocation.
     sizes: HashMap<StorageId, u64>,
@@ -29,7 +37,7 @@ pub struct CountingStorage {
 impl CountingStorage {
     pub(crate) fn new(
         capacity_bytes: u64,
-        card_bytes: Arc<AtomicU64>,
+        card_bytes: Arc<CardBytes>,
         releases_at_flush: bool,
     ) -> Self {
         Self {
@@ -62,7 +70,7 @@ impl StorageAllocator for CountingStorage {
     fn allocate_bytes(&mut self, size: u64) -> Result<StorageHandle, IoError> {
         // Pages a discarding process mode leaves unbacked never get here, so it can miss an out
         // of memory. One thread runs a server, so nothing allocates between the check and the count.
-        let held_bytes = self.card_bytes.load(Ordering::Relaxed);
+        let held_bytes = self.card_bytes.held.load(Ordering::Relaxed);
         if size > self.capacity_bytes.saturating_sub(held_bytes) {
             return Err(IoError::OutOfMemory {
                 size,
@@ -70,7 +78,8 @@ impl StorageAllocator for CountingStorage {
             });
         }
         let id = StorageId::new();
-        self.card_bytes.fetch_add(size, Ordering::Relaxed);
+        self.card_bytes.held.fetch_add(size, Ordering::Relaxed);
+        (self.card_bytes.peak).fetch_max(held_bytes + size, Ordering::Relaxed);
         self.allocated_bytes += size;
         self.sizes.insert(id, size);
 
@@ -95,7 +104,7 @@ impl StorageAllocator for CountingStorage {
         for id in self.deallocations.drain(..) {
             self.imports.remove(&id);
             let size = self.sizes.remove(&id).unwrap_or(0);
-            self.card_bytes.fetch_sub(size, Ordering::Relaxed);
+            self.card_bytes.held.fetch_sub(size, Ordering::Relaxed);
             self.allocated_bytes -= size;
         }
     }

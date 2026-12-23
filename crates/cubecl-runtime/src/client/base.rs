@@ -1098,6 +1098,20 @@ impl Client {
         MemoryReporter::new(self).available()
     }
 
+    /// The most device bytes held at once, over every stream, since the last take or since the
+    /// device's service started, counted at every allocation and release. The next take counts
+    /// from what is held now.
+    ///
+    /// `None` where the device's server does not count them.
+    ///
+    /// # Panics
+    ///
+    /// When the device's service closed, as the process exits, which breaks the type's
+    /// Assumption.
+    pub fn take_memory_peak_bytes(&self) -> Option<u64> {
+        MemoryReporter::new(self).take_peak_bytes()
+    }
+
     /// Write a snapshot of the device's [memory report](Self::memory_report),
     /// every stream of it, to the environment's records under `label`.
     /// Nothing is read when the environment records nothing.

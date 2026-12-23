@@ -439,3 +439,28 @@ fn queued_memory_reports_see_the_work_queued_before_each() {
     assert!(reserved[1] > 0 && reserved[2] > reserved[1], "{reserved:?}");
     assert_eq!(reserved[2], last);
 }
+
+#[test]
+fn the_memory_peak_holds_what_no_report_saw() {
+    const TEMPORARY_BYTES: u64 = 128 << 20;
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let other = on_stream(&client, 1);
+    let (input, output) = (client.empty(8), client.empty(8));
+    launch_copy(&client, &input, &output, CubeDim::new_1d(2));
+    let before = reserved_bytes(&client);
+    client.take_memory_peak_bytes();
+
+    let temporaries = [&client, &other].map(|client| client.empty(TEMPORARY_BYTES as usize));
+    // A buffer dropped before the server allocates the next one would lend it its memory.
+    client.flush().expect("nothing was refused");
+    drop(temporaries);
+    client.memory_cleanup().expect("nothing records a graph");
+    launch_copy(&client, &input, &output, CubeDim::new_1d(2));
+    let after = reserved_bytes(&client);
+
+    let peak = client.take_memory_peak_bytes().expect("a described card");
+    assert!(peak >= before + 2 * TEMPORARY_BYTES, "{before} then {peak}");
+    assert!(after < before + TEMPORARY_BYTES, "{before} then {after}");
+    let next = client.take_memory_peak_bytes().expect("a described card");
+    assert!(next < peak, "{next} after {peak}");
+}
