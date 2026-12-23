@@ -342,17 +342,21 @@ fn a_described_card_is_described_from_its_report() {
 }
 
 #[test]
-fn the_memory_available_is_what_the_card_does_not_hold() {
-    let client = DescribedRuntime::client(&card(1 << 30));
-    let before = client.memory_available();
+fn a_hip_card_answers_its_available_memory_only_when_told_what_is_free() {
+    let silent = DescribedRuntime::client(&card(1 << 30));
+    let report = CardReport::Hip {
+        report: report(1 << 30),
+        codegen: Codegen::Llvm,
+    };
+    let device = DescribedRuntime::describe_with_free_bytes(report, 1 << 30)
+        .expect("the report should describe a card");
+    let told = DescribedRuntime::client(&device);
 
-    let held = client.empty(1 << 20);
+    let held = told.empty(1 << 20);
 
-    let after = client
-        .memory_available()
-        .expect("the card states its memory");
-    assert_eq!(before, Some(1 << 30));
-    assert!(after <= (1 << 30) - (1 << 20));
+    assert_eq!(silent.memory_available(), None);
+    let available = told.memory_available().expect("the free figure was given");
+    assert!(available <= (1 << 30) - (1 << 20));
     drop(held);
 }
 

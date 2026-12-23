@@ -17,7 +17,8 @@
 //! - Refusals surface at the stream's next sync, or as the capture that records them ends.
 //! - Memory figures are estimates: a driver reserves nothing here, and a real peak can be
 //!   higher. The memory available counts what other processes hold only as far as the free
-//!   figure the card was described with says.
+//!   figure the card was described with says; without one a HIP card answers none, as its
+//!   runtime does.
 //! - The memory the driver takes for a graph or for compiled code is unknown, and not counted.
 //!
 //! [`DescribedServer`] and [`CountingStorage`] are public only as the runtime's associated types.

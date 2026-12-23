@@ -34,11 +34,12 @@ fn a_compile_only_pass_larger_than_the_card_backs_no_buffer() {
         host_memory_import: true,
         physical: None,
     };
-    let device = DescribedRuntime::describe(CardReport::Hip {
+    let report = CardReport::Hip {
         report,
         codegen: Codegen::Llvm,
-    })
-    .expect("the report should describe a card");
+    };
+    let device = DescribedRuntime::describe_with_free_bytes(report, 1 << 30)
+        .expect("the report should describe a card");
     let collector = StatisticsCollector::new();
     let pass = ProcessModeOverride::new(ProcessMode::CompileOnly, &collector);
     let client = DescribedRuntime::client(&device);

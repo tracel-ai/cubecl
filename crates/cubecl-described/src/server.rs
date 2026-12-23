@@ -49,7 +49,7 @@ pub struct DescribedServer {
     streams: MultiStream<DescribedStreamSyncer>,
     context: (),
     graphs: Captures<DescribedDriver>,
-    capacity_bytes: Option<u64>,
+    reported_capacity_bytes: Option<u64>,
     /// The bytes every storage of the card holds.
     card_bytes: Arc<AtomicU64>,
 }
@@ -105,7 +105,7 @@ impl DescribedServer {
             streams,
             context: (),
             graphs: Captures::default(),
-            capacity_bytes: card.capacity_bytes,
+            reported_capacity_bytes: card.reported_capacity_bytes,
             card_bytes,
         }
     }
@@ -518,7 +518,11 @@ impl Server for DescribedServer {
     }
 
     fn stream_ids(&self) -> Vec<StreamId> {
-        self.streams.stream_ids().collect()
+        // Metal's server keeps the trait's answer, the caller's stream alone.
+        match self.metal {
+            true => Vec::from([StreamId::current()]),
+            false => self.streams.stream_ids().collect(),
+        }
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -527,7 +531,7 @@ impl Server for DescribedServer {
 
     fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
         let held_bytes = self.card_bytes.load(Ordering::Relaxed);
-        self.capacity_bytes
+        self.reported_capacity_bytes
             .map(|capacity_bytes| capacity_bytes.saturating_sub(held_bytes))
     }
 
@@ -712,6 +716,7 @@ mod tests {
     fn holds_a_launch_refusal(error: &ServerError) -> bool {
         match error {
             ServerError::Launch(_) => true,
+            ServerError::Unwritten { root, .. } => holds_a_launch_refusal(root),
             ServerError::Several { errors, .. } => errors.iter().any(holds_a_launch_refusal),
             _ => false,
         }
@@ -729,6 +734,10 @@ mod tests {
             .read_one(output)
             .map(|_| ())
             .expect_err("the launch that was to write it was refused");
+        assert!(
+            !matches!(error, ServerError::NeverComputed { .. }),
+            "{error}"
+        );
         assert!(holds_a_launch_refusal(&error), "{error}");
     }
 

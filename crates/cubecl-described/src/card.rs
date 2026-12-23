@@ -15,6 +15,9 @@ pub struct Card {
     pub description: DeviceDescription,
     /// What its server may hold, `None` where the report bounds nothing.
     pub capacity_bytes: Option<u64>,
+    /// What the available memory counts down from, `None` where the card's server answers no
+    /// figure.
+    pub reported_capacity_bytes: Option<u64>,
 }
 
 /// Which words of a launch's info the card's runtime uploads to card memory.

@@ -55,11 +55,14 @@ impl CardRegistrar {
             None => description.max_memory,
             Some(free) => Some(description.max_memory.map_or(free, |total| total.min(free))),
         };
-        let (kind, metal, info_upload) = match report {
-            CardReport::Hip { .. } => ("hip", false, InfoUpload::Whole),
-            CardReport::Cuda { .. } => ("cuda", false, InfoUpload::DynamicTail),
-            CardReport::Metal { .. } => ("metal", true, InfoUpload::Nothing),
+        // HIP's server reads no free figure from its driver, those of CUDA and Metal do.
+        let (kind, metal, info_upload, reads_free_bytes) = match report {
+            CardReport::Hip { .. } => ("hip", false, InfoUpload::Whole, false),
+            CardReport::Cuda { .. } => ("cuda", false, InfoUpload::DynamicTail, true),
+            CardReport::Metal { .. } => ("metal", true, InfoUpload::Nothing, true),
         };
+        let reported_capacity_bytes =
+            capacity_bytes.filter(|_| reads_free_bytes || free_bytes.is_some());
 
         let mut cards = CARDS
             .lock()
@@ -79,6 +82,7 @@ impl CardRegistrar {
             info_upload,
             description,
             capacity_bytes,
+            reported_capacity_bytes,
         });
 
         Ok(DescribedDevice::new(index))

@@ -32,7 +32,8 @@ impl DescribedRuntime {
         CardRegistrar::register(report)
     }
 
-    /// [`describe`](Self::describe) for a card with `free_bytes` free: its server holds no more.
+    /// [`describe`](Self::describe) for a card with `free_bytes` free: its server holds no
+    /// more, and answers what is left of it, on HIP too.
     ///
     /// # Errors
     ///
