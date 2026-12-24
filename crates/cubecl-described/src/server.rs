@@ -24,19 +24,19 @@ use cubecl_server::{
         AllocationFailure, ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport,
     },
     server::{
-        BufferBinding, ComputeWait, CopyDescriptor, CubeCount, DeviceTransport, Handle, IoError,
-        KernelArguments, LaunchError, ProfileError, ProfilingToken, Reduction, SendOutcome,
-        SendReport, Server, ServerCommunication, ServerError, ServerStorage, ServerUtilities,
+        BufferBinding, ComputeWait, CopyDescriptor, CubeCount, DeviceTransport, Handle,
+        KernelArguments, ProfileError, ProfilingToken, Reduction, SendOutcome, SendReport, Server,
+        ServerCommunication, ServerError, ServerStorage, ServerUtilities,
     },
     storage::{HostImport, ManagedResource},
     stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
-    validation::{validate_cube_dim, validate_units},
 };
 
 use crate::{
     card::{Card, InfoUpload},
     counter::CardCounter,
     driver::{DescribedDriver, NoEvents},
+    launch::LaunchChecker,
     registry::CardRegistrar,
     storage::CountingStorage,
     stream::DescribedStreamSyncer,
@@ -180,48 +180,6 @@ impl DescribedServer {
         }
     }
 
-    /// What a launch is refused for before anything is compiled.
-    fn check_launch(
-        &self,
-        kernel: &dyn CubeKernel,
-        count: &CubeCount,
-        bindings: &KernelArguments,
-    ) -> Result<(), ServerError> {
-        self.check_grid(kernel, count)?;
-        // No kernel is compiled to answer what it writes, so the caller's declaration stands.
-        match bindings
-            .forbidden_writes(Some(&bindings.declared_io))
-            .next()
-        {
-            None => Ok(()),
-            Some(_) => Err(IoError::HostMemoryRefused {
-                reason: "the kernel may write imported host memory, which is read-only".into(),
-                backtrace: BackTrace::capture(),
-            }
-            .into()),
-        }
-    }
-
-    /// The device's own check of the grid and the cube against the card's.
-    fn check_grid(&self, kernel: &dyn CubeKernel, count: &CubeCount) -> Result<(), LaunchError> {
-        let properties = &self.utilities.properties;
-        let id = kernel.id();
-        validate_cube_dim(properties, &id)?;
-        validate_units(properties, &id)?;
-
-        let (x, y, z) = properties.hardware.max_cube_count;
-        match count {
-            CubeCount::Static(a, b, c) if *a > x || *b > y || *c > z => Err(LaunchError::Unknown {
-                reason: format!(
-                    "`{}` asks for {a}x{b}x{c} cubes, past the card's {x}x{y}x{z}",
-                    kernel.name()
-                ),
-                backtrace: BackTrace::capture(),
-            }),
-            _ => Ok(()),
-        }
-    }
-
     /// Backs the destination of a write, and marks its page for the graph a recording seals.
     fn back_destination(
         &mut self,
@@ -250,22 +208,18 @@ impl DescribedServer {
             bindings.buffers_read(None),
             written,
         )
-        .execute(|server| server.launch_checked(kernel.as_ref(), count, bindings, stream_id));
+        .execute(|server| {
+            LaunchChecker::new(&server.utilities.properties).check(
+                kernel.as_ref(),
+                &count,
+                &bindings,
+            )?;
+            server.take_launch_memory(bindings, stream_id)
+        });
         // A skipped launch reads what an earlier refusal left unwritten, which was reported.
         if let ScopedOutcome::Failed(error) = outcome {
             self.refuse(error, stream_id);
         }
-    }
-
-    fn launch_checked(
-        &mut self,
-        kernel: &dyn CubeKernel,
-        count: CubeCount,
-        bindings: KernelArguments,
-        stream_id: StreamId,
-    ) -> Result<(), ServerError> {
-        self.check_launch(kernel, &count, &bindings)?;
-        self.take_launch_memory(bindings, stream_id)
     }
 
     /// Takes the memory a real server takes to enqueue a launch: its buffers', resolved, and
