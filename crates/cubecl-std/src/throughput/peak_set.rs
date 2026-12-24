@@ -117,8 +117,9 @@ impl DevicePeakSet {
     }
 
     /// Every key the set measures: the three memory plateaus, the re-reads at each cache
-    /// level, shared-memory reads, a launch, plain arithmetic in each type it measures and the
-    /// matrix instruction of each input and accumulator type.
+    /// level, shared-memory reads, a launch, plain arithmetic in each type it measures, packed dot
+    /// products where it measures `i32`, which they sum in, and the matrix instruction of each
+    /// input and accumulator type.
     pub fn keys(&self) -> impl Iterator<Item = ThroughputKey> + '_ {
         let memory = [MemoryAccess::Copy, MemoryAccess::Read, MemoryAccess::Write]
             .map(|access| self.plateau(access));
@@ -130,6 +131,10 @@ impl DevicePeakSet {
             .arithmetic
             .iter()
             .map(|dtype| ThroughputMode::ComputeDirect { dtype: *dtype });
+        let packed_dot = self
+            .arithmetic
+            .contains(&I32)
+            .then_some(ThroughputMode::ComputePackedDot);
         let matrix = self
             .matrix
             .iter()
@@ -143,6 +148,7 @@ impl DevicePeakSet {
             .chain(cache)
             .chain([ThroughputMode::SharedRead, ThroughputMode::Launch])
             .chain(arithmetic)
+            .chain(packed_dot)
             .chain(matrix)
             .map(|mode| ThroughputKey { mode })
     }
@@ -157,7 +163,9 @@ impl DevicePeakSet {
             ThroughputMode::CacheRead { bytes } => self.cache_level(bytes),
             ThroughputMode::ComputeDirect { dtype } => self.arithmetic_mode(dtype),
             ThroughputMode::ComputeCmma { dtype, config } => self.matrix_mode(dtype, config),
-            ThroughputMode::Launch | ThroughputMode::SharedRead => key.mode,
+            ThroughputMode::ComputePackedDot
+            | ThroughputMode::Launch
+            | ThroughputMode::SharedRead => key.mode,
         };
         ThroughputKey { mode }
     }
@@ -349,6 +357,9 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
     const KIB: u64 = 1 << 10;
+    const PACKED_DOT: ThroughputKey = ThroughputKey {
+        mode: ThroughputMode::ComputePackedDot,
+    };
 
     fn tile(m: usize, n: usize, k: usize) -> CmmaDims {
         CmmaDims { m, n, k }
@@ -452,7 +463,11 @@ mod tests {
             .chain(arithmetic)
             .chain(listed)
             .chain(unlisted)
-            .chain([ThroughputMode::Launch, ThroughputMode::SharedRead])
+            .chain([
+                ThroughputMode::ComputePackedDot,
+                ThroughputMode::Launch,
+                ThroughputMode::SharedRead,
+            ])
             .map(|mode| ThroughputKey { mode })
             .collect()
     }
@@ -499,6 +514,7 @@ mod tests {
                     .map(|mode| ThroughputKey { mode }),
             )
             .chain([F16, BF16, F32, I32].map(compute_key))
+            .chain([PACKED_DOT])
             .chain([
                 cmma_key(F16, F16, tile(16, 16, 16)),
                 cmma_key(F16, F32, tile(16, 16, 16)),
@@ -602,6 +618,16 @@ mod tests {
 
         assert!(!set.keys().any(|key| key == measured));
         assert!(declined(&features, measured));
+    }
+
+    #[test]
+    fn a_device_without_i32_arithmetic_measures_no_packed_dot() {
+        let mut features = Features::default();
+        computing(&mut features, &[F32, I8]);
+        let set = DevicePeakSet::new(&features, 8 * GIB, None);
+
+        assert!(!set.keys().any(|key| key == PACKED_DOT));
+        assert!(declined(&features, PACKED_DOT));
     }
 
     #[test]
