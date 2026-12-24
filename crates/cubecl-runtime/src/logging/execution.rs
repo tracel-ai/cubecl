@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use cubecl_common::device::ServiceId;
 use cubecl_environment::stream::StreamId;
 
-use crate::server::{Collective, CubeCount, KernelArguments, KernelResource, TransportProvider};
+use crate::server::{Collective, TransportProvider};
 
 /// Names one [`Execution`] among those issued while the process was observed.
 ///
@@ -52,8 +52,6 @@ pub enum ExecutionKind {
         place: ExecutionPlace,
         /// The kernel's name.
         name: &'static str,
-        /// What it is launched over and with.
-        shape: LaunchShape,
     },
     /// A collective or a transfer, as its caller asked for it. It has no place of its own: a
     /// native collective runs once per member, and an emulated one is the transfers and kernels
@@ -72,40 +70,6 @@ pub enum ExecutionKind {
         /// What it waits for.
         awaits: WaitTarget,
     },
-}
-
-/// The grid and buffers of one kernel launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchShape {
-    /// The cubes along each axis, or `None` when the device reads them from a buffer.
-    pub cube_count: Option<[u32; 3]>,
-    /// The bytes each buffer bound holds, in binding order.
-    pub binding_bytes: Vec<u64>,
-}
-
-impl LaunchShape {
-    pub(crate) fn new(count: &CubeCount, arguments: &KernelArguments) -> Self {
-        let cube_count = match count {
-            CubeCount::Static(x, y, z) => Some([*x, *y, *z]),
-            CubeCount::Dynamic(_) => None,
-        };
-        let binding_bytes = arguments.resources.iter().map(Self::size_bytes).collect();
-
-        Self {
-            cube_count,
-            binding_bytes,
-        }
-    }
-
-    fn size_bytes(resource: &KernelResource) -> u64 {
-        let binding = match resource {
-            KernelResource::Buffer(binding) => binding,
-            KernelResource::TensorMap(map) => &map.binding,
-            KernelResource::Peer(peer) => peer.binding(),
-        };
-
-        binding.size_in_used()
-    }
 }
 
 /// Where an execution runs: a device, and which of its streams.
@@ -194,26 +158,10 @@ pub enum WaitTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::Handle;
-    use cubecl_common::device::DeviceId;
 
     #[test]
     fn an_id_is_greater_than_every_one_minted_before_it() {
         let before = ExecutionId::mint();
         assert!(ExecutionId::mint() > before);
-    }
-
-    fn handle(device: u16, size_bytes: u64) -> Handle {
-        let service = ServiceId::of::<()>(DeviceId::new(0, device));
-        Handle::new(service, StreamId { value: 0 }, size_bytes)
-    }
-
-    #[test]
-    fn a_dynamic_grid_has_no_cube_count() {
-        let count = CubeCount::Dynamic(handle(0, 12).to_binding());
-
-        let shape = LaunchShape::new(&count, &KernelArguments::default());
-
-        assert_eq!(shape.cube_count, None);
     }
 }

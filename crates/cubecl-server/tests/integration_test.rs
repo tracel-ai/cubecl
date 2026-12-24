@@ -15,8 +15,8 @@ use cubecl_server::benchmark::CommunicationSkipGuard;
 use cubecl_server::client::{Client, ClientGroup, ClientGroupError, Exchange, MemberBuffers};
 use cubecl_server::logging::{
     CollectivePath, Communication, Execution, ExecutionId, ExecutionKind, ExecutionObservation,
-    ExecutionObserver, ExecutionPlace, ExecutionScope, LaunchShape, Measurement, ProfileDuration,
-    StreamRole, TimedExecutions, TimingMethod, TimingRequest, TransferRoute, TunedCall, WaitTarget,
+    ExecutionObserver, ExecutionPlace, ExecutionScope, Measurement, ProfileDuration, StreamRole,
+    TimedExecutions, TimingMethod, TimingRequest, TransferRoute, TunedCall, WaitTarget,
 };
 use cubecl_server::server::{
     Collective, CopyDescriptor, CubeCount, Handle, IoError, KernelArguments, Overlap,
@@ -634,41 +634,6 @@ fn execute_elementwise_addition() {
     let obtained_resource = client.read_one(out).unwrap().to_vec();
 
     assert_eq!(obtained_resource, Vec::from([4, 5, 6]))
-}
-
-#[test_log::test]
-#[serial_test::serial]
-fn a_launch_reaches_the_observer_with_its_shape() {
-    #[derive(Default)]
-    struct Shapes(std::sync::Mutex<Vec<LaunchShape>>);
-    impl ExecutionObserver for Shapes {
-        fn observe(&self, execution: &Execution) {
-            if let ExecutionKind::Kernel { shape, .. } = &execution.kind {
-                self.0.lock().unwrap().push(shape.clone());
-            }
-        }
-    }
-
-    let client = test_client(&DummyDevice);
-    let lhs = client.create_from_slice(&[0, 1, 2]);
-    let rhs = client.create_from_slice(&[4, 4, 4]);
-    let out = client.empty(3);
-    let observer = std::sync::Arc::new(Shapes::default());
-    let watching = ExecutionObservation::new(observer.clone());
-    client.launch(
-        Box::new(KernelTask::new(DummyElementwiseAddition)),
-        CubeCount::Static(1, 1, 1),
-        KernelArguments::new().with_buffers(vec![lhs.binding(), rhs.binding(), out.binding()]),
-    );
-    drop(watching);
-
-    assert_eq!(
-        *observer.0.lock().unwrap(),
-        [LaunchShape {
-            cube_count: Some([1, 1, 1]),
-            binding_bytes: vec![3; 3],
-        }]
-    );
 }
 
 #[test_log::test]

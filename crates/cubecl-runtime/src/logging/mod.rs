@@ -13,7 +13,7 @@ mod timing;
 pub use cubecl_common::profile::{Duration, ProfileDuration, ProfileTicks, TimingMethod};
 pub use execution::{
     CollectivePath, Communication, Execution, ExecutionId, ExecutionKind, ExecutionPlace,
-    LaunchShape, StreamRole, TransferRoute, WaitTarget,
+    StreamRole, TransferRoute, WaitTarget,
 };
 pub use observation::ExecutionObservation;
 pub use observer::{ExecutionObserver, TunedCall};

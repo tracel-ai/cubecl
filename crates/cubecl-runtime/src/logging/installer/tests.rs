@@ -22,10 +22,6 @@ fn launch(name: &'static str) -> Option<ReportedExecution> {
             stream: StreamRole::Compute(StreamId { value: 0 }),
         },
         name,
-        shape: crate::logging::LaunchShape {
-            cube_count: None,
-            binding_bytes: alloc::vec::Vec::new(),
-        },
     })
 }
 
