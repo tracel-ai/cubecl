@@ -13,13 +13,13 @@ use cubecl_server::{
     stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 
-use crate::{counter::CardCounter, refusals::RefusalKeeper, storage::CountingStorage};
+use crate::{counter::CardCounter, refusals::RefusalKeeper, storage::CountingStorageAllocator};
 
 /// The fence of a stream that runs nothing: always reached.
 #[derive(Debug)]
-pub struct IdleFence;
+pub struct IdleStreamSyncer;
 
-impl StreamSyncer for IdleFence {
+impl StreamSyncer for IdleStreamSyncer {
     fn sync_host(self) -> Result<(), ServerError> {
         Ok(())
     }
@@ -32,12 +32,12 @@ impl StreamSyncer for IdleFence {
 /// What one stream of a described card holds.
 #[derive(Debug)]
 pub struct DescribedStream {
-    pub device_memory: MemoryManagement<CountingStorage>,
+    pub device_memory: MemoryManagement<CountingStorageAllocator>,
     /// Counted apart from the card: staging memory is the host's.
-    pub host_memory: MemoryManagement<CountingStorage>,
-    pub drop_queue: PendingDropQueue<IdleFence>,
+    pub host_memory: MemoryManagement<CountingStorageAllocator>,
+    pub drop_queue: PendingDropQueue<IdleStreamSyncer>,
     pub capturing: StreamCapture,
-    pub info_memory: InfoMemory<CountingStorage>,
+    pub info_memory: InfoMemory<CountingStorageAllocator>,
     /// Apart from the memory, since a failed allocation leaves no buffer to carry its error to
     /// the sync.
     pub refusals: RefusalKeeper,
@@ -60,24 +60,24 @@ impl Tainter for DescribedStream {
 }
 
 impl DeviceStream for DescribedStream {
-    type Fence = IdleFence;
-    type DeviceStorage = CountingStorage;
-    type HostStorage = CountingStorage;
+    type Fence = IdleStreamSyncer;
+    type DeviceStorage = CountingStorageAllocator;
+    type HostStorage = CountingStorageAllocator;
     type Signal = ();
 
-    fn device_memory(&self) -> &MemoryManagement<CountingStorage> {
+    fn device_memory(&self) -> &MemoryManagement<CountingStorageAllocator> {
         &self.device_memory
     }
 
-    fn device_memory_mut(&mut self) -> &mut MemoryManagement<CountingStorage> {
+    fn device_memory_mut(&mut self) -> &mut MemoryManagement<CountingStorageAllocator> {
         &mut self.device_memory
     }
 
-    fn host_memory(&mut self) -> &mut MemoryManagement<CountingStorage> {
+    fn host_memory(&mut self) -> &mut MemoryManagement<CountingStorageAllocator> {
         &mut self.host_memory
     }
 
-    fn drop_queue(&mut self) -> &mut PendingDropQueue<IdleFence> {
+    fn drop_queue(&mut self) -> &mut PendingDropQueue<IdleStreamSyncer> {
         &mut self.drop_queue
     }
 
@@ -89,23 +89,23 @@ impl DeviceStream for DescribedStream {
         &mut self.capturing
     }
 
-    fn info_memory(&self) -> &InfoMemory<CountingStorage> {
+    fn info_memory(&self) -> &InfoMemory<CountingStorageAllocator> {
         &self.info_memory
     }
 
-    fn info_memory_mut(&mut self) -> &mut InfoMemory<CountingStorage> {
+    fn info_memory_mut(&mut self) -> &mut InfoMemory<CountingStorageAllocator> {
         &mut self.info_memory
     }
 
     fn signal(&self) {}
 
-    fn fence(_signal: ()) -> IdleFence {
-        IdleFence
+    fn fence(_signal: ()) -> IdleStreamSyncer {
+        IdleStreamSyncer
     }
 }
 
 /// Creates the streams of a described card, over one count of the card's bytes.
-pub struct DescribedStreamSyncer {
+pub struct DescribedEventStreamSyncer {
     name: &'static str,
     properties: MemoryDeviceProperties,
     logger: Arc<ServerLogger>,
@@ -114,7 +114,7 @@ pub struct DescribedStreamSyncer {
     releases_at_flush: bool,
 }
 
-impl DescribedStreamSyncer {
+impl DescribedEventStreamSyncer {
     pub fn new(
         name: &'static str,
         properties: MemoryDeviceProperties,
@@ -134,12 +134,12 @@ impl DescribedStreamSyncer {
     }
 }
 
-impl EventStreamSyncer for DescribedStreamSyncer {
+impl EventStreamSyncer for DescribedEventStreamSyncer {
     type Stream = DescribedStream;
     type Event = ();
 
     fn create_stream(&self) -> Result<DescribedStream, ServerError> {
-        let storage = || CountingStorage::new(self.card.clone(), self.releases_at_flush);
+        let storage = || CountingStorageAllocator::new(self.card.clone(), self.releases_at_flush);
 
         Ok(DescribedStream {
             device_memory: MemoryManagement::from_configuration(
@@ -150,7 +150,10 @@ impl EventStreamSyncer for DescribedStreamSyncer {
                 MemoryManagementOptions::new(self.name),
             ),
             host_memory: MemoryManagement::staging(
-                CountingStorage::new(Arc::new(CardCounter::new(u64::MAX)), false),
+                CountingStorageAllocator::new(
+                    Arc::new(CardCounter::with_capacity_bytes(u64::MAX)),
+                    false,
+                ),
                 &MemoryDeviceProperties::new(
                     self.properties.max_page_size,
                     self.properties.alignment,

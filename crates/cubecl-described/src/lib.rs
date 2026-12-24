@@ -17,10 +17,17 @@
 //! - A compiler checks a kernel's shared memory, so a hand-written kernel declaring more than
 //!   the card gives is accepted.
 //! - A grid read from a buffer is never read, so never checked.
+//! - A launch reads what its caller declared, no compiler answering it: one that only writes a
+//!   buffer a refusal left unwritten is skipped, where a card runs it.
+//! - A tune takes the first planned candidate that launches, with no stored tune and no
+//!   throughput probe, so its kernels, temporaries and memory peak can differ from the card's.
+//! - A sync while a graph records answers as one outside it: what a CUDA or HIP driver does
+//!   with it, and so whether the graph seals, is not reproduced.
 //! - A launch binding imported host memory is refused unless the buffer is declared read only,
 //!   even when the kernel only reads it.
 //! - No transport links it to another device, and it holds no bytes to send through the host.
 //! - Refusals surface at the stream's next sync, or as the capture that records them ends.
+//!   Stream ids that share a pooled stream share them: the first to sync hears them all.
 //! - Memory figures are estimates: a driver reserves nothing here, and a real peak can be
 //!   higher. The memory available counts what other processes hold only as far as the free
 //!   figure the card was described with says; without one a HIP card answers none, as its
@@ -50,7 +57,7 @@
 //!     core_count: None,
 //!     physical: None,
 //! };
-//! let device = DescribedRuntime::describe(CardReport::Metal { report }).unwrap();
+//! let device = DescribedRuntime::describe(CardReport::Metal { report }, None).unwrap();
 //! let client = DescribedRuntime::client(&device);
 //!
 //! let buffer = client.empty(1 << 20);

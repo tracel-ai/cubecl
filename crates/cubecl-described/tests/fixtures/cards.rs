@@ -6,7 +6,9 @@
 use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
 use cubecl_environment::stream::StreamId;
-use cubecl_ir::devices::hip::HipDeviceReport;
+use cubecl_ir::devices::{
+    Codegen, card::CardReport, hip::HipDeviceReport, metal::MetalDeviceReport,
+};
 use cubecl_server::server::Handle;
 
 /// An AMD card of `memory_bytes`.
@@ -24,6 +26,30 @@ pub fn hip_report(memory_bytes: u64) -> HipDeviceReport {
         alignment_bytes: 256,
         integrated: false,
         host_memory_import: true,
+        physical: None,
+    }
+}
+
+/// The card of [`hip_report`].
+pub fn hip_card(memory_bytes: u64) -> CardReport {
+    CardReport::Hip {
+        report: hip_report(memory_bytes),
+        codegen: Codegen::Llvm,
+    }
+}
+
+pub fn metal_report() -> MetalDeviceReport {
+    MetalDeviceReport {
+        name: "Apple M5".into(),
+        supports_apple7: true,
+        supports_apple10: true,
+        supports_metal4: true,
+        unified_memory: true,
+        max_buffer_bytes: 8 << 30,
+        recommended_max_working_set_bytes: 11 << 30,
+        max_shared_memory_bytes: 32 << 10,
+        max_cube_dim: (1024, 1024, 1024),
+        core_count: None,
         physical: None,
     }
 }

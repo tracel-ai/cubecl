@@ -4,7 +4,7 @@ use cubecl_common::device::{Device, DeviceId};
 const DESCRIBED_TYPE_ID: u16 = 31;
 
 /// A card known from its report alone, named by the order it was described in.
-#[derive(new, Clone, PartialEq, Eq, Default, Hash)]
+#[derive(Clone, PartialEq, Eq, Default, Hash)]
 pub struct DescribedDevice {
     /// The index of the card among the ones this process described.
     pub index: usize,
@@ -37,7 +37,7 @@ mod tests {
 
     #[test]
     fn a_device_round_trips_its_id() {
-        let device = DescribedDevice::new(3);
+        let device = DescribedDevice { index: 3 };
 
         assert_eq!(DescribedDevice::from_id(device.to_id()), device);
     }

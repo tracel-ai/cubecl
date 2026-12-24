@@ -6,13 +6,14 @@ use cubecl_server::{
     runtime::{DeviceDescription, DeviceKind},
 };
 
-use crate::card::{Card, InfoUpload};
+use crate::card::{Card, CardRuntime};
 
 /// Every card this process described, at its device's index. None is ever removed.
 static CARDS: Mutex<Vec<Card>> = Mutex::new(Vec::new());
 
 /// Why a report was not described as a device.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum DescribeError {
     #[error(transparent)]
     Hip(#[from] HipDeviceReportError),
@@ -31,7 +32,7 @@ impl CardRegistrar {
         report: CardReport,
         free_bytes: Option<u64>,
     ) -> Result<DescribedDevice, DescribeError> {
-        let mut card = Self::describe(report, free_bytes)?;
+        let mut card = Self::to_card(report, free_bytes)?;
 
         let mut cards = CARDS
             .lock()
@@ -46,7 +47,7 @@ impl CardRegistrar {
         card.name = Box::leak(name.into_boxed_str());
         cards.push(card);
 
-        Ok(DescribedDevice::new(index))
+        Ok(DescribedDevice { index })
     }
 
     pub fn card(device: &DescribedDevice) -> Option<Card> {
@@ -60,40 +61,26 @@ impl CardRegistrar {
 
 impl CardRegistrar {
     /// The card of `report`, named by its runtime's kind alone.
-    fn describe(report: CardReport, free_bytes: Option<u64>) -> Result<Card, DescribeError> {
+    fn to_card(report: CardReport, free_bytes: Option<u64>) -> Result<Card, DescribeError> {
         let properties = report.to_device_properties()?;
         let target_properties = report.to_target_properties();
-        let mut description = Self::device_description(&report);
-        description.max_memory = properties.memory.max_memory();
-        let capacity_bytes = description.max_memory.into_iter().chain(free_bytes).min();
-        // HIP's server reads no free figure from its driver, those of CUDA and Metal do.
-        let (kind, metal, info_upload, reads_free_bytes) = match report {
-            CardReport::Hip { .. } => ("hip", false, InfoUpload::Whole, false),
-            CardReport::Cuda { .. } => ("cuda", false, InfoUpload::DynamicTail, true),
-            CardReport::Metal { .. } => ("metal", true, InfoUpload::Nothing, true),
-        };
-        let reported_capacity_bytes =
-            capacity_bytes.filter(|_| reads_free_bytes || free_bytes.is_some());
-        let card = Card {
-            name: kind,
-            properties,
-            target_properties,
-            metal,
-            info_upload,
-            description,
-            capacity_bytes,
-            reported_capacity_bytes,
-        };
-
-        Ok(card)
-    }
-
-    /// The card as its driver would name it, its memory left to its properties.
-    fn device_description(report: &CardReport) -> DeviceDescription {
-        let (name, integrated, physical) = match report {
-            CardReport::Hip { report, .. } => (&report.name, report.integrated, &report.physical),
-            CardReport::Cuda { report, .. } => (&report.name, false, &report.physical),
-            CardReport::Metal { report } => (&report.name, report.unified_memory, &report.physical),
+        let (runtime, name, integrated, physical) = match &report {
+            CardReport::Hip { report, .. } => (
+                CardRuntime::Hip,
+                &report.name,
+                report.integrated,
+                &report.physical,
+            ),
+            CardReport::Cuda { report, .. } => {
+                (CardRuntime::Cuda, &report.name, false, &report.physical)
+            }
+            CardReport::Metal { report } => (
+                CardRuntime::Metal,
+                &report.name,
+                report.unified_memory,
+                &report.physical,
+            ),
+            _ => unreachable!("every card report of this version should be matched"),
         };
         let kind = match integrated {
             true => DeviceKind::Integrated,
@@ -101,20 +88,37 @@ impl CardRegistrar {
         };
         let mut description = DeviceDescription::new(name.clone(), kind);
         description.physical = physical.clone();
-        description
+        description.max_memory = properties.memory.max_memory();
+        let capacity_bytes = description.max_memory.into_iter().chain(free_bytes).min();
+        // HIP's server reads no free figure from its driver, those of CUDA and Metal do.
+        let reads_free_bytes = runtime != CardRuntime::Hip || free_bytes.is_some();
+
+        Ok(Card {
+            name: match runtime {
+                CardRuntime::Hip => "hip",
+                CardRuntime::Cuda => "cuda",
+                CardRuntime::Metal => "metal",
+            },
+            properties,
+            target_properties,
+            runtime,
+            description,
+            capacity_bytes,
+            reported_capacity_bytes: capacity_bytes.filter(|_| reads_free_bytes),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use cubecl_ir::{
-        devices::{Codegen, cuda::CudaDeviceReport, metal::MetalDeviceReport},
+        devices::{Codegen, cuda::CudaDeviceReport},
         nvidia::CudaToolkitVersion,
     };
     use cubecl_server::server::MetadataBindingInfo;
 
     use super::*;
-    use crate::cards::hip_report;
+    use crate::cards::{hip_card, metal_report};
 
     /// What a card of `report` uploads of an info of two static words and one dynamic.
     fn uploaded(report: CardReport) -> Vec<u64> {
@@ -122,15 +126,12 @@ mod tests {
             CardRegistrar::register(report, None).expect("the report should describe a card");
         let card = CardRegistrar::card(&device).expect("the card was just registered");
         let info = MetadataBindingInfo::new(vec![1, 2, 3], 2);
-        card.info_upload.words(info)
+        card.runtime.to_uploaded_words(info)
     }
 
     #[test]
     fn a_hip_card_uploads_the_whole_info() {
-        let words = uploaded(CardReport::Hip {
-            report: hip_report(1 << 30),
-            codegen: Codegen::Llvm,
-        });
+        let words = uploaded(hip_card(1 << 30));
 
         assert_eq!(words, [1, 2, 3]);
     }
@@ -163,19 +164,7 @@ mod tests {
 
     #[test]
     fn a_metal_card_uploads_no_info() {
-        let report = MetalDeviceReport {
-            name: "Apple M5".into(),
-            supports_apple7: true,
-            supports_apple10: true,
-            supports_metal4: true,
-            unified_memory: true,
-            max_buffer_bytes: 8 << 30,
-            recommended_max_working_set_bytes: 11 << 30,
-            max_shared_memory_bytes: 32 << 10,
-            max_cube_dim: (1024, 1024, 1024),
-            core_count: None,
-            physical: None,
-        };
+        let report = metal_report();
 
         let words = uploaded(CardReport::Metal { report });
 

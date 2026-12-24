@@ -9,9 +9,7 @@ pub struct Card {
     pub name: &'static str,
     pub properties: DeviceProperties,
     pub target_properties: TargetProperties,
-    /// Apple's runtime, which departs from HIP and CUDA.
-    pub metal: bool,
-    pub info_upload: InfoUpload,
+    pub runtime: CardRuntime,
     pub description: DeviceDescription,
     /// What its server may hold, `None` where the report bounds nothing.
     pub capacity_bytes: Option<u64>,
@@ -20,27 +18,26 @@ pub struct Card {
     pub reported_capacity_bytes: Option<u64>,
 }
 
-/// Which words of a launch's info the card's runtime uploads to card memory.
-#[derive(Clone, Copy, Debug)]
-pub enum InfoUpload {
-    /// HIP.
-    Whole,
-    /// CUDA, which passes the rest by value.
-    DynamicTail,
-    /// Metal, which hands the info to the encoder.
-    Nothing,
+/// The runtime that serves a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardRuntime {
+    Hip,
+    Cuda,
+    Metal,
 }
 
-impl InfoUpload {
-    pub fn words(self, info: MetadataBindingInfo) -> Vec<u64> {
+impl CardRuntime {
+    /// The words of a launch's info the runtime uploads to card memory: HIP all of them, CUDA
+    /// the dynamic tail, passing the rest by value, and Metal none, handing them to the encoder.
+    pub fn to_uploaded_words(self, info: MetadataBindingInfo) -> Vec<u64> {
         match self {
-            Self::Whole => info.data,
-            Self::DynamicTail => info
+            Self::Hip => info.data,
+            Self::Cuda => info
                 .data
                 .into_iter()
                 .skip(info.dynamic_metadata_offset)
                 .collect(),
-            Self::Nothing => Vec::new(),
+            Self::Metal => Vec::new(),
         }
     }
 }

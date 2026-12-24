@@ -203,7 +203,8 @@ impl core::error::Error for DeviceUnavailable {}
 /// # }
 /// ```
 impl Device {
-    /// A new device standing for the card of `report`, distinct from every other one.
+    /// A new device standing for the card of `report`, distinct from every other one, with
+    /// `free_bytes` of its memory free where they are known.
     ///
     /// # Errors
     ///
@@ -212,22 +213,9 @@ impl Device {
     #[cfg(feature = "described")]
     pub fn described(
         report: cubecl_described::CardReport,
+        free_bytes: Option<u64>,
     ) -> Result<Self, cubecl_described::DescribeError> {
-        cubecl_described::DescribedRuntime::describe(report).map(Self::Described)
-    }
-
-    /// [`described`](Self::described) for a card with `free_bytes` of its memory free.
-    ///
-    /// # Errors
-    ///
-    /// As [`described`](Self::described).
-    #[cfg(feature = "described")]
-    pub fn described_with_free_bytes(
-        report: cubecl_described::CardReport,
-        free_bytes: u64,
-    ) -> Result<Self, cubecl_described::DescribeError> {
-        cubecl_described::DescribedRuntime::describe_with_free_bytes(report, free_bytes)
-            .map(Self::Described)
+        cubecl_described::DescribedRuntime::describe(report, free_bytes).map(Self::Described)
     }
 
     /// The CPU device.
@@ -804,8 +792,6 @@ impl RuntimeId {
             Self::Wgpu => <cubecl_wgpu::WgpuRuntime>::is_available(),
             #[cfg(feature = "cpu")]
             Self::Cpu => cubecl_cpu::CpuRuntime::is_available(),
-            // A card nobody has is never the one chosen for a caller.
-            Self::Described => false,
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -1005,7 +991,7 @@ mod described_tests {
 
     #[test]
     fn a_described_card_is_never_listed_with_the_devices() {
-        let device = Device::described(cubecl_described::CardReport::Metal {
+        let report = cubecl_described::CardReport::Metal {
             report: cubecl_ir::devices::metal::MetalDeviceReport {
                 name: "Apple M5".into(),
                 supports_apple7: true,
@@ -1019,8 +1005,8 @@ mod described_tests {
                 core_count: None,
                 physical: None,
             },
-        })
-        .expect("the report should describe a card");
+        };
+        let device = Device::described(report, None).expect("the report should describe a card");
 
         assert_eq!(Device::from_id(device.to_id()), device);
         assert!(!Device::enumerate_all().contains(&device));

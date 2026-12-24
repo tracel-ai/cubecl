@@ -6,13 +6,13 @@ use cubecl_server::{
     server::{IoError, LaunchError, ServerError},
 };
 
-use crate::stream::{DescribedStream, DescribedStreamSyncer};
+use crate::stream::{DescribedEventStreamSyncer, DescribedStream};
 
 /// The driver of a described card: it accepts every call and does nothing.
 pub struct DescribedDriver;
 
 impl Driver for DescribedDriver {
-    type Backend = DescribedStreamSyncer;
+    type Backend = DescribedEventStreamSyncer;
     type Stream = DescribedStream;
     type Context = ();
     type LaunchArgs = ();

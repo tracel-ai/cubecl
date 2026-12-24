@@ -10,21 +10,22 @@ use crate::counter::CardCounter;
 
 /// Counts the bytes a card would hold, and holds none.
 #[derive(Debug)]
-pub struct CountingStorage {
+pub struct CountingStorageAllocator {
     /// Shared with the card's other storages.
     card: Arc<CardCounter>,
     allocated_bytes: u64,
     /// Keyed by allocation.
     sizes: HashMap<StorageId, u64>,
-    /// The host memory each import keeps alive, which takes none of the card.
+    /// The host memory each import keeps alive, which takes none of the card. Keyed by
+    /// allocation.
     imports: HashMap<StorageId, HostImport>,
     /// HIP and CUDA give a page back at the next flush, Metal at once.
     releases_at_flush: bool,
-    /// Deallocated and not yet given back.
+    /// Deallocated and not yet given back, in arrival order.
     deallocations: Vec<StorageId>,
 }
 
-impl CountingStorage {
+impl CountingStorageAllocator {
     pub fn new(card: Arc<CardCounter>, releases_at_flush: bool) -> Self {
         Self {
             card,
@@ -37,7 +38,7 @@ impl CountingStorage {
     }
 }
 
-impl CountingStorage {
+impl CountingStorageAllocator {
     fn handle(id: StorageId, size_bytes: u64) -> StorageHandle {
         StorageHandle::new(
             id,
@@ -49,15 +50,15 @@ impl CountingStorage {
     }
 }
 
-impl StorageAllocator for CountingStorage {
+impl StorageAllocator for CountingStorageAllocator {
     type Resource = ();
 
     fn get(&mut self, _handle: &StorageHandle) -> Self::Resource {}
 
     fn allocate_bytes(&mut self, size: u64) -> Result<StorageHandle, IoError> {
         // Pages a discarding process mode leaves unbacked never get here, so it can miss an out
-        // of memory. One thread runs a server, so one thread counts on its card.
-        if !self.card.count(size) {
+        // of memory.
+        if !self.card.hold_bytes(size) {
             return Err(IoError::OutOfMemory {
                 size,
                 backtrace: BackTrace::capture(),
@@ -88,7 +89,7 @@ impl StorageAllocator for CountingStorage {
         for id in self.deallocations.drain(..) {
             self.imports.remove(&id);
             let size = self.sizes.remove(&id).unwrap_or(0);
-            self.card.release(size);
+            self.card.release_bytes(size);
             self.allocated_bytes -= size;
         }
     }

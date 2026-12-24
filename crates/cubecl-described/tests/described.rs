@@ -1,12 +1,12 @@
 #[path = "fixtures/cards.rs"]
 mod cards;
 
-use cards::{hip_report, launch_copy, on_stream};
+use cards::{hip_card, hip_report, launch_copy, metal_report, on_stream};
 use cubecl_common::bytes::Bytes;
 use cubecl_core::prelude::*;
 use cubecl_described::{CardReport, DescribedRuntime};
 use cubecl_environment::future::block_on;
-use cubecl_ir::devices::{Codegen, metal::MetalDeviceReport};
+use cubecl_ir::devices::Codegen;
 use cubecl_server::{
     device::DescribedDevice,
     memory_management::{MemoryScope, StreamMemoryReport},
@@ -20,11 +20,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn card(memory_bytes: u64) -> DescribedDevice {
-    let report = CardReport::Hip {
-        report: hip_report(memory_bytes),
-        codegen: Codegen::Llvm,
-    };
-    DescribedRuntime::describe(report).expect("the report should describe a card")
+    DescribedRuntime::describe(hip_card(memory_bytes), None)
+        .expect("the report should describe a card")
 }
 
 fn in_use_bytes(client: &Client) -> u64 {
@@ -190,22 +187,12 @@ fn a_cleanup_gives_back_the_pages_of_every_stream() {
 }
 
 #[test]
-fn a_metal_device_report_counts_another_stream() {
-    let report = MetalDeviceReport {
-        name: "Apple M5".into(),
-        supports_apple7: true,
-        supports_apple10: true,
-        supports_metal4: true,
-        unified_memory: true,
-        max_buffer_bytes: 8 << 30,
-        recommended_max_working_set_bytes: 11 << 30,
-        max_shared_memory_bytes: 32 << 10,
-        max_cube_dim: (1024, 1024, 1024),
-        core_count: None,
-        physical: None,
+fn a_metal_cards_memory_report_counts_another_stream() {
+    let report = CardReport::Metal {
+        report: metal_report(),
     };
-    let device = DescribedRuntime::describe(CardReport::Metal { report })
-        .expect("the report should describe a card");
+    let device =
+        DescribedRuntime::describe(report, None).expect("the report should describe a card");
     let client = DescribedRuntime::client(&device);
     let (holding, asking) = (on_stream(&client, 1), on_stream(&client, 2));
 
@@ -317,7 +304,7 @@ fn a_graph_output_is_placed_apart_from_its_temporaries() {
 }
 
 #[test]
-fn a_described_card_is_described_from_its_report() {
+fn a_described_card_has_the_description_of_its_report() {
     let device = card(1 << 30);
 
     let description = DescribedRuntime::description(&device).expect("the card is described");
@@ -330,11 +317,7 @@ fn a_described_card_is_described_from_its_report() {
 #[test]
 fn a_hip_card_answers_its_available_memory_only_when_told_what_is_free() {
     let silent = DescribedRuntime::client(&card(1 << 30));
-    let report = CardReport::Hip {
-        report: hip_report(1 << 30),
-        codegen: Codegen::Llvm,
-    };
-    let device = DescribedRuntime::describe_with_free_bytes(report, 1 << 30)
+    let device = DescribedRuntime::describe(hip_card(1 << 30), Some(1 << 30))
         .expect("the report should describe a card");
     let told = DescribedRuntime::client(&device);
 
@@ -348,15 +331,8 @@ fn a_hip_card_answers_its_available_memory_only_when_told_what_is_free() {
 
 #[test]
 fn a_card_described_with_free_memory_has_no_more_available() {
-    let device = DescribedRuntime::describe_with_free_bytes(
-        CardReport::Hip {
-            report: hip_report(1 << 30),
-            codegen: Codegen::Llvm,
-        },
-        1 << 29,
-    )
-    .expect("the report should describe a card");
-
+    let device = DescribedRuntime::describe(hip_card(1 << 30), Some(1 << 29))
+        .expect("the report should describe a card");
     let client = DescribedRuntime::client(&device);
 
     assert_eq!(client.memory_available(), Some(1 << 29));

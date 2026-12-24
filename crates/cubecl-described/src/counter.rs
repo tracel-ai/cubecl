@@ -10,7 +10,7 @@ pub struct CardCounter {
 }
 
 impl CardCounter {
-    pub fn new(capacity_bytes: u64) -> Self {
+    pub fn with_capacity_bytes(capacity_bytes: u64) -> Self {
         Self {
             capacity_bytes,
             held: AtomicU64::new(0),
@@ -23,7 +23,7 @@ impl CardCounter {
     /// # Assumptions
     ///
     /// One thread at a time counts on a card.
-    pub fn count(&self, size_bytes: u64) -> bool {
+    pub fn hold_bytes(&self, size_bytes: u64) -> bool {
         let held_bytes = self.held_bytes();
         if size_bytes > self.capacity_bytes.saturating_sub(held_bytes) {
             return false;
@@ -34,7 +34,7 @@ impl CardCounter {
         true
     }
 
-    pub fn release(&self, size_bytes: u64) {
+    pub fn release_bytes(&self, size_bytes: u64) {
         self.held.fetch_sub(size_bytes, Ordering::Relaxed);
     }
 

@@ -9,7 +9,7 @@ use cubecl_common::{
 use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
 use cubecl_server::{
     allocator::{ContiguousMemoryLayoutPolicy, PitchedMemoryLayoutPolicy},
-    command::{Captures, Command, CommandIssuer, Refused, Window},
+    command::{Captures, Command, CommandIssuer, CopyLayout, Refused, Window},
     config::{CubeClRuntimeConfig, RuntimeConfig},
     device::DescribedDevice,
     execution::LaunchMode,
@@ -20,7 +20,7 @@ use cubecl_server::{
         AllocationFailure, ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport,
     },
     server::{
-        BufferBinding, CopyDescriptor, CubeCount, Handle, KernelArguments, ProfileError,
+        BufferBinding, CopyDescriptor, CubeCount, Handle, IoError, KernelArguments, ProfileError,
         ProfilingToken, Server, ServerCommunication, ServerError, ServerStorage, ServerUtilities,
     },
     storage::{HostImport, ManagedResource},
@@ -28,21 +28,20 @@ use cubecl_server::{
 };
 
 use crate::{
-    card::{Card, InfoUpload},
+    card::{Card, CardRuntime},
     counter::CardCounter,
     driver::DescribedDriver,
     launch::LaunchChecker,
     registry::CardRegistrar,
-    storage::CountingStorage,
-    stream::DescribedStreamSyncer,
+    storage::CountingStorageAllocator,
+    stream::DescribedEventStreamSyncer,
 };
 
 /// The server of one described card: it counts memory and checks launches, and runs nothing.
 pub struct DescribedServer {
     utilities: Arc<ServerUtilities>,
-    info_upload: InfoUpload,
-    metal: bool,
-    streams: MultiStream<DescribedStreamSyncer>,
+    runtime: CardRuntime,
+    streams: MultiStream<DescribedEventStreamSyncer>,
     context: (),
     graphs: Captures<DescribedDriver>,
     reported_capacity_bytes: Option<u64>,
@@ -70,20 +69,23 @@ impl DescribedServer {
             logger.clone(),
             PitchedMemoryLayoutPolicy::new(alignment),
         );
-        if card.metal {
+        let is_metal = card.runtime == CardRuntime::Metal;
+        if is_metal {
             utilities.layout_policy = Box::new(ContiguousMemoryLayoutPolicy::new(alignment));
         }
         utilities.runs_kernels = false;
 
         // The whole card, or Metal's recommended working set: no driver reserves any of it.
-        let card_counter = Arc::new(CardCounter::new(card.capacity_bytes.unwrap_or(u64::MAX)));
-        let syncer = DescribedStreamSyncer::new(
+        let card_counter = Arc::new(CardCounter::with_capacity_bytes(
+            card.capacity_bytes.unwrap_or(u64::MAX),
+        ));
+        let syncer = DescribedEventStreamSyncer::new(
             card.name,
             memory_properties,
             logger.clone(),
             captures,
             card_counter.clone(),
-            !card.metal,
+            !is_metal,
         );
         let streams = MultiStream::new(
             logger,
@@ -93,8 +95,7 @@ impl DescribedServer {
 
         Self {
             utilities: Arc::new(utilities),
-            info_upload: card.info_upload,
-            metal: card.metal,
+            runtime: card.runtime,
             streams,
             context: (),
             graphs: Captures::default(),
@@ -125,19 +126,10 @@ impl DescribedServer {
     fn refuse(&mut self, error: ServerError, stream_id: StreamId) {
         log::error!("{}: {error}", self.utilities.name);
         // A recording's refusal dooms its graph, which reports it as the capture ends.
-        if !self.refusal_dooms_graph(stream_id) {
-            self.keep_refusal(error, stream_id);
-        }
-    }
-
-    fn refusal_dooms_graph(&mut self, issuer: StreamId) -> bool {
-        self.streams.get_mut(&issuer).is_some_and(|stream| {
-            stream.capturing.is_recording() && stream.capturing.is_owned_by(issuer)
-        })
-    }
-
-    fn keep_refusal(&mut self, error: ServerError, stream_id: StreamId) {
-        if let Ok(mut streams) = self.streams.resolve(stream_id, [].into_iter()) {
+        let dooms_graph = self.streams.get_mut(&stream_id).is_some_and(|stream| {
+            stream.capturing.is_recording() && stream.capturing.is_owned_by(stream_id)
+        });
+        if !dooms_graph && let Ok(mut streams) = self.streams.resolve(stream_id, [].into_iter()) {
             streams.current_mut().refusals.keep(error);
         }
     }
@@ -157,7 +149,7 @@ impl DescribedServer {
 
     /// Accepts a question about no buffer. One about a buffer a failure left unwritten answers
     /// that failure, as on a card, and about any other that nothing computed it.
-    fn answer_for<'a>(
+    fn ensure_computed<'a>(
         &self,
         handles: impl ExactSizeIterator<Item = &'a BufferBinding>,
     ) -> Result<(), ServerError> {
@@ -172,14 +164,28 @@ impl DescribedServer {
     /// Backs the destination of a write, and marks its page for the graph a recording seals.
     fn back_destination(
         &mut self,
-        destination: BufferBinding,
+        descriptor: CopyDescriptor,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
+        CopyLayout::of(&descriptor.shape, &descriptor.strides, descriptor.elem_size)?;
         let recording = self.is_recording(stream_id);
-        let held = [&destination].into_iter().filter(move |_| recording);
+        // A Metal graph holds dispatches alone.
+        let is_refused = recording && self.runtime == CardRuntime::Metal;
+        let held = [&descriptor.handle].into_iter().filter(move |_| recording);
         let mut command = self.command(stream_id, held)?;
-        command.resource(destination)?;
-        Ok(())
+        command.resource(descriptor.handle)?;
+        match is_refused {
+            false => Ok(()),
+            true => Err(IoError::Unknown {
+                description: ServerError::graph_state(
+                    "write: a Metal capture window records dispatches only, so this operation \
+                     cannot be part of a graph",
+                )
+                .to_string(),
+                backtrace: BackTrace::capture(),
+            }
+            .into()),
+        }
     }
 
     fn dispatch(
@@ -189,22 +195,24 @@ impl DescribedServer {
         bindings: KernelArguments,
         stream_id: StreamId,
     ) {
+        let checked = LaunchChecker::new(&self.utilities.properties, self.runtime).check(
+            kernel.as_ref(),
+            &count,
+            &bindings,
+        );
         let written = self.written_buffers(&bindings, None);
-        let outcome = ExecuteScope::launching(
-            self,
-            kernel.id(),
-            stream_id,
-            bindings.buffers_read(None),
-            written,
-        )
-        .execute(|server| {
-            LaunchChecker::new(&server.utilities.properties).check(
-                kernel.as_ref(),
-                &count,
-                &bindings,
-            )?;
-            server.take_launch_memory(bindings, stream_id)
-        });
+        let outcome = match checked {
+            // Over its outputs alone: a launch scope skips on a failed input, hiding the refusal.
+            Err(error) => ExecuteScope::over(self, stream_id, written).execute(|_| Err(error)),
+            Ok(()) => ExecuteScope::launching(
+                self,
+                kernel.id(),
+                stream_id,
+                bindings.buffers_read(None),
+                written,
+            )
+            .execute(|server| server.take_launch_memory(bindings, stream_id)),
+        };
         // A skipped launch reads what an earlier refusal left unwritten, which was reported.
         if let ScopedOutcome::Failed(error) = outcome {
             self.refuse(error, stream_id);
@@ -218,8 +226,7 @@ impl DescribedServer {
         bindings: KernelArguments,
         stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        bindings.check_arguments()?;
-        let info_upload = self.info_upload;
+        let runtime = self.runtime;
         // Handing over the buffers of other streams pins them until a collector thread lets go,
         // which would leave the counts to timing: only a graph needs them held.
         let recording = self.is_recording(stream_id);
@@ -228,7 +235,7 @@ impl DescribedServer {
         for binding in bindings.buffers() {
             command.resource(binding.clone())?;
         }
-        let words = info_upload.words(bindings.info);
+        let words = runtime.to_uploaded_words(bindings.info);
         if !words.is_empty() {
             command.info_resource(words)?;
         }
@@ -237,7 +244,7 @@ impl DescribedServer {
 }
 
 impl ScopedWriter for DescribedServer {
-    type Streams = MultiStream<DescribedStreamSyncer>;
+    type Streams = MultiStream<DescribedEventStreamSyncer>;
 
     fn write_streams(&mut self) -> &mut Self::Streams {
         &mut self.streams
@@ -312,7 +319,7 @@ impl Server for DescribedServer {
         _stream_id: StreamId,
     ) -> DynFut<Result<Vec<Bytes>, ServerError>> {
         let result = self
-            .answer_for(descriptors.iter().map(|descriptor| &descriptor.handle))
+            .ensure_computed(descriptors.iter().map(|descriptor| &descriptor.handle))
             .map(|()| Vec::new());
         Box::pin(async move { result })
     }
@@ -330,7 +337,7 @@ impl Server for DescribedServer {
                 writable.clone()?;
                 match data.is_empty() {
                     true => Ok(()),
-                    false => server.back_destination(descriptor.handle, stream_id),
+                    false => server.back_destination(descriptor, stream_id),
                 }
             });
             if let Err(error) = writable {
@@ -346,7 +353,7 @@ impl Server for DescribedServer {
     ) -> DynFut<Result<(), ServerError>> {
         let result = match handles.is_empty() {
             true => self.take_refusals(stream_id),
-            false => self.answer_for(handles.iter()),
+            false => self.ensure_computed(handles.iter()),
         };
         Box::pin(async move { result })
     }
@@ -356,7 +363,7 @@ impl Server for DescribedServer {
         handles: Vec<BufferBinding>,
         _stream_id: StreamId,
     ) -> Result<(), ServerError> {
-        self.answer_for(handles.iter())
+        self.ensure_computed(handles.iter())
     }
 
     unsafe fn launch(
@@ -370,7 +377,9 @@ impl Server for DescribedServer {
         match launch_mode {
             LaunchMode::Execute => self.dispatch(kernel, count, bindings, stream_id),
             // A planning run's launch claims nothing: what fails here the recorded run reports.
-            LaunchMode::Resolve if !self.metal => {
+            LaunchMode::Resolve
+                if self.runtime != CardRuntime::Metal && bindings.check_arguments().is_ok() =>
+            {
                 drop(self.take_launch_memory(bindings, stream_id))
             }
             // A discarded launch touches no buffer and no info, Metal's planning runs included.
@@ -493,7 +502,7 @@ impl Server for DescribedServer {
 }
 
 impl ServerStorage for DescribedServer {
-    type Storage = CountingStorage;
+    type Storage = CountingStorageAllocator;
 
     fn get_resource(
         &mut self,
@@ -508,12 +517,10 @@ impl ServerStorage for DescribedServer {
 /// Cards have no transport between them, so every collective is refused.
 impl ServerCommunication for DescribedServer {
     fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {
-        let Some(stream_id) = written.first().map(|binding| binding.stream) else {
-            return;
-        };
-        match error {
-            Some(error) => self.fail_writing(stream_id, written, error),
-            None => self.streams.written(written.iter()),
+        // With no transport, only a failed transfer through the host calls this.
+        let stream_id = written.first().map(|binding| binding.stream);
+        if let (Some(stream_id), Some(error)) = (stream_id, error) {
+            self.fail_writing(stream_id, written, error);
         }
     }
 }
@@ -525,33 +532,48 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    use cubecl_common::bytes::Bytes;
+    use cubecl_common::{
+        bytes::Bytes,
+        device::{Device, DeviceService},
+    };
     use cubecl_core::prelude::*;
-    use cubecl_environment::future::block_on;
-    use cubecl_ir::{ElemType, FloatKind, devices::Codegen};
+    use cubecl_environment::{future::block_on, stream::StreamId};
+    use cubecl_ir::{ElemType, FloatKind, UIntKind};
     use cubecl_server::{
+        id::KernelId,
+        kernel::{CubeKernel, KernelDefinition, KernelMetadata},
         runtime::Runtime,
-        server::{Handle, IoError, ReduceOperation, ServerError},
+        server::{
+            CopyDescriptor, CubeCount, Handle, IoError, KernelArguments, ReduceOperation, Server,
+            ServerError, TensorMapBinding, TensorMapMeta,
+        },
         storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
         throughput::{
             CachedThroughput, LinkKey, LinkRoute, ThroughputError, ThroughputKey, ThroughputMode,
             ThroughputValue,
         },
+        tma::{
+            OobFill, TensorMapFormat, TensorMapInterleave, TensorMapPrefetch, TensorMapSwizzle,
+            TiledArgs,
+        },
     };
     use cubecl_std::throughput::{measure_link_throughput, transfer_route};
+    use cubecl_zspace::metadata::Metadata;
 
+    use super::DescribedServer;
     use crate::{
         CardReport, DescribedRuntime,
-        cards::{hip_report, launch_copy, on_stream},
+        cards::{hip_card, launch_copy, metal_report, on_stream},
     };
 
     /// A client of a new card of 1 GiB.
     fn client() -> Client {
-        let device = DescribedRuntime::describe(CardReport::Hip {
-            report: hip_report(1 << 30),
-            codegen: Codegen::Llvm,
-        })
-        .expect("the report should describe a card");
+        client_of(hip_card(1 << 30))
+    }
+
+    fn client_of(report: CardReport) -> Client {
+        let device =
+            DescribedRuntime::describe(report, None).expect("the report should describe a card");
         DescribedRuntime::client(&device)
     }
 
@@ -777,5 +799,106 @@ mod tests {
             device_ids,
             ReduceOperation::Sum,
         );
+    }
+
+    #[test]
+    fn a_refused_launch_over_a_failed_input_is_reported_too() {
+        let client = client();
+        let input = client.empty(8);
+        let output = client.empty(8);
+        launch_copy(&client, &input, &output, CubeDim::new_1d(100_000));
+        block_on(client.sync()).expect_err("the cube is past the card's");
+
+        launch_copy(&client, &input, &output, CubeDim::new_1d(100_000));
+
+        let error = block_on(client.sync()).expect_err("this cube is past the card's too");
+        assert!(matches!(error, ServerError::Launch(_)), "{error}");
+    }
+
+    #[test]
+    fn a_metal_card_seals_no_graph_around_a_write() {
+        let client = client_of(CardReport::Metal {
+            report: metal_report(),
+        });
+        let target = client.empty(8);
+
+        let captured = client.capture(|| client.write(&target, Bytes::from_bytes_vec(vec![0; 8])));
+
+        assert!(captured.is_err(), "a Metal graph holds dispatches alone");
+    }
+
+    #[test]
+    fn a_write_no_driver_can_lay_out_leaves_its_buffer_refused() {
+        let device = DescribedRuntime::describe(hip_card(1 << 30), None)
+            .expect("the report should describe a card");
+        let mut server = DescribedServer::init(device.to_id());
+        let stream_id = StreamId { value: 1 };
+        let handle = Handle::new(server.utilities.service, stream_id, 8);
+        server
+            .initialize_memory(handle.memory.clone(), 8, stream_id)
+            .expect("the card should hold it");
+        let column_major = CopyDescriptor {
+            handle: handle.to_binding(),
+            shape: [4, 2].into(),
+            strides: [1, 4].into(),
+            elem_size: 1,
+        };
+
+        server.write(
+            vec![(column_major, Bytes::from_bytes_vec(vec![0; 8]))],
+            stream_id,
+        );
+
+        let error = server
+            .check(vec![handle.to_binding()], stream_id)
+            .expect_err("nothing was written");
+        assert!(
+            !matches!(error, ServerError::NeverComputed { .. }),
+            "{error}"
+        );
+    }
+
+    /// A kernel that is named and never defined.
+    struct UndefinedKernel;
+
+    impl KernelMetadata for UndefinedKernel {
+        fn id(&self) -> KernelId {
+            KernelId::new::<Self>()
+        }
+
+        fn address_type(&self) -> ElemType {
+            ElemType::UInt(UIntKind::U32)
+        }
+    }
+
+    impl CubeKernel for UndefinedKernel {
+        fn define(&self) -> KernelDefinition {
+            unreachable!("a described card should define no kernel")
+        }
+    }
+
+    #[test]
+    fn a_hip_card_refuses_a_tensor_map() {
+        let client = client();
+        let buffer = client.empty(8);
+        let map = TensorMapMeta {
+            format: TensorMapFormat::Tiled(TiledArgs::new([2].into())),
+            metadata: Metadata::new([2], [1]),
+            elem_stride: [1].into(),
+            interleave: TensorMapInterleave::None,
+            swizzle: TensorMapSwizzle::None,
+            prefetch: TensorMapPrefetch::None,
+            oob_fill: OobFill::Zero,
+            elem_ty: ElemType::Float(FloatKind::F32),
+        };
+        let bindings = KernelArguments::new().with_tensor_maps(vec![TensorMapBinding {
+            binding: buffer.binding(),
+            map,
+        }]);
+
+        client.launch(Box::new(UndefinedKernel), CubeCount::new_single(), bindings);
+
+        let error = block_on(client.sync()).expect_err("HIP takes no tensor map");
+        assert!(matches!(error, ServerError::Launch(_)), "{error}");
     }
 }

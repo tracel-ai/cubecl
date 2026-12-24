@@ -13,6 +13,7 @@ use crate::{
 
 /// What a card's driver says about it, with the choices its properties depend on.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CardReport {
     /// An AMD card, on HIP.
     Hip {

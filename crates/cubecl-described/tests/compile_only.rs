@@ -3,11 +3,10 @@
 #[path = "fixtures/cards.rs"]
 mod cards;
 
-use cards::{hip_report, launch_copy};
+use cards::{hip_card, launch_copy};
 use cubecl_core::prelude::*;
-use cubecl_described::{CardReport, DescribedRuntime};
+use cubecl_described::DescribedRuntime;
 use cubecl_environment::future::block_on;
-use cubecl_ir::devices::Codegen;
 use cubecl_server::{
     execution::{ProcessMode, ProcessModeOverride, StatisticsCollector},
     runtime::Runtime,
@@ -15,11 +14,7 @@ use cubecl_server::{
 
 #[test]
 fn a_compile_only_pass_larger_than_the_card_backs_no_buffer() {
-    let report = CardReport::Hip {
-        report: hip_report(1 << 30),
-        codegen: Codegen::Llvm,
-    };
-    let device = DescribedRuntime::describe_with_free_bytes(report, 1 << 30)
+    let device = DescribedRuntime::describe(hip_card(1 << 30), Some(1 << 30))
         .expect("the report should describe a card");
     let collector = StatisticsCollector::new();
     let pass = ProcessModeOverride::new(ProcessMode::CompileOnly, &collector);

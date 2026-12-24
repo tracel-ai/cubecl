@@ -25,24 +25,17 @@ impl DescribedRuntime {
     /// A new device standing for the card of `report`, distinct from every other one, a card
     /// of an equal report included.
     ///
-    /// # Errors
-    ///
-    /// [`DescribeError`]
-    pub fn describe(report: CardReport) -> Result<DescribedDevice, DescribeError> {
-        CardRegistrar::register(report, None)
-    }
-
-    /// [`describe`](Self::describe) for a card with `free_bytes` free: its server holds no
-    /// more, and answers what is left of it, on HIP too.
+    /// With `free_bytes` of the card's memory free, its server holds no more, and answers what
+    /// is left of it, on HIP too.
     ///
     /// # Errors
     ///
     /// [`DescribeError`]
-    pub fn describe_with_free_bytes(
+    pub fn describe(
         report: CardReport,
-        free_bytes: u64,
+        free_bytes: Option<u64>,
     ) -> Result<DescribedDevice, DescribeError> {
-        CardRegistrar::register(report, Some(free_bytes))
+        CardRegistrar::register(report, free_bytes)
     }
 }
 
