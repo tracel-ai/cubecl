@@ -125,6 +125,12 @@ impl SmArch {
         32
     }
 
+    /// Whether the part has `dp4a`, the dot product of four packed bytes, which the PTX ISA gives
+    /// to `sm_61` on.
+    pub fn has_dp4a(&self) -> bool {
+        self.version >= 61
+    }
+
     /// Whether the part converts FP4 and FP6 itself. They are explicitly not marked as forward
     /// compatible, only compatible within a major version, so each new major is added by hand.
     pub fn converts_fp4(&self) -> bool {
