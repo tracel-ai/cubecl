@@ -10,12 +10,6 @@ use core::any::Any;
 mod channel;
 
 #[cfg(feature = "std")]
-mod idle;
-
-#[cfg(feature = "std")]
-pub use idle::ChannelThreads;
-
-#[cfg(feature = "std")]
 mod placement;
 
 #[cfg(feature = "std")]

@@ -1131,7 +1131,6 @@ mod custom_channel {
             RunnerId,
             task::{ArenaSlot, GLOBAL_TASK_MAX_SIZE, Task},
         },
-        idle::{ChannelThreads, IdleStep},
         placement::{self, ServerPlacement},
     };
     use core::{
@@ -1246,10 +1245,12 @@ mod custom_channel {
                 }
 
                 // The queue is full; back off until the server flushes/swaps buffers.
-                match IdleStep::after(idle_count, SPIN_BUDGET_CLIENT, YIELD_BUDGET_CLIENT) {
-                    IdleStep::Spin => spin_loop(),
-                    IdleStep::Yield => std::thread::yield_now(),
-                    IdleStep::Sleep => std::thread::sleep(SLEEP_STEP_CLIENT),
+                if idle_count < SPIN_BUDGET_CLIENT {
+                    spin_loop();
+                } else if idle_count < SPIN_BUDGET_CLIENT + YIELD_BUDGET_CLIENT {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(SLEEP_STEP_CLIENT);
                 }
                 idle_count = idle_count.saturating_add(1);
             }
@@ -1425,21 +1426,24 @@ mod custom_channel {
                     continue;
                 }
 
-                let step = IdleStep::after(idle_count, SPIN_BUDGET_SERVER, YIELD_BUDGET_SERVER);
-                // Past the hot window, so this costs nothing on the fast path. A strong count
-                // of one means this server owns the only reference to the state: every client
-                // is gone and no new task can arrive.
-                if step != IdleStep::Spin
-                    && (self.state.shutdown.load(Ordering::Acquire)
+                if idle_count < SPIN_BUDGET_SERVER {
+                    spin_loop();
+                } else {
+                    // Past the hot window, so this costs nothing on the fast
+                    // path. A strong count of one means this server owns the
+                    // only reference to the state: every client is gone and no
+                    // new task can arrive.
+                    if (self.state.shutdown.load(Ordering::Acquire)
                         || Arc::strong_count(&self.state) == 1)
-                    && self.try_shutdown()
-                {
-                    return;
-                }
-                match step {
-                    IdleStep::Spin => spin_loop(),
-                    IdleStep::Yield => std::thread::yield_now(),
-                    IdleStep::Sleep => self.park(),
+                        && self.try_shutdown()
+                    {
+                        return;
+                    }
+                    if idle_count < SPIN_BUDGET_SERVER + YIELD_BUDGET_SERVER {
+                        std::thread::yield_now();
+                    } else {
+                        self.park();
+                    }
                 }
                 idle_count = idle_count.saturating_add(1);
             }
@@ -1464,7 +1468,7 @@ mod custom_channel {
         fn park(&self) {
             self.state.parked.store(true, Ordering::SeqCst);
             if (self.state.enqueued_count.load(Ordering::SeqCst) as usize) < CHANNEL_MAX_TASK {
-                std::thread::park_timeout(ChannelThreads::park_timeout(PARK_STEP_SERVER));
+                std::thread::park_timeout(PARK_STEP_SERVER);
             }
             self.state.parked.store(false, Ordering::SeqCst);
         }
