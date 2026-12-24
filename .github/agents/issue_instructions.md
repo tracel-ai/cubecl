@@ -13,15 +13,15 @@ wants to check your claim themselves.
 
 ## Language
 
-- Write short, plain sentences in the style of ASD-STE100 (Simplified Technical English):
-  one idea per sentence, active voice, common words, no filler.
-- Use the domain term (for example "tensor core", "shared memory", "kernel") when no short plain
-  phrase says the same thing. Do not avoid it, and do not explain it in a separate section. An
-  issue never has a glossary or "terms" section.
-- Link a source for a term only if a reader who knows Rust and GPUs would not know it. Link it
-  once, in the sentence where the term first appears.
-- The first time you name a struct, function, or file, link it with a permalink to the commit you
-  tested. Use the plain name after that.
+- Write short, clear sentences, with one idea in each. Prefer active voice and remove filler.
+- Use familiar Rust, GPU, and CubeCL terms. Do not invent terms, abbreviations, or shorthand. If no
+  established term exists, describe the thing in plain words.
+- Use one name for each thing. Introduce it before you refer back to it.
+- Keep enough context to explain when the problem occurs and why it matters.
+- If a reader who knows Rust and GPUs may not know a term, link a source where it first appears. Do
+  not add a glossary.
+- The first time you name a struct, function, or file in the text, link it with a permalink to the
+  commit you tested. Use the plain name after that.
 
 ## Sections, in this order
 
