@@ -34,7 +34,10 @@ use core::{
 pub unsafe trait BufferAllocator: Send + Sync {
     /// Allocates memory for `layout`.
     ///
-    /// The size of `layout` is never zero.
+    /// [`Bytes`](super::Bytes) and [`ScratchBuffer`](super::ScratchBuffer) never ask for a
+    /// layout of zero size. But this method is safe, so any other caller can. An implementation
+    /// must stay sound for such a layout. For example, it can return an error, as
+    /// [`FromGlobalAlloc`] does.
     ///
     /// # Errors
     ///
@@ -102,6 +105,9 @@ unsafe fn grow_by_copy<A: BufferAllocator + ?Sized>(
 /// With this adapter, a heap can give memory to [`Bytes`](super::Bytes) without being the
 /// `#[global_allocator]` of the program.
 ///
+/// A layout of zero size is an [`AllocationError::OutOfMemory`], because [`GlobalAlloc::alloc`]
+/// does not accept one.
+///
 /// ```ignore
 /// static ARENA: FromGlobalAlloc<embedded_alloc::LlffHeap> =
 ///     FromGlobalAlloc(embedded_alloc::LlffHeap::empty());
@@ -115,7 +121,10 @@ pub struct FromGlobalAlloc<A>(pub A);
 // size, and a null pointer becomes an error.
 unsafe impl<A: GlobalAlloc + Send + Sync> BufferAllocator for FromGlobalAlloc<A> {
     fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocationError> {
-        // SAFETY: `BufferAllocator::allocate` never receives a layout of zero size.
+        if layout.size() == 0 {
+            return Err(AllocationError::OutOfMemory);
+        }
+        // SAFETY: The size of `layout` is not zero.
         NonNull::new(unsafe { self.0.alloc(layout) }).ok_or(AllocationError::OutOfMemory)
     }
 
@@ -136,7 +145,8 @@ unsafe impl<A: GlobalAlloc + Send + Sync> BufferAllocator for FromGlobalAlloc<A>
             return unsafe { grow_by_copy(self, ptr, old, new) };
         }
         // SAFETY: `ptr` comes from this allocator with layout `old`, and `new.size()` is not
-        // zero because it is equal to or larger than `old.size()`.
+        // zero because it is equal to or larger than `old.size()`, which is not zero:
+        // `allocate` refuses a layout of zero size.
         let ptr = unsafe { self.0.realloc(ptr.as_ptr(), old, new.size()) };
         NonNull::new(ptr).ok_or(AllocationError::OutOfMemory)
     }
@@ -203,7 +213,7 @@ unsafe impl<A: BufferAllocator + ?Sized> BufferAllocator for &A {
 /// The global allocator as a [`BufferAllocator`], for [`ScratchBuffer::new`](super::ScratchBuffer::new).
 ///
 /// Like `Vec`, it aborts through [`handle_alloc_error`](alloc::alloc::handle_alloc_error) when
-/// the global allocator has no memory, and never returns an error.
+/// the global allocator has no memory. It returns an error only for a layout of zero size.
 pub struct Global;
 
 /// The global allocator as a `'static` value, for APIs that take `&'static dyn BufferAllocator`.
@@ -212,7 +222,10 @@ pub static GLOBAL: Global = Global;
 // SAFETY: The global allocator gives the guarantees of `BufferAllocator`.
 unsafe impl BufferAllocator for Global {
     fn allocate(&self, layout: Layout) -> Result<NonNull<u8>, AllocationError> {
-        // SAFETY: `BufferAllocator::allocate` never receives a layout of zero size.
+        if layout.size() == 0 {
+            return Err(AllocationError::OutOfMemory);
+        }
+        // SAFETY: The size of `layout` is not zero.
         let ptr = unsafe { alloc::alloc::alloc(layout) };
         Ok(NonNull::new(ptr).unwrap_or_else(|| alloc::alloc::handle_alloc_error(layout)))
     }
@@ -603,6 +616,38 @@ mod tests {
         view[0] = 9;
         assert_eq!(view.as_ptr().align_offset(align), 0);
         assert_eq!(shared[0], 0);
+    }
+
+    /// Counts the calls to `alloc`, and passes none of zero size on to the system allocator.
+    struct CountingHeap(AtomicUsize);
+
+    // SAFETY: Forwards to `System`, or returns null.
+    unsafe impl GlobalAlloc for CountingHeap {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if layout.size() == 0 {
+                return core::ptr::null_mut();
+            }
+            // SAFETY: The size of `layout` is not zero.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: The caller's guarantees.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    /// `GlobalAlloc::alloc` is undefined behavior for a zero size, so the call must not reach the
+    /// heap: an error alone could be the heap's null pointer.
+    #[test_log::test]
+    fn global_alloc_adapter_refuses_a_zero_sized_layout() {
+        let arena = FromGlobalAlloc(CountingHeap(AtomicUsize::new(0)));
+        assert_eq!(
+            arena.allocate(Layout::new::<()>()),
+            Err(AllocationError::OutOfMemory)
+        );
+        assert_eq!(arena.0.0.load(Ordering::Relaxed), 0);
     }
 
     #[test_log::test]
