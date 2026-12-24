@@ -50,7 +50,12 @@ impl DescribedRuntime {
     }
 
     /// New devices for the cards of `group`, in its order and ascending, which reach each other
-    /// as it states. A card outside the group is reached through the host.
+    /// as it states.
+    ///
+    /// # Assumptions
+    ///
+    /// A card of a group with a transport sends to, and runs collectives with, only cards of its
+    /// own group.
     ///
     /// # Errors
     ///
