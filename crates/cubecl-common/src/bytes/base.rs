@@ -433,6 +433,8 @@ impl Bytes {
     /// - Returns `Some(Ok((file, offset, size)))` only without reading or materializing the
     ///   bytes, and only while they remain backed by an unread file window on disk; returns
     ///   `None` for in-memory or already-materialized bytes.
+    /// - `size` is the [`len`](Self::len) of the bytes, also after [`set_len`](Self::set_len)
+    ///   shortens them.
     /// - Returns `Some(Err(err))` when the bytes are backed by an unread file window whose
     ///   underlying file descriptor could not be opened or duplicated.
     #[cfg(feature = "std")]
@@ -991,6 +993,10 @@ impl Accessor {
     /// [`Bytes::whole_file`].
     #[cfg(feature = "std")]
     fn whole_file(&self) -> Option<&std::path::Path> {
+        // The provider knows its window, not the length, which `Bytes::set_len` may shorten.
+        if self.len != self.facts().capacity_bytes {
+            return None;
+        }
         let provider: &dyn core::any::Any = &*self.provider;
         provider
             .downcast_ref::<super::file::FileMemoryProvider>()?
@@ -1001,9 +1007,11 @@ impl Accessor {
     #[cfg(feature = "std")]
     fn file_window(&self) -> Option<std::io::Result<(std::fs::File, u64, u64)>> {
         let provider: &dyn core::any::Any = &*self.provider;
-        provider
+        let window = provider
             .downcast_ref::<super::file::FileMemoryProvider>()?
-            .file_window()
+            .file_window()?;
+        // The provider knows its window, not the length, which `Bytes::set_len` may shorten.
+        Some(window.map(|(file, offset, size)| (file, offset, size.min(self.len as u64))))
     }
 
     /// A copy of `data` in the global allocator, its first byte aligned to `align`.
