@@ -61,8 +61,10 @@ pub(crate) fn cast(
         || to_ty.is_index(ctx)
         || (!out_float && Fp8Format::of_type(ctx, to_ty).is_some());
 
-    if in_ty_spirv == to_ty_spirv {
+    if in_ty_spirv == to_ty_spirv && in_sint == out_sint {
         from
+    } else if in_ty_spirv == to_ty_spirv {
+        copy(ctx, rewriter, from, out_ty)
     } else if in_float && out_uint {
         let conv = ConvertFToUOp::new(ctx, out_ty, from);
         rewriter.append_op_with_result(ctx, &conv)
@@ -96,6 +98,19 @@ pub(crate) fn cast(
             to.disp(ctx)
         )
     }
+}
+
+/// The bits of `from` as a value of its own, for a result that has another type in the kernel but the
+/// same one in SPIR-V. Integers have no sign here, so casts go by the last type their operand had: if
+/// `from` stood for the result, later casts of `from` would take the sign of the result.
+pub(crate) fn copy(
+    ctx: &mut Context,
+    rewriter: &mut impl Rewriter,
+    from: Value,
+    out_ty: TypeHandle,
+) -> Value {
+    let copy = CopyObjectOp::new(ctx, out_ty, from);
+    rewriter.append_op_with_result(ctx, &copy)
 }
 
 #[op_interface_impl]
