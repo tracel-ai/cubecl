@@ -18,7 +18,7 @@ impl<'a> ThroughputMeasurer<'a> {
         probe: impl FnOnce() -> Result<ThroughputValue, ThroughputError> + Send,
     ) -> Result<ThroughputValue, ThroughputError> {
         // Before the cache opens: what it holds was measured on a device.
-        if !self.client.utilities().runs_kernels {
+        if !self.client.runs_kernels() {
             return Err(ThroughputError::Disabled);
         }
 

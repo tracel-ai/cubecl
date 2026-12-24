@@ -200,7 +200,7 @@ where
 
         if ProcessMode::current().discards_launches()
             || CandidateGathering::is_open()
-            || !client.utilities().runs_kernels
+            || !client.runs_kernels()
         {
             return None;
         }

@@ -168,7 +168,7 @@ impl<K: AutotuneKey> Tuner<K> {
             return Err(tracker.track_tune(key.clone(), 0));
         }
         // A tune stored under this key was measured on a device that runs kernels.
-        if !client.utilities().runs_kernels {
+        if !client.runs_kernels() {
             return Err(TuneAnswer::Miss);
         }
         #[cfg(persistence)]
