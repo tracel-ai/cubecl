@@ -10,7 +10,7 @@ use crate::{
     logging::{Communication, ExecutionKind, ExecutionScope, StreamRole, TransferRoute},
     server::{
         Collective, ComputeWait, CopyDescriptor, Handle, MemoryLayout, MemoryLayoutDescriptor,
-        MemoryLayoutStrategy, SendOutcome,
+        MemoryLayoutStrategy, SendOutcome, ServerError,
     },
 };
 use alloc::{format, vec};
@@ -149,8 +149,12 @@ impl Transferrer<'_> {
             server.read(vec![src_descriptor], stream_id)
         });
         let read = cubecl_environment::future::block_on(read);
+        // Between devices that run no kernel there are no bytes to miss.
+        let uncomputed =
+            matches!(read, Err(ServerError::NeverComputed { .. })) && !self.dst.runs_kernels();
         if let Err(error) = &read
             && !carried
+            && !uncomputed
         {
             panic!("a transfer through the host should read its source: {error}");
         }
@@ -171,9 +175,11 @@ impl Transferrer<'_> {
             strides: layout.strides.clone(),
             elem_size,
         };
+        // What the destination is left carrying, when there are no bytes to write.
+        let read = read.map_err(|error| (!uncomputed).then_some(error));
         creator.fill(base, move |server, stream_id_dst| match read {
             Ok(data) => server.write(vec![(dst_descriptor, only(data))], stream_id_dst),
-            Err(error) => server.peer_wrote(vec![dst_descriptor.handle], Some(error)),
+            Err(failure) => server.peer_wrote(vec![dst_descriptor.handle], failure),
         });
         layout
     }

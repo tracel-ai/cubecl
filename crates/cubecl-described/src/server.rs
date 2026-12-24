@@ -805,6 +805,24 @@ mod tests {
     }
 
     #[test]
+    fn a_buffer_sent_through_the_host_reads_as_never_computed() {
+        let (mut first, second) = (client(), client());
+        let buffer = first.empty(1 << 20);
+
+        let moved = first.to_client(buffer, &second);
+
+        block_on(second.sync()).expect("nothing was refused");
+        let error = second
+            .read_one(moved)
+            .map(|_| ())
+            .expect_err("no kernel ran");
+        assert!(
+            matches!(error, ServerError::NeverComputed { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_refused_launch_reaches_the_card_its_output_is_sent_to() {
         let [mut first, second] = group_of_two();
         let input = first.empty(8);
