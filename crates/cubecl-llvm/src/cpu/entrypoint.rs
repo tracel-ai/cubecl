@@ -29,6 +29,10 @@ pub const CPU_RUNTIME_BUILTINS: [Builtin; 6] = [
 ];
 
 /// CPU launch grid emulation.
+///
+/// Each task loops the cube box the host assigned it (one chunk of the grid),
+/// so the grid loops stay in compiled code while different chunks run
+/// concurrently on different workers.
 #[derive(Default)]
 pub struct InsertConstantEmulationPass;
 
@@ -81,11 +85,18 @@ impl Pass for InsertConstantEmulationPass {
                 builtins.set(builtin, value);
             }
 
+            // The cube box this task loops, as interleaved x/y/z begin/end pairs.
+            let mut cube_box = Vec::with_capacity(6);
+            for _ in 0..6 {
+                let arg = func.push_argument(scope.ctx(), u32_ty);
+                cube_box.push(entry_block.deref(scope.ctx()).get_argument(arg));
+            }
+
             let ptr_ty = LlvmPointerType::get(scope.ctx_mut(), 0).into();
             let state_arg = func.push_argument(scope.ctx(), ptr_ty);
             func.set_arg_attr_unit(scope.ctx(), state_arg, &ATTR_SYNC_CUBE_STATE);
 
-            insert_skeleton(&scope, &mut builtins, cube_dim, cluster_dim)
+            insert_skeleton(&scope, &mut builtins, cube_dim, cluster_dim, &cube_box)
         };
 
         for body_op in body_ops {
@@ -132,6 +143,7 @@ fn insert_skeleton(
     builtins: &mut BuiltinValues,
     cube_dim: Dim3,
     cluster_dim: Dim3,
+    cube_box: &[Value],
 ) -> Ptr<BasicBlock> {
     set_dim_and_cluster_constants(scope, builtins, cube_dim, cluster_dim);
 
@@ -142,9 +154,6 @@ fn insert_skeleton(
     // CPU planes contain one unit.
     set_const(Builtin::PlaneDim, 1);
     set_const(Builtin::UnitPosPlane, 0);
-
-    let zero = constant::expand(scope, 0).value(scope);
-    let one = constant::expand(scope, 1).value(scope);
 
     let unit_pos_x = builtins.expect(Builtin::UnitPosX);
     let unit_pos_y = builtins.expect(Builtin::UnitPosY);
@@ -174,7 +183,9 @@ fn insert_skeleton(
     .value(scope);
     builtins.set(Builtin::CubeCount, cube_count);
 
-    let loop_z = RangeLoopOp::new(scope.ctx_mut(), zero, cube_count_z, one);
+    let one = constant::expand(scope, 1).value(scope);
+
+    let loop_z = RangeLoopOp::new(scope.ctx_mut(), cube_box[4], cube_box[5], one);
     let scope_z = scope.branch_child(OpInserter::new_at_block_end(loop_z.loop_body(scope.ctx())));
     {
         let cube_pos_z = loop_z.iter_var(scope.ctx());
@@ -186,7 +197,7 @@ fn insert_skeleton(
         builtins.set(Builtin::AbsolutePosZ, absolute_pos_z);
     }
 
-    let loop_y = RangeLoopOp::new(scope_z.ctx_mut(), zero, cube_count_y, one);
+    let loop_y = RangeLoopOp::new(scope_z.ctx_mut(), cube_box[2], cube_box[3], one);
     let scope_y = scope_z.branch_child(OpInserter::new_at_block_end(
         loop_y.loop_body(scope_z.ctx()),
     ));
@@ -200,7 +211,7 @@ fn insert_skeleton(
         builtins.set(Builtin::AbsolutePosY, absolute_pos_y);
     }
 
-    let loop_x = RangeLoopOp::new(scope_y.ctx_mut(), zero, cube_count_x, one);
+    let loop_x = RangeLoopOp::new(scope_y.ctx_mut(), cube_box[0], cube_box[1], one);
     let body_block = loop_x.loop_body(scope_y.ctx());
     let scope_x = scope_y.branch_child(OpInserter::new_at_block_end(body_block));
     {

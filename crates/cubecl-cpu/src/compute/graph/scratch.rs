@@ -6,6 +6,8 @@ use cubecl_common::backtrace::BackTrace;
 use cubecl_llvm::SharedMemoryBlock;
 use cubecl_server::{server::ServerError, storage::BytesStorage};
 
+use super::SharedScratchLayout;
+
 /// Owned aligned, zero-initialized host buffer shared sequentially by every kernel of one
 /// [`CpuGraph`](super::CpuGraph).
 ///
@@ -81,8 +83,18 @@ impl Drop for SharedScratch {
     }
 }
 
-/// Writes aligned shared-memory block pointers from `scratch_base` into `buffer_ptrs`, starting at
-/// `base_slot`, padding `buffer_ptrs` with null pointers when shorter than `base_slot + blocks.len()`.
+/// Byte stride between the shared-memory regions of two consecutive cubes:
+/// the packed block layout rounded up so every cube's region base keeps the
+/// layout's alignment.
+pub fn cube_region_stride(blocks: &[SharedMemoryBlock]) -> usize {
+    let layout = SharedScratchLayout::for_blocks(blocks);
+    layout
+        .size_bytes
+        .next_multiple_of(layout.align_bytes.max(1))
+}
+
+/// Writes aligned shared-memory block pointers from `scratch_base` into `table`, starting at
+/// `base_slot`. `table` must already span `base_slot + blocks.len()` slots.
 ///
 /// # Assumptions
 ///
@@ -93,17 +105,13 @@ pub fn fill_shared_memory_ptrs(
     blocks: &[SharedMemoryBlock],
     base_slot: usize,
     scratch_base: *mut u8,
-    buffer_ptrs: &mut Vec<*mut c_void>,
+    table: &mut [*mut c_void],
 ) {
-    let end = base_slot + blocks.len();
-    if buffer_ptrs.len() < end {
-        buffer_ptrs.resize(end, core::ptr::null_mut());
-    }
     let mut offset = 0usize;
     for (slot, block) in blocks.iter().enumerate() {
         let align = block.align.max(1);
         offset = offset.next_multiple_of(align);
-        buffer_ptrs[base_slot + slot] = scratch_base.wrapping_add(offset) as *mut c_void;
+        table[base_slot + slot] = scratch_base.wrapping_add(offset) as *mut c_void;
         offset += block.size;
     }
 }
@@ -136,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn fill_shared_memory_ptrs_pads_table_and_aligns_non_overlapping_blocks() {
+    fn fill_shared_memory_ptrs_aligns_non_overlapping_blocks() {
         let blocks = [
             SharedMemoryBlock {
                 size: 10,
@@ -152,10 +160,9 @@ mod tests {
             .expect("scratch allocation should succeed");
         let base = scratch.as_ptr() as usize;
 
-        let mut table = Vec::new();
+        let mut table = vec![core::ptr::null_mut(); 4];
         fill_shared_memory_ptrs(&blocks, 2, scratch.as_ptr(), &mut table);
 
-        assert_eq!(table.len(), 4);
         assert!(table[0].is_null());
         assert!(table[1].is_null());
         assert_eq!(table[2] as usize, base);

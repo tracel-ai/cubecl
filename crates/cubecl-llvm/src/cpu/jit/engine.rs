@@ -4,7 +4,7 @@ use super::{
     symbols::{JitSymbols, write_perf_map},
 };
 use crate::{
-    cpu::shared_memory::SharedMemories,
+    cpu::{shared_memory::SharedMemories, synchronization::SYNC_CUBE_STATE_LEN},
     prelude::{Context, ModuleOp},
     shared::{
         debug_info::{check_debug_info, convert_module},
@@ -25,9 +25,25 @@ use std::{
     sync::{Arc, Mutex, Once},
 };
 
-/// Kernel ABI: buffer pointers, cube count x/y/z, unit position x/y/z,
-/// barrier state, metadata.
-type KernelFn = extern "C" fn(*mut *mut c_void, u32, u32, u32, u32, u32, u32, *mut u32, *mut u64);
+/// Kernel ABI: pointer table, cube count x/y/z, unit position x/y/z, the
+/// task's cube box as x/y/z begin/end, barrier state, metadata.
+type KernelFn = extern "C" fn(
+    *mut *mut c_void,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut u32,
+    *mut u64,
+);
 
 #[cfg(cubecl_frame_pointers)]
 const FRAME_POINTER_ATTR: &str = "frame-pointer";
@@ -270,17 +286,32 @@ impl PlironEngine {
 
     pub fn run_kernel(&self, data: &mut PlironData) {
         let b = data.builtins;
-        let buffer_ptrs = data.shared.buffer_ptrs.as_ptr() as *mut *mut c_void;
+        let chunk = data.chunk;
+        let state = &data.cube_state;
+        debug_assert!(chunk < state.chunks.max(1));
+        let table = state
+            .tables
+            .as_ptr()
+            .wrapping_add(chunk * state.table_stride) as *mut *mut c_void;
+        let sync_cube_state = state
+            .sync_cube_state
+            .as_ptr()
+            .wrapping_add(chunk * SYNC_CUBE_STATE_LEN) as *mut u32;
         let metadata = data.shared.metadata.as_ptr() as *mut u64;
-        let sync_cube_state = data.shared.sync_cube_state.as_ptr() as *mut u32;
         (self.0.func)(
-            buffer_ptrs,
+            table,
             b[0],
             b[1],
             b[2],
             b[3],
             b[4],
             b[5],
+            b[6],
+            b[7],
+            b[8],
+            b[9],
+            b[10],
+            b[11],
             sync_cube_state,
             metadata,
         );

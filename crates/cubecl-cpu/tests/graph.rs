@@ -57,6 +57,25 @@ fn write_dynamic_count(flag: &[u32], count: &mut [u32]) {
     }
 }
 
+/// Per-cube reduction through shared memory, for dynamic-count graph replays:
+/// every cube sums its own four elements into its own output slot. One unit
+/// per cube keeps the kernel from requiring cube-wide parallelism, so running
+/// this test never grows the shared worker pool.
+#[cube(launch)]
+fn shared_sum_per_cube(input: &[f32], output: &mut [f32]) {
+    let mut mem = Shared::new_slice(4usize);
+    let base = CUBE_POS * 4;
+    for i in 0..4 {
+        mem[i] = input[base + i];
+    }
+    sync_cube();
+    let mut sum = 0.0f32;
+    for i in 0..4 {
+        sum += mem[i];
+    }
+    output[CUBE_POS] = sum;
+}
+
 #[cube(launch)]
 fn add_const(input: &[f32], output: &mut [f32], #[comptime] delta: u32) {
     if ABSOLUTE_POS < output.len() {
@@ -273,6 +292,68 @@ fn cpu_graph_dynamic_cube_count_picks_up_updates() {
     unsafe { graph.replay() }.expect("replay with 0 cubes should enqueue");
     let out = client.read_one(output).unwrap();
     assert_eq!(f32::from_bytes(&out), &[0.0; 8]);
+}
+
+/// A shared-memory kernel dispatched with a dynamic cube count must rebuild its
+/// per-cube shared memory and barrier state when the count changes between
+/// replays, including growing past what earlier replays used.
+#[test]
+fn cpu_graph_dynamic_cube_count_rebuilds_shared_memory() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // When this test runs on its own, initialize the pool from this unpinned
+    // thread first so replays plan several chunks and a growing cube count
+    // rebuilds the chunk state. Inside the full suite the pool already exists;
+    // the one-unit kernel then keeps the test from growing it.
+    let _ = cubecl_cpu::compute::threadpool::Threadpool::get();
+    let client = CpuRuntime::client(&Default::default());
+    let flag = client.create_from_slice(u32::as_bytes(&[1]));
+    let count = client.create_from_slice(u32::as_bytes(&[0, 1, 1]));
+    // Four cubes of one unit; cube c holds [c*10, c*10+1, c*10+2, c*10+3].
+    let values: Vec<f32> = (0..16).map(|i| (i / 4 * 10 + i % 4) as f32).collect();
+    let input = client.create_from_slice(f32::as_bytes(&values));
+    let output = client.create_from_slice(f32::as_bytes(&[0.0; 4]));
+
+    let (graph, ()) = client
+        .capture(|| {
+            write_dynamic_count::launch(
+                &client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(1),
+                unsafe { BufferArg::from_raw_parts(flag.clone(), 1) },
+                unsafe { BufferArg::from_raw_parts(count.clone(), 3) },
+            );
+            shared_sum_per_cube::launch(
+                &client,
+                CubeCount::Dynamic(count.clone().binding()),
+                CubeDim::new_1d(1),
+                unsafe { BufferArg::from_raw_parts(input.clone(), 16) },
+                unsafe { BufferArg::from_raw_parts(output.clone(), 4) },
+            );
+        })
+        .expect("capture with dynamic count and shared memory should succeed");
+
+    let replay_with = |flag_value: u32| {
+        client.write(
+            &output,
+            Bytes::from_bytes_vec(f32::as_bytes(&[0.0; 4]).to_vec()),
+        );
+        client.write(
+            &flag,
+            Bytes::from_bytes_vec(u32::as_bytes(&[flag_value]).to_vec()),
+        );
+        unsafe { graph.replay() }.expect("replay should enqueue");
+        let out = client.read_one(output.clone()).unwrap();
+        f32::from_bytes(&out).to_vec()
+    };
+
+    // Cube c sums to 4*c*10 + 6.
+    assert_eq!(replay_with(1), &[6.0, 0.0, 0.0, 0.0]);
+    // Growing past the first replay's count rebuilds the per-cube state.
+    assert_eq!(replay_with(4), &[6.0, 46.0, 86.0, 126.0]);
+    // Shrinking rebuilds again.
+    assert_eq!(replay_with(2), &[6.0, 46.0, 0.0, 0.0]);
+    // An empty grid skips the dispatch cleanly.
+    assert_eq!(replay_with(0), &[0.0; 4]);
 }
 
 #[test]

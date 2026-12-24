@@ -55,14 +55,22 @@ impl DispatcherScheduler {
         }
     }
 
+    pub fn worker_count(&self) -> usize {
+        self.tx.len()
+    }
+
     pub fn send(&mut self, index: usize, task: ComputeTask) {
         let target = if task.pliron_engine.requirements().needs_parallelism {
-            // Barrier kernels need one dedicated worker per unit; the caller
-            // grew the pool via `ensure_workers` so `index` is in range.
-            index
+            // Barrier kernels spread over the whole pool: dispatch is
+            // cube-major and the pool has at least as many workers as a cube
+            // has units, so the units of one cube occupy consecutive indices
+            // and land on distinct workers, while each worker's queue holds
+            // strictly increasing cubes. A unit spinning on its cube's barrier
+            // therefore never queues a unit of the same cube behind it.
+            index % self.tx.len()
         } else {
             // Independent units load-balance onto the least-loaded worker. The
-            // incoming `index` is a unit position that can exceed the worker
+            // incoming `index` is a task position that can exceed the worker
             // count, so never use it directly here.
             let mut best = 0;
             let mut min_value = self.lens[0].load(atomic::Ordering::Relaxed);
