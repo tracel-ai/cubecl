@@ -76,6 +76,16 @@ fn shared_sum_per_cube(input: &[f32], output: &mut [f32]) {
     output[CUBE_POS] = sum;
 }
 
+/// Barrier-only kernel that adapts to any cube dimension: used to grow the
+/// worker pool between a graph's capture and its replay.
+#[cube(launch)]
+fn sync_only(output: &mut [u32]) {
+    sync_cube();
+    if UNIT_POS == 0 {
+        output[CUBE_POS] += 1;
+    }
+}
+
 #[cube(launch)]
 fn add_const(input: &[f32], output: &mut [f32], #[comptime] delta: u32) {
     if ABSOLUTE_POS < output.len() {
@@ -233,6 +243,55 @@ fn cpu_graph_shared_memory_and_sync_cube_replay() {
     unsafe { graph.replay() }.expect("replay after rewrite should enqueue");
     let out = client.read_one(output).unwrap();
     assert_eq!(f32::from_bytes(&out), &[50.0, 50.0, 50.0, 50.0]);
+}
+
+/// A static-count graph sealed while the pool is narrow sizes its shared
+/// memory for the chunks that pool plans. Once the pool grows, the next
+/// replay plans more chunks than the seal sized and must rebuild the chunk
+/// state before dispatching.
+#[test]
+fn cpu_graph_shared_memory_rebuilds_when_the_pool_grows() {
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = CpuRuntime::client(&Default::default());
+    let cubes = 1024u32;
+    // Cube c holds [c*10, c*10+1, c*10+2, c*10+3].
+    let values: Vec<f32> = (0..cubes * 4)
+        .map(|i| (i / 4 * 10 + i % 4) as f32)
+        .collect();
+    let input = client.create_from_slice(f32::as_bytes(&values));
+    let output = client.create_from_slice(f32::as_bytes(&vec![0.0; cubes as usize]));
+
+    let (graph, ()) = client
+        .capture(|| {
+            shared_sum_per_cube::launch(
+                &client,
+                CubeCount::Static(1, 1, cubes),
+                CubeDim::new_1d(1),
+                unsafe { BufferArg::from_raw_parts(input.clone(), (cubes * 4) as usize) },
+                unsafe { BufferArg::from_raw_parts(output.clone(), cubes as usize) },
+            );
+        })
+        .expect("capture with static count and shared memory should succeed");
+
+    // Grow the pool past what the seal planned for.
+    let workers = cubecl_cpu::compute::threadpool::Threadpool::get()
+        .lock()
+        .worker_count();
+    let grown = client.create_from_slice(u32::as_bytes(&[0]));
+    sync_only::launch(
+        &client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(workers as u32 + 8),
+        unsafe { BufferArg::from_raw_parts(grown, 1) },
+    );
+
+    unsafe { graph.replay() }.expect("replay should enqueue");
+    let out = client.read_one(output).unwrap();
+    let got = f32::from_bytes(&out);
+    for cube in 0..cubes as usize {
+        let expected: f32 = values[cube * 4..cube * 4 + 4].iter().sum();
+        assert_eq!(got[cube], expected, "cube={cube}");
+    }
 }
 
 #[test]

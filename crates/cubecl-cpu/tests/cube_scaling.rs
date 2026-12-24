@@ -131,12 +131,13 @@ fn cube_count_scaling_benchmark() {
 }
 
 /// Correctness: every cube must reduce its own slice through its own shared
-/// memory and barrier, even when cubes execute concurrently.
+/// memory and barrier, even when cubes execute concurrently. Odd cube counts
+/// exercise grid splits that do not divide evenly into chunks.
 #[test]
 fn cube_sum_is_correct_per_cube() {
     init_pool();
     let client = CpuRuntime::client(&Default::default());
-    for cubes in [1u32, 2, 7, 64] {
+    for cubes in [1u32, 2, 7, 64, 65] {
         let values: Vec<f32> = (0..cubes * UNITS).map(|i| i as f32).collect();
         let input = client.create_from_slice(f32::as_bytes(&values));
         let output = client.empty(cubes as usize * size_of::<f32>());
