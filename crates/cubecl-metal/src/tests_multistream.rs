@@ -6,8 +6,9 @@
 //! binding on one stream and consume it on another to exercise cross-stream resolution
 //! and synchronization.
 
+use cubecl_common::stream::StreamId;
 use cubecl_core::{self as cubecl, prelude::*};
-use cubecl_server::runtime::Runtime;
+use cubecl_server::{memory_management::MemoryScope, runtime::Runtime};
 
 type R = crate::MetalRuntime;
 
@@ -245,4 +246,23 @@ fn async_host_write_preserves_prior_gpu_read() {
             "async host write did not land on iteration {iter}"
         );
     }
+}
+
+/// A device report counts every stream, not only the one asking.
+#[test]
+fn device_memory_report_counts_another_stream() {
+    let mut holding = client();
+    let mut asking = holding.clone();
+    // SAFETY: neither stream launches a kernel.
+    unsafe {
+        holding.set_stream(StreamId { value: 4_000_021 });
+        asking.set_stream(StreamId { value: 4_000_022 });
+    }
+    let size = 64 << 20;
+
+    let held = holding.empty(size);
+
+    let report = asking.memory_report(MemoryScope::Device);
+    assert!(report.usage().in_use_bytes >= size as u64);
+    drop(held);
 }
