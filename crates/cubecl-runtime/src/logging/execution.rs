@@ -79,15 +79,8 @@ pub enum ExecutionKind {
 pub struct LaunchShape {
     /// The cubes along each axis, or `None` when the device reads them from a buffer.
     pub cube_count: Option<[u32; 3]>,
-    /// The buffers bound, in binding order.
-    pub bindings: Vec<LaunchBinding>,
-}
-
-/// One buffer a kernel launch binds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LaunchBinding {
-    /// The bytes bound.
-    pub size_bytes: u64,
+    /// The bytes each buffer bound holds, in binding order.
+    pub binding_bytes: Vec<u64>,
 }
 
 impl LaunchShape {
@@ -96,26 +89,22 @@ impl LaunchShape {
             CubeCount::Static(x, y, z) => Some([*x, *y, *z]),
             CubeCount::Dynamic(_) => None,
         };
-        let bindings = arguments.resources.iter().map(LaunchBinding::new).collect();
+        let binding_bytes = arguments.resources.iter().map(Self::size_bytes).collect();
 
         Self {
             cube_count,
-            bindings,
+            binding_bytes,
         }
     }
-}
 
-impl LaunchBinding {
-    fn new(resource: &KernelResource) -> Self {
+    fn size_bytes(resource: &KernelResource) -> u64 {
         let binding = match resource {
             KernelResource::Buffer(binding) => binding,
             KernelResource::TensorMap(map) => &map.binding,
             KernelResource::Peer(peer) => peer.binding(),
         };
 
-        Self {
-            size_bytes: binding.size_in_used(),
-        }
+        binding.size_in_used()
     }
 }
 

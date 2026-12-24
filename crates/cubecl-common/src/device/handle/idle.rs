@@ -8,7 +8,7 @@ use core::{
 /// Set by [`ChannelThreads::sleep_when_idle`]; read only by threads that found nothing to do.
 static SLEEPS_WHEN_IDLE: AtomicBool = AtomicBool::new(false);
 /// Spins of a thread that sleeps when idle, on either end of a channel.
-const SPIN_BUDGET_SLEEPING: u32 = 64;
+const SPIN_COUNT_SLEEPING: u32 = 64;
 /// The park of a server that sleeps when idle; a full buffer still wakes it at once.
 const PARK_STEP_SLEEPING: Duration = Duration::from_millis(1);
 
@@ -19,6 +19,15 @@ impl ChannelThreads {
     /// Makes every channel of this process sleep instead of spinning while it waits.
     pub fn sleep_when_idle() {
         SLEEPS_WHEN_IDLE.store(true, Ordering::Relaxed);
+    }
+
+    /// How long a server that sleeps parks, `spinning_park` unless the process asked its
+    /// channels to sleep.
+    pub fn park_timeout(spinning_park: Duration) -> Duration {
+        match SLEEPS_WHEN_IDLE.load(Ordering::Relaxed) {
+            true => PARK_STEP_SLEEPING,
+            false => spinning_park,
+        }
     }
 }
 
@@ -35,22 +44,13 @@ impl IdleStep {
     /// yields `yield_count` times unless the process asked its channels to sleep.
     pub fn after(idle_count: u32, spin_count: u32, yield_count: u32) -> Self {
         let (spin_end, yield_end) = match SLEEPS_WHEN_IDLE.load(Ordering::Relaxed) {
-            true => (SPIN_BUDGET_SLEEPING, SPIN_BUDGET_SLEEPING),
+            true => (SPIN_COUNT_SLEEPING, SPIN_COUNT_SLEEPING),
             false => (spin_count, spin_count + yield_count),
         };
         match (idle_count < spin_end, idle_count < yield_end) {
             (true, _) => Self::Spin,
             (false, true) => Self::Yield,
             (false, false) => Self::Sleep,
-        }
-    }
-
-    /// How long a server that sleeps parks, `spinning_park` unless the process asked its
-    /// channels to sleep.
-    pub fn park_timeout(spinning_park: Duration) -> Duration {
-        match SLEEPS_WHEN_IDLE.load(Ordering::Relaxed) {
-            true => PARK_STEP_SLEEPING,
-            false => spinning_park,
         }
     }
 }

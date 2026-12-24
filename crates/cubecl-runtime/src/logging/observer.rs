@@ -66,23 +66,26 @@ pub trait ExecutionObserver: Send + Sync {
     #[allow(unused_variables)]
     fn observe_measurement(&self, execution: &Execution, measurement: Measurement) {}
 
-    /// Observes which candidate a tuner ran for a call, on the thread that
-    /// made it, after the candidate ran: a tuner a candidate calls is observed
-    /// before the one that ran the candidate. A tuner called inside a race, or
-    /// by a candidate that then fails, is reported too. A call another thread
-    /// is reporting as an observation ends may still arrive.
-    ///
-    /// `tuner` is the tuner's name, `place` the device and stream the call was
-    /// made on, `key` what the tuner was asked, of the type it is keyed by,
-    /// `candidates` every candidate's name in the order the key's plan runs
-    /// them, and `winner` the position there of the one that served the call.
-    fn observe_tune(
-        &self,
-        _tuner: &'static str,
-        _place: ExecutionPlace,
-        _key: &dyn Any,
-        _candidates: &[&str],
-        _winner: usize,
-    ) {
-    }
+    /// Observes which candidate a tuner ran for a call, on the thread that made it, after the
+    /// candidate ran: a tuner a candidate calls is observed before the one that ran the
+    /// candidate. A tuner called inside a race, or by a candidate that then fails, is reported
+    /// too, and a call another thread is reporting as an observation ends may still arrive.
+    #[allow(unused_variables)]
+    fn observe_tune(&self, call: &TunedCall<'_>) {}
+}
+
+/// One call a tuner served.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct TunedCall<'a> {
+    /// The tuner's name.
+    pub tuner: &'static str,
+    /// The device and stream the call was made on.
+    pub place: ExecutionPlace,
+    /// What the tuner was asked, of the type it is keyed by.
+    pub key: &'a dyn Any,
+    /// Every candidate's name, in the order the key's plan runs them.
+    pub candidates: &'a [&'a str],
+    /// The position in `candidates` of the one that served the call.
+    pub served: usize,
 }

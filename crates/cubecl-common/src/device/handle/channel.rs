@@ -1131,7 +1131,7 @@ mod custom_channel {
             RunnerId,
             task::{ArenaSlot, GLOBAL_TASK_MAX_SIZE, Task},
         },
-        idle::IdleStep,
+        idle::{ChannelThreads, IdleStep},
         placement::{self, ServerPlacement},
     };
     use core::{
@@ -1464,7 +1464,7 @@ mod custom_channel {
         fn park(&self) {
             self.state.parked.store(true, Ordering::SeqCst);
             if (self.state.enqueued_count.load(Ordering::SeqCst) as usize) < CHANNEL_MAX_TASK {
-                std::thread::park_timeout(IdleStep::park_timeout(PARK_STEP_SERVER));
+                std::thread::park_timeout(ChannelThreads::park_timeout(PARK_STEP_SERVER));
             }
             self.state.parked.store(false, Ordering::SeqCst);
         }

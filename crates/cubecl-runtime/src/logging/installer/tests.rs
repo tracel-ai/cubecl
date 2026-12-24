@@ -24,7 +24,7 @@ fn launch(name: &'static str) -> Option<ReportedExecution> {
         name,
         shape: crate::logging::LaunchShape {
             cube_count: None,
-            bindings: alloc::vec::Vec::new(),
+            binding_bytes: alloc::vec::Vec::new(),
         },
     })
 }

@@ -835,8 +835,9 @@ impl Client {
     /// still place a buffer it keeps as a temporary — one allocated just before an output of its
     /// size takes the output's room — and is then refused. So is a recording whose launches
     /// build more distinct infos (shapes and scalars) than its last planning run did, since the
-    /// window allocates nothing. The work then runs once more as a planning run placed by the
-    /// refused recording's allocations, and is recorded again, up to three recordings in all.
+    /// window allocates nothing, and one that finds no page for an allocation. The work then
+    /// runs once more as a planning run placed by the refused recording's allocations, and is
+    /// recorded again, up to three recordings in all.
     ///
     /// A tune first met in a planning run measures its candidates on inputs nothing wrote, so a
     /// kernel whose speed depends on its data is better tuned before the capture. A temporary
@@ -863,7 +864,8 @@ impl Client {
     /// # Errors
     ///
     /// When the backend has no graph support, a capture is already under way on the stream,
-    /// every recording kept a buffer it placed as a temporary, or anything the window could not
+    /// every recording kept a buffer it placed as a temporary or found no page for an
+    /// allocation, or anything the window could not
     /// record (see [`start_capture`](Self::start_capture)).
     pub fn capture<T>(&self, work: impl FnMut() -> T) -> Result<(Graph, T), ServerError> {
         GraphCapturer::new(self).capture(work)

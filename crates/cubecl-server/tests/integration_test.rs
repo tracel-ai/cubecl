@@ -15,9 +15,8 @@ use cubecl_server::benchmark::CommunicationSkipGuard;
 use cubecl_server::client::{Client, ClientGroup, ClientGroupError, Exchange, MemberBuffers};
 use cubecl_server::logging::{
     CollectivePath, Communication, Execution, ExecutionId, ExecutionKind, ExecutionObservation,
-    ExecutionObserver, ExecutionPlace, ExecutionScope, LaunchBinding, LaunchShape, Measurement,
-    ProfileDuration, StreamRole, TimedExecutions, TimingMethod, TimingRequest, TransferRoute,
-    WaitTarget,
+    ExecutionObserver, ExecutionPlace, ExecutionScope, LaunchShape, Measurement, ProfileDuration,
+    StreamRole, TimedExecutions, TimingMethod, TimingRequest, TransferRoute, TunedCall, WaitTarget,
 };
 use cubecl_server::server::{
     Collective, CopyDescriptor, CubeCount, Handle, IoError, KernelArguments, Overlap,
@@ -663,12 +662,11 @@ fn a_launch_reaches_the_observer_with_its_shape() {
     );
     drop(watching);
 
-    let binding = LaunchBinding { size_bytes: 3 };
     assert_eq!(
         *observer.0.lock().unwrap(),
         [LaunchShape {
             cube_count: Some([1, 1, 1]),
-            bindings: vec![binding; 3],
+            binding_bytes: vec![3; 3],
         }]
     );
 }
@@ -684,20 +682,13 @@ fn a_tuned_call_reaches_the_observer_with_the_candidate_that_served_it() {
     impl ExecutionObserver for Choices {
         fn observe(&self, _execution: &Execution) {}
 
-        fn observe_tune(
-            &self,
-            tuner: &'static str,
-            place: ExecutionPlace,
-            key: &dyn std::any::Any,
-            candidates: &[&str],
-            winner: usize,
-        ) {
-            if tuner == "observed-choice" && place.service == self.0.service_id() {
+        fn observe_tune(&self, call: &TunedCall<'_>) {
+            if call.tuner == "observed-choice" && call.place.service == self.0.service_id() {
                 self.1.lock().unwrap().push((
-                    key.downcast_ref::<String>().unwrap().clone(),
-                    candidates.iter().map(ToString::to_string).collect(),
-                    winner,
-                    place.stream,
+                    call.key.downcast_ref::<String>().unwrap().clone(),
+                    call.candidates.iter().map(ToString::to_string).collect(),
+                    call.served,
+                    call.place.stream,
                 ));
             }
         }

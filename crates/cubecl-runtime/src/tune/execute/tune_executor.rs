@@ -5,7 +5,7 @@ use core::hash::Hash;
 use cubecl_environment::sync::{Mutex, RwLock};
 
 use crate::client::Client;
-use crate::logging::{ExecutionPlace, StreamRole};
+use crate::logging::{ExecutionPlace, StreamRole, TunedCall};
 use crate::tune::cache::tracker::TuneAnswer;
 use crate::tune::execute::set_initializer::SetInitializer;
 use crate::tune::execute::tuner::Tuner;
@@ -117,7 +117,7 @@ impl<AK: AutotuneKey, ID> TuneExecutor<AK, ID> {
             .iter()
             .map(|&index| operations.function_at(index).name())
             .collect();
-        let winner = order
+        let served = order
             .iter()
             .position(|&index| index == served)
             .expect("the run order should list every candidate");
@@ -125,7 +125,13 @@ impl<AK: AutotuneKey, ID> TuneExecutor<AK, ID> {
             service: client.service_id(),
             stream: StreamRole::Compute(client.stream_id()),
         };
-        observer.observe_tune(self.name, place, key, &candidates, winner);
+        observer.observe_tune(&TunedCall {
+            tuner: self.name,
+            place,
+            key,
+            candidates: &candidates,
+            served,
+        });
     }
 }
 

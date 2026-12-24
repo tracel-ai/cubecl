@@ -1043,7 +1043,7 @@ pub trait Server:
 
     /// [`graph_prepare`](Server::graph_prepare) a retry of the recording just
     /// refused on `stream_id` for keeping a buffer it placed as a temporary,
-    /// for a page an allocation needed and the window could not add, or for
+    /// for finding no page for an allocation, or for
     /// missing more launch infos than its planning run left room for, and answer
     /// whether there was one: nothing is prepared otherwise.
     ///

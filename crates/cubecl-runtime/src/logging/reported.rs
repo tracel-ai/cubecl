@@ -116,7 +116,7 @@ mod tests {
                 name: "a_kernel",
                 shape: crate::logging::LaunchShape {
                     cube_count: None,
-                    bindings: alloc::vec::Vec::new(),
+                    binding_bytes: alloc::vec::Vec::new(),
                 },
             },
         };
