@@ -199,7 +199,7 @@ mod tests {
     };
     use std::sync::Arc;
 
-    /// Reads a builtin of each of the eight MSL builtin attributes.
+    /// Reads a builtin of each of the eight MSL builtin attributes, and two of one of them.
     #[cube(launch)]
     fn read_every_builtin(output: &mut [u32]) {
         output[0] = UNIT_POS;
@@ -210,6 +210,7 @@ mod tests {
         output[5] = PLANE_POS;
         output[6] = UNIT_POS_PLANE;
         output[7] = ABSOLUTE_POS_X;
+        output[8] = UNIT_POS_Y;
     }
 
     fn source() -> String {
@@ -217,7 +218,8 @@ mod tests {
         register_supported_types(&mut properties);
         let kernel = read_every_builtin::ReadEveryBuiltin::new(
             KernelSettings::new(
-                *CubeDim::new_1d(64),
+                // `UNIT_POS_Y` is the constant 0 when the cube is one unit high.
+                *CubeDim::new_2d(8, 8),
                 ExecutionMode::Unchecked,
                 AddressType::U32,
             ),
@@ -240,5 +242,12 @@ mod tests {
         for _ in 0..8 {
             assert_eq!(source(), first);
         }
+    }
+
+    #[test]
+    fn a_builtin_attribute_read_twice_is_declared_once() {
+        let source = source();
+        let declared = source.matches("[[thread_position_in_threadgroup]]").count();
+        assert_eq!(declared, 1, "{source}");
     }
 }
