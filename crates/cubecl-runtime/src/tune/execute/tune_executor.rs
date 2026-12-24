@@ -101,7 +101,7 @@ impl<AK: AutotuneKey, ID: Hash + Eq + Clone> TuneExecutor<AK, ID> {
 }
 
 impl<AK: AutotuneKey, ID> TuneExecutor<AK, ID> {
-    /// Tells an installed observer the candidate at `served` ran for `key`.
+    /// Tells an installed observer that hears tunes the candidate at `served` ran for `key`.
     fn report_choice<I: TuneInputs, Out: 'static, Id>(
         &self,
         client: &Client,
@@ -109,7 +109,8 @@ impl<AK: AutotuneKey, ID> TuneExecutor<AK, ID> {
         key: &AK,
         served: usize,
     ) {
-        let Some(observer) = crate::logging::OBSERVERS.installed() else {
+        let observer = crate::logging::OBSERVERS.installed();
+        let Some(observer) = observer.filter(|observer| observer.hears_tunes()) else {
             return;
         };
         let order = operations.order_candidates(key);

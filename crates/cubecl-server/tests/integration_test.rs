@@ -682,6 +682,10 @@ fn a_tuned_call_reaches_the_observer_with_the_candidate_that_served_it() {
     impl ExecutionObserver for Choices {
         fn observe(&self, _execution: &Execution) {}
 
+        fn hears_tunes(&self) -> bool {
+            true
+        }
+
         fn observe_tune(&self, key: &dyn core::any::Any, call: &TunedCall<'_>) {
             if call.tuner == "observed-choice" && call.place.service == self.0.service_id() {
                 self.1.lock().unwrap().push((
@@ -720,6 +724,42 @@ fn a_tuned_call_reaches_the_observer_with_the_candidate_that_served_it() {
         StreamRole::Compute(StreamId::current()),
     );
     assert_eq!(*observer.1.lock().unwrap(), [choice.clone(), choice]);
+}
+
+/// Ordering the candidates may measure the device, in the middle of what the observer times.
+#[test_log::test]
+#[serial_test::serial]
+fn a_cached_choice_is_not_ordered_for_an_observer_that_hears_no_tunes() {
+    use cubecl_server::tune::Tunable;
+
+    struct Launches;
+    impl ExecutionObserver for Launches {
+        fn observe(&self, _execution: &Execution) {}
+    }
+
+    let client = Client::load::<DummyServer>(DEVICE_WITHOUT_KERNELS);
+    let tuner = LocalTuner::<String, u8>::new("unobserved-choice");
+    let ordered_count = std::sync::Arc::new(AtomicUsize::new(0));
+    // A set remembers the orders it made: the second call brings one that made none.
+    let new_set = || {
+        let ordered_count = ordered_count.clone();
+        let group = TuneGroup::<String>::new("ordered", move |_| {
+            ordered_count.fetch_add(1, Ordering::Relaxed);
+            1
+        });
+        std::sync::Arc::new(
+            TunableSet::new(|_: &()| "asked".to_string(), |_: &String, _: &()| {})
+                .with(Tunable::new("serves", |_: ()| Ok::<(), String>(())).group(&group, |_| 0)),
+        )
+    };
+    tuner.execute(&0, &client, new_set(), ());
+    let first_count = ordered_count.load(Ordering::Relaxed);
+
+    let watching = ExecutionObservation::new(std::sync::Arc::new(Launches));
+    tuner.execute(&0, &client, new_set(), ());
+    drop(watching);
+
+    assert_eq!(ordered_count.load(Ordering::Relaxed), first_count);
 }
 
 /// A profile the server refuses, as one is inside a graph capture window,

@@ -66,6 +66,12 @@ pub trait ExecutionObserver: Send + Sync {
     #[allow(unused_variables)]
     fn observe_measurement(&self, execution: &Execution, measurement: Measurement) {}
 
+    /// Whether [`observe_tune`](Self::observe_tune) is called. **`false` by default, because it is
+    /// not free**: ordering a key's candidates may measure the device.
+    fn hears_tunes(&self) -> bool {
+        false
+    }
+
     /// Observes which candidate a tuner ran for a call, on the thread that made it, after the
     /// candidate ran: a tuner a candidate calls is observed before the one that ran the
     /// candidate. A tuner called inside a race, or by a candidate that then fails, is reported
