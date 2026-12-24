@@ -36,7 +36,7 @@ pub trait GraphDriver: Driver {
     /// Whether a host wait on any event of a capturing stream voids its recording, events
     /// recorded before the window included. A window then opens only once the stream's pending
     /// releases are done.
-    const HOST_WAIT_VOIDS_CAPTURE: bool;
+    const HOST_WAIT_VOIDS_CAPTURE: bool = false;
 
     /// Put `stream` into recording mode: from here the driver records every
     /// launch issued on it.

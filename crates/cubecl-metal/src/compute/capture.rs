@@ -392,8 +392,6 @@ impl Commands {
 impl GraphDriver for Metal {
     type Executable = Executable;
 
-    const HOST_WAIT_VOIDS_CAPTURE: bool = false;
-
     fn begin(_stream: &mut MetalStream) -> Result<(), ServerError> {
         // Nothing to open on the device: a stream whose capture is recording
         // records its dispatches rather than encoding them.
