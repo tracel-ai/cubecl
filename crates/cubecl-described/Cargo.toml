@@ -18,7 +18,6 @@ workspace = true
 
 [features]
 default = ["std", "cubecl-server/default", "cubecl-common/default"]
-persistence = ["cubecl-server/persistence"]
 std = ["cubecl-server/std", "cubecl-common/std"]
 
 
