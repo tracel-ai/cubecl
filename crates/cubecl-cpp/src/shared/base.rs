@@ -232,13 +232,14 @@ where
         let mut func_passes = OpPass::<FuncOp, Passes>::default();
 
         func_passes.add_pass(LowerOpsPass::default());
-        func_passes.add_pass(LowerInfoPass);
         func_passes.add_pass(SROAPass);
         func_passes.add_pass(ResolvePendingPass);
         func_passes.add_pass(CheckedIoPass::new(CheckedIo::new(
+            entry_func,
             kernel.settings.execution_mode,
             kernel.settings.kernel_name,
         )));
+        func_passes.add_pass(LowerInfoPass);
         func_passes.add_pass(AllocateSharedMemoryBlockPass);
 
         // The targets convert between `f32` and `bf16` natively, but HIP rounds twice from a

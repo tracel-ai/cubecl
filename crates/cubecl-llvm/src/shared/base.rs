@@ -51,7 +51,9 @@ use cubecl_core::{
         rewrite::{CanonicalizePass, InheritLocationPass, LowerOpsPass, SimplifyOpsPass},
     },
     post_processing::{
-        bf16::LowerWideBf16CastPass, bitwise::PromoteBitwisePass,
+        bf16::LowerWideBf16CastPass,
+        bitwise::PromoteBitwisePass,
+        checked_io::{CheckedIo, CheckedIoPass},
         minifloat::LowerMinifloatComparePass,
     },
     prelude::*,
@@ -454,6 +456,7 @@ struct KernelIr {
     entry_func: FuncOp,
     info: Info,
     name: String,
+    execution_mode: ExecutionMode,
 }
 
 impl KernelIr {
@@ -464,6 +467,7 @@ impl KernelIr {
             entry_func: state.entry_func,
             info: kernel.info.clone(),
             name: kernel.settings.kernel_name.clone(),
+            execution_mode: kernel.settings.execution_mode,
         }
     }
 }
@@ -569,6 +573,11 @@ fn lower(
     func_passes.add_pass(BranchToSCFPass::default());
     func_passes.add_pass(SROAPass);
     func_passes.add_pass(ResolvePendingPass);
+    func_passes.add_pass(CheckedIoPass::new(CheckedIo::new(
+        entry_func,
+        kernel.execution_mode,
+        kernel.name.clone(),
+    )));
     func_passes.add_pass(SCCPPass);
     func_passes.add_pass(SimpleCSEPass::with_memory());
     func_passes.add_pass(SimplifyOpsPass::default());
