@@ -139,7 +139,8 @@ impl GraphCapturer<'_> {
     }
 
     /// Records `work`, then records it again while the server refuses a recording for keeping a
-    /// buffer it placed as a temporary, up to the most recordings a capture makes.
+    /// buffer it placed as a temporary or for finding too little room, up to the most recordings
+    /// a capture makes.
     fn record<T>(&self, work: &mut impl FnMut() -> T) -> Result<(Graph, T), ServerError> {
         let (mut graph, mut output) = self.record_once(work)?;
         for _ in 1..MAX_RECORDING_COUNT {
@@ -160,10 +161,10 @@ impl GraphCapturer<'_> {
     }
 
     /// Records `work` again after the server refused the last recording with `refusal`. Only a
-    /// recording refused for keeping a buffer it placed as a temporary is retried, and the
-    /// reason it failed is what the caller hears otherwise. The window adds no page: one planning
-    /// run grows the room apart for the buffers the refused recording kept, and whether it
-    /// settled does not matter, only what the recording keeps decides whether it seals.
+    /// recording refused for keeping a buffer it placed as a temporary, or for finding too
+    /// little room, is retried, and the reason it failed is what the caller hears otherwise. The
+    /// window adds no page: one planning run grows the room the refused recording lacked, and
+    /// whether it settled does not matter.
     fn record_again<T>(
         &self,
         refusal: ServerError,
