@@ -1,6 +1,6 @@
 use crate::{self as cubecl};
 use cubecl::prelude::*;
-use cubecl_ir::{ElemType, FloatKind, UIntKind, features::TypeUsage};
+use cubecl_ir::{ElemType, FloatKind, IntKind, UIntKind, features::TypeUsage};
 use cubecl_runtime::runtime::Runtime;
 
 #[cube(launch)]
@@ -201,6 +201,45 @@ pub fn test_shr_unsigned_from_signed<R: Runtime>(client: Client) {
     }
 }
 
+/// Numbers that become wider integers of the other sign.
+#[cube(launch)]
+pub fn kernel_widen_to_other_sign(
+    unsigned: &[u32],
+    signed: &[i32],
+    from_unsigned: &mut [i64],
+    from_signed: &mut [u64],
+) {
+    if UNIT_POS == 0 {
+        from_unsigned[0] = i64::cast_from(unsigned[0]);
+        from_signed[0] = u64::cast_from(signed[0]);
+    }
+}
+
+/// The number is extended by its own sign, not by that of the integer it becomes.
+pub fn test_widen_to_other_sign<R: Runtime>(client: Client) {
+    let wide = [ElemType::Int(IntKind::I64), ElemType::UInt(UIntKind::U64)];
+    if !wide.iter().all(|ty| client.properties().supports_type(*ty)) {
+        return;
+    }
+    let number = i32::MIN;
+    let input = client.create_from_slice(i32::as_bytes(&[number]));
+    let from_unsigned = client.create_from_slice(i64::as_bytes(&[0]));
+    let from_signed = client.create_from_slice(u64::as_bytes(&[0]));
+    kernel_widen_to_other_sign::launch(
+        &client,
+        CubeCount::new_single(),
+        CubeDim::new_single(),
+        unsafe { BufferArg::from_raw_parts(input.clone(), 1) },
+        unsafe { BufferArg::from_raw_parts(input, 1) },
+        unsafe { BufferArg::from_raw_parts(from_unsigned.clone(), 1) },
+        unsafe { BufferArg::from_raw_parts(from_signed.clone(), 1) },
+    );
+    let from_unsigned = client.read_one(from_unsigned).unwrap();
+    let from_signed = client.read_one(from_signed).unwrap();
+    assert_eq!(i64::from_bytes(&from_unsigned), [i64::from(number as u32)]);
+    assert_eq!(u64::from_bytes(&from_signed), [number as u64]);
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_numeric {
@@ -236,6 +275,12 @@ macro_rules! testgen_numeric {
         fn test_shr_unsigned_from_signed() {
             let client = TestRuntime::client(&Default::default());
             cubecl_core::runtime_tests::numeric::test_shr_unsigned_from_signed::<TestRuntime>(client);
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_widen_to_other_sign() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::numeric::test_widen_to_other_sign::<TestRuntime>(client);
         }
     };
 }
