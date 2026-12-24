@@ -116,7 +116,7 @@ pub use layout::projection::Projection;
 pub use layout::reads::{MicroTile, OperandReads};
 pub use layout::row_arrangement::StageOrder;
 pub use layout::storage::{ElemAlignment, Geometry};
-pub use operand::decline::Decline;
+pub use operand::decline::{Decline, DeclineClass};
 pub use ops::matmul::instruction::{
     BlockScaledOperands, FragmentSource, Instruction, MmaOperands, ShapedInstruction,
 };
