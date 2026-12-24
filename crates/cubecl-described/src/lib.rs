@@ -69,6 +69,7 @@
 mod card;
 mod counter;
 mod driver;
+mod events;
 mod group;
 mod launch;
 mod refusals;
