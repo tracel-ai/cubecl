@@ -1,10 +1,10 @@
-//! `sleep_when_idle` covers the whole process, so this stays in a binary of its own.
+//! `ChannelThreads::sleep_when_idle` covers the whole process, so this stays in a binary of its own.
 
 #![cfg(feature = "std")]
 
 use cubecl_common::{
     device::{DeviceId, DeviceService, ServerUtilitiesHandle},
-    device_handle::{DeviceHandle, sleep_when_idle},
+    device_handle::{ChannelThreads, DeviceHandle},
 };
 use std::{sync::Arc, time::Duration};
 
@@ -22,7 +22,7 @@ impl DeviceService for Counter {
 
 #[test]
 fn test_a_sleeping_channel_runs_what_is_sent_to_it() {
-    sleep_when_idle();
+    ChannelThreads::sleep_when_idle();
     let device = DeviceId::new(0, 0);
     let context = DeviceHandle::<Counter>::new(device);
 

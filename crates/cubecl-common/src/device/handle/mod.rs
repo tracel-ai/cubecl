@@ -10,7 +10,10 @@ use core::any::Any;
 mod channel;
 
 #[cfg(feature = "std")]
-pub use channel::sleep_when_idle;
+mod idle;
+
+#[cfg(feature = "std")]
+pub use idle::ChannelThreads;
 
 #[cfg(feature = "std")]
 mod placement;

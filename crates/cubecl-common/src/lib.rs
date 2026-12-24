@@ -90,7 +90,7 @@ pub mod device_handle {
         SpawnedCall,
     };
     #[cfg(feature = "std")]
-    pub use super::device::handle::{ProcessCpus, sleep_when_idle};
+    pub use super::device::handle::{ChannelThreads, ProcessCpus};
 }
 
 /// Module for benchmark timings

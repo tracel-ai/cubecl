@@ -17,7 +17,6 @@ use std::{
 };
 
 use custom_channel::DeviceClient;
-pub use custom_channel::sleep_when_idle;
 
 // For debugging and benchmarking.
 //
@@ -1132,6 +1131,7 @@ mod custom_channel {
             RunnerId,
             task::{ArenaSlot, GLOBAL_TASK_MAX_SIZE, Task},
         },
+        idle::IdleStep,
         placement::{self, ServerPlacement},
     };
     use core::{
@@ -1173,26 +1173,6 @@ mod custom_channel {
     /// Sleep duration on the client once both budgets are exhausted. Kept short
     /// to avoid stalling the producer's critical path.
     const SLEEP_STEP_CLIENT: Duration = Duration::from_micros(75);
-
-    /// Set by [`sleep_when_idle`]; read only by threads that found nothing to do.
-    static SLEEPS_WHEN_IDLE: AtomicBool = AtomicBool::new(false);
-    /// Spins of a thread that sleeps when idle, on either end of a channel.
-    const SPIN_BUDGET_SLEEPING: u32 = 64;
-    /// The park of a server that sleeps when idle; a full buffer still wakes it at once.
-    const PARK_STEP_SLEEPING: Duration = Duration::from_millis(1);
-
-    /// Makes every channel of this process sleep instead of spinning while it waits.
-    pub fn sleep_when_idle() {
-        SLEEPS_WHEN_IDLE.store(true, Ordering::Relaxed);
-    }
-
-    /// How long a waiting thread spins, then yields, before it sleeps.
-    fn budgets(spin: u32, yields: u32) -> (u32, u32) {
-        match SLEEPS_WHEN_IDLE.load(Ordering::Relaxed) {
-            true => (SPIN_BUDGET_SLEEPING, SPIN_BUDGET_SLEEPING),
-            false => (spin, spin + yields),
-        }
-    }
 
     /// The client-side handle used to enqueue tasks.
     pub struct DeviceClient {
@@ -1266,13 +1246,10 @@ mod custom_channel {
                 }
 
                 // The queue is full; back off until the server flushes/swaps buffers.
-                let (spin_end, yield_end) = budgets(SPIN_BUDGET_CLIENT, YIELD_BUDGET_CLIENT);
-                if idle_count < spin_end {
-                    spin_loop();
-                } else if idle_count < yield_end {
-                    std::thread::yield_now();
-                } else {
-                    std::thread::sleep(SLEEP_STEP_CLIENT);
+                match IdleStep::after(idle_count, SPIN_BUDGET_CLIENT, YIELD_BUDGET_CLIENT) {
+                    IdleStep::Spin => spin_loop(),
+                    IdleStep::Yield => std::thread::yield_now(),
+                    IdleStep::Sleep => std::thread::sleep(SLEEP_STEP_CLIENT),
                 }
                 idle_count = idle_count.saturating_add(1);
             }
@@ -1448,25 +1425,21 @@ mod custom_channel {
                     continue;
                 }
 
-                let (spin_end, yield_end) = budgets(SPIN_BUDGET_SERVER, YIELD_BUDGET_SERVER);
-                if idle_count < spin_end {
-                    spin_loop();
-                } else {
-                    // Past the hot window, so this costs nothing on the fast
-                    // path. A strong count of one means this server owns the
-                    // only reference to the state: every client is gone and no
-                    // new task can arrive.
-                    if (self.state.shutdown.load(Ordering::Acquire)
+                let step = IdleStep::after(idle_count, SPIN_BUDGET_SERVER, YIELD_BUDGET_SERVER);
+                // Past the hot window, so this costs nothing on the fast path. A strong count
+                // of one means this server owns the only reference to the state: every client
+                // is gone and no new task can arrive.
+                if step != IdleStep::Spin
+                    && (self.state.shutdown.load(Ordering::Acquire)
                         || Arc::strong_count(&self.state) == 1)
-                        && self.try_shutdown()
-                    {
-                        return;
-                    }
-                    if idle_count < yield_end {
-                        std::thread::yield_now();
-                    } else {
-                        self.park();
-                    }
+                    && self.try_shutdown()
+                {
+                    return;
+                }
+                match step {
+                    IdleStep::Spin => spin_loop(),
+                    IdleStep::Yield => std::thread::yield_now(),
+                    IdleStep::Sleep => self.park(),
                 }
                 idle_count = idle_count.saturating_add(1);
             }
@@ -1491,10 +1464,7 @@ mod custom_channel {
         fn park(&self) {
             self.state.parked.store(true, Ordering::SeqCst);
             if (self.state.enqueued_count.load(Ordering::SeqCst) as usize) < CHANNEL_MAX_TASK {
-                std::thread::park_timeout(match SLEEPS_WHEN_IDLE.load(Ordering::Relaxed) {
-                    true => PARK_STEP_SLEEPING,
-                    false => PARK_STEP_SERVER,
-                });
+                std::thread::park_timeout(IdleStep::park_timeout(PARK_STEP_SERVER));
             }
             self.state.parked.store(false, Ordering::SeqCst);
         }
