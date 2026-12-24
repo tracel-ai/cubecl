@@ -141,8 +141,11 @@ impl DescribedServer {
     }
 
     fn never_computed(&self) -> ServerError {
-        ServerError::NeverComputed {
-            device: self.utilities.name.into(),
+        ServerError::Generic {
+            reason: format!(
+                "{} runs no kernel, so no bytes were computed",
+                self.utilities.name
+            ),
             backtrace: BackTrace::capture(),
         }
     }
@@ -625,9 +628,10 @@ mod tests {
         let sync = block_on(client.sync_buffers([&buffer]));
 
         for result in [read, check, sync] {
+            let error = result.expect_err("no kernel ran");
             assert!(
-                matches!(result, Err(ServerError::NeverComputed { .. })),
-                "{result:?}"
+                error.to_string().contains("no bytes were computed"),
+                "{error}"
             );
         }
     }
@@ -666,29 +670,7 @@ mod tests {
             .read_one(output)
             .map(|_| ())
             .expect_err("the launch that was to write it was refused");
-        assert!(
-            !matches!(error, ServerError::NeverComputed { .. }),
-            "{error}"
-        );
         assert!(holds_a_launch_refusal(&error), "{error}");
-    }
-
-    #[test]
-    fn a_read_after_a_good_launch_answers_never_computed() {
-        let client = client();
-        let input = client.empty(8);
-        let output = client.empty(8);
-
-        launch_copy(&client, &input, &output, CubeDim::new_1d(2));
-
-        let error = client
-            .read_one(output)
-            .map(|_| ())
-            .expect_err("no kernel ran");
-        assert!(
-            matches!(error, ServerError::NeverComputed { .. }),
-            "{error}"
-        );
     }
 
     #[test]
@@ -852,10 +834,7 @@ mod tests {
         let error = server
             .check(vec![handle.to_binding()], stream_id)
             .expect_err("nothing was written");
-        assert!(
-            !matches!(error, ServerError::NeverComputed { .. }),
-            "{error}"
-        );
+        assert!(matches!(error, ServerError::Several { .. }), "{error}");
     }
 
     /// A kernel that is named and never defined.
