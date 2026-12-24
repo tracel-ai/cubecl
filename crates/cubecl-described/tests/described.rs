@@ -1,9 +1,12 @@
+#[path = "fixtures/cards.rs"]
+mod cards;
+
+use cards::{hip_report, launch_copy, on_stream};
 use cubecl_common::bytes::Bytes;
-use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
 use cubecl_described::{CardReport, DescribedRuntime};
-use cubecl_environment::{future::block_on, stream::StreamId};
-use cubecl_ir::devices::{Codegen, hip::HipDeviceReport};
+use cubecl_environment::future::block_on;
+use cubecl_ir::devices::Codegen;
 use cubecl_server::{
     device::DescribedDevice,
     memory_management::{MemoryScope, StreamMemoryReport},
@@ -16,34 +19,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cube(launch)]
-fn copy(input: &[f32], output: &mut [f32]) {
-    if ABSOLUTE_POS < output.len() {
-        output[ABSOLUTE_POS] = input[ABSOLUTE_POS];
-    }
-}
-
-fn report(memory_bytes: u64) -> HipDeviceReport {
-    HipDeviceReport {
-        arch_name: "gfx1201".into(),
-        name: "AMD Radeon".into(),
-        memory_bytes,
-        plane_lane_count: 32,
-        multiprocessor_count: None,
-        max_shared_memory_bytes: 64 << 10,
-        max_cube_count: (65535, 65535, 65535),
-        max_cube_unit_count: 1024,
-        max_cube_dim: (1024, 1024, 1024),
-        alignment_bytes: 256,
-        integrated: false,
-        host_memory_import: true,
-        physical: None,
-    }
-}
-
 fn card(memory_bytes: u64) -> DescribedDevice {
     let report = CardReport::Hip {
-        report: report(memory_bytes),
+        report: hip_report(memory_bytes),
         codegen: Codegen::Llvm,
     };
     DescribedRuntime::describe(report).expect("the report should describe a card")
@@ -56,29 +34,11 @@ fn in_use_bytes(client: &Client) -> u64 {
         .in_use_bytes
 }
 
-fn launch_copy(client: &Client, input: &Handle, output: &Handle, cube_dim: CubeDim) {
-    copy::launch(
-        client,
-        CubeCount::new_single(),
-        cube_dim,
-        unsafe { BufferArg::from_raw_parts(input.clone(), 2) },
-        unsafe { BufferArg::from_raw_parts(output.clone(), 2) },
-    );
-}
-
 fn reserved_bytes(client: &Client) -> u64 {
     client
         .memory_report(MemoryScope::Device)
         .usage()
         .reserved_bytes
-}
-
-/// A client of the same device whose work goes out on the stream `value`.
-fn on_stream(client: &Client, value: u64) -> Client {
-    let mut pinned = client.clone();
-    // SAFETY: no kernel runs, so no work of one stream can race another's.
-    unsafe { pinned.set_stream(StreamId { value }) };
-    pinned
 }
 
 fn stream_report(client: &Client) -> StreamMemoryReport {
@@ -112,7 +72,7 @@ fn a_described_card_is_never_enumerated() {
 fn a_described_card_has_the_properties_of_its_report() {
     let client = DescribedRuntime::client(&card(16 << 30));
 
-    let expected = report(16 << 30)
+    let expected = hip_report(16 << 30)
         .device_properties(Codegen::Llvm)
         .expect("the report should describe a card");
     assert_eq!(client.properties(), &expected);
@@ -345,7 +305,7 @@ fn a_described_card_is_described_from_its_report() {
 fn a_hip_card_answers_its_available_memory_only_when_told_what_is_free() {
     let silent = DescribedRuntime::client(&card(1 << 30));
     let report = CardReport::Hip {
-        report: report(1 << 30),
+        report: hip_report(1 << 30),
         codegen: Codegen::Llvm,
     };
     let device = DescribedRuntime::describe_with_free_bytes(report, 1 << 30)
@@ -364,7 +324,7 @@ fn a_hip_card_answers_its_available_memory_only_when_told_what_is_free() {
 fn a_card_described_with_free_memory_has_no_more_available() {
     let device = DescribedRuntime::describe_with_free_bytes(
         CardReport::Hip {
-            report: report(1 << 30),
+            report: hip_report(1 << 30),
             codegen: Codegen::Llvm,
         },
         1 << 29,

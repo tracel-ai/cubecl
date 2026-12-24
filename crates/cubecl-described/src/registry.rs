@@ -116,14 +116,13 @@ impl CardRegistrar {
 #[cfg(test)]
 mod tests {
     use cubecl_ir::{
-        devices::{
-            Codegen, cuda::CudaDeviceReport, hip::HipDeviceReport, metal::MetalDeviceReport,
-        },
+        devices::{Codegen, cuda::CudaDeviceReport, metal::MetalDeviceReport},
         nvidia::CudaToolkitVersion,
     };
     use cubecl_server::server::MetadataBindingInfo;
 
     use super::*;
+    use crate::cards::hip_report;
 
     /// What a card of `report` uploads of an info of two static words and one dynamic.
     fn uploaded(report: CardReport) -> Vec<u64> {
@@ -143,24 +142,8 @@ mod tests {
 
     #[test]
     fn a_hip_card_uploads_the_whole_info() {
-        let report = HipDeviceReport {
-            arch_name: "gfx1201".into(),
-            name: "AMD Radeon".into(),
-            memory_bytes: 1 << 30,
-            plane_lane_count: 32,
-            multiprocessor_count: None,
-            max_shared_memory_bytes: 64 << 10,
-            max_cube_count: (65535, 65535, 65535),
-            max_cube_unit_count: 1024,
-            max_cube_dim: (1024, 1024, 1024),
-            alignment_bytes: 256,
-            integrated: false,
-            host_memory_import: true,
-            physical: None,
-        };
-
         let words = uploaded(CardReport::Hip {
-            report,
+            report: hip_report(1 << 30),
             codegen: Codegen::Llvm,
         });
 

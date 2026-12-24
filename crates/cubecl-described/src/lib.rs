@@ -67,6 +67,9 @@
 //! ```
 
 mod card;
+#[cfg(test)]
+#[path = "../tests/fixtures/cards.rs"]
+mod cards;
 mod counter;
 mod driver;
 mod events;

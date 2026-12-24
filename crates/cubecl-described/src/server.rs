@@ -527,12 +527,9 @@ mod tests {
     };
 
     use cubecl_common::bytes::Bytes;
-    use cubecl_core::{self as cubecl, prelude::*};
-    use cubecl_environment::{future::block_on, stream::StreamId};
-    use cubecl_ir::{
-        ElemType, FloatKind,
-        devices::{Codegen, hip::HipDeviceReport},
-    };
+    use cubecl_core::prelude::*;
+    use cubecl_environment::future::block_on;
+    use cubecl_ir::{ElemType, FloatKind, devices::Codegen};
     use cubecl_server::{
         runtime::Runtime,
         server::{
@@ -546,58 +543,19 @@ mod tests {
     };
     use cubecl_std::throughput::{measure_link_throughput, transfer_route};
 
-    use crate::{CardDescription, CardGroup, CardReport, DescribedRuntime};
-
-    #[cube(launch)]
-    fn copy(input: &[f32], output: &mut [f32]) {
-        if ABSOLUTE_POS < output.len() {
-            output[ABSOLUTE_POS] = input[ABSOLUTE_POS];
-        }
-    }
-
-    fn report() -> HipDeviceReport {
-        HipDeviceReport {
-            arch_name: "gfx1201".into(),
-            name: "AMD Radeon".into(),
-            memory_bytes: 1 << 30,
-            plane_lane_count: 32,
-            multiprocessor_count: None,
-            max_shared_memory_bytes: 64 << 10,
-            max_cube_count: (65535, 65535, 65535),
-            max_cube_unit_count: 1024,
-            max_cube_dim: (1024, 1024, 1024),
-            alignment_bytes: 256,
-            integrated: false,
-            host_memory_import: true,
-            physical: None,
-        }
-    }
+    use crate::{
+        CardDescription, CardGroup, CardReport, DescribedRuntime,
+        cards::{hip_report, launch_copy, on_stream},
+    };
 
     /// A client of a new card of 1 GiB.
     fn client() -> Client {
         let device = DescribedRuntime::describe(CardReport::Hip {
-            report: report(),
+            report: hip_report(1 << 30),
             codegen: Codegen::Llvm,
         })
         .expect("the report should describe a card");
         DescribedRuntime::client(&device)
-    }
-
-    fn on_stream(client: &Client, value: u64) -> Client {
-        let mut pinned = client.clone();
-        // SAFETY: no kernel runs, so no work of one stream can race another's.
-        unsafe { pinned.set_stream(StreamId { value }) };
-        pinned
-    }
-
-    fn launch_copy(client: &Client, input: &Handle, output: &Handle, cube_dim: CubeDim) {
-        copy::launch(
-            client,
-            CubeCount::new_single(),
-            cube_dim,
-            unsafe { BufferArg::from_raw_parts(input.clone(), 2) },
-            unsafe { BufferArg::from_raw_parts(output.clone(), 2) },
-        );
     }
 
     /// 600 MiB, in pieces no larger than a page of the card.
@@ -811,7 +769,7 @@ mod tests {
     fn group_of_two() -> [Client; 2] {
         let card = CardDescription {
             report: CardReport::Hip {
-                report: report(),
+                report: hip_report(1 << 30),
                 codegen: Codegen::Llvm,
             },
             free_bytes: None,
