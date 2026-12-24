@@ -41,3 +41,16 @@ impl CardRuntime {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_runtime_uploads_its_own_part_of_an_info() {
+        let uploaded = [CardRuntime::Hip, CardRuntime::Cuda, CardRuntime::Metal]
+            .map(|runtime| runtime.to_uploaded_words(MetadataBindingInfo::new(vec![1, 2, 3], 2)));
+
+        assert_eq!(uploaded, [vec![1, 2, 3], vec![3], vec![]]);
+    }
+}

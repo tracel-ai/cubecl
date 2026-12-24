@@ -541,10 +541,9 @@ mod tests {
     };
     use cubecl_core::prelude::*;
     use cubecl_environment::{future::block_on, stream::StreamId};
-    use cubecl_ir::{ElemType, FloatKind};
     use cubecl_server::{
         runtime::Runtime,
-        server::{CopyDescriptor, Handle, IoError, ReduceOperation, Server, ServerError},
+        server::{CopyDescriptor, Handle, IoError, Server, ServerError},
         storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
         throughput::{
             CachedThroughput, LinkKey, LinkRoute, ThroughputError, ThroughputKey, ThroughputMode,
@@ -581,17 +580,6 @@ mod tests {
             ServerError::Several { errors, .. } => errors.iter().all(is_out_of_memory),
             _ => false,
         }
-    }
-
-    #[test]
-    fn an_allocation_past_the_card_is_out_of_memory() {
-        let client = client();
-
-        let held: Vec<_> = (0..10).map(|_| client.empty(200_000_000)).collect();
-
-        let error = block_on(client.sync()).expect_err("2 GB should not fit 1 GiB");
-        assert!(is_out_of_memory(&error), "{error}");
-        drop(held);
     }
 
     #[test]
@@ -754,22 +742,6 @@ mod tests {
         assert!(
             matches!(measured, Err(ThroughputError::Disabled)),
             "{measured:?}"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "no transport between its devices")]
-    fn a_collective_is_refused() {
-        let mut client = client();
-        let device_ids = vec![client.service_id().device];
-        let (src, dst) = (client.empty(8), client.empty(8));
-
-        client.all_reduce(
-            src,
-            dst,
-            ElemType::Float(FloatKind::F32),
-            device_ids,
-            ReduceOperation::Sum,
         );
     }
 

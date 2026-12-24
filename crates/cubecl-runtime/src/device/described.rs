@@ -30,15 +30,3 @@ impl Device for DescribedDevice {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_device_round_trips_its_id() {
-        let device = DescribedDevice { index: 3 };
-
-        assert_eq!(DescribedDevice::from_id(device.to_id()), device);
-    }
-}

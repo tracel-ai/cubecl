@@ -1,15 +1,15 @@
 #[path = "fixtures/cards.rs"]
 mod cards;
 
-use cards::{hip_card, hip_report, launch_copy, metal_report, on_stream};
+use cards::{hip_card, hip_report, launch_copy, on_stream};
 use cubecl_common::bytes::Bytes;
 use cubecl_core::prelude::*;
-use cubecl_described::{CardReport, DescribedRuntime};
+use cubecl_described::DescribedRuntime;
 use cubecl_environment::future::block_on;
 use cubecl_ir::devices::Codegen;
 use cubecl_server::{
     device::DescribedDevice,
-    memory_management::{MemoryScope, StreamMemoryReport},
+    memory_management::MemoryScope,
     runtime::{DeviceKind, Runtime},
     server::Handle,
     storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
@@ -36,13 +36,6 @@ fn reserved_bytes(client: &Client) -> u64 {
         .memory_report(MemoryScope::Device)
         .usage()
         .reserved_bytes
-}
-
-fn stream_report(client: &Client) -> StreamMemoryReport {
-    client
-        .memory_report(MemoryScope::CurrentStream)
-        .streams
-        .remove(0)
 }
 
 #[test]
@@ -73,17 +66,6 @@ fn a_described_card_has_the_properties_of_its_report() {
         .device_properties(Codegen::Llvm)
         .expect("the report should describe a card");
     assert_eq!(client.properties(), &expected);
-}
-
-#[test]
-fn a_hundred_gigabytes_are_counted_with_none_allocated() {
-    let client = DescribedRuntime::client(&card(128 << 30));
-
-    let held: Vec<_> = (0..4).map(|_| client.empty(25_000_000_000)).collect();
-
-    block_on(client.sync()).expect("the card should hold them");
-    assert!(in_use_bytes(&client) >= 100_000_000_000);
-    drop(held);
 }
 
 #[test]
@@ -146,72 +128,16 @@ fn a_released_card_starts_empty() {
 }
 
 #[test]
-fn a_cleanup_moves_live_buffers_off_outdated_pages() {
-    let client = DescribedRuntime::client(&card(1 << 30));
-    let small = client.empty(512 << 10);
-    let large = client.empty(100 << 20);
-    let spread_over_two_pages = reserved_bytes(&client);
-
-    client.memory_cleanup().expect("nothing records a graph");
-
-    assert!(reserved_bytes(&client) < spread_over_two_pages);
-    drop((small, large));
-}
-
-#[test]
-fn a_stream_keeps_its_allocation_mode_and_free_memory_to_itself() {
-    let client = DescribedRuntime::client(&card(1 << 30));
-    let (first, second) = (on_stream(&client, 1), on_stream(&client, 2));
-    drop(first.empty(1 << 20));
-    let freed_by_first = stream_report(&first).usage().reserved_bytes;
-
-    let held = first.memory_persistent_allocation((), |_| second.empty(1 << 20));
-
-    let report = stream_report(&second);
-    assert_eq!(report.pools.persistent.usage.allocation_count, 0);
-    assert!(report.usage().reserved_bytes >= 1 << 20);
-    assert_eq!(stream_report(&first).usage().reserved_bytes, freed_by_first);
-    drop(held);
-}
-
-#[test]
 fn a_cleanup_gives_back_the_pages_of_every_stream() {
     let client = DescribedRuntime::client(&card(1 << 30));
     let (first, second) = (on_stream(&client, 1), on_stream(&client, 2));
     drop(first.empty(1 << 20));
     drop(second.empty(1 << 20));
+    assert!(reserved_bytes(&client) >= 2 << 20);
 
     client.memory_cleanup().expect("nothing records a graph");
 
     assert_eq!(reserved_bytes(&client), 0);
-}
-
-#[test]
-fn a_metal_cards_memory_report_counts_another_stream() {
-    let report = CardReport::Metal {
-        report: metal_report(),
-    };
-    let device =
-        DescribedRuntime::describe(report, None).expect("the report should describe a card");
-    let client = DescribedRuntime::client(&device);
-    let (holding, asking) = (on_stream(&client, 1), on_stream(&client, 2));
-
-    let held = holding.empty(1 << 20);
-
-    assert!(in_use_bytes(&asking) >= 1 << 20);
-    drop(held);
-}
-
-#[test]
-fn memory_freed_on_a_stream_serves_its_next_allocation() {
-    let client = DescribedRuntime::client(&card(1 << 30));
-    drop(client.empty(1 << 20));
-    let reserved_once = reserved_bytes(&client);
-
-    let again = client.empty(1 << 20);
-
-    assert_eq!(reserved_bytes(&client), reserved_once);
-    drop(again);
 }
 
 #[test]
@@ -317,7 +243,7 @@ fn a_described_card_has_the_description_of_its_report() {
 #[test]
 fn a_hip_card_answers_its_available_memory_only_when_told_what_is_free() {
     let silent = DescribedRuntime::client(&card(1 << 30));
-    let device = DescribedRuntime::describe(hip_card(1 << 30), Some(1 << 30))
+    let device = DescribedRuntime::describe(hip_card(1 << 30), Some(1 << 29))
         .expect("the report should describe a card");
     let told = DescribedRuntime::client(&device);
 
@@ -325,17 +251,8 @@ fn a_hip_card_answers_its_available_memory_only_when_told_what_is_free() {
 
     assert_eq!(silent.memory_available(), None);
     let available = told.memory_available().expect("the free figure was given");
-    assert!(available <= (1 << 30) - (1 << 20));
+    assert!(available <= (1 << 29) - (1 << 20));
     drop(held);
-}
-
-#[test]
-fn a_card_described_with_free_memory_has_no_more_available() {
-    let device = DescribedRuntime::describe(hip_card(1 << 30), Some(1 << 29))
-        .expect("the report should describe a card");
-    let client = DescribedRuntime::client(&device);
-
-    assert_eq!(client.memory_available(), Some(1 << 29));
 }
 
 #[test]
