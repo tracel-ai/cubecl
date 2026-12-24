@@ -67,7 +67,11 @@ impl CardRegistrar {
 impl CardRegistrar {
     /// The card of `description`, named by its runtime's kind alone and not yet linked.
     fn describe(description: CardDescription) -> Result<Card, DescribeError> {
-        let CardDescription { report, free_bytes } = description;
+        let CardDescription {
+            report,
+            free_bytes,
+            throughputs,
+        } = description;
         let properties = report.to_device_properties()?;
         let target_properties = report.to_target_properties();
         let mut description = Self::device_description(&report);
@@ -90,6 +94,7 @@ impl CardRegistrar {
             description,
             capacity_bytes,
             reported_capacity_bytes,
+            throughputs: throughputs.into_iter().collect(),
             transport: None,
         };
 
@@ -127,10 +132,7 @@ mod tests {
     /// What a card of `report` uploads of an info of two static words and one dynamic.
     fn uploaded(report: CardReport) -> Vec<u64> {
         let group = CardGroup {
-            cards: vec![CardDescription {
-                report,
-                free_bytes: None,
-            }],
+            cards: vec![report.into()],
             transport: None,
         };
         let devices = CardRegistrar::register(group).expect("the report should describe a card");

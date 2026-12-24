@@ -1222,8 +1222,8 @@ impl Client {
     ///
     /// Whatever `probe` reports, [`Disabled`](ThroughputError::Disabled) where live probes are
     /// disabled by configuration or suppressed on the calling thread (as during candidate planning
-    /// with `autotune.disable_races`) and nothing is cached for `key`, always on a device that
-    /// runs no kernel, or
+    /// with `autotune.disable_races`) and nothing is cached for `key`, on a device that runs no
+    /// kernel and whose description states nothing for `key`, or
     /// [`Launch`](ThroughputError::Launch) where the device could not be taken, or, on a device
     /// handle that runs work on a thread of its own, where `probe` panicked.
     pub fn measure_throughput(

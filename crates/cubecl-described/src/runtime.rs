@@ -3,6 +3,7 @@ use cubecl_ir::{TargetProperties, devices::card::CardReport};
 use cubecl_server::{
     device::DescribedDevice,
     runtime::{DeviceDescription, Runtime},
+    throughput::{ThroughputKey, ThroughputValue},
 };
 use cubecl_zspace::{Shape, Strides, striding::has_pitched_row_major_strides};
 
@@ -46,6 +47,26 @@ impl DescribedRuntime {
         Self::describe_alone(CardDescription {
             free_bytes: Some(free_bytes),
             ..report.into()
+        })
+    }
+
+    /// [`describe`](Self::describe) for a card whose `throughputs` were measured on a real card
+    /// of its kind: its client answers them as measured ones, and none for any other key, so
+    /// its tuner orders candidates as that card's does. `free_bytes`, when given, is as for
+    /// [`describe_with_free_bytes`](Self::describe_with_free_bytes).
+    ///
+    /// # Errors
+    ///
+    /// [`DescribeError`]
+    pub fn describe_with_throughputs(
+        report: CardReport,
+        free_bytes: Option<u64>,
+        throughputs: impl IntoIterator<Item = (ThroughputKey, ThroughputValue)>,
+    ) -> Result<DescribedDevice, DescribeError> {
+        Self::describe_alone(CardDescription {
+            report,
+            free_bytes,
+            throughputs: throughputs.into_iter().collect(),
         })
     }
 

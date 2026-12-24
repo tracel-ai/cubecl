@@ -19,7 +19,8 @@ impl<'a> ThroughputMeasurer<'a> {
     ) -> Result<ThroughputValue, ThroughputError> {
         // Before the cache opens: what it holds was measured on a device.
         if !self.client.runs_kernels() {
-            return Err(ThroughputError::Disabled);
+            let stated = self.client.utilities().stated_throughputs.get(&key);
+            return stated.copied().ok_or(ThroughputError::Disabled);
         }
 
         let cache = ThroughputCache::get_for_device(self.client.name(), self.client.properties());

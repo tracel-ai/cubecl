@@ -15,6 +15,7 @@ use crate::{
     poison::DevicePoison,
     server::{BufferBinding, KernelResource, PeerBinding},
     storage::{ManagedResource, StorageAllocator},
+    throughput::{ThroughputKey, ThroughputValue},
     tma::{OobFill, TensorMapFormat, TensorMapInterleave, TensorMapPrefetch, TensorMapSwizzle},
 };
 use alloc::{boxed::Box, collections::BTreeSet, string::String, sync::Arc, vec::Vec};
@@ -180,6 +181,10 @@ pub struct ServerUtilities {
     /// Whether launches run on a device. Where they do not, nothing is measured or probed, and
     /// no stored tune is read.
     pub runs_kernels: bool,
+    /// The throughputs of a device that runs no kernel, as its description states them, apart
+    /// from the cache, which a real device of the same hardware shares. Read only where
+    /// [`runs_kernels`](Self::runs_kernels) is false.
+    pub stated_throughputs: HashMap<ThroughputKey, ThroughputValue>,
 }
 
 /// How many [`CommunicationSkipGuard`](crate::benchmark::CommunicationSkipGuard)s hold a device, so that
@@ -334,6 +339,7 @@ impl ServerUtilities {
             peer_access: RwLock::new(HashMap::default()),
             captures: captures.status(),
             runs_kernels: true,
+            stated_throughputs: HashMap::default(),
         };
 
         (utilities, captures)

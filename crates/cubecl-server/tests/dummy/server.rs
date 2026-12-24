@@ -32,6 +32,7 @@ use cubecl_server::{
         ServerUtilities, TransportProvider,
     },
     storage::{BytesResource, BytesStorage, ManagedResource, StorageAllocator},
+    throughput::{ThroughputKey, ThroughputMode, ThroughputValue},
     timestamp_profiler::TimestampProfiler,
 };
 use cubecl_zspace::{Shape, Strides};
@@ -41,6 +42,11 @@ use std::sync::{Arc, Mutex};
 pub const DEVICE_WITHOUT_KERNELS: DeviceId = DeviceId {
     type_id: 0,
     index_id: 69,
+};
+
+/// The one key every dummy device states a throughput for.
+pub const STATED_KEY: ThroughputKey = ThroughputKey {
+    mode: ThroughputMode::CacheRead { bytes: 12_345 },
 };
 
 /// Makes `start_profile` fail while set, the way a real server refuses one
@@ -623,6 +629,10 @@ impl<M: Marker> DummyServer<M> {
         );
         utilities.device_transport = M::device_transport();
         utilities.runs_kernels = service.device != DEVICE_WITHOUT_KERNELS;
+        // Stated on every dummy device, so a test sees which of them reads it.
+        utilities
+            .stated_throughputs
+            .insert(STATED_KEY, ThroughputValue::ZERO);
         let utilities = Arc::new(utilities);
 
         Self {

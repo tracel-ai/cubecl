@@ -6,18 +6,22 @@ use cubecl_common::bytes::Bytes;
 use cubecl_core::prelude::*;
 use cubecl_described::{CardReport, DescribedRuntime};
 use cubecl_environment::future::block_on;
-use cubecl_ir::devices::{Codegen, metal::MetalDeviceReport};
+use cubecl_ir::{
+    ElemType, FloatKind,
+    devices::{Codegen, metal::MetalDeviceReport},
+};
 use cubecl_server::{
     device::DescribedDevice,
     memory_management::{MemoryScope, StreamMemoryReport},
     runtime::{DeviceKind, Runtime},
     server::Handle,
     storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
+    throughput::{ThroughputError, ThroughputKey, ThroughputValue},
     tune::{LocalTuner, Tunable, TunableSet, TuneGroup},
 };
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 fn card(memory_bytes: u64) -> DescribedDevice {
     let report = CardReport::Hip {
@@ -423,4 +427,94 @@ fn the_memory_peak_holds_what_no_report_saw() {
     assert!(after < before + TEMPORARY_BYTES, "{before} then {after}");
     let next = client.take_memory_peak_bytes().expect("a described card");
     assert!(next < peak, "{next} after {peak}");
+}
+
+fn compute_key(dtype: FloatKind) -> ThroughputKey {
+    let elem = ElemType::Float(dtype);
+    ThroughputKey::compute(None, elem, elem)
+}
+
+/// A card told that it does `ops_count` of each type's arithmetic in a pass.
+fn card_with_speeds(speeds: &[(FloatKind, usize)]) -> Client {
+    let report = CardReport::Hip {
+        report: hip_report(1 << 30),
+        codegen: Codegen::Llvm,
+    };
+    let throughputs = speeds.iter().map(|&(dtype, ops_count)| {
+        let value = ThroughputValue {
+            ops_count,
+            ..ThroughputValue::ZERO
+        };
+        (compute_key(dtype), value)
+    });
+    let device = DescribedRuntime::describe_with_throughputs(report, None, throughputs)
+        .expect("the report should describe a card");
+    DescribedRuntime::client(&device)
+}
+
+fn speed_of(client: &Client, dtype: FloatKind) -> Result<usize, ThroughputError> {
+    client
+        .measure_throughput(compute_key(dtype), || unreachable!("no kernel runs"))
+        .map(|value| value.ops_count)
+}
+
+/// The type whose candidate a tune of `client` runs, of one in `f32` registered before one in
+/// `f16`, each ranked by the speed `client` answers for its type.
+fn tuned_type(client: &Client, id: u8) -> FloatKind {
+    let tuner = LocalTuner::<String, u8>::new("described-speed-order");
+    let ran = Arc::new(Mutex::new(None));
+    let (measuring, running) = (client.clone(), ran.clone());
+    let set = tuner.init(&id, move || {
+        let group = TuneGroup::<String>::new("by-speed", |_| 1);
+        [FloatKind::F32, FloatKind::F16].into_iter().fold(
+            TunableSet::new(|_: &()| "key".to_string(), |_: &String, _: &()| {}),
+            |set, dtype| {
+                let (measuring, running) = (measuring.clone(), running.clone());
+                let candidate = Tunable::new(&format!("{dtype:?}"), move |_: ()| {
+                    *running.lock().expect("no candidate panics") = Some(dtype);
+                    Ok::<(), String>(())
+                });
+                set.with(candidate.group(&group, move |_| {
+                    let speed = speed_of(&measuring, dtype).unwrap_or(0);
+                    i8::try_from(speed).expect("the speeds of the test are small")
+                }))
+            },
+        )
+    });
+    tuner.execute(&id, client, set, ());
+
+    ran.lock()
+        .expect("no candidate panics")
+        .expect("a candidate should run")
+}
+
+#[test]
+fn a_card_answers_the_throughputs_it_was_described_with() {
+    let client = card_with_speeds(&[(FloatKind::F32, 1000)]);
+
+    assert_eq!(speed_of(&client, FloatKind::F32), Ok(1000));
+}
+
+#[test]
+fn a_throughput_the_card_was_not_described_with_is_disabled() {
+    let client = card_with_speeds(&[(FloatKind::F32, 1000)]);
+
+    assert_eq!(
+        speed_of(&client, FloatKind::F16),
+        Err(ThroughputError::Disabled)
+    );
+}
+
+#[test]
+fn a_tune_follows_the_throughputs_the_card_was_described_with() {
+    let client = card_with_speeds(&[(FloatKind::F32, 10), (FloatKind::F16, 20)]);
+
+    assert_eq!(tuned_type(&client, 0), FloatKind::F16);
+}
+
+#[test]
+fn a_tune_without_throughputs_keeps_the_registration_order() {
+    let client = card_with_speeds(&[]);
+
+    assert_eq!(tuned_type(&client, 1), FloatKind::F32);
 }

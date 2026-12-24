@@ -81,6 +81,7 @@ impl DescribedServer {
             utilities.layout_policy = Box::new(ContiguousMemoryLayoutPolicy::new(alignment));
         }
         utilities.runs_kernels = false;
+        utilities.stated_throughputs = card.throughputs;
         utilities.device_transport = DeviceTransport::configured(|| card.transport);
 
         // The whole card, or Metal's recommended working set: no driver reserves any of it.
@@ -763,13 +764,10 @@ mod tests {
     }
 
     fn group_of_two() -> [Client; 2] {
-        let card = CardDescription {
-            report: CardReport::Hip {
-                report: hip_report(1 << 30),
-                codegen: Codegen::Llvm,
-            },
-            free_bytes: None,
-        };
+        let card = CardDescription::from(CardReport::Hip {
+            report: hip_report(1 << 30),
+            codegen: Codegen::Llvm,
+        });
         let group = CardGroup {
             cards: vec![card.clone(), card],
             transport: Some(DeviceTransport {

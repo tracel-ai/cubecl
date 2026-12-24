@@ -4424,6 +4424,26 @@ fn a_prune_keeping_the_used_tunes_removes_the_rest_of_their_table() {
     );
 }
 
+/// A stated throughput stands in for a measurement only where none can be made.
+#[test_log::test]
+#[serial_test::serial]
+fn stated_throughputs_are_read_only_where_no_kernel_runs() {
+    use cubecl_server::throughput::ThroughputValue;
+
+    let measured = ThroughputValue {
+        ops_count: 7,
+        ..ThroughputValue::ZERO
+    };
+    let measuring = test_client(&DummyDevice);
+    let described = Client::load::<DummyServer>(DEVICE_WITHOUT_KERNELS);
+
+    let probed = measuring.measure_throughput(STATED_KEY, || Ok(measured));
+    let stated = described.measure_throughput(STATED_KEY, || Ok(measured));
+
+    assert_eq!(probed, Ok(measured));
+    assert_eq!(stated, Ok(ThroughputValue::ZERO));
+}
+
 /// A tune stored by a device of the same hardware was measured on a card, so a device that runs
 /// no kernel neither reads it nor writes its own.
 #[test_log::test]
