@@ -1,9 +1,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
-use cubecl_common::device::{DeviceId, ServiceId};
+use cubecl_common::device::ServiceId;
 use cubecl_environment::stream::StreamId;
 
-use crate::kernel::BufferIOAttr;
 use crate::server::{Collective, CubeCount, KernelArguments, KernelResource, TransportProvider};
 
 /// Names one [`Execution`] among those issued while the process was observed.
@@ -89,29 +88,15 @@ pub struct LaunchShape {
 pub struct LaunchBinding {
     /// The bytes bound.
     pub size_bytes: u64,
-    /// What the caller declared the kernel does with them.
-    pub io: BufferIOAttr,
-    /// The device owning the buffer, when it is not the launching one.
-    pub peer: Option<DeviceId>,
 }
 
 impl LaunchShape {
-    /// The shape of a launch over `count` with `arguments`, whose `Peer` arguments of the
-    /// launching device are already bound as buffers.
     pub(crate) fn new(count: &CubeCount, arguments: &KernelArguments) -> Self {
         let cube_count = match count {
             CubeCount::Static(x, y, z) => Some([*x, *y, *z]),
             CubeCount::Dynamic(_) => None,
         };
-        let bindings = arguments
-            .resources
-            .iter()
-            .enumerate()
-            .map(|(position, resource)| {
-                let declared = arguments.declared_io.get(position);
-                LaunchBinding::new(resource, declared.copied())
-            })
-            .collect();
+        let bindings = arguments.resources.iter().map(LaunchBinding::new).collect();
 
         Self {
             cube_count,
@@ -121,17 +106,15 @@ impl LaunchShape {
 }
 
 impl LaunchBinding {
-    fn new(resource: &KernelResource, declared: Option<BufferIOAttr>) -> Self {
-        let (binding, peer) = match resource {
-            KernelResource::Buffer(binding) => (binding, None),
-            KernelResource::TensorMap(map) => (&map.binding, None),
-            KernelResource::Peer(peer) => (peer.binding(), Some(peer.binding().service.device)),
+    fn new(resource: &KernelResource) -> Self {
+        let binding = match resource {
+            KernelResource::Buffer(binding) => binding,
+            KernelResource::TensorMap(map) => &map.binding,
+            KernelResource::Peer(peer) => peer.binding(),
         };
 
         Self {
             size_bytes: binding.size_in_used(),
-            io: declared.unwrap_or(BufferIOAttr::ReadWrite),
-            peer,
         }
     }
 }
@@ -222,7 +205,8 @@ pub enum WaitTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::{Handle, PeerAccess, PeerBinding, PeerMemory};
+    use crate::server::Handle;
+    use cubecl_common::device::DeviceId;
 
     #[test]
     fn an_id_is_greater_than_every_one_minted_before_it() {
@@ -242,35 +226,5 @@ mod tests {
         let shape = LaunchShape::new(&count, &KernelArguments::default());
 
         assert_eq!(shape.cube_count, None);
-    }
-
-    #[test]
-    fn an_undeclared_buffer_is_read_and_written() {
-        let arguments = KernelArguments::new().with_buffer(handle(0, 64).to_binding());
-
-        let shape = LaunchShape::new(&CubeCount::Static(1, 2, 3), &arguments);
-
-        assert_eq!(
-            shape.bindings,
-            [LaunchBinding {
-                size_bytes: 64,
-                io: BufferIOAttr::ReadWrite,
-                peer: None,
-            }]
-        );
-    }
-
-    #[test]
-    fn a_peer_buffer_is_listed_with_its_owner() {
-        let mut shared = handle(1, 64);
-        shared.peer = Some(PeerMemory::new(shared.to_binding().memory, 0x1000));
-        let binding = PeerBinding::new(shared.to_binding(), PeerAccess::Memory)
-            .expect("the buffer should be shared");
-        let mut arguments = KernelArguments::default();
-        arguments.resources.push(KernelResource::Peer(binding));
-
-        let shape = LaunchShape::new(&CubeCount::Static(1, 1, 1), &arguments);
-
-        assert_eq!(shape.bindings[0].peer, Some(DeviceId::new(0, 1)));
     }
 }

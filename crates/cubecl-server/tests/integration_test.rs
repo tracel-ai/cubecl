@@ -13,7 +13,6 @@ use cubecl_environment::stream::StreamId;
 use cubecl_ir::{ElemType, FloatKind, UIntKind};
 use cubecl_server::benchmark::CommunicationSkipGuard;
 use cubecl_server::client::{Client, ClientGroup, ClientGroupError, Exchange, MemberBuffers};
-use cubecl_server::kernel::BufferIOAttr;
 use cubecl_server::logging::{
     CollectivePath, Communication, Execution, ExecutionId, ExecutionKind, ExecutionObservation,
     ExecutionObserver, ExecutionPlace, ExecutionScope, LaunchBinding, LaunchShape, Measurement,
@@ -664,11 +663,7 @@ fn a_launch_reaches_the_observer_with_its_shape() {
     );
     drop(watching);
 
-    let binding = LaunchBinding {
-        size_bytes: 3,
-        io: BufferIOAttr::ReadWrite,
-        peer: None,
-    };
+    let binding = LaunchBinding { size_bytes: 3 };
     assert_eq!(
         *observer.0.lock().unwrap(),
         [LaunchShape {

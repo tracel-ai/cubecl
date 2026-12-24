@@ -6,13 +6,9 @@
 //! A graph is captured as on the card, its working set and outputs counted and held until it
 //! is dropped. A replay runs nothing.
 //!
-//! Cards [described as a group](DescribedRuntime::describe_group) run collectives and transfers
-//! over the transport the group states. They are checked and leave their destinations written,
-//! move nothing, and wait for no work.
-//!
-//! It refuses reads, checks, buffer syncs, resources, profiles, and what the card's limits
-//! forbid. A read of a buffer a refusal left unwritten answers that refusal, as on
-//! a card.
+//! It refuses reads, checks, buffer syncs, resources, profiles, collectives, and what the
+//! card's limits forbid. A read of a buffer a refusal left unwritten answers that refusal, as
+//! on a card.
 //!
 //! It differs from the card:
 //!
@@ -23,9 +19,7 @@
 //! - A grid read from a buffer is never read, so never checked.
 //! - A launch binding imported host memory is refused unless the buffer is declared read only,
 //!   even when the kernel only reads it.
-//! - A collective takes elements the card's library may not: only a reduction's are checked,
-//!   against those the transport states.
-//! - Memory is not shared with peers.
+//! - No transport links it to another device, and it holds no bytes to send through the host.
 //! - Refusals surface at the stream's next sync, or as the capture that records them ends.
 //! - Memory figures are estimates: a driver reserves nothing here, and a real peak can be
 //!   higher. The memory available counts what other processes hold only as far as the free
@@ -70,8 +64,6 @@ mod card;
 mod cards;
 mod counter;
 mod driver;
-mod events;
-mod group;
 mod launch;
 mod refusals;
 mod registry;
@@ -81,6 +73,5 @@ mod storage;
 mod stream;
 
 pub use cubecl_ir::devices::card::CardReport;
-pub use group::{CardDescription, CardGroup};
 pub use registry::DescribeError;
 pub use runtime::DescribedRuntime;

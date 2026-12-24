@@ -1,5 +1,3 @@
-mod communication;
-
 use std::sync::Arc;
 
 use cubecl_common::{
@@ -11,10 +9,9 @@ use cubecl_common::{
 use cubecl_environment::{backtrace::BackTrace, stream::StreamId};
 use cubecl_server::{
     allocator::{ContiguousMemoryLayoutPolicy, PitchedMemoryLayoutPolicy},
-    command::{Captures, Collectives, Command, CommandIssuer, Refused, Window},
+    command::{Captures, Command, CommandIssuer, Refused, Window},
     config::{CubeClRuntimeConfig, RuntimeConfig},
     device::DescribedDevice,
-    device_events::EventProfiler,
     execution::LaunchMode,
     id::GraphId,
     kernel::CubeKernel,
@@ -23,8 +20,8 @@ use cubecl_server::{
         AllocationFailure, ManagedMemoryHandle, MemoryAllocationMode, StreamMemoryReport,
     },
     server::{
-        BufferBinding, CopyDescriptor, CubeCount, DeviceTransport, Handle, KernelArguments,
-        ProfileError, ProfilingToken, Server, ServerError, ServerStorage, ServerUtilities,
+        BufferBinding, CopyDescriptor, CubeCount, Handle, KernelArguments, ProfileError,
+        ProfilingToken, Server, ServerCommunication, ServerError, ServerStorage, ServerUtilities,
     },
     storage::{HostImport, ManagedResource},
     stream::{ExecuteScope, MultiStream, ScopedOutcome, ScopedWriter, StreamCapture},
@@ -34,7 +31,6 @@ use crate::{
     card::{Card, InfoUpload},
     counter::CardCounter,
     driver::DescribedDriver,
-    events::NoEvents,
     launch::LaunchChecker,
     registry::CardRegistrar,
     storage::CountingStorage,
@@ -51,9 +47,6 @@ pub struct DescribedServer {
     graphs: Captures<DescribedDriver>,
     reported_capacity_bytes: Option<u64>,
     card_counter: Arc<CardCounter>,
-    collectives: Collectives<DescribedDriver, NoEvents>,
-    /// Times nothing, since no communication is ever asked to be timed.
-    profiler: EventProfiler<NoEvents>,
 }
 
 impl core::fmt::Debug for DescribedServer {
@@ -81,7 +74,6 @@ impl DescribedServer {
             utilities.layout_policy = Box::new(ContiguousMemoryLayoutPolicy::new(alignment));
         }
         utilities.runs_kernels = false;
-        utilities.device_transport = DeviceTransport::configured(|| card.transport);
 
         // The whole card, or Metal's recommended working set: no driver reserves any of it.
         let card_counter = Arc::new(CardCounter::new(card.capacity_bytes.unwrap_or(u64::MAX)));
@@ -108,8 +100,6 @@ impl DescribedServer {
             graphs: Captures::default(),
             reported_capacity_bytes: card.reported_capacity_bytes,
             card_counter,
-            collectives: Collectives::new(service.device),
-            profiler: EventProfiler::default(),
         }
     }
 
@@ -515,6 +505,19 @@ impl ServerStorage for DescribedServer {
     }
 }
 
+/// Cards have no transport between them, so every collective is refused.
+impl ServerCommunication for DescribedServer {
+    fn peer_wrote(&mut self, written: Vec<BufferBinding>, error: Option<ServerError>) {
+        let Some(stream_id) = written.first().map(|binding| binding.stream) else {
+            return;
+        };
+        match error {
+            Some(error) => self.fail_writing(stream_id, written, error),
+            None => self.streams.written(written.iter()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{
@@ -528,9 +531,7 @@ mod tests {
     use cubecl_ir::{ElemType, FloatKind, devices::Codegen};
     use cubecl_server::{
         runtime::Runtime,
-        server::{
-            DeviceTransport, Handle, IoError, ReduceOperation, ServerError, TransportProvider,
-        },
+        server::{Handle, IoError, ReduceOperation, ServerError},
         storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
         throughput::{
             CachedThroughput, LinkKey, LinkRoute, ThroughputError, ThroughputKey, ThroughputMode,
@@ -540,7 +541,7 @@ mod tests {
     use cubecl_std::throughput::{measure_link_throughput, transfer_route};
 
     use crate::{
-        CardDescription, CardGroup, CardReport, DescribedRuntime,
+        CardReport, DescribedRuntime,
         cards::{hip_report, launch_copy, on_stream},
     };
 
@@ -762,90 +763,18 @@ mod tests {
         );
     }
 
-    fn group_of_two() -> [Client; 2] {
-        let card = CardDescription {
-            report: CardReport::Hip {
-                report: hip_report(1 << 30),
-                codegen: Codegen::Llvm,
-            },
-            free_bytes: None,
-        };
-        let group = CardGroup {
-            cards: vec![card.clone(), card],
-            transport: Some(DeviceTransport {
-                provider: TransportProvider::Rccl,
-                reduces: [ElemType::Float(FloatKind::F32)].into(),
-            }),
-        };
-        let devices =
-            DescribedRuntime::describe_group(group).expect("the reports should describe cards");
-        [0, 1].map(|rank| DescribedRuntime::client(&devices[rank]))
-    }
-
     #[test]
-    fn a_transferred_buffer_reads_as_never_computed() {
-        let [mut first, second] = group_of_two();
-        let buffer = first.empty(1 << 20);
+    #[should_panic(expected = "no transport between its devices")]
+    fn a_collective_is_refused() {
+        let mut client = client();
+        let device_ids = vec![client.service_id().device];
+        let (src, dst) = (client.empty(8), client.empty(8));
 
-        let moved = first.to_client(buffer, &second);
-
-        block_on(second.sync()).expect("nothing was refused");
-        let error = second
-            .read_one(moved)
-            .map(|_| ())
-            .expect_err("no kernel ran");
-        assert!(
-            matches!(error, ServerError::NeverComputed { .. }),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn a_buffer_sent_through_the_host_reads_as_never_computed() {
-        let (mut first, second) = (client(), client());
-        let buffer = first.empty(1 << 20);
-
-        let moved = first.to_client(buffer, &second);
-
-        block_on(second.sync()).expect("nothing was refused");
-        let error = second
-            .read_one(moved)
-            .map(|_| ())
-            .expect_err("no kernel ran");
-        assert!(
-            matches!(error, ServerError::NeverComputed { .. }),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn a_refused_launch_reaches_the_card_its_output_is_sent_to() {
-        let [mut first, second] = group_of_two();
-        let input = first.empty(8);
-        let output = first.empty(8);
-        launch_copy(&first, &input, &output, CubeDim::new_1d(100_000));
-
-        let moved = first.to_client(output, &second);
-
-        let error = second
-            .read_one(moved)
-            .map(|_| ())
-            .expect_err("the send was refused");
-        assert!(holds_a_launch_refusal(&error), "{error}");
-    }
-
-    #[test]
-    #[should_panic(expected = "cannot reduce")]
-    fn a_reduction_the_transport_does_not_state_is_refused() {
-        let [mut first, second] = group_of_two();
-        let ids = [&first, &second].map(|card| card.service_id().device);
-        let (src, dst) = (first.empty(8), first.empty(8));
-
-        first.all_reduce(
+        client.all_reduce(
             src,
             dst,
-            ElemType::Float(FloatKind::F16),
-            ids.to_vec(),
+            ElemType::Float(FloatKind::F32),
+            device_ids,
             ReduceOperation::Sum,
         );
     }

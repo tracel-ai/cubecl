@@ -7,7 +7,6 @@ use cubecl_server::{
 use cubecl_zspace::{Shape, Strides, striding::has_pitched_row_major_strides};
 
 use crate::{
-    group::{CardDescription, CardGroup},
     registry::{CardRegistrar, DescribeError},
     server::DescribedServer,
 };
@@ -30,7 +29,7 @@ impl DescribedRuntime {
     ///
     /// [`DescribeError`]
     pub fn describe(report: CardReport) -> Result<DescribedDevice, DescribeError> {
-        Self::describe_alone(report.into())
+        CardRegistrar::register(report, None)
     }
 
     /// [`describe`](Self::describe) for a card with `free_bytes` free: its server holds no
@@ -43,32 +42,7 @@ impl DescribedRuntime {
         report: CardReport,
         free_bytes: u64,
     ) -> Result<DescribedDevice, DescribeError> {
-        Self::describe_alone(CardDescription {
-            free_bytes: Some(free_bytes),
-            ..report.into()
-        })
-    }
-
-    /// New devices for the cards of `group`, in its order and ascending, which reach each other
-    /// as it states.
-    ///
-    /// # Assumptions
-    ///
-    /// A card of a group with a transport sends to, and runs collectives with, only cards of its
-    /// own group.
-    ///
-    /// # Errors
-    ///
-    /// [`DescribeError`], with none of the cards described.
-    pub fn describe_group(group: CardGroup) -> Result<Vec<DescribedDevice>, DescribeError> {
-        CardRegistrar::register(group)
-    }
-}
-
-impl DescribedRuntime {
-    fn describe_alone(card: CardDescription) -> Result<DescribedDevice, DescribeError> {
-        let devices = Self::describe_group(vec![card].into())?;
-        Ok(devices[0].clone())
+        CardRegistrar::register(report, Some(free_bytes))
     }
 }
 
