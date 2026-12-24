@@ -4,7 +4,7 @@ use crate::stream::PoolTainter;
 use cubecl_environment::collections::HashMap;
 use cubecl_environment::stream::StreamId;
 use std::sync::Arc;
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{SendError, SyncSender};
 
 /// Memory another stream's work still reads, released once `event` is reached.
 #[derive(Debug)]
@@ -115,23 +115,18 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
     fn collect(&self, task: GcTask<B::Event>) {
         // Runs from `ResolvedStreams::drop`; if the collector thread panicked, leaking `pinned`
         // avoids a double-panic abort and prevents releasing memory whose event never completed.
-        if let Err(err) = self.sender().send(GcMessage::Release(task)) {
-            leak_unsent(err.0);
-        }
+        let sent = self.sender().send(GcMessage::Release(task));
+        let Err(SendError(GcMessage::Release(task))) = sent else {
+            return;
+        };
+        log::error!("the stream garbage collector stopped; leaking pinned shared bindings");
+        core::mem::forget(task.pinned);
     }
 
     fn sender(&self) -> &SyncSender<GcMessage<B::Event>> {
         self.sender
             .as_ref()
             .expect("the sender should live until the collector is dropped")
-    }
-}
-
-fn leak_unsent<E>(message: GcMessage<E>) {
-    log::error!("the stream garbage collector stopped; leaking pinned shared bindings");
-    match message {
-        GcMessage::Release(task) => core::mem::forget(task.pinned),
-        GcMessage::Settle(_) => {}
     }
 }
 
