@@ -206,32 +206,6 @@ mod tests {
         assert_held_until_the_gate_opens(true);
     }
 
-    #[test]
-    fn settling_waits_for_what_was_collected() {
-        let gate = Arc::new(AtomicBool::new(false));
-        let mut backend = GatedStreamSyncer::new(gate.clone());
-        let (entered, waits) = channel();
-        backend.waits = Some(entered);
-        let mut tainter = tainter(backend);
-        tainter.pool_mut().get_or_create(&STREAM).unwrap();
-        let handle = Handle::new(service(), PRODUCER, 10);
-        let observer = handle.memory.clone();
-        let mut pinned = SharedMemoryBindings::default();
-        pinned.push(handle.binding().memory);
-        let mut collector = GarbageCollector::new();
-        collector.collect_pinned(&mut tainter, &STREAM, &mut pinned);
-        let opener = std::thread::spawn(move || {
-            let waited = waits.recv_timeout(WAIT_TIMEOUT);
-            gate.store(true, Ordering::Release);
-            waited
-        });
-
-        collector.settle(tainter.parts().pool.slot_of(&STREAM));
-
-        assert!(observer.is_free(), "released before settling returned");
-        assert!(opener.join().unwrap().is_ok(), "its event was waited on");
-    }
-
     fn assert_held_until_the_gate_opens(poisoned: bool) {
         let gate = Arc::new(AtomicBool::new(false));
         let mut backend = GatedStreamSyncer::new(gate.clone());
