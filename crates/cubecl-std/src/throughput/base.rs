@@ -1,4 +1,4 @@
-use cubecl_core::ir::{ElemType, features::Features};
+use cubecl_core::ir::{ElemType, IntKind, features::Features};
 use cubecl_runtime::{
     client::Client,
     runtime::Runtime,
@@ -11,8 +11,9 @@ use cubecl_runtime::{
 
 use crate::throughput::{
     Arithmetic, DevicePeakSet, KernelSampler, LaunchConfig, MatrixInstruction, PooledProbes,
-    ShapeSweep, WorkerSweep, cache_read, compute_cmma, compute_direct, compute_mma, fastest_of,
-    launch_overhead, memory_direct, memory_probe, memory_read, memory_write, shared_read,
+    ShapeSweep, WorkerSweep, cache_read, compute_cmma, compute_direct, compute_mma,
+    compute_packed_dot, fastest_of, launch_overhead, memory_direct, memory_probe, memory_read,
+    memory_write, shared_read,
 };
 
 /// Measure peak throughput on `device` for each of the given `keys`.
@@ -66,8 +67,8 @@ pub fn measure_device_peaks(
 
 /// Every key an estimate on `client`'s device reads: memory traffic in each direction at its
 /// plateau, re-reads at each level of cache, shared-memory reads, a launch, plain arithmetic in
-/// each float type the device computes in and in `i32`, and the matrix instruction of each input
-/// and accumulator type the device has one for.
+/// each float type the device computes in and in `i32`, packed dot products of 8-bit integers, and
+/// the matrix instruction of each input and accumulator type the device has one for.
 ///
 /// # Guarantees
 ///
@@ -91,6 +92,37 @@ pub fn device_peak_keys(client: &Client) -> alloc::vec::Vec<ThroughputKey> {
 /// - A key [`device_peak_keys`] lists is returned unchanged.
 pub fn device_peak_key(client: &Client, key: ThroughputKey) -> ThroughputKey {
     DevicePeakSet::of(client).measured_key(key)
+}
+
+/// The one of `key` and `alternative` that `client`'s device runs the most operations a second at,
+/// as [`device_peak_key`] reads each: the ceiling of work the device can do either way.
+///
+/// # Guarantees
+///
+/// - `alternative` is returned only where both peaks measured and its own is the higher.
+pub fn faster_peak_key(
+    client: &Client,
+    key: ThroughputKey,
+    alternative: ThroughputKey,
+) -> ThroughputKey {
+    let peaks = DevicePeakSet::of(client);
+    faster_key(
+        peaks.measured_key(key),
+        peaks.measured_key(alternative),
+        |key| measure_peak_throughput(client, key).ok(),
+    )
+}
+
+/// `alternative` where `peak` measures both keys and it the faster, else `key`.
+fn faster_key(
+    key: ThroughputKey,
+    alternative: ThroughputKey,
+    peak: impl Fn(ThroughputKey) -> Option<ThroughputValue>,
+) -> ThroughputKey {
+    match (peak(key), peak(alternative)) {
+        (Some(peak), Some(other)) if other.ops_per_s() > peak.ops_per_s() => alternative,
+        _ => key,
+    }
 }
 
 /// Measure the memory ceiling across a range of working sets, from a few
@@ -236,6 +268,9 @@ fn probe(client: &Client, key: ThroughputKey) -> Result<ThroughputValue, Through
             dtype,
             config: cmma_config,
         } => probe_matrix(client, dtype, cmma_config, launch_config),
+        ThroughputMode::ComputePackedDot => ShapeSweep::new(alloc::vec![launch_config])
+            .fastest(|config| compute_packed_dot::build_kernel(client, config))
+            .map(|(value, _)| value),
         ThroughputMode::Memory(spec) => {
             let (value, fastest) = ShapeSweep::new(WorkerSweep::shapes(
                 client,
@@ -305,6 +340,9 @@ pub(super) fn declined(features: &Features, key: ThroughputKey) -> bool {
         ThroughputMode::ComputeDirect { dtype } => !Arithmetic::computed_in(features, dtype),
         ThroughputMode::ComputeCmma { dtype, config } => {
             MatrixInstruction::resolve(features, dtype, config).is_none()
+        }
+        ThroughputMode::ComputePackedDot => {
+            !Arithmetic::computed_in(features, ElemType::Int(IntKind::I32))
         }
         ThroughputMode::Memory(_)
         | ThroughputMode::Launch
@@ -588,6 +626,42 @@ mod tests {
         };
 
         assert!(!declined(&features, fp4_key));
+    }
+
+    const DIRECT: ThroughputKey = ThroughputKey {
+        mode: ThroughputMode::ComputeDirect { dtype: F32 },
+    };
+
+    const PACKED_DOT: ThroughputKey = ThroughputKey {
+        mode: ThroughputMode::ComputePackedDot,
+    };
+
+    /// The faster of plain arithmetic and packed dot products, at these operations a second.
+    fn faster(direct: Option<usize>, packed_dot: Option<usize>) -> ThroughputKey {
+        faster_key(DIRECT, PACKED_DOT, |key| {
+            let ops_count = match key == PACKED_DOT {
+                true => packed_dot,
+                false => direct,
+            }?;
+            Some(ThroughputValue {
+                ops_count,
+                duration: core::time::Duration::from_secs(1),
+                samples: None,
+            })
+        })
+    }
+
+    #[test]
+    fn the_alternative_is_kept_only_where_it_is_faster() {
+        assert_eq!(faster(Some(2), Some(3)), PACKED_DOT);
+        assert_eq!(faster(Some(3), Some(2)), DIRECT);
+        assert_eq!(faster(Some(3), Some(3)), DIRECT);
+    }
+
+    #[test]
+    fn an_unmeasured_peak_keeps_the_key() {
+        assert_eq!(faster(Some(2), None), DIRECT);
+        assert_eq!(faster(None, Some(3)), DIRECT);
     }
 
     #[test]

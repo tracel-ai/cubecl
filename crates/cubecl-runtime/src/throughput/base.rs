@@ -1,7 +1,7 @@
 use crate::throughput::{CmmaDims, ComputeCmmaConfig};
 use alloc::{format, string::String};
 use core::time::Duration;
-use cubecl_ir::{ElemType, FloatKind};
+use cubecl_ir::{ElemType, FloatKind, IntKind};
 use thiserror::Error;
 
 /// What the probes measure, as opposed to which release ran them. Bump it when
@@ -90,6 +90,11 @@ pub enum ThroughputMode {
     /// an array it filled: the bandwidth a kernel reads what its cube staged at. Counted in `f32`s
     /// read.
     SharedRead,
+    /// Dot products of four 8-bit integers packed in a word, summed in `i32`, one unit at a time:
+    /// the ceiling of a kernel that contracts 8-bit integers without a matrix instruction. The
+    /// device's own instruction where it has one, and the shifts and multiplies that replace it
+    /// where it has none. Counted as a multiply and an add a pair of integers.
+    ComputePackedDot,
 }
 
 /// What a memory mode asks of a probe.
@@ -116,6 +121,7 @@ impl ThroughputMode {
             Self::Memory(spec) => Some(*spec),
             Self::ComputeDirect { .. }
             | Self::ComputeCmma { .. }
+            | Self::ComputePackedDot
             | Self::Launch
             | Self::CacheRead { .. }
             | Self::SharedRead => None,
@@ -162,6 +168,7 @@ impl ThroughputKey {
         match self.mode {
             ThroughputMode::ComputeDirect { dtype } => dtype,
             ThroughputMode::ComputeCmma { dtype, .. } => dtype,
+            ThroughputMode::ComputePackedDot => ElemType::Int(IntKind::I8),
             // For memory and launch throughput, we use a default element type (F32).
             ThroughputMode::Memory(_)
             | ThroughputMode::Launch
@@ -358,9 +365,9 @@ impl ThroughputValue {
     /// `512.0000 Gbytes/s`, `3µs/launch`, or `N/A` where it measured nothing.
     pub fn format(&self, key: &ThroughputKey) -> String {
         match key.mode {
-            ThroughputMode::ComputeDirect { .. } | ThroughputMode::ComputeCmma { .. } => {
-                format_rate(self.ops_per_s(), "OPS")
-            }
+            ThroughputMode::ComputeDirect { .. }
+            | ThroughputMode::ComputeCmma { .. }
+            | ThroughputMode::ComputePackedDot => format_rate(self.ops_per_s(), "OPS"),
             ThroughputMode::Memory(_) => format_rate(self.bytes_per_s(key), "bytes"),
             ThroughputMode::Launch => format_per_launch(self.duration_per_op()),
             ThroughputMode::CacheRead { .. } | ThroughputMode::SharedRead => {
@@ -458,6 +465,27 @@ mod tests {
         );
     }
 
+    #[cfg(std_io)]
+    #[test]
+    fn a_compute_key_keeps_its_serialized_form() {
+        assert_eq!(
+            serde_json::to_string(&compute_key()).unwrap(),
+            r#"{"mode":{"ComputeDirect":{"dtype":{"Float":"F32"}}}}"#
+        );
+    }
+
+    #[cfg(std_io)]
+    #[test]
+    fn a_packed_dot_key_is_stored_by_its_name() {
+        let key = ThroughputKey {
+            mode: ThroughputMode::ComputePackedDot,
+        };
+        let stored = r#"{"mode":"ComputePackedDot"}"#;
+
+        assert_eq!(serde_json::to_string(&key).unwrap(), stored);
+        assert_eq!(serde_json::from_str::<ThroughputKey>(stored).unwrap(), key);
+    }
+
     /// A working set is part of the key, so two sizes of the same access are
     /// separate measurements rather than one overwriting the other.
     #[test]
@@ -504,6 +532,19 @@ mod tests {
         };
 
         assert_eq!(key.dtype(), ElemType::Float(FloatKind::F32));
+    }
+
+    #[test]
+    fn a_packed_dot_is_counted_in_its_integers() {
+        let key = ThroughputKey {
+            mode: ThroughputMode::ComputePackedDot,
+        };
+
+        assert_eq!(key.dtype(), ElemType::Int(IntKind::I8));
+        assert_eq!(
+            value(8, Duration::from_secs(1)).format(&key),
+            "8.0000 OPS/s"
+        );
     }
 
     #[test]
