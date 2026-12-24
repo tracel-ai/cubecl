@@ -1047,6 +1047,7 @@ dependencies = [
  "cubecl-core",
  "cubecl-cpu",
  "cubecl-cuda",
+ "cubecl-described",
  "cubecl-environment",
  "cubecl-hip",
  "cubecl-ir",
@@ -1198,6 +1199,21 @@ dependencies = [
  "paste",
  "serde",
  "test-log",
+]
+
+[[package]]
+name = "cubecl-described"
+version = "0.12.0-pre.4"
+dependencies = [
+ "cubecl-common",
+ "cubecl-core",
+ "cubecl-environment",
+ "cubecl-ir",
+ "cubecl-server",
+ "cubecl-std",
+ "cubecl-zspace",
+ "log",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

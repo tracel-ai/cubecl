@@ -12,12 +12,13 @@ use cubecl_core::client::Client;
 use cubecl_core::device::Device as DeviceIdentity;
 use cubecl_core::device_handle::ServiceCloseError;
 use cubecl_core::zspace::{Shape, Strides};
-#[cfg(any_runtime)]
+#[cfg(any(any_runtime, feature = "described"))]
 use cubecl_runtime::runtime::Runtime;
 
 pub use cubecl_core::device::DeviceId;
 pub use cubecl_runtime::device::{
-    AmdDevice, CpuDevice, CudaDevice, MetalDevice, WgpuBackend, WgpuDevice, WgpuDeviceKind,
+    AmdDevice, CpuDevice, CudaDevice, DescribedDevice, MetalDevice, WgpuBackend, WgpuDevice,
+    WgpuDeviceKind,
 };
 
 pub use cubecl_runtime::runtime::{
@@ -55,6 +56,9 @@ pub enum Device {
     Wgpu(WgpuDevice),
     /// The device of the CPU runtime.
     Cpu(CpuDevice),
+    /// A card known from its report, which runs no kernel. Never the default and never
+    /// enumerated.
+    Described(DescribedDevice),
 }
 
 /// Which runtime a [`Device`] belongs to.
@@ -64,6 +68,7 @@ pub enum Device {
 /// build that can read it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
+#[non_exhaustive]
 pub enum RuntimeId {
     /// The CUDA runtime.
     Cuda = 0,
@@ -75,6 +80,8 @@ pub enum RuntimeId {
     Wgpu = 3,
     /// The CPU runtime.
     Cpu = 4,
+    /// The runtime of described cards.
+    Described = 5,
 }
 
 /// A runtime's own device types get the low five bits of a [`DeviceId`]'s type
@@ -100,6 +107,7 @@ impl TryFrom<u16> for RuntimeId {
             2 => Ok(Self::Metal),
             3 => Ok(Self::Wgpu),
             4 => Ok(Self::Cpu),
+            5 => Ok(Self::Described),
             other => Err(other),
         }
     }
@@ -195,6 +203,21 @@ impl core::error::Error for DeviceUnavailable {}
 /// # }
 /// ```
 impl Device {
+    /// A new device standing for the card of `report`, distinct from every other one, with
+    /// `free_bytes` of its memory free where they are known.
+    ///
+    /// # Errors
+    ///
+    /// [`DescribeError`](cubecl_described::DescribeError) when the report describes no card, or
+    /// the process described as many cards as an id can number.
+    #[cfg(feature = "described")]
+    pub fn described(
+        report: cubecl_described::CardReport,
+        free_bytes: Option<u64>,
+    ) -> Result<Self, cubecl_described::DescribeError> {
+        cubecl_described::DescribedRuntime::describe(report, free_bytes).map(Self::Described)
+    }
+
     /// The CPU device.
     pub fn cpu() -> Result<Self, DeviceUnavailable> {
         Self::named(RuntimeId::Cpu, Self::Cpu(CpuDevice))
@@ -343,6 +366,8 @@ impl Device {
             Self::Wgpu(ref device) => <cubecl_wgpu::WgpuRuntime>::client(device),
             #[cfg(feature = "cpu")]
             Self::Cpu(ref device) => cubecl_cpu::CpuRuntime::client(device),
+            #[cfg(feature = "described")]
+            Self::Described(ref device) => cubecl_described::DescribedRuntime::client(device),
             #[allow(unreachable_patterns)]
             ref other => panic!("{other:?} belongs to a runtime this build does not link"),
         }
@@ -378,6 +403,8 @@ impl Device {
             Self::Wgpu(ref device) => <cubecl_wgpu::WgpuRuntime>::release(device),
             #[cfg(feature = "cpu")]
             Self::Cpu(ref device) => cubecl_cpu::CpuRuntime::release(device),
+            #[cfg(feature = "described")]
+            Self::Described(ref device) => cubecl_described::DescribedRuntime::release(device),
             #[allow(unreachable_patterns)]
             ref other => panic!("{other:?} belongs to a runtime this build does not link"),
         }
@@ -390,7 +417,7 @@ impl Device {
     /// # Panics
     ///
     /// Where this build does not link the device's runtime.
-    #[cfg_attr(not(any_runtime), allow(unused_variables))]
+    #[cfg_attr(not(any(any_runtime, feature = "described")), allow(unused_variables))]
     pub fn can_read_tensor(&self, shape: &Shape, strides: &Strides) -> bool {
         match *self {
             #[cfg(feature = "cuda")]
@@ -403,6 +430,10 @@ impl Device {
             Self::Wgpu(_) => <cubecl_wgpu::WgpuRuntime>::can_read_tensor(shape, strides),
             #[cfg(feature = "cpu")]
             Self::Cpu(_) => cubecl_cpu::CpuRuntime::can_read_tensor(shape, strides),
+            #[cfg(feature = "described")]
+            Self::Described(_) => {
+                cubecl_described::DescribedRuntime::can_read_tensor(shape, strides)
+            }
             #[allow(unreachable_patterns)]
             ref other => panic!("{other:?} belongs to a runtime this build does not link"),
         }
@@ -479,6 +510,7 @@ impl Device {
             Self::Metal(_) => RuntimeId::Metal,
             Self::Wgpu(_) => RuntimeId::Wgpu,
             Self::Cpu(_) => RuntimeId::Cpu,
+            Self::Described(_) => RuntimeId::Described,
         }
     }
 
@@ -515,6 +547,7 @@ impl Device {
             Self::Wgpu(ref device) => <cubecl_wgpu::WgpuRuntime>::utilization(device),
             #[cfg(feature = "cpu")]
             Self::Cpu(ref device) => cubecl_cpu::CpuRuntime::utilization(device),
+            Self::Described(_) => Err(UtilizationUnavailable::RuntimeReadsNoCounter),
             // Unlike `client`, a reason rather than a panic: watching a device must never take
             // the process down.
             #[allow(unreachable_patterns)]
@@ -546,6 +579,7 @@ impl Device {
             Self::Wgpu(ref device) => <cubecl_wgpu::WgpuRuntime>::temperature(device),
             #[cfg(feature = "cpu")]
             Self::Cpu(ref device) => cubecl_cpu::CpuRuntime::temperature(device),
+            Self::Described(_) => Err(UtilizationUnavailable::RuntimeReadsNoCounter),
             #[allow(unreachable_patterns)]
             _ => Err(UtilizationUnavailable::RuntimeNotLinked),
         }
@@ -575,6 +609,7 @@ impl Device {
             Self::Wgpu(ref device) => <cubecl_wgpu::WgpuRuntime>::power(device),
             #[cfg(feature = "cpu")]
             Self::Cpu(ref device) => cubecl_cpu::CpuRuntime::power(device),
+            Self::Described(_) => Err(UtilizationUnavailable::RuntimeReadsNoCounter),
             #[allow(unreachable_patterns)]
             _ => Err(UtilizationUnavailable::RuntimeNotLinked),
         }
@@ -608,6 +643,8 @@ impl Device {
             Self::Wgpu(ref device) => <cubecl_wgpu::WgpuRuntime>::description(device),
             #[cfg(feature = "cpu")]
             Self::Cpu(ref device) => cubecl_cpu::CpuRuntime::description(device),
+            #[cfg(feature = "described")]
+            Self::Described(ref device) => cubecl_described::DescribedRuntime::description(device),
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -630,6 +667,9 @@ impl Device {
             Ok(RuntimeId::Metal) => Self::Metal(cubecl_core::device::Device::from_id(inner)),
             Ok(RuntimeId::Wgpu) => Self::Wgpu(cubecl_core::device::Device::from_id(inner)),
             Ok(RuntimeId::Cpu) => Self::Cpu(cubecl_core::device::Device::from_id(inner)),
+            Ok(RuntimeId::Described) => {
+                Self::Described(cubecl_core::device::Device::from_id(inner))
+            }
             Err(other) => {
                 panic!("device id {device_id} names the runtime tag {other}, which no runtime has")
             }
@@ -647,6 +687,7 @@ impl Device {
             Self::Metal(ref device) => device.to_id(),
             Self::Wgpu(ref device) => device.to_id(),
             Self::Cpu(ref device) => device.to_id(),
+            Self::Described(ref device) => device.to_id(),
         };
 
         self.runtime().stamp(inner)
@@ -685,6 +726,8 @@ impl RuntimeId {
             Self::Wgpu => true,
             #[cfg(feature = "cpu")]
             Self::Cpu => true,
+            #[cfg(feature = "described")]
+            Self::Described => true,
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -764,12 +807,13 @@ impl RuntimeId {
             Self::Metal => Device::Metal(Default::default()),
             Self::Wgpu => Device::Wgpu(Default::default()),
             Self::Cpu => Device::Cpu(Default::default()),
+            Self::Described => Device::Described(Default::default()),
         }
     }
 }
 
 /// No answer yet. No real id can collide with it: [`Device::to_id`] writes a
-/// runtime tag of 4 or less into bits 5 to 7, and this has all three set.
+/// runtime tag of 5 or less into bits 5 to 7, and this has all three set.
 #[cfg(any_runtime)]
 const UNPROBED: u32 = u32::MAX;
 
@@ -876,6 +920,11 @@ impl From<WgpuDevice> for Device {
         Self::Wgpu(device)
     }
 }
+impl From<DescribedDevice> for Device {
+    fn from(device: DescribedDevice) -> Self {
+        Self::Described(device)
+    }
+}
 impl From<CpuDevice> for Device {
     fn from(device: CpuDevice) -> Self {
         Self::Cpu(device)
@@ -933,6 +982,35 @@ mod tests {
         assert_eq!(stamped.type_id & RuntimeId::OUTER_MASK, 0xAB00);
         assert_eq!(RuntimeId::of_device_id(stamped), Ok(RuntimeId::Cpu));
         assert_eq!(RuntimeId::strip(stamped), inner);
+    }
+}
+
+#[cfg(all(test, feature = "described"))]
+mod described_tests {
+    use super::*;
+
+    #[test]
+    fn a_described_card_is_never_listed_with_the_devices() {
+        let report = cubecl_described::CardReport::Metal {
+            report: cubecl_ir::devices::metal::MetalDeviceReport {
+                name: "Apple M5".into(),
+                supports_apple7: true,
+                supports_apple10: true,
+                supports_metal4: true,
+                unified_memory: true,
+                max_buffer_bytes: 8 << 30,
+                recommended_max_working_set_bytes: 11 << 30,
+                max_shared_memory_bytes: 32 << 10,
+                max_cube_dim: (1024, 1024, 1024),
+                core_count: None,
+                physical: None,
+            },
+        };
+        let device = Device::described(report, None).expect("the report should describe a card");
+
+        assert_eq!(Device::from_id(device.to_id()), device);
+        assert!(!Device::enumerate_all().contains(&device));
+        assert_ne!(Device::default(), device);
     }
 }
 
@@ -1009,6 +1087,7 @@ mod named_tests {
             RuntimeId::Metal,
             RuntimeId::Wgpu,
             RuntimeId::Cpu,
+            RuntimeId::Described,
         ] {
             if runtime.is_linked() {
                 continue;
@@ -1020,6 +1099,8 @@ mod named_tests {
                 RuntimeId::Metal => Device::metal(Default::default()),
                 RuntimeId::Wgpu => Device::wgpu(Default::default()),
                 RuntimeId::Cpu => Device::cpu(),
+                // A described card is never named by index, only described.
+                RuntimeId::Described => continue,
             };
 
             assert_eq!(named, Err(DeviceUnavailable::NotLinked(runtime)));
@@ -1074,6 +1155,7 @@ mod named_tests {
                 Device::wgpu(device.kind).and_then(|named| named.on(device.backend))
             }
             Device::Cpu(_) => Device::cpu(),
+            Device::Described(_) => unreachable!("a described card should never be the default"),
         };
 
         assert_eq!(named, Ok(Device::default()));

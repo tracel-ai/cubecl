@@ -99,6 +99,9 @@ pub use cubecl_hip as hip;
 #[cfg(feature = "cpu")]
 pub use cubecl_cpu as cpu;
 
+#[cfg(feature = "described")]
+pub use cubecl_described as described;
+
 #[cfg(feature = "metal")]
 pub use cubecl_metal as metal;
 

@@ -119,6 +119,22 @@ jobs:
     secrets:
       CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
 
+  publish-cubecl-described:
+    needs:
+      - publish-cubecl-ir
+      - publish-cubecl-common
+      - publish-cubecl-environment
+      - publish-cubecl-zspace
+      - publish-cubecl-server
+      - publish-cubecl-core
+      - publish-cubecl-std
+    uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
+    with:
+      crate: cubecl-described
+      dry-run-only: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run-only || false }}
+    secrets:
+      CRATES_IO_API_TOKEN: ${{ secrets.CRATES_IO_API_TOKEN }}
+
   publish-cubecl-macros:
     uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
@@ -301,6 +317,7 @@ jobs:
       - publish-cubecl-cpu
       - publish-cubecl-hip
       - publish-cubecl-metal
+      - publish-cubecl-described
     uses: tracel-ai/github-actions/.github/workflows/publish-crate.yml@v12
     with:
       crate: cubecl

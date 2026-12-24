@@ -1,0 +1,37 @@
+[package]
+authors = ["nathanielsimard <nathaniel.simard.42@gmail.com>"]
+categories = ["science"]
+description = "CubeCL devices described from a card's report, which run no kernel"
+edition.workspace = true
+keywords = ["gpu", "compute"]
+license.workspace = true
+name = "cubecl-described"
+readme.workspace = true
+repository = "https://github.com/tracel-ai/cubecl/tree/main/crates/cubecl-described"
+rust-version.workspace = true
+version.workspace = true
+
+
+[lints]
+workspace = true
+
+
+[features]
+default = ["std", "cubecl-server/default", "cubecl-common/default"]
+std = ["cubecl-server/std", "cubecl-common/std"]
+
+
+[dependencies]
+cubecl-common = { workspace = true, features = ["std"] }
+cubecl-environment = { workspace = true }
+cubecl-ir = { workspace = true, features = ["amd", "nvidia", "apple"] }
+cubecl-server = { workspace = true, features = ["std"] }
+cubecl-zspace = { workspace = true }
+
+log = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+cubecl-core = { workspace = true, default-features = true }
+cubecl-server = { workspace = true, default-features = true }
+cubecl-std = { workspace = true, default-features = true }

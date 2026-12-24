@@ -24,6 +24,7 @@ default = [
     "cubecl-core/default",
     "cubecl-cuda?/default",
     "cubecl-cpu?/default",
+    "cubecl-described?/default",
     "cubecl-hip?/default",
     "cubecl-metal?/default",
     "cubecl-wgpu?/default",
@@ -32,6 +33,7 @@ std = [
     "cubecl-core/std",
     "cubecl-server/std",
     "cubecl-cpu?/std",
+    "cubecl-described?/std",
     "cubecl-cuda?/std",
     "cubecl-hip?/std",
     "cubecl-metal?/std",
@@ -69,6 +71,8 @@ tokio = ["cubecl-core/tokio"]
 # Runtimes. A kernel library depends on this crate with none of them on and
 # compiles against no runtime at all; a binary turns on the ones it links.
 cpu = ["cubecl-cpu"]
+# Devices described from a card's report, which run no kernel.
+described = ["cubecl-described"]
 cuda = ["cubecl-cuda"]
 cuda-cpp = ["cubecl-cuda?/cpp"]
 cuda-ptx-wmma = ["cubecl-cuda?/ptx-wmma"]
@@ -118,6 +122,7 @@ half = { workspace = true }
 
 cubecl-cpu = { workspace = true, optional = true }
 cubecl-cuda = { workspace = true, optional = true }
+cubecl-described = { workspace = true, optional = true }
 cubecl-hip = { workspace = true, optional = true }
 cubecl-metal = { workspace = true, optional = true }
 cubecl-wgpu = { workspace = true, optional = true }

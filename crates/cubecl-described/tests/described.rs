@@ -1,0 +1,319 @@
+#[path = "fixtures/cards.rs"]
+mod cards;
+
+use cards::{hip_card, hip_report, launch_copy, on_stream};
+use cubecl_common::bytes::Bytes;
+use cubecl_core::prelude::*;
+use cubecl_described::DescribedRuntime;
+use cubecl_environment::future::block_on;
+use cubecl_ir::devices::Codegen;
+use cubecl_server::{
+    device::DescribedDevice,
+    memory_management::MemoryScope,
+    runtime::{DeviceKind, Runtime},
+    server::Handle,
+    storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
+    tune::{LocalTuner, Tunable, TunableSet, TuneGroup},
+};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn card(memory_bytes: u64) -> DescribedDevice {
+    DescribedRuntime::describe(hip_card(memory_bytes), None)
+        .expect("the report should describe a card")
+}
+
+fn in_use_bytes(client: &Client) -> u64 {
+    client
+        .memory_report(MemoryScope::Device)
+        .usage()
+        .in_use_bytes
+}
+
+fn reserved_bytes(client: &Client) -> u64 {
+    client
+        .memory_report(MemoryScope::Device)
+        .usage()
+        .reserved_bytes
+}
+
+#[test]
+fn equal_cards_are_distinct_devices() {
+    let first = card(1 << 30);
+    let second = card(1 << 30);
+
+    assert_ne!(first, second);
+    assert_ne!(
+        DescribedRuntime::client(&first).name(),
+        DescribedRuntime::client(&second).name()
+    );
+}
+
+#[test]
+fn a_described_card_is_never_enumerated() {
+    card(1 << 30);
+
+    assert!(DescribedRuntime::enumerate_all_devices().is_empty());
+    assert!(!DescribedRuntime::is_available());
+}
+
+#[test]
+fn a_described_card_has_the_properties_of_its_report() {
+    let client = DescribedRuntime::client(&card(16 << 30));
+
+    let expected = hip_report(16 << 30)
+        .device_properties(Codegen::Llvm)
+        .expect("the report should describe a card");
+    assert_eq!(client.properties(), &expected);
+}
+
+#[test]
+fn a_tune_takes_the_first_planned_candidate_and_runs_no_other() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let tuner = LocalTuner::<String, u8>::new("described-untimed-order");
+    let first_runs = Arc::new(AtomicUsize::new(0));
+    let second_runs = Arc::new(AtomicUsize::new(0));
+    let (first, second) = (first_runs.clone(), second_runs.clone());
+    let group = TuneGroup::<String>::new("ordered", |_| 1);
+
+    let set = tuner.init(&0, move || {
+        let (first, second) = (first.clone(), second.clone());
+        TunableSet::new(|_: &()| "key".to_string(), |_: &String, _: &()| {})
+            .with(
+                Tunable::new("planned-second", move |_: ()| {
+                    second.fetch_add(1, Ordering::Relaxed);
+                    Ok::<(), String>(())
+                })
+                .group(&group, |_| 0),
+            )
+            .with(
+                Tunable::new("planned-first", move |_: ()| {
+                    first.fetch_add(1, Ordering::Relaxed);
+                    Ok::<(), String>(())
+                })
+                .group(&group, |_| 1),
+            )
+    });
+    tuner.execute(&0, &client, set, ());
+
+    assert_eq!(first_runs.load(Ordering::Relaxed), 1);
+    assert_eq!(second_runs.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn memory_held_on_one_card_is_not_counted_on_another() {
+    let holding = DescribedRuntime::client(&card(1 << 30));
+    let other = DescribedRuntime::client(&card(1 << 30));
+
+    let held = holding.empty(1 << 20);
+
+    assert!(in_use_bytes(&holding) >= 1 << 20);
+    assert_eq!(in_use_bytes(&other), 0);
+    drop(held);
+}
+
+#[test]
+fn a_released_card_starts_empty() {
+    let device = card(1 << 30);
+    let held = {
+        let client = DescribedRuntime::client(&device);
+        client.empty(1 << 20)
+    };
+
+    DescribedRuntime::release(&device).expect("the runner should reach the release");
+
+    assert_eq!(reserved_bytes(&DescribedRuntime::client(&device)), 0);
+    drop(held);
+}
+
+#[test]
+fn a_cleanup_gives_back_the_pages_of_every_stream() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let (first, second) = (on_stream(&client, 1), on_stream(&client, 2));
+    drop(first.empty(1 << 20));
+    drop(second.empty(1 << 20));
+    assert!(reserved_bytes(&client) >= 2 << 20);
+
+    client.memory_cleanup().expect("nothing records a graph");
+
+    assert_eq!(reserved_bytes(&client), 0);
+}
+
+#[test]
+fn an_allocation_is_retried_once_free_pages_are_given_back() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let parked: Vec<Handle> = client
+        .memory_persistent_allocation((), |_| (0..4).map(|_| client.empty(200 << 20)).collect());
+    drop(parked);
+
+    let held: Vec<_> = (0..2).map(|_| client.empty(150 << 20)).collect();
+
+    block_on(client.sync()).expect("the card should hold them once the freed pages are back");
+    assert!(in_use_bytes(&client) >= 300 << 20);
+    drop(held);
+}
+
+#[test]
+fn imported_host_memory_is_read_and_takes_none_of_the_card() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let chunk = HOST_MEMORY_ALIGNMENT_BYTES;
+    let host = Arc::new(Bytes::zeroed_aligned(chunk, chunk).expect("the host should hold it"));
+    let range = HostRange::new(host, 0..chunk as u64).expect("the range is whole and aligned");
+
+    let imported = client
+        .import_host_memory(range)
+        .expect("the card imports host memory");
+
+    assert_eq!(in_use_bytes(&client), 0);
+    let output = client.empty(8);
+    launch_copy(&client, &imported, &output, CubeDim::new_1d(2));
+    block_on(client.sync()).expect("a kernel may read imported memory");
+}
+
+#[test]
+fn a_launch_counts_its_info_on_the_card() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let input = client.empty(8);
+    let output = client.empty(8);
+    let buffers_only = reserved_bytes(&client);
+
+    launch_copy(&client, &input, &output, CubeDim::new_1d(2));
+
+    assert!(reserved_bytes(&client) > buffers_only);
+}
+
+/// Copies `input` through a temporary dropped before the output is allocated.
+fn copy_through_a_temporary(client: &Client, input: &Handle) -> Handle {
+    let temporary = client.empty(100 << 20);
+    launch_copy(client, input, &temporary, CubeDim::new_1d(2));
+    drop(temporary);
+    let output = client.empty(100 << 20);
+    launch_copy(client, input, &output, CubeDim::new_1d(2));
+    output
+}
+
+#[test]
+fn a_graph_holds_its_working_set_until_it_is_dropped() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let input = client.empty(100 << 20);
+    let (graph, output) = client
+        .capture(|| copy_through_a_temporary(&client, &input))
+        .expect("a described card records a graph");
+    // SAFETY: no kernel runs, so the replay touches no buffer.
+    unsafe { graph.replay() }.expect("a replay runs nothing");
+    drop((input, output));
+
+    client.memory_cleanup().expect("nothing records a graph");
+    let held_by_the_graph = reserved_bytes(&client);
+    drop(graph);
+    client.memory_cleanup().expect("nothing records a graph");
+
+    assert!(held_by_the_graph >= 100 << 20);
+    assert_eq!(reserved_bytes(&client), 0);
+}
+
+#[test]
+fn a_graph_output_is_placed_apart_from_its_temporaries() {
+    let eager = DescribedRuntime::client(&card(1 << 30));
+    let input = eager.empty(100 << 20);
+    let output = copy_through_a_temporary(&eager, &input);
+    let captured = DescribedRuntime::client(&card(1 << 30));
+    let captured_input = captured.empty(100 << 20);
+
+    let (graph, captured_output) = captured
+        .capture(|| copy_through_a_temporary(&captured, &captured_input))
+        .expect("a described card records a graph");
+
+    assert!(reserved_bytes(&captured) >= reserved_bytes(&eager) + (100 << 20));
+    drop((graph, output, captured_output));
+}
+
+#[test]
+fn a_described_card_has_the_description_of_its_report() {
+    let device = card(1 << 30);
+
+    let description = DescribedRuntime::description(&device).expect("the card is described");
+
+    assert_eq!(description.name, "AMD Radeon");
+    assert_eq!(description.kind, DeviceKind::Discrete);
+    assert_eq!(description.max_memory, Some(1 << 30));
+}
+
+#[test]
+fn a_hip_card_answers_its_available_memory_only_when_told_what_is_free() {
+    let silent = DescribedRuntime::client(&card(1 << 30));
+    let device = DescribedRuntime::describe(hip_card(1 << 30), Some(1 << 29))
+        .expect("the report should describe a card");
+    let told = DescribedRuntime::client(&device);
+
+    let held = told.empty(1 << 20);
+
+    assert_eq!(silent.memory_available(), None);
+    let available = told.memory_available().expect("the free figure was given");
+    assert!(available <= (1 << 29) - (1 << 20));
+    drop(held);
+}
+
+#[test]
+fn a_buffer_shared_by_two_streams_is_counted_the_same_every_run() {
+    let reserved: HashSet<u64> = (0..50)
+        .map(|_| {
+            let client = DescribedRuntime::client(&card(1 << 30));
+            let (first, second) = (on_stream(&client, 1), on_stream(&client, 2));
+            let shared = first.empty(100 << 20);
+            let output = second.empty(8);
+            launch_copy(&second, &shared, &output, CubeDim::new_1d(2));
+            drop(shared);
+            let again = first.empty(100 << 20);
+            let reserved = reserved_bytes(&first);
+            drop((again, output));
+            reserved
+        })
+        .collect();
+
+    assert_eq!(reserved.len(), 1, "{reserved:?}");
+}
+
+#[test]
+fn a_graph_holds_what_it_writes_until_it_is_dropped() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let target = client.empty(100 << 20);
+    let (graph, ()) = client
+        .capture(|| client.write(&target, Bytes::from_bytes_vec(vec![0; 4])))
+        .expect("a described card records a write");
+    drop(target);
+
+    client.memory_cleanup().expect("nothing records a graph");
+    let held_by_the_graph = reserved_bytes(&client);
+    drop(graph);
+    client.memory_cleanup().expect("nothing records a graph");
+
+    assert!(held_by_the_graph >= 100 << 20);
+    assert_eq!(reserved_bytes(&client), 0);
+}
+
+#[test]
+fn the_memory_peak_holds_what_no_report_saw() {
+    const TEMPORARY_BYTES: u64 = 128 << 20;
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let other = on_stream(&client, 1);
+    let (input, output) = (client.empty(8), client.empty(8));
+    launch_copy(&client, &input, &output, CubeDim::new_1d(2));
+    let before = reserved_bytes(&client);
+    client.take_memory_peak_bytes();
+
+    let temporaries = [&client, &other].map(|client| client.empty(TEMPORARY_BYTES as usize));
+    // A buffer dropped before the server allocates the next one would lend it its memory.
+    client.flush().expect("nothing was refused");
+    drop(temporaries);
+    client.memory_cleanup().expect("nothing records a graph");
+    launch_copy(&client, &input, &output, CubeDim::new_1d(2));
+    let after = reserved_bytes(&client);
+
+    let peak = client.take_memory_peak_bytes().expect("a described card");
+    assert!(peak >= before + 2 * TEMPORARY_BYTES, "{before} then {peak}");
+    assert!(after < before + TEMPORARY_BYTES, "{before} then {after}");
+    let next = client.take_memory_peak_bytes().expect("a described card");
+    assert!(next < peak, "{next} after {peak}");
+}

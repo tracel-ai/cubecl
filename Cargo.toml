@@ -36,6 +36,7 @@ cubecl-core = { path = "crates/cubecl-core", version = "0.12.0-pre.4", default-f
 cubecl-cpp = { path = "crates/cubecl-cpp", version = "0.12.0-pre.4", default-features = false }
 cubecl-cpu = { path = "crates/cubecl-cpu", version = "0.12.0-pre.4", default-features = false }
 cubecl-cuda = { path = "crates/cubecl-cuda", version = "0.12.0-pre.4", default-features = false }
+cubecl-described = { path = "crates/cubecl-described", version = "0.12.0-pre.4", default-features = false }
 cubecl-environment = { path = "crates/cubecl-environment", version = "0.12.0-pre.4", default-features = false }
 cubecl-hip = { path = "crates/cubecl-hip", version = "0.12.0-pre.4", default-features = false }
 cubecl-ir = { path = "crates/cubecl-ir", version = "0.12.0-pre.4", default-features = false }
