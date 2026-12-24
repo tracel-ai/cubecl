@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl-core",
  "cubecl-cpu",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-common"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "allocator-api2 0.2.21",
  "async-channel",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-core"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cpp"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cpu"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "bytemuck",
  "ciborium",
@@ -1182,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-cuda"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-environment"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "branches",
  "buildid",
@@ -1234,14 +1234,14 @@ dependencies = [
 
 [[package]]
 name = "cubecl-example"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
 ]
 
 [[package]]
 name = "cubecl-hip"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -1260,6 +1260,7 @@ dependencies = [
  "paste",
  "serde",
  "test-log",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1275,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-inspect"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "ansi-to-tui",
  "ciborium",
@@ -1294,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-ir"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "bumpalo",
  "ciborium",
@@ -1324,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-llvm"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cc",
  "cubecl-common",
@@ -1343,7 +1344,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-macros"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "darling 0.24.1",
  "derive_more",
@@ -1358,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-macros-internal"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "darling 0.24.1",
  "inflections",
@@ -1369,7 +1370,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-metal"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "block2",
  "bytemuck",
@@ -1395,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-monitoring"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cfg_aliases",
  "cubecl-ir",
@@ -1408,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-opt"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl-common",
  "cubecl-ir",
@@ -1430,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-runtime"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1465,7 +1466,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-server"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "bytemuck",
  "cfg-if",
@@ -1497,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-spirv"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "bitflags 2.13.2",
  "cubecl-common",
@@ -1518,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-std"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "approx",
  "cubecl-common",
@@ -1535,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-tile"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "bytemuck",
  "cubecl",
@@ -1552,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-wgpu"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "ash",
  "bytemuck",
@@ -1591,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "cubecl-zspace"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "serde",
  "smallvec",
@@ -1748,14 +1749,14 @@ dependencies = [
 
 [[package]]
 name = "device_identity"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
 ]
 
 [[package]]
 name = "device_sharing"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
  "half",
@@ -2010,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "execution"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
 ]
@@ -2130,7 +2131,7 @@ checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
 
 [[package]]
 name = "fusing"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
  "half",
@@ -2192,7 +2193,7 @@ dependencies = [
 
 [[package]]
 name = "gelu"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
  "half",
@@ -3192,7 +3193,7 @@ dependencies = [
 
 [[package]]
 name = "multi_device"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
 ]
@@ -3286,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "normalization"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
  "half",
@@ -3892,7 +3893,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "profiling_kernels"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
 ]
@@ -4810,7 +4811,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sum_things"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
  "half",
@@ -4998,7 +4999,7 @@ dependencies = [
 
 [[package]]
 name = "throughput"
-version = "0.12.0-pre.3"
+version = "0.12.0-pre.4"
 dependencies = [
  "cubecl",
  "half",
@@ -5129,8 +5130,9 @@ dependencies = [
 
 [[package]]
 name = "tracel-llvm-bundler"
-version = "23.1.0-4"
-source = "git+https://github.com/tracel-ai/tracel-llvm.git?rev=6071e49d1582f9eb1d05d3c56dfcd41d419639b0#6071e49d1582f9eb1d05d3c56dfcd41d419639b0"
+version = "23.1.0-5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a328ce70c259faa8cba2600bd6e0836d1aa3b1e49f6ac773b37557eb620ded57"
 dependencies = [
  "anyhow",
  "cc",

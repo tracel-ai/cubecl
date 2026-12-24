@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use cubecl_environment::stream::StreamId;
 
-use crate::compiler::{ArtifactId, CompilationTarget, KernelLoader, VariantOf};
+use crate::compiler::{ArtifactId, DeviceLoader, KernelLoader, SharedKernel, VariantOf};
 use crate::execution::LaunchMode;
 use crate::id::KernelId;
 use crate::kernel::CubeKernel;
@@ -11,7 +11,7 @@ use crate::memory_management::{AllocationFailure, AllocationRetry, ManagedMemory
 use crate::server::{CubeCount, KernelArguments, LaunchError, ServerError, ServerStorage};
 
 /// What a [`DeferredRunner`]'s launch dispatches.
-pub type LoadedOf<S> = <<S as DeferredRunner>::Target as CompilationTarget>::Loaded;
+pub type LoadedOf<S> = <<S as DeferredRunner>::Target as DeviceLoader>::Loaded;
 
 /// An eager compute server wrapped by [`DeferredServer`](super::DeferredServer) to gain lazy
 /// cross-stream batch JIT compilation.
@@ -32,7 +32,7 @@ pub type LoadedOf<S> = <<S as DeferredRunner>::Target as CompilationTarget>::Loa
 /// - [`kernels`](Self::kernels) answers the same loader on every call.
 pub trait DeferredRunner: ServerStorage + 'static {
     /// How the server compiles and loads its kernels.
-    type Target: CompilationTarget;
+    type Target: DeviceLoader;
 
     /// The loader every launch of this server loads its kernel through.
     fn kernels(&mut self) -> &mut KernelLoader<Self::Target>;
@@ -56,6 +56,25 @@ pub trait DeferredRunner: ServerStorage + 'static {
         kernel: &dyn CubeKernel,
         id: &ArtifactId<VariantOf<Self::Target>>,
     ) -> Result<LoadedOf<Self>, LaunchError>;
+
+    /// Loads an owned `kernel` under `id` through [`kernels`](Self::kernels), compiling it on the
+    /// compilation service when it is not loaded.
+    ///
+    /// # Guarantees
+    ///
+    /// Makes any driver context the load needs current first.
+    ///
+    /// # Errors
+    ///
+    /// Why `kernel` failed to validate, compile, prepare, or load, as
+    /// [`KernelLoader::load_owned`] reports it.
+    fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<VariantOf<Self::Target>>,
+    ) -> Result<LoadedOf<Self>, LaunchError> {
+        self.load_kernel(kernel.as_kernel(), id)
+    }
 
     /// Dispatches `loaded`, the kernel `kernel_id` loaded, over `count` with `bindings` on
     /// `stream_id`.

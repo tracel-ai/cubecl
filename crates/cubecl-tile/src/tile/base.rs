@@ -366,13 +366,18 @@ impl Tile {
     /// ([`with_scratch`](Tile::with_scratch)); held otherwise, it takes none. It takes of its
     /// operands' scales what [`accumulator`](Tile::accumulator) takes.
     ///
+    /// `decoded` is the element the fill decodes operands into, unread for an operand it does not
+    /// decode.
+    ///
     /// # Assumptions
     ///
-    /// - As [`accumulator`](Tile::accumulator)'s.
+    /// - As [`accumulator_with_decoded`](Tile::accumulator_with_decoded)'s.
+    /// - `decoded` is given where one operand is fragments already held and the fill decodes the
+    ///   other: held fragments name no element.
     ///
     /// # Guarantees
     ///
-    /// - As [`accumulator`](Tile::accumulator)'s.
+    /// - As [`accumulator_with_decoded`](Tile::accumulator_with_decoded)'s.
     ///
     /// # Panics
     ///
@@ -383,8 +388,9 @@ impl Tile {
         rhs: &Tile,
         #[comptime] semiring: Semiring,
         #[comptime] scratch: Scratch,
+        #[comptime] decoded: Option<ElemType>,
     ) -> Tile {
-        accumulator::rescaled_accumulator::<EA>(self, lhs, rhs, semiring, scratch)
+        accumulator::rescaled_accumulator::<EA>(self, lhs, rhs, semiring, scratch, decoded)
     }
 
     /// What this output sums `lhs · rhs` into under `semiring`, at the element `EA`, opened at
@@ -1012,13 +1018,14 @@ impl Tile {
 impl Tile {
     /// The pair of these values and `scale`: their product, taken where it is read. It reads as
     /// the values do with each multiplied by the one `scale` Broadcasts to it, so every dimension
-    /// `scale` varies along must be one of the values'; one it spans without varying along is read
-    /// at its origin. `c.mul(&g).mul(&t)` is `((c, g), t)`, and `c.mul(&g.mul(&t))` is
+    /// `scale` varies along inside its window must be one of the values'; any other it spans is read
+    /// at the window's origin. `c.mul(&g).mul(&t)` is `((c, g), t)`, and `c.mul(&g.mul(&t))` is
     /// `(c, (g, t))`.
     ///
     /// # Panics
     ///
-    /// Expansion panics when `scale` varies along a dimension the values do not span.
+    /// Expansion panics when `scale` varies inside its window along a dimension the values do not
+    /// span.
     pub fn mul(&self, scale: &Tile) -> Tile {
         scales::mul(self, scale)
     }
@@ -1562,8 +1569,9 @@ impl Tile {
     }
 
     /// The one scale covering the value at `coords` of a tile spanning `values`. A dimension of the
-    /// scales the values do not span is one the scales do not vary along: a sum's scale names the
-    /// operand's dimensions, and is read at the origin of the ones the sum has summed away.
+    /// scales the values do not span is one the scales do not vary along inside their window: a
+    /// sum's scale names the operand's dimensions, and is read at the origin of the ones the sum
+    /// has summed away or its walk holds at one position.
     #[allow(dead_code)] // Reached through its expand, from [`Factor`].
     pub(crate) fn scale_for<S: Numeric>(
         &self,

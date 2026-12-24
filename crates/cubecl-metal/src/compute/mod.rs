@@ -3,6 +3,7 @@ pub(crate) mod capture;
 pub mod context;
 pub(crate) mod driver;
 pub(crate) mod pipelines;
+pub(crate) mod preparer;
 pub mod server;
 pub(crate) mod stream;
 

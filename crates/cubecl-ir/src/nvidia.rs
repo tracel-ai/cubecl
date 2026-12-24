@@ -8,7 +8,8 @@
 use crate::{
     CoordinatePart, ElemType, ElementIndex, ElementPositions, FloatKind, IntKind, UIntKind,
     VectorSize,
-    features::{MmaConfig, ScaledMmaConfig},
+    dialect::matrix::{PLANE_GROUP_M, plane_group_k},
+    features::{MmaConfig, ScaledMmaConfig, WgmmaConfig, WgmmaElems},
     types::matrix::MatrixIdent,
 };
 use alloc::{format, string::String, vec, vec::Vec};
@@ -19,6 +20,9 @@ const REGISTER_BITS: usize = 32;
 
 /// First compute capability with WMMA tensor-core instructions (Volta).
 const WMMA_MINIMUM_VERSION: u32 = 70;
+
+/// The most columns of `N` a plane group MMA takes.
+const WGMMA_N_MAX: u32 = 256;
 
 /// The CUDA toolkit version, spelled as `CUDA_VERSION` spells it: `1000 * major + 10 * minor`.
 ///
@@ -35,6 +39,7 @@ pub struct CudaToolkitVersion(pub u32);
 impl CudaToolkitVersion {
     /// First CUDA toolkit version with PTX ISA 9.1 (CUDA 13.1).
     pub const FIRST_WITH_PTX_ISA_9_1: Self = Self(13010);
+    pub const V12_8: Self = Self(12080);
 }
 
 /// A compute capability, as `cuDeviceGetAttribute` reports it.
@@ -65,6 +70,13 @@ pub struct SmArch {
 }
 
 impl SmArch {
+    /// A Hopper part with its tensor cores, the one architecture with plane group MMA.
+    pub const HOPPER: Self = Self {
+        version: 90,
+        tensor_cores: true,
+        arch_specific: true,
+    };
+
     /// The architecture the runtime probed, with `tensor_cores` as it decided.
     pub fn new(version: u32, tensor_cores: bool) -> Self {
         Self {
@@ -76,12 +88,13 @@ impl SmArch {
     }
 
     /// Whether the die has tensor cores, decided by marketing name where compute capability alone
-    /// cannot tell: GTX-branded Turings report 7.5 like every other Turing and have none.
+    /// cannot tell: TU116 and TU117 report 7.5 like every other Turing and have none.
     ///
     /// # Guarantees
     ///
     /// Returns `false` below compute capability 7.0, `false` at 7.5 when `name` contains `"GTX"`
-    /// (case-insensitively), and `true` otherwise.
+    /// or has the model of a TU117 card sold without that brand as one of its words (both
+    /// case-insensitively), and `true` otherwise.
     pub fn has_tensor_cores(version: u32, name: &str) -> bool {
         has_tensor_cores(version, name)
     }
@@ -110,6 +123,12 @@ impl SmArch {
     /// constant here where the AMD side has to consult a table.
     pub fn plane_dim(&self) -> u32 {
         32
+    }
+
+    /// Whether the part converts FP4 and FP6 itself. They are explicitly not marked as forward
+    /// compatible, only compatible within a major version, so each new major is added by hand.
+    pub fn converts_fp4(&self) -> bool {
+        matches!(self.version / 10, 10..=12)
     }
 
     /// Where the elements a lane holds of operand `ident`, of `elem`, lie in it, in the manual
@@ -186,6 +205,12 @@ impl SmArch {
         supported_mma_combinations(self.version, self.tensor_cores)
     }
 
+    /// The plane group MMA forms this architecture has: Hopper's alone, since Blackwell replaced
+    /// them with `tcgen05`.
+    pub fn supported_wgmma_combinations(&self) -> Vec<WgmmaConfig> {
+        supported_wgmma_combinations(self.version)
+    }
+
     /// Block-scaled manual MMA configurations supported by this architecture and CUDA `toolkit`.
     ///
     /// # Guarantees
@@ -204,15 +229,27 @@ impl SmArch {
 const WMMA_SHAPES: [(u32, u32, u32); 3] = [(16, 16, 16), (32, 8, 16), (8, 32, 16)];
 const FP8_TYPES: [FloatKind; 2] = [FloatKind::E4M3, FloatKind::E5M2];
 const FP6_FP4_TYPES: [FloatKind; 3] = [FloatKind::E3M2, FloatKind::E2M3, FloatKind::E2M1];
+/// Matched as whole words, so that a `T4` or a `T10` is not taken for one of them.
+const UNBRANDED_TU117_MODELS: [&str; 9] = [
+    "T400", "T500", "T550", "T600", "T1000", "T1200", "T2000", "MX450", "MX550",
+];
 
 fn has_tensor_cores(version: u32, name: &str) -> bool {
     match version {
         // Tensor cores arrive with Volta.
         ..WMMA_MINIMUM_VERSION => false,
-        // The GTX-branded Turings are the only later dies without them.
-        75 => !name.to_uppercase().contains("GTX"),
+        // TU116 and TU117 are the only later dies without them.
+        75 => !is_tu11x(name),
         _ => true,
     }
+}
+
+fn is_tu11x(name: &str) -> bool {
+    let name = name.to_uppercase();
+    name.contains("GTX")
+        || name
+            .split_whitespace()
+            .any(|word| UNBRANDED_TU117_MODELS.contains(&word))
 }
 
 fn supported_cmma_combinations(version: u32, tensor_cores: bool) -> Vec<MmaConfig> {
@@ -418,6 +455,53 @@ fn half_depth_bf16_mma_combinations(version: u32) -> Option<MmaConfig> {
     })
 }
 
+fn supported_wgmma_combinations(version: u32) -> Vec<WgmmaConfig> {
+    if version != SmArch::HOPPER.version {
+        return Vec::new();
+    }
+    let f16 = ElemType::Float(FloatKind::F16);
+    let bf16 = ElemType::Float(FloatKind::BF16);
+    let tf32 = ElemType::Float(FloatKind::TF32);
+    let f32 = ElemType::Float(FloatKind::F32);
+    let e4m3 = ElemType::Float(FloatKind::E4M3);
+    let e5m2 = ElemType::Float(FloatKind::E5M2);
+    let s8 = ElemType::Int(IntKind::I8);
+    let u8 = ElemType::UInt(UIntKind::U8);
+    let s32 = ElemType::Int(IntKind::I32);
+
+    // Every form reads 32 bytes of K, and takes any `n` that is a multiple of 8.
+    let config = |a: ElemType, b, cd| WgmmaConfig {
+        elems: WgmmaElems { a, b, cd },
+        m: PLANE_GROUP_M as u32,
+        n_granularity: 8,
+        n_max: WGMMA_N_MAX,
+        k: plane_group_k(a.size()) as u32,
+    };
+
+    let mut configs = vec![
+        config(f16, f16, f16),
+        config(f16, f16, f32),
+        config(bf16, bf16, f32),
+        config(tf32, tf32, f32),
+    ];
+    for a in [e4m3, e5m2] {
+        for b in [e4m3, e5m2] {
+            configs.push(config(a, b, f16));
+            configs.push(config(a, b, f32));
+        }
+    }
+    // Integer forms also take n = 8 and 24, but every other size is a multiple of 16.
+    for a in [s8, u8] {
+        for b in [s8, u8] {
+            configs.push(WgmmaConfig {
+                n_granularity: 16,
+                ..config(a, b, s32)
+            });
+        }
+    }
+    configs
+}
+
 fn supported_scaled_mma_combinations(
     version: u32,
     tensor_cores: bool,
@@ -561,6 +645,12 @@ mod tests {
         ));
         assert!(!SmArch::has_tensor_cores(75, "nvidia geforce gtx 1650"));
         assert!(SmArch::has_tensor_cores(75, "NVIDIA GeForce RTX 2060"));
+    }
+
+    #[test]
+    fn a_model_is_matched_as_a_whole_word() {
+        assert!(!SmArch::has_tensor_cores(75, "Quadro T1000"));
+        assert!(SmArch::has_tensor_cores(75, "Tesla T10"));
     }
 
     #[test]

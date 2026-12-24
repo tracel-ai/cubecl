@@ -1568,11 +1568,11 @@ pub(crate) fn plane_group_pipeline_kernel() -> impl CubeKernel {
         AddressType::U32,
     );
     let mut props = (*device_properties(32)).clone();
-    props.features.matmul.wgmma.extend(
-        crate::nvptx::wgmma::configs(cubecl_core::ir::nvidia::SmArch::new(90, true))
-            .iter()
-            .copied(),
-    );
+    props
+        .features
+        .matmul
+        .wgmma
+        .extend(cubecl_core::ir::nvidia::SmArch::HOPPER.supported_wgmma_combinations());
     plane_group_pipeline::PlaneGroupPipeline::new(
         settings,
         Arc::new(props),
@@ -1614,11 +1614,11 @@ pub(crate) fn plane_group_short_tile_kernel() -> impl CubeKernel {
         AddressType::U32,
     );
     let mut props = (*device_properties(32)).clone();
-    props.features.matmul.wgmma.extend(
-        crate::nvptx::wgmma::configs(cubecl_core::ir::nvidia::SmArch::new(90, true))
-            .iter()
-            .copied(),
-    );
+    props
+        .features
+        .matmul
+        .wgmma
+        .extend(cubecl_core::ir::nvidia::SmArch::HOPPER.supported_wgmma_combinations());
     plane_group_short_tile::PlaneGroupShortTile::new(
         settings,
         Arc::new(props),

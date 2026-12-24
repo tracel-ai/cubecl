@@ -25,7 +25,7 @@ std = [
 [dependencies]
 cubecl-common = { workspace = true }
 cubecl-core = { workspace = true }
-cubecl-ir = { workspace = true }
+cubecl-ir = { workspace = true, features = ["apple"] }
 cubecl-monitoring = { workspace = true, features = [
     "io-accelerator",
 ] }

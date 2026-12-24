@@ -38,6 +38,8 @@ pub(crate) struct KernelArgs {
     pub src_file: Option<LitStr>,
     /// Base traits for a split expand trait
     pub expand_base_traits: Option<String>,
+    /// Force the expand for a trait impl
+    pub force_expand: Flag,
     /// Pass define types explicitly, to allow concrete types instead of auto-generating them
     pub explicit_define: Flag,
     #[darling(default)]
@@ -654,6 +656,19 @@ pub fn strip_ref(ty: Type) -> Type {
             ..paren
         }),
         ty => ty,
+    }
+}
+
+/// Replaces a tuple type behind any references, pointers, groups or parentheses with the
+/// binding `name`, so the argument built from the type passes the tuple as a whole.
+pub fn tuple_to_binding(ty: &mut Type, name: &Ident) {
+    match ty {
+        Type::Group(type_group) => tuple_to_binding(&mut type_group.elem, name),
+        Type::Paren(type_paren) => tuple_to_binding(&mut type_paren.elem, name),
+        Type::Ptr(type_ptr) => tuple_to_binding(&mut type_ptr.elem, name),
+        Type::Reference(type_reference) => tuple_to_binding(&mut type_reference.elem, name),
+        Type::Tuple(_) => *ty = parse_quote![#name],
+        _ => {}
     }
 }
 

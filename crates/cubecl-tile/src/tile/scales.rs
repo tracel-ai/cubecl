@@ -42,15 +42,14 @@ pub fn mul(this: &Tile, scale: &Tile) -> Tile {
 }
 
 /// Refuses `scale` where it varies along a dimension `values` does not span: a dimension the
-/// scales span without varying along it is read at its origin ([`scale_for`]), so a scale
-/// broadcasts by omission.
+/// scales span without varying along it, or in a window of one position, is read at the window's
+/// origin ([`scale_for`]), so a scale broadcasts by omission.
 fn check_scale_varies_within(scope: &Scope, values: &Space, scale: &TileExpand) {
     let projection = scale.clone().__expand_projection_method(scope);
-    let varied: Vec<Dimension> = scale
-        .placement()
-        .space
+    let space = &scale.placement().space;
+    let varied: Vec<Dimension> = space
         .dimensions()
-        .filter(|&dimension| projection.addresses(dimension))
+        .filter(|&dimension| varies_inside(&projection, space, dimension))
         .collect();
     assert!(
         varied.iter().all(|&dimension| values.contains(dimension)),
@@ -59,6 +58,12 @@ fn check_scale_varies_within(scope: &Scope, values: &Space, scale: &TileExpand) 
          the values'",
         values.dimensions().collect::<Vec<_>>()
     );
+}
+
+/// Whether scales laid out by `projection` hold more than one along `dimension` of their window
+/// `space`.
+fn varies_inside(projection: &Projection, space: &Space, dimension: Dimension) -> bool {
+    projection.addresses(dimension) && (space.is_dynamic(dimension) || space.extent(dimension) > 1)
 }
 
 /// [`Tile::factor`].
@@ -630,22 +635,30 @@ pub fn scale_coords(this: &Tile, coords: &Coords<u32>, #[comptime] values: &Spac
         if values.contains(dimension) {
             own.push(coords.at(values.position(dimension)));
         } else {
-            push_unspanned(&mut own, comptime!(&projection), dimension);
+            push_unspanned(
+                &mut own,
+                comptime!(varies_inside(
+                    &projection,
+                    &this.placement().space,
+                    dimension
+                )),
+                dimension,
+            );
         }
     }
     own
 }
 
 /// The coordinate of scales along `dimension`, which the values they scale do not span: the
-/// first, the scales `projection` lays out not varying along it.
+/// first, the scales not varying along it inside their window.
 #[cube]
 fn push_unspanned(
     own: &mut Coords<u32>,
-    #[comptime] projection: &Projection,
+    #[comptime] varies: bool,
     #[comptime] dimension: Dimension,
 ) {
     comptime!(assert!(
-        !projection.addresses(dimension),
+        !varies,
         "Tile::scale_for: these scales vary along {dimension:?}, which the values they \
          scale do not span"
     ));
@@ -994,6 +1007,72 @@ mod tests {
         contract_with_decoded_partner(32);
     }
 
+    /// Held fragments name no element, so a sum of them against packed values takes the one the
+    /// values' fill decodes into.
+    #[test]
+    fn a_rescaled_sum_of_held_fragments_takes_the_decoded_element() {
+        use crate::ops::matmul::instruction::tests::F16;
+        use cubecl::quant::scheme::QuantValue;
+
+        rescaled_sum_runs_on_fragments(F16, |scope, space| {
+            packed(scope, space, Field::Quant(QuantValue::E2M1))
+        });
+    }
+
+    #[test]
+    fn a_rescaled_sum_against_values_staged_as_stored_keeps_their_element() {
+        use cubecl::ir::{ElemType, FloatKind};
+
+        rescaled_sum_runs_on_fragments(ElemType::Float(FloatKind::F32), |scope, space| {
+            Tile::__expand_shared::<half::f16>(scope, Space::new(space), StageStorage::STRIDED)
+        });
+    }
+
+    /// Opens a rescaled sum of held `f16` fragments against `values`, naming `decoded`, on a
+    /// device whose fragments multiply `f16`.
+    fn rescaled_sum_runs_on_fragments(
+        decoded: cubecl::ir::ElemType,
+        values: impl Fn(&Scope, &[(Dimension, usize)]) -> TileExpand,
+    ) {
+        use crate::ops::matmul::instruction::Instruction;
+        use crate::ops::matmul::instruction::tests::rdna;
+        use crate::tile::accumulator::base::Scratch;
+        use cubecl::ir::amd::{AmdMatrixCore, AmdWmma};
+
+        const D: Dimension = Dimension(3);
+        let scope = test_scope();
+        scope.device_properties(std::sync::Arc::new(rdna()));
+        scope.state_mut().target_properties.mma =
+            AmdMatrixCore::Wmma(AmdWmma::Rdna4).mma_properties();
+        let query = Tile::__expand_shared::<half::f16>(
+            &scope,
+            Space::new(&[(M, 16), (D, 16)]),
+            StageStorage::STRIDED,
+        );
+        let held = Tile::__expand_placed_accumulator::<f32>(
+            &scope,
+            Space::new(&[(M, 16), (K, 16)]),
+            0,
+            Vec::new(),
+            &query,
+        );
+        let out = shared(&scope, &[(M, 16), (N, 16)]);
+
+        let sum = out.__expand_rescaled_accumulator_method::<f32>(
+            &scope,
+            &held,
+            &values(&scope, &[(N, 16), (K, 16)]),
+            crate::Semiring::SumProd,
+            Scratch::None,
+            Some(decoded),
+        );
+
+        assert!(matches!(
+            sum.__expand_sum_instruction_method(&scope),
+            Instruction::Mma { .. }
+        ));
+    }
+
     fn contract_with_decoded_partner(k: usize) {
         use crate::Levels;
         use crate::ops::matmul::instruction::tests::{F16, rdna};
@@ -1141,6 +1220,33 @@ mod tests {
             out,
             acc_dimensions,
         )
+    }
+
+    /// Values of `[M]` under scales of `[K, M]`, `held` of them along `K` in the window.
+    fn scaled_through_a_dimension_the_values_lack(held: usize) -> TileExpand {
+        let scope = test_scope();
+        let of_both = Projection::new(&[K, M], &[PhysicalAxisMap::of(K), PhysicalAxisMap::of(M)]);
+        let of_rows = Projection::new(&[M], &[PhysicalAxisMap::of(M)]);
+        let values = gathered(&scope, &[(M, 4)], of_rows);
+        let scales = gathered(&scope, &[(K, held), (M, 4)], of_both);
+        mul::expand(&scope, &values, &scales)
+    }
+
+    /// A window one position wide along a dimension the values lack holds one scale a value.
+    #[test]
+    fn a_scale_held_at_one_position_of_a_dimension_the_values_lack_is_carried() {
+        assert_eq!(
+            scaled_through_a_dimension_the_values_lack(1)
+                .carried_scales()
+                .depth(),
+            1
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "the scales vary along")]
+    fn a_scale_varying_along_a_dimension_the_values_lack_is_refused() {
+        scaled_through_a_dimension_the_values_lack(2);
     }
 
     /// Groups of `8` along `K` nested under block scales vary across the values, so the reader

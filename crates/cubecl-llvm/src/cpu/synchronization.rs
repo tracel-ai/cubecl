@@ -8,7 +8,10 @@ use crate::{
     prelude::*,
 };
 use cubecl_core::{
-    ir::dialect::synchronization::{SyncOp, SyncScope},
+    ir::{
+        dialect::synchronization::SyncScope, interfaces::Synchronizes,
+        rewrite::visit_all_ops_with_interface,
+    },
     prelude::*,
 };
 use pliron::dict_key;
@@ -79,8 +82,8 @@ pub fn lower_sync_cube(scope: &Scope, op: Ptr<Operation>) {
 
 pub fn uses_cube_barrier(ctx: &Context, op: Ptr<Operation>) -> bool {
     let mut found = false;
-    visit_all_ops_of_type::<SyncOp, _>(ctx, &mut found, op, |ctx, found, sync| {
-        *found |= sync.scope(ctx).0 >= SyncScope::Cube;
+    visit_all_ops_with_interface::<dyn Synchronizes, _>(ctx, &mut found, op, |ctx, found, sync| {
+        *found |= sync.maximum_scope(ctx) >= SyncScope::Cube;
     });
     found
 }

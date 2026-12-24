@@ -5,13 +5,9 @@ use crate::{
 use cubecl_common::device::{Device, DeviceService};
 use cubecl_core::{
     device::{DeviceId, ServerUtilitiesHandle},
-    ir::{
-        DeviceIdentity, DeviceProperties, HardwareProperties, MemoryDeviceProperties,
-        PhysicalDevice, RegistryEntryId, TargetProperties,
-    },
+    ir::{PhysicalDevice, RegistryEntryId, TargetProperties, devices::metal::MetalDeviceReport},
     zspace::{Shape, Strides, striding::has_pitched_row_major_strides},
 };
-use cubecl_cpp::metal::mma::mma_properties_metal;
 use cubecl_monitoring::{
     DevicePower, DeviceTemperature, DeviceUtilization, UtilizationUnavailable,
     gpu_utilization::CardCounters,
@@ -32,80 +28,10 @@ impl DeviceService for MetalComputeServer {
 
         ensure_metal3(&metal_device);
 
-        use cubecl_common::profile::TimingMethod;
-
-        // Metal states no total, only the working set it recommends a device
-        // stay under before it starts paging, around two thirds of unified
-        // memory on Apple silicon. That is the budget `max_memory` asks for.
-        // Apple silicon GPUs (`Apple7` and later) require only 4-byte buffer
-        // offset alignment, so 32 bytes covers the widest vectorized loads
-        // (`vec4<f64>`) while letting narrow tensor slices stay zero-copy;
-        // older Metal families keep the 256-byte constant-buffer alignment.
-        let alignment = if metal_device.supportsFamily(MTLGPUFamily::Apple7) {
-            32
-        } else {
-            256
-        };
-        let mem_props =
-            MemoryDeviceProperties::new((*metal_device).maxBufferLength() as u64, alignment)
-                .with_max_memory((*metal_device).recommendedMaxWorkingSetSize());
-
-        let hardware_props = HardwareProperties {
-            load_width: 128,
-            vector_register_count: None,
-            max_unit_register_count: metal_device
-                .supportsFamily(MTLGPUFamily::Apple7)
-                .then_some(128),
-            plane_size_min: 32,
-            plane_size_max: 32,
-            // Metal allows 31 buffer bindings; one is reserved for the per-kernel info buffer.
-            max_bindings: 30,
-            max_shared_memory_size: (*metal_device).maxThreadgroupMemoryLength(),
-            max_cube_count: (u32::MAX, u32::MAX, u32::MAX),
-            max_units_per_cube: (*metal_device).maxThreadsPerThreadgroup().width as u32,
-            max_cube_dim: {
-                let size = (*metal_device).maxThreadsPerThreadgroup();
-                (size.width as u32, size.height as u32, size.depth as u32)
-            },
-            // Metal reports no core count; the GPU's driver states it in the I/O Registry.
-            #[cfg(target_os = "macos")]
-            num_streaming_multiprocessors: cubecl_monitoring::gpu_utilization::gpu_core_count(
-                RegistryEntryId::new(metal_device.registryID()),
-            ),
-            #[cfg(not(target_os = "macos"))]
-            num_streaming_multiprocessors: None,
-            num_tensor_cores: None,
-            min_tensor_cores_dim: None,
-            num_cpu_cores: None,
-            num_cpu_physical_cores: None,
-            last_level_cache_size: None,
-            max_vector_size: 4,
-            cube_mma_reserved_shared_memory: 0,
-        };
-
-        // Metal is the one backend where the display name *is* the fingerprint:
-        // the MSL is emitted from device-derived compilation options, so the
-        // device's own name is what keeps sources built for another GPU out.
-        // `MetalPipelines` builds the same `msl_{name}` namespace from the same
-        // string.
-        let device_name = metal_device.name().to_string();
-        let physical = physical_device(&metal_device);
-
-        let mut device_props = DeviceProperties::new(
-            Default::default(),
-            mem_props.clone(),
-            hardware_props,
-            TimingMethod::Device,
-            DeviceIdentity {
-                fingerprint: format!("msl_{device_name}"),
-                name: device_name,
-                physical: Some(physical),
-            },
-        );
-
-        cubecl_cpp::metal::register_metal_features(&mut device_props);
-        device_props.features.host_memory_import = true;
-        device_props.features.file_memory_import = metal_device.hasUnifiedMemory();
+        let report = read_report(&metal_device);
+        log::debug!("{report:?}");
+        let device_props = report.device_properties();
+        let mem_props = device_props.memory.clone();
 
         let logger = std::sync::Arc::new(cubecl_server::logging::ServerLogger::default());
         let allocator = ContiguousMemoryLayoutPolicy::new(mem_props.alignment as usize);
@@ -144,9 +70,7 @@ impl Runtime for MetalRuntime {
     }
 
     fn target_properties() -> TargetProperties {
-        TargetProperties {
-            mma: mma_properties_metal(),
-        }
+        MetalDeviceReport::target_properties()
     }
 
     fn enumerate_devices(type_id: u16) -> Vec<DeviceId> {
@@ -203,6 +127,34 @@ impl Runtime for MetalRuntime {
         description.max_memory = Some((*metal_device).recommendedMaxWorkingSetSize());
         description.physical = Some(physical_device(&metal_device));
         Some(description)
+    }
+}
+
+/// Asks Metal everything a device's properties are decided from.
+fn read_report(metal_device: &ProtocolObject<dyn MTLDevice>) -> MetalDeviceReport {
+    let threads = metal_device.maxThreadsPerThreadgroup();
+    MetalDeviceReport {
+        name: metal_device.name().to_string(),
+        supports_apple7: metal_device.supportsFamily(MTLGPUFamily::Apple7),
+        supports_apple10: metal_device.supportsFamily(MTLGPUFamily::Apple10),
+        supports_metal4: metal_device.supportsFamily(MTLGPUFamily::Metal4),
+        unified_memory: metal_device.hasUnifiedMemory(),
+        max_buffer_bytes: metal_device.maxBufferLength() as u64,
+        recommended_max_working_set_bytes: metal_device.recommendedMaxWorkingSetSize(),
+        max_shared_memory_bytes: metal_device.maxThreadgroupMemoryLength(),
+        max_cube_dim: (
+            threads.width as u32,
+            threads.height as u32,
+            threads.depth as u32,
+        ),
+        // Metal reports no core count; the GPU's driver states it in the I/O Registry.
+        #[cfg(target_os = "macos")]
+        core_count: cubecl_monitoring::gpu_utilization::gpu_core_count(RegistryEntryId::new(
+            metal_device.registryID(),
+        )),
+        #[cfg(not(target_os = "macos"))]
+        core_count: None,
+        physical: Some(physical_device(metal_device)),
     }
 }
 

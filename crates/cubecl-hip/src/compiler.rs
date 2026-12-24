@@ -1,6 +1,6 @@
 //! Selecting between the HIP C++ backend and the LLVM backend.
 
-use cubecl_core::ir::amd::GfxArch;
+use cubecl_core::ir::{amd::GfxArch, devices::Codegen};
 use cubecl_core::prelude::KernelDefinition;
 #[cfg(feature = "cpp")]
 use cubecl_cpp::shared::CompilationOptions;
@@ -23,6 +23,16 @@ pub enum HipBackend {
     /// Lower through pliron and LLVM to a linked AMD code object.
     #[cfg_attr(not(feature = "cpp"), default)]
     Llvm,
+}
+
+impl From<HipBackend> for Codegen {
+    fn from(backend: HipBackend) -> Self {
+        match backend {
+            #[cfg(feature = "cpp")]
+            HipBackend::Cpp => Codegen::Cpp,
+            HipBackend::Llvm => Codegen::Llvm,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

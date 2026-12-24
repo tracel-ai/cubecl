@@ -45,6 +45,14 @@ pub(crate) fn handle_command(
             None,
             "std with exclusive_memory_only",
         )?;
+        // cubecl-ir with every vendor's device tables, none of which needs a driver.
+        build_helpers::custom_crates_tests(
+            vec!["cubecl-ir"],
+            vec!["--features", "nvidia,amd,apple", "--lib"],
+            None,
+            None,
+            "device tables",
+        )?;
         // cubecl-cpp with its CUDA and HIP targets enabled alongside the default Metal one.
         build_helpers::custom_crates_tests(
             vec!["cubecl-cpp"],

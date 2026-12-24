@@ -732,6 +732,16 @@ fn try_create_compute_server<C: WgpuCompiler>(
         adapter_info.subgroup_max_size = 128;
     }
 
+    #[cfg(feature = "spirv")]
+    let plane_size = backend::vulkan::plane_size::PlaneSizer::plane_size(&setup.device);
+    #[cfg(not(feature = "spirv"))]
+    let plane_size: Option<u32> = None;
+    #[cfg(feature = "spirv")]
+    {
+        adapter_info.subgroup_min_size = plane_size.unwrap_or(adapter_info.subgroup_min_size);
+        adapter_info.subgroup_max_size = plane_size.unwrap_or(adapter_info.subgroup_max_size);
+    }
+
     // WebGPU states no capacity. `register_features` fills it in where the
     // backend's own API states one and this build enabled that backend:
     // `spirv` for Vulkan, `msl` for Metal.
@@ -798,7 +808,13 @@ fn try_create_compute_server<C: WgpuCompiler>(
     // SPIR-V store on. Reported unconditionally, even in a WGSL-only build that
     // persists no compiled code: the measurement caches (autotune, throughput)
     // are named by it beside the adapter name, which alone is not an identity.
-    let fingerprint = format!("spirv_{}_{}", adapter_info.vendor, adapter_info.device);
+    // A requested plane size is part of it, since what was measured under the driver's own choice
+    // does not hold at another width.
+    let requested_plane = plane_size.map_or_else(String::new, |size| format!("_plane{size}"));
+    let fingerprint = format!(
+        "spirv_{}_{}{requested_plane}",
+        adapter_info.vendor, adapter_info.device
+    );
 
     let mut device_props = DeviceProperties::new(
         Default::default(),
@@ -840,8 +856,8 @@ fn try_create_compute_server<C: WgpuCompiler>(
             backend::vulkan::host_memory::HostImporter::new(&setup.device).has_extension();
     }
 
-    // PATCH: remove once wgpu supports `VK_EXT_subgroup_size_control` and this runtime requires
-    // full subgroups, so the adapter commits to an exact width on its own.
+    // PATCH: remove once wgpu supports `VK_EXT_subgroup_size_control`, so that a device this
+    // runtime did not open through Vulkan itself can also be asked for one width.
     //
     // A 32 to 64 plane range with plane ops is AMD RDNA under Vulkan: the driver may compile a
     // shader wave32 or wave64, so the range is honest and a kernel needing one width rightly

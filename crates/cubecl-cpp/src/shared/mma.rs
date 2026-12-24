@@ -1,9 +1,6 @@
 use cubecl_core::{
     cmma::{MatrixIdent, MatrixLayout, MatrixShape},
-    ir::{
-        DeviceProperties,
-        features::{MmaConfig, ScaledMmaConfig},
-    },
+    ir::features::{MmaConfig, ScaledMmaConfig},
 };
 
 pub type SupportedMmaCombinations = Vec<MmaConfig>;
@@ -15,33 +12,6 @@ pub trait Architecture {
     fn is_mfma_capable(&self) -> bool;
     fn get_version(&self) -> u32 {
         0
-    }
-}
-
-pub fn register_wmma_features(
-    supported_combinations: SupportedMmaCombinations,
-    properties: &mut DeviceProperties,
-) {
-    for config in supported_combinations {
-        properties.features.matmul.cmma.insert(config);
-    }
-}
-
-pub fn register_mma_features(
-    supported_combinations: SupportedMmaCombinations,
-    properties: &mut DeviceProperties,
-) {
-    for config in supported_combinations {
-        properties.features.matmul.mma.insert(config);
-    }
-}
-
-pub fn register_scaled_mma_features(
-    supported_combinations: SupportedScaledMmaCombinations,
-    properties: &mut DeviceProperties,
-) {
-    for config in supported_combinations {
-        properties.features.matmul.scaled_mma.insert(config);
     }
 }
 

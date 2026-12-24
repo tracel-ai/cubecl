@@ -4,7 +4,9 @@ use crate::compiler::wgsl::{
     builtin::{LowerBuiltinsPass, WorkgroupLayout},
     lower::LowerOpsWgslPass,
     metadata::declare_info,
-    rewrite_args, shared_memory_size, types,
+    rewrite_args, shared_memory_size,
+    to_wgsl::OpToWgsl,
+    types,
 };
 use cubecl_server::kernel::BufferIOAttr;
 
@@ -198,11 +200,13 @@ impl WgslCompiler {
 
         verify_operation(module.get_operation(), &ctx)?;
 
+        let source = module.to_wgsl(&ctx);
+
         Ok(ComputeShader {
             buffers,
             io,
             shared_memory_size,
-            ctx,
+            source,
         })
     }
 }

@@ -1,14 +1,15 @@
-//! The half of CUDA's compilation that runs where the server does: the PTX
-//! stores, and the modules loaded from what they hold.
+//! The half of CUDA's compilation that runs on the device thread: building the
+//! sharing and persistence descriptor, and loading modules into the active context.
 
 use crate::compiler::CudaBackend;
-use crate::compute::artifact::{CudaArtifact, CudaArtifactCompiler};
+use crate::compute::artifact::{CudaArtifact, CudaArtifactCompiler, CudaArtifactTarget};
 use crate::compute::events::{driver_error, poisons_device};
 use cubecl_core::{ir::settings::DebugInfo, prelude::*};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_server::compiler::{
-    ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
+    ArtifactId, ArtifactRoot, CompilationError, CompilationScope, DeviceLoader, DirectPreparation,
+    PersistenceSpec, StoreNames, TargetDescriptor,
 };
 use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
@@ -16,15 +17,11 @@ use cudarc::driver::sys::CUfunc_st;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Arc;
 
-/// Loads CUDA modules for one device, from the PTX store when it holds the
-/// kernel and from [`CudaArtifactCompiler`] when it does not.
+/// Loads CUDA modules on one device thread, falling back to local PTX assembly when a persisted
+/// cubin was produced by a newer driver than the one running here.
 #[derive(Debug)]
-pub struct CudaModules {
-    compiler: CudaArtifactCompiler,
-    /// PTX kept by kernel and by C++ source, so a kernel expanding to text
-    /// already compiled skips NVRTC. The LLVM backend emits PTX directly, so
-    /// there is no source to keep it by.
-    ptx_store: ArtifactStore<CudaArtifact>,
+pub struct CudaDeviceLoader {
+    compiler: Arc<CudaArtifactCompiler>,
 }
 
 /// A loaded CUDA function and what launching it needs.
@@ -41,58 +38,63 @@ pub struct CudaCompiledKernel {
     pub io: Option<Arc<[BufferIOAttr]>>,
 }
 
-impl CudaModules {
-    /// `backend` is which one compiles here; see [`cache_namespace`].
-    pub fn new(compiler: CudaArtifactCompiler, backend: CudaBackend) -> Self {
-        let target = compiler.target();
+impl CudaDeviceLoader {
+    /// Creates a device loader backed by `compiler` for driver-downgrade PTX re-assembly.
+    pub fn new(compiler: Arc<CudaArtifactCompiler>) -> Self {
+        Self { compiler }
+    }
+
+    /// Builds the cross-device sharing scope and persistent store specification for `target` and
+    /// `backend`; see [`cache_namespace`].
+    ///
+    /// # Assumptions
+    ///
+    /// `target.options.arch` and `target.options.cpp` match the active device and `backend`.
+    pub fn target_descriptor(
+        target: CudaArtifactTarget<'_>,
+        backend: CudaBackend,
+    ) -> TargetDescriptor {
         let fingerprint = cache_namespace(
             &format!("ptx_sm{}", target.arch.version()),
             backend,
             target.options.ptx_version,
             target.options.opt_level,
         );
+        let base_scope = CompilationScope::from_root(ArtifactRoot::Cuda, &fingerprint);
+        let scope = compilation_scope_for(
+            base_scope.as_str(),
+            target.arch,
+            target.options.info_by_value,
+        );
 
-        Self {
-            ptx_store: ArtifactStore::with_sources(
-                StoreNames {
+        TargetDescriptor {
+            scope: Some(scope),
+            persistence: PersistenceSpec::ByKernelAndSource {
+                names: StoreNames {
                     kernels: ArtifactRoot::Cuda,
                     sources: ArtifactRoot::CudaSources,
                 },
                 fingerprint,
-            ),
-            compiler,
+            },
         }
     }
 }
 
-impl CompilationTarget for CudaModules {
+impl DeviceLoader for CudaDeviceLoader {
     type Compiler = CudaArtifactCompiler;
+    type Preparer = DirectPreparation<(), CudaArtifact>;
     type Loaded = CudaCompiledKernel;
-
-    fn compiler(&self) -> &CudaArtifactCompiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
-        self.ptx_store.persists()
-    }
-
-    fn stored(&mut self, id: &ArtifactId<()>) -> Option<CudaArtifact> {
-        self.ptx_store.take(&id.kernel)
-    }
-
-    fn stored_for_source(&mut self, source: &str) -> Option<CudaArtifact> {
-        self.ptx_store.take_by_source(source)
-    }
 
     fn load(
         &mut self,
         id: &ArtifactId<()>,
+        _prepared: (),
         artifact: &CudaArtifact,
     ) -> Result<CudaCompiledKernel, CompilationError> {
         dump_ptx(&id.kernel, &artifact.entrypoint_name, &artifact.ptx);
 
-        let func_name = CString::new(artifact.entrypoint_name.clone()).unwrap();
+        let func_name = CString::new(artifact.entrypoint_name.clone())
+            .expect("kernel entrypoint name should not contain interior nul bytes");
         let line_info = id.kernel.debug_info() != DebugInfo::None;
         // A stored environment may carry machine code from a newer driver than this one, which
         // refuses it: the PTX is then assembled again here, and the spills of what it assembles
@@ -123,10 +125,25 @@ impl CompilationTarget for CudaModules {
             io: artifact.io.clone().map(Arc::from),
         })
     }
+}
 
-    fn store(&mut self, id: &ArtifactId<()>, artifact: CudaArtifact, source: Option<&str>) -> bool {
-        self.ptx_store.keep(&id.kernel, artifact, source)
-    }
+/// Builds the cross-device compilation scope from `store_scope`, `arch`, and `info_by_value`,
+/// distinguishing GPUs that share an SM version but differ in tensor-core support (such as
+/// `sm_75` GTX vs RTX/Tesla) or metadata parameter passing layout.
+fn compilation_scope_for(
+    store_scope: &str,
+    arch: cubecl_core::ir::nvidia::SmArch,
+    info_by_value: bool,
+) -> CompilationScope {
+    let tc = match arch.tensor_cores() {
+        true => "tc",
+        false => "notc",
+    };
+    let info = match info_by_value {
+        true => "ibv",
+        false => "ibuf",
+    };
+    CompilationScope::new(format!("{store_scope}-{tc}-{info}"))
 }
 
 /// The namespace a backend's compiled artifacts live under.
@@ -230,8 +247,9 @@ fn dump_file_name(kernel_id: &KernelId, entrypoint: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DUMP_NAME_MAX_BYTES, cache_namespace, dump_file_name};
+    use super::{DUMP_NAME_MAX_BYTES, cache_namespace, compilation_scope_for, dump_file_name};
     use crate::compiler::CudaBackend;
+    use cubecl_core::ir::nvidia::SmArch;
     use cubecl_core::prelude::KernelId;
     use cubecl_llvm::nvptx::ptx_version::PtxVersion;
     use cubecl_server::config::compilation::OptimizationLevel;
@@ -343,6 +361,59 @@ mod tests {
         assert_eq!(
             dump_file_name(&id, "../dir/kernel.ptx"),
             id.entrypoint_name("___dir_kernel_ptx"),
+        );
+    }
+
+    #[test]
+    fn compilation_scope_separates_tensor_core_support() {
+        assert_ne!(
+            compilation_scope_for("cuda/ptx_sm75-llvm", SmArch::new(75, true), true),
+            compilation_scope_for("cuda/ptx_sm75-llvm", SmArch::new(75, false), true),
+        );
+    }
+
+    #[test]
+    fn compilation_scope_separates_info_by_value() {
+        assert_ne!(
+            compilation_scope_for("cuda/ptx_sm86-llvm", SmArch::new(86, true), true),
+            compilation_scope_for("cuda/ptx_sm86-llvm", SmArch::new(86, true), false),
+        );
+    }
+
+    #[test]
+    fn target_descriptor_sets_cuda_persistence_and_scope() {
+        let options = crate::compiler::CudaCompilationOptions {
+            info_by_value: true,
+            ptx_version: None,
+            opt_level: OptimizationLevel::O3,
+            ..Default::default()
+        };
+        let target = crate::compute::artifact::CudaArtifactTarget {
+            options: &options,
+            arch: SmArch::new(86, true),
+        };
+        let descriptor = super::CudaDeviceLoader::target_descriptor(target, CudaBackend::Llvm);
+        let expected_base = cubecl_server::compiler::CompilationScope::from_root(
+            cubecl_server::compiler::ArtifactRoot::Cuda,
+            "ptx_sm86-llvm",
+        );
+        assert_eq!(
+            descriptor.scope,
+            Some(compilation_scope_for(
+                expected_base.as_str(),
+                SmArch::new(86, true),
+                true,
+            )),
+        );
+        assert_eq!(
+            descriptor.persistence,
+            cubecl_server::compiler::PersistenceSpec::ByKernelAndSource {
+                names: cubecl_server::compiler::StoreNames {
+                    kernels: cubecl_server::compiler::ArtifactRoot::Cuda,
+                    sources: cubecl_server::compiler::ArtifactRoot::CudaSources,
+                },
+                fingerprint: "ptx_sm86-llvm".to_string(),
+            }
         );
     }
 }
