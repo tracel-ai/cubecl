@@ -11,9 +11,11 @@ use cubecl_environment::stream::StreamId;
 /// - No lookup creates a stream: resolving created the current one.
 /// - Once dropped, the memory of other streams the current stream's work binds stays alive until
 ///   that work is done, or, while it records, for the life of the graph it seals into.
+/// - Once [`settle_releases`](Self::settle_releases) returns, no release of the current stream
+///   is still waited on.
 pub struct ResolvedStreams<'a, B: EventStreamSyncer> {
     tainter: &'a mut PoolTainter<EventStreamCreator<B>>,
-    gc: &'a GarbageCollector<B>,
+    gc: &'a mut GarbageCollector<B>,
     current: StreamId,
     cursor: u64,
     pinned: SharedMemoryBindings,
@@ -79,6 +81,12 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
         self.tainter.parts().pool.stream_ids()
     }
 
+    /// Block until no event of the current stream is waited on to release memory.
+    pub fn settle_releases(&self) {
+        let slot = self.tainter.parts().pool.slot_of(&self.current);
+        self.gc.settle(slot);
+    }
+
     /// Every created stream; never creates one.
     pub fn all(&self) -> impl Iterator<Item = &B::Stream> {
         self.tainter
@@ -94,7 +102,7 @@ impl<'a, B: EventStreamSyncer> ResolvedStreams<'a, B> {
     /// work is done.
     pub(crate) fn new(
         tainter: &'a mut PoolTainter<EventStreamCreator<B>>,
-        gc: &'a GarbageCollector<B>,
+        gc: &'a mut GarbageCollector<B>,
         current: StreamId,
         cursor: u64,
         pinned: SharedMemoryBindings,

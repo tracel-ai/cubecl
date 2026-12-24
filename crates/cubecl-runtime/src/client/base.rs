@@ -928,6 +928,9 @@ impl Client {
     /// the window: a request the pools cannot serve from what the planning run
     /// left fails the capture, which is what planning exists to avoid.
     ///
+    /// On HIP, opening can block until the work the stream already queued on memory of other
+    /// streams is done, and any such work other streams queued before it.
+    ///
     /// # Guarantees
     ///
     /// A capture that was prepared is over when it fails.
