@@ -461,11 +461,7 @@ impl Server for DescribedServer {
     }
 
     fn stream_ids(&self) -> Vec<StreamId> {
-        // Metal's server keeps the trait's answer, the caller's stream alone.
-        match self.metal {
-            true => Vec::from([StreamId::current()]),
-            false => self.streams.stream_ids().collect(),
-        }
+        self.streams.stream_ids().collect()
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {

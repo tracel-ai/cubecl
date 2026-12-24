@@ -6,7 +6,7 @@ use cubecl_common::bytes::Bytes;
 use cubecl_core::prelude::*;
 use cubecl_described::{CardReport, DescribedRuntime};
 use cubecl_environment::future::block_on;
-use cubecl_ir::devices::Codegen;
+use cubecl_ir::devices::{Codegen, metal::MetalDeviceReport};
 use cubecl_server::{
     device::DescribedDevice,
     memory_management::{MemoryScope, StreamMemoryReport},
@@ -187,6 +187,32 @@ fn a_cleanup_gives_back_the_pages_of_every_stream() {
     client.memory_cleanup().expect("nothing records a graph");
 
     assert_eq!(reserved_bytes(&client), 0);
+}
+
+#[test]
+fn a_metal_device_report_counts_another_stream() {
+    let report = MetalDeviceReport {
+        name: "Apple M5".into(),
+        supports_apple7: true,
+        supports_apple10: true,
+        supports_metal4: true,
+        unified_memory: true,
+        max_buffer_bytes: 8 << 30,
+        recommended_max_working_set_bytes: 11 << 30,
+        max_shared_memory_bytes: 32 << 10,
+        max_cube_dim: (1024, 1024, 1024),
+        core_count: None,
+        physical: None,
+    };
+    let device = DescribedRuntime::describe(CardReport::Metal { report })
+        .expect("the report should describe a card");
+    let client = DescribedRuntime::client(&device);
+    let (holding, asking) = (on_stream(&client, 1), on_stream(&client, 2));
+
+    let held = holding.empty(1 << 20);
+
+    assert!(in_use_bytes(&asking) >= 1 << 20);
+    drop(held);
 }
 
 #[test]
