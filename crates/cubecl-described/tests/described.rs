@@ -383,6 +383,42 @@ fn a_buffer_shared_by_two_streams_is_counted_the_same_every_run() {
 }
 
 #[test]
+fn a_drop_after_an_allocation_never_lends_it_memory() {
+    const BYTES: u64 = 100 << 20;
+    let peaks: HashSet<u64> = (0..50)
+        .map(|_| {
+            let client = DescribedRuntime::client(&card(1 << 30));
+            client.take_memory_peak_bytes();
+            let first = client.empty(BYTES as usize);
+            let second = client.empty(BYTES as usize);
+            drop(first);
+            let third = client.empty(BYTES as usize);
+            drop((second, third));
+            client.take_memory_peak_bytes().expect("a described card")
+        })
+        .collect();
+
+    assert_eq!(peaks.len(), 1, "{peaks:?}");
+    assert!(peaks.iter().all(|&peak| peak >= 2 * BYTES), "{peaks:?}");
+}
+
+#[test]
+fn a_buffer_is_allocated_from_inside_a_device_task() {
+    let client = DescribedRuntime::client(&card(1 << 30));
+    let other = DescribedRuntime::client(&card(1 << 30));
+
+    let buffers = client.exclusive(|| [client.empty(8), other.empty(8)]);
+
+    let [own, others] = buffers.expect("both devices answer");
+    client
+        .check([&own])
+        .expect("the device's own thread allocates");
+    other
+        .check([&others])
+        .expect("another device's thread allocates");
+}
+
+#[test]
 fn a_graph_holds_what_it_writes_until_it_is_dropped() {
     let client = DescribedRuntime::client(&card(1 << 30));
     let target = client.empty(100 << 20);
@@ -411,8 +447,6 @@ fn the_memory_peak_holds_what_no_report_saw() {
     client.take_memory_peak_bytes();
 
     let temporaries = [&client, &other].map(|client| client.empty(TEMPORARY_BYTES as usize));
-    // A buffer dropped before the server allocates the next one would lend it its memory.
-    client.flush().expect("nothing was refused");
     drop(temporaries);
     client.memory_cleanup().expect("nothing records a graph");
     launch_copy(&client, &input, &output, CubeDim::new_1d(2));

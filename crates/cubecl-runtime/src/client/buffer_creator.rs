@@ -154,6 +154,9 @@ impl<'a> BufferCreator<'a> {
     /// Allocates `base` on the device, then runs `then` there with the stream, unless the
     /// allocation failed: memory that was not initialized cannot be written, and the buffer
     /// carries the failure to the next sync point.
+    ///
+    /// Where no kernel runs, it returns once the device thread is done, so the allocation reuses
+    /// only what was dropped before it and the memory peak does not depend on timing.
     pub fn fill(
         &self,
         base: Handle,
@@ -161,11 +164,15 @@ impl<'a> BufferCreator<'a> {
     ) {
         let stream_id = self.stream_id;
         let (size, memory) = (base.size(), base.memory);
-        self.client.device().submit(move |server| {
+        let task = move |server: &mut (dyn Server + 'static)| {
             if server.initialize_memory(memory, size, stream_id).is_ok() {
                 then(server, stream_id);
             }
-        });
+        };
+        match self.client.runs_kernels() {
+            true => self.client.device().submit(task),
+            false => self.submit_and_wait(task),
+        }
     }
 
     /// Writes `data` into `handle`, in place.
@@ -225,6 +232,16 @@ impl<'a> BufferCreator<'a> {
                     cleaned => Ok(first.and(cleaned)),
                 })?
         }))
+    }
+}
+
+impl BufferCreator<'_> {
+    fn submit_and_wait(&self, task: impl FnOnce(&mut (dyn Server + 'static)) + Send) {
+        if let Err(error) = self.client.device().submit_blocking(task)
+            && !error.is_closed()
+        {
+            error.resume();
+        }
     }
 }
 
