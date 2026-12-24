@@ -87,7 +87,7 @@ impl<B: EventStreamSyncer> MultiStream<B> {
         let (pinned, cursor) = self.aligner.align(&mut self.tainter, stream_id, handles)?;
         Ok(ResolvedStreams::new(
             &mut self.tainter,
-            &self.gc,
+            &mut self.gc,
             stream_id,
             cursor,
             pinned,

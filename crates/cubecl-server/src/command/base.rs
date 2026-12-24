@@ -200,6 +200,11 @@ impl<'a, D: Driver> Command<'a, D> {
         stream.drop_queue().flush(|| D::Stream::fence(signal));
     }
 
+    /// [`ResolvedStreams::settle_releases`] for this command's stream.
+    pub fn settle_releases(&self) {
+        self.streams.settle_releases();
+    }
+
     /// Set the [`MemoryAllocationMode`] for the current stream.
     pub fn allocation_mode(&mut self, mode: MemoryAllocationMode) {
         self.streams.current_mut().device_memory_mut().mode(mode)
