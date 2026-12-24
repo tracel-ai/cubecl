@@ -44,9 +44,10 @@ impl CardRegistrar {
         if first + described.len() > limit_count {
             return Err(DescribeError::TooManyCards { limit_count });
         }
-        for (kind, mut card) in described {
+        for mut card in described {
             // Leaked once per card: a server's name is `'static`, and a card outlives its servers.
-            card.name = Box::leak(format!("described-{kind}-{}", cards.len()).into_boxed_str());
+            let name = format!("described-{}-{}", card.name, cards.len());
+            card.name = Box::leak(name.into_boxed_str());
             card.transport = group.transport.clone();
             cards.push(card);
         }
@@ -64,17 +65,14 @@ impl CardRegistrar {
 }
 
 impl CardRegistrar {
-    /// The card of `description` and the kind of its runtime, not yet named or linked.
-    fn describe(description: CardDescription) -> Result<(&'static str, Card), DescribeError> {
+    /// The card of `description`, named by its runtime's kind alone and not yet linked.
+    fn describe(description: CardDescription) -> Result<Card, DescribeError> {
         let CardDescription { report, free_bytes } = description;
         let properties = report.to_device_properties()?;
         let target_properties = report.to_target_properties();
-        let mut description = Self::description(&report);
+        let mut description = Self::device_description(&report);
         description.max_memory = properties.memory.max_memory();
-        let capacity_bytes = match free_bytes {
-            None => description.max_memory,
-            Some(free) => Some(description.max_memory.map_or(free, |total| total.min(free))),
-        };
+        let capacity_bytes = description.max_memory.into_iter().chain(free_bytes).min();
         // HIP's server reads no free figure from its driver, those of CUDA and Metal do.
         let (kind, metal, info_upload, reads_free_bytes) = match report {
             CardReport::Hip { .. } => ("hip", false, InfoUpload::Whole, false),
@@ -95,11 +93,11 @@ impl CardRegistrar {
             transport: None,
         };
 
-        Ok((kind, card))
+        Ok(card)
     }
 
     /// The card as its driver would name it, its memory left to its properties.
-    fn description(report: &CardReport) -> DeviceDescription {
+    fn device_description(report: &CardReport) -> DeviceDescription {
         let (name, integrated, physical) = match report {
             CardReport::Hip { report, .. } => (&report.name, report.integrated, &report.physical),
             CardReport::Cuda { report, .. } => (&report.name, false, &report.physical),
