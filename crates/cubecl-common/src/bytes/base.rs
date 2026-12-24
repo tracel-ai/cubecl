@@ -478,13 +478,12 @@ impl Bytes {
     /// # Errors
     ///
     /// [`AllocationError::OutOfMemory`] when `allocator` has no memory for `capacity` bytes at
-    /// `align`, or `align` is not a power of two.
+    /// `align`, `align` is not a power of two, or `capacity` is too large for a layout.
     pub fn with_capacity_in(
         allocator: &'static dyn BufferAllocator,
         capacity: usize,
         align: usize,
     ) -> Result<Self, AllocationError> {
-        let capacity = capacity.next_multiple_of(align.max(1));
         let provider = AllocatorMemoryProvider::with_capacity(allocator, capacity, align)?;
         Ok(Self {
             accessor: Accessor {

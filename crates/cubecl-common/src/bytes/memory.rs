@@ -22,6 +22,19 @@ pub enum Memory {
     Other(Box<dyn MemoryProvider>),
 }
 
+/// The layout of `capacity` bytes rounded up to a multiple of `align`, at `align`.
+///
+/// # Errors
+///
+/// [`AllocationError::OutOfMemory`] when `align` is not a power of two, or the rounded size is
+/// too large for a layout.
+pub fn padded_layout(capacity: usize, align: usize) -> Result<Layout, AllocationError> {
+    // A valid layout's size still fits once rounded, so the padding can't overflow.
+    Layout::from_size_align(capacity, align)
+        .map(|layout| layout.pad_to_align())
+        .map_err(|_| AllocationError::OutOfMemory)
+}
+
 impl Memory {
     /// `capacity` bytes, none of them initialized, in the same memory as this: from the same
     /// allocator, or the global allocator when this memory has none of its own to allocate
@@ -32,16 +45,18 @@ impl Memory {
     /// [`AllocationError::OutOfMemory`] when the memory has no room for them, or `align` is not
     /// a power of two.
     pub fn allocate_like(&self, capacity: usize, align: usize) -> Result<Self, AllocationError> {
-        let rounded = capacity.next_multiple_of(align);
         match self {
             Self::Native(_) => Self::global(capacity, align),
             Self::Allocator(provider) => {
-                provider.alloc_sibling(rounded, align).map(Self::Allocator)
+                provider.alloc_sibling(capacity, align).map(Self::Allocator)
             }
-            Self::Other(provider) => match provider.alloc_like(rounded, align) {
-                Some(provider) => provider.map(Self::Other),
-                None => Self::global(capacity, align),
-            },
+            Self::Other(provider) => {
+                let rounded = padded_layout(capacity, align)?.size();
+                match provider.alloc_like(rounded, align) {
+                    Some(provider) => provider.map(Self::Other),
+                    None => Self::global(capacity, align),
+                }
+            }
         }
     }
 
@@ -62,7 +77,7 @@ impl Memory {
                 .unwrap_or_else(|| alloc::alloc::handle_alloc_error(layout));
             return Ok(Self::Other(Box::new(provider)));
         }
-        NativeMemoryProvider::with_capacity(capacity.next_multiple_of(align), align)
+        NativeMemoryProvider::with_capacity(padded_layout(capacity, align)?.size(), align)
             .map(Self::Native)
             .map_err(|_| AllocationError::OutOfMemory)
     }

@@ -9,6 +9,7 @@
 
 use super::{
     AccessError, AccessPolicy, AllocationError, AllocationProperty, MemoryFacts, MemoryProvider,
+    memory::padded_layout,
 };
 use alloc::boxed::Box;
 use core::{
@@ -260,21 +261,20 @@ unsafe impl Send for AllocatorMemoryProvider {}
 unsafe impl Sync for AllocatorMemoryProvider {}
 
 impl AllocatorMemoryProvider {
-    /// `capacity` bytes from `allocator`, none of them initialized, the first aligned to
-    /// `align`. A capacity of zero allocates nothing.
+    /// `capacity` bytes from `allocator` rounded up to a multiple of `align`, none of them
+    /// initialized, the first aligned to `align`. A capacity of zero allocates nothing.
     ///
     /// # Errors
     ///
-    /// [`AllocationError::OutOfMemory`] when `allocator` has no memory for them, or `align` is
-    /// not a power of two.
+    /// [`AllocationError::OutOfMemory`] when `allocator` has no memory for them, `align` is not
+    /// a power of two, or the rounded size is too large for a layout.
     pub fn with_capacity(
         allocator: &'static dyn BufferAllocator,
         capacity: usize,
         align: usize,
     ) -> Result<Self, AllocationError> {
-        let layout =
-            Layout::from_size_align(capacity, align).map_err(|_| AllocationError::OutOfMemory)?;
-        let ptr = match capacity {
+        let layout = padded_layout(capacity, align)?;
+        let ptr = match layout.size() {
             0 => dangling(align),
             _ => allocator.allocate(layout)?,
         };
@@ -327,8 +327,7 @@ impl MemoryProvider for AllocatorMemoryProvider {
     fn grow(&mut self, size: usize, align: usize) -> Result<(), AllocationError> {
         // Don't let the data become less aligned.
         let align = align.max(self.layout.align());
-        let grown = Layout::from_size_align(size.next_multiple_of(align), align)
-            .map_err(|_| AllocationError::OutOfMemory)?;
+        let grown = padded_layout(size, align)?;
         self.ptr = match self.layout.size() {
             0 => self.allocator.allocate(grown)?,
             // SAFETY: `ptr` comes from `allocator` with `layout`, and `grown` is larger.
@@ -365,7 +364,7 @@ impl Drop for AllocatorMemoryProvider {
 mod tests {
     use super::*;
     use crate::bytes::{Bytes, ScratchBuffer, SplitPolicy, native::MAX_ALIGN_BYTES as MAX_ALIGN};
-    use alloc::{boxed::Box, vec};
+    use alloc::{boxed::Box, format, vec};
     use core::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(feature = "dyn-stack")]
     use {
@@ -616,6 +615,48 @@ mod tests {
         view[0] = 9;
         assert_eq!(view.as_ptr().align_offset(align), 0);
         assert_eq!(shared[0], 0);
+    }
+
+    /// A capacity that no layout holds, or an alignment that is not a power of two, is an error
+    /// from every constructor: no overflow, no division by zero and no smaller buffer.
+    #[test_log::test]
+    fn an_invalid_layout_is_an_error() {
+        let arena = Counting::leak(usize::MAX);
+        let native = Bytes::from_elems(vec![1u8]);
+        let in_arena = Bytes::zeroed_in(arena, 8, 8).unwrap();
+        let shared = Bytes::zeroed_in(arena, 8, 8).unwrap().into_shared();
+        let error = Some(AllocationError::OutOfMemory);
+        for (capacity, align) in [
+            (usize::MAX, 8),
+            (usize::MAX, 64),
+            (isize::MAX.unsigned_abs(), 8),
+            (1, 0),
+            (1, 3),
+        ] {
+            let case = format!("capacity {capacity}, align {align}");
+            let made = Bytes::with_capacity_in(arena, capacity, align);
+            assert_eq!(made.err(), error, "with_capacity_in, {case}");
+            let made = Bytes::zeroed_in(arena, capacity, align);
+            assert_eq!(made.err(), error, "zeroed_in, {case}");
+            for (memory, like) in [
+                ("native", &native),
+                ("allocator", &in_arena),
+                ("shared", &shared),
+            ] {
+                let made = like.with_capacity_like(capacity, align);
+                assert_eq!(made.err(), error, "with_capacity_like {memory}, {case}");
+            }
+            // `with_capacity` answers an alignment above its limit before it looks at the size.
+            let expected = if align > MAX_ALIGN {
+                Some(AllocationError::UnsupportedOperation)
+            } else {
+                error.clone()
+            };
+            let made = Bytes::with_capacity(capacity, align);
+            assert_eq!(made.err(), expected, "with_capacity, {case}");
+        }
+        // Only the two buffers made above.
+        assert_eq!(arena.counts(), (2, 0, 0));
     }
 
     /// Counts the calls to `alloc`, and passes none of zero size on to the system allocator.
