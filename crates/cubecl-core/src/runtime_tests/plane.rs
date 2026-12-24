@@ -637,6 +637,7 @@ const PARTIAL_CUBE_DIMS: &[CubeDim] = &[
     CubeDim::new_1d(48),
     CubeDim::new_1d(63),
     CubeDim::new_1d(64),
+    CubeDim::new_1d(67),
     CubeDim::new_2d(5, 3),
     CubeDim::new_2d(7, 5),
     CubeDim::new_3d(3, 5, 3),
@@ -708,10 +709,12 @@ fn run_partial_plane_op<F, Launch>(
 }
 
 fn partial_sum_inputs(len: usize) -> Vec<f64> {
+    // Negative entries are -0.5 while positive entries are integers 1..=4 spaced at most once
+    // every 7 lanes, so no contiguous plane slice of any width can cancel to zero.
     (0..len)
         .map(|u| {
             if u % 7 == 2 {
-                -1.0
+                -0.5
             } else {
                 ((u % 4) + 1) as f64
             }
@@ -720,14 +723,11 @@ fn partial_sum_inputs(len: usize) -> Vec<f64> {
 }
 
 fn partial_prod_inputs(len: usize) -> Vec<f64> {
-    // Every 8-lane window multiplies to -1.5, exact in f16/bf16/f32 and non-unit so P^2/P^4 fail.
+    // Alternating 3/2 and -3/4 is exact in f16/bf16/f32, keeps products bounded well below f16
+    // overflow up to wave64 (<= 58), and yields magnitude 3^k / 2^m != 1 for every non-empty
+    // contiguous plane slice regardless of plane width (including 3, 4, 12, 32, and 64).
     (0..len)
-        .map(|u| match u % 8 {
-            0 => 2.0,
-            1 => -1.5,
-            2 => 0.5,
-            _ => 1.0,
-        })
+        .map(|u| if u % 2 == 0 { 1.5 } else { -0.75 })
         .collect()
 }
 
@@ -1780,4 +1780,51 @@ macro_rules! testgen_plane {
             impl_test_plane_shuffle_down(4);
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_inputs_stay_non_trivial_across_plane_widths() {
+        for plane_dim in [1usize, 2, 3, 4, 8, 12, 16, 32, 64] {
+            for &cube_dim in PARTIAL_CUBE_DIMS {
+                let num_units = cube_dim.num_elems() as usize;
+                let sum_in = partial_sum_inputs(num_units);
+                let prod_in = partial_prod_inputs(num_units);
+                let mut base = 0;
+                while base < num_units {
+                    let end = (base + plane_dim).min(num_units);
+                    expect_reduce(
+                        &sum_in,
+                        base,
+                        end,
+                        1,
+                        |a, x| a + x,
+                        |s| {
+                            assert!(
+                                s.abs() > 1e-3,
+                                "sum cancelled for cube_dim={cube_dim:?} plane_dim={plane_dim} slice={base}..{end}"
+                            )
+                        },
+                    );
+                    expect_reduce(
+                        &prod_in,
+                        base,
+                        end,
+                        1,
+                        |a, x| a * x,
+                        |p| {
+                            assert!(
+                                (p.abs() - 1.0).abs() > 1e-3,
+                                "prod was unit for cube_dim={cube_dim:?} plane_dim={plane_dim} slice={base}..{end}"
+                            )
+                        },
+                    );
+                    base = end;
+                }
+            }
+        }
+    }
 }
