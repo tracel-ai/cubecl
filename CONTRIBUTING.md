@@ -13,8 +13,8 @@ Before you start working on a contribution, please take a moment to look through
 the [issue tracker][1] for this project. This will give you an
 idea of what kind of work is currently being planned or is in progress.
 
-If you (or an AI agent) file an issue, follow the [issue instructions][8]: keep it short, and
-separate what you observed from what you suspect.
+If you use an AI agent to write a bug report, point it to the [agent issue instructions][8]. Read and
+edit what it writes before you submit it. If you write the report yourself, you can ignore that file.
 
 ### Step 2: Get Familiar with the project
 
