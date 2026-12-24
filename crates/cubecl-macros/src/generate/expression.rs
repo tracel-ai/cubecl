@@ -512,9 +512,13 @@ impl Expression {
                 else_branch: Some(else_branch),
                 likely_uniform,
             } if then_block.ret.is_some() && else_branch.needs_terminator() => {
-                if let Some(tokens) =
-                    struct_if_return_tokens(condition, then_block, else_branch, context)
-                {
+                if let Some(tokens) = struct_if_return_tokens(
+                    condition,
+                    then_block,
+                    else_branch,
+                    *likely_uniform,
+                    context,
+                ) {
                     tokens
                 } else {
                     let path = frontend_path();
@@ -1188,6 +1192,7 @@ fn struct_if_return_tokens(
     condition: &Expression,
     then_block: &Block,
     else_branch: &Expression,
+    likely_uniform: bool,
     context: &mut Context,
 ) -> Option<TokenStream> {
     let (then_path, then_fields) = match then_block.ret.as_deref() {
@@ -1234,32 +1239,37 @@ fn struct_if_return_tokens(
     let members: Vec<_> = then_fields.iter().map(|(member, _)| member).collect();
     let slot_fields = members.iter().map(|member| {
         quote! {
-            #member: #frontend::branch::struct_field_slot(scope, &witness.#member)
+            #member: (&&#frontend::branch::StructField::of(&witness.#member)).slot(scope, &witness.#member)
         }
     });
     let slot_struct = cube_struct_literal(then_path, slot_fields);
     let assign_fields = members.iter().map(|member| {
         quote! {
-            #frontend::branch::struct_field_assign(&mut out.#member, val.#member, scope);
+            (&&#frontend::branch::StructField::of(&val.#member)).assign(scope, &mut out.#member, val.#member);
         }
     });
+    let assign = quote! { |out, val, scope| { #(#assign_fields)* } };
 
     Some(quote! {{
+        use #frontend::branch::{ComptimeStructField as _, RuntimeStructField as _};
         #frontend::branch::if_else_struct_lit_expand(
             scope,
             #condition,
+            #likely_uniform,
             |scope| {
                 #(#then_stmts)*
                 #then_struct
             },
+            |witness, scope| #slot_struct,
+            #assign,
+        )
+        .or_else(
+            scope,
             |scope| {
                 #(#else_stmts)*
                 #else_struct
             },
-            |witness, scope| #slot_struct,
-            |out, val, scope| {
-                #(#assign_fields)*
-            },
+            #assign,
         )
     }})
 }
