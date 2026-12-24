@@ -253,7 +253,8 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
     }
 
     /// [`prepare`](Self::prepare) a retry of the recording just refused on this stream, and
-    /// answer whether there was one: refused for keeping a buffer it placed as a temporary (see
+    /// answer whether there was one: refused for keeping a buffer it placed as a temporary or for
+    /// a page it could not add (see
     /// [`StreamCapture::prepare_retry`](crate::stream::StreamCapture::prepare_retry)), or because
     /// a launch's info found no slot in the room its planning run left, which the retry's
     /// recording finds made for it.
