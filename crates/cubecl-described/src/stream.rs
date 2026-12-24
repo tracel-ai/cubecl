@@ -13,7 +13,7 @@ use cubecl_server::{
     stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 
-use crate::{counter::CardCounter, storage::CountingStorage};
+use crate::{counter::CardCounter, refusals::RefusalKeeper, storage::CountingStorage};
 
 /// The fence of a stream that runs nothing: always reached.
 #[derive(Debug)]
@@ -38,9 +38,9 @@ pub struct DescribedStream {
     pub drop_queue: PendingDropQueue<IdleFence>,
     pub capturing: StreamCapture,
     pub info_memory: InfoMemory<CountingStorage>,
-    /// What was refused since the stream's last sync, in arrival order. Kept apart from the
-    /// memory, since a failed allocation leaves no buffer to carry its error to the sync.
-    pub refusals: Vec<ServerError>,
+    /// Apart from the memory, since a failed allocation leaves no buffer to carry its error to
+    /// the sync.
+    pub refusals: RefusalKeeper,
 }
 
 impl Tainter for DescribedStream {
@@ -161,7 +161,7 @@ impl EventStreamSyncer for DescribedStreamSyncer {
             drop_queue: PendingDropQueue::new(FlushingPolicy::default()),
             capturing: StreamCapture::new(&self.captures),
             info_memory: InfoMemory::new(storage(), &self.properties, SlotReuse::StreamOrdered),
-            refusals: Vec::new(),
+            refusals: RefusalKeeper::default(),
         })
     }
 

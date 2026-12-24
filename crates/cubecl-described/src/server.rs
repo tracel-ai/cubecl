@@ -136,12 +136,12 @@ impl DescribedServer {
     fn refuse(&mut self, error: ServerError, stream_id: StreamId) {
         log::error!("{}: {error}", self.utilities.name);
         // A recording's refusal dooms its graph, which reports it as the capture ends.
-        if !self.dooms_graph(stream_id) {
+        if !self.refusal_dooms_graph(stream_id) {
             self.keep_refusal(error, stream_id);
         }
     }
 
-    fn dooms_graph(&mut self, issuer: StreamId) -> bool {
+    fn refusal_dooms_graph(&mut self, issuer: StreamId) -> bool {
         self.streams.get_mut(&issuer).is_some_and(|stream| {
             stream.capturing.is_recording() && stream.capturing.is_owned_by(issuer)
         })
@@ -149,24 +149,14 @@ impl DescribedServer {
 
     fn keep_refusal(&mut self, error: ServerError, stream_id: StreamId) {
         if let Ok(mut streams) = self.streams.resolve(stream_id, [].into_iter()) {
-            streams.current_mut().refusals.push(error);
+            streams.current_mut().refusals.keep(error);
         }
     }
 
     fn take_refusals(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut errors: Vec<ServerError> = self
-            .streams
+        self.streams
             .get_mut(&stream_id)
-            .map(|stream| stream.refusals.drain(..).collect())
-            .unwrap_or_default();
-        match errors.len() {
-            0 => Ok(()),
-            1 => Err(errors.remove(0)),
-            _ => Err(ServerError::Several {
-                errors,
-                backtrace: BackTrace::capture(),
-            }),
-        }
+            .map_or(Ok(()), |stream| stream.refusals.take())
     }
 
     fn never_computed(&self) -> ServerError {
