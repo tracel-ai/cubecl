@@ -3,8 +3,14 @@
 //! file kept alive by the buffer's reference count.
 
 use super::{
-    AccessError, AccessPolicy, AllocationProperty, MemoryFacts, MemoryProvider, SplitError,
-    as_uninit, copier::Copier, native::MAX_ALIGN_BYTES, shared::offset_align,
+    AccessError, AccessPolicy, AllocationError, AllocationProperty, BufferAllocator, MemoryFacts,
+    MemoryProvider, SplitError,
+    allocator::AllocatorMemoryProvider,
+    as_uninit,
+    copier::{Copier, copy_global},
+    memory::Memory,
+    native::MAX_ALIGN_BYTES,
+    shared::offset_align,
 };
 use alloc::boxed::Box;
 use core::mem::MaybeUninit;
@@ -18,6 +24,8 @@ pub struct SharedBytesMemoryProvider {
     /// What the buffer is, fixed for its life: its property, as its maker says.
     buffer_facts: MemoryFacts,
     copier: Copier,
+    /// Where a write copies the buffer to: the global allocator when `None`.
+    allocator: Option<&'static dyn BufferAllocator>,
 }
 
 impl SharedBytesMemoryProvider {
@@ -39,7 +47,49 @@ impl SharedBytesMemoryProvider {
             bytes,
             buffer_facts,
             copier: Copier::new(),
+            allocator: None,
         }
+    }
+
+    /// The memory of `bytes`, which is `property`, copied into memory from `allocator` by the
+    /// first write rather than into the global allocator's.
+    ///
+    /// # Guarantees
+    ///
+    /// - The memory is never handed over to a `Vec`, which frees with the global allocator.
+    pub fn new_in(
+        bytes: bytes::Bytes,
+        property: AllocationProperty,
+        allocator: &'static dyn BufferAllocator,
+    ) -> Self {
+        let mut provider = Self::new(bytes, property);
+        provider.buffer_facts.detach_align_bytes = None;
+        provider.allocator = Some(allocator);
+        provider
+    }
+
+    /// A provider of `bytes`, with the property and the allocator of this one.
+    fn with_bytes(&self, bytes: bytes::Bytes) -> Self {
+        match self.allocator {
+            Some(allocator) => Self::new_in(bytes, self.buffer_facts.property, allocator),
+            None => Self::new(bytes, self.buffer_facts.property),
+        }
+    }
+
+    /// A private copy of `data`, at [`MAX_ALIGN_BYTES`], where a write copies the buffer to.
+    fn place(
+        allocator: Option<&'static dyn BufferAllocator>,
+        data: &[u8],
+    ) -> Result<Memory, AllocationError> {
+        let Some(allocator) = allocator else {
+            return copy_global(data);
+        };
+        let empty = Memory::Allocator(AllocatorMemoryProvider::with_capacity(
+            allocator,
+            0,
+            MAX_ALIGN_BYTES,
+        )?);
+        empty.copy_like(data, MAX_ALIGN_BYTES)
     }
 }
 
@@ -66,7 +116,12 @@ impl MemoryProvider for SharedBytesMemoryProvider {
         &mut self,
         policy: AccessPolicy,
     ) -> Result<&mut [MaybeUninit<u8>], AccessError> {
-        let copy = self.copier.copy_for_write(policy, || Ok(&self.bytes))?;
+        let (bytes, allocator) = (&self.bytes, self.allocator);
+        let copy = self.copier.copy_for_write(
+            policy,
+            || Ok(bytes),
+            |data| Self::place(allocator, data),
+        )?;
         // SAFETY: the caller writes only initialized bytes.
         unsafe { copy.provide_mut(policy) }
     }
@@ -79,8 +134,8 @@ impl MemoryProvider for SharedBytesMemoryProvider {
         if self.copier.copied().is_some() {
             return Err(SplitError::Unsupported);
         }
-        let left = Self::new(self.bytes.slice(..offset), self.buffer_facts.property);
-        let right = Self::new(self.bytes.slice(offset..), self.buffer_facts.property);
+        let left = self.with_bytes(self.bytes.slice(..offset));
+        let right = self.with_bytes(self.bytes.slice(offset..));
         Ok((Box::new(left), Box::new(right)))
     }
 
@@ -89,10 +144,7 @@ impl MemoryProvider for SharedBytesMemoryProvider {
         if self.copier.copied().is_some() {
             return None;
         }
-        Some(Box::new(Self::new(
-            self.bytes.slice(start..end),
-            self.buffer_facts.property,
-        )))
+        Some(Box::new(self.with_bytes(self.bytes.slice(start..end))))
     }
 
     fn duplicate(&self) -> Option<Box<dyn MemoryProvider>> {
@@ -100,20 +152,37 @@ impl MemoryProvider for SharedBytesMemoryProvider {
         if self.copier.copied().is_some() {
             return None;
         }
-        Some(Box::new(Self::new(
-            self.bytes.clone(),
-            self.buffer_facts.property,
-        )))
+        Some(Box::new(self.with_bytes(self.bytes.clone())))
     }
 
     // The copy is the global allocator's, at `MAX_ALIGN_BYTES`, as `facts` reports, and
     // nothing is handed over when `facts` reports no layout to hand it over with.
     fn try_detach(&mut self) -> Option<NonNull<u8>> {
+        // Memory from an allocator is never handed over: `buffer_facts` reports no layout
+        // for it, so this returns before the copy.
         self.facts().detach_align_bytes?;
+        let (bytes, allocator) = (&self.bytes, self.allocator);
         self.copier
-            .copy_for_write(AccessPolicy::allow_copy(), || Ok(&self.bytes))
+            .copy_for_write(
+                AccessPolicy::allow_copy(),
+                || Ok(bytes),
+                |data| Self::place(allocator, data),
+            )
             .ok()?
             .try_detach()
+    }
+
+    // Copies go where a write copies the buffer to.
+    fn alloc_like(
+        &self,
+        capacity: usize,
+        align: usize,
+    ) -> Option<Result<Box<dyn MemoryProvider>, AllocationError>> {
+        let allocator = self.allocator?;
+        Some(
+            AllocatorMemoryProvider::with_capacity(allocator, capacity, align)
+                .map(|provider| Box::new(provider) as Box<dyn MemoryProvider>),
+        )
     }
 }
 
