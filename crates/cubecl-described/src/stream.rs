@@ -13,7 +13,7 @@ use cubecl_server::{
     stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 
-use crate::storage::{CardBytes, CountingStorage};
+use crate::{counter::CardCounter, storage::CountingStorage};
 
 /// The fence of a stream that runs nothing: always reached.
 #[derive(Debug)]
@@ -109,8 +109,7 @@ pub struct DescribedStreamSyncer {
     name: &'static str,
     properties: MemoryDeviceProperties,
     logger: Arc<ServerLogger>,
-    capacity_bytes: u64,
-    card_bytes: Arc<CardBytes>,
+    card: Arc<CardCounter>,
     captures: DeviceCaptures,
     releases_at_flush: bool,
 }
@@ -121,16 +120,14 @@ impl DescribedStreamSyncer {
         properties: MemoryDeviceProperties,
         logger: Arc<ServerLogger>,
         captures: DeviceCaptures,
-        capacity_bytes: u64,
-        card_bytes: Arc<CardBytes>,
+        card: Arc<CardCounter>,
         releases_at_flush: bool,
     ) -> Self {
         Self {
             name,
             properties,
             logger,
-            capacity_bytes,
-            card_bytes,
+            card,
             captures,
             releases_at_flush,
         }
@@ -142,13 +139,7 @@ impl EventStreamSyncer for DescribedStreamSyncer {
     type Event = ();
 
     fn create_stream(&self) -> Result<DescribedStream, ServerError> {
-        let storage = || {
-            CountingStorage::new(
-                self.capacity_bytes,
-                self.card_bytes.clone(),
-                self.releases_at_flush,
-            )
-        };
+        let storage = || CountingStorage::new(self.card.clone(), self.releases_at_flush);
 
         Ok(DescribedStream {
             device_memory: MemoryManagement::from_configuration(
@@ -159,7 +150,7 @@ impl EventStreamSyncer for DescribedStreamSyncer {
                 MemoryManagementOptions::new(self.name),
             ),
             host_memory: MemoryManagement::staging(
-                CountingStorage::new(u64::MAX, Arc::default(), false),
+                CountingStorage::new(Arc::new(CardCounter::new(u64::MAX)), false),
                 &MemoryDeviceProperties::new(
                     self.properties.max_page_size,
                     self.properties.alignment,

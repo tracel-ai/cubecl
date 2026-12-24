@@ -1,4 +1,4 @@
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
 use cubecl_common::{
     bytes::Bytes,
@@ -35,9 +35,10 @@ use cubecl_server::{
 
 use crate::{
     card::{Card, InfoUpload},
+    counter::CardCounter,
     driver::{DescribedDriver, NoEvents},
     registry::CardRegistrar,
-    storage::{CardBytes, CountingStorage},
+    storage::CountingStorage,
     stream::DescribedStreamSyncer,
 };
 
@@ -50,7 +51,7 @@ pub struct DescribedServer {
     context: (),
     graphs: Captures<DescribedDriver>,
     reported_capacity_bytes: Option<u64>,
-    card_bytes: Arc<CardBytes>,
+    card_counter: Arc<CardCounter>,
     collectives: Collectives<DescribedDriver, NoEvents>,
     /// Times nothing, since no communication is ever asked to be timed.
     profiler: EventProfiler<NoEvents>,
@@ -83,15 +84,14 @@ impl DescribedServer {
         utilities.runs_kernels = false;
         utilities.device_transport = DeviceTransport::configured(|| card.transport);
 
-        let card_bytes = Arc::<CardBytes>::default();
+        // The whole card, or Metal's recommended working set: no driver reserves any of it.
+        let card_counter = Arc::new(CardCounter::new(card.capacity_bytes.unwrap_or(u64::MAX)));
         let syncer = DescribedStreamSyncer::new(
             card.name,
             memory_properties,
             logger.clone(),
             captures,
-            // The whole card, or Metal's recommended working set: no driver reserves any of it.
-            card.capacity_bytes.unwrap_or(u64::MAX),
-            card_bytes.clone(),
+            card_counter.clone(),
             !card.metal,
         );
         let streams = MultiStream::new(
@@ -108,7 +108,7 @@ impl DescribedServer {
             context: (),
             graphs: Captures::default(),
             reported_capacity_bytes: card.reported_capacity_bytes,
-            card_bytes,
+            card_counter,
             collectives: Collectives::new(service.device),
             profiler: EventProfiler::default(),
         }
@@ -661,14 +661,13 @@ impl Server for DescribedServer {
     }
 
     fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
-        let held_bytes = self.card_bytes.held.load(Ordering::Relaxed);
+        let held_bytes = self.card_counter.held_bytes();
         self.reported_capacity_bytes
             .map(|capacity_bytes| capacity_bytes.saturating_sub(held_bytes))
     }
 
     fn take_memory_peak_bytes(&mut self) -> Option<u64> {
-        let held_bytes = self.card_bytes.held.load(Ordering::Relaxed);
-        Some(self.card_bytes.peak.swap(held_bytes, Ordering::Relaxed))
+        Some(self.card_counter.take_peak_bytes())
     }
 
     fn start_profile(&mut self, _stream_id: StreamId) -> Result<ProfilingToken, ServerError> {

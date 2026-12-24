@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use cubecl_environment::{backtrace::BackTrace, collections::HashMap};
 use cubecl_server::{
@@ -9,20 +6,13 @@ use cubecl_server::{
     storage::{HostImport, StorageAllocator, StorageHandle, StorageId, StorageUtilization},
 };
 
-/// The bytes of every storage of one card.
-#[derive(Debug, Default)]
-pub struct CardBytes {
-    pub held: AtomicU64,
-    /// The most held at once since it was last taken.
-    pub peak: AtomicU64,
-}
+use crate::counter::CardCounter;
 
 /// Counts the bytes a card would hold, and holds none.
 #[derive(Debug)]
 pub struct CountingStorage {
-    capacity_bytes: u64,
     /// Shared with the card's other storages.
-    card_bytes: Arc<CardBytes>,
+    card: Arc<CardCounter>,
     allocated_bytes: u64,
     /// Keyed by allocation.
     sizes: HashMap<StorageId, u64>,
@@ -35,14 +25,9 @@ pub struct CountingStorage {
 }
 
 impl CountingStorage {
-    pub(crate) fn new(
-        capacity_bytes: u64,
-        card_bytes: Arc<CardBytes>,
-        releases_at_flush: bool,
-    ) -> Self {
+    pub(crate) fn new(card: Arc<CardCounter>, releases_at_flush: bool) -> Self {
         Self {
-            capacity_bytes,
-            card_bytes,
+            card,
             allocated_bytes: 0,
             sizes: HashMap::default(),
             imports: HashMap::default(),
@@ -69,17 +54,14 @@ impl StorageAllocator for CountingStorage {
 
     fn allocate_bytes(&mut self, size: u64) -> Result<StorageHandle, IoError> {
         // Pages a discarding process mode leaves unbacked never get here, so it can miss an out
-        // of memory. One thread runs a server, so nothing allocates between the check and the count.
-        let held_bytes = self.card_bytes.held.load(Ordering::Relaxed);
-        if size > self.capacity_bytes.saturating_sub(held_bytes) {
+        // of memory. One thread runs a server, so one thread counts on its card.
+        if !self.card.count(size) {
             return Err(IoError::OutOfMemory {
                 size,
                 backtrace: BackTrace::capture(),
             });
         }
         let id = StorageId::new();
-        self.card_bytes.held.fetch_add(size, Ordering::Relaxed);
-        (self.card_bytes.peak).fetch_max(held_bytes + size, Ordering::Relaxed);
         self.allocated_bytes += size;
         self.sizes.insert(id, size);
 
@@ -104,7 +86,7 @@ impl StorageAllocator for CountingStorage {
         for id in self.deallocations.drain(..) {
             self.imports.remove(&id);
             let size = self.sizes.remove(&id).unwrap_or(0);
-            self.card_bytes.held.fetch_sub(size, Ordering::Relaxed);
+            self.card.release(size);
             self.allocated_bytes -= size;
         }
     }

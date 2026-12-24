@@ -67,6 +67,7 @@
 //! ```
 
 mod card;
+mod counter;
 mod driver;
 mod group;
 mod registry;
