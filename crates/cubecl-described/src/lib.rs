@@ -16,6 +16,7 @@
 //! - A launch a pass discards, to compile or queue its kernel, is not checked.
 //! - A compiler checks a kernel's shared memory, so a hand-written kernel declaring more than
 //!   the card gives is accepted.
+//! - A tensor map is accepted on any card, where HIP and Metal take none.
 //! - A grid read from a buffer is never read, so never checked: neither is that buffer, nor
 //!   that a Metal card refuses the read while a graph records.
 //! - A launch reads what its caller declared, no compiler answering it: one that only writes a

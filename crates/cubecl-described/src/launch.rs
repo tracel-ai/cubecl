@@ -2,28 +2,22 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_ir::DeviceProperties;
 use cubecl_server::{
     kernel::CubeKernel,
-    server::{CubeCount, IoError, KernelArguments, KernelResource, LaunchError, ServerError},
+    server::{CubeCount, IoError, KernelArguments, LaunchError, ServerError},
     validation::{validate_cube_dim, validate_units},
 };
-
-use crate::card::CardRuntime;
 
 /// Checks a launch against a card, before anything is compiled.
 pub struct LaunchChecker<'a> {
     properties: &'a DeviceProperties,
-    runtime: CardRuntime,
 }
 
 impl<'a> LaunchChecker<'a> {
-    pub fn new(properties: &'a DeviceProperties, runtime: CardRuntime) -> Self {
-        Self {
-            properties,
-            runtime,
-        }
+    pub fn new(properties: &'a DeviceProperties) -> Self {
+        Self { properties }
     }
 
-    /// Refuses arguments that cannot be launched, a grid or a cube past the card's, a tensor
-    /// map the card's runtime takes none of, and a write to imported host memory.
+    /// Refuses arguments that cannot be launched, a grid or a cube past the card's, and a
+    /// write to imported host memory.
     pub fn check(
         &self,
         kernel: &dyn CubeKernel,
@@ -32,7 +26,6 @@ impl<'a> LaunchChecker<'a> {
     ) -> Result<(), ServerError> {
         bindings.check_arguments()?;
         self.check_grid(kernel, count)?;
-        self.check_tensor_maps(bindings)?;
         // No kernel is compiled to answer what it writes, so the caller's declaration stands.
         match bindings
             .forbidden_writes(Some(&bindings.declared_io))
@@ -66,15 +59,5 @@ impl LaunchChecker<'_> {
             }),
             _ => Ok(()),
         }
-    }
-
-    fn check_tensor_maps(&self, bindings: &KernelArguments) -> Result<(), LaunchError> {
-        let mut resources = bindings.resources.iter();
-        let is_served = self.runtime == CardRuntime::Cuda
-            || !resources.any(|resource| matches!(resource, KernelResource::TensorMap(_)));
-        is_served.then_some(()).ok_or_else(|| LaunchError::Unknown {
-            reason: "only a CUDA card takes a tensor map".into(),
-            backtrace: BackTrace::capture(),
-        })
     }
 }

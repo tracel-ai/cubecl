@@ -198,7 +198,7 @@ impl DescribedServer {
         bindings: KernelArguments,
         stream_id: StreamId,
     ) {
-        let checked = LaunchChecker::new(&self.utilities.properties, self.runtime).check(
+        let checked = LaunchChecker::new(&self.utilities.properties).check(
             kernel.as_ref(),
             &count,
             &bindings,
@@ -541,27 +541,17 @@ mod tests {
     };
     use cubecl_core::prelude::*;
     use cubecl_environment::{future::block_on, stream::StreamId};
-    use cubecl_ir::{ElemType, FloatKind, UIntKind};
+    use cubecl_ir::{ElemType, FloatKind};
     use cubecl_server::{
-        id::KernelId,
-        kernel::{CubeKernel, KernelDefinition, KernelMetadata},
         runtime::Runtime,
-        server::{
-            CopyDescriptor, CubeCount, Handle, IoError, KernelArguments, ReduceOperation, Server,
-            ServerError, TensorMapBinding, TensorMapMeta,
-        },
+        server::{CopyDescriptor, Handle, IoError, ReduceOperation, Server, ServerError},
         storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange},
         throughput::{
             CachedThroughput, LinkKey, LinkRoute, ThroughputError, ThroughputKey, ThroughputMode,
             ThroughputValue,
         },
-        tma::{
-            OobFill, TensorMapFormat, TensorMapInterleave, TensorMapPrefetch, TensorMapSwizzle,
-            TiledArgs,
-        },
     };
     use cubecl_std::throughput::{measure_link_throughput, transfer_route};
-    use cubecl_zspace::metadata::Metadata;
 
     use super::DescribedServer;
     use crate::{
@@ -835,49 +825,5 @@ mod tests {
             .check(vec![handle.to_binding()], stream_id)
             .expect_err("nothing was written");
         assert!(matches!(error, ServerError::Several { .. }), "{error}");
-    }
-
-    /// A kernel that is named and never defined.
-    struct UndefinedKernel;
-
-    impl KernelMetadata for UndefinedKernel {
-        fn id(&self) -> KernelId {
-            KernelId::new::<Self>()
-        }
-
-        fn address_type(&self) -> ElemType {
-            ElemType::UInt(UIntKind::U32)
-        }
-    }
-
-    impl CubeKernel for UndefinedKernel {
-        fn define(&self) -> KernelDefinition {
-            unreachable!("a described card should define no kernel")
-        }
-    }
-
-    #[test]
-    fn a_hip_card_refuses_a_tensor_map() {
-        let client = client();
-        let buffer = client.empty(8);
-        let map = TensorMapMeta {
-            format: TensorMapFormat::Tiled(TiledArgs::new([2].into())),
-            metadata: Metadata::new([2], [1]),
-            elem_stride: [1].into(),
-            interleave: TensorMapInterleave::None,
-            swizzle: TensorMapSwizzle::None,
-            prefetch: TensorMapPrefetch::None,
-            oob_fill: OobFill::Zero,
-            elem_ty: ElemType::Float(FloatKind::F32),
-        };
-        let bindings = KernelArguments::new().with_tensor_maps(vec![TensorMapBinding {
-            binding: buffer.binding(),
-            map,
-        }]);
-
-        client.launch(Box::new(UndefinedKernel), CubeCount::new_single(), bindings);
-
-        let error = block_on(client.sync()).expect_err("HIP takes no tensor map");
-        assert!(matches!(error, ServerError::Launch(_)), "{error}");
     }
 }
