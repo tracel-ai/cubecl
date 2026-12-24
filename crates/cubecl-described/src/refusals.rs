@@ -15,7 +15,7 @@ impl RefusalKeeper {
 
     /// Forgets what was kept, and answers it: one refusal as itself, more as one error.
     pub fn take(&mut self) -> Result<(), ServerError> {
-        let mut errors: Vec<ServerError> = self.errors.drain(..).collect();
+        let mut errors: Vec<ServerError> = std::mem::take(&mut self.errors);
         match errors.len() {
             0 => Ok(()),
             1 => Err(errors.remove(0)),
