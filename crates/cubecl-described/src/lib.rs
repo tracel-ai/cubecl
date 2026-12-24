@@ -16,11 +16,13 @@
 //! - A launch a pass discards, to compile or queue its kernel, is not checked.
 //! - A compiler checks a kernel's shared memory, so a hand-written kernel declaring more than
 //!   the card gives is accepted.
-//! - A grid read from a buffer is never read, so never checked.
+//! - A grid read from a buffer is never read, so never checked: neither is that buffer, nor
+//!   that a Metal card refuses the read while a graph records.
 //! - A launch reads what its caller declared, no compiler answering it: one that only writes a
 //!   buffer a refusal left unwritten is skipped, where a card runs it.
 //! - A tune takes the first planned candidate that launches, with no stored tune and no
 //!   throughput probe, so its kernels, temporaries and memory peak can differ from the card's.
+//!   A candidate whose launch is refused stays the winner, where a card's race drops it.
 //! - A sync while a graph records answers as one outside it: what a CUDA or HIP driver does
 //!   with it, and so whether the graph seals, is not reproduced.
 //! - A launch binding imported host memory is refused unless the buffer is declared read only,

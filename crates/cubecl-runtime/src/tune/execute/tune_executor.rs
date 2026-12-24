@@ -125,13 +125,15 @@ impl<AK: AutotuneKey, ID> TuneExecutor<AK, ID> {
             service: client.service_id(),
             stream: StreamRole::Compute(client.stream_id()),
         };
-        observer.observe_tune(&TunedCall {
-            tuner: self.name,
-            place,
+        observer.observe_tune(
             key,
-            candidates: &candidates,
-            served,
-        });
+            &TunedCall {
+                tuner: self.name,
+                place,
+                candidates: &candidates,
+                served,
+            },
+        );
     }
 }
 

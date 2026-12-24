@@ -70,8 +70,9 @@ pub trait ExecutionObserver: Send + Sync {
     /// candidate ran: a tuner a candidate calls is observed before the one that ran the
     /// candidate. A tuner called inside a race, or by a candidate that then fails, is reported
     /// too, and a call another thread is reporting as an observation ends may still arrive.
-    #[allow(unused_variables)]
-    fn observe_tune(&self, call: &TunedCall<'_>) {}
+    ///
+    /// `key` is what the tuner was asked, of the type it is keyed by.
+    fn observe_tune(&self, _key: &dyn Any, _call: &TunedCall<'_>) {}
 }
 
 /// One call a tuner served.
@@ -82,8 +83,6 @@ pub struct TunedCall<'a> {
     pub tuner: &'static str,
     /// The device and stream the call was made on.
     pub place: ExecutionPlace,
-    /// What the tuner was asked, of the type it is keyed by.
-    pub key: &'a dyn Any,
     /// Every candidate's name, in the order the key's plan runs them.
     pub candidates: &'a [&'a str],
     /// The position in `candidates` of the one that served the call.

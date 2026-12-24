@@ -682,10 +682,10 @@ fn a_tuned_call_reaches_the_observer_with_the_candidate_that_served_it() {
     impl ExecutionObserver for Choices {
         fn observe(&self, _execution: &Execution) {}
 
-        fn observe_tune(&self, call: &TunedCall<'_>) {
+        fn observe_tune(&self, key: &dyn core::any::Any, call: &TunedCall<'_>) {
             if call.tuner == "observed-choice" && call.place.service == self.0.service_id() {
                 self.1.lock().unwrap().push((
-                    call.key.downcast_ref::<String>().unwrap().clone(),
+                    key.downcast_ref::<String>().unwrap().clone(),
                     call.candidates.iter().map(ToString::to_string).collect(),
                     call.served,
                     call.place.stream,
