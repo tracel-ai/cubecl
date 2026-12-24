@@ -33,8 +33,6 @@
 //!   runtime does.
 //! - The memory the driver takes for a graph or for compiled code is unknown, and not counted.
 //!
-//! [`DescribedServer`] and [`CountingStorage`] are public only as the runtime's associated types.
-//!
 //! # Examples
 //!
 //! Buffers are counted and never filled, so reading one fails.
@@ -86,5 +84,3 @@ pub use cubecl_ir::devices::card::CardReport;
 pub use group::{CardDescription, CardGroup};
 pub use registry::DescribeError;
 pub use runtime::DescribedRuntime;
-pub use server::DescribedServer;
-pub use storage::CountingStorage;

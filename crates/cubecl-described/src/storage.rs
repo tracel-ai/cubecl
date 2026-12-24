@@ -25,7 +25,7 @@ pub struct CountingStorage {
 }
 
 impl CountingStorage {
-    pub(crate) fn new(card: Arc<CardCounter>, releases_at_flush: bool) -> Self {
+    pub fn new(card: Arc<CardCounter>, releases_at_flush: bool) -> Self {
         Self {
             card,
             allocated_bytes: 0,
@@ -35,7 +35,9 @@ impl CountingStorage {
             deallocations: Vec::new(),
         }
     }
+}
 
+impl CountingStorage {
     fn handle(id: StorageId, size_bytes: u64) -> StorageHandle {
         StorageHandle::new(
             id,
