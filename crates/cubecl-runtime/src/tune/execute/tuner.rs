@@ -98,9 +98,9 @@ impl<K: AutotuneKey> Tuner<K> {
     ///
     /// # Guarantees
     ///
-    /// - Answers [`Miss`](TuneAnswer::Miss) only when races are disabled and neither memory nor
-    ///   the store holds a tune for `key`, leaving the caller to elect a winner directly on the
-    ///   call's inputs.
+    /// - Answers [`Miss`](TuneAnswer::Miss), leaving the caller to elect a winner directly on the
+    ///   call's inputs, only when memory holds no tune for `key` and either the device runs no
+    ///   kernel, which reads no stored tune, or races are disabled and the store holds none.
     /// - One tune of a key runs at a time within an environment: a concurrent call answers
     ///   [`Pending`](TuneAnswer::Pending). A switch drops the mark, so a tune may run once
     ///   more for the new environment while the old one's finishes.
@@ -166,6 +166,10 @@ impl<K: AutotuneKey> Tuner<K> {
         // A key with one candidate is answered, not tuned: nothing to read or to store.
         if tunables.len() <= 1 {
             return Err(tracker.track_tune(key.clone(), 0));
+        }
+        // A tune stored under this key was measured on a device that runs kernels.
+        if !client.runs_kernels() {
+            return Err(TuneAnswer::Miss);
         }
         #[cfg(persistence)]
         if let hit @ TuneAnswer::Hit { .. } = self.track_stored(&mut tracker, key, tunables) {

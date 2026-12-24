@@ -640,6 +640,11 @@ impl Client {
         self.utilities.device_transport.is_some()
     }
 
+    /// Whether launches run on the device. Where none do, nothing is measured on it.
+    pub fn runs_kernels(&self) -> bool {
+        self.utilities.runs_kernels
+    }
+
     /// Whether a [`CommunicationSkipGuard`](crate::benchmark::CommunicationSkipGuard) holds the device, so
     /// its collectives queue nothing.
     pub fn skips_communication(&self) -> bool {
@@ -830,8 +835,9 @@ impl Client {
     /// still place a buffer it keeps as a temporary — one allocated just before an output of its
     /// size takes the output's room — and is then refused. So is a recording whose launches
     /// build more distinct infos (shapes and scalars) than its last planning run did, since the
-    /// window allocates nothing. The work then runs once more as a planning run placed by the
-    /// refused recording's allocations, and is recorded again, up to three recordings in all.
+    /// window allocates nothing, and one that finds no page for an allocation. The work then
+    /// runs once more as a planning run placed by the refused recording's allocations, and is
+    /// recorded again, up to three recordings in all.
     ///
     /// A tune first met in a planning run measures its candidates on inputs nothing wrote, so a
     /// kernel whose speed depends on its data is better tuned before the capture. A temporary
@@ -858,7 +864,8 @@ impl Client {
     /// # Errors
     ///
     /// When the backend has no graph support, a capture is already under way on the stream,
-    /// every recording kept a buffer it placed as a temporary, or anything the window could not
+    /// every recording kept a buffer it placed as a temporary or found no page for an
+    /// allocation, or anything the window could not
     /// record (see [`start_capture`](Self::start_capture)).
     pub fn capture<T>(&self, work: impl FnMut() -> T) -> Result<(Graph, T), ServerError> {
         GraphCapturer::new(self).capture(work)
@@ -1080,6 +1087,20 @@ impl Client {
         MemoryReporter::new(self).available()
     }
 
+    /// The most device bytes held at once, over every stream, since the last take or since the
+    /// device's service started, counted at every allocation and release. The next take counts
+    /// from what is held now.
+    ///
+    /// `None` where the device's server does not count them.
+    ///
+    /// # Panics
+    ///
+    /// When the device's service closed, as the process exits, which breaks the type's
+    /// Assumption.
+    pub fn take_memory_peak_bytes(&self) -> Option<u64> {
+        MemoryReporter::new(self).take_peak_bytes()
+    }
+
     /// Write a snapshot of the device's [memory report](Self::memory_report),
     /// every stream of it, to the environment's records under `label`.
     /// Nothing is read when the environment records nothing.
@@ -1203,7 +1224,8 @@ impl Client {
     ///
     /// Whatever `probe` reports, [`Disabled`](ThroughputError::Disabled) where live probes are
     /// disabled by configuration or suppressed on the calling thread (as during candidate planning
-    /// with `autotune.disable_races`) and nothing is cached for `key`, or
+    /// with `autotune.disable_races`) and nothing is cached for `key`, always on a device that
+    /// runs no kernel, or
     /// [`Launch`](ThroughputError::Launch) where the device could not be taken, or, on a device
     /// handle that runs work on a thread of its own, where `probe` panicked.
     pub fn measure_throughput(

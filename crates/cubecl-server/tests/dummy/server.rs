@@ -37,6 +37,12 @@ use cubecl_server::{
 use cubecl_zspace::{Shape, Strides};
 use std::sync::{Arc, Mutex};
 
+/// The dummy device that states it runs no kernel, with the hardware identity of the others.
+pub const DEVICE_WITHOUT_KERNELS: DeviceId = DeviceId {
+    type_id: 0,
+    index_id: 69,
+};
+
 /// Makes `start_profile` fail while set, the way a real server refuses one
 /// inside a graph capture window. Process-wide, so tests that flip it run
 /// `serial`.
@@ -616,6 +622,7 @@ impl<M: Marker> DummyServer<M> {
             ContiguousMemoryLayoutPolicy::new(4),
         );
         utilities.device_transport = M::device_transport();
+        utilities.runs_kernels = service.device != DEVICE_WITHOUT_KERNELS;
         let utilities = Arc::new(utilities);
 
         Self {

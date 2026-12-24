@@ -85,7 +85,8 @@ use super::{ExecutionObserver, OBSERVERS};
 ///
 /// # Guarantees
 ///
-/// Once it drops, its observer is told of nothing more.
+/// Once it drops, its observer is told of nothing more, but for a
+/// [tune choice](ExecutionObserver::observe_tune) another thread is reporting.
 #[derive(Debug)]
 #[must_use = "an observation stops as soon as it is dropped"]
 pub struct ExecutionObservation {

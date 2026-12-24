@@ -9,6 +9,8 @@ mod codegen;
 
 pub use codegen::*;
 
+#[cfg(all(feature = "amd", feature = "nvidia", feature = "apple"))]
+pub mod card;
 #[cfg(feature = "nvidia")]
 pub mod cuda;
 #[cfg(feature = "amd")]

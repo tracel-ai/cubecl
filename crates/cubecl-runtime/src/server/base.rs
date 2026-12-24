@@ -177,6 +177,9 @@ pub struct ServerUtilities {
     /// The graph captures under way on the device, read-only: the streams update them through
     /// the [`DeviceCaptures`] [`init`](Self::init) returns alongside.
     pub captures: CaptureStatus,
+    /// Whether launches run on a device. Where they do not, nothing is measured or probed, and
+    /// no stored tune is read.
+    pub runs_kernels: bool,
 }
 
 /// How many [`CommunicationSkipGuard`](crate::benchmark::CommunicationSkipGuard)s hold a device, so that
@@ -330,6 +333,7 @@ impl ServerUtilities {
             communication_skips: CommunicationSkips::default(),
             peer_access: RwLock::new(HashMap::default()),
             captures: captures.status(),
+            runs_kernels: true,
         };
 
         (utilities, captures)
@@ -1186,6 +1190,14 @@ pub trait Server:
     /// - `Some(0)` means the device is full; `None` means the figure is
     ///   unknown, including when the driver failed to answer.
     fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
+        None
+    }
+
+    /// The most device bytes held at once, over every stream, since the last take or since the
+    /// service started. The next take counts from what is held now.
+    ///
+    /// `None` where the server does not count them.
+    fn take_memory_peak_bytes(&mut self) -> Option<u64> {
         None
     }
 

@@ -1,11 +1,14 @@
-use super::{Execution, Measurement, TimingRequest};
+use core::any::Any;
+
+use super::{Execution, ExecutionPlace, Measurement, TimingRequest};
 
 /// Notified of every execution the process issues, on the thread that issued it.
 ///
 /// One trait for every kind of [`Execution`]: an implementer matches the kinds
-/// it cares about. Every method runs inside the launch path, before the work
-/// reaches the server, under the lock that guards the installed observer, so
-/// each must be cheap.
+/// it cares about. Every method other than [`observe_tune`](Self::observe_tune)
+/// runs inside the launch path, before the work reaches the server, under the
+/// lock that guards the installed observer, so each must be cheap.
+/// `observe_tune` holds no lock.
 ///
 /// # Assumptions
 ///
@@ -62,4 +65,32 @@ pub trait ExecutionObserver: Send + Sync {
     /// implementation.
     #[allow(unused_variables)]
     fn observe_measurement(&self, execution: &Execution, measurement: Measurement) {}
+
+    /// Whether [`observe_tune`](Self::observe_tune) is called. **`false` by default, because it is
+    /// not free**: ordering a key's candidates may measure the device.
+    fn hears_tunes(&self) -> bool {
+        false
+    }
+
+    /// Observes which candidate a tuner ran for a call, on the thread that made it, after the
+    /// candidate ran: a tuner a candidate calls is observed before the one that ran the
+    /// candidate. A tuner called inside a race, or by a candidate that then fails, is reported
+    /// too, and a call another thread is reporting as an observation ends may still arrive.
+    ///
+    /// `key` is what the tuner was asked, of the type it is keyed by.
+    fn observe_tune(&self, _key: &dyn Any, _call: &TunedCall<'_>) {}
+}
+
+/// One call a tuner served.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct TunedCall<'a> {
+    /// The tuner's name.
+    pub tuner: &'static str,
+    /// The device and stream the call was made on.
+    pub place: ExecutionPlace,
+    /// Every candidate's name, in the order the key's plan runs them.
+    pub candidates: &'a [&'a str],
+    /// The position in `candidates` of the one that served the call.
+    pub served: usize,
 }

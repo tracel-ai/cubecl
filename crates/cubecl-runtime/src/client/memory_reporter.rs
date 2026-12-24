@@ -42,6 +42,14 @@ impl<'a> MemoryReporter<'a> {
             .unwrap_or_resume()
     }
 
+    /// The most bytes the device held at once since the last take, as its server answers.
+    pub fn take_peak_bytes(&self) -> Option<u64> {
+        self.client
+            .device()
+            .submit_blocking(|server| server.take_memory_peak_bytes())
+            .unwrap_or_resume()
+    }
+
     /// The device's report written to the environment's records under `label`, when the
     /// environment records.
     pub fn record(&self, label: &str) {

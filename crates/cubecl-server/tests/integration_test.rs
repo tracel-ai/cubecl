@@ -16,7 +16,7 @@ use cubecl_server::client::{Client, ClientGroup, ClientGroupError, Exchange, Mem
 use cubecl_server::logging::{
     CollectivePath, Communication, Execution, ExecutionId, ExecutionKind, ExecutionObservation,
     ExecutionObserver, ExecutionPlace, ExecutionScope, Measurement, ProfileDuration, StreamRole,
-    TimedExecutions, TimingMethod, TimingRequest, TransferRoute, WaitTarget,
+    TimedExecutions, TimingMethod, TimingRequest, TransferRoute, TunedCall, WaitTarget,
 };
 use cubecl_server::server::{
     Collective, CopyDescriptor, CubeCount, Handle, IoError, KernelArguments, Overlap,
@@ -24,7 +24,7 @@ use cubecl_server::server::{
 };
 use cubecl_server::{
     local_tuner,
-    tune::{BoundReach, LocalTuner, TunableSet},
+    tune::{BoundReach, LocalTuner, TunableSet, TuneGroup},
 };
 use dummy::*;
 use std::sync::Arc;
@@ -634,6 +634,97 @@ fn execute_elementwise_addition() {
     let obtained_resource = client.read_one(out).unwrap().to_vec();
 
     assert_eq!(obtained_resource, Vec::from([4, 5, 6]))
+}
+
+#[test_log::test]
+#[serial_test::serial]
+fn a_tuned_call_reaches_the_observer_with_the_candidate_that_served_it() {
+    use cubecl_server::tune::Tunable;
+
+    type Seen = (String, Vec<String>, usize, StreamRole);
+    /// Hears one tuner on one device, since other tests tune beside this one.
+    struct Choices(Client, std::sync::Mutex<Vec<Seen>>);
+    impl ExecutionObserver for Choices {
+        fn observe(&self, _execution: &Execution) {}
+
+        fn hears_tunes(&self) -> bool {
+            true
+        }
+
+        fn observe_tune(&self, key: &dyn core::any::Any, call: &TunedCall<'_>) {
+            if call.tuner == "observed-choice" && call.place.service == self.0.service_id() {
+                self.1.lock().unwrap().push((
+                    key.downcast_ref::<String>().unwrap().clone(),
+                    call.candidates.iter().map(ToString::to_string).collect(),
+                    call.served,
+                    call.place.stream,
+                ));
+            }
+        }
+    }
+
+    let client = Client::load::<DummyServer>(DEVICE_WITHOUT_KERNELS);
+    let tuner = LocalTuner::<String, u8>::new("observed-choice");
+    let set = tuner.init(&0, || {
+        let group = TuneGroup::<String>::new("ordered", |_| 1);
+        TunableSet::new(|_: &()| "asked".to_string(), |_: &String, _: &()| {})
+            .with(Tunable::new("serves", |_: ()| Ok::<(), String>(())).group(&group, |_| 0))
+            .with(
+                Tunable::new("fails", |_: ()| Err::<(), _>("does not launch here"))
+                    .group(&group, |_| 1),
+            )
+    });
+    let observer = std::sync::Arc::new(Choices(client.clone(), Default::default()));
+
+    let watching = ExecutionObservation::new(observer.clone());
+    // The second call takes the cached choice.
+    tuner.execute(&0, &client, set.clone(), ());
+    tuner.execute(&0, &client, set, ());
+    drop(watching);
+
+    let choice: Seen = (
+        "asked".to_string(),
+        vec!["fails".to_string(), "serves".to_string()],
+        1,
+        StreamRole::Compute(StreamId::current()),
+    );
+    assert_eq!(*observer.1.lock().unwrap(), [choice.clone(), choice]);
+}
+
+/// Ordering the candidates may measure the device, in the middle of what the observer times.
+#[test_log::test]
+#[serial_test::serial]
+fn a_cached_choice_is_not_ordered_for_an_observer_that_hears_no_tunes() {
+    use cubecl_server::tune::Tunable;
+
+    struct Launches;
+    impl ExecutionObserver for Launches {
+        fn observe(&self, _execution: &Execution) {}
+    }
+
+    let client = Client::load::<DummyServer>(DEVICE_WITHOUT_KERNELS);
+    let tuner = LocalTuner::<String, u8>::new("unobserved-choice");
+    let ordered_count = std::sync::Arc::new(AtomicUsize::new(0));
+    // A set remembers the orders it made: the second call brings one that made none.
+    let new_set = || {
+        let ordered_count = ordered_count.clone();
+        let group = TuneGroup::<String>::new("ordered", move |_| {
+            ordered_count.fetch_add(1, Ordering::Relaxed);
+            1
+        });
+        std::sync::Arc::new(
+            TunableSet::new(|_: &()| "asked".to_string(), |_: &String, _: &()| {})
+                .with(Tunable::new("serves", |_: ()| Ok::<(), String>(())).group(&group, |_| 0)),
+        )
+    };
+    tuner.execute(&0, &client, new_set(), ());
+    let first_count = ordered_count.load(Ordering::Relaxed);
+
+    let watching = ExecutionObservation::new(std::sync::Arc::new(Launches));
+    tuner.execute(&0, &client, new_set(), ());
+    drop(watching);
+
+    assert_eq!(ordered_count.load(Ordering::Relaxed), first_count);
 }
 
 /// A profile the server refuses, as one is inside a graph capture window,
@@ -4322,6 +4413,49 @@ fn a_prune_keeping_the_used_tunes_removes_the_rest_of_their_table() {
         database.get(&elsewhere, b"key").is_some(),
         "a table this build never used stays whole"
     );
+}
+
+/// A tune stored by a device of the same hardware was measured on a card, so a device that runs
+/// no kernel neither reads it nor writes its own.
+#[test_log::test]
+#[cfg(all(feature = "std", persistence))]
+#[serial_test::serial]
+fn a_device_running_no_kernel_leaves_the_stored_tune_alone() {
+    use cubecl_environment::persistence::Database;
+    use cubecl_environment::records::{RecordLevel, Records};
+    use cubecl_server::execution::{ProcessMode, ProcessModeOverride, StatisticsCollector};
+    use cubecl_server::tune::TuneRecord;
+
+    let root = tempfile::tempdir().unwrap();
+    rooted_at(root.path());
+    recording_at(RecordLevel::Basic);
+    let measuring = test_client(&DummyDevice);
+    let described = Client::load::<DummyServer>(DEVICE_WITHOUT_KERNELS);
+    let tune_on = |client: &Client| {
+        let set = Arc::new(dummy::identified_addition_set(
+            client.clone(),
+            addition_shapes(),
+            Arc::default(),
+        ));
+        let handles = vec![
+            client.create_from_slice(&[0, 1, 2]),
+            client.create_from_slice(&[4, 4, 4]),
+            client.empty(3),
+        ];
+        ProcessTuner::new("no-kernel").tune(&set, client, &handles)
+    };
+    tune_on(&measuring);
+
+    let collector = StatisticsCollector::new();
+    let counted = ProcessModeOverride::new(ProcessMode::Execute, &collector);
+    tune_on(&described);
+    drop(counted);
+
+    assert_eq!(collector.statistics().autotune.loaded_count, 0);
+    let database = Database::open_active().unwrap();
+    let tunes = Records::new(&database).read::<TuneRecord<String>>();
+    assert_eq!(tunes.len(), 1);
+    assert_eq!(autotune_rows(&database, &tunes[0].record.table), 1);
 }
 
 /// How many rows `namespace` holds.

@@ -23,8 +23,10 @@ use super::{
 ///
 /// An observer is called with the slot's read lock held, so uninstalling it
 /// waits for every call already under way, and it is not called once it is
-/// uninstalled. A measurement reaches the observer its execution was
-/// reported to, and only while it is still installed.
+/// uninstalled. One handed out by [`installed`](Self::installed) is called with
+/// no lock held, so a call under way may outlast its uninstall. A measurement
+/// reaches the observer its execution was reported to, and only while it is
+/// still installed.
 pub struct ObserverInstaller {
     /// Whether an observer is installed, read without the lock so the
     /// unobserved path, every ordinary run, is one relaxed load.
@@ -55,6 +57,14 @@ impl ObserverInstaller {
     pub fn uninstall(&self) {
         *self.observer.write() = None;
         self.observing.store(false, Ordering::Relaxed);
+    }
+
+    /// The installed observer, for a call made with no lock held.
+    pub fn installed(&self) -> Option<Arc<dyn ExecutionObserver>> {
+        if !self.observing.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.observer.read().clone()
     }
 
     /// Reports the execution `kind` builds to the installed observer, parented

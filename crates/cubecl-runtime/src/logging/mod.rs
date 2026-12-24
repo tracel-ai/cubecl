@@ -16,7 +16,7 @@ pub use execution::{
     StreamRole, TransferRoute, WaitTarget,
 };
 pub use observation::ExecutionObservation;
-pub use observer::ExecutionObserver;
+pub use observer::{ExecutionObserver, TunedCall};
 pub use scope::ExecutionScope;
 pub use server::ServerLogger;
 pub use timing::{Measurement, TimedExecutions, TimingRequest};
@@ -25,4 +25,4 @@ pub(crate) use installer::{issue, timing_requested};
 
 pub(crate) use reported::ReportedExecution;
 
-use installer::OBSERVERS;
+pub(crate) use installer::OBSERVERS;
