@@ -33,6 +33,9 @@ impl Drop for Executable {
 impl GraphDriver for Cuda {
     type Executable = Executable;
 
+    // CUDA forbids the wait only on an event recorded inside the capture.
+    const HOST_WAIT_VOIDS_CAPTURE: bool = false;
+
     fn begin(stream: &mut Stream) -> Result<(), ServerError> {
         // SAFETY: `stream.sys` is a valid CUDA stream; capture records every
         // launch issued on it until `cuStreamEndCapture`.
