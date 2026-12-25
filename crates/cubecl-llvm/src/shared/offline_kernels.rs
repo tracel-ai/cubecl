@@ -2145,3 +2145,87 @@ pub(crate) fn group_waits_kernel(case: WaitCase) -> impl CubeKernel {
         case,
     )
 }
+
+/// Stages A and B tiles into unaligned `Shared::new_slice` buffers and executes one Wave32 WMMA
+/// instruction per tile row.
+#[cfg(feature = "amdgpu")]
+#[cube(launch)]
+fn shared_tile_product<I: Float, A: Float>(
+    lhs: &[I],
+    rhs: &[I],
+    out: &mut [A],
+    #[comptime] ldk: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let total = 16usize * ldk;
+    let mut sh_a = Shared::<[I]>::new_slice(total);
+    let mut sh_b = Shared::<[I]>::new_slice(total);
+    let mut idx = tid;
+    while idx < total {
+        sh_a[idx] = lhs[idx];
+        sh_b[idx] = rhs[idx];
+        idx += 32usize;
+    }
+    sync_cube();
+    let a = cmma::Matrix::<I>::from_slice(
+        cmma::MatrixIdent::A,
+        16usize,
+        16usize,
+        16usize,
+        cmma::MatrixLayout::RowMajor,
+        sh_a.slice(0usize, total),
+        ldk as u32,
+    );
+    let b = cmma::Matrix::<I>::from_slice(
+        cmma::MatrixIdent::B,
+        16usize,
+        16usize,
+        16usize,
+        cmma::MatrixLayout::ColMajor,
+        sh_b.slice(0usize, total),
+        ldk as u32,
+    );
+    let c = cmma::Matrix::<A>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        16usize,
+        16usize,
+        16usize,
+        cmma::MatrixLayout::Undefined,
+        A::from_int(0),
+    );
+    cmma::execute(&a, &b, &c, &c);
+    cmma::store(out, &c, 16u32, cmma::MatrixLayout::RowMajor);
+}
+
+/// Shared-memory staged `16x16x16` tile product with row stride `ldk`.
+#[cfg(feature = "amdgpu")]
+pub(crate) fn shared_tile_product_kernel<
+    I: Float + cubecl_core::CubeElement,
+    A: Float + cubecl_core::CubeElement,
+>(
+    ldk: usize,
+) -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    let mut props = (*device_properties(32)).clone();
+    props.features.matmul.cmma.insert(MmaConfig {
+        a_type: I::cube_type(),
+        b_type: I::cube_type(),
+        cd_type: A::cube_type(),
+        m: 16,
+        n: 16,
+        k: 16,
+    });
+    shared_tile_product::SharedTileProduct::<I, A>::new(
+        settings,
+        Arc::new(props),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        ldk,
+    )
+}

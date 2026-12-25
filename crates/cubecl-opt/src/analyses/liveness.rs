@@ -29,7 +29,7 @@ pub mod shared {
 
     use alloc::vec::Vec;
     use cubecl_ir::{
-        AddressSpace,
+        AddressSpace, ContextExt,
         dialect::{
             branch::{RangeLoopOp, WhileOp},
             general::FreeOp,
@@ -106,6 +106,9 @@ pub mod shared {
         pub allocations: IMap<Value, SmemAllocation>,
     }
 
+    /// Target alignment in bytes for shared slices in kernels with matrix loads.
+    pub struct MatrixSharedAlignment(pub usize);
+
     impl Analysis for SharedLiveness {
         fn name(&self) -> &str {
             type_name::<Self>()
@@ -131,6 +134,13 @@ pub mod shared {
                     }
                 },
             );
+            if walk.loads_matrix
+                && let Some(minimum) = ctx.try_aux_ty::<MatrixSharedAlignment>()
+            {
+                for (_, resource) in &mut walk.shared_memories {
+                    resource.alignment = resource.alignment.max(minimum.0);
+                }
+            }
             let mut state = Self {
                 shared_memories: walk.shared_memories.iter().copied().collect(),
                 allocations: IMap::default(),
@@ -205,6 +215,7 @@ pub mod shared {
     #[derive(Default)]
     struct Walk {
         shared_memories: Vec<(Value, MemoryResource)>,
+        loads_matrix: bool,
         declared_in: HashMap<Value, Option<Ptr<Operation>>>,
         first_uses: HashMap<Value, (usize, Vec<Ptr<BasicBlock>>)>,
         frees: Vec<(Value, Place)>,
@@ -217,6 +228,9 @@ pub mod shared {
             self.ops += 1;
             let at = self.ops;
             let op_dyn = Operation::get_op_dyn(op, ctx);
+            self.loads_matrix |= op_dyn
+                .downcast_ref::<cubecl_ir::dialect::matrix::LoadOp>()
+                .is_some();
             if let Some(declare) = op_dyn.downcast_ref::<DeclareVariableOp>()
                 && declare.addr_space(ctx).0 == AddressSpace::Shared
             {
