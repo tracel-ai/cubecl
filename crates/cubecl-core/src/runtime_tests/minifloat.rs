@@ -1,5 +1,5 @@
 use alloc::{vec, vec::Vec};
-use cubecl_runtime::runtime::Runtime;
+use cubecl_runtime::{runtime::Runtime, server::Handle};
 use std::println;
 
 use crate::{self as cubecl, as_type};
@@ -186,6 +186,11 @@ fn fp8_supported(client: &Client) -> bool {
     usable(e4m3::supported_uses(client)) && usable(e5m2::supported_uses(client))
 }
 
+/// Whether kernels convert to `F` and write it to a buffer.
+fn fp8_decodes_to<F: Float>(client: &Client) -> bool {
+    F::supported_uses(client).is_superset(TypeUsage::Conversion | TypeUsage::Buffer)
+}
+
 macro_rules! assert_encoded {
     ($fmt:ident, $actual:expr, $value:expr) => {{
         let actual = $actual;
@@ -220,13 +225,34 @@ macro_rules! fp8_format_tests {
             use super::*;
 
             #[cube(launch_unchecked)]
-            pub fn kernel_decode<W: Size, N: Size>(
+            pub fn kernel_decode<F: Float, W: Size, N: Size>(
                 input: &[Vector<u32, W>],
-                out: &mut [Vector<f32, N>],
+                out: &mut [Vector<F, N>],
             ) {
                 if ABSOLUTE_POS < input.len() {
                     out[ABSOLUTE_POS] =
                         Vector::cast_from(Vector::<$fmt, N>::reinterpret(input[ABSOLUTE_POS]));
+                }
+            }
+
+            /// The codes taken out of their words a byte each, for a vector of any width.
+            #[cube(launch_unchecked)]
+            pub fn kernel_decode_bytes<F: Float, N: Size>(words: &[u32], out: &mut [F]) {
+                let first = ABSOLUTE_POS * N::value();
+                if first < out.len() {
+                    let mut bytes = Vector::<u8, N>::empty();
+                    #[unroll]
+                    for lane in 0..N::value() {
+                        let code = first + lane;
+                        let word = words[(code / LANES_PER_WORD) % words.len()];
+                        let shift = (code % LANES_PER_WORD) as u32 * u8::BITS;
+                        bytes.insert(lane, u8::cast_from((word >> shift) & 0xFF));
+                    }
+                    let values = Vector::<F, N>::cast_from(Vector::<$fmt, N>::reinterpret(bytes));
+                    #[unroll]
+                    for lane in 0..N::value() {
+                        out[first + lane] = values.extract(lane);
+                    }
                 }
             }
 
@@ -430,43 +456,84 @@ macro_rules! fp8_format_tests {
                 }
             }
 
-            pub fn decode_exhaustive<R: Runtime>(client: Client, lanes: VectorSize) {
-                if !fp8_supported(&client) {
+            pub fn decode_exhaustive<R: Runtime, F: Float + CubeElement>(
+                client: Client,
+                lanes: VectorSize,
+            ) {
+                if !fp8_supported(&client) || !fp8_decodes_to::<F>(&client) {
                     println!("Unsupported, skipping");
                     return;
                 }
 
-                let bytes: Vec<u8> = (0..=u8::MAX).collect();
-                let words = bytes.len() / LANES_PER_WORD;
-                let input = client.create_from_slice(&bytes);
-                let out = client.empty(bytes.len() * size_of::<f32>());
-                let vectors = bytes.len() / lanes;
+                let codes: Vec<u8> = (0..=u8::MAX).collect();
+                let words = codes.len() / LANES_PER_WORD;
+                let input = client.create_from_slice(&codes);
+                let out = client.empty(codes.len() * size_of::<F>());
+                let vectors = codes.len() / lanes;
 
                 unsafe {
-                    kernel_decode::launch_unchecked(
+                    kernel_decode::launch_unchecked::<F>(
                         &client,
                         CubeCount::Static(vectors.div_ceil(32) as u32, 1, 1),
                         CubeDim::new_1d(32),
                         lanes / LANES_PER_WORD,
                         lanes,
                         BufferArg::from_raw_parts(input, words),
-                        BufferArg::from_raw_parts(out.clone(), bytes.len()),
+                        BufferArg::from_raw_parts(out.clone(), codes.len()),
                     )
                 };
 
-                let actual = client.read_one_unchecked(out);
-                let actual = f32::from_bytes(&actual);
-                assert_eq!(
-                    actual.len(),
-                    bytes.len(),
-                    "a failed launch reads back nothing"
-                );
-                for (bits, actual) in bytes.iter().zip(actual) {
+                assert_decoded::<F>(client, out, codes.len());
+            }
+
+            /// [`decode_exhaustive`] for a vector no whole number of words holds.
+            pub fn decode_bytes_exhaustive<R: Runtime, F: Float + CubeElement>(
+                client: Client,
+                lanes: VectorSize,
+            ) {
+                let bytes = u8::supported_uses(&client).contains(TypeUsage::Conversion);
+                if !bytes || !fp8_supported(&client) || !fp8_decodes_to::<F>(&client) {
+                    println!("Unsupported, skipping");
+                    return;
+                }
+
+                let codes: Vec<u8> = (0..=u8::MAX).collect();
+                let words = codes.len() / LANES_PER_WORD;
+                let input = client.create_from_slice(&codes);
+                let vectors = codes.len().div_ceil(lanes);
+                let values = vectors * lanes;
+                let out = client.empty(values * size_of::<F>());
+
+                unsafe {
+                    kernel_decode_bytes::launch_unchecked::<F>(
+                        &client,
+                        CubeCount::Static(vectors.div_ceil(32) as u32, 1, 1),
+                        CubeDim::new_1d(32),
+                        lanes,
+                        BufferArg::from_raw_parts(input, words),
+                        BufferArg::from_raw_parts(out.clone(), values),
+                    )
+                };
+
+                assert_decoded::<F>(client, out, values);
+            }
+
+            /// `values` holds what each code decoded to in order, the codes starting over past
+            /// the last.
+            fn assert_decoded<F: Float + CubeElement>(
+                client: Client,
+                values: Handle,
+                count: usize,
+            ) {
+                let actual = client.read_one_unchecked(values);
+                let actual = F::from_bytes(&actual);
+                assert_eq!(actual.len(), count, "a failed launch reads back nothing");
+                for (code, actual) in (0..=u8::MAX).cycle().zip(actual) {
                     assert_same_float(
-                        *actual,
-                        $fmt::from_bits(*bits).to_f32(),
+                        actual.to_f32().expect("a float should convert to f32"),
+                        $fmt::from_bits(code).to_f32(),
                         stringify!($fmt),
-                        *bits as u32,
+                        code as u32,
                     );
                 }
             }
@@ -548,6 +615,14 @@ macro_rules! fp8_format_tests {
 
 fp8_format_tests!(e4m3, fp8_e4m3);
 fp8_format_tests!(e5m2, fp8_e5m2);
+
+/// Every code of both formats, to `f32` and to `bf16`, three lanes at a time.
+pub fn fp8_decode_three_lanes<R: Runtime>(client: Client) {
+    fp8_e4m3::decode_bytes_exhaustive::<R, f32>(client.clone(), 3);
+    fp8_e4m3::decode_bytes_exhaustive::<R, half::bf16>(client.clone(), 3);
+    fp8_e5m2::decode_bytes_exhaustive::<R, f32>(client.clone(), 3);
+    fp8_e5m2::decode_bytes_exhaustive::<R, half::bf16>(client, 3);
+}
 
 /// fp8 bytes travel in `u32` words so that backends without 8-bit buffers run the same tests.
 const LANES_PER_WORD: usize = (u32::BITS / u8::BITS) as usize;
@@ -766,7 +841,10 @@ pub mod fp8_ue8m0 {
     use super::*;
 
     #[cube(launch_unchecked)]
-    pub fn kernel_decode<W: Size, N: Size>(input: &[Vector<u32, W>], out: &mut [Vector<f32, N>]) {
+    pub fn kernel_decode<F: Float, W: Size, N: Size>(
+        input: &[Vector<u32, W>],
+        out: &mut [Vector<F, N>],
+    ) {
         if ABSOLUTE_POS < input.len() {
             out[ABSOLUTE_POS] =
                 Vector::cast_from(Vector::<ue8m0, N>::reinterpret(input[ABSOLUTE_POS]));
@@ -785,14 +863,19 @@ pub mod fp8_ue8m0 {
         ue8m0::supported_uses(client).contains(TypeUsage::Conversion)
     }
 
-    /// Every one of the 256 codes.
-    ///
+    /// Every one of the 256 codes, to `f32` and to `bf16`, the two floats with the exponents of
+    /// them all.
+    pub fn decode_exhaustive<R: Runtime>(client: Client, lanes: VectorSize) {
+        decode_exhaustive_to::<f32>(client.clone(), lanes);
+        decode_exhaustive_to::<half::bf16>(client, lanes);
+    }
+
     /// Codes 1..=254 are the powers of two from 2^-126 to 2^127, all normal in `f32` and in the
     /// `bf16` a backend may convert through, so they are pinned exactly. So is 255, the format's
     /// NaN. Code 0 is 2^-127, which is subnormal in both, so it is only asked not to land on a
     /// *different* exponent — the failure a wrong shift or a missing special case produces.
-    pub fn decode_exhaustive<R: Runtime>(client: Client, lanes: VectorSize) {
-        if !supported(&client) {
+    fn decode_exhaustive_to<F: Float + CubeElement>(client: Client, lanes: VectorSize) {
+        if !supported(&client) || !fp8_decodes_to::<F>(&client) {
             println!("Unsupported, skipping");
             return;
         }
@@ -800,11 +883,11 @@ pub mod fp8_ue8m0 {
         let bytes: Vec<u8> = (0..=u8::MAX).collect();
         let words = bytes.len() / LANES_PER_WORD;
         let input = client.create_from_slice(&bytes);
-        let out = client.empty(bytes.len() * size_of::<f32>());
+        let out = client.empty(bytes.len() * size_of::<F>());
         let vectors = bytes.len() / lanes;
 
         unsafe {
-            kernel_decode::launch_unchecked(
+            kernel_decode::launch_unchecked::<F>(
                 &client,
                 CubeCount::Static(vectors.div_ceil(32) as u32, 1, 1),
                 CubeDim::new_1d(32),
@@ -816,22 +899,23 @@ pub mod fp8_ue8m0 {
         };
 
         let actual = client.read_one_unchecked(out);
-        let actual = f32::from_bytes(&actual);
+        let actual = F::from_bytes(&actual);
         assert_eq!(
             actual.len(),
             bytes.len(),
             "a failed launch reads back nothing"
         );
         for (bits, actual) in bytes.iter().zip(actual) {
+            let actual = actual.to_f32().expect("a float should convert to f32");
             let expected = ue8m0::from_bits(*bits).to_f32();
             if *bits == 0 {
                 assert!(
-                    *actual == expected || *actual == 0.0,
+                    actual == expected || actual == 0.0,
                     "ue8m0 {bits:#04x}: expected {expected:e} (or a flushed zero), got {actual:e}"
                 );
                 continue;
             }
-            assert_same_float(*actual, expected, "ue8m0", *bits as u32);
+            assert_same_float(actual, expected, "ue8m0", *bits as u32);
         }
     }
 
@@ -898,6 +982,20 @@ pub mod fp8_ue8m0 {
     }
 }
 
+/// Not part of `testgen_all`: the C++ dialects declare a vector as a struct aligned to its size,
+/// which three lanes make no power of two.
+#[allow(missing_docs)]
+#[macro_export]
+macro_rules! testgen_minifloat_three_lanes {
+    () => {
+        #[$crate::runtime_tests::test_log::test]
+        fn fp8_decode_three_lanes() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::minifloat::fp8_decode_three_lanes::<TestRuntime>(client);
+        }
+    };
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_minifloat {
@@ -930,6 +1028,18 @@ macro_rules! testgen_minifloat {
                 for lanes in [4, 8] {
                     cubecl_core::runtime_tests::minifloat::fp8_e4m3::decode_exhaustive::<
                         TestRuntime,
+                        FloatType,
+                    >(client.clone(), lanes);
+                }
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn decode_bytes_exhaustive() {
+                let client = TestRuntime::client(&Default::default());
+                for lanes in [1, 2] {
+                    cubecl_core::runtime_tests::minifloat::fp8_e4m3::decode_bytes_exhaustive::<
+                        TestRuntime,
+                        FloatType,
                     >(client.clone(), lanes);
                 }
             }
@@ -975,6 +1085,18 @@ macro_rules! testgen_minifloat {
                 for lanes in [4, 8] {
                     cubecl_core::runtime_tests::minifloat::fp8_e5m2::decode_exhaustive::<
                         TestRuntime,
+                        FloatType,
+                    >(client.clone(), lanes);
+                }
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn decode_bytes_exhaustive() {
+                let client = TestRuntime::client(&Default::default());
+                for lanes in [1, 2] {
+                    cubecl_core::runtime_tests::minifloat::fp8_e5m2::decode_bytes_exhaustive::<
+                        TestRuntime,
+                        FloatType,
                     >(client.clone(), lanes);
                 }
             }

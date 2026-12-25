@@ -80,6 +80,8 @@ mod tests {
     cubecl_core::testgen_host_atomic_memory!();
     // The launch counts shared memory as the allocator lays it out, freed bytes reused.
     cubecl_core::testgen_shared_freed_in_a_loop!();
+    #[cfg(not(feature = "cpp"))]
+    cubecl_core::testgen_minifloat_three_lanes!();
 
     cubecl_core::testgen_launch_dynamic_count!();
     cubecl_std::testgen!();

@@ -429,21 +429,21 @@ pub(crate) fn fp4_round_trip_kernel() -> impl CubeKernel {
     )
 }
 
-/// A word read as four `e4m3` scales and cast to four `f16`: what a reader of an NVFP4 weight's
+/// A word read as four `e4m3` values and cast to four `F`: what a reader of an NVFP4 weight's
 /// block scales does.
 #[cube(launch)]
-fn e4m3_decode(words: &[u32], out: &mut [Vector<half::f16, Const<4>>]) {
+fn e4m3_decode<F: Float>(words: &[u32], out: &mut [Vector<F, Const<4>>]) {
     let scales = Vector::<cubecl_core::e4m3, Const<4>>::reinterpret(words[ABSOLUTE_POS]);
     out[ABSOLUTE_POS] = Vector::cast_from(scales);
 }
 
-pub(crate) fn e4m3_decode_kernel() -> impl CubeKernel {
+pub(crate) fn e4m3_decode_kernel<F: Float>() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(32),
         ExecutionMode::Unchecked,
         AddressType::U32,
     );
-    e4m3_decode::E4m3Decode::new(
+    e4m3_decode::E4m3Decode::<F>::new(
         settings,
         device_properties(32),
         Arc::new(TargetProperties::default()),

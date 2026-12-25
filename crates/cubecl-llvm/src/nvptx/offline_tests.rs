@@ -74,14 +74,44 @@ fn fp4_decodes_on_the_part_where_it_converts() {
 /// it, the software codec.
 #[test]
 fn e4m3_decodes_on_the_part_where_it_converts() {
-    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_decode_kernel(), 89);
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::e4m3_decode_kernel::<half::f16>(),
+        89,
+    );
     assert_eq!(
         ptx.matches("cvt.rn.f16x2.e4m3x2").count(),
         2,
         "one conversion per pair of the word:\n{ptx}"
     );
-    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_decode_kernel(), 80);
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::e4m3_decode_kernel::<half::f16>(),
+        80,
+    );
     assert!(!ptx.contains("e4m3x2"), "the software codec:\n{ptx}");
+}
+
+/// Where the software codec decodes, a code's fields come straight out of the word that holds four:
+/// no byte is permuted out first, and no integer is converted to a float, which a Pascal part does
+/// at a fraction of its arithmetic rate.
+#[test]
+fn an_e4m3_code_is_shifted_out_of_its_word() {
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::e4m3_decode_kernel::<f32>(),
+        61,
+    );
+    assert!(!ptx.contains("prmt.b32"), "{ptx}");
+    assert!(!ptx.contains("cvt."), "{ptx}");
+}
+
+/// A decode to `bf16` has nothing to round, so it takes none of the rounding's instructions, whose
+/// NaN test is the one unordered comparison a decode could hold.
+#[test]
+fn an_e4m3_decode_to_bf16_rounds_nothing() {
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::e4m3_decode_kernel::<half::bf16>(),
+        61,
+    );
+    assert!(!ptx.contains("setp.nan"), "{ptx}");
 }
 
 /// From `sm_89` an `e4m3` encode from `f32` is the part's own conversion too, a pair an

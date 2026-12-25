@@ -13,7 +13,7 @@ use cubecl_ir::{
     prelude::*,
     types::Fp8Format,
 };
-use half::f16;
+use half::{bf16, f16};
 use pliron::r#type::TypeHandle;
 
 use crate::{self as cubecl, prelude::*};
@@ -39,10 +39,12 @@ const FP8_PAIR_SIGN_MASK: u32 = FP8_SIGN_BIT | (FP8_SIGN_BIT << u16::BITS);
 ///
 /// A code's magnitude, its exponent and mantissa together, is already an `f32`'s exponent and
 /// mantissa in order, so a normal code is one shift and one add of the bias difference on the
-/// exponent field, rather than the two fields taken apart and put back. A zero exponent leaves
-/// the magnitude as the mantissa alone, a whole number of the format's smallest step, which is
-/// the one place the layouts disagree and the one select the values owe. The sign rides as its
-/// bit. Every code decodes exactly, and only through `u32` and `f32`.
+/// exponent field, rather than the two fields taken apart and put back. A zero exponent lands
+/// there on half the smallest normal value plus half its own, so twice that less the smallest
+/// normal value is the code's. That is the smaller of the two for a zero exponent alone, so one
+/// minimum tells them apart, on the bits, which order as positive floats do. The sign rides as
+/// its bit. Every code decodes exactly, only through `u32` and `f32`, and through no subnormal
+/// `f32`, which a device may flush.
 #[cube]
 pub fn fp8_bits_to_f32<N: Size>(
     bits: Vector<u32, N>,
@@ -52,9 +54,8 @@ pub fn fp8_bits_to_f32<N: Size>(
     let exponent_mask = (1u32 << format.exponent_bits()) - 1;
     let rebias = comptime![(F32_EXPONENT_BIAS - format.bias()) << F32_MANTISSA_BITS];
     let mantissa_shift = comptime![F32_MANTISSA_BITS - mantissa_bits];
-    let subnormal_step = format.subnormal_step();
-    // The first magnitude with a non-zero exponent, and the first with an all-ones one.
-    let smallest_normal = 1u32 << mantissa_bits;
+    let min_normal = format.min_normal();
+    // The first magnitude with an all-ones exponent.
     let special = exponent_mask << mantissa_bits;
 
     let sign = (bits & Vector::new(FP8_SIGN_BIT)) << Vector::new(SIGN_SHIFT);
@@ -63,14 +64,9 @@ pub fn fp8_bits_to_f32<N: Size>(
     // The add cannot carry out of the exponent field: the largest exponent, rebiased, still
     // fits it.
     let normal = (magnitude << Vector::new(mantissa_shift)) + Vector::new(rebias);
-    let subnormal = Vector::<u32, N>::reinterpret(
-        Vector::<f32, N>::cast_from(magnitude) * Vector::new(subnormal_step),
-    );
-    let value = select_many(
-        magnitude.less_than(&Vector::new(smallest_normal)),
-        subnormal,
-        normal,
-    );
+    let subnormal =
+        Vector::<f32, N>::reinterpret(normal) * Vector::new(2.0f32) - Vector::new(min_normal);
+    let value = normal.min(Vector::<u32, N>::reinterpret(subnormal));
 
     let result = if format.has_infinity() {
         let specials = select_many(
@@ -92,6 +88,14 @@ pub fn fp8_bits_to_f32<N: Size>(
     };
 
     Vector::<f32, N>::reinterpret(result | sign)
+}
+
+/// A value whose significand fits a `bf16`'s, as every fp8 value's does, converted by its upper
+/// half: there is nothing to round.
+#[cube]
+fn upper_half_as_bf16<N: Size>(value: Vector<f32, N>) -> Vector<bf16, N> {
+    let bits = Vector::<u32, N>::reinterpret(value) >> Vector::new(u16::BITS);
+    Vector::reinterpret(Vector::<u16, N>::cast_from(bits))
 }
 
 /// Whether a `format` code lands on an `f16` by moving its bits ([`fp8_words_to_f16_placed`]): a
@@ -362,12 +366,15 @@ impl MatchRewrite for LowerMinifloatCast {
         scope.register_size::<N>(lanes);
 
         // Bool sources and targets go through the `f32` cast the backends already lower.
-        let mut value = input;
-        if let Some(format) = self.emulated(ctx, input) {
-            value = self.decode(&scope, value, format);
-        }
+        let decoded = self
+            .emulated(ctx, input)
+            .map(|format| self.decode(&scope, input, format));
+        let value = decoded.unwrap_or(input);
         let value = match self.emulated(ctx, result_ty) {
             Some(format) => self.encode(&scope, value, format, result_ty),
+            None if decoded.is_some() && result_ty.scalar_ty(ctx).is_bfloat16(ctx) => {
+                upper_half_as_bf16::expand::<N>(&scope, value.into()).read_value(&scope)
+            }
             None => cast_value(&scope, value, result_ty),
         };
         rewriter.replace_operation_with_values(ctx, op, vec![value]);
@@ -377,16 +384,20 @@ impl MatchRewrite for LowerMinifloatCast {
 
 impl LowerMinifloatCast {
     fn decode(&self, scope: &Scope, value: Value, format: Fp8Format) -> Value {
-        let bits = match self.container {
-            Fp8Container::Bytes => {
+        let whole_words = N::__expand_value(scope).is_multiple_of(LANES_PER_WORD);
+        let bits = match (self.container, format) {
+            // A target without byte registers takes a code's sign and magnitude straight from the
+            // word that holds four, where it would first take bytes apart. A bare exponent is the
+            // byte itself.
+            (Fp8Container::Bytes, Fp8Format::E4M3 | Fp8Format::E5M2) if whole_words => {
+                codes_of_words(scope, value)
+            }
+            (Fp8Container::Bytes, _) => {
                 let bytes =
                     reinterpret_value(scope, value, Vector::<u8, N>::__expand_as_type(scope));
                 cast_value(scope, bytes, Vector::<u32, N>::__expand_as_type(scope))
             }
-            Fp8Container::Words => {
-                let words = reinterpret_value(scope, value, words_type(scope));
-                unpack_words::expand::<N, W>(scope, words.into()).read_value(scope)
-            }
+            (Fp8Container::Words, _) => codes_of_words(scope, value),
         };
         match format {
             Fp8Format::UE8M0 => ue8m0_bits_to_f32::expand::<N>(scope, bits.into()),
@@ -524,6 +535,12 @@ fn register_words_size(scope: &Scope) {
 fn words_type(scope: &Scope) -> TypeHandle {
     register_words_size(scope);
     Vector::<u32, W>::__expand_as_type(scope)
+}
+
+/// Each lane's code in a `u32`, `N` lanes being whole words of codes.
+fn codes_of_words(scope: &Scope, value: Value) -> Value {
+    let words = reinterpret_value(scope, value, words_type(scope));
+    unpack_words::expand::<N, W>(scope, words.into()).read_value(scope)
 }
 
 #[cube]

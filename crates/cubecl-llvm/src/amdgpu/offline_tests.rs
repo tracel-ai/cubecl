@@ -270,7 +270,7 @@ fn a_byte_permute_is_one_instruction() {
 #[test]
 fn e4m3_converts_on_the_part_where_it_is_ocp() {
     let count = |asm: &str, op: &str| asm.matches(op).count();
-    let asm = asm_of(e4m3_decode_kernel(), "gfx1201");
+    let asm = asm_of(e4m3_decode_kernel::<half::f16>(), "gfx1201");
     assert_eq!(count(&asm, "v_cvt_f32_fp8"), 4, "one a code:\n{asm}");
     let asm = asm_of(e4m3_encode_kernel(), "gfx1201");
     assert_eq!(count(&asm, "v_cvt_pk_fp8_f32"), 2, "one a pair:\n{asm}");
