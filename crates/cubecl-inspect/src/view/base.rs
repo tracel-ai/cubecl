@@ -89,7 +89,7 @@ pub struct Percent(pub Option<f64>);
 impl Percent {
     /// `part` over `whole`; none when the whole is empty.
     pub fn new(part: u64, whole: u64) -> Self {
-        Self((whole > 0).then(|| part as f64 / whole as f64))
+        Self((whole > 0).then_some(part as f64 / whole as f64))
     }
 }
 
