@@ -62,7 +62,7 @@ fn measured(name: &str, index: usize, micros: u64) -> AutotuneResult {
             computation: BenchmarkComputations {
                 mean: micros,
                 median: micros,
-                variance: Duration::ZERO,
+                std_dev: Duration::ZERO,
                 min: micros,
                 max: micros,
             },
