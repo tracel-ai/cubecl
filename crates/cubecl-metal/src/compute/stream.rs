@@ -69,12 +69,12 @@ impl Pass {
 
 /// Synchronization gate signaled by a command buffer's completion handler once every staged
 /// GPU-to-host readback attached to that batch has been copied into its destination host slice.
-struct ReadbackGate {
+struct CompletionGate {
     ready: std::sync::Mutex<bool>,
     cv: std::sync::Condvar,
 }
 
-impl ReadbackGate {
+impl CompletionGate {
     fn new() -> Self {
         Self {
             ready: std::sync::Mutex::new(false),
@@ -92,6 +92,15 @@ impl ReadbackGate {
         self.cv.notify_all();
     }
 
+    fn wait_for(&self, timeout: std::time::Duration) -> bool {
+        let ready = self.ready.lock().unwrap_or_else(|err| err.into_inner());
+        let (ready, _) = self
+            .cv
+            .wait_timeout_while(ready, timeout, |ready| !*ready)
+            .unwrap_or_else(|err| err.into_inner());
+        *ready
+    }
+
     fn wait(&self) {
         let mut ready = self.ready.lock().unwrap_or_else(|err| err.into_inner());
         while !*ready {
@@ -102,7 +111,7 @@ impl ReadbackGate {
 
 /// Staged GPU-to-host readback whose blit executes in stream order into `staging` and whose final
 /// host copy into `dst_ptr` runs inside the command buffer's completion handler before its
-/// [`ReadbackGate`] signals.
+/// [`CompletionGate`] signals.
 struct PendingReadback {
     pub staging: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub dst_ptr: usize,
@@ -178,21 +187,20 @@ impl Batch {
     }
 
     /// End the open pass and commit the command buffer, which signals
-    /// `signal` once it has run, returning the committed buffer and any
-    /// [`ReadbackGate`] covering staged host copies attached to this batch.
+    /// `signal` once it has run, returning the committed buffer and its completion gate.
     fn commit(
         mut self,
         signal: (Retained<ProtocolObject<dyn MTLSharedEvent>>, u64),
         fault: Arc<Mutex<Option<String>>>,
     ) -> (
         Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-        Option<Arc<ReadbackGate>>,
+        Arc<CompletionGate>,
     ) {
         self.end_pass();
         let (event, value) = &signal;
         let event: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&**event);
         self.command_buffer.encodeSignalEvent_value(event, *value);
-        let readback_gate = (!self.readbacks.is_empty()).then(|| Arc::new(ReadbackGate::new()));
+        let readback_gate = Arc::new(CompletionGate::new());
         install_completion_handler(
             &self.command_buffer,
             self.temporaries,
@@ -271,7 +279,7 @@ fn install_completion_handler(
     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
     temporaries: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
     readbacks: Vec<PendingReadback>,
-    readback_gate: Option<Arc<ReadbackGate>>,
+    readback_gate: Arc<CompletionGate>,
     signal_event: (Retained<ProtocolObject<dyn MTLSharedEvent>>, u64),
     fault: Arc<Mutex<Option<String>>>,
 ) {
@@ -282,9 +290,7 @@ fn install_completion_handler(
             let cmd_buf = unsafe { cmd_buf.as_ref() };
             let pending_readbacks = readbacks.lock().take();
             handle_command_buffer_completion(cmd_buf, pending_readbacks, &signal_event, &fault);
-            if let Some(gate) = &readback_gate {
-                gate.signal();
-            }
+            readback_gate.signal();
             let _ = temporaries.lock().take();
         },
     );
@@ -371,7 +377,8 @@ pub struct MetalQueue {
     in_flight: VecDeque<(Retained<ProtocolObject<dyn MTLCommandBuffer>>, usize)>,
     /// Gates for staged GPU-to-host readbacks whose completion handlers have not finished yet
     /// (Arrival Usage: appended on flush, retained until ready and cloned onto events).
-    pending_readback_gates: Vec<Arc<ReadbackGate>>,
+    pending_readback_gates: Vec<Arc<CompletionGate>>,
+    last_completion: Option<Arc<CompletionGate>>,
     /// The profile windows open on this stream, and the command buffers they measure.
     pub profile_windows: ProfileWindows,
     /// The first GPU-time fault a completed command buffer reported, sticky
@@ -489,7 +496,8 @@ impl MetalQueue {
             Some(batch) => batch,
             None => Batch::open(&self.queue),
         };
-        let (command_buffer, readback_gate) = batch.commit(signal, self.fault.clone());
+        let has_readbacks = !batch.readbacks.is_empty();
+        let (command_buffer, completion) = batch.commit(signal, self.fault.clone());
 
         let ops_in_batch = self.batch_ops;
 
@@ -499,8 +507,9 @@ impl MetalQueue {
             self.profile_windows.committed(&command_buffer);
         }
 
-        if let Some(gate) = readback_gate {
-            self.pending_readback_gates.push(gate);
+        self.last_completion = Some(completion.clone());
+        if has_readbacks {
+            self.pending_readback_gates.push(completion.clone());
         }
         self.prune_completed();
         self.in_flight.push_back((command_buffer, ops_in_batch));
@@ -513,6 +522,7 @@ impl MetalQueue {
         MetalEvent::with_readbacks(
             self.shared_event.clone(),
             signal_value,
+            Some(completion),
             self.fault.clone(),
             self.pending_readback_gates.clone(),
         )
@@ -543,6 +553,7 @@ impl MetalQueue {
                 MetalEvent::with_readbacks(
                     self.shared_event.clone(),
                     self.event_counter,
+                    self.last_completion.clone(),
                     self.fault.clone(),
                     self.pending_readback_gates.clone(),
                 )
@@ -623,7 +634,7 @@ impl MetalQueue {
 
     /// Enqueues an asynchronous GPU-to-host readback of `len` bytes from `source` into `dst_ptr`,
     /// preserving stream order via a blit into a temporary shared staging buffer and copying into
-    /// `dst_ptr` in the batch's completion handler before the fence's [`ReadbackGate`] signals.
+    /// `dst_ptr` in the batch's completion handler before the fence's [`CompletionGate`] signals.
     ///
     /// # Safety
     ///
@@ -884,11 +895,14 @@ impl MetalStream {
     }
 }
 
-/// Metal event for synchronization using `MTLSharedEvent`.
+/// Metal event for synchronization using `MTLSharedEvent` and the backing
+/// command buffer when available.
 #[derive(Clone)]
 pub struct MetalEvent {
     shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     pub value: u64,
+    /// The batch handler wakes host waiters even if a shared-event wake is missed.
+    completion: Option<Arc<CompletionGate>>,
     /// The stream's sticky fault slot, checked after every wait but
     /// [`wait_signaled`](Self::wait_signaled): a forced event completes the wait,
     /// and this is what fails it.
@@ -896,11 +910,12 @@ pub struct MetalEvent {
     /// Gates for staged GPU-to-host readbacks that must finish copying into caller-owned host
     /// memory before this event reports complete on the host (Arrival Usage: cloned from the queue
     /// at event creation and waited in order).
-    host_readbacks: Vec<Arc<ReadbackGate>>,
+    host_readbacks: Vec<Arc<CompletionGate>>,
 }
 
-// SAFETY: MTLSharedEvent's signaledValue is atomically updated by the GPU, and every
-// ReadbackGate synchronizes host memory writes with a Mutex + Condvar.
+// SAFETY: MTLSharedEvent's signaledValue is atomically updated by the GPU,
+// and every CompletionGate
+// synchronizes host memory writes with a Mutex + Condvar.
 unsafe impl Send for MetalEvent {}
 
 impl MetalEvent {
@@ -909,7 +924,7 @@ impl MetalEvent {
         value: u64,
         fault: Arc<Mutex<Option<String>>>,
     ) -> Self {
-        Self::with_readbacks(shared_event, value, fault, Vec::new())
+        Self::with_readbacks(shared_event, value, None, fault, Vec::new())
     }
 
     /// Check if the event has been signaled (non-blocking).
@@ -959,12 +974,14 @@ impl MetalEvent {
     fn with_readbacks(
         shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
         value: u64,
+        completion: Option<Arc<CompletionGate>>,
         fault: Arc<Mutex<Option<String>>>,
-        host_readbacks: Vec<Arc<ReadbackGate>>,
+        host_readbacks: Vec<Arc<CompletionGate>>,
     ) -> Self {
         Self {
             shared_event,
             value,
+            completion,
             fault,
             host_readbacks,
         }
@@ -976,13 +993,20 @@ impl MetalEvent {
     ///
     /// A timeout.
     fn wait_signaled(&self) -> Result<(), ServerError> {
-        let timeout_ms = 60_000;
-        let result = (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, timeout_ms);
-        if !result {
-            return Err(ServerError::Generic {
-                reason: "Metal event wait timed out".to_string(),
-                backtrace: cubecl_common::backtrace::BackTrace::capture(),
-            });
+        if (*self.shared_event).signaledValue() < self.value {
+            let timeout = std::time::Duration::from_secs(60);
+            let ready = match &self.completion {
+                Some(gate) => gate.wait_for(timeout),
+                None => objc2::rc::autoreleasepool(|_| {
+                    (*self.shared_event).waitUntilSignaledValue_timeoutMS(self.value, 60_000)
+                }),
+            };
+            if !ready && (*self.shared_event).signaledValue() < self.value {
+                return Err(ServerError::Generic {
+                    reason: "Metal event wait timed out".to_string(),
+                    backtrace: cubecl_common::backtrace::BackTrace::capture(),
+                });
+            }
         }
         for gate in &self.host_readbacks {
             gate.wait();
@@ -1108,6 +1132,7 @@ impl EventStreamSyncer for MetalEventStreamSyncer {
                 max_in_flight,
                 in_flight: VecDeque::with_capacity(max_in_flight + 1),
                 pending_readback_gates: Vec::new(),
+                last_completion: None,
                 profile_windows: ProfileWindows::default(),
                 fault: Arc::new(Mutex::new(None)),
             })),
@@ -1157,6 +1182,14 @@ impl EventStreamSyncer for MetalEventStreamSyncer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_wait_observes_timeout_and_prior_signal() {
+        let gate = CompletionGate::new();
+        assert!(!gate.wait_for(std::time::Duration::ZERO));
+        gate.signal();
+        assert!(gate.wait_for(std::time::Duration::ZERO));
+    }
 
     #[test]
     fn a_signaled_fault_allows_collection_but_fails_the_host_wait() {

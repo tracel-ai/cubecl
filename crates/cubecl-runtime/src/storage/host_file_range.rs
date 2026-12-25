@@ -89,7 +89,7 @@ mod tests {
         }
 
         fn provide(&self, _policy: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
-            Ok(&self.storage)
+            panic!("validating a file range must not read its contents")
         }
     }
 
@@ -105,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn non_empty_read_only_file_bytes_are_accepted() {
+    fn non_empty_file_bytes_are_accepted_without_reading() {
         let range = HostFileRange::new(stub_bytes(AllocationProperty::File, false, 16)).unwrap();
         assert_eq!(range.len(), 16);
         assert!(!range.is_empty());

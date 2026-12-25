@@ -28,6 +28,17 @@ fn a_no_copy_read_of_unread_file_bytes_is_refused() {
 }
 
 #[test_log::test]
+fn checking_emptiness_preserves_the_unread_file_window() {
+    let (_dir, path, _) = file_of_length(120);
+    let opened = OpenedFile::new(File::open(&path).unwrap(), &path);
+    let bytes = Bytes::from_opened_file(&opened, 64, 7);
+    assert!(!bytes.is_empty());
+    let (_, offset, len) = bytes.file_window().unwrap().unwrap();
+    assert_eq!((offset, len), (7, 64));
+    assert!(Bytes::from_opened_file(&opened, 0, 7).is_empty());
+}
+
+#[test_log::test]
 fn the_length_and_capacity_read_no_file() {
     let (_dir, path, content) = file_of_length(120);
     let reads = FileReads::new(&path);
