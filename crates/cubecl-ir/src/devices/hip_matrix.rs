@@ -245,7 +245,7 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
                 ),
             ]
         }
-        AMDArchitecture::GFX90A | AMDArchitecture::GFX94 => {
+        AMDArchitecture::GFX90A | AMDArchitecture::GFX94 | AMDArchitecture::GFX950 => {
             vec![
                 (
                     (

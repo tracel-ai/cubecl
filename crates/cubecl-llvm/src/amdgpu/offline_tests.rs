@@ -176,6 +176,19 @@ fn full_debug_info_embeds_the_source_text() {
     assert!(file.contains("fn nested_calls_with_source"), "{file}");
 }
 
+/// CDNA4 rounds `f32` to `bf16` itself, where CDNA3 does it in integer arithmetic.
+#[test]
+fn cdna4_rounds_to_bf16_in_one_instruction() {
+    for (arch, converts) in [(MI350, true), (MI300, false)] {
+        let asm = asm_of(bf16_math_kernel(), arch);
+        assert_eq!(
+            asm.contains("v_cvt_pk_bf16_f32"),
+            converts,
+            "{arch}:\n{asm}"
+        );
+    }
+}
+
 /// CDNA2 and RDNA have no `bf16` arithmetic, so LLVM computes a `bf16` kernel in `f32` there.
 #[test]
 fn bf16_computes_in_f32_without_a_bf16_alu() {
@@ -210,6 +223,7 @@ fn a_k_contiguous_b_stage_loads_and_stores_whole_runs() {
         ("gfx1151", "ds_load_b128", "ds_load_u16", "ds_store_b16"),
         ("gfx1201", "ds_load_b128", "ds_load_u16", "ds_store_b16"),
         ("gfx942", "ds_read_b64", "ds_read_u16", "ds_write_b16"),
+        ("gfx950", "ds_read_b64", "ds_read_u16", "ds_write_b16"),
     ] {
         let asm = asm_of(transposed_stage_product_kernel(&GfxArch::parse(arch)), arch);
         keep_asm(&asm, &format!("transposed_stage_product_{arch}"));
@@ -265,15 +279,26 @@ fn a_byte_permute_is_one_instruction() {
     }
 }
 
-/// RDNA4 converts `e4m3` itself, an instruction a code decoded and one a pair encoded; RDNA3 has no
-/// conversion and CDNA3's are of another format, so there it is the software codec.
+/// RDNA4 and CDNA4 convert `e4m3` themselves, an instruction a code decoded and one a pair
+/// encoded; RDNA3 has no conversion and CDNA3's are of another format, so there it is the software
+/// codec.
 #[test]
 fn e4m3_converts_on_the_part_where_it_is_ocp() {
     let count = |asm: &str, op: &str| asm.matches(op).count();
-    let asm = asm_of(e4m3_decode_kernel(), "gfx1201");
-    assert_eq!(count(&asm, "v_cvt_f32_fp8"), 4, "one a code:\n{asm}");
-    let asm = asm_of(e4m3_encode_kernel(), "gfx1201");
-    assert_eq!(count(&asm, "v_cvt_pk_fp8_f32"), 2, "one a pair:\n{asm}");
+    for arch in ["gfx1201", MI350] {
+        let asm = asm_of(e4m3_decode_kernel(), arch);
+        assert_eq!(
+            count(&asm, "v_cvt_f32_fp8"),
+            4,
+            "{arch}, one a code:\n{asm}"
+        );
+        let asm = asm_of(e4m3_encode_kernel(), arch);
+        assert_eq!(
+            count(&asm, "v_cvt_pk_fp8_f32"),
+            2,
+            "{arch}, one a pair:\n{asm}"
+        );
+    }
     for arch in ["gfx1151", "gfx942"] {
         let asm = asm_of(e4m3_encode_kernel(), arch);
         assert_eq!(count(&asm, "fp8"), 0, "{arch}, the software codec:\n{asm}");
@@ -446,6 +471,12 @@ const MI300_PLANE_DIM: u32 = 64;
 /// MI300's matrix cores.
 const CDNA3: AmdMatrixCore = AmdMatrixCore::Mfma(AmdMfma::Cdna3);
 
+/// The architecture the MI350 tests compile for, its planes as wide as MI300's.
+const MI350: &str = "gfx950";
+
+/// MI350's matrix cores.
+const CDNA4: AmdMatrixCore = AmdMatrixCore::Mfma(AmdMfma::Cdna4);
+
 /// Keeps `asm` as `<what>.s` in `CUBECL_OFFLINE_ASM_DIR`, where it is set, for reading.
 fn keep_asm(asm: &str, what: &str) {
     let Some(dir) = std::env::var_os("CUBECL_OFFLINE_ASM_DIR") else {
@@ -455,7 +486,7 @@ fn keep_asm(asm: &str, what: &str) {
     std::fs::write(path, asm).unwrap();
 }
 
-/// What a kernel compiled for MI300 is checked for: `instructions` of `op`, and nothing on
+/// What a kernel compiled for a CDNA part is checked for: `instructions` of `op`, and nothing on
 /// scratch, which a fragment the lowering held in memory would read as.
 struct Mfmas<'a> {
     op: &'a str,
@@ -536,6 +567,86 @@ fn mi300_quantized_mma_compiles_to_mfma() {
         instructions: 1,
     };
     check(asm, "quantized_i8_k32", mfmas, false);
+}
+
+/// MI350's quantized MMA multiplies the codes MI300's does on the same instructions, but reads its
+/// 8-bit floats as OCP: no negative zero is cleared, and no factor multiplies the scale.
+#[test]
+fn mi350_quantized_fp8_takes_no_fnuz_correction() {
+    use cubecl_core::{
+        e4m3, e5m2,
+        ir::features::QuantizedMmaConfig,
+        quant::scheme::{QuantValue, ScaleDtype},
+        ue8m0,
+    };
+    let config = QuantizedMmaConfig {
+        a: QuantValue::E4M3,
+        b: QuantValue::E5M2,
+        scales: ScaleDtype::UE8M0,
+        block_k: 32,
+        m: 16,
+        n: 16,
+        k: 32,
+    };
+    let module_for = |arch: &str| {
+        let kernel = cdna_quantized_product_kernel::<e4m3, e5m2, ue8m0>(config);
+        let module = module_of(kernel, &GfxArch::parse(arch));
+        module.ir.expect("module_of should retain IR")
+    };
+    let fnuz_factor = "float 4.000000e+00";
+    let fnuz_mask = "2139062143";
+    for (arch, corrects) in [(MI350, false), (MI300, true)] {
+        let ir = module_for(arch);
+        assert_eq!(ir.contains(fnuz_factor), corrects, "{arch}:\n{ir}");
+        assert_eq!(ir.contains(fnuz_mask), corrects, "{arch}:\n{ir}");
+    }
+    let asm = asm_of(
+        cdna_quantized_product_kernel::<e4m3, e5m2, ue8m0>(config),
+        MI350,
+    );
+    Mfmas {
+        op: "v_mfma_f32_16x16x32_fp8_bf8",
+        instructions: 1,
+    }
+    .check(&asm, "mi350_quantized_fp8_k32");
+}
+
+/// Every form MI350 offers compiles for a cube of one 64-lane plane, through the fragment API and
+/// the manual one alike, to one MFMA per instruction deep, none of them the XF32 it lacks.
+#[test]
+fn every_mi350_form_compiles_for_a_wave64_plane() {
+    use cubecl_core::{e4m3, e5m2};
+    use half::{bf16, f16};
+    macro_rules! check {
+        ($a:ty, $b:ty, $cd:ty, $op:literal, $instruction_k:literal) => {
+            for instructions in [1, 2] {
+                let shape = (16, 16, instructions * $instruction_k);
+                let fragments = tile_product_in_plane::<$a, $b, $cd>(shape, MI300_PLANE_DIM);
+                let manual = manual_product_kernel::<$a, $b, $cd>(CDNA4, shape);
+                for (api, asm) in [
+                    ("cmma", asm_of(fragments, MI350)),
+                    ("manual", asm_of(manual, MI350)),
+                ] {
+                    let what = format!("mi350_{api}_{}_x{instructions}", $op);
+                    let op = $op;
+                    Mfmas { op, instructions }.check(&asm, &what);
+                    assert_eq!(
+                        asm.matches("v_mfma_").count(),
+                        instructions,
+                        "{what}:\n{asm}"
+                    );
+                    assert!(!asm.contains("xf32"), "{what}:\n{asm}");
+                }
+            }
+        };
+    }
+    check!(f16, f16, f32, "v_mfma_f32_16x16x16_f16", 16);
+    check!(bf16, bf16, f32, "v_mfma_f32_16x16x16_bf16", 16);
+    check!(i8, i8, i32, "v_mfma_i32_16x16x32_i8", 32);
+    check!(e4m3, e4m3, f32, "v_mfma_f32_16x16x32_fp8_fp8", 32);
+    check!(e4m3, e5m2, f32, "v_mfma_f32_16x16x32_fp8_bf8", 32);
+    check!(e5m2, e4m3, f32, "v_mfma_f32_16x16x32_bf8_fp8", 32);
+    check!(e5m2, e5m2, f32, "v_mfma_f32_16x16x32_bf8_bf8", 32);
 }
 
 /// Every form MI300 offers compiles for a cube of one 64-lane plane, through the fragment API and

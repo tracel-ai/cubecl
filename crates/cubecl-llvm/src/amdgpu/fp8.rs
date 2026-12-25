@@ -1,5 +1,5 @@
-//! RDNA4's own fp8 conversions, an instruction a value decoded and one a pair encoded, where the
-//! software codec spends a few dozen integer operations a value.
+//! RDNA4's and CDNA4's own fp8 conversions, an instruction a value decoded and one a pair encoded,
+//! where the software codec spends a few dozen integer operations a value.
 
 use crate::{
     prelude::*,
@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use cubecl_core::ir::{
-    amd::{AmdMatrixCore, AmdWmma},
+    amd::{AmdMatrixCore, AmdMfma, AmdWmma},
     dialect::general::CastOp,
     types::Fp8Format,
 };
@@ -22,21 +22,23 @@ use cubecl_core::ir::{
 const CODES_PER_WORD: usize = 4;
 
 /// The minifloats a part with `matrix` converts itself: `ue8m0` on every part
-/// ([`native_decode`](crate::amdgpu::native_decode)), and RDNA4's fp8. RDNA4 reads both fp8 formats
-/// as OCP states them; CDNA3's conversions are of the FNUZ formats, so its casts stay the software
+/// ([`native_decode`](crate::amdgpu::native_decode)), and RDNA4's and CDNA4's fp8, both formats
+/// as OCP states them. CDNA3's conversions are of the FNUZ formats, so its casts stay the software
 /// codec's.
 pub(crate) fn native_decodes(matrix: Option<AmdMatrixCore>) -> &'static [NativeDecode] {
     match matrix {
-        Some(AmdMatrixCore::Wmma(AmdWmma::Rdna4)) => {
+        Some(AmdMatrixCore::Wmma(AmdWmma::Rdna4) | AmdMatrixCore::Mfma(AmdMfma::Cdna4)) => {
             &[NativeDecode::E4M3, NativeDecode::E5M2, NativeDecode::UE8M0]
         }
-        Some(AmdMatrixCore::Wmma(AmdWmma::Rdna3) | AmdMatrixCore::Mfma(_)) | None => {
-            &[NativeDecode::UE8M0]
-        }
+        Some(
+            AmdMatrixCore::Wmma(AmdWmma::Rdna3)
+            | AmdMatrixCore::Mfma(AmdMfma::Cdna2 | AmdMfma::Cdna3),
+        )
+        | None => &[NativeDecode::UE8M0],
     }
 }
 
-/// An fp8 format as RDNA4's conversions name it and bound it.
+/// An fp8 format as the conversions name it and bound it.
 #[derive(Clone, Copy, Debug)]
 struct Fp8Conversion {
     name: &'static str,

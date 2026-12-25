@@ -209,7 +209,8 @@ fn keep_nvptx_scaled_forms(props: &mut DeviceProperties) {
 /// table offers: RDNA's WMMA for `f16` and `bf16` operands accumulating in their own type or `f32`,
 /// 8-bit integers into `i32`, and on RDNA4 `e4m3` and `e5m2` into `f32`
 /// ([`WmmaForm::configs`](super::WmmaForm::configs)), and CDNA's MFMA for `f16`
-/// and `bf16` into `f32` and signed 8-bit integers into `i32`
+/// and `bf16` into `f32`, signed 8-bit integers into `i32`, and on CDNA4 `e4m3` and `e5m2` into
+/// `f32`
 /// ([`MfmaForm::configs`](super::MfmaForm::configs)). The plane operations work
 /// under divergence, since they read the active lanes from `exec`, so they are left as
 /// advertised.
@@ -342,6 +343,25 @@ mod tests {
             );
         }
         assert_eq!(props.hardware.min_tensor_cores_dim, Some(16));
+    }
+
+    /// MI350 offers 8-bit floats to the plain MMA too, 32 deep, which MI300 reads as FNUZ and
+    /// leaves to the quantized one.
+    #[test]
+    fn cdna4_alone_among_cdna_offers_plain_fp8() {
+        let fp8 = MmaConfig {
+            b_type: ElemType::Float(FloatKind::E5M2),
+            k: 32,
+            ..config(
+                ElemType::Float(FloatKind::E4M3),
+                ElemType::Float(FloatKind::F32),
+            )
+        };
+        for (arch, offered) in [("gfx950", true), ("gfx942", false)] {
+            let matmul = restricted_for(arch).features.matmul;
+            assert_eq!(matmul.mma.contains(&fp8), offered, "{arch}");
+            assert_eq!(matmul.cmma.contains(&fp8), offered, "{arch}");
+        }
     }
 
     /// RDNA4 offers what its lowering emits, fp8 among it, whatever the C++ backend's table

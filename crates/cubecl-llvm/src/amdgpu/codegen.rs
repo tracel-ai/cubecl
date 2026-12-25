@@ -316,7 +316,7 @@ mod tests {
         for name in ["gfx1201", "gfx1100", "gfx1030"] {
             assert_eq!(features_for(&GfxArch::parse(name)), WAVE32, "{name}");
         }
-        for name in ["gfx90a", "gfx942", "gfx908"] {
+        for name in ["gfx90a", "gfx942", "gfx950", "gfx908"] {
             assert_eq!(features_for(&GfxArch::parse(name)), "", "{name}");
         }
     }
@@ -624,7 +624,7 @@ entry:
 }
 "#;
         // RDNA3 and CDNA2 are the parts that fall back to a CAS loop without the metadata.
-        for name in ["gfx1100", "gfx90a", "gfx1201", "gfx942"] {
+        for name in ["gfx1100", "gfx90a", "gfx1201", "gfx942", "gfx950"] {
             let arch = GfxArch::parse(name);
             let finalized =
                 finalize_ir(ir, "k", &arch, Dim3::new_1d(64), &[], AtomicReads::None).unwrap();

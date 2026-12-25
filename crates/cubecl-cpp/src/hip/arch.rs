@@ -16,7 +16,10 @@ impl Architecture for AMDArchitecture {
     fn is_mfma_capable(&self) -> bool {
         matches!(
             self,
-            AMDArchitecture::GFX908 | AMDArchitecture::GFX90A | AMDArchitecture::GFX94
+            AMDArchitecture::GFX908
+                | AMDArchitecture::GFX90A
+                | AMDArchitecture::GFX94
+                | AMDArchitecture::GFX950
         )
     }
 }

@@ -36,9 +36,10 @@ impl AmdWmma {
     }
 }
 
-/// Which generation of CDNA's MFMA instructions to emit. Both lay out the 16x16 forms alike,
+/// Which generation of CDNA's MFMA instructions to emit. All lay out the 16x16 forms alike,
 /// over four groups of 16 lanes of a 64-wide wavefront, but CDNA3 replaced CDNA2's 16-deep
-/// 8-bit integer form with a 32-deep one.
+/// 8-bit integer form with a 32-deep one, and CDNA4 reads as OCP the 8-bit floats CDNA3 reads
+/// as FNUZ.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, TypeHash)]
 pub enum AmdMfma {
@@ -46,6 +47,8 @@ pub enum AmdMfma {
     Cdna2,
     /// gfx940, gfx941, gfx942 (MI300).
     Cdna3,
+    /// gfx950 (MI350).
+    Cdna4,
 }
 
 /// The lanes whose places along one side of a tile differ, the next ones starting over.
@@ -198,7 +201,7 @@ impl AmdMatrixCore {
     /// Consecutive elements of operand `ident`, of `elem`, in a contraction of `shape` that a lane
     /// holds: for A and B a lane's run of `k`, at most a load wide, and for the accumulator the
     /// half of its row RDNA4 gives a lane, whole, so a lane keeps one state for the one row it
-    /// holds, or else one element at a time. Both CDNA generations lay a lane's run of `k` out
+    /// holds, or else one element at a time. Every CDNA generation lays a lane's run of `k` out
     /// alike.
     pub(crate) fn contiguous_elements(
         self,
@@ -236,6 +239,8 @@ pub enum AMDArchitecture {
     GFX90A,
     // gfx940, gfx941, gfx942
     GFX94,
+    // gfx950 (CDNA4). No prefix match: the FP8 encoding changed between CDNA generations.
+    GFX950,
     // Not particularly specific architecture
     Other,
 }
@@ -256,6 +261,7 @@ impl AMDArchitecture {
         match self {
             AMDArchitecture::GFX90A => Some(AmdMfma::Cdna2),
             AMDArchitecture::GFX94 => Some(AmdMfma::Cdna3),
+            AMDArchitecture::GFX950 => Some(AmdMfma::Cdna4),
             _ => None,
         }
     }
@@ -279,7 +285,8 @@ impl AMDArchitecture {
             AMDArchitecture::GFX9
             | AMDArchitecture::GFX908
             | AMDArchitecture::GFX90A
-            | AMDArchitecture::GFX94 => Some(64),
+            | AMDArchitecture::GFX94
+            | AMDArchitecture::GFX950 => Some(64),
             AMDArchitecture::Other => None,
         }
     }
@@ -297,6 +304,7 @@ impl AMDArchitecture {
                 AMDArchitecture::GFX9
             }
             norm if norm.starts_with("gfx94") => AMDArchitecture::GFX94,
+            "gfx950" => AMDArchitecture::GFX950,
             _ => AMDArchitecture::Other,
         }
     }
@@ -413,6 +421,7 @@ mod tests {
             ("gfx90c", Some(64), None),
             ("gfx90a", Some(64), None),
             ("gfx942", Some(64), None),
+            ("gfx950", Some(64), None),
         ] {
             let gfx = GfxArch::parse(name);
             assert_eq!(gfx.plane_dim(), plane_dim, "{name}");
@@ -449,10 +458,11 @@ mod tests {
         assert_eq!(GfxArch::parse("gfx90a").family(), AMDArchitecture::GFX90A);
     }
 
-    /// MI300 and MI200 multiply on MFMA, RDNA on WMMA, and nothing else on either.
+    /// CDNA2 to CDNA4 multiply on MFMA, RDNA on WMMA, and nothing else on either.
     #[test]
     fn each_part_has_one_kind_of_matrix_core() {
         for (name, core) in [
+            ("gfx950", Some(AmdMatrixCore::Mfma(AmdMfma::Cdna4))),
             ("gfx942", Some(AmdMatrixCore::Mfma(AmdMfma::Cdna3))),
             ("gfx940", Some(AmdMatrixCore::Mfma(AmdMfma::Cdna3))),
             ("gfx90a", Some(AmdMatrixCore::Mfma(AmdMfma::Cdna2))),
@@ -462,6 +472,22 @@ mod tests {
             ("gfx1030", None),
         ] {
             assert_eq!(GfxArch::parse(name).matrix_core(), core, "{name}");
+        }
+    }
+
+    /// A later name of the family may read FP8 otherwise, so only the exact one is taken.
+    #[test]
+    fn only_gfx950_is_cdna4() {
+        assert_eq!(
+            GfxArch::parse("gfx950:sramecc+:xnack-").family(),
+            AMDArchitecture::GFX950
+        );
+        for name in ["gfx95", "gfx951", "gfx950x", "gfx9-5-generic"] {
+            assert_eq!(
+                GfxArch::parse(name).family(),
+                AMDArchitecture::Other,
+                "{name}"
+            );
         }
     }
 

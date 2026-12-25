@@ -64,7 +64,7 @@ impl MatrixForm {
     pub fn code_reading(&self) -> CodeReading {
         match self {
             MatrixForm::Wmma(_) => CodeReading::Ocp,
-            MatrixForm::Mfma(form, _) => form.code_reading(),
+            MatrixForm::Mfma(form, generation) => form.code_reading(*generation),
         }
     }
 
@@ -117,13 +117,14 @@ mod tests {
     use super::*;
     use crate::amd::{AmdMfma, AmdWmma};
 
-    /// MI300 offers 8-bit floats and integers, MI200 integers only, RDNA4 both and RDNA3
+    /// MI350 and MI300 offer 8-bit floats and integers, MI200 integers only, RDNA4 both and RDNA3
     /// integers, every tile lying within one block.
     #[test]
     fn each_core_offers_the_codes_it_multiplies() {
         let offers =
             |configs: &[QuantizedMmaConfig], value| configs.iter().any(|config| config.a == value);
         for (core, has_fp8) in [
+            (AmdMatrixCore::Mfma(AmdMfma::Cdna4), true),
             (AmdMatrixCore::Mfma(AmdMfma::Cdna3), true),
             (AmdMatrixCore::Mfma(AmdMfma::Cdna2), false),
             (AmdMatrixCore::Wmma(AmdWmma::Rdna4), true),

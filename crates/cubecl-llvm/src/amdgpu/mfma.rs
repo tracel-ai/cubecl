@@ -1,4 +1,4 @@
-//! CDNA's MFMA instructions, the matrix cores of MI200 and MI300.
+//! CDNA's MFMA instructions, the matrix cores of MI200, MI300 and MI350.
 //!
 //! Every form this lowering emits writes a 16x16 tile over a 64-wide wavefront, laid out as
 //! AMD's matrix instruction calculator gives it: lane `l` sits in row group `l / 16` at column
@@ -38,7 +38,9 @@ fn mfma_intrinsic(form: MfmaForm, generation: AmdMfma) -> String {
         (MfmaForm::Half { ab: BF16 }, _) => "llvm.amdgcn.mfma.f32.16x16x16bf16.1k".into(),
         (MfmaForm::Half { .. }, _) => "llvm.amdgcn.mfma.f32.16x16x16f16".into(),
         (MfmaForm::Int8, AmdMfma::Cdna2) => "llvm.amdgcn.mfma.i32.16x16x16i8".into(),
-        (MfmaForm::Int8, AmdMfma::Cdna3) => "llvm.amdgcn.mfma.i32.16x16x32.i8".into(),
+        (MfmaForm::Int8, AmdMfma::Cdna3 | AmdMfma::Cdna4) => {
+            "llvm.amdgcn.mfma.i32.16x16x32.i8".into()
+        }
         (MfmaForm::Fp8 { a, b }, _) => format!(
             "llvm.amdgcn.mfma.f32.16x16x32.{}.{}",
             fp8_name(a),

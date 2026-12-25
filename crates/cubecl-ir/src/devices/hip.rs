@@ -4,7 +4,7 @@ use crate::{
     DeviceIdentity, DeviceProperties, ElemType, FloatKind, FragmentPositions, HardwareProperties,
     MemoryDeviceProperties, MmaProperties, PhysicalDevice, StridedRunRead, TargetProperties,
     VectorSize,
-    amd::{AmdMatrixCore, AmdWmma, GfxArch},
+    amd::{AMDArchitecture, AmdMatrixCore, AmdWmma, GfxArch},
     devices::{Codegen, hip_matrix::HipCppMatrices, llvm::GpuTarget},
     features::{Features, Plane, TypeUsage, Types},
 };
@@ -113,7 +113,7 @@ impl HipDeviceReport {
         );
         props.features.host_memory_import = self.host_memory_import;
 
-        register_common(&mut props);
+        register_common(&arch, &mut props);
         match codegen {
             Codegen::Cpp => register_cpp(&arch, &mut props),
             Codegen::Llvm => register_llvm(&arch, &mut props),
@@ -207,11 +207,11 @@ impl HipDeviceReport {
 }
 
 /// What every AMD device offers, whichever backend compiles.
-fn register_common(props: &mut DeviceProperties) {
-    // No currently supported AMD architecture (up to RDNA4 gfx120x and CDNA3 gfx94x) has
-    // hardware `f32 -> bf16` (`v_cvt_pk_bf16_f32`); both LLVM and HIP C++ lower it in software.
-    // Revisit once `gfx950` / `gfx1250` are added to `AMDArchitecture`.
-    props.register_emulated_conversion(ElemType::Float(FloatKind::BF16));
+fn register_common(arch: &GfxArch, props: &mut DeviceProperties) {
+    // The compiler converts `f32 -> bf16` in software on every part without `v_cvt_pk_bf16_f32`.
+    if arch.family() != AMDArchitecture::GFX950 {
+        props.register_emulated_conversion(ElemType::Float(FloatKind::BF16));
+    }
 
     // TODO: 16-bit float atomics, through unsafeAtomicAdd
     // (https://github.com/ROCm/HIP/issues/3573120).
@@ -283,6 +283,24 @@ mod tests {
     #[test]
     fn cdna3_offers_matrix_instructions() {
         assert!(matrix_instruction_count(card("gfx942", 64)) > 0);
+    }
+
+    #[test]
+    fn cdna4_offers_matrix_instructions() {
+        assert!(matrix_instruction_count(card("gfx950", 64)) > 0);
+    }
+
+    #[test]
+    fn only_cdna4_converts_bf16_itself() {
+        let bf16 = ElemType::Float(FloatKind::BF16);
+        for (arch, emulated) in [("gfx950", false), ("gfx942", true)] {
+            let props = card(arch, 64).device_properties(Codegen::Llvm).unwrap();
+            assert_eq!(
+                props.features.conversion_is_emulated(bf16),
+                emulated,
+                "{arch}"
+            );
+        }
     }
 
     #[test]
