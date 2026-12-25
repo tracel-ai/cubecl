@@ -1196,6 +1196,68 @@ pub fn test_log1p_f32_edges<R: Runtime>(client: Client) {
 }
 
 #[cube(launch_unchecked)]
+fn log1p_f64_kernel<N: Size>(input: &[Vector<f64, N>], output: &mut [Vector<f64, N>]) {
+    if ABSOLUTE_POS < input.len() {
+        output[ABSOLUTE_POS] = input[ABSOLUTE_POS].log1p();
+    }
+}
+
+pub fn test_log1p_f64<R: Runtime>(client: Client) {
+    if !client
+        .properties()
+        .supports_type(cubecl_ir::ElemType::Float(cubecl_ir::FloatKind::F64))
+    {
+        return;
+    }
+    // The f32 series would leave f64 millions of ulp off near the ends of its range
+    // (`log1p(0.99)`). As in `test_expm1_f64`, only the series range `-0.5 < x < 1` is checked.
+    let input = &[
+        1.0e-300f64,
+        -1.0e-17,
+        1.5e-5,
+        -1.3e-5,
+        3.0e-4,
+        -7.0e-4,
+        1.0e-2,
+        -3.0e-2,
+        0.25,
+        -0.25,
+        0.5,
+        -0.4999,
+        0.9,
+        0.99,
+        0.0,
+        -0.0,
+    ];
+    for vectorization in [1usize, 2, 4] {
+        let output_handle = client.empty(core::mem::size_of_val(input));
+        let input_handle = client.create_from_slice(f64::as_bytes(input));
+
+        unsafe {
+            log1p_f64_kernel::launch_unchecked(
+                &client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d((input.len() / vectorization) as u32),
+                vectorization,
+                BufferArg::from_raw_parts(input_handle, input.len()),
+                BufferArg::from_raw_parts(output_handle.clone(), input.len()),
+            )
+        };
+
+        let actual = client.read_one_unchecked(output_handle);
+        let actual = f64::from_bytes(&actual);
+        assert_eq!(actual.len(), input.len());
+        for (&x, &actual) in input.iter().zip(actual.iter()) {
+            assert!(
+                ordered_f64_bits(actual).abs_diff(ordered_f64_bits(x.ln_1p())) <= 4,
+                "log1p({x}) with vectorization {vectorization}: actual={actual}, expected={}",
+                x.ln_1p()
+            );
+        }
+    }
+}
+
+#[cube(launch_unchecked)]
 fn expm1_f32_kernel<In: Size, Out: Size>(
     input: &[Vector<f32, In>],
     output: &mut [Vector<f32, Out>],
@@ -1690,6 +1752,12 @@ macro_rules! testgen_unary {
             fn test_log1p_f32_edges() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::unary::test_log1p_f32_edges::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn test_log1p_f64() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::unary::test_log1p_f64::<TestRuntime>(client);
             }
 
             #[$crate::runtime_tests::test_log::test]
