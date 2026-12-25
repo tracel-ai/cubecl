@@ -10,7 +10,7 @@ use crate::compute::driver::Hip;
 use crate::compute::status::checked;
 use crate::compute::stream::Stream;
 use cubecl_hip_sys::{hipGraph_t, hipGraphExec_t};
-use cubecl_server::command::GraphDriver;
+use cubecl_server::command::{GraphDriver, GraphUpdateResult};
 use cubecl_server::server::ServerError;
 
 /// An instantiated HIP executable graph, destroyed on drop, or a no-op for an
@@ -55,6 +55,37 @@ impl GraphDriver for Hip {
         // SAFETY: a capture was begun on this stream — the shared window's
         // `capturing.end` rejects the call otherwise.
         unsafe { instantiate_recording(stream.sys, doomed) }
+    }
+
+    fn prepare_update(
+        stream: &mut Stream,
+        doomed: Option<ServerError>,
+    ) -> Result<impl FnOnce(&Executable) -> GraphUpdateResult<Executable> + use<>, ServerError>
+    {
+        let sys = stream.sys;
+        let mut graph = std::ptr::null_mut();
+        // SAFETY: the window has an active native recording on this stream.
+        unsafe {
+            checked(
+                "hipStreamEndCapture",
+                cubecl_hip_sys::hipStreamEndCapture(sys, &mut graph),
+            )?;
+        }
+        let recording = Recording(graph);
+        if let Some(error) = doomed {
+            return Err(error);
+        }
+        Ok(move |existing: &Executable| {
+            // SAFETY: The server owns the stream and serializes graph operations.
+            // Existing replays may still read the old host staging and device pages.
+            unsafe {
+                checked(
+                    "hipStreamSynchronize",
+                    cubecl_hip_sys::hipStreamSynchronize(sys),
+                )?;
+                update_recording(existing, recording)
+            }
+        })
     }
 
     fn upload(exec: &Executable, stream: &mut Stream) {
@@ -133,6 +164,82 @@ unsafe fn instantiate_recording(
             )));
         }
         instantiate_graph(graph)
+    }
+}
+
+/// An uncommitted recording, including one the planner rejects after capture ends.
+struct Recording(hipGraph_t);
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        // SAFETY: the recording owns the intermediate graph until commit.
+        unsafe {
+            cubecl_hip_sys::hipGraphDestroy(self.0);
+        }
+    }
+}
+
+/// # Safety
+/// The executable must be live and its last replay complete.
+unsafe fn update_recording(
+    existing: &Executable,
+    recording: Recording,
+) -> GraphUpdateResult<Executable> {
+    let graph = recording.0;
+    // Every path below consumes the intermediate graph.
+    std::mem::forget(recording);
+    unsafe {
+        let Some(num_nodes) = graph_node_count(graph) else {
+            return match existing.0 {
+                Some(exec) => try_update_or_instantiate(exec, graph),
+                None => instantiate_graph(graph).map(Some),
+            };
+        };
+        if num_nodes == 0 {
+            cubecl_hip_sys::hipGraphDestroy(graph);
+            return Ok(existing.0.map(|_| Executable(None)));
+        }
+        let alloc_nodes = count_memory_nodes(graph, num_nodes);
+        if alloc_nodes > 0 {
+            cubecl_hip_sys::hipGraphDestroy(graph);
+            return Err(ServerError::graph_state(format!(
+                "capture recorded {alloc_nodes} memory node(s): an allocation inside the capture \
+                 window makes the graph un-relaunchable, so the capture is rejected (the \
+                 pages held before the capture should have served this allocation)"
+            )));
+        }
+        match existing.0 {
+            Some(exec) => try_update_or_instantiate(exec, graph),
+            None => instantiate_graph(graph).map(Some),
+        }
+    }
+}
+
+/// Try updating `exec` in place from `graph`, falling back to instantiating a
+/// fresh executable on the same graph. Always destroys `graph`.
+///
+/// # Safety
+///
+/// `exec` and `graph` must be valid, not-yet-destroyed HIP handles.
+unsafe fn try_update_or_instantiate(
+    exec: hipGraphExec_t,
+    graph: hipGraph_t,
+) -> GraphUpdateResult<Executable> {
+    unsafe {
+        let mut error_node: cubecl_hip_sys::hipGraphNode_t = std::ptr::null_mut();
+        let mut result: cubecl_hip_sys::hipGraphExecUpdateResult =
+            cubecl_hip_sys::hipGraphExecUpdateResult_hipGraphExecUpdateError;
+        let status = cubecl_hip_sys::hipGraphExecUpdate(exec, graph, &mut error_node, &mut result);
+        if status == 0
+            && result == cubecl_hip_sys::hipGraphExecUpdateResult_hipGraphExecUpdateSuccess
+        {
+            cubecl_hip_sys::hipGraphDestroy(graph);
+            return Ok(None);
+        }
+        log::debug!(
+            "hipGraphExecUpdate fell back to hipGraphInstantiate (status={status}, result={result})"
+        );
+        instantiate_graph(graph).map(Some)
     }
 }
 

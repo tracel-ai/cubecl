@@ -1117,6 +1117,20 @@ pub trait Server:
         Err(ServerError::graph_capture_unsupported())
     }
 
+    /// Close the recording on `stream_id` and update `graph` in place when the
+    /// backend supports executable graph updates, falling back to
+    /// re-instantiation on topology changes. Other backends discard the recording.
+    fn end_capture_update(
+        &mut self,
+        graph: GraphId,
+        stream_id: StreamId,
+    ) -> Result<(), ServerError> {
+        let _ = graph;
+        let discarded = self.end_capture(stream_id)?;
+        self.graph_destroy(discarded, stream_id);
+        Err(ServerError::graph_capture_unsupported())
+    }
+
     /// Replay the graph identified by `graph` on `stream_id`, re-running the
     /// whole recorded launch sequence against its original buffers. A hardware
     /// graph replays as a single dispatch; a software graph re-encodes the

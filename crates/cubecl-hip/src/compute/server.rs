@@ -262,6 +262,42 @@ impl Server for HipComputeServer {
         }
     }
 
+    fn end_capture_update(
+        &mut self,
+        graph: GraphId,
+        stream_id: StreamId,
+    ) -> Result<(), ServerError> {
+        if !self.graphs.contains(graph) {
+            // Close any active capture window on this stream so a bad graph id
+            // never leaves the HIP stream wedged in capture mode.
+            let discarded = self.end_capture(stream_id)?;
+            self.graph_destroy(discarded, stream_id);
+            return Err(ServerError::Generic {
+                reason: "end_capture_update was given an unknown or already-destroyed graph".into(),
+                backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            });
+        }
+        let Some(existing) = self.graphs.executable(graph) else {
+            unreachable!("contains returned true above");
+        };
+        let streams = self.streams.resolve(stream_id, [].into_iter())?;
+        let updated = {
+            let mut command = Command::new(&mut self.ctx, streams, self.utilities.service);
+            Window::on(&mut command).update(stream_id, graph, existing)
+        };
+        match updated {
+            Ok(update) => {
+                // prepare_update retires prior replays before installing either result.
+                drop(self.graphs.apply_update(graph, update));
+                Ok(())
+            }
+            Err(Refused { error, written }) => {
+                self.streams.taint(error.clone(), written.iter());
+                Err(error)
+            }
+        }
+    }
+
     fn replay(&mut self, graph: GraphId, stream_id: StreamId) -> Result<(), ServerError> {
         // A replay writes the buffers its recorded launches were given, so it
         // takes the same scope over that write set and settles it: a failed
