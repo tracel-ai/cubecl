@@ -74,13 +74,19 @@ fn fp4_decodes_on_the_part_where_it_converts() {
 /// it, the software codec.
 #[test]
 fn e4m3_decodes_on_the_part_where_it_converts() {
-    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_decode_kernel(), 89);
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::fp8_decode_kernel::<cubecl_core::e4m3>(),
+        89,
+    );
     assert_eq!(
         ptx.matches("cvt.rn.f16x2.e4m3x2").count(),
         2,
         "one conversion per pair of the word:\n{ptx}"
     );
-    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_decode_kernel(), 80);
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::fp8_decode_kernel::<cubecl_core::e4m3>(),
+        80,
+    );
     assert!(!ptx.contains("e4m3x2"), "the software codec:\n{ptx}");
 }
 
@@ -88,13 +94,19 @@ fn e4m3_decodes_on_the_part_where_it_converts() {
 /// instruction, its pairs joined into the word; before it, the software codec.
 #[test]
 fn e4m3_encodes_on_the_part_where_it_converts() {
-    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_encode_kernel(), 89);
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::fp8_encode_kernel::<cubecl_core::e4m3>(),
+        89,
+    );
     assert_eq!(
         ptx.matches("cvt.rn.satfinite.e4m3x2.f32").count(),
         2,
         "one conversion per pair of the word:\n{ptx}"
     );
-    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_encode_kernel(), 80);
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::fp8_encode_kernel::<cubecl_core::e4m3>(),
+        80,
+    );
     assert!(!ptx.contains("e4m3x2"), "the software codec:\n{ptx}");
 }
 

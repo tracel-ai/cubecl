@@ -429,21 +429,22 @@ pub(crate) fn fp4_round_trip_kernel() -> impl CubeKernel {
     )
 }
 
-/// A word read as four `e4m3` scales and cast to four `f16`: what a reader of an NVFP4 weight's
-/// block scales does.
+/// A word read as four `F` codes and cast to four `f16`: what a reader of an NVFP4 weight's
+/// `e4m3` block scales does.
 #[cube(launch)]
-fn e4m3_decode(words: &[u32], out: &mut [Vector<half::f16, Const<4>>]) {
-    let scales = Vector::<cubecl_core::e4m3, Const<4>>::reinterpret(words[ABSOLUTE_POS]);
-    out[ABSOLUTE_POS] = Vector::cast_from(scales);
+fn byte_float_decode<F: Scalar>(words: &[u32], out: &mut [Vector<half::f16, Const<4>>]) {
+    let codes = Vector::<F, Const<4>>::reinterpret(words[ABSOLUTE_POS]);
+    out[ABSOLUTE_POS] = Vector::cast_from(codes);
 }
 
-pub(crate) fn e4m3_decode_kernel() -> impl CubeKernel {
+/// [`byte_float_decode`] of the 8-bit float `F`.
+pub(crate) fn fp8_decode_kernel<F: Scalar + cubecl_core::CubeElement>() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(32),
         ExecutionMode::Unchecked,
         AddressType::U32,
     );
-    e4m3_decode::E4m3Decode::new(
+    byte_float_decode::ByteFloatDecode::<F>::new(
         settings,
         device_properties(32),
         Arc::new(TargetProperties::default()),
@@ -452,21 +453,22 @@ pub(crate) fn e4m3_decode_kernel() -> impl CubeKernel {
     )
 }
 
-/// Four `f32` cast to `e4m3` and stored as one word: what a stage of probabilities beside `e4m3`
+/// Four `f32` cast to `F` and stored as one word: what a stage of probabilities beside `e4m3`
 /// values holds.
 #[cube(launch)]
-fn e4m3_encode(values: &[Vector<f32, Const<4>>], out: &mut [u32]) {
-    let codes = Vector::<cubecl_core::e4m3, Const<4>>::cast_from(values[ABSOLUTE_POS]);
+fn byte_float_encode<F: Scalar>(values: &[Vector<f32, Const<4>>], out: &mut [u32]) {
+    let codes = Vector::<F, Const<4>>::cast_from(values[ABSOLUTE_POS]);
     out[ABSOLUTE_POS] = u32::reinterpret(codes);
 }
 
-pub(crate) fn e4m3_encode_kernel() -> impl CubeKernel {
+/// [`byte_float_encode`] to the 8-bit float `F`.
+pub(crate) fn fp8_encode_kernel<F: Scalar + cubecl_core::CubeElement>() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(32),
         ExecutionMode::Unchecked,
         AddressType::U32,
     );
-    e4m3_encode::E4m3Encode::new(
+    byte_float_encode::ByteFloatEncode::<F>::new(
         settings,
         device_properties(32),
         Arc::new(TargetProperties::default()),

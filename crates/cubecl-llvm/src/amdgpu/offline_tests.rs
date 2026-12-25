@@ -3,8 +3,8 @@
 use crate::amdgpu::code_object::CodeObject;
 use crate::shared::offline_kernels::{
     Wait, bf16_math_kernel, byte_permutes_kernel, cdna_quantized_product_kernel,
-    cube_meeting_kernel, e4m3_decode_kernel, e4m3_encode_kernel, fence_poll_kernel,
-    fence_send_kernel, fragment_registers_kernel, keep_largest_kernel, manual_product_kernel,
+    cube_meeting_kernel, fence_poll_kernel, fence_send_kernel, fp8_decode_kernel,
+    fp8_encode_kernel, fragment_registers_kernel, keep_largest_kernel, manual_product_kernel,
     narrow_input_scale_kernel, nested_calls_with_source_kernel, peer_tally_kernel,
     pick_held_kernel, plane_moves_kernel, register_lines_kernel, relay_kernel, scale_held_kernel,
     scale_kernel, tally_kernel, tile_product_in_plane, tile_product_kernel,
@@ -15,13 +15,18 @@ use crate::{
     AmdGpuModule, PlironArtifact, PlironCompiler, PlironOptions,
     amdgpu::codegen::{Assembly, compile_to_object},
 };
-use cubecl_core::Compiler;
 use cubecl_core::ir::{
-    AddressType, FragmentPositions, MmaProperties, TargetProperties,
+    AddressType, ElemType, FragmentPositions, MmaProperties, TargetProperties,
     amd::{AmdMatrixCore, AmdMfma, AmdWmma, GfxArch},
+    devices::llvm::{
+        MatrixForm, MfmaForm,
+        instruction::{BF16, E4M3, E5M2, F16, F32, I8, I32},
+    },
+    features::{MmaConfig, QuantizedMmaConfig},
 };
-use cubecl_core::prelude::{MemoryOrder, SyncScope};
+use cubecl_core::prelude::{MemoryOrder, Numeric, Scalar, SyncScope};
 use cubecl_core::runtime_tests::offline::SOURCE_PATH;
+use cubecl_core::{Compiler, CubeElement};
 use cubecl_runtime::kernel::CubeKernel;
 
 #[test]
@@ -284,15 +289,16 @@ fn a_byte_permute_is_one_instruction() {
 /// codec.
 #[test]
 fn e4m3_converts_on_the_part_where_it_is_ocp() {
+    use cubecl_core::e4m3;
     let count = |asm: &str, op: &str| asm.matches(op).count();
     for arch in ["gfx1201", MI350] {
-        let asm = asm_of(e4m3_decode_kernel(), arch);
+        let asm = asm_of(fp8_decode_kernel::<e4m3>(), arch);
         assert_eq!(
             count(&asm, "v_cvt_f32_fp8"),
             4,
             "{arch}, one a code:\n{asm}"
         );
-        let asm = asm_of(e4m3_encode_kernel(), arch);
+        let asm = asm_of(fp8_encode_kernel::<e4m3>(), arch);
         assert_eq!(
             count(&asm, "v_cvt_pk_fp8_f32"),
             2,
@@ -300,8 +306,60 @@ fn e4m3_converts_on_the_part_where_it_is_ocp() {
         );
     }
     for arch in ["gfx1151", "gfx942"] {
-        let asm = asm_of(e4m3_encode_kernel(), arch);
+        let asm = asm_of(fp8_encode_kernel::<e4m3>(), arch);
         assert_eq!(count(&asm, "fp8"), 0, "{arch}, the software codec:\n{asm}");
+    }
+}
+
+/// CDNA4 converts both fp8 formats itself, each value brought within the format's largest first: the
+/// conversion alone takes one past it to a special code. CDNA3 leaves both to the software codec.
+#[test]
+fn cdna4_converts_both_fp8_formats_and_saturates() {
+    use cubecl_core::{e4m3, e5m2, ir::types::Fp8Format};
+    let e4m3_kernels = |arch: &str| {
+        let decode = asm_of(fp8_decode_kernel::<e4m3>(), arch);
+        (decode, asm_of(fp8_encode_kernel::<e4m3>(), arch))
+    };
+    let e5m2_kernels = |arch: &str| {
+        let decode = asm_of(fp8_decode_kernel::<e5m2>(), arch);
+        (decode, asm_of(fp8_encode_kernel::<e5m2>(), arch))
+    };
+    for (name, format, on_cdna4, on_cdna3) in [
+        (
+            "fp8",
+            Fp8Format::E4M3,
+            e4m3_kernels(MI350),
+            e4m3_kernels(MI300),
+        ),
+        (
+            "bf8",
+            Fp8Format::E5M2,
+            e5m2_kernels(MI350),
+            e5m2_kernels(MI300),
+        ),
+    ] {
+        let decodes = format!("v_cvt_f32_{name}");
+        let encodes = format!("v_cvt_pk_{name}_f32");
+        let (decode, encode) = on_cdna4;
+        assert_eq!(decode.matches(&decodes).count(), 4, "one a code:\n{decode}");
+        assert_eq!(encode.matches(&encodes).count(), 2, "one a pair:\n{encode}");
+
+        // Only the conversion reads the bounded values, so a bound left in the assembly precedes it.
+        for bounds in ["v_maximum3_f32", "v_minimum3_f32"] {
+            let count = encode.matches(bounds).count();
+            assert_eq!(count, 4, "{name}: one {bounds} a value:\n{encode}");
+        }
+        for bound in [format.max_value(), -format.max_value()] {
+            let bits = format!("{:#x}", bound.to_bits());
+            assert!(
+                encode.contains(&bits),
+                "{name}: bounded by {bound}:\n{encode}"
+            );
+        }
+
+        let (decode, encode) = on_cdna3;
+        assert!(!decode.contains(&decodes), "the software codec:\n{decode}");
+        assert!(!encode.contains(&encodes), "the software codec:\n{encode}");
     }
 }
 
@@ -513,7 +571,6 @@ impl Mfmas<'_> {
 fn mi300_quantized_mma_compiles_to_mfma() {
     use cubecl_core::{
         e4m3, e5m2,
-        ir::features::QuantizedMmaConfig,
         quant::scheme::{QuantValue, ScaleDtype},
         ue8m0,
     };
@@ -575,7 +632,6 @@ fn mi300_quantized_mma_compiles_to_mfma() {
 fn mi350_quantized_fp8_takes_no_fnuz_correction() {
     use cubecl_core::{
         e4m3, e5m2,
-        ir::features::QuantizedMmaConfig,
         quant::scheme::{QuantValue, ScaleDtype},
         ue8m0,
     };
@@ -611,42 +667,118 @@ fn mi350_quantized_fp8_takes_no_fnuz_correction() {
     .check(&asm, "mi350_quantized_fp8_k32");
 }
 
-/// Every form MI350 offers compiles for a cube of one 64-lane plane, through the fragment API and
-/// the manual one alike, to one MFMA per instruction deep, none of them the XF32 it lacks.
+/// The instruction MI350 multiplies `a` by `b` on, and its depth.
+///
+/// # Panics
+///
+/// On operands no test here compiles a kernel for.
+fn mi350_instruction(a: ElemType, b: ElemType) -> (&'static str, usize) {
+    match (a, b) {
+        (F16, F16) => ("v_mfma_f32_16x16x16_f16", 16),
+        (BF16, BF16) => ("v_mfma_f32_16x16x16_bf16", 16),
+        (I8, I8) => ("v_mfma_i32_16x16x32_i8", 32),
+        (E4M3, E4M3) => ("v_mfma_f32_16x16x32_fp8_fp8", 32),
+        (E4M3, E5M2) => ("v_mfma_f32_16x16x32_fp8_bf8", 32),
+        (E5M2, E4M3) => ("v_mfma_f32_16x16x32_bf8_fp8", 32),
+        (E5M2, E5M2) => ("v_mfma_f32_16x16x32_bf8_bf8", 32),
+        _ => panic!("MI350 offers {a:?} by {b:?}, which has no instruction here"),
+    }
+}
+
+/// Checks that `asm` multiplies a tile `k` deep of `a` by `b` on their one instruction, and on no
+/// other: none of them is the XF32 MI350 lacks.
+fn check_mi350_product(asm: &str, (a, b, k): (ElemType, ElemType, u32), what: &str) {
+    let (op, instruction_k) = mi350_instruction(a, b);
+    let instructions = k as usize / instruction_k;
+    Mfmas { op, instructions }.check(asm, what);
+    let mfmas = asm.matches("v_mfma_").count();
+    assert_eq!(mfmas, instructions, "{what}:\n{asm}");
+}
+
+/// One tile product of `config` compiled for MI350 through the fragment API and the manual one.
+fn mi350_products<A, B, CD>(config: MmaConfig) -> [(&'static str, String); 2]
+where
+    A: Scalar + CubeElement,
+    B: Scalar + CubeElement,
+    CD: Numeric + CubeElement,
+{
+    let shape = (config.m as usize, config.n as usize, config.k as usize);
+    let fragments = tile_product_in_plane::<A, B, CD>(shape, MI300_PLANE_DIM);
+    let manual = manual_product_kernel::<A, B, CD>(CDNA4, shape);
+    [
+        ("cmma", asm_of(fragments, MI350)),
+        ("manual", asm_of(manual, MI350)),
+    ]
+}
+
+/// Every form MI350 offers, read from its own list, compiles for a cube of one 64-lane plane,
+/// through the fragment API and the manual one alike, to one MFMA per instruction deep.
 #[test]
 fn every_mi350_form_compiles_for_a_wave64_plane() {
     use cubecl_core::{e4m3, e5m2};
     use half::{bf16, f16};
-    macro_rules! check {
-        ($a:ty, $b:ty, $cd:ty, $op:literal, $instruction_k:literal) => {
-            for instructions in [1, 2] {
-                let shape = (16, 16, instructions * $instruction_k);
-                let fragments = tile_product_in_plane::<$a, $b, $cd>(shape, MI300_PLANE_DIM);
-                let manual = manual_product_kernel::<$a, $b, $cd>(CDNA4, shape);
-                for (api, asm) in [
-                    ("cmma", asm_of(fragments, MI350)),
-                    ("manual", asm_of(manual, MI350)),
-                ] {
-                    let what = format!("mi350_{api}_{}_x{instructions}", $op);
-                    let op = $op;
-                    Mfmas { op, instructions }.check(&asm, &what);
-                    assert_eq!(
-                        asm.matches("v_mfma_").count(),
-                        instructions,
-                        "{what}:\n{asm}"
-                    );
-                    assert!(!asm.contains("xf32"), "{what}:\n{asm}");
-                }
-            }
+    let configs = MfmaForm::configs(AmdMfma::Cdna4);
+    assert!(!configs.is_empty());
+    for config in configs {
+        let (a, b, k) = (config.a_type, config.b_type, config.k);
+        let products = match (a, b, config.cd_type) {
+            (F16, F16, F32) => mi350_products::<f16, f16, f32>(config),
+            (BF16, BF16, F32) => mi350_products::<bf16, bf16, f32>(config),
+            (I8, I8, I32) => mi350_products::<i8, i8, i32>(config),
+            (E4M3, E4M3, F32) => mi350_products::<e4m3, e4m3, f32>(config),
+            (E4M3, E5M2, F32) => mi350_products::<e4m3, e5m2, f32>(config),
+            (E5M2, E4M3, F32) => mi350_products::<e5m2, e4m3, f32>(config),
+            (E5M2, E5M2, F32) => mi350_products::<e5m2, e5m2, f32>(config),
+            _ => panic!("MI350 offers {config:?}, which no kernel here compiles"),
         };
+        for (api, asm) in products {
+            let what = format!("mi350_{api}_{a:?}_{b:?}_k{k}");
+            check_mi350_product(&asm, (a, b, k), &what);
+        }
     }
-    check!(f16, f16, f32, "v_mfma_f32_16x16x16_f16", 16);
-    check!(bf16, bf16, f32, "v_mfma_f32_16x16x16_bf16", 16);
-    check!(i8, i8, i32, "v_mfma_i32_16x16x32_i8", 32);
-    check!(e4m3, e4m3, f32, "v_mfma_f32_16x16x32_fp8_fp8", 32);
-    check!(e4m3, e5m2, f32, "v_mfma_f32_16x16x32_fp8_bf8", 32);
-    check!(e5m2, e4m3, f32, "v_mfma_f32_16x16x32_bf8_fp8", 32);
-    check!(e5m2, e5m2, f32, "v_mfma_f32_16x16x32_bf8_bf8", 32);
+}
+
+/// The quantized product of `config`, its codes held in `A` and `B`, compiled for MI350.
+fn mi350_quantized_product<A, B>(config: QuantizedMmaConfig) -> String
+where
+    A: Scalar + CubeElement,
+    B: Scalar + CubeElement,
+{
+    use cubecl_core::{e4m3, quant::scheme::ScaleDtype, ue8m0};
+    use half::{bf16, f16};
+    match config.scales {
+        ScaleDtype::F32 => asm_of(cdna_quantized_product_kernel::<A, B, f32>(config), MI350),
+        ScaleDtype::F16 => asm_of(cdna_quantized_product_kernel::<A, B, f16>(config), MI350),
+        ScaleDtype::BF16 => asm_of(cdna_quantized_product_kernel::<A, B, bf16>(config), MI350),
+        ScaleDtype::UE8M0 => asm_of(cdna_quantized_product_kernel::<A, B, ue8m0>(config), MI350),
+        ScaleDtype::UE4M3 => asm_of(cdna_quantized_product_kernel::<A, B, e4m3>(config), MI350),
+    }
+}
+
+/// Every quantized form MI350 offers, read from its own list, compiles for a cube of one 64-lane
+/// plane to one MFMA per instruction deep.
+#[test]
+fn every_mi350_quantized_form_compiles_for_a_wave64_plane() {
+    use cubecl_core::{e4m3, e5m2};
+    let configs = MatrixForm::quantized_configs(CDNA4);
+    assert!(!configs.is_empty());
+    for config in configs {
+        let a = ElemType::from_quant_value(config.a);
+        let b = ElemType::from_quant_value(config.b);
+        let asm = match (a, b) {
+            (I8, I8) => mi350_quantized_product::<i8, i8>(config),
+            (E4M3, E4M3) => mi350_quantized_product::<e4m3, e4m3>(config),
+            (E4M3, E5M2) => mi350_quantized_product::<e4m3, e5m2>(config),
+            (E5M2, E4M3) => mi350_quantized_product::<e5m2, e4m3>(config),
+            (E5M2, E5M2) => mi350_quantized_product::<e5m2, e5m2>(config),
+            _ => panic!("MI350 offers {config:?}, which no kernel here compiles"),
+        };
+        let what = format!(
+            "mi350_quantized_{:?}_{:?}_{:?}_k{}_block{}",
+            config.a, config.b, config.scales, config.k, config.block_k
+        );
+        check_mi350_product(&asm, (a, b, config.k), &what);
+    }
 }
 
 /// Every form MI300 offers compiles for a cube of one 64-lane plane, through the fragment API and
