@@ -137,6 +137,7 @@ fn read_report(metal_device: &ProtocolObject<dyn MTLDevice>) -> MetalDeviceRepor
         name: metal_device.name().to_string(),
         supports_apple7: metal_device.supportsFamily(MTLGPUFamily::Apple7),
         supports_apple10: metal_device.supportsFamily(MTLGPUFamily::Apple10),
+        supports_msl32: objc2::available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0),
         supports_metal4: metal_device.supportsFamily(MTLGPUFamily::Metal4),
         unified_memory: metal_device.hasUnifiedMemory(),
         max_buffer_bytes: metal_device.maxBufferLength() as u64,

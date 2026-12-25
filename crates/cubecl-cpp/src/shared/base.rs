@@ -330,6 +330,7 @@ where
 
         #[cfg(feature = "metal")]
         if T::target() == Target::Metal {
+            crate::metal::ty::detect_msl_device_coherence(&mut ctx, module_op);
             crate::metal::builtin::append_msl_builtins(&mut ctx, entry_func);
         }
 

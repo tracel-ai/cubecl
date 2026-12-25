@@ -17,7 +17,7 @@ use cubecl_core::{
 };
 use pliron::{operation::Operation, value::Value};
 
-use crate::metal::ty::ptr_space;
+use crate::metal::ty::{is_coherent_device_ptr, ptr_space, scalar_ptr_ty};
 use crate::shared::{
     CompilationOptions, CompilationState, CppValue,
     signature::RequiresIncludesOp,
@@ -65,9 +65,13 @@ pub(crate) fn declare(ctx: &Context, matrix: Value) -> String {
 
 pub(crate) fn load(ctx: &Context, op: &LoadOp) -> String {
     let matrix = op.matrix(ctx);
+    let source = op.source(ctx);
+    if is_coherent_device_ptr(ctx, source) {
+        return coherent_transfer(ctx, matrix, source, op.stride(ctx), op.layout(ctx).0, true);
+    }
     let ty = matrix_ty(ctx, matrix);
     let view = view(
-        &as_scalar_ptr(ctx, op.source(ctx)),
+        &as_scalar_ptr(ctx, source),
         dims(ty.shape, ty.ident),
         op.stride(ctx).name(ctx).as_ref(),
         op.layout(ctx).0,
@@ -119,6 +123,9 @@ pub(crate) fn store(
     stride: Value,
     layout: MatrixLayout,
 ) -> String {
+    if is_coherent_device_ptr(ctx, destination) {
+        return coherent_transfer(ctx, matrix, destination, stride, layout, false);
+    }
     let ty = matrix_ty(ctx, matrix);
     let view = view(
         &as_scalar_ptr(ctx, destination),
@@ -127,6 +134,51 @@ pub(crate) fn store(
         layout,
     );
     format!("{}->store({view});\n", matrix.name(ctx))
+}
+
+/// Element-wise `cooperative_tensor` load or store through a `coherent(device) device T *` pointer.
+///
+/// MPP's `cooperative_tensor::load` / `store` static-assert an unqualified element type on the
+/// tensor view and reject `coherent(device) T`. Iterating `get_multidimensional_index` preserves
+/// `coherent(device)` on every memory access.
+fn coherent_transfer(
+    ctx: &Context,
+    matrix: Value,
+    ptr: Value,
+    stride: Value,
+    layout: MatrixLayout,
+    is_load: bool,
+) -> String {
+    let mat = matrix.name(ctx);
+    let ptr_ty = scalar_ptr_ty(ctx, ptr);
+    let ptr_expr = as_scalar_ptr(ctx, ptr);
+    let stride = stride.name(ctx);
+    let offset = match layout {
+        MatrixLayout::ColMajor => {
+            "ulong(_cubecl_ct_idx[0]) * _cubecl_ct_stride + ulong(_cubecl_ct_idx[1])"
+        }
+        MatrixLayout::RowMajor | MatrixLayout::Undefined => {
+            "ulong(_cubecl_ct_idx[1]) * _cubecl_ct_stride + ulong(_cubecl_ct_idx[0])"
+        }
+    };
+    let assign = if is_load {
+        format!("(*{mat})[_cubecl_ct_i] = _cubecl_ct_ptr[{offset}];")
+    } else {
+        format!("_cubecl_ct_ptr[{offset}] = (*{mat})[_cubecl_ct_i];")
+    };
+    format!(
+        "{{\n\
+{ptr_ty} const _cubecl_ct_ptr = {ptr_expr};\n\
+const ulong _cubecl_ct_stride = ulong({stride});\n\
+#pragma clang loop unroll(full)\n\
+for (ushort _cubecl_ct_i = 0; _cubecl_ct_i < {mat}->get_capacity(); ++_cubecl_ct_i) {{\n\
+    if ({mat}->is_valid_element(_cubecl_ct_i)) {{\n\
+        auto _cubecl_ct_idx = {mat}->get_multidimensional_index(_cubecl_ct_i);\n\
+        {assign}\n\
+    }}\n\
+}}\n\
+}}\n"
+    )
 }
 
 /// The `matmul2d` an MMA runs: `acc += lhs · rhs` over the whole threadgroup, an operand
@@ -173,5 +225,141 @@ fn view_ty(ptr_ty: &str) -> String {
 fn writable_ptr(ctx: &Context, ptr: Value) -> String {
     let ptr = ptr.get_type(ctx).as_ptr(ctx);
     let elem = ptr.inner.scalar_ty(ctx).to_cpp(ctx);
-    format!("{} {elem}*", ptr_space(ptr.address_space))
+    format!("{} {elem}*", ptr_space(ctx, ptr.address_space))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::{
+        metal::register_metal_features,
+        shared::{CompilationOptions, CppCompiler},
+        target::Metal,
+    };
+    use cubecl_core::{
+        self as cubecl, Compiler,
+        cmma::{self, Cube, Matrix, MatrixIdent, MatrixLayout, MatrixView},
+        ir::{
+            AddressType, TargetProperties,
+            settings::{ExecutionMode, KernelSettings},
+        },
+        prelude::*,
+        runtime_tests::offline::offline_device_properties,
+    };
+    use cubecl_runtime::kernel::CubeKernel;
+
+    #[cube(launch)]
+    fn device_sync_cube_mma_handoff(
+        lhs: &[f32],
+        rhs: &[f32],
+        partials: &mut [f32],
+        out: &mut [f32],
+    ) {
+        let a = MatrixView::new(lhs, 32u32, MatrixLayout::RowMajor);
+        let b = MatrixView::new(rhs, 32u32, MatrixLayout::RowMajor);
+        let len = partials.len();
+        let mut acc = Matrix::<f32, Cube>::from_value(
+            MatrixIdent::Accumulator,
+            32usize,
+            32usize,
+            32usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+        cmma::load_with_layout(&mut acc, &partials[0..len], 32u32, MatrixLayout::RowMajor);
+        cmma::execute(&a, &b, &acc, &acc);
+        cmma::store(partials, &acc, 32u32, MatrixLayout::RowMajor);
+        sync_storage();
+        if UNIT_POS == 0 {
+            out[0] = partials[0];
+        }
+    }
+
+    #[cube(launch)]
+    fn cube_sync_only_cube_mma(lhs: &[f32], rhs: &[f32], out: &mut [f32]) {
+        let a = MatrixView::new(lhs, 32u32, MatrixLayout::RowMajor);
+        let b = MatrixView::new(rhs, 32u32, MatrixLayout::RowMajor);
+        let acc = Matrix::<f32, Cube>::from_value(
+            MatrixIdent::Accumulator,
+            32usize,
+            32usize,
+            32usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+        cmma::execute(&a, &b, &acc, &acc);
+        cmma::store(out, &acc, 32u32, MatrixLayout::RowMajor);
+        sync_cube();
+    }
+
+    fn metal4_properties() -> Arc<DeviceProperties> {
+        let mut props = offline_device_properties(32);
+        register_metal_features(&mut props);
+        props.features.matmul.cube_mma_in_place = true;
+        Arc::new(props)
+    }
+
+    fn settings() -> KernelSettings {
+        KernelSettings::new(
+            *CubeDim::new_1d(128),
+            ExecutionMode::Checked,
+            AddressType::U32,
+        )
+    }
+
+    #[test]
+    fn device_sync_cube_mma_load_and_store_preserve_coherent_device() {
+        let kernel = device_sync_cube_mma_handoff::DeviceSyncCubeMmaHandoff::new(
+            settings(),
+            metal4_properties(),
+            Arc::new(TargetProperties::default()),
+            BufferCompilationArg { inplace: None },
+            BufferCompilationArg { inplace: None },
+            BufferCompilationArg { inplace: None },
+            BufferCompilationArg { inplace: None },
+        );
+        let source = CppCompiler::<Metal>::default()
+            .compile(kernel.define(), &CompilationOptions::default())
+            .unwrap()
+            .to_string();
+
+        assert!(
+            source.contains("coherent(device) device float * const _cubecl_ct_ptr"),
+            "coherent cube-MMA load/store must keep coherent(device):\n{source}"
+        );
+        assert!(
+            source.contains("->get_multidimensional_index(_cubecl_ct_i)"),
+            "coherent cube-MMA load/store must iterate multidimensional indices:\n{source}"
+        );
+        assert!(
+            !source.contains("->load(tensor(") && !source.contains("->store(tensor("),
+            "coherent cube-MMA must not pass coherent(device) tensor to cooperative_tensor::load/store:\n{source}"
+        );
+    }
+
+    #[test]
+    fn cube_sync_only_cube_mma_keeps_cooperative_tensor_store() {
+        let kernel = cube_sync_only_cube_mma::CubeSyncOnlyCubeMma::new(
+            settings(),
+            metal4_properties(),
+            Arc::new(TargetProperties::default()),
+            BufferCompilationArg { inplace: None },
+            BufferCompilationArg { inplace: None },
+            BufferCompilationArg { inplace: None },
+        );
+        let source = CppCompiler::<Metal>::default()
+            .compile(kernel.define(), &CompilationOptions::default())
+            .unwrap()
+            .to_string();
+
+        assert!(
+            !source.contains("coherent(device)"),
+            "cube-sync-only kernel must not emit coherent(device):\n{source}"
+        );
+        assert!(
+            source.contains("->store(tensor("),
+            "non-coherent cube-MMA should keep cooperative_tensor::store:\n{source}"
+        );
+    }
 }
