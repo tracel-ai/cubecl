@@ -67,7 +67,10 @@ impl BitOrAssign for ChangeResult {
 mod solver {
     use core::cell::{Ref, RefMut};
 
-    use pliron::{printable::indented_nl, utils::table::IMap};
+    use pliron::{
+        printable::indented_nl,
+        utils::table::{HSet, IMap},
+    };
 
     use super::*;
 
@@ -79,6 +82,32 @@ mod solver {
     pub struct AnalysisId(u8);
 
     pub type SolverWorkItem = (ProgramPoint, AnalysisId);
+
+    #[derive(Default)]
+    struct Worklist {
+        queue: VecDeque<SolverWorkItem>,
+        queued: HSet<SolverWorkItem>,
+    }
+
+    impl Worklist {
+        fn push(&mut self, item: SolverWorkItem) {
+            if self.queued.insert(item) {
+                self.queue.push_back(item);
+            }
+        }
+
+        fn pop_front(&mut self) -> Option<SolverWorkItem> {
+            let item = self.queue.pop_front()?;
+            self.queued.remove(&item);
+            Some(item)
+        }
+
+        fn extend(&mut self, items: impl IntoIterator<Item = SolverWorkItem>) {
+            for item in items {
+                self.push(item);
+            }
+        }
+    }
 
     /// Read-only ref, can read but not update state.
     pub struct ReadRef<'a, T: PrintableState> {
@@ -144,7 +173,7 @@ mod solver {
         preloaded_analyses: Vec<TypeId>,
         unloaded_analyses: Vec<TypeId>,
         child_analyses: IMap<TypeId, Box<dyn DataflowAnalysis>>,
-        worklist: RefCell<VecDeque<SolverWorkItem>>,
+        worklist: RefCell<Worklist>,
         anchor_hash: FixedState,
         analysis_states: RefCell<AnalysisStates>,
         /// Non-solver analyses
@@ -421,7 +450,7 @@ mod solver {
         }
 
         pub fn enqueue(&self, work_item: SolverWorkItem) {
-            self.worklist.borrow_mut().push_back(work_item);
+            self.worklist.borrow_mut().push(work_item);
         }
 
         /// Recompute starting from a set of program points, can be used for incremental updates
