@@ -2,6 +2,7 @@ pub mod cache_read;
 pub(crate) mod compute_cmma;
 pub mod compute_direct;
 pub(crate) mod compute_mma;
+pub(crate) mod compute_packed_dot;
 pub mod launch_overhead;
 pub mod link_collective;
 pub mod link_peer;
