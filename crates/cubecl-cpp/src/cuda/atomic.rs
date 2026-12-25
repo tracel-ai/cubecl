@@ -187,3 +187,18 @@ atomic_binop!(AtomicFMinOp, "min", atom_ty_cmp);
 atomic_binop!(AtomicSMaxOp, "max", atom_ty_cmp);
 atomic_binop!(AtomicUMaxOp, "max", atom_ty_cmp);
 atomic_binop!(AtomicFMaxOp, "max", atom_ty_cmp);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl_core::ir::types::scalar::{Float16Type, Float32Type, Float64Type, FloatFlex32Type};
+
+    #[test]
+    fn atom_ty_classifies_flex32_as_f32() {
+        let ctx = Context::new();
+        assert_eq!(atom_ty(&ctx, FloatFlex32Type::get(&ctx).to_handle()), "f32");
+        assert_eq!(atom_ty(&ctx, Float32Type::get(&ctx).to_handle()), "f32");
+        assert_eq!(atom_ty(&ctx, Float16Type::get(&ctx).to_handle()), "f16");
+        assert_eq!(atom_ty(&ctx, Float64Type::get(&ctx).to_handle()), "f64");
+    }
+}

@@ -594,7 +594,8 @@ pub trait TypedExt: Typed {
     }
 
     fn is_float32(&self, ctx: &Context) -> bool {
-        self.get_type(ctx).deref(ctx).is::<Float32Type>()
+        let ty = self.get_type(ctx).deref(ctx);
+        ty.is::<Float32Type>() || ty.is::<FloatFlex32Type>()
     }
 
     fn is_tfloat32(&self, ctx: &Context) -> bool {
@@ -649,5 +650,44 @@ pub trait ValueExt {
 impl ValueExt for Value {
     fn replace_all_uses_except_with(&self, ctx: &Context, except: Use<Value>, other: &Value) {
         self.replace_some_uses_with(ctx, |_, r#use| r#use != &except, other);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TypedExt;
+    use crate::types::scalar::{
+        BFloat16Type, Float16Type, Float32Type, Float64Type, FloatFlex32Type, TFloat32Type,
+    };
+    use pliron::{
+        builtin::types::{IntegerType, Signedness},
+        context::Context,
+    };
+
+    #[test]
+    fn flex32_is_classified_as_float32_and_float() {
+        let ctx = Context::new();
+        let flex32 = FloatFlex32Type::get(&ctx).to_handle();
+        let f32_ty = Float32Type::get(&ctx).to_handle();
+        let f16_ty = Float16Type::get(&ctx).to_handle();
+        let bf16_ty = BFloat16Type::get(&ctx).to_handle();
+        let tf32_ty = TFloat32Type::get(&ctx).to_handle();
+        let f64_ty = Float64Type::get(&ctx).to_handle();
+        let i32_ty = IntegerType::get(&ctx, 32, Signedness::Signed).to_handle();
+
+        assert!(flex32.is_float32(&ctx));
+        assert!(flex32.is_float(&ctx));
+        assert!(!flex32.is_tfloat32(&ctx));
+        assert!(!flex32.is_float16(&ctx));
+        assert!(!flex32.is_bfloat16(&ctx));
+        assert!(!flex32.is_float64(&ctx));
+
+        // Positive and negative controls.
+        assert!(f32_ty.is_float32(&ctx) && f32_ty.is_float(&ctx));
+        assert!(!f16_ty.is_float32(&ctx) && f16_ty.is_float(&ctx));
+        assert!(!bf16_ty.is_float32(&ctx) && bf16_ty.is_float(&ctx));
+        assert!(!tf32_ty.is_float32(&ctx) && tf32_ty.is_float(&ctx));
+        assert!(!f64_ty.is_float32(&ctx) && f64_ty.is_float(&ctx));
+        assert!(!i32_ty.is_float32(&ctx) && !i32_ty.is_float(&ctx));
     }
 }
