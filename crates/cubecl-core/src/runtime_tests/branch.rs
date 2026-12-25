@@ -222,6 +222,58 @@ pub fn kernel_select<F: Float>(output: &mut [F], cond: u32) {
     }
 }
 
+mod custom_select_shadow {
+    use super::*;
+
+    #[cube]
+    fn select(flag: bool, a: u32, b: u32) -> u32 {
+        if flag { b } else { a }
+    }
+
+    #[cube]
+    pub fn call_custom_select(flag: bool, a: u32, b: u32) -> u32 {
+        select(flag, a, b)
+    }
+}
+
+#[cube(launch)]
+pub fn kernel_select_tuple<F: Float>(
+    out_f: &mut [F],
+    out_u: &mut [u32],
+    cond: u32,
+    a: u32,
+    b: u32,
+) {
+    use cubecl::prelude::select as choose;
+
+    if UNIT_POS == 0 {
+        let (x, y) = select(
+            cond == 1,
+            {
+                let var1 = a + 1;
+                let var2 = b + 2;
+                (var1, var2)
+            },
+            (1, 2),
+        );
+        let (vf, vu) = select(cond == 1, (out_f[0], a), (F::new(1.5), 3));
+        let ((n0, n1), n2) = select(cond == 1, ((100, 200), 300), ((a, b), a + b));
+        let (ax, ay) = choose(cond == 1, (a, b), (b, a));
+        let shadowed = custom_select_shadow::call_custom_select(cond == 1, a, b);
+
+        out_f[0] = vf;
+        out_u[0] = x;
+        out_u[1] = y;
+        out_u[2] = vu;
+        out_u[3] = n0;
+        out_u[4] = n1;
+        out_u[5] = n2;
+        out_u[6] = ax;
+        out_u[7] = ay;
+        out_u[8] = shadowed;
+    }
+}
+
 #[cube(launch)]
 pub fn kernel_for_loop_with_break<F: Float>(output: &mut [F]) {
     let max_iterations = comptime!(20_i32);
@@ -355,6 +407,36 @@ pub fn test_select<R: Runtime, F: Float + CubeElement>(client: Client, cond: boo
     }
 }
 
+pub fn test_select_tuple<R: Runtime, F: Float + CubeElement>(client: Client, cond: bool) {
+    let out_f = client.create_from_slice(as_bytes![F: 3.5]);
+    let out_u = client.create_from_slice(as_bytes![u32: 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let cond_u32 = if cond { 1 } else { 0 };
+
+    kernel_select_tuple::launch::<F>(
+        &client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(1),
+        unsafe { BufferArg::from_raw_parts(out_f.clone(), 1) },
+        unsafe { BufferArg::from_raw_parts(out_u.clone(), 9) },
+        cond_u32,
+        10,
+        20,
+    );
+
+    let actual_f = client.read_one_unchecked(out_f);
+    let actual_f = F::from_bytes(&actual_f);
+    let actual_u = client.read_one_unchecked(out_u);
+    let actual_u = u32::from_bytes(&actual_u);
+
+    if cond {
+        assert_eq!(actual_f[0], F::new(3.5));
+        assert_eq!(actual_u, &[11, 22, 10, 100, 200, 300, 10, 20, 20]);
+    } else {
+        assert_eq!(actual_f[0], F::new(1.5));
+        assert_eq!(actual_u, &[1, 2, 3, 10, 20, 30, 20, 10, 10]);
+    }
+}
+
 pub fn test_for_loop_with_break<R: Runtime, F: Float + CubeElement>(client: Client) {
     let zeros = vec![F::new(0.0); 20];
     let handle = client.create_from_slice(F::as_bytes(&zeros));
@@ -459,6 +541,22 @@ macro_rules! testgen_branch {
         fn test_select_false() {
             let client = TestRuntime::client(&Default::default());
             cubecl_core::runtime_tests::branch::test_select::<TestRuntime, FloatType>(
+                client, false,
+            );
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_select_tuple_true() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::branch::test_select_tuple::<TestRuntime, FloatType>(
+                client, true,
+            );
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn test_select_tuple_false() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::branch::test_select_tuple::<TestRuntime, FloatType>(
                 client, false,
             );
         }

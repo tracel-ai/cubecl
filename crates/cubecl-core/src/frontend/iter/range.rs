@@ -22,7 +22,12 @@ impl<I: Int> IndexedIteratorExpand for RangeInclusiveExpand<I> {
         let not_empty = self.start.__expand_le_method(scope, &self.last);
         let len = range_len_expand(scope, self.start, self.last)
             .__expand_add_method(scope, NativeExpand::from_lit(scope, 1));
-        select::expand(scope, not_empty, len, NativeExpand::from_lit(scope, 0))
+        select::expand(
+            scope,
+            not_empty,
+            len.into(),
+            NativeExpand::from_lit(scope, 0).into(),
+        )
     }
 
     fn get(&mut self, scope: &Scope, index: NativeExpand<usize>) -> NativeExpand<I> {

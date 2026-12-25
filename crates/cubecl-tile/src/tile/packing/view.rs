@@ -742,7 +742,7 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>
             .__expand_read_checked_method(scope, pos.clone());
         let in_bounds = self.__expand_is_in_bounds_method(scope, pos);
         let value = self.unpack(scope, words);
-        select::expand::<Vector<F, NF>>(scope, in_bounds, value, mask_value)
+        select::expand::<Vector<F, NF>>(scope, in_bounds, value.into(), mask_value.into())
     }
 
     fn __expand_read_unchecked_method(

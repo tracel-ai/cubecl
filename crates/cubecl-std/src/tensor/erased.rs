@@ -666,7 +666,7 @@ impl<E: Numeric, N: Size, IO: ErasedIo> ViewOperationsExpand<Vector<E, N>, Coord
         let value = <Self as ViewOperationsExpand<Vector<E, N>, Coords1d>>::__expand_read_method(
             self, scope, pos,
         );
-        select::expand::<Vector<E, N>>(scope, in_bounds, value, mask_value)
+        select::expand::<Vector<E, N>>(scope, in_bounds, value.into(), mask_value.into())
     }
 
     fn __expand_read_unchecked_method(
