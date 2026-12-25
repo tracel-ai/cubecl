@@ -1,5 +1,6 @@
 use crate::{
     CollectVerCapExtPass, ConvertArgsPass, PARAMS_NAME, SpirvKernel,
+    fdot2_mix::FDot2MixPass,
     lower::LowerOpsSpirvPass,
     ops::{
         branch::SCFToSpirvConversionPass, builtin::LowerBuiltinsPass, memory::lower_shared,
@@ -314,6 +315,7 @@ impl SpirvCompiler {
         let mut passes = OpPass::<SpirvModuleOp, Passes>::default();
         let mut func_passes = OpPass::<FuncOp, Passes>::default();
 
+        func_passes.add_pass(FDot2MixPass::default());
         func_passes.add_pass(DCEPass);
         func_passes.add_pass(ToSpirvDialectPass::default());
 
