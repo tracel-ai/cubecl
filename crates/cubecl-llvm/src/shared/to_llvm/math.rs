@@ -450,7 +450,39 @@ macro_rules! lower_binary_intrinsic_arith {
 }
 
 lower_binary_intrinsic_arith!(ArcTan2Op => "llvm.atan2");
-lower_binary_intrinsic_arith!(PowfOp => "llvm.pow");
+
+#[op_interface_impl]
+impl ToLLVMDialect for PowfOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        let base = self.lhs(ctx);
+        let exponent = self.rhs(ctx);
+        let ty = base.get_type(ctx);
+        let name = format!("llvm.pow.{}", llvm_mangled_ty(ctx, ty));
+        let mut result = call_intrinsic(ctx, rewriter, &name, ty, vec![base, exponent]);
+
+        // The Windows powf that LLVM calls can return NaN for a quiet NaN raised to
+        // either zero. The CPU vector polyfill already returns one for both signs.
+        if cfg!(target_os = "windows") && !ctx.target().is_gpu() && ty.deref(ctx).is::<FP32Type>() {
+            let zero = llvm::ConstantOp::new(ctx, Box::new(FPSingleAttr::from(0.0)));
+            let zero = insert(ctx, rewriter, &zero);
+            let cmp = llvm::FCmpOp::new(ctx, FCmpPredicateAttr::OEQ, exponent, zero);
+            cmp.set_fast_math_flags(ctx, FastmathFlagsAttr::default());
+            let is_zero = insert(ctx, rewriter, &cmp);
+            let one = llvm::ConstantOp::new(ctx, Box::new(FPSingleAttr::from(1.0)));
+            let one = insert(ctx, rewriter, &one);
+            let select = llvm::SelectOp::new(ctx, is_zero, one, result);
+            result = insert(ctx, rewriter, &select);
+        }
+        rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![result]);
+        Ok(())
+    }
+}
+
 // `minnum`/`maxnum` ignore a NaN operand, as `fminf`/`fmaxf` in the C++ backends and Rust's
 // `f32::min` do. `minimum`/`maximum` propagate it instead, and have no single instruction
 // before sm_80 or gfx12, so every max-reduce and ReLU would pay for a NaN test and a select.
