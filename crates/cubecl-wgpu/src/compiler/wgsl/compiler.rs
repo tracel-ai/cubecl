@@ -113,7 +113,7 @@ impl WgslCompiler {
             });
         }
 
-        let dump = KernelDump::new(&value.settings.kernel_name);
+        let dump = KernelDump::of(&value.settings);
 
         let module = value.body.state().module;
         let entry_func = value.body.state().entry_func;

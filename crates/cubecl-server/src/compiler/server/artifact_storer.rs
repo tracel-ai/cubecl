@@ -9,7 +9,7 @@ use cubecl_environment::persistence::{CacheOption, StoreOptions};
 use cubecl_environment::persistence::{Namespace, Store, StoreKey, StoreValue};
 
 use super::super::{ArtifactRoot, KernelCacheKey, PersistenceSpec};
-#[cfg(std_io)]
+use crate::config::compilation::KernelNames;
 use crate::config::{CubeClRuntimeConfig, RuntimeConfig};
 
 /// Manages persistent kernel and reusable-source stores for a single compilation scope.
@@ -162,7 +162,14 @@ fn open_scoped<K: StoreKey, V: StoreValue>(
     root: ArtifactRoot,
     fingerprint: &str,
 ) -> Option<Store<K, V>> {
-    open_lazy_store(Namespace::scoped(root.as_str(), fingerprint))
+    let names = CubeClRuntimeConfig::get().compilation.kernel_names;
+    open_lazy_store(artifact_namespace(root, fingerprint, names))
+}
+
+/// The namespace of the compiled artifacts of `root` under `fingerprint`, apart for each
+/// [kernel naming mode](KernelNames::tag_namespace).
+fn artifact_namespace(root: ArtifactRoot, fingerprint: &str, names: KernelNames) -> Namespace {
+    Namespace::scoped(root.as_str(), names.tag_namespace(fingerprint))
 }
 
 /// Purges a source entry and its artifact from an earlier build, handing the artifact out owned.
@@ -238,6 +245,22 @@ mod tests {
         let by_kernel = Store::new(StoreOptions::new().cache(CacheOption::Lazy));
         let by_source = Store::new(StoreOptions::new().cache(CacheOption::Lazy));
         ArtifactStorer::with_stores(Some(by_kernel), Some(by_source), BuildStamp::current())
+    }
+
+    /// The same key, from the same kernel id, finds nothing stored in another mode.
+    #[test]
+    fn an_artifact_stored_in_one_naming_mode_is_not_read_in_another() {
+        // Shared memory lives in this process only, so this fingerprint is the test's own.
+        let open = |names| {
+            let namespace = artifact_namespace(ArtifactRoot::Cpu, "kernel-naming-test", names);
+            Store::<KernelCacheKey, u32>::new(StoreOptions::new().shared_memory(namespace))
+        };
+        let key = KernelCacheKey::new(&KernelId::new::<First>(), BuildStamp::current());
+
+        open(KernelNames::Full).insert(key, 7).unwrap();
+        assert_eq!(open(KernelNames::Typed).remove(&key), None);
+        assert_eq!(open(KernelNames::Plain).remove(&key), None);
+        assert_eq!(open(KernelNames::Full).remove(&key), Some(7));
     }
 
     #[test]

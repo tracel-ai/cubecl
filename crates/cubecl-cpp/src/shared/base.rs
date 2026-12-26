@@ -224,7 +224,7 @@ where
         #[cfg(feature = "cuda")]
         insert_cuda_complex_helpers::<T>(&mut ctx, module_op, entry_func);
 
-        let dump = KernelDump::new(&kernel.settings.kernel_name);
+        let dump = KernelDump::of(&kernel.settings);
         let mut analyses = AnalysisManager::default();
         analyses.set_config(dump.pass_config());
 

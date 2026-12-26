@@ -334,8 +334,9 @@ impl Launch {
             .process_generic_names(&self.func.sig.generics);
 
         quote! {
-            let __name = <Self as #kernel_metadata>::id(self).entrypoint_name(&self.settings.kernel_name);
-            let mut builder = #kernel_builder::new(self.settings.clone().kernel_name(__name));
+            let __settings = <Self as #kernel_metadata>::id(self)
+                .name_entry_point(self.settings.clone(), ::core::module_path!());
+            let mut builder = #kernel_builder::new(__settings);
             builder.runtime_properties(self.target_properties.as_ref().clone());
             builder.device_properties(self.device_properties.clone());
 
@@ -366,7 +367,7 @@ impl Launch {
     /// on which variant of the kernel is launched by the user.
     ///
     /// If a kernel has several matching bounds they are appended as suffixes in
-    /// order.
+    /// order. `define` prefixes the module path, as `KernelId::name_entry_point` says.
     /// The kernel's settings: the `settings` the launch was given, with the kernel's name and
     /// what its attributes ask for.
     fn kernel_settings(&self) -> TokenStream {

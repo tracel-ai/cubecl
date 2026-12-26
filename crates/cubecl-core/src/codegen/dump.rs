@@ -1,3 +1,4 @@
+use cubecl_ir::settings::KernelSettings;
 use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig};
 use pliron::pass::PMConfig;
 
@@ -20,6 +21,13 @@ impl KernelDump {
             #[cfg(feature = "std")]
             dir: kernel_dir(kernel_name),
         }
+    }
+
+    /// The dump of the kernel `settings` describe, filed under their
+    /// [`dump_name`](KernelSettings::dump_name), which is unique per variant in every naming mode.
+    #[must_use]
+    pub fn of(settings: &KernelSettings) -> Self {
+        Self::new(settings.dump_name())
     }
 
     /// Whether this kernel is dumped.
