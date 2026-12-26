@@ -449,17 +449,15 @@ fn kernel_test_workgroup_uniform_load_vec<N: Size>(out: &mut [Vector<f32, N>]) {
 pub fn test_workgroup_uniform_load_vec<R: Runtime>(client: Client) {
     let lanes = 4usize;
     let max_cube_count = std::cmp::min(64, client.properties().hardware.max_units_per_cube);
-    let output = client.create_from_slice(f32::as_bytes(&vec![
-        0.0f32;
-        max_cube_count as usize * lanes
-    ]));
+    let len = max_cube_count as usize * lanes;
+    let output = client.create_from_slice(f32::as_bytes(&vec![0.0f32; len]));
 
     kernel_test_workgroup_uniform_load_vec::launch(
         &client,
         CubeCount::Static(1, 1, 1),
         CubeDim::new_2d(max_cube_count / 2, 2),
         lanes,
-        unsafe { BufferArg::from_raw_parts(output.clone(), 64) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), len) },
     );
 
     let actual = client.read_one_unchecked(output);

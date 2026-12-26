@@ -1,4 +1,4 @@
-use crate::{self as cubecl, frontend::buffer_len::expand_buffer_length_native};
+use crate as cubecl;
 use cubecl::prelude::*;
 use cubecl_ir::pliron::{common_traits::Named, value::Value};
 
@@ -29,13 +29,14 @@ pub fn write_checked<C: CubePrimitive>(list: &mut [C], index: usize, value: C) {
     }
 }
 
-/// Returns the value at `index` in tensor within bounds.
+/// The element an access at `index` reaches in a buffer of `buffer_len` elements: its own when
+/// it is in bounds, else the last one. An empty buffer has none, and its first is reached.
 #[cube]
 pub fn checked_index(index: usize, buffer_len: usize) -> usize {
-    index.min(buffer_len - 1)
+    index.min(buffer_len.saturating_sub(1))
 }
 
-/// Returns the value at `index` in tensor within bounds.
+/// [`checked_index()`], printing an index that is out of bounds.
 #[cube]
 pub fn validate_index(
     #[comptime] buffer_name: &str,
@@ -48,7 +49,7 @@ pub fn validate_index(
         print_oob(kernel_name, index, len, buffer_name);
     }
 
-    index.min(len)
+    checked_index(index, len)
 }
 
 #[cube]
@@ -71,16 +72,20 @@ fn print_oob(
     })
 }
 
-#[allow(missing_docs)]
-pub fn expand_checked_index(scope: &Scope, list: Value, index: Value) -> Value {
-    let len = expand_buffer_length_native(scope, list);
+/// The element of `list` that [`checked_index()`] gives for `index`, `list` holding `len` elements.
+pub fn expand_checked_index(scope: &Scope, list: Value, index: Value, len: Value) -> Value {
     let index = checked_index::expand(scope, index.into(), len.into());
     index_expand(scope, list, index.value(scope), false)
 }
 
-#[allow(missing_docs)]
-pub fn expand_validate_index(scope: &Scope, list: Value, index: Value, kernel_name: &str) -> Value {
-    let len = expand_buffer_length_native(scope, list);
+/// [`expand_checked_index`], printing an index that is out of bounds.
+pub fn expand_validate_index(
+    scope: &Scope,
+    list: Value,
+    index: Value,
+    len: Value,
+    kernel_name: &str,
+) -> Value {
     let buffer_name = list.given_name(scope.ctx());
     let buffer_name = buffer_name
         .as_ref()

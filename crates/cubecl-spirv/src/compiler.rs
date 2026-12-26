@@ -212,6 +212,7 @@ impl SpirvCompiler {
         func_passes.add_pass(LowerOpsPass::default());
         func_passes.add_pass(SROAPass);
         func_passes.add_pass(CheckedIoPass::new(CheckedIo::new(
+            entry_func,
             settings.execution_mode,
             settings.kernel_name,
         )));
