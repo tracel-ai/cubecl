@@ -732,14 +732,13 @@ fn try_create_compute_server<C: WgpuCompiler>(
         adapter_info.subgroup_max_size = 128;
     }
 
-    #[cfg(feature = "spirv")]
-    let plane_size = backend::vulkan::plane_size::PlaneSizer::plane_size(&setup.device);
-    #[cfg(not(feature = "spirv"))]
+    #[cfg(vulkan_memory)]
+    let plane_size = backend::vulkan_device::PlaneSizer::plane_size(&setup.device);
+    #[cfg(not(vulkan_memory))]
     let plane_size: Option<u32> = None;
-    #[cfg(feature = "spirv")]
-    {
-        adapter_info.subgroup_min_size = plane_size.unwrap_or(adapter_info.subgroup_min_size);
-        adapter_info.subgroup_max_size = plane_size.unwrap_or(adapter_info.subgroup_max_size);
+    if let Some(size) = plane_size {
+        adapter_info.subgroup_min_size = size;
+        adapter_info.subgroup_max_size = size;
     }
 
     // WebGPU states no capacity. `register_features` fills it in where the

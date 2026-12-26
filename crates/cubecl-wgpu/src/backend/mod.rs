@@ -4,6 +4,10 @@ pub(crate) mod wgsl;
 #[cfg(feature = "spirv")]
 pub mod vulkan;
 
+// The same targets that read the Vulkan memory budget have ash and the Vulkan HAL.
+#[cfg(vulkan_memory)]
+pub(crate) mod vulkan_device;
+
 #[cfg(vulkan_memory)]
 mod vulkan_memory;
 
