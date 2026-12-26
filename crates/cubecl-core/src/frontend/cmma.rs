@@ -501,9 +501,9 @@ impl<C: CubePrimitive, S: MatrixScope> Matrix<C, S> {
     /// undefined behaviour on CUDA, and completely invalid on Vulkan.
     ///
     /// You have to declare the shape used for the execution.
-    /// The shape of the current matrix is determined using the [MatrixIdent].
+    /// The shape of the current matrix is determined using the [`MatrixIdent`].
     ///
-    /// * [MatrixIdent::A] Shape => (M, K)
+    /// * [`MatrixIdent::A`] Shape => (M, K)
     /// * [`MatrixIdent::B`] Shape => (K, N)
     /// * [`MatrixIdent::Accumulator`] Shape => (M, N)
     ///
@@ -569,9 +569,9 @@ impl<C: CubePrimitive, S: MatrixScope> Matrix<C, S> {
     /// [matrix-multiply and accumulate](execute()) function and is filled with `value`.
     ///
     /// You have to declare the shape used for the execution.
-    /// The shape of the current matrix is determined using the [MatrixIdent].
+    /// The shape of the current matrix is determined using the [`MatrixIdent`].
     ///
-    /// * [MatrixIdent::A] Shape => (M, K)
+    /// * [`MatrixIdent::A`] Shape => (M, K)
     /// * [`MatrixIdent::B`] Shape => (K, N)
     /// * [`MatrixIdent::Accumulator`] Shape => (M, N)
     ///
@@ -598,9 +598,9 @@ impl<C: CubePrimitive, S: MatrixScope> Matrix<C, S> {
     /// [matrix-multiply and accumulate](execute()) function and is loaded from `value` with `stride`.
     ///
     /// You have to declare the shape used for the execution.
-    /// The shape of the current matrix is determined using the [MatrixIdent].
+    /// The shape of the current matrix is determined using the [`MatrixIdent`].
     ///
-    /// * [MatrixIdent::A] Shape => (M, K)
+    /// * [`MatrixIdent::A`] Shape => (M, K)
     /// * [`MatrixIdent::B`] Shape => (K, N)
     /// * [`MatrixIdent::Accumulator`] Shape => (M, N)
     ///
@@ -630,9 +630,9 @@ impl<C: CubePrimitive, S: MatrixScope> Matrix<C, S> {
     /// [matrix-multiply and accumulate](execute()) function and is loaded from `value` with `stride`.
     ///
     /// You have to declare the shape used for the execution.
-    /// The shape of the current matrix is determined using the [MatrixIdent].
+    /// The shape of the current matrix is determined using the [`MatrixIdent`].
     ///
-    /// * [MatrixIdent::A] Shape => (M, K)
+    /// * [`MatrixIdent::A`] Shape => (M, K)
     /// * [`MatrixIdent::B`] Shape => (K, N)
     /// * [`MatrixIdent::Accumulator`] Shape => (M, N)
     ///
@@ -658,9 +658,9 @@ impl<A: Scalar, B: Scalar, CD: Scalar> MmaDefinition<A, B, CD> {
     /// matrix-multiply and accumulate ``execute_manual_mma()`` function.
     ///
     /// You have to declare the shape used for the execution.
-    /// The shape of the current matrix is determined using the [MatrixIdent].
+    /// The shape of the current matrix is determined using the [`MatrixIdent`].
     ///
-    /// * [MatrixIdent::A] Shape => (M, K)
+    /// * [`MatrixIdent::A`] Shape => (M, K)
     /// * [`MatrixIdent::B`] Shape => (K, N)
     /// * [`MatrixIdent::Accumulator`] Shape => (M, N)
     ///
@@ -693,9 +693,9 @@ impl<A: Scalar, B: Scalar, CD: Scalar> MmaDefinition<A, B, CD> {
     /// matrix-multiply and accumulate ``execute_manual_mma()`` function.
     ///
     /// You have to declare the shape used for the execution.
-    /// The shape of the current matrix is determined using the [MatrixIdent].
+    /// The shape of the current matrix is determined using the [`MatrixIdent`].
     ///
-    /// * [MatrixIdent::A] Shape => (M, K)
+    /// * [`MatrixIdent::A`] Shape => (M, K)
     /// * [`MatrixIdent::B`] Shape => (K, N)
     /// * [`MatrixIdent::Accumulator`] Shape => (M, N)
     ///
