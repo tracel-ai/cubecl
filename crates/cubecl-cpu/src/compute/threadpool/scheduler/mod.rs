@@ -70,6 +70,15 @@ impl Scheduler {
             Scheduler::Dispatcher(dispatcher) => dispatcher.ensure_workers(n),
         }
     }
+
+    /// The workers tasks can be dispatched to.
+    pub fn worker_count(&self) -> usize {
+        match self {
+            Scheduler::Naive(naive) => naive.worker_count(),
+            Scheduler::Aside(aside) => aside.worker_count(),
+            Scheduler::Dispatcher(dispatcher) => dispatcher.worker_count(),
+        }
+    }
 }
 
 trait Worker: Sized + Send + 'static {

@@ -1,7 +1,8 @@
 use crate::compute::{
     graph::{
         CpuGraph, GraphRecorder, PendingRecordedKernel, RecordedCount, ReplayKernel, ReplayTask,
-        decode_cube_count,
+        SharedScratch, SharedScratchLayout, cube_region_stride, decode_cube_count,
+        fill_shared_memory_ptrs,
     },
     memory_provider::CpuMemoryProvider,
     relocation_copier::CpuRelocationCopier,
@@ -18,6 +19,7 @@ use cubecl_core::{
         ServerError,
     },
 };
+use cubecl_llvm::CubeState;
 use cubecl_server::memory_management::relocation::{
     RelocationReason, StreamRelocationState, StreamRelocator, StreamsSubmitted,
 };
@@ -245,8 +247,9 @@ impl CpuStream {
         retained_outputs: Vec<ManagedMemoryBinding>,
         written: Vec<BufferBinding>,
     ) -> Result<CpuGraph, ServerError> {
+        let workers = self.threadpool.lock().worker_count();
         self.recorder
-            .seal(guards, retained_shared, retained_outputs, written)
+            .seal(guards, retained_shared, retained_outputs, written, workers)
     }
 
     /// Replays every task of `graph` on this stream in recording order.
@@ -425,13 +428,30 @@ impl CpuStream {
         if !self.refresh_dynamic_count(kernel) {
             return;
         }
+        let mut threadpool = self.threadpool.lock();
+        let plan = threadpool.plan(
+            &kernel.pliron_engine,
+            kernel.cube_dim,
+            [
+                kernel.data.builtins[0],
+                kernel.data.builtins[1],
+                kernel.data.builtins[2],
+            ],
+        );
+        // A replay can need more chunks than the state was sealed or last
+        // rebuilt for; chunk tables are boundary-independent, so a smaller
+        // plan simply reuses the first chunks.
+        if kernel.data.cube_state.chunks < plan.boxes.len() {
+            rebuild_cube_state(kernel, plan.boxes.len());
+        }
         // SAFETY: caller guarantees every pointer in `kernel.data` remains valid while the
         // threadpool executes this kernel.
         unsafe {
-            self.threadpool.lock().dispatch(
+            threadpool.dispatch(
                 &kernel.pliron_engine,
                 &kernel.data,
                 kernel.cube_dim,
+                &plan,
                 &mut self.progress,
             );
         }
@@ -456,6 +476,50 @@ impl CpuStream {
         self.submit();
         target.write()[..data.len()].copy_from_slice(data);
     }
+}
+
+/// Rebuilds a recorded kernel's per-chunk state for `chunks` chunks. A replay
+/// can plan more chunks than the state was sealed or last rebuilt for, so the
+/// chunk pointer tables and barrier counters are resized and the shared memory
+/// re-allocated. Tasks of earlier replays keep their previous state alive
+/// through their own `PlironData` clones.
+fn rebuild_cube_state(kernel: &mut ReplayKernel, chunks: usize) {
+    let shared_memories = &kernel.pliron_engine.requirements().shared_memories;
+    let blocks = &shared_memories.blocks;
+    let base = shared_memories.base;
+
+    let mut keepalive: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+    let mut region_base = core::ptr::null_mut::<u8>();
+    let mut region_stride = 0usize;
+    if !blocks.is_empty() {
+        let layout = SharedScratchLayout::for_blocks(blocks);
+        region_stride = cube_region_stride(blocks);
+        region_base = if layout.size_bytes == 0 {
+            core::ptr::without_provenance_mut(layout.align_bytes.max(BytesStorage::ALIGNMENT))
+        } else {
+            let scratch = SharedScratch::allocate(chunks * region_stride, layout.align_bytes)
+                .expect("shared-memory scratch allocation should succeed");
+            let base_ptr = scratch.as_ptr();
+            keepalive.push(Box::new(Arc::new(scratch)) as Box<dyn std::any::Any + Send>);
+            base_ptr
+        };
+    }
+
+    let cube_state = CubeState::new(
+        &kernel.data.shared.buffer_ptrs,
+        chunks,
+        blocks.len(),
+        |chunk, table| {
+            fill_shared_memory_ptrs(
+                blocks,
+                base,
+                region_base.wrapping_add(chunk * region_stride),
+                table,
+            );
+        },
+        keepalive,
+    );
+    kernel.data.cube_state = Arc::new(cube_state);
 }
 
 #[cfg(test)]
