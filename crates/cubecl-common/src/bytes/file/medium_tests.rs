@@ -176,7 +176,7 @@ fn whole_file_returns_none_for_a_directory() {
     assert!(bytes.whole_file().is_none());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test_log::test]
 fn whole_file_returns_path_for_unread_opened_file() {
     let (_dir, path, _) = file_of_length(100);
@@ -189,11 +189,29 @@ fn whole_file_returns_path_for_unread_opened_file() {
 
 #[test_log::test]
 fn whole_file_returns_none_when_opened_file_path_was_replaced() {
-    let (dir, path, _) = file_of_length(100);
+    let (dir, path, content) = file_of_length(100);
     let opened = OpenedFile::new(File::open(&path).unwrap(), &path);
     let bytes = Bytes::from_opened_file(&opened, 100, 0);
     let other = dir.path().join("other");
     std::fs::write(&other, [0u8; 100]).unwrap();
     std::fs::rename(&other, &path).unwrap();
     assert!(bytes.whole_file().is_none());
+    assert_eq!(&bytes[..], &content[..]);
+}
+
+#[cfg(windows)]
+#[test_log::test]
+fn whole_file_falls_back_to_the_held_file_when_reopening_is_denied() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (_dir, path, content) = file_of_length(100);
+    let file = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let opened = OpenedFile::new(file, &path);
+    let bytes = Bytes::from_opened_file(&opened, 100, 0);
+    assert!(bytes.whole_file().is_none());
+    assert_eq!(&bytes[..], &content[..]);
 }

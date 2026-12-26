@@ -124,7 +124,7 @@ impl EnvironmentBundle {
     /// over `path`, or `path` removed, leaves the bundle reading the file
     /// it opened; a file written over in place is not protected. A
     /// [description](Self::read_description) reads the file in place
-    /// rather than copy it.
+    /// when we can verify that the path still names the open file.
     ///
     /// # Errors
     ///
@@ -139,10 +139,9 @@ impl EnvironmentBundle {
     }
 
     /// What the bundle says of itself: its name, which executable saved
-    /// it and when, and its counts, read in one opening of the bundle. A
-    /// bundle still read from the file it was opened at is read there;
-    /// one held in memory, or whose file changed, through a scratch copy,
-    /// since the database engine reads files only.
+    /// it and when, and its counts, read in one opening of the bundle.
+    /// The database engine reads the open file in place if we can verify
+    /// its path. Otherwise it reads a scratch copy of the bundle bytes.
     ///
     /// # Errors
     ///
@@ -246,14 +245,15 @@ mod tests {
     /// A file renamed over the opened one, or the path removed, leaves the
     /// bundle reading the file it opened.
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn a_file_replaced_after_opening_is_not_the_one_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = bundle_file(&dir);
         let bundle = EnvironmentBundle::open(&path).unwrap();
 
         let other = dir.path().join("other");
-        std::fs::write(&other, b"not a bundle, and longer than nothing").unwrap();
+        // A length check alone cannot distinguish this replacement.
+        std::fs::write(&other, alloc::vec![0; bundle.bytes.len()]).unwrap();
         std::fs::rename(&other, &path).unwrap();
         assert_eq!(bundle.read_description().unwrap().name, "fixture");
 

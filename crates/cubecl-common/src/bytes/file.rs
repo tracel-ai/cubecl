@@ -40,12 +40,11 @@ impl FileSource {
         }
     }
 
-    /// Whether the source is the whole file `at_path` describes, `len_bytes`
-    /// long; `None` when the held file's metadata does not read.
-    pub fn is_whole_file_at(&self, len_bytes: u64, at_path: &std::fs::Metadata) -> Option<bool> {
+    /// The source's metadata while its path still names the file we read.
+    fn metadata_at_path(&self) -> Option<std::fs::Metadata> {
         match self {
-            Self::Path(_) => Some(at_path.len() == len_bytes),
-            Self::Opened { file, .. } => is_held_file(file, len_bytes, at_path),
+            Self::Path(path) => std::fs::metadata(path).ok(),
+            Self::Opened { path, file } => file.metadata_at(path),
         }
     }
 
@@ -97,9 +96,8 @@ impl FileMemoryProvider {
     }
 
     /// The file to open in place, when these bytes are still read from it and are the
-    /// whole of the one at its path. A file opened and held proves it is still the one at
-    /// its path only where the platform says which file a path names (Unix); elsewhere it
-    /// answers `None`, and the caller reads the bytes instead.
+    /// whole of the one at its path. If the path cannot be verified, the caller
+    /// reads the bytes from the held file instead.
     ///
     /// Asked of this provider alone, not of every [`MemoryProvider`]: no other provider
     /// reads a file it could hand over.
@@ -110,13 +108,8 @@ impl FileMemoryProvider {
         if self.materialized.is_completed() || self.offset != 0 {
             return None;
         }
-        let at_path = std::fs::metadata(self.source.path()).ok()?;
-        if !at_path.is_file() {
-            return None;
-        }
-        self.source
-            .is_whole_file_at(self.size, &at_path)?
-            .then(|| self.source.path())
+        let metadata = self.source.metadata_at_path()?;
+        (metadata.is_file() && metadata.len() == self.size).then(|| self.source.path())
     }
 
     /// The open file handle and `[offset, offset + len)` byte window backing these lazy bytes
@@ -258,27 +251,6 @@ fn read_at(source: &FileSource, offset: u64, buf: &mut [u8]) -> std::io::Result<
         FileSource::Path(path) => HeldFile::from_file(File::open(path)?).read_exact_at(offset, buf),
         FileSource::Opened { file, .. } => file.read_exact_at(offset, buf),
     }
-}
-
-/// Whether the held `file` is `len_bytes` long and is the file `at_path`
-/// describes; `None` when its metadata does not read.
-fn is_held_file(file: &HeldFile, len_bytes: u64, at_path: &std::fs::Metadata) -> Option<bool> {
-    let held = file.metadata().ok()?;
-    Some(held.len() == len_bytes && same_file(&held, at_path))
-}
-
-/// Whether two files' metadata are of one file.
-#[cfg(unix)]
-fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    (a.dev(), a.ino()) == (b.dev(), b.ino())
-}
-
-/// A platform whose std does not say which file a path names: never proven
-/// the same.
-#[cfg(not(unix))]
-fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
-    false
 }
 
 #[cfg(all(test, not(miri)))]
