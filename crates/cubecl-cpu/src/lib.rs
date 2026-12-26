@@ -126,6 +126,35 @@ mod tests {
     }
 
     #[cube(launch_unchecked)]
+    fn narrow_to_half(input: &[f64], output: &mut [f16]) {
+        output[ABSOLUTE_POS] = f16::cast_from(input[ABSOLUTE_POS]);
+    }
+
+    /// Going through f32 would turn both neighbours of the midpoint into the same tie.
+    #[test]
+    fn narrowing_a_double_to_half_rounds_once() {
+        let client = TestRuntime::client(&Default::default());
+        let tie = 1.0 + 1.0 / 2048.0;
+        let values = [tie - f64::EPSILON, tie, tie + f64::EPSILON, -0.0];
+        let input = client.create_from_slice(f64::as_bytes(&values));
+        let output = client.empty(values.len() * size_of::<f16>());
+
+        // SAFETY: one unit per element of both buffers.
+        unsafe {
+            narrow_to_half::launch_unchecked(
+                &client,
+                CubeCount::new_single(),
+                CubeDim::new_1d(values.len() as u32),
+                BufferArg::from_raw_parts(input, values.len()),
+                BufferArg::from_raw_parts(output.clone(), values.len()),
+            )
+        }
+
+        let bytes = client.read_one_unchecked(output);
+        assert_eq!(u16::from_bytes(&bytes), &[0x3c00, 0x3c00, 0x3c01, 0x8000]);
+    }
+
+    #[cube(launch_unchecked)]
     fn transcendentals<N: Size>(
         input: &[Vector<f32, N>],
         exp: &mut [Vector<f32, N>],
