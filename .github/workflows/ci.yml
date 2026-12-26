@@ -66,6 +66,9 @@ jobs:
           rust-toolchain: ${{ matrix.toolchain }}
           cache-key: ${{ matrix.rust }}-linux
       # --------------------------------------------------------------------------------
+      - name: Install LLVM
+        uses: ./.github/actions/install-llvm
+      # --------------------------------------------------------------------------------
       - name: Audit
         run: xtask check audit
       # --------------------------------------------------------------------------------
@@ -101,6 +104,9 @@ jobs:
         with:
           rust-toolchain: ${{ matrix.toolchain }}
           cache-key: ${{ matrix.rust }}-linux
+      # --------------------------------------------------------------------------------
+      - name: Install LLVM
+        uses: ./.github/actions/install-llvm
       # --------------------------------------------------------------------------------
       - name: Documentation Build
         run: xtask doc --ci build
@@ -149,6 +155,9 @@ jobs:
           rust-toolchain: ${{ matrix.toolchain }}
           cache-key: ${{ matrix.rust }}-${{ matrix.part }}-linux
           apt-packages: build-essential
+      # --------------------------------------------------------------------------------
+      - name: Install LLVM
+        uses: ./.github/actions/install-llvm
       # --------------------------------------------------------------------------------
       - name: Install Mesa
         uses: tracel-ai/github-actions/install-mesa@v12
@@ -201,6 +210,9 @@ jobs:
           cache-key: ${{ matrix.rust }}-miri-tests
           enable-cache: false
           apt-packages: build-essential
+      # --------------------------------------------------------------------------------
+      - name: Install LLVM
+        uses: ./.github/actions/install-llvm
       # --------------------------------------------------------------------------------
       - name: Install Mesa
         uses: tracel-ai/github-actions/install-mesa@v12
