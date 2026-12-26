@@ -1072,7 +1072,7 @@ impl<D: Driver> Command<'_, D> {
 /// Dooms the recording `capture` is with `err`, the page update it refused, and hands `err`
 /// back: the recording now misses whatever the memory was for.
 fn doom_recording(capture: &mut StreamCapture, err: IoError) -> IoError {
-    capture.fail(err.clone().into());
+    capture.refuse_page(err.clone());
     err
 }
 
@@ -1140,6 +1140,7 @@ mod tests {
     use super::*;
     use alloc::sync::Arc;
     use core::sync::atomic::{AtomicUsize, Ordering};
+    use cubecl_runtime::server::DeviceCaptures;
 
     struct CountingFence(Arc<AtomicUsize>);
 
@@ -1180,6 +1181,25 @@ mod tests {
             false => InFlight::unguarded(fence, buffer),
         };
         (copies, waits_at_release)
+    }
+
+    #[test]
+    fn a_recording_refused_a_page_is_retried() {
+        let owner = StreamId { value: 7 };
+        let mut capture = StreamCapture::new(&DeviceCaptures::default());
+        capture.prepare(owner).unwrap();
+        capture.end_run(owner).unwrap();
+        capture.begin(owner).unwrap();
+        let refusal = IoError::PageUpdateForbidden {
+            size: 8,
+            backtrace: BackTrace::capture(),
+        };
+
+        doom_recording(&mut capture, refusal);
+        capture.end(owner).unwrap();
+        capture.finish_recording();
+
+        assert!(capture.prepare_retry(owner).unwrap());
     }
 
     #[test]

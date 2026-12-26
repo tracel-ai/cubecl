@@ -8,7 +8,7 @@ use crate::memory_management::{
     SharedMemoryBindings,
 };
 use crate::metadata_cache::CacheMode;
-use crate::server::{BufferBinding, ServerError, WeakBufferBinding};
+use crate::server::{BufferBinding, IoError, ServerError, WeakBufferBinding};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use cubecl_common::bytes::Bytes;
@@ -56,6 +56,8 @@ pub struct StreamCapture {
     retained_outputs: Vec<ManagedMemoryBinding>,
     /// The failure that doomed the window, if one did: the recording is missing an operation.
     failed: Option<ServerError>,
+    /// Whether the recording found no page for an allocation, which a retry's planning run adds.
+    page_refused: bool,
     /// The pinned staging the planning run reserved, held until the window opens. A recorded
     /// copy keeps its staging for the graph's life, so the recorded run needs one slice per
     /// copy where the planning run could reuse one; holding them makes the pool that big before
@@ -87,6 +89,7 @@ impl StreamCapture {
             planner: AllocationPlanner::default(),
             retained_outputs: Vec::new(),
             failed: None,
+            page_refused: false,
             primed: Vec::new(),
             retained_host: Vec::new(),
             retained_peers: Vec::new(),
@@ -303,7 +306,11 @@ impl StreamCapture {
     ///
     /// - The recorded run's deferred frees have been reclaimed before this call.
     pub fn finish_recording(&mut self) -> Option<Divergence> {
-        self.planner.finish_recording()
+        let divergence = self.planner.finish_recording();
+        if core::mem::take(&mut self.page_refused) {
+            self.planner.refuse_recording();
+        }
+        divergence
     }
 
     /// Hold `staging` until the window opens, when the stream is preparing a capture: a
@@ -333,6 +340,13 @@ impl StreamCapture {
             return;
         }
         self.failed.get_or_insert(error);
+    }
+
+    /// [`fail`](Self::fail) the recording with `error`, the page an allocation of its work was
+    /// refused: one [`prepare_retry`](Self::prepare_retry) may plan again.
+    pub fn refuse_page(&mut self, error: IoError) {
+        self.page_refused |= self.state.is_recording();
+        self.fail(error.into());
     }
 
     /// Keep `bytes` alive for the graph this recording seals into: a recorded copy holds their
@@ -462,10 +476,10 @@ impl StreamCapture {
         Ok(())
     }
 
-    /// [`prepare`](Self::prepare) a retry of the recording just refused for keeping a buffer
-    /// it placed as a temporary, and answer whether there was one: its allocations place the
-    /// first planning run, which grows the room apart for every buffer it kept. Nothing is
-    /// prepared when there was none.
+    /// [`prepare`](Self::prepare) a retry of the recording just refused, for keeping a buffer it
+    /// placed as a temporary or for a page it could not add, and answer whether there was one.
+    /// The plan it left places the first planning run, which grows the room the recording
+    /// lacked. Nothing is prepared when there was none.
     ///
     /// # Errors
     ///
@@ -534,6 +548,7 @@ impl StreamCapture {
         self.touched.clear();
         self.retained_outputs.clear();
         self.failed = None;
+        self.page_refused = false;
         self.primed.clear();
         self.retained_host.clear();
         self.retained_peers.clear();

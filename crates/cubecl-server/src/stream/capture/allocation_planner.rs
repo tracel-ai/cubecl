@@ -97,8 +97,8 @@ pub enum PlanOrigin {
     /// No run: every allocation goes to the pools.
     #[default]
     Nothing,
-    /// A recording refused for keeping a buffer it placed as a temporary. Only a retry's
-    /// planning run follows it: the room apart it needs was never grown.
+    /// A refused recording: it kept a buffer it placed as a temporary, or found no page for an
+    /// allocation. Only a retry's planning run follows it: the room it needs was never grown.
     RefusedRecording,
     /// A planning run of the capture under way, which its recording may follow.
     PlanningRun,
@@ -278,9 +278,15 @@ impl AllocationPlanner {
         divergence
     }
 
-    /// Start over for a retry of the refused recording: every run is forgotten but that
-    /// recording, whose allocations place the retry's first planning run. That run, not the
-    /// refused recording, is what the retry's recording may follow.
+    /// Leave the plan of a recording that found no page for an allocation to a
+    /// [`retry`](Self::retry), whose planning run grows the pools before the next recording.
+    pub fn refuse_recording(&mut self) {
+        self.origin = PlanOrigin::RefusedRecording;
+    }
+
+    /// Start over for a retry of the refused recording: every run is forgotten but the plan it
+    /// left, which places the retry's first planning run. That run, not the refused recording,
+    /// is what the retry's recording may follow.
     ///
     /// # Panics
     ///

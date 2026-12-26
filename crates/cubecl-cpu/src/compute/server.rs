@@ -527,7 +527,7 @@ impl CpuComputeServer {
     ) -> Result<ManagedMemoryHandle, IoError> {
         let stream = self.scheduler.get_or_insert(&stream_id);
         if stream.capturing().is_owned_by(stream_id) {
-            stream.capturing().fail(err.clone().into());
+            stream.capturing().refuse_page(err.clone());
         }
         Err(err)
     }
