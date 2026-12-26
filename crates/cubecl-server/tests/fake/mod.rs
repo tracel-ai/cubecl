@@ -23,6 +23,7 @@ use cubecl_server::{
 use std::cell::Cell;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -97,6 +98,8 @@ pub struct FakeStream {
     drop_queue: PendingDropQueue<FakeFence>,
     capturing: StreamCapture,
     info_memory: InfoMemory<FlakyStorage>,
+    /// Holds back the events this stream records until it opens.
+    pub release_gate: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for FakeStream {
@@ -182,7 +185,7 @@ fn memory<S: StorageAllocator + Default>(name: &'static str) -> MemoryManagement
 
 impl EventStreamSyncer for FakeEventStreamSyncer {
     type Stream = FakeStream;
-    type Event = ();
+    type Event = Option<Arc<AtomicBool>>;
 
     fn create_stream(&self) -> Result<Self::Stream, ServerError> {
         Ok(FakeStream {
@@ -190,6 +193,7 @@ impl EventStreamSyncer for FakeEventStreamSyncer {
             host_memory: memory("host"),
             drop_queue: Default::default(),
             capturing: StreamCapture::new(&self.captures),
+            release_gate: None,
             info_memory: InfoMemory::new(
                 FlakyStorage::default(),
                 &MemoryDeviceProperties::new(512 * MIB, 32),
@@ -202,13 +206,20 @@ impl EventStreamSyncer for FakeEventStreamSyncer {
         0
     }
 
-    fn flush(_stream: &mut Self::Stream) -> Self::Event {}
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
+        stream.release_gate.clone()
+    }
 
     fn sync_device(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
         Ok(())
     }
 
-    fn sync_host(_event: Self::Event) -> Result<(), ServerError> {
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
+        event.iter().for_each(|gate| {
+            while !gate.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
         Ok(())
     }
 
@@ -281,6 +292,8 @@ impl Driver for Fake {
 
 impl GraphDriver for Fake {
     type Executable = ();
+
+    const HOST_WAIT_VOIDS_CAPTURE: bool = true;
 
     fn begin(_stream: &mut Self::Stream) -> Result<(), ServerError> {
         Ok(())

@@ -33,6 +33,11 @@ pub trait GraphDriver: Driver {
     /// successfully and then find the window was abandoned.
     type Executable;
 
+    /// Whether a host wait on any event of a capturing stream voids its recording, events
+    /// recorded before the window included. A window then opens only once the stream's pending
+    /// releases are done.
+    const HOST_WAIT_VOIDS_CAPTURE: bool = false;
+
     /// Put `stream` into recording mode: from here the driver records every
     /// launch issued on it.
     ///
@@ -310,7 +315,9 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
     }
 
     /// Open the window: from here the driver records every launch issued on
-    /// this stream until the window closes.
+    /// this stream until the window closes. Where
+    /// [`GraphDriver::HOST_WAIT_VOIDS_CAPTURE`] says so, it first waits for the stream's own pending
+    /// releases and any release queued before them.
     ///
     /// # Errors
     ///
@@ -358,7 +365,11 @@ impl<'c, 'a, D: GraphDriver> Window<'c, 'a, D> {
         let stream = self.stream();
         let signal = stream.signal();
         stream.drop_queue().drain(|| D::Stream::fence(signal));
+        if D::HOST_WAIT_VOIDS_CAPTURE {
+            self.command.settle_releases();
+        }
 
+        let stream = self.stream();
         if let Err(err) = D::begin(stream) {
             stream.info_memory_mut().capture_discard();
             stream.capturing_mut().abort();

@@ -33,6 +33,10 @@ impl Drop for Executable {
 impl GraphDriver for Hip {
     type Executable = Executable;
 
+    // HIP before 7.2.1 voids the capture. Newer ones wait too, which costs only where the stream
+    // has a release pending.
+    const HOST_WAIT_VOIDS_CAPTURE: bool = true;
+
     fn begin(stream: &mut Stream) -> Result<(), ServerError> {
         // SAFETY: `stream.sys` is a valid HIP stream; capture records every
         // launch issued on it until `hipStreamEndCapture`.

@@ -18,6 +18,10 @@ use cubecl_server::{
 };
 use fake::{Fake, FakeEventStreamSyncer, REFUSALS};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 const MIB: u64 = 1024 * 1024;
 /// Backend streams the fake pools.
@@ -614,4 +618,64 @@ fn an_allocation_a_recording_refused_a_page_for_answers_ok() {
         "the recording should fail on the refused page update: {refused}"
     );
     drop((output, unplanned));
+}
+
+/// Have `stream`'s work read a buffer of another stream, its release held back behind `gate`:
+/// that buffer.
+fn pin_behind(server: &mut FakeServer, stream: StreamId, gate: Arc<AtomicBool>) -> Handle {
+    const PRODUCER: StreamId = StreamId { value: 2 };
+    let input = server.work(PRODUCER).unwrap();
+    server.command(stream).stream().release_gate = Some(gate);
+    drop(
+        server
+            .streams
+            .resolve(stream, [&input.clone().binding()].into_iter())
+            .unwrap(),
+    );
+    input
+}
+
+/// Open `gate` when told to, or after `timeout`, so that a window waiting on it ends.
+fn open_on_signal(gate: Arc<AtomicBool>, timeout: Duration) -> (Sender<()>, JoinHandle<()>) {
+    let (signal, signalled) = channel();
+    let opener = std::thread::spawn(move || {
+        let _ = signalled.recv_timeout(timeout);
+        gate.store(true, Ordering::Release);
+    });
+    (signal, opener)
+}
+
+#[test]
+fn a_window_opens_after_its_streams_pending_release() {
+    let mut server = FakeServer::new();
+    server.prepare(OWNER);
+    server.plan(OWNER);
+    let gate = Arc::new(AtomicBool::new(false));
+    let input = pin_behind(&mut server, OWNER, gate.clone());
+    let (_signal, opener) = open_on_signal(gate, Duration::from_millis(200));
+
+    server.begin(OWNER);
+
+    assert!(!input.memory.is_bound(), "the release should be done");
+    opener.join().unwrap();
+}
+
+#[test]
+fn a_window_does_not_wait_for_another_streams_release() {
+    const NEIGHBOUR: StreamId = StreamId { value: 3 };
+    let mut server = FakeServer::new();
+    server.prepare(OWNER);
+    server.plan(OWNER);
+    let gate = Arc::new(AtomicBool::new(false));
+    let input = pin_behind(&mut server, NEIGHBOUR, gate.clone());
+    let (signal, opener) = open_on_signal(gate, Duration::from_secs(10));
+
+    server.begin(OWNER);
+
+    assert!(
+        input.memory.is_bound(),
+        "the other release should still wait"
+    );
+    signal.send(()).unwrap();
+    opener.join().unwrap();
 }
