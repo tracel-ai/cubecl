@@ -542,9 +542,16 @@ impl Server for MetalComputeServer {
     }
 
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
+        // A stream that was never created has no memory to report.
+        self.streams.get_mut(&stream_id)?;
+        // The stream exists, so resolving it creates nothing and cannot fail.
         self.issue_command(stream_id)
             .ok()
             .map(|mut command| command.memory_report())
+    }
+
+    fn stream_ids(&self) -> Vec<StreamId> {
+        self.streams.stream_ids().collect()
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
