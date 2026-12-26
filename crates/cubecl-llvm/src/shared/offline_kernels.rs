@@ -342,6 +342,33 @@ pub(crate) fn counted_walk_kernel() -> impl CubeKernel {
     )
 }
 
+/// A small local array visited many times by a single loop.
+#[cfg(feature = "nvptx")]
+#[cube(launch)]
+fn repeated_walk(input: &[f32], output: &mut [f32]) {
+    let mut values = Array::<f32>::new(8usize);
+    #[unroll]
+    for i in 0..8usize {
+        values[i] = input[i];
+    }
+    let mut sum = 0.0f32;
+    for i in 0..4096usize {
+        sum += values[i % 8usize];
+    }
+    output[UNIT_POS as usize] = sum;
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn repeated_walk_kernel() -> impl CubeKernel {
+    repeated_walk::RepeatedWalk::new(
+        walk_settings(),
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
 /// How a cube waits for its turn on a relay's counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Wait {
