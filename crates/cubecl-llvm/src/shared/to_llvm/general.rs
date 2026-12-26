@@ -10,6 +10,7 @@ use pliron_llvm::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+/// The width of an integer type, and whether it is signed.
 fn int_repr(ctx: &Context, ty: TypeHandle) -> Option<(u32, bool)> {
     let ty = ty.deref(ctx);
     if let Some(int) = ty.downcast_ref::<IntegerType>() {
@@ -25,9 +26,8 @@ fn int_repr(ctx: &Context, ty: TypeHandle) -> Option<(u32, bool)> {
 
 fn cast_int_to_int(
     cast_op: &CastOp,
-    is_signed: bool,
-    in_width: u32,
-    out_width: u32,
+    (in_width, in_signed): (u32, bool),
+    (out_width, out_signed): (u32, bool),
     ctx: &mut Context,
     rewriter: &mut DialectConversionRewriter,
 ) -> Result<()> {
@@ -43,10 +43,16 @@ fn cast_int_to_int(
         let cmp = llvm::ICmpOp::new(ctx, ICmpPredicateAttr::NE, input, zero);
         rewriter.insert_op(ctx, &cmp);
         rewriter.replace_operation_with_values(ctx, old_op, vec![cmp.get_result(ctx)]);
-    } else if in_width == out_width {
+    } else if in_width == out_width && in_signed == out_signed {
         rewriter.replace_operation_with_values(ctx, old_op, vec![input]);
+    } else if in_width == out_width {
+        // The result needs a value of its own. LLVM's integers have no sign, so later casts go by
+        // the last type their operand had, and those of `input` would take the sign of the result.
+        let op = llvm::BitcastOp::new(ctx, input, out_ty);
+        rewriter.insert_op(ctx, &op);
+        rewriter.replace_operation_with_values(ctx, old_op, vec![op.get_result(ctx)]);
     } else if out_width > in_width {
-        let op: &dyn OneResultInterface = if is_signed {
+        let op: &dyn OneResultInterface = if in_signed {
             &llvm::SExtOp::new(ctx, input, out_ty)
         } else {
             &llvm::ZExtOp::new_with_nneg(ctx, input, out_ty, false)
@@ -231,10 +237,8 @@ impl ToLLVMDialect for CastOp {
         let out_ty = self.get_result(ctx).get_type(ctx);
         let out_ty = extract_elem_type(ctx, out_ty);
 
-        if let (Some((in_width, in_signed)), Some((out_width, _))) =
-            (int_repr(ctx, in_ty), int_repr(ctx, out_ty))
-        {
-            return cast_int_to_int(self, in_signed, in_width, out_width, ctx, rewriter);
+        if let (Some(in_repr), Some(out_repr)) = (int_repr(ctx, in_ty), int_repr(ctx, out_ty)) {
+            return cast_int_to_int(self, in_repr, out_repr, ctx, rewriter);
         }
 
         if in_ty.is_float(ctx)
