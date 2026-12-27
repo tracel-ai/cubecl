@@ -104,11 +104,11 @@ pub struct ScheduleOptions {
 /// samples it saves.
 ///
 /// The sample cap bounds the work at `max_sample_count` per candidate, so the sampling itself can
-/// never cost more than a fixed-count pass. The batch still can: the short circuit exits on the
-/// first candidate confirmed under the limit, and eliminating cheap candidates early can push that
-/// exit past kernels a fixed pass would have accepted and stopped at. Measured at +13.6% total
-/// tuning cost on one card and −20% on another, both dominated by where the short circuit fires
-/// rather than by the sample budget.
+/// never cost more than a fixed-count pass. The batch still can: the short circuit exits once a
+/// candidate is confirmed under the limit, on the fastest measured by then, and eliminating cheap
+/// candidates early can push that exit past kernels a fixed pass would have accepted and stopped
+/// at. Measured at +13.6% total tuning cost on one card and −20% on another, both dominated by
+/// where the short circuit fires rather than by the sample budget.
 pub struct Scheduler<'i> {
     options: ScheduleOptions,
     /// What runs before every measured sample, when the set registered one.
@@ -381,8 +381,8 @@ impl<'i> Scheduler<'i> {
     /// count. Scoring them against each other would hand a candidate an advantage for having been
     /// dropped early. Elimination decides who is eligible; the score only ranks the survivors. A
     /// batch a short circuit ended is decided among the candidates at the slots `confirmed`
-    /// holds, each confirmed under the limit with as many samples: the others may hold fewer, and
-    /// none has a sample under the limit, so none is faster.
+    /// holds, each the fastest its groups had measured when a member confirmed under the limit
+    /// ended them: the others may hold fewer samples.
     fn conclude_batch(&mut self, candidates: Vec<CandidateTracker>) -> BatchOutcome {
         let steps = candidates
             .iter()
@@ -500,10 +500,11 @@ impl<'i> Scheduler<'i> {
         }
     }
 
-    /// The slot of the fastest of `candidates` that `planner` planned that confirms under the time
-    /// limit, each one that has a sample under it first taking the confirmation samples it lacks,
-    /// fastest first. A slot whose groups ended is passed over: each was confirmed already or lost
-    /// to the one that ended them. `None` without a limit or with the short circuit off.
+    /// The slot of the fastest of `candidates` that `planner` planned, once one of them confirms
+    /// under the time limit: each one that has a sample under it first takes the confirmation
+    /// samples it lacks, fastest first. A slot whose groups ended is passed over: each was
+    /// confirmed already or lost to the one that ended them. `None` without a limit or with the
+    /// short circuit off.
     async fn confirm_under_limit<'a, F: TuneInputs, Out: AutotuneOutput>(
         &mut self,
         autotunables: &[&TuneFn<F, Out>],
@@ -517,24 +518,55 @@ impl<'i> Scheduler<'i> {
     {
         let (limit, required) = self.confirmation_bar()?;
         self.fill_confirmable(candidates, planner, limit);
-        while let Some((_, Reverse(slot))) = self.confirmable.pop() {
+        let mut confirmed = false;
+        while !confirmed {
+            let (_, Reverse(slot)) = self.confirmable.pop()?;
             let candidate = candidates
                 .get_mut(slot)
                 .expect("a planned slot should be one of the batch's candidates");
-            let operation = operation_at(autotunables, candidate.state().index);
-            let launched = self.options.track_steps.then(Instant::now);
-            while candidate.state().summary.count < required
-                && self
-                    .take_sample(operation, inputs, candidate, sampler)
-                    .await
-            {}
-            candidate.track_cost_since(launched);
-            if candidate.confirmed_under(limit, required) {
-                return Some(slot);
-            }
+            self.sample_up_to(required, autotunables, inputs, candidate, sampler)
+                .await;
+            confirmed = candidate.confirmed_under(limit, required);
         }
 
-        None
+        // The pass took one sample of each. Another job, or a clock climbing back from idling,
+        // makes a sample slower and never faster, so a few of them tell the fastest apart. They
+        // are taken in rounds, lest one disturbance fall on every sample of a candidate.
+        let (min_sample_count, _) = self.options.config.sample_count_range();
+        let planned = planner.planned().iter().copied();
+        let measured = planned.filter(|slot| !planner.skips_slot(*slot));
+        for count in 1..=min_sample_count {
+            for slot in measured.clone() {
+                let candidate = candidates
+                    .get_mut(slot)
+                    .expect("a planned slot should be one of the batch's candidates");
+                self.sample_up_to(count, autotunables, inputs, candidate, sampler)
+                    .await;
+            }
+        }
+        fastest_live(candidates, measured)
+    }
+
+    /// Sample `candidate` until it has `count` samples or failed.
+    async fn sample_up_to<'a, F: TuneInputs, Out: AutotuneOutput>(
+        &mut self,
+        count: usize,
+        autotunables: &[&TuneFn<F, Out>],
+        inputs: &<F as TuneInputs>::At<'a>,
+        candidate: &mut CandidateTracker,
+        sampler: CandidateSampler<'_>,
+    ) where
+        <F as TuneInputs>::At<'a>: Clone,
+    {
+        let operation = operation_at(autotunables, candidate.state().index);
+        let launched = self.options.track_steps.then(Instant::now);
+        while candidate.state().live
+            && candidate.state().summary.count < count
+            && self
+                .take_sample(operation, inputs, candidate, sampler)
+                .await
+        {}
+        candidate.track_cost_since(launched);
     }
 
     /// Fill `self.confirmable` with eligible planned slots ordered fastest-first, breaking ties by
@@ -824,6 +856,23 @@ fn operation_at<'f, F: TuneInputs, Out>(
         .get(index)
         .copied()
         .expect("an index should be one of the set's candidates")
+}
+
+/// The one of `slots` whose candidate has the best time among those still in the round, the first
+/// among equals.
+fn fastest_live(
+    candidates: &[CandidateTracker],
+    slots: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    slots
+        .filter_map(|slot| {
+            let candidate = candidates
+                .get(slot)
+                .expect("a slot should be one of the batch's candidates");
+            candidate.state().live_best().map(|best| (best, slot))
+        })
+        .min()
+        .map(|(_, slot)| slot)
 }
 
 /// How many of `candidates` are still in the round.
@@ -1141,6 +1190,24 @@ mod tests {
         ];
 
         assert_eq!(short_circuiting().short_circuit_hit(&candidates), Some(1));
+    }
+
+    /// A first sample taken as the clock climbed is dropped once two more came after it.
+    #[test]
+    fn the_fastest_live_is_told_by_the_samples_after_its_first() {
+        let candidates = [candidate(0, [900, 120, 120]), candidate(1, [150, 150, 150])];
+
+        assert_eq!(fastest_live(&candidates, 0..2), Some(0));
+    }
+
+    #[test]
+    fn the_fastest_live_is_one_of_the_slots_asked_for_and_still_in_the_round() {
+        let mut out = candidate(1, [10]);
+        out.eliminate();
+        let candidates = [candidate(0, [120]), out, candidate(2, [150])];
+
+        assert_eq!(fastest_live(&candidates, 1..3), Some(2));
+        assert_eq!(fastest_live(&candidates, 1..2), None);
     }
 
     #[test]
