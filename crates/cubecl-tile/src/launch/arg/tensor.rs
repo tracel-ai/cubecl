@@ -239,6 +239,7 @@ enum ValuesExpand<'a> {
         width: usize,
     },
     One,
+    Scalar(NativeExpand<f32>),
 }
 
 impl<'a> TileTensorExpand<'a> {
@@ -323,6 +324,9 @@ impl<'a> TileTensorExpand<'a> {
                 writable,
             ),
             ValuesExpand::One => Procedural::__expand_one_tile(scope),
+            ValuesExpand::Scalar(value) => {
+                Procedural::__expand_scalar_tile::<f32>(scope, value.clone())
+            }
         }
     }
 
@@ -464,7 +468,7 @@ impl<'a> TileTensorExpand<'a> {
         });
         match self.values {
             ValuesExpand::TensorMap { .. } => scaled.__expand_scales_kept_beside_method(scope),
-            ValuesExpand::Tensor { .. } | ValuesExpand::One => scaled,
+            ValuesExpand::Tensor { .. } | ValuesExpand::One | ValuesExpand::Scalar(_) => scaled,
         }
     }
 }
@@ -502,6 +506,7 @@ enum ValuesLaunch {
         width: usize,
     },
     One,
+    Scalar(f32),
 }
 
 impl TileTensorLaunch {
@@ -521,7 +526,7 @@ impl TileTensorLaunch {
     pub fn served_wide(mut self, width: usize) -> Self {
         match &mut self.values {
             ValuesLaunch::TensorMap { width: served, .. } => *served = width,
-            ValuesLaunch::Tensor { .. } | ValuesLaunch::One => {
+            ValuesLaunch::Tensor { .. } | ValuesLaunch::One | ValuesLaunch::Scalar(_) => {
                 panic!("TileTensorLaunch::served_wide: only a tensor map states its width")
             }
         }
@@ -653,6 +658,17 @@ impl TileTensorLaunch {
     pub fn one() -> Self {
         Self::of(
             ValuesLaunch::One,
+            f32::elem_type_native(),
+            TileSpec::direct(&[]),
+        )
+    }
+
+    /// An operand that is `value` everywhere, along no dimension, passed as a runtime `f32`
+    /// scalar rather than bound to a buffer: a per-operand scale whose value can vary between
+    /// launches without compiling another kernel.
+    pub fn scalar(value: f32) -> Self {
+        Self::of(
+            ValuesLaunch::Scalar(value),
             f32::elem_type_native(),
             TileSpec::direct(&[]),
         )
@@ -1006,7 +1022,7 @@ impl TileTensorLaunch {
         match &self.values {
             ValuesLaunch::Tensor { width, .. } => Ok(*width),
             ValuesLaunch::TensorMap { .. } => Err(Decline::IndexOfAStatedLayout),
-            ValuesLaunch::One => Ok(1),
+            ValuesLaunch::One | ValuesLaunch::Scalar(_) => Ok(1),
         }
     }
 }
@@ -1072,6 +1088,7 @@ enum ValuesCompilationArg {
         width: usize,
     },
     One,
+    Scalar,
 }
 
 impl<'a> CubeType for TileTensor<'a> {
@@ -1118,6 +1135,7 @@ fn register_tile_tensor(
             register_tensor_map(map, layout, element, width, launcher)
         }
         ValuesLaunch::One => ValuesCompilationArg::One,
+        ValuesLaunch::Scalar(value) => register_scalar(value, launcher),
     };
     let scales = scales
         .into_iter()
@@ -1174,6 +1192,7 @@ fn expand_tensor_arg(
             width: *width,
         },
         ValuesCompilationArg::One => ValuesExpand::One,
+        ValuesCompilationArg::Scalar => ValuesExpand::Scalar(f32::expand_scalar(builder)),
     };
     let scales = arg
         .scales
@@ -1217,6 +1236,12 @@ fn expand_tensor_arg(
         codebook,
         runtime_map,
     }
+}
+
+/// Register a runtime `f32` scalar operand without placing its value in the compilation key.
+fn register_scalar(value: f32, launcher: &mut KernelLauncher) -> ValuesCompilationArg {
+    value.register(launcher);
+    ValuesCompilationArg::Scalar
 }
 
 /// Register `tensor`, holding `element`, bound `width` wide, with its rank.
@@ -1730,5 +1755,45 @@ mod tests {
         TileTensor::expand(&weights, &mut builder);
         let scope = &builder.scope;
         assert!(streaming_buffer_positions(scope.ctx(), scope.state().entry_func).is_empty());
+    }
+
+    #[test]
+    fn scalar_values_share_one_compilation_arg() {
+        let mut launcher = KernelLauncher::new(builder_settings());
+        let first = TileTensor::register(TileTensorLaunch::scalar(4.0), &mut launcher);
+        let second = TileTensor::register(TileTensorLaunch::scalar(0.25), &mut launcher);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn scalar_scale_expands_as_fetchable_whole_factor() {
+        let u32_ty = u32::elem_type_native();
+        let alias = TensorArg::Alias {
+            input_pos: 0,
+            strides: zspace::Strides::new(&[1]),
+            shape: zspace::Shape::new([4]),
+        };
+        let block_spec = TileSpec::direct(&[Dimension(0)])
+            .packed(crate::kind::Field::Fp8(cubecl::ir::types::Fp8Format::UE8M0));
+        let block_scales = TileTensorLaunch::new(alias.clone(), u32_ty, 1, block_spec)
+            .scales(TileTensorLaunch::scalar(2048.0));
+        let values_spec = TileSpec::direct(&[Dimension(0)])
+            .packed(crate::kind::Field::Quant(QuantValue::E4M3));
+        let values = TileTensorLaunch::new(alias, u32_ty, 1, values_spec).scales(block_scales);
+
+        let mut launcher = KernelLauncher::new(builder_settings());
+        let compiled = TileTensor::register(values, &mut launcher);
+        let mut builder = KernelBuilder::new(builder_settings());
+        let expanded = TileTensor::expand(&compiled, &mut builder);
+        let scope = &builder.scope;
+        let sizes = Sequence::<usize>::__expand_new(scope);
+        let space = Space::__expand_with_sizes(scope, &Space::new(&[(Dimension(0), 16)]), sizes);
+        let partitioning = Partitioning::__expand_from_parts(scope, space, Vec::new());
+        let tile = expanded.__expand_tile_method(scope, &partitioning);
+
+        let scales = tile.carried_scales();
+        assert_eq!(scales.depth(), 2);
+        assert!(scales.__expand_fetches_as_stored_method(scope));
+        assert!(!scales.each_alone()[1].is_one());
     }
 }

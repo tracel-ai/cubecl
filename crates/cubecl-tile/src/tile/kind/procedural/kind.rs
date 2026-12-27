@@ -417,6 +417,14 @@ impl Procedural {
         )
         .tile::<T>()
     }
+
+    /// A tile that is `value` everywhere, along no dimension, computing at `T`, from a runtime
+    /// scalar argument.
+    #[allow(dead_code)] // Reached through its expand, from [`TileTensorLaunch::scalar`].
+    pub(crate) fn scalar_tile<T: Numeric>(value: T) -> Tile {
+        Procedural::new::<T, Constant<T>>(comptime!(Space::new(&[])), Constant::<T> { value })
+            .tile::<T>()
+    }
 }
 
 impl ProceduralExpand {
