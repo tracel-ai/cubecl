@@ -2355,6 +2355,22 @@ mod tests {
     }
 
     #[test]
+    fn cell_origin_scales_grid_coords_by_fragment_edges() {
+        use cubecl::frontend::IntoExpand;
+        let scope = test_scope();
+        let partition = register_partition(&scope, (2, 3));
+        let space = Space::new(&[(M, 8), (N, 12)]);
+        let level = crate::space::partition::levels::Levels::leaf(&[(M, 4), (N, 4)])
+            .walk(&[(M, 2), (N, 3)])
+            .level();
+        let mut coords = crate::space::coords::Coords::<u32>::__expand_new(&scope);
+        coords.__expand_push_method(&scope, 1u32.into_expand(&scope));
+        coords.__expand_push_method(&scope, 2u32.into_expand(&scope));
+        let step = Step::__expand_new(&scope, coords, space.clone(), level, 0);
+        assert_eq!(partition.__expand_cell_origin_method(&scope, step, &space), (4, 8));
+    }
+
+    #[test]
     fn non_cmma_partition_holds_no_scratch() {
         let scope = test_scope();
         let partition = register_partition(&scope, (2, 1));

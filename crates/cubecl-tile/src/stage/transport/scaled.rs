@@ -690,11 +690,8 @@ pub fn decoded_fetch_turns(this: &Tile, src: &Tile) -> comptime_type!(Option<usi
     let fill = this.copy_level();
     let stage = comptime!(this.placement().space.clone());
     // The fetch holds each block scale as stored, so the block scales are held a word each or
-    // packed in words, and are the only level of scales that varies within a region. An unscaled
-    // packed tile carries no scales to fetch.
-    let unscaled = src.carried_scales().depth() == 0;
-    let fetches = src.carried_scales().fetches_as_stored();
-    let as_stored = comptime!(unscaled || fetches);
+    // packed in words, and are the only level of scales that varies within a region.
+    let as_stored = src.carried_scales().fetches_as_stored();
     comptime!({
         // Counted off the stage: the walk asks before it windows the source to a region.
         let cells = stage.cells();
@@ -769,7 +766,6 @@ pub fn fetch_decoded_from<I: Numeric, WP: Size>(
         vw,
         varies
     ));
-    let unscaled = src.carried_scales().depth() == 0;
     let turns = this.decoded_fetch_turns(src);
     let turns = comptime!(turns.expect(
         "Tile::fetch_decoded_from: a decoding fill fetched into registers should have a known \
@@ -786,56 +782,13 @@ pub fn fetch_decoded_from<I: Numeric, WP: Size>(
     ));
     let lines = Walk::copy(&fill, comptime!(loads).runtime());
     let stored = src.nd_words_as::<I, WP>(comptime!(Guard::Checked));
-    if comptime!(unscaled) {
-        fetch_unscaled_decoded::<I, WP>(&stored, &lines, raw, turns, &load, &space);
-    } else {
-        fetch_scaled_decoded::<I, WP>(
-            src, &stored, &lines, raw, scales, turns, &load, &space, per_load,
-        );
-    }
-}
-
-/// [`fetch_decoded_from`] for an unscaled packed tile: reads its words alone.
-#[cube]
-fn fetch_unscaled_decoded<I: Numeric, WP: Size>(
-    stored: &Masked<'_, Vector<I, WP>, CoordsDyn>,
-    lines: &Walk,
-    raw: &mut Array<Vector<I, WP>>,
-    #[comptime] turns: usize,
-    #[comptime] load: &VectorTile,
-    #[comptime] space: &Space,
-) {
-    #[unroll]
-    for t in 0..turns {
-        if lines.takes_turn(t) {
-            let line = lines.region(t).coord(COPIED_LINE_DIMENSION) as u32;
-            let start = load.start(line, space);
-            raw[t] = stored.read(load.index(&start, space));
-        }
-    }
-}
-
-/// [`fetch_decoded_from`] for a scaled packed tile: reads its words and innermost scale words.
-#[allow(clippy::too_many_arguments)]
-#[cube]
-fn fetch_scaled_decoded<I: Numeric, WP: Size>(
-    src: &Tile,
-    stored: &Masked<'_, Vector<I, WP>, CoordsDyn>,
-    lines: &Walk,
-    raw: &mut Array<Vector<I, WP>>,
-    scales: &mut Array<u32>,
-    #[comptime] turns: usize,
-    #[comptime] load: &VectorTile,
-    #[comptime] space: &Space,
-    #[comptime] per_load: usize,
-) {
     let inner = src.carried_scales().innermost_scale();
     // Each turn's load is held in a register of its own, so every turn is written out.
     #[unroll]
     for t in 0..turns {
         if lines.takes_turn(t) {
             fetch_decoded_turn::<I, WP>(
-                stored, &inner, lines, raw, scales, t, load, space, per_load,
+                &stored, &inner, &lines, raw, scales, t, &load, &space, per_load,
             );
         }
     }
@@ -899,7 +852,6 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let space = comptime!(src.placement().space.clone());
     let dst = comptime!(this.placement().space.clone());
     let stored_as = src.packing();
-    let unscaled = src.carried_scales().depth() == 0;
     let turns = this.decoded_fetch_turns(src);
     let turns = comptime!(turns.expect(
         "Tile::store_decoded: a decoding fill fetched into registers should have a known share"
@@ -927,62 +879,6 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         lands: lands.clone(),
         stored_as,
     });
-    if comptime!(unscaled) {
-        store_unscaled_decoded::<S, O, I, WP, VW>(raw, &mut out, &lines, mode, mem, turns, &landed);
-    } else {
-        store_scaled_decoded::<S, O, I, WP, VW>(
-            src, raw, scales, &mut out, &lines, mode, mem, turns, &landed, per_load,
-        );
-    }
-}
-
-/// [`store_decoded_lines`] for an unscaled packed tile: unpacks its codes under unit scale.
-#[cube]
-fn store_unscaled_decoded<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
-    raw: &Array<Vector<I, WP>>,
-    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
-    lines: &Walk,
-    #[comptime] mode: ScaledDecodeMode,
-    mem: &Memory,
-    #[comptime] turns: usize,
-    #[comptime] landed: &DecodedLanding,
-) {
-    let (sw, vw) = comptime!((landed.load.values(), landed.lands.values()));
-    let decode = ScaledDecode::under::<O>(1.0f32.runtime(), mode);
-    #[unroll]
-    for t in 0..turns {
-        if lines.takes_turn(t) {
-            let line = lines.region(t).coord(COPIED_LINE_DIMENSION) as u32;
-            let start = landed.load.start(line, &landed.space);
-            write_decoded_lines::<S, O, I, WP, VW>(
-                &decode,
-                raw[t],
-                out,
-                &start,
-                0usize,
-                comptime!(sw / vw),
-                landed,
-                mem,
-            );
-        }
-    }
-}
-
-/// [`store_decoded_lines`] for a scaled packed tile: unpacks under its fetched block scales.
-#[allow(clippy::too_many_arguments)]
-#[cube]
-fn store_scaled_decoded<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
-    src: &Tile,
-    raw: &Array<Vector<I, WP>>,
-    scales: &Array<u32>,
-    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
-    lines: &Walk,
-    #[comptime] mode: ScaledDecodeMode,
-    mem: &Memory,
-    #[comptime] turns: usize,
-    #[comptime] landed: &DecodedLanding,
-    #[comptime] per_load: usize,
-) {
     // Every scale outside the block scales, one value a region, as `Factor::at_coords`
     // multiplies them in after the innermost.
     let inner = src.carried_scales().innermost_scale();
@@ -991,7 +887,7 @@ fn store_scaled_decoded<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     for t in 0..turns {
         if lines.takes_turn(t) {
             store_decoded_turn::<S, O, I, WP, VW>(
-                raw, scales, out, &inner, lines, coarse, mode, mem, t, landed, per_load,
+                raw, scales, &mut out, &inner, &lines, coarse, mode, mem, t, &landed, per_load,
             );
         }
     }

@@ -1,6 +1,9 @@
 //! What a [`Tile`]'s kind and placement say about it: its store, element, delivery and vector width.
 
+use cubecl::ir::FloatKind;
+use cubecl::ir::types::Fp8Format;
 use cubecl::prelude::*;
+use cubecl::quant::scheme::QuantValue;
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
@@ -326,6 +329,20 @@ pub fn read_element(this: &Tile) -> comptime_type!(ElemType) {
     })
 }
 
+/// Whether `packing` stores raw 8-bit float codes identical to `decoded`, so staging them
+/// unscaled beside their block scales avoids a second rounding.
+pub(crate) fn passthrough_fp8(packing: Packing, decoded: ElemType) -> bool {
+    match (packing, decoded) {
+        (Packing::Packed { field }, ElemType::Float(FloatKind::E4M3)) => {
+            field.code() == Some(QuantValue::E4M3) || field.fp8() == Some(Fp8Format::E4M3)
+        }
+        (Packing::Packed { field }, ElemType::Float(FloatKind::E5M2)) => {
+            field.code() == Some(QuantValue::E5M2) || field.fp8() == Some(Fp8Format::E5M2)
+        }
+        _ => false,
+    }
+}
+
 #[cube]
 pub fn stage_element_for(
     this: &Tile,
@@ -334,8 +351,13 @@ pub fn stage_element_for(
     let staged = this.stage_element();
     let memory = this.is_memory();
     let beside = this.scales_beside();
+    let packing = this.packing();
     comptime!(match (staged, decoded) {
-        (StageElement::Stored, Some(_)) if memory && !beside => StageElement::Decoded,
+        (StageElement::Stored, Some(into))
+            if memory && (!beside || passthrough_fp8(packing, into)) =>
+        {
+            StageElement::Decoded
+        }
         (staged, _) => staged,
     })
 }
@@ -636,4 +658,35 @@ pub fn factor_dependencies(
         | TileKindExpand::TmaGmem(_)
         | TileKindExpand::Lines(_) => (0..factors).map(|_| (true, true)).collect(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::operand::packing::Field;
+
+    #[test]
+    fn passthrough_fp8_matches_exact_fp8_code_format_only() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let e5m2 = ElemType::Float(FloatKind::E5M2);
+        let f16 = ElemType::Float(FloatKind::F16);
+
+        let packed_e4m3 = Packing::Packed {
+            field: Field::from(QuantValue::E4M3),
+        };
+        let packed_e5m2 = Packing::Packed {
+            field: Field::from(QuantValue::E5M2),
+        };
+        let packed_e2m1 = Packing::Packed {
+            field: Field::from(QuantValue::E2M1),
+        };
+
+        assert!(passthrough_fp8(packed_e4m3, e4m3));
+        assert!(passthrough_fp8(packed_e5m2, e5m2));
+        assert!(!passthrough_fp8(packed_e4m3, e5m2));
+        assert!(!passthrough_fp8(packed_e5m2, e4m3));
+        assert!(!passthrough_fp8(packed_e4m3, f16));
+        assert!(!passthrough_fp8(packed_e2m1, e4m3));
+        assert!(!passthrough_fp8(Packing::Plain, e4m3));
+    }
 }

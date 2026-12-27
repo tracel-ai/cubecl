@@ -266,7 +266,7 @@ impl Meeting {
         let space = comptime!(dst.placement().space.clone());
         let staged = dst.packing();
         if src.decodes_into(staged) {
-            dst.dequantize_from(src);
+            self.fill_decoded(dst, src);
         } else {
             self.fill_with_scales(dst, src, &space);
         }
@@ -351,6 +351,17 @@ impl Meeting {
     fn invalidate_barrier_pair(full: &Shared<Barrier>, empty: &Shared<Barrier>) {
         full.invalidate();
         empty.invalidate();
+    }
+
+    /// [`fill`](Meeting::fill) a source that decodes into `dst`: when `src` keeps its block scales
+    /// beside its values, copies raw codes unscaled and stages the block scales beside them.
+    fn fill_decoded(&self, dst: &mut Tile, src: &Tile) {
+        if src.scales_beside() {
+            dst.dequantize_from(&src.unscaled());
+            dst.fill_scales_from(src, self);
+        } else {
+            dst.dequantize_from(src);
+        }
     }
 
     /// [`fill`](Meeting::fill) a source that decodes nothing, and the scales staged beside it.

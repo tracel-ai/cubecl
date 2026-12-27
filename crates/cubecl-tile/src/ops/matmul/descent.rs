@@ -662,15 +662,12 @@ impl Descent {
     }
 }
 
-/// [`CellScales`] for `scale` over `acc`'s window, independent of any scales `acc` already carries.
+/// [`CellScales`] for `scale`'s carried scales over `acc`'s window.
 #[cube]
 fn cell_scales_of(acc: &Tile, scale: &Tile) -> CellScales {
     let space = comptime!(acc.placement().space.clone());
     let dimensions = sum_dimensions(acc);
-    acc.unscaled()
-        .mul(scale)
-        .carried_scales()
-        .of_cells(space, dimensions)
+    scale.carried_scales().of_cells(space, dimensions)
 }
 
 /// The `(row_origin, col_origin)` in `grid` of the cell `cell` selects.

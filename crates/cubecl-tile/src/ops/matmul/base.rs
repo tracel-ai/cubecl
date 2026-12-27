@@ -11,6 +11,7 @@ use cubecl::prelude::*;
 
 use crate::algebra::semiring::Semiring;
 use crate::dialect::MmaOp;
+use crate::operand::packing::Packing;
 use crate::ops::matmul::descent::Descent;
 use crate::ops::matmul::instruction::{BlockScaledOperands, Instruction, MmaShape};
 use crate::ops::matmul::leaf::memory::gather;
@@ -194,38 +195,6 @@ pub fn mma(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: Fragm
     }))
 }
 
-#[cube]
-pub fn mma_scaled(
-    this: &mut Tile,
-    lhs: &Tile,
-    rhs: &Tile,
-    scale: &Tile,
-    #[comptime] fragments: FragmentLoads,
-) {
-    intrinsic!(|scope| MmaOp::trace(scope, |scope| {
-        contract_scaled::expand(scope, this, lhs, rhs, scale, fragments)
-    }))
-}
-
-/// [`mma_scaled`](Tile::mma_scaled)'s contraction, as tracing writes it inside the op.
-#[cube]
-fn contract_scaled(
-    this: &mut Tile,
-    lhs: &Tile,
-    rhs: &Tile,
-    scale: &Tile,
-    #[comptime] fragments: FragmentLoads,
-) {
-    let lhs = this.read_following_sum(lhs);
-    let rhs = this.read_following_sum(rhs);
-    let reversed = factors_reversed(&*this, &lhs, &rhs);
-    if reversed {
-        mma_scaled_in_order(this, &rhs, &lhs, scale, fragments)
-    } else {
-        mma_scaled_in_order(this, &lhs, &rhs, scale, fragments)
-    }
-}
-
 /// [`mma`](Tile::mma)'s contraction, as tracing writes it inside the op.
 #[cube]
 fn contract(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: FragmentLoads) {
@@ -273,12 +242,19 @@ pub fn factor_fragments(this: &Tile, lhs: &Tile, rhs: &Tile, #[comptime] side: S
     let define!(A) = a_element;
     let define!(B) = b_element;
     let descent = Descent::of_tile(this, &a, &b);
-    match comptime!(descent) {
+    let a_plain = unscaled_if_stage_block_scaled(&a);
+    let b_plain = unscaled_if_stage_block_scaled(&b);
+    let loaded = match comptime!(descent) {
         Descent::Cells(instruction) => {
-            factor_fragments_in_cells::<A, B>(this, &a, &b, instruction, in_a)
+            factor_fragments_in_cells::<A, B>(this, &a_plain, &b_plain, instruction, in_a)
         }
-        Descent::Here => factor_fragment_here::<A, B>(this, &a, &b, in_a),
-        Descent::Steps(_) => select_factor(&a, &b, in_a),
+        Descent::Here => factor_fragment_here::<A, B>(this, &a_plain, &b_plain, in_a),
+        Descent::Steps(_) => select_factor(&a_plain, &b_plain, in_a),
+    };
+    if in_a {
+        with_stage_block_scales(loaded, &a)
+    } else {
+        with_stage_block_scales(loaded, &b)
     }
 }
 
@@ -478,29 +454,69 @@ fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: 
     let define!(Served) = this.element();
     let define!(Lhs) = lhs_element;
     let define!(Rhs) = rhs_element;
-    Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs, fragments)
+    let stored = reads_codes_as_stored(&*this);
+    let lhs_has_scales = carries_stage_block_scales(lhs);
+    let rhs_has_scales = carries_stage_block_scales(rhs);
+    let lhs_scaled = comptime!(mma && !stored && lhs_has_scales);
+    let rhs_scaled = comptime!(mma && !stored && rhs_has_scales);
+    match comptime!((lhs_scaled, rhs_scaled)) {
+        (true, false) => Descent::contract_scaled::<Served, Lhs, Rhs>(
+            this,
+            &lhs.unscaled(),
+            rhs,
+            lhs,
+            fragments,
+        ),
+        (false, true) => Descent::contract_scaled::<Served, Lhs, Rhs>(
+            this,
+            lhs,
+            &rhs.unscaled(),
+            rhs,
+            fragments,
+        ),
+        (false, false) => Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs, fragments),
+        (true, true) => {
+            panic!("Tile::mma: at most one operand may carry per-step staged block scales")
+        }
+    }
 }
 
-/// [`mma_scaled`](Tile::mma_scaled) with `lhs` filling the instruction's `A`.
+/// Whether `operand` is a plain tile carrying staged block scales to apply to each manual-mma
+/// step's partial sum.
 #[cube]
-fn mma_scaled_in_order(
-    this: &mut Tile,
-    lhs: &Tile,
-    rhs: &Tile,
-    scale: &Tile,
-    #[comptime] fragments: FragmentLoads,
-) {
-    let mma = contracts_through_mma(&*this);
-    comptime!(assert!(
-        mma,
-        "Tile::mma_scaled: only a manual-mma accumulator scales each step's partial sum"
-    ));
-    refuse_misplaced_for_mma(&*this, lhs, rhs, mma);
-    let (lhs_element, rhs_element) = read_elements(&*this, lhs, rhs);
-    let define!(Served) = this.element();
-    let define!(Lhs) = lhs_element;
-    let define!(Rhs) = rhs_element;
-    Descent::contract_scaled::<Served, Lhs, Rhs>(this, lhs, rhs, scale, fragments)
+fn carries_stage_block_scales(operand: &Tile) -> comptime_type!(bool) {
+    let packing = operand.packing();
+    let scaled = operand.carried_scales().scaled();
+    comptime!(matches!(packing, Packing::Plain) && scaled)
+}
+
+/// `operand` with its staged block scales stripped when [`carries_stage_block_scales`] holds, so
+/// fragment loads see plain unscaled values.
+#[cube]
+fn unscaled_if_stage_block_scaled(operand: &Tile) -> Tile {
+    let scaled = carries_stage_block_scales(operand);
+    if comptime!(scaled) {
+        operand.unscaled()
+    } else {
+        operand.clone()
+    }
+}
+
+/// Copies `source`'s carried scales onto `tile` when `source` carries staged block scales, so
+/// preloaded fragments keep their block scales for the subsequent `mma` call.
+#[cube]
+fn with_stage_block_scales(tile: Tile, source: &Tile) -> Tile {
+    intrinsic!(|scope| {
+        let plain = matches!(
+            source.clone().__expand_packing_method(scope),
+            Packing::Plain
+        );
+        if plain && source.carried_scales().scaled() {
+            tile.with_factor(source.carried_scales().clone())
+        } else {
+            tile
+        }
+    })
 }
 
 /// The elements this accumulator's contraction reads `lhs` and `rhs` at, `lhs` filling the
