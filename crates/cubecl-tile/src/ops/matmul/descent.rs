@@ -556,13 +556,8 @@ impl Descent {
         ));
         let load = deep_load(lhs, rhs);
         let keys = lhs.rhs_keys();
-        let lhs = Self::maybe_load_operand::<Lhs>(
-            lhs,
-            acc,
-            instruction,
-            load,
-            comptime!(n_tiles > 1),
-        );
+        let lhs =
+            Self::maybe_load_operand::<Lhs>(lhs, acc, instruction, load, comptime!(n_tiles > 1));
         let rhs = Self::maybe_load_operand::<Rhs>(
             rhs,
             acc,
@@ -678,7 +673,11 @@ fn grid_cell_origin(grid: &Tile, cell: &Region) -> comptime_type!((usize, usize)
     let step = cell.step_at(skip);
     match &grid.kind() {
         TileKind::PlanePartition(p) => p.cell_origin(&step, &space),
-        _ => comptime!((0usize, 0usize)),
+        TileKind::Memory(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Procedural(_)
+        | TileKind::Lines(_) => comptime!((0usize, 0usize)),
     }
 }
 

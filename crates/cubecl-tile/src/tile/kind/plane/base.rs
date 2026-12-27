@@ -2367,7 +2367,10 @@ mod tests {
         coords.__expand_push_method(&scope, 1u32.into_expand(&scope));
         coords.__expand_push_method(&scope, 2u32.into_expand(&scope));
         let step = Step::__expand_new(&scope, coords, space.clone(), level, 0);
-        assert_eq!(partition.__expand_cell_origin_method(&scope, step, &space), (4, 8));
+        assert_eq!(
+            partition.__expand_cell_origin_method(&scope, step, &space),
+            (4, 8)
+        );
     }
 
     #[test]

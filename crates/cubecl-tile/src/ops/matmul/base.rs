@@ -460,20 +460,12 @@ fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: 
     let lhs_scaled = comptime!(mma && !stored && lhs_has_scales);
     let rhs_scaled = comptime!(mma && !stored && rhs_has_scales);
     match comptime!((lhs_scaled, rhs_scaled)) {
-        (true, false) => Descent::contract_scaled::<Served, Lhs, Rhs>(
-            this,
-            &lhs.unscaled(),
-            rhs,
-            lhs,
-            fragments,
-        ),
-        (false, true) => Descent::contract_scaled::<Served, Lhs, Rhs>(
-            this,
-            lhs,
-            &rhs.unscaled(),
-            rhs,
-            fragments,
-        ),
+        (true, false) => {
+            Descent::contract_scaled::<Served, Lhs, Rhs>(this, &lhs.unscaled(), rhs, lhs, fragments)
+        }
+        (false, true) => {
+            Descent::contract_scaled::<Served, Lhs, Rhs>(this, lhs, &rhs.unscaled(), rhs, fragments)
+        }
         (false, false) => Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs, fragments),
         (true, true) => {
             panic!("Tile::mma: at most one operand may carry per-step staged block scales")
