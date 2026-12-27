@@ -76,6 +76,49 @@ impl MmaDrainer {
         }
     }
 
+    /// Add `partial` multiplied by `scales` into this accumulator in place, with its first cell
+    /// at `origin` of the sum's window.
+    pub fn add_scaled<T: Numeric>(
+        &mut self,
+        partial: &MmaDrainer,
+        scales: &mut CellScales,
+        #[comptime] origin: (usize, usize),
+    ) {
+        let MmaShape { m, n, k } = comptime!(self.spec.shape);
+        let def = MmaDefinition::<T, T, T>::new(m, n, k);
+        let layout = comptime!(self.spec.layout);
+        let vector_size = def.vector_size(MatrixIdent::Accumulator);
+        let positions = def.element_positions(MatrixIdent::Accumulator);
+        let positions = comptime!(
+            positions.expect("a device with a manual mma should state its lanes' positions")
+        );
+        let acc = self.registers.at_mut::<T>();
+        let partial = partial.registers.at::<T>();
+        #[unroll]
+        for i in 0..acc.len() {
+            let mut cells = Sequence::<HeldCell>::new();
+            #[unroll]
+            for e in 0..vector_size {
+                let nth = comptime!(i * vector_size + e);
+                let (row, col) =
+                    def.position_of_nth(UNIT_POS_PLANE, nth as u32, MatrixIdent::Accumulator);
+                let (row, col) = laid_out(row, col, layout);
+                cells.push(HeldCell {
+                    row: row + comptime!(origin.0 as u32),
+                    col: col + comptime!(origin.1 as u32),
+                    first_unit: comptime!({
+                        let (row, col) = match (positions.of_nth(0, nth), layout) {
+                            ((row, col), MatrixLayout::RowMajor) => (row, col),
+                            ((row, col), _) => (col, row),
+                        };
+                        Some((row + origin.0, col + origin.1))
+                    }),
+                });
+            }
+            acc[i] += scales.applied::<T, NA>(partial[i], &cells);
+        }
+    }
+
     /// Drain this accumulator into `mem`'s window, casting down to `Out`.
     pub fn drain_cast_window<T: Numeric, Out: Numeric>(
         &self,

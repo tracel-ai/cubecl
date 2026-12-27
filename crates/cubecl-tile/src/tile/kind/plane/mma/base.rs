@@ -215,6 +215,18 @@ impl MmaData {
         drainer.scale::<T>(scales, origin)
     }
 
+    /// [`MmaDrainer::add_scaled`] on this accumulator fragment.
+    pub fn add_scaled<T: Numeric>(
+        &mut self,
+        partial: &MmaData,
+        scales: &mut CellScales,
+        #[comptime] origin: (usize, usize),
+    ) {
+        let mut drainer = self.drainer();
+        let partial = partial.drainer();
+        drainer.add_scaled::<T>(&partial, scales, origin)
+    }
+
     /// Fill this fragment from `src`'s window by the role's transport, a fragment deeper than its
     /// instruction as `load` says.
     pub fn load_window<T: Numeric>(&mut self, src: &Tile, #[comptime] load: DeepLoad) {

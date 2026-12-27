@@ -231,6 +231,30 @@ impl Tile {
         matmul::mma(self, lhs, rhs, fragments)
     }
 
+    /// `self += (lhs · rhs) · scale`: contracts each manual-mma fragment into a temporary
+    /// zeroed fragment, scales that partial sum in place by `scale`, and accumulates into `self`.
+    /// `scale` must be constant along the contracted dimensions of this step.
+    ///
+    /// # Panics
+    ///
+    /// - Expansion panics when `self` does not contract through a manual-mma instruction or when
+    ///   `scale` varies along a dimension `self` does not span.
+    pub fn mma_scaled(&mut self, lhs: &Tile, rhs: &Tile, scale: &Tile) {
+        matmul::mma_scaled(self, lhs, rhs, scale, FragmentLoads::Whole)
+    }
+
+    /// [`mma_scaled`](Tile::mma_scaled), its fragments loaded out of shared memory as `fragments`
+    /// says.
+    pub fn mma_loading_scaled(
+        &mut self,
+        lhs: &Tile,
+        rhs: &Tile,
+        scale: &Tile,
+        #[comptime] fragments: FragmentLoads,
+    ) {
+        matmul::mma_scaled(self, lhs, rhs, scale, fragments)
+    }
+
     /// This plane-resident accumulator back at its semiring's identity, as it was opened.
     pub fn reset(&mut self) {
         matmul::reset(self)

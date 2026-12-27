@@ -24,6 +24,7 @@ use crate::space::matrix::{MatrixDimensions, NoMatrix};
 use crate::stage::pipeline::pipelining::FragmentLoads;
 use crate::tile::accumulator::accumulate_view::InitFrom;
 use crate::tile::base::Tile;
+use crate::tile::cell_scales::CellScales;
 use crate::tile::kind::base::TileKind;
 use crate::tile::kind::memory::base::{AddressSpace, Memory, WindowContraction};
 use crate::tile::kind::plane::base::{PlanePartition, PlaneTile};
@@ -191,6 +192,38 @@ pub fn mma(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: Fragm
     intrinsic!(|scope| MmaOp::trace(scope, |scope| {
         contract::expand(scope, this, lhs, rhs, fragments)
     }))
+}
+
+#[cube]
+pub fn mma_scaled(
+    this: &mut Tile,
+    lhs: &Tile,
+    rhs: &Tile,
+    scale: &Tile,
+    #[comptime] fragments: FragmentLoads,
+) {
+    intrinsic!(|scope| MmaOp::trace(scope, |scope| {
+        contract_scaled::expand(scope, this, lhs, rhs, scale, fragments)
+    }))
+}
+
+/// [`mma_scaled`](Tile::mma_scaled)'s contraction, as tracing writes it inside the op.
+#[cube]
+fn contract_scaled(
+    this: &mut Tile,
+    lhs: &Tile,
+    rhs: &Tile,
+    scale: &Tile,
+    #[comptime] fragments: FragmentLoads,
+) {
+    let lhs = this.read_following_sum(lhs);
+    let rhs = this.read_following_sum(rhs);
+    let reversed = factors_reversed(&*this, &lhs, &rhs);
+    if reversed {
+        mma_scaled_in_order(this, &rhs, &lhs, scale, fragments)
+    } else {
+        mma_scaled_in_order(this, &lhs, &rhs, scale, fragments)
+    }
 }
 
 /// [`mma`](Tile::mma)'s contraction, as tracing writes it inside the op.
@@ -448,6 +481,28 @@ fn mma_in_order(this: &mut Tile, lhs: &Tile, rhs: &Tile, #[comptime] fragments: 
     Descent::contract::<Served, Lhs, Rhs>(this, lhs, rhs, fragments)
 }
 
+/// [`mma_scaled`](Tile::mma_scaled) with `lhs` filling the instruction's `A`.
+#[cube]
+fn mma_scaled_in_order(
+    this: &mut Tile,
+    lhs: &Tile,
+    rhs: &Tile,
+    scale: &Tile,
+    #[comptime] fragments: FragmentLoads,
+) {
+    let mma = contracts_through_mma(&*this);
+    comptime!(assert!(
+        mma,
+        "Tile::mma_scaled: only a manual-mma accumulator scales each step's partial sum"
+    ));
+    refuse_misplaced_for_mma(&*this, lhs, rhs, mma);
+    let (lhs_element, rhs_element) = read_elements(&*this, lhs, rhs);
+    let define!(Served) = this.element();
+    let define!(Lhs) = lhs_element;
+    let define!(Rhs) = rhs_element;
+    Descent::contract_scaled::<Served, Lhs, Rhs>(this, lhs, rhs, scale, fragments)
+}
+
 /// The elements this accumulator's contraction reads `lhs` and `rhs` at, `lhs` filling the
 /// instruction's `A`: their codes as stored where the instruction reads them so, else each
 /// factor's read element, a packed one decoded at the other's against a manual-mma instruction.
@@ -623,6 +678,33 @@ pub fn plane_tile_mma<E: Numeric, EL: Numeric, ER: Numeric>(
         PlaneTile::Mma(d) => manual_mma::<E, EL, ER>(d, lhs, rhs, out, fragments, load),
         PlaneTile::Wgmma(d) => wgmma_mma::<E, EL, ER>(d, lhs, rhs, out),
         PlaneTile::Registers(d) => registers_mma::<E, EL, ER>(d, lhs, rhs, out),
+    }
+}
+
+/// Contract `lhs · rhs` into a temporary zeroed manual-mma fragment, scale it by `scales`, and
+/// accumulate into `this` in place.
+#[cube]
+pub fn plane_tile_mma_scaled<E: Numeric, EL: Numeric, ER: Numeric>(
+    this: &mut PlaneTile,
+    lhs: &Tile,
+    rhs: &Tile,
+    #[comptime] out: &Space,
+    #[comptime] fragments: FragmentLoads,
+    #[comptime] load: Option<DeepLoad>,
+    scales: &mut CellScales,
+    #[comptime] origin: (usize, usize),
+) {
+    match this {
+        PlaneTile::Mma(d) => {
+            let spec = d.spec();
+            let mut partial = MmaData::acc::<E>(spec);
+            partial.zero::<E>();
+            manual_mma::<E, EL, ER>(&mut partial, lhs, rhs, out, fragments, load);
+            d.add_scaled::<E>(&partial, scales, origin);
+        }
+        PlaneTile::Cmma(_) | PlaneTile::Wgmma(_) | PlaneTile::Registers(_) => {
+            panic!("Tile::mma_scaled: only a manual-mma accumulator scales each step's partial sum")
+        }
     }
 }
 

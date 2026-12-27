@@ -598,6 +598,26 @@ impl PlanePartition {
         }
     }
 
+    /// The `(row_origin, col_origin)` in `space` of the fragment `step` selects.
+    pub(crate) fn cell_origin(
+        &self,
+        step: &Step,
+        #[comptime] space: &Space,
+    ) -> comptime_type!((usize, usize)) {
+        let edges = self.step_edges(space);
+        let a0 = comptime!(space.dimension_at(edges.row_split));
+        let a1 = comptime!(space.dimension_at(edges.col_split));
+        let mi = constant_coord(step, space, a0);
+        let ni = constant_coord(step, space, a1);
+        comptime!({
+            let mi =
+                mi.expect("a fragment grid cell should have a constant row coordinate") as usize;
+            let ni =
+                ni.expect("a fragment grid cell should have a constant col coordinate") as usize;
+            (mi * self.rows, ni * self.cols)
+        })
+    }
+
     /// This grid with each cell cast to `E`, fragment for fragment ([`MmaData::cast`]).
     pub fn cast<T: Numeric, E: Numeric>(&self) -> PlanePartition {
         match &self.tiles {

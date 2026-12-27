@@ -4,7 +4,7 @@
 use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::*;
 
-use super::base::plane_tile_mma;
+use super::base::{plane_tile_mma, plane_tile_mma_scaled};
 use super::leaf::{Side, deep_load, memory};
 use crate::ops::matmul::instruction::{FragmentSource, Instruction};
 use crate::ops::matmul::mma_io::LoadMethod;
@@ -13,6 +13,8 @@ use crate::space::partition::level::Level;
 use crate::space::region::Region;
 use crate::stage::pipeline::pipelining::{FragmentLoads, PipelineBoundary};
 use crate::tile::base::Tile;
+use crate::tile::cell_scales::CellScales;
+use crate::tile::init::sum_dimensions;
 use crate::tile::kind::base::TileKind;
 use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::plane::base::PlanePartition;
@@ -73,6 +75,54 @@ impl Descent {
         #[comptime] fragments: FragmentLoads,
     ) {
         Self::contract_with_load::<E, Lhs, Rhs>(acc, lhs, rhs, fragments, comptime!(None))
+    }
+
+    /// The leaf contraction `acc += (lhs · rhs) · scale`, each manual-mma cell contracted into a
+    /// temporary zeroed fragment and accumulated under `scale` in place.
+    pub fn contract_scaled<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        acc: &mut Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+        scale: &Tile,
+        #[comptime] fragments: FragmentLoads,
+    ) {
+        let grid = acc.clone();
+        let descent = Self::of_tile(&grid, lhs, rhs);
+        match comptime!((descent, fragments)) {
+            (Descent::Here, _) => {
+                let mut scales = cell_scales_of(&grid, scale);
+                Self::here_scaled::<E, Lhs, Rhs>(
+                    acc,
+                    lhs,
+                    rhs,
+                    fragments,
+                    comptime!(None),
+                    &mut scales,
+                    (0usize, 0usize),
+                );
+            }
+            (Descent::Steps(_), _) => Self::steps_scaled::<E, Lhs, Rhs>(
+                &grid,
+                lhs,
+                rhs,
+                scale,
+                fragments,
+                fragments.boundary(),
+            ),
+            (Descent::Cells(Instruction::Mma { .. }), FragmentLoads::Ahead { .. }) => {
+                Self::cells_scaled_loaded_at_each::<E, Lhs, Rhs>(
+                    &grid,
+                    lhs,
+                    rhs,
+                    scale,
+                    fragments,
+                    fragments.boundary(),
+                );
+            }
+            (Descent::Cells(instruction), _) => {
+                Self::cells_scaled::<E, Lhs, Rhs>(&grid, lhs, rhs, scale, instruction);
+            }
+        }
     }
 
     /// As [`contract`](Self::contract), honoring a `DeepLoad` already chosen before one operand
@@ -445,6 +495,193 @@ impl Descent {
             contraction.matmul,
             contraction.semiring,
         )
+    }
+
+    /// [`Descent::Steps`] for [`contract_scaled`](Self::contract_scaled): each region walked over
+    /// the contraction's box, passing `scale` windowed to each region.
+    fn steps_scaled<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        acc: &Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+        scale: &Tile,
+        #[comptime] fragments: FragmentLoads,
+        boundary: PipelineBoundary,
+    ) {
+        let operands = comptime!(Space::merge(&[
+            &acc.placement().space,
+            &lhs.placement().space,
+            &rhs.placement().space
+        ]));
+        let space = witnessed_space(&operands, acc, lhs, rhs);
+        let walk = Region::rooted(
+            &space,
+            comptime!(acc.placement().levels.clone()),
+            comptime!(acc.placement().depth),
+        )
+        .walk();
+        let contraction_only = comptime!(steps_contraction_only(&acc.placement()));
+        let (lhs_memory, rhs_memory) = (lhs.is_memory(), rhs.is_memory());
+        let walk = if comptime!(contraction_only && lhs_memory && rhs_memory) {
+            walk
+        } else {
+            walk.unrolled()
+        };
+        for region in walk {
+            let mut acc_region = acc.at(&region);
+            Self::contract_scaled::<E, Lhs, Rhs>(
+                &mut acc_region,
+                &lhs.at(&region),
+                &rhs.at(&region),
+                &scale.at(&region),
+                fragments,
+            );
+            boundary.mark();
+        }
+    }
+
+    /// [`Descent::Cells`] for [`contract_scaled`](Self::contract_scaled): each operand's fragments
+    /// loaded once where reused, scales built once for the grid, then each cell contracted through
+    /// a temporary fragment and scaled into `acc`.
+    fn cells_scaled<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        acc: &Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+        scale: &Tile,
+        #[comptime] instruction: Instruction,
+    ) {
+        let (m_tiles, n_tiles) = acc_grid_tiles(acc);
+        let loads_b_pairs = comptime!(matches!(
+            instruction,
+            Instruction::Mma { io, .. } if io.load_method(MatrixIdent::B) == LoadMethod::LoadMatrix
+        ));
+        let load = deep_load(lhs, rhs);
+        let keys = lhs.rhs_keys();
+        let lhs = Self::maybe_load_operand::<Lhs>(
+            lhs,
+            acc,
+            instruction,
+            load,
+            comptime!(n_tiles > 1),
+        );
+        let rhs = Self::maybe_load_operand::<Rhs>(
+            rhs,
+            acc,
+            comptime!(instruction.reading_keys(keys)),
+            load,
+            comptime!(m_tiles > 1 || loads_b_pairs),
+        );
+        let mut scales = cell_scales_of(acc, scale);
+        for cell in acc.walk().unrolled() {
+            let origin = grid_cell_origin(acc, &cell);
+            let mut acc_cell = acc.at(&cell);
+            let lhs_cell = lhs.at(&cell);
+            let rhs_cell = rhs.at(&cell);
+            let cell_descent = Self::of_tile(&acc_cell, &lhs_cell, &rhs_cell);
+            comptime!(assert_eq!(
+                cell_descent,
+                Descent::Here,
+                "Tile::mma_scaled: each cell of a manual-mma grid must contract as one fragment"
+            ));
+            Self::here_scaled::<E, Lhs, Rhs>(
+                &mut acc_cell,
+                &lhs_cell,
+                &rhs_cell,
+                FragmentLoads::Whole,
+                comptime!(Some(load)),
+                &mut scales,
+                origin,
+            );
+        }
+    }
+
+    /// [`Descent::Cells`] for [`contract_scaled`](Self::contract_scaled) with fragments loaded at
+    /// each cell.
+    fn cells_scaled_loaded_at_each<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        acc: &Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+        scale: &Tile,
+        #[comptime] fragments: FragmentLoads,
+        boundary: PipelineBoundary,
+    ) {
+        let mut scales = cell_scales_of(acc, scale);
+        for cell in acc.walk().unrolled() {
+            let origin = grid_cell_origin(acc, &cell);
+            let mut acc_cell = acc.at(&cell);
+            let lhs_cell = lhs.at(&cell);
+            let rhs_cell = rhs.at(&cell);
+            let cell_descent = Self::of_tile(&acc_cell, &lhs_cell, &rhs_cell);
+            comptime!(assert_eq!(
+                cell_descent,
+                Descent::Here,
+                "Tile::mma_scaled: each cell of a manual-mma grid must contract as one fragment"
+            ));
+            Self::here_scaled::<E, Lhs, Rhs>(
+                &mut acc_cell,
+                &lhs_cell,
+                &rhs_cell,
+                fragments,
+                comptime!(None),
+                &mut scales,
+                origin,
+            );
+            boundary.mark();
+        }
+    }
+
+    /// [`Descent::Here`] for [`contract_scaled`](Self::contract_scaled): one manual-mma fragment.
+    fn here_scaled<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        acc: &mut Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] fragments: FragmentLoads,
+        #[comptime] load: Option<DeepLoad>,
+        scales: &mut CellScales,
+        #[comptime] origin: (usize, usize),
+    ) {
+        let space = comptime!(acc.placement().space.clone());
+        match acc.kind_mut() {
+            TileKind::PlaneTile(t) => {
+                plane_tile_mma_scaled::<E, Lhs, Rhs>(
+                    t, lhs, rhs, &space, fragments, load, scales, origin,
+                );
+            }
+            TileKind::PlanePartition(p) => {
+                let mut t = p.at(0usize, 0usize);
+                plane_tile_mma_scaled::<E, Lhs, Rhs>(
+                    &mut t, lhs, rhs, &space, fragments, load, scales, origin,
+                );
+            }
+            TileKind::Memory(_)
+            | TileKind::TmaGmem(_)
+            | TileKind::Procedural(_)
+            | TileKind::Lines(_) => panic!(
+                "Tile::mma_scaled: only a manual-mma accumulator scales each step's partial sum"
+            ),
+        }
+    }
+}
+
+/// [`CellScales`] for `scale` over `acc`'s window, independent of any scales `acc` already carries.
+#[cube]
+fn cell_scales_of(acc: &Tile, scale: &Tile) -> CellScales {
+    let space = comptime!(acc.placement().space.clone());
+    let dimensions = sum_dimensions(acc);
+    acc.unscaled()
+        .mul(scale)
+        .carried_scales()
+        .of_cells(space, dimensions)
+}
+
+/// The `(row_origin, col_origin)` in `grid` of the cell `cell` selects.
+#[cube]
+fn grid_cell_origin(grid: &Tile, cell: &Region) -> comptime_type!((usize, usize)) {
+    let space = comptime!(grid.placement().space.clone());
+    let skip = comptime!(grid.placement().depth - cell.path().base());
+    let step = cell.step_at(skip);
+    match &grid.kind() {
+        TileKind::PlanePartition(p) => p.cell_origin(&step, &space),
+        _ => comptime!((0usize, 0usize)),
     }
 }
 

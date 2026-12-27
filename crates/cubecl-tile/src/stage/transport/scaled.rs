@@ -233,6 +233,28 @@ impl LoadDecode {
             && self.loaded.is_multiple_of(E2M1_CODES_PER_WORD)
             && self.line.is_multiple_of(E2M1_CODES_PER_WORD)
     }
+
+    /// Whether the load's values are packed 8-bit float codes matching `format`, in whole words of
+    /// the load and of its lines.
+    fn holds_fp8_words(self, format: Option<Fp8Format>) -> bool {
+        let Some(format) = format else {
+            return false;
+        };
+        let matching = match (self.stored_as, format) {
+            (Packing::Packed { field }, Fp8Format::E4M3) => {
+                field.code() == Some(cubecl::quant::scheme::QuantValue::E4M3)
+                    || field.fp8() == Some(Fp8Format::E4M3)
+            }
+            (Packing::Packed { field }, Fp8Format::E5M2) => {
+                field.code() == Some(cubecl::quant::scheme::QuantValue::E5M2)
+                    || field.fp8() == Some(Fp8Format::E5M2)
+            }
+            _ => false,
+        };
+        matching
+            && self.loaded.is_multiple_of(FP8_PER_WORD)
+            && self.line.is_multiple_of(FP8_PER_WORD)
+    }
 }
 
 /// Which byte-lookup product table 16-bit float decoding uses on the current device.
@@ -246,22 +268,24 @@ enum ProductTable {
     Bf16Shifted,
 }
 
-/// How [`ScaledDecode`] turns packed `e2m1` words into decoded lines under one scale.
+/// How [`ScaledDecode`] turns packed words into decoded lines under one scale.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ScaledDecodeMode {
     Generic,
+    Fp8Passthrough,
     Fp8Table,
     Float16DirectTable,
     Bf16ShiftedTable,
     Ue8m0Bf16,
 }
 
-/// Which [`ScaledDecodeMode`] a load decoding into `O` uses: `Fp8Table` for 8-bit floats,
-/// `Float16DirectTable` for 16-bit floats (`bf16` or `f16`) when the device converts `O` and
-/// executes `byte_permute` natively, `Bf16ShiftedTable` for `bf16` when the device emulates
-/// `bf16` conversion, executes `byte_permute` natively, and supports plane operations under
-/// non-uniform control flow, `Ue8m0Bf16` for `bf16` under a single `ue8m0` block scale without a
-/// codebook when byte-permute tables are unavailable, and `Generic` otherwise.
+/// Which [`ScaledDecodeMode`] a load decoding into `O` uses: `Fp8Passthrough` for unscaled packed
+/// 8-bit float codes matching `O`, `Fp8Table` for 8-bit floats from `e2m1`, `Float16DirectTable`
+/// for 16-bit floats (`bf16` or `f16`) when the device converts `O` and executes `byte_permute`
+/// natively, `Bf16ShiftedTable` for `bf16` when the device emulates `bf16` conversion, executes
+/// `byte_permute` natively, and supports plane operations under non-uniform control flow,
+/// `Ue8m0Bf16` for `bf16` under a single `ue8m0` block scale without a codebook when byte-permute
+/// tables are unavailable, and `Generic` otherwise.
 #[cube]
 fn scaled_decode_mode<O: Numeric>(
     #[comptime] load: LoadDecode,
@@ -270,6 +294,7 @@ fn scaled_decode_mode<O: Numeric>(
 ) -> comptime_type!(ScaledDecodeMode) {
     let facts = crate::tile::packing::decoder::decode_facts();
     let eligible_words = comptime!(load.holds_e2m1_words(facts) && !mem.codebook().present());
+    let fp8_format = fp8_format_of::<O>();
     let into_fp8 = is_fp8::<O>();
     let float16_table = float16_product_table::<O>();
     let into_bf16 = is_bf16::<O>();
@@ -277,14 +302,20 @@ fn scaled_decode_mode<O: Numeric>(
     let inner_fp8 = scales.inner_fp8();
     let fetchable = scales.fetches_as_stored();
     let single_ue8m0 = comptime!(depth == 1 && inner_fp8 == Some(Fp8Format::UE8M0) && fetchable);
-    comptime!(match (eligible_words, into_fp8, float16_table) {
-        (true, true, _) => ScaledDecodeMode::Fp8Table,
-        (true, false, ProductTable::Float16Direct) => ScaledDecodeMode::Float16DirectTable,
-        (true, false, ProductTable::Bf16Shifted) => ScaledDecodeMode::Bf16ShiftedTable,
-        (true, false, ProductTable::None) if into_bf16 && single_ue8m0 => {
-            ScaledDecodeMode::Ue8m0Bf16
+    let passthrough_fp8 =
+        comptime!(depth == 0 && !mem.codebook().present() && load.holds_fp8_words(fp8_format));
+    comptime!(if passthrough_fp8 {
+        ScaledDecodeMode::Fp8Passthrough
+    } else {
+        match (eligible_words, into_fp8, float16_table) {
+            (true, true, _) => ScaledDecodeMode::Fp8Table,
+            (true, false, ProductTable::Float16Direct) => ScaledDecodeMode::Float16DirectTable,
+            (true, false, ProductTable::Bf16Shifted) => ScaledDecodeMode::Bf16ShiftedTable,
+            (true, false, ProductTable::None) if into_bf16 && single_ue8m0 => {
+                ScaledDecodeMode::Ue8m0Bf16
+            }
+            _ => ScaledDecodeMode::Generic,
         }
-        _ => ScaledDecodeMode::Generic,
     })
 }
 
@@ -319,7 +350,9 @@ impl ScaledDecode {
                 e2m1_direct_16bit_products_scaled_by::<O>(scale)
             }
             ScaledDecodeMode::Bf16ShiftedTable => e2m1_bf16_products_scaled_by(scale),
-            ScaledDecodeMode::Generic | ScaledDecodeMode::Ue8m0Bf16 => (
+            ScaledDecodeMode::Generic
+            | ScaledDecodeMode::Fp8Passthrough
+            | ScaledDecodeMode::Ue8m0Bf16 => (
                 0u32.runtime(),
                 0u32.runtime(),
                 0u32.runtime(),
@@ -358,6 +391,7 @@ impl ScaledDecode {
         #[comptime] stored_as: Packing,
     ) -> Vector<O, VW> {
         match comptime!(self.mode) {
+            ScaledDecodeMode::Fp8Passthrough => self.passthrough_fp8::<O, I, WP, VW>(held, offset),
             ScaledDecodeMode::Fp8Table => self.looked_up_fp8::<O, I, WP, VW>(held, offset),
             ScaledDecodeMode::Float16DirectTable | ScaledDecodeMode::Bf16ShiftedTable => {
                 self.looked_up_float16::<O, I, WP, VW>(held, offset)
@@ -366,6 +400,25 @@ impl ScaledDecode {
                 decode_line::<S, O, I, WP, VW>(held, offset, mem, stored_as, self.scale)
             }
         }
+    }
+
+    /// The `VW` 8-bit float codes of `held` from `offset` on, four a word, reinterpreted verbatim.
+    fn passthrough_fp8<O: Numeric, I: Numeric, WP: Size, VW: Size>(
+        &self,
+        held: Vector<I, WP>,
+        #[comptime] offset: usize,
+    ) -> Vector<O, VW> {
+        let width = VW::value();
+        let size!(VB) = comptime!(width / FP8_PER_WORD);
+        let mut bytes = Vector::<u32, VB>::empty();
+        #[unroll]
+        for w in 0..comptime!(width / FP8_PER_WORD) {
+            bytes.insert(
+                w,
+                u32::cast_from(held.extract(comptime!(offset / FP8_PER_WORD + w))),
+            );
+        }
+        Vector::<O, VW>::reinterpret(bytes)
     }
 
     /// The `VW` values of `e2m1` codes of `held` from `offset` on, eight a word, as 8-bit floats.
@@ -637,8 +690,11 @@ pub fn decoded_fetch_turns(this: &Tile, src: &Tile) -> comptime_type!(Option<usi
     let fill = this.copy_level();
     let stage = comptime!(this.placement().space.clone());
     // The fetch holds each block scale as stored, so the block scales are held a word each or
-    // packed in words, and are the only level of scales that varies within a region.
-    let as_stored = src.carried_scales().fetches_as_stored();
+    // packed in words, and are the only level of scales that varies within a region. An unscaled
+    // packed tile carries no scales to fetch.
+    let unscaled = src.carried_scales().depth() == 0;
+    let fetches = src.carried_scales().fetches_as_stored();
+    let as_stored = comptime!(unscaled || fetches);
     comptime!({
         // Counted off the stage: the walk asks before it windows the source to a region.
         let cells = stage.cells();
@@ -713,7 +769,7 @@ pub fn fetch_decoded_from<I: Numeric, WP: Size>(
         vw,
         varies
     ));
-    let inner = src.carried_scales().innermost_scale();
+    let unscaled = src.carried_scales().depth() == 0;
     let turns = this.decoded_fetch_turns(src);
     let turns = comptime!(turns.expect(
         "Tile::fetch_decoded_from: a decoding fill fetched into registers should have a known \
@@ -730,12 +786,56 @@ pub fn fetch_decoded_from<I: Numeric, WP: Size>(
     ));
     let lines = Walk::copy(&fill, comptime!(loads).runtime());
     let stored = src.nd_words_as::<I, WP>(comptime!(Guard::Checked));
+    if comptime!(unscaled) {
+        fetch_unscaled_decoded::<I, WP>(&stored, &lines, raw, turns, &load, &space);
+    } else {
+        fetch_scaled_decoded::<I, WP>(
+            src, &stored, &lines, raw, scales, turns, &load, &space, per_load,
+        );
+    }
+}
+
+/// [`fetch_decoded_from`] for an unscaled packed tile: reads its words alone.
+#[cube]
+fn fetch_unscaled_decoded<I: Numeric, WP: Size>(
+    stored: &Masked<'_, Vector<I, WP>, CoordsDyn>,
+    lines: &Walk,
+    raw: &mut Array<Vector<I, WP>>,
+    #[comptime] turns: usize,
+    #[comptime] load: &VectorTile,
+    #[comptime] space: &Space,
+) {
+    #[unroll]
+    for t in 0..turns {
+        if lines.takes_turn(t) {
+            let line = lines.region(t).coord(COPIED_LINE_DIMENSION) as u32;
+            let start = load.start(line, space);
+            raw[t] = stored.read(load.index(&start, space));
+        }
+    }
+}
+
+/// [`fetch_decoded_from`] for a scaled packed tile: reads its words and innermost scale words.
+#[allow(clippy::too_many_arguments)]
+#[cube]
+fn fetch_scaled_decoded<I: Numeric, WP: Size>(
+    src: &Tile,
+    stored: &Masked<'_, Vector<I, WP>, CoordsDyn>,
+    lines: &Walk,
+    raw: &mut Array<Vector<I, WP>>,
+    scales: &mut Array<u32>,
+    #[comptime] turns: usize,
+    #[comptime] load: &VectorTile,
+    #[comptime] space: &Space,
+    #[comptime] per_load: usize,
+) {
+    let inner = src.carried_scales().innermost_scale();
     // Each turn's load is held in a register of its own, so every turn is written out.
     #[unroll]
     for t in 0..turns {
         if lines.takes_turn(t) {
             fetch_decoded_turn::<I, WP>(
-                &stored, &inner, &lines, raw, scales, t, &load, &space, per_load,
+                stored, &inner, lines, raw, scales, t, load, space, per_load,
             );
         }
     }
@@ -799,10 +899,7 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     let space = comptime!(src.placement().space.clone());
     let dst = comptime!(this.placement().space.clone());
     let stored_as = src.packing();
-    // Every scale outside the block scales, one value a region, as `Factor::at_coords`
-    // multiplies them in after the innermost.
-    let inner = src.carried_scales().innermost_scale();
-    let coarse = src.carried_scales().coarse();
+    let unscaled = src.carried_scales().depth() == 0;
     let turns = this.decoded_fetch_turns(src);
     let turns = comptime!(turns.expect(
         "Tile::store_decoded: a decoding fill fetched into registers should have a known share"
@@ -830,11 +927,71 @@ fn store_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         lands: lands.clone(),
         stored_as,
     });
+    if comptime!(unscaled) {
+        store_unscaled_decoded::<S, O, I, WP, VW>(raw, &mut out, &lines, mode, mem, turns, &landed);
+    } else {
+        store_scaled_decoded::<S, O, I, WP, VW>(
+            src, raw, scales, &mut out, &lines, mode, mem, turns, &landed, per_load,
+        );
+    }
+}
+
+/// [`store_decoded_lines`] for an unscaled packed tile: unpacks its codes under unit scale.
+#[cube]
+fn store_unscaled_decoded<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    raw: &Array<Vector<I, WP>>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    lines: &Walk,
+    #[comptime] mode: ScaledDecodeMode,
+    mem: &Memory,
+    #[comptime] turns: usize,
+    #[comptime] landed: &DecodedLanding,
+) {
+    let (sw, vw) = comptime!((landed.load.values(), landed.lands.values()));
+    let decode = ScaledDecode::under::<O>(1.0f32.runtime(), mode);
+    #[unroll]
+    for t in 0..turns {
+        if lines.takes_turn(t) {
+            let line = lines.region(t).coord(COPIED_LINE_DIMENSION) as u32;
+            let start = landed.load.start(line, &landed.space);
+            write_decoded_lines::<S, O, I, WP, VW>(
+                &decode,
+                raw[t],
+                out,
+                &start,
+                0usize,
+                comptime!(sw / vw),
+                landed,
+                mem,
+            );
+        }
+    }
+}
+
+/// [`store_decoded_lines`] for a scaled packed tile: unpacks under its fetched block scales.
+#[allow(clippy::too_many_arguments)]
+#[cube]
+fn store_scaled_decoded<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    src: &Tile,
+    raw: &Array<Vector<I, WP>>,
+    scales: &Array<u32>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    lines: &Walk,
+    #[comptime] mode: ScaledDecodeMode,
+    mem: &Memory,
+    #[comptime] turns: usize,
+    #[comptime] landed: &DecodedLanding,
+    #[comptime] per_load: usize,
+) {
+    // Every scale outside the block scales, one value a region, as `Factor::at_coords`
+    // multiplies them in after the innermost.
+    let inner = src.carried_scales().innermost_scale();
+    let coarse = src.carried_scales().coarse();
     #[unroll]
     for t in 0..turns {
         if lines.takes_turn(t) {
             store_decoded_turn::<S, O, I, WP, VW>(
-                raw, scales, &mut out, &inner, &lines, coarse, mode, mem, t, &landed, per_load,
+                raw, scales, out, &inner, lines, coarse, mode, mem, t, landed, per_load,
             );
         }
     }
@@ -1344,6 +1501,17 @@ fn e2m1_word_looked_up_float16(
     let (w0, w1) = lookup_four_16bit_codes(low_codes, lo_03, lo_47, hi_03, hi_47);
     let (w2, w3) = lookup_four_16bit_codes(high_codes, lo_03, lo_47, hi_03, hi_47);
     (w0, w1, w2, w3)
+}
+
+/// The 8-bit float format `O` is, or `None` for any other element.
+#[allow(clippy::extra_unused_type_parameters)] // Read by the expansion.
+#[cube]
+fn fp8_format_of<O: Numeric>() -> comptime_type!(Option<Fp8Format>) {
+    intrinsic!(|scope| match O::elem_type(scope) {
+        ElemType::Float(FloatKind::E4M3) => Some(Fp8Format::E4M3),
+        ElemType::Float(FloatKind::E5M2) => Some(Fp8Format::E5M2),
+        _ => None,
+    })
 }
 
 /// Whether `O` is an 8-bit float.
