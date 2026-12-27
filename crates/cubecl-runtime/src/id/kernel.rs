@@ -149,8 +149,8 @@ impl KernelId {
         module_path: &str,
     ) -> KernelSettings {
         let typed = match module_path.rsplit_once("::") {
-            Some((parent, _)) => format!("{}_{}", entrypoint_base(parent), settings.kernel_name),
-            None => settings.kernel_name.clone(),
+            Some((parent, _)) => entrypoint_base(&format!("{parent}::{}", settings.kernel_name)),
+            None => entrypoint_base(&settings.kernel_name),
         };
         let full = self.entrypoint_name(&typed);
         (settings.kernel_name, settings.full_name) = match names {
@@ -301,9 +301,18 @@ fn entrypoint_name(id: &KernelId, base: &str) -> String {
     format!("{base}_{:08x}", stable_hash(id) as u32)
 }
 
-/// `module_path` as part of an entry point name: `_` for `::`, without `r#`.
-pub fn entrypoint_base(module_path: &str) -> String {
-    module_path.replace("::", "_").replace("r#", "")
+/// `path`, such as a `module_path!()`, as part of an entry point name: ASCII letters, digits and
+/// `_` alone, an identifier every backend accepts. `::` becomes `_`, `r#` goes, and any other
+/// character becomes `_u`, its code point in hex and `_`, so `café` gives `caf_ue9_`.
+pub fn entrypoint_base(path: &str) -> String {
+    let mut base = String::with_capacity(path.len());
+    for c in path.replace("::", "_").replace("r#", "").chars() {
+        match c.is_ascii_alphanumeric() || c == '_' {
+            true => base.push(c),
+            false => base.push_str(&format!("_u{:x}_", c as u32)),
+        }
+    }
+    base
 }
 
 fn debug_kernel_id(id: &KernelId, f: &mut Formatter<'_>) -> core::fmt::Result {
@@ -480,6 +489,24 @@ mod tests {
             assert_eq!(named(names).kernel_name, entry);
             assert_eq!(named(names).dump_name(), full);
         }
+    }
+
+    /// Rust identifiers may hold characters no backend takes in a symbol.
+    #[test]
+    fn entry_points_are_ascii_identifiers() {
+        let id = KernelId::new::<()>();
+        let settings =
+            KernelSettings::new(Dim3::new_single(), ExecutionMode::Checked, AddressType::U32)
+                .kernel_name("r#größe_f_f32");
+        let named = |names| {
+            id.name_entry_point_in(names, settings.clone(), "my_crate::café::r#größe")
+                .kernel_name
+        };
+
+        let typed = "my_crate_caf_ue9__gr_uf6__udf_e_f_f32";
+        assert_eq!(named(KernelNames::Full), id.entrypoint_name(typed));
+        assert_eq!(named(KernelNames::Typed), typed);
+        assert_eq!(named(KernelNames::Plain), "my_crate_caf_ue9__gr_uf6__udf_e");
     }
 
     #[test]

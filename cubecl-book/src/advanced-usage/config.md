@@ -96,8 +96,9 @@ Use it to see what the compiler did to a kernel. Unset, nothing is written.
 symbol a profiler shows. Each name starts with the kernel's module path. For `fn my_kernel<F:
 Float>` in module `my_crate::ops`, launched with `f32`: `full` (default) gives
 `my_crate_ops_my_kernel_f_f32_1a2b3c4d`, `typed` gives `my_crate_ops_my_kernel_f_f32` and `plain`
-gives `my_crate_ops_my_kernel`. Dumps keep the `full` name, and each mode caches compiled kernels
-apart.
+gives `my_crate_ops_my_kernel`. A character beyond ASCII becomes `_u`, its code point in hex and
+`_`, so module `café` gives `caf_ue9_`. Dumps keep the `full` name, and each mode caches compiled
+kernels apart.
 
 **Debug info** (`debug_info`): the most source-level debug data a kernel may carry. Kernels carry
 line tables when the cargo profile sets `debug` (`dev` does by default), and full debug data when

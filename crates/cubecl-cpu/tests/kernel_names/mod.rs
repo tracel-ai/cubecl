@@ -18,6 +18,18 @@ pub fn my_kernel<F: Float>(output: &mut [F], #[comptime] value: u32) {
     }
 }
 
+/// Rust identifiers may hold characters no backend takes in a symbol.
+mod café {
+    use super::*;
+
+    #[cube(launch)]
+    pub fn my_kernel<F: Float>(output: &mut [F]) {
+        if UNIT_POS == 0 {
+            output[0] = F::new(1.0);
+        }
+    }
+}
+
 /// Launched by the cache test alone, so its dumps don't add to the ones the variants test counts.
 #[cfg(compilation_cache)]
 #[cube(launch)]
@@ -111,6 +123,20 @@ pub fn variants_run_and_are_dumped_apart(names: KernelNames) {
             "{dir} defines no `{entry}`"
         );
     }
+}
+
+/// A kernel in a module named with characters beyond ASCII runs.
+pub fn a_kernel_in_a_non_ascii_module_runs(names: KernelNames) {
+    configure(names);
+    let client = CpuRuntime::client(&Default::default());
+    let handle = client.create_from_slice(f32::as_bytes(&[0.0]));
+    café::my_kernel::launch::<f32>(
+        &client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_1d(1),
+        unsafe { BufferArg::from_raw_parts(handle.clone(), 1) },
+    );
+    assert_eq!(f32::from_bytes(&client.read_one_unchecked(handle))[0], 1.0);
 }
 
 /// A compiled kernel is stored, with the entry point name the mode gives it, in the namespace of
