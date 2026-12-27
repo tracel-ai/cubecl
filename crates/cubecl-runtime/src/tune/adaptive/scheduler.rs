@@ -97,11 +97,11 @@ pub struct ScheduleOptions {
 
 /// Schedules a tune's candidates: round robin benchmarking with early elimination.
 ///
-/// A [first pass](FirstPassPlanner) measures each candidate once, each with one warmup. After
-/// that, every live candidate gets one sample per round and the whole round is resolved
-/// at once: a profile only submits its readback when first polled, so resolving per sample would
-/// serialize a device round trip per measurement, which for short kernels costs more than the
-/// samples it saves.
+/// A [first pass](FirstPassPlanner) measures each candidate once, each with one warmup, and that
+/// sample alone rules out the hopelessly slow. After that, every live candidate gets one sample per
+/// round and the whole round is resolved at once: a profile only submits its readback when first
+/// polled, so resolving per sample would serialize a device round trip per measurement, which for
+/// short kernels costs more than the samples it saves.
 ///
 /// The sample cap bounds the work at `max_sample_count` per candidate, so the sampling itself can
 /// never cost more than a fixed-count pass. The batch still can: the short circuit exits on the
@@ -606,6 +606,7 @@ impl<'i> Scheduler<'i> {
         <F as TuneInputs>::At<'a>: Clone,
     {
         let (min_sample_count, max_sample_count) = self.options.config.sample_count_range();
+        self.eliminate_hopeless(candidates);
 
         for round in 1..max_sample_count {
             let live = live_count(candidates);
@@ -724,15 +725,30 @@ impl<'i> Scheduler<'i> {
     /// Comparing minima is already outlier resistant: a slow sample cannot lower a candidate's
     /// best, so nothing is eliminated on the strength of one bad measurement.
     fn eliminate(&mut self, candidates: &mut [CandidateTracker], min_sample_count: usize) {
-        let Some(best) = candidates
-            .iter()
-            .filter_map(|candidate| candidate.state().live_best())
-            .min()
-        else {
-            return;
-        };
+        if let Some(best) = fastest(candidates) {
+            let threshold = best.mul_f64(self.options.config.clamped_speed_factor());
+            self.eliminate_past(threshold, candidates, min_sample_count);
+        }
+    }
 
-        let threshold = best.mul_f64(self.options.config.clamped_speed_factor());
+    /// Drop the candidates one sample is enough to rule out, keeping [`MIN_SURVIVOR_COUNT`]: the
+    /// ones past [`HOPELESS_FACTOR`] times the fastest whose every other sample would cost
+    /// [`COSTLY_SAMPLE`] or more.
+    fn eliminate_hopeless(&mut self, candidates: &mut [CandidateTracker]) {
+        if let Some(best) = fastest(candidates) {
+            let threshold = best.mul_f64(HOPELESS_FACTOR).max(COSTLY_SAMPLE);
+            self.eliminate_past(threshold, candidates, 1);
+        }
+    }
+
+    /// Drop candidates of `min_sample_count` samples or more whose best time is past `threshold`,
+    /// the slowest first, keeping [`MIN_SURVIVOR_COUNT`].
+    fn eliminate_past(
+        &mut self,
+        threshold: Duration,
+        candidates: &mut [CandidateTracker],
+        min_sample_count: usize,
+    ) {
         let budget = live_count(candidates).saturating_sub(MIN_SURVIVOR_COUNT);
         if budget == 0 {
             return;
@@ -763,6 +779,14 @@ impl<'i> Scheduler<'i> {
                 .eliminate();
         }
     }
+}
+
+/// The best time among the candidates still in the round.
+fn fastest(candidates: &[CandidateTracker]) -> Option<Duration> {
+    candidates
+        .iter()
+        .filter_map(|candidate| candidate.state().live_best())
+        .min()
 }
 
 /// How a later round ends.
@@ -834,6 +858,16 @@ fn live_count(candidates: &[CandidateTracker]) -> usize {
 /// Candidates kept alive no matter how far behind they are, so a batch never narrows to a
 /// single kernel that was never compared against anything.
 const MIN_SURVIVOR_COUNT: usize = 2;
+
+/// How many times slower than the fastest a single sample rules a candidate out at.
+///
+/// Measured on an M2 Pro over 587 candidates: a first sample, whose clock may still climb back from
+/// idling, took at most 3 times the best of the ones after it.
+const HOPELESS_FACTOR: f64 = 10.0;
+
+/// The shortest sample worth sparing: under it a candidate's other samples cost less than what a
+/// moment of other work on the device can add to one.
+const COSTLY_SAMPLE: Duration = Duration::from_millis(10);
 
 /// Compile the kernels of `candidates` in one batch, on as many threads as compile at once,
 /// rather than each inside its own warmup, one after another.
@@ -1044,6 +1078,46 @@ mod tests {
         schedule(1.5).eliminate(&mut candidates, 3);
 
         assert_eq!(live(&candidates), vec![0, 1]);
+    }
+
+    #[test]
+    fn one_costly_sample_far_behind_rules_a_candidate_out() {
+        let mut candidates = vec![
+            candidate(0, [2_000]),
+            candidate(1, [2_100]),
+            candidate(2, [21_000]),
+            candidate(3, [19_000]),
+        ];
+
+        schedule(1.5).eliminate_hopeless(&mut candidates);
+
+        assert_eq!(live(&candidates), vec![0, 1, 3]);
+    }
+
+    #[test]
+    fn one_short_sample_far_behind_rules_nothing_out() {
+        let mut candidates = vec![
+            candidate(0, [10]),
+            candidate(1, [11]),
+            candidate(2, [9_000]),
+        ];
+
+        schedule(1.5).eliminate_hopeless(&mut candidates);
+
+        assert_eq!(live(&candidates), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn the_fastest_two_survive_however_far_apart() {
+        let mut candidates = vec![
+            candidate(0, [1_000]),
+            candidate(1, [90_000]),
+            candidate(2, [80_000]),
+        ];
+
+        schedule(1.5).eliminate_hopeless(&mut candidates);
+
+        assert_eq!(live(&candidates), vec![0, 2]);
     }
 
     #[test]

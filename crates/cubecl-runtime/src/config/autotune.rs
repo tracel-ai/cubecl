@@ -67,7 +67,9 @@ pub struct AutotuneConfig {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct BenchConfig {
-    /// Samples every surviving candidate gets before any elimination happens.
+    /// Samples every surviving candidate gets before any is eliminated by
+    /// [`speed_factor`](Self::speed_factor). One is enough to rule out a candidate many times
+    /// slower than the best whose samples are long.
     ///
     /// Adaptive only: the fixed-count pass eliminates nothing, so every candidate gets
     /// [`max_sample_count`](Self::max_sample_count) regardless.
