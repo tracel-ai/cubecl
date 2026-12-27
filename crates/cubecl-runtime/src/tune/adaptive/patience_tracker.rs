@@ -14,7 +14,7 @@ use group_tracker::GroupTracker;
 /// through the groups that brought each slot of the batch in, and which groups whose bound ends
 /// them alone ([`BoundReach::Group`](crate::tune::BoundReach::Group)) a member under the time limit
 /// ended.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PatienceTracker {
     /// The groups that brought in each slot, by slot (Position Usage).
     groups: Vec<Vec<GroupId>>,
@@ -70,6 +70,20 @@ impl PatienceTracker {
         {
             if let Some(tracker) = self.trackers.get_mut(group) {
                 tracker.track(time, priority);
+            }
+        }
+    }
+
+    /// Count the candidate at `slot`, at `priority`, as one that does not improve on the leader of
+    /// any of the groups that brought it in.
+    pub fn track_miss(&mut self, slot: usize, priority: Option<i32>) {
+        for group in self
+            .groups
+            .get(slot)
+            .expect("a slot should be one of the batch's candidates")
+        {
+            if let Some(tracker) = self.trackers.get_mut(group) {
+                tracker.track_miss(priority);
             }
         }
     }

@@ -6,7 +6,7 @@ use crate::tune::adaptive::sample_keeper::TimeChange;
 /// Tracks how one group fares against its [`Patience`]: how many of its members were measured,
 /// how many in a row failed to improve on its leader, and the priority of the last measured
 /// member.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct GroupTracker {
     patience: Patience,
     measured_count: usize,
@@ -37,6 +37,12 @@ impl GroupTracker {
             None | Some(TimeChange::Improvement) => self.lead(time),
             Some(TimeChange::Neutral | TimeChange::Regression) => self.miss_count += 1,
         }
+    }
+
+    /// Count one measured member as slow as the leader. The first member of a group leads it
+    /// whatever its time.
+    pub fn track_miss(&mut self, priority: Option<i32>) {
+        self.track(self.leader.unwrap_or_default(), priority);
     }
 
     /// Whether the group stops before a candidate at `priority`, as its [`Patience`] says.
@@ -126,6 +132,17 @@ mod tests {
     fn an_improvement_counts_the_misses_afresh() {
         // 97 improves on 100 and resets the miss 99 counted.
         assert_eq!(stops_after(patience(1, 2), &[100, 99, 97, 96]), None);
+    }
+
+    #[test]
+    fn the_first_member_leads_and_the_next_misses_count() {
+        let mut tracker = GroupTracker::new(patience(1, 2));
+        let mut counted = 0;
+        while !tracker.skips(Some(0)) {
+            tracker.track_miss(Some(0));
+            counted += 1;
+        }
+        assert_eq!(counted, 3);
     }
 
     #[test]

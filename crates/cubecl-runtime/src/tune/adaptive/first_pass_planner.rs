@@ -33,8 +33,9 @@ pub struct CompileWindows {
 /// placed again by its priority lowered for the spill, among the slots not planned yet.
 ///
 /// Which candidates are measured, and so which can win, depends only on their order and their
-/// measurements: the windows decide how many compile together, never what is measured. A pass
-/// that stops compiles at most one window it never measures.
+/// measurements: the windows decide how many compile together, never what is measured. A window
+/// holds no candidate that the groups' patience skips unless one before it improves, so a pass
+/// their patience ends measured every candidate it compiled.
 #[derive(Debug)]
 pub struct FirstPassPlanner {
     patience: PatienceTracker,
@@ -81,8 +82,9 @@ impl FirstPassPlanner {
     }
 
     /// The next slot to measure, with the window to compile first when that slot is not compiled
-    /// yet: the next slots in order from it that are neither compiled nor skipped, as many as the
-    /// window holds. `None` once every remaining slot is skipped.
+    /// yet: the next slots in order from it that are neither compiled nor
+    /// [skipped](Self::claim_window_from), as many as the window holds. `None` once every remaining
+    /// slot is skipped.
     pub fn plan_next(&mut self) -> Option<FirstPassStep> {
         let position = (self.next..self.order.len()).find(|position| {
             let slot = self.order[*position];
@@ -175,24 +177,29 @@ impl FirstPassPlanner {
 
 impl FirstPassPlanner {
     /// Mark the window starting at `position` in the order compiled, and return its slots,
-    /// ascending.
+    /// ascending: the ones not compiled yet that the pass would measure from there if none
+    /// improved on its groups' leaders.
     fn claim_window_from(&mut self, position: usize) -> Vec<usize> {
-        let patience = &self.patience;
-        let compiled = &self.compiled;
-        let priorities = &self.priorities;
-        let mut window: Vec<usize> = self.order[position..]
-            .iter()
-            .copied()
-            .filter(|slot| !compiled[*slot] && !patience.skips_slot(*slot, priorities[*slot]))
-            .take(self.window)
-            .collect();
-        window.sort_unstable();
-        for slot in &window {
-            *self
+        let mut forecast = self.patience.clone();
+        let mut window = Vec::new();
+        for &slot in &self.order[position..] {
+            if window.len() == self.window {
+                break;
+            }
+            let priority = self.priorities[slot];
+            if forecast.skips_slot(slot, priority) {
+                continue;
+            }
+            forecast.track_miss(slot, priority);
+            let compiled = self
                 .compiled
-                .get_mut(*slot)
-                .expect("a window slot should be one of the batch's candidates") = true;
+                .get_mut(slot)
+                .expect("a window slot should be one of the batch's candidates");
+            if !core::mem::replace(compiled, true) {
+                window.push(slot);
+            }
         }
+        window.sort_unstable();
         self.window = self.later_window;
         window
     }
@@ -298,12 +305,34 @@ mod tests {
         assert_eq!(wide, one);
     }
 
+    /// 100 leads and three misses would end the group, so the first window holds four candidates.
+    /// 90 leads after it, then 95 and 92 miss: one miss is left, and so is one candidate.
     #[test]
-    fn a_pass_that_stops_mid_window_leaves_the_rest_compiled_unmeasured() {
+    fn a_window_stops_where_patience_would() {
         let (measured, windows) = walk(&batch(10, Some(patience(2, 3))), 8, &TIMES);
 
         assert_eq!(measured, vec![0, 1, 2, 3, 4]);
-        assert_eq!(windows, vec![(0..8).collect::<Vec<_>>()]);
+        assert_eq!(windows, vec![vec![0, 1, 2, 3], vec![4]]);
+    }
+
+    /// A group that finishes a level of priority before it stops compiles that whole level.
+    #[test]
+    fn a_window_holds_the_level_that_patience_finishes() {
+        let mut batch = batch(
+            6,
+            Some(Patience {
+                wait_for_priority_drop: true,
+                ..patience(1, 1)
+            }),
+        );
+        for (entry, priority) in batch.entries.iter_mut().zip([9, 8, 8, 8, 7, 7]) {
+            entry.priority = Some(priority);
+        }
+
+        let (measured, windows) = walk(&batch, 6, &TIMES[2..8]);
+
+        assert_eq!(measured, vec![0, 1, 2, 3]);
+        assert_eq!(windows, vec![vec![0, 1, 2, 3]]);
     }
 
     /// A candidate that fails, a kernel refused for spilling its registers say, is never
