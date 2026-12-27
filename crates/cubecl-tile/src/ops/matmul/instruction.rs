@@ -3,7 +3,7 @@
 use cubecl::cmma::{MatrixIdent, MatrixLayout, MatrixShape};
 use cubecl::ir::features::{MmaConfig, Plane};
 use cubecl::ir::{
-    DeviceProperties, ElemType, FloatKind, FragmentPositions, TargetProperties,
+    DeviceProperties, ElemType, FloatKind, FragmentLoadOrder, FragmentPositions, TargetProperties,
     features::ScaledMmaConfig,
 };
 
@@ -55,6 +55,20 @@ impl Instruction {
     pub fn hides_cell_positions(self, target: &TargetProperties) -> bool {
         match self {
             Self::Cmma => target.mma.fragment_positions == FragmentPositions::Hidden,
+            Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => false,
+        }
+    }
+
+    /// Whether `target`'s compiler runs this instruction's fragment loads where the kernel states
+    /// them, rather than where its own scheduler finds best.
+    ///
+    /// # Guarantees
+    ///
+    /// - `true` exactly for [`Instruction::Cmma`] on a target whose fragment load order is
+    ///   [`FragmentLoadOrder::AsStated`].
+    pub fn loads_fragments_as_stated(self, target: &TargetProperties) -> bool {
+        match self {
+            Self::Cmma => target.mma.fragment_load_order == FragmentLoadOrder::AsStated,
             Self::Registers { .. } | Self::Mma { .. } | Self::Wgmma => false,
         }
     }
@@ -1120,6 +1134,18 @@ pub(crate) mod tests {
         assert!(!Instruction::Cmma.hides_cell_positions(&stated));
         assert!(!mma().hides_cell_positions(&hidden));
         assert!(!Instruction::Wgmma.hides_cell_positions(&hidden));
+    }
+
+    /// Only a cmma fragment's load is the compiler's to place, so only its order can be the
+    /// kernel's.
+    #[test]
+    fn a_cmma_fragment_alone_loads_as_its_kernel_states() {
+        let scheduled = TargetProperties::default();
+        let mut stated = TargetProperties::default();
+        stated.mma.fragment_load_order = FragmentLoadOrder::AsStated;
+        assert!(Instruction::Cmma.loads_fragments_as_stated(&stated));
+        assert!(!Instruction::Cmma.loads_fragments_as_stated(&scheduled));
+        assert!(!mma().loads_fragments_as_stated(&stated));
     }
 
     /// A cmma sum is backed by a scratch even where its target states its cells' positions, so a

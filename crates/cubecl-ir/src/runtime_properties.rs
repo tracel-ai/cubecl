@@ -45,6 +45,21 @@ pub struct MmaProperties {
     /// the rows of its memory more slowly than one laid along them.
     #[cfg_attr(feature = "serde", serde(default))]
     pub strided_run_read: StridedRunRead,
+    /// Where the compiler puts a fragment load among the instructions around it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fragment_load_order: FragmentLoadOrder,
+}
+
+/// Where a compiler puts a fragment load (`cmma::load`) among the instructions around it.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TypeHash, Default)]
+pub enum FragmentLoadOrder {
+    /// Where its own scheduler finds best, whatever order the kernel states.
+    #[default]
+    Scheduled,
+    /// Where the kernel states it, so a kernel that states every load of a grid ahead of its
+    /// products holds the whole grid in registers.
+    AsStated,
 }
 
 /// Whether a compiler's fragment load (`cmma::load`) reads a lane's run of an A or B operand more
@@ -224,6 +239,7 @@ impl Default for MmaProperties {
             lanes: MmaLanes::default(),
             fragment_positions: FragmentPositions::default(),
             strided_run_read: StridedRunRead::default(),
+            fragment_load_order: FragmentLoadOrder::default(),
         }
     }
 }
