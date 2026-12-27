@@ -1770,14 +1770,12 @@ mod tests {
         let u32_ty = u32::elem_type_native();
         let mut launcher = KernelLauncher::new(builder_settings());
         let scalar = TileTensor::register(TileTensorLaunch::scalar(2048.0), &mut launcher);
-        let mut block_scales =
-            tensor_compilation_arg(&[Dimension(0)], u32_ty, false, vec![scalar]);
+        let mut block_scales = tensor_compilation_arg(&[Dimension(0)], u32_ty, false, vec![scalar]);
         block_scales.spec = Arc::new(
             TileSpec::direct(&[Dimension(0)])
                 .packed(crate::kind::Field::Fp8(cubecl::ir::types::Fp8Format::UE8M0)),
         );
-        let mut values =
-            tensor_compilation_arg(&[Dimension(0)], u32_ty, false, vec![block_scales]);
+        let mut values = tensor_compilation_arg(&[Dimension(0)], u32_ty, false, vec![block_scales]);
         values.spec = Arc::new(
             TileSpec::direct(&[Dimension(0)]).packed(crate::kind::Field::Quant(QuantValue::E4M3)),
         );
