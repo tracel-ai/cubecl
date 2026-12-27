@@ -1768,23 +1768,22 @@ mod tests {
     #[test]
     fn scalar_scale_expands_as_fetchable_whole_factor() {
         let u32_ty = u32::elem_type_native();
-        let alias = TensorArg::Alias {
-            input_pos: 0,
-            strides: zspace::Strides::new(&[1]),
-            shape: zspace::Shape::new([4]),
-        };
-        let block_spec = TileSpec::direct(&[Dimension(0)])
-            .packed(crate::kind::Field::Fp8(cubecl::ir::types::Fp8Format::UE8M0));
-        let block_scales = TileTensorLaunch::new(alias.clone(), u32_ty, 1, block_spec)
-            .scales(TileTensorLaunch::scalar(2048.0));
-        let values_spec = TileSpec::direct(&[Dimension(0)])
-            .packed(crate::kind::Field::Quant(QuantValue::E4M3));
-        let values = TileTensorLaunch::new(alias, u32_ty, 1, values_spec).scales(block_scales);
-
         let mut launcher = KernelLauncher::new(builder_settings());
-        let compiled = TileTensor::register(values, &mut launcher);
+        let scalar = TileTensor::register(TileTensorLaunch::scalar(2048.0), &mut launcher);
+        let mut block_scales =
+            tensor_compilation_arg(&[Dimension(0)], u32_ty, false, vec![scalar]);
+        block_scales.spec = Arc::new(
+            TileSpec::direct(&[Dimension(0)])
+                .packed(crate::kind::Field::Fp8(cubecl::ir::types::Fp8Format::UE8M0)),
+        );
+        let mut values =
+            tensor_compilation_arg(&[Dimension(0)], u32_ty, false, vec![block_scales]);
+        values.spec = Arc::new(
+            TileSpec::direct(&[Dimension(0)]).packed(crate::kind::Field::Quant(QuantValue::E4M3)),
+        );
+
         let mut builder = KernelBuilder::new(builder_settings());
-        let expanded = TileTensor::expand(&compiled, &mut builder);
+        let expanded = TileTensor::expand(&values, &mut builder);
         let scope = &builder.scope;
         let sizes = Sequence::<usize>::__expand_new(scope);
         let space = Space::__expand_with_sizes(scope, &Space::new(&[(Dimension(0), 16)]), sizes);
