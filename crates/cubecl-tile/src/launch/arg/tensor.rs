@@ -43,7 +43,7 @@ use crate::tile::index::IndexTable;
 use crate::tile::kind::base::TileKind;
 use crate::tile::kind::memory::global::GlobalOperand;
 use crate::tile::kind::memory::tma::TmaData;
-use crate::tile::kind::procedural::kind::Procedural;
+use crate::tile::kind::procedural::kind::{Procedural, ProceduralExpand};
 use crate::tile::placement::Placement;
 
 /// An operand as a single launch argument: its values, a buffer or a TMA tensor map, its comptime
@@ -325,7 +325,7 @@ impl<'a> TileTensorExpand<'a> {
             ),
             ValuesExpand::One => Procedural::__expand_one_tile(scope),
             ValuesExpand::Scalar(value) => {
-                Procedural::__expand_scalar_tile::<f32>(scope, value.clone())
+                ProceduralExpand::scalar_tile::<f32>(scope, value.clone())
             }
         }
     }

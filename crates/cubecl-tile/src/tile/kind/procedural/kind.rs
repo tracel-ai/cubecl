@@ -8,13 +8,13 @@ use crate::space::coords::Coords;
 use crate::space::dimension::Dimension;
 use crate::space::partition::base::Partitioning;
 use crate::space::step::Step;
-use crate::tile::base::Tile;
+use crate::tile::base::{Tile, TileExpand};
 use crate::tile::kind::base::TileKind;
 use crate::tile::kind::procedural::base::Recipe;
 use crate::tile::kind::procedural::normalization::{DivGuard, Normalization, TapSupport};
 use crate::tile::placement::Placement;
 
-use super::constant::Constant;
+use super::constant::{Constant, ConstantExpand};
 use super::{ErasedRecipe, FactorReads, Identity, RecipeCoords, Separable, SeparableExpand};
 
 /// Runtime state of a procedural source. `origin` tracks regions selected by `Tile::at`. Its
@@ -417,17 +417,20 @@ impl Procedural {
         )
         .tile::<T>()
     }
-
-    /// A tile that is `value` everywhere, along no dimension, computing at `T`, from a runtime
-    /// scalar argument.
-    #[allow(dead_code)] // Reached through its expand, from [`TileTensorLaunch::scalar`].
-    pub(crate) fn scalar_tile<T: Numeric>(value: T) -> Tile {
-        Procedural::new::<T, Constant<T>>(comptime!(Space::new(&[])), Constant::<T> { value })
-            .tile::<T>()
-    }
 }
 
 impl ProceduralExpand {
+    /// A tile that is `value` everywhere, along no dimension, computing at `T`, from a runtime
+    /// scalar argument.
+    pub(crate) fn scalar_tile<T: Numeric>(scope: &Scope, value: NativeExpand<T>) -> TileExpand {
+        Procedural::__expand_new::<T, Constant<T>>(
+            scope,
+            Space::new(&[]),
+            ConstantExpand::<T> { value },
+        )
+        .__expand_tile_method::<T>(scope)
+    }
+
     /// Whether this source is `identity` everywhere, and says so.
     pub(crate) fn states(&self, identity: Identity) -> bool {
         self.recipe.identity() == Some(identity)
