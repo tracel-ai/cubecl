@@ -985,6 +985,17 @@ impl Tile {
         decoded::decoded::<O, W>(self)
     }
 
+    /// This tile, the table its values index read from a copy in shared memory: what a cube that
+    /// looks up many values takes once, before it windows the tile. The copy takes four bytes an
+    /// entry, and the cube's units fill it together and synchronize.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, on values that index no table.
+    pub fn with_codebook_staged(&self) -> Tile {
+        scales::with_codebook_staged(self)
+    }
+
     /// A flat row-major view over `Vector<T, W>` lines of the tile's window, masking the overhang:
     /// its values as they lie. A packed store, or values under scales, which such a view would
     /// read without them, is refused: take the scales out first ([`factor`](Tile::factor)).

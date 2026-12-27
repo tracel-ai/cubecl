@@ -21,7 +21,7 @@ use cubecl::{
 use cubecl_common::{e2m1, e4m3, e5m2};
 
 use crate::tile::uncut;
-use cubecl_tile::kind::Field;
+use cubecl_tile::kind::{Decoded, Field};
 use cubecl_tile::layout::PhysicalAxisMap;
 use cubecl_tile::*;
 use half::f16;
@@ -2330,6 +2330,36 @@ enum LineRead {
     Masked,
     /// Untested, the kernel having tested it (`Decoded::read_unchecked`).
     Untested,
+    /// Held as its words with the `lines` of its run, then decoded (`Decoded::hold`), its table
+    /// read from shared memory where `codebook_staged`.
+    Held { lines: usize, codebook_staged: bool },
+}
+
+/// Line `line` of row `row`, decoded out of the run of `lines` lines that holds it, under the
+/// row's scale.
+#[cube]
+fn read_held_line<N: Size>(
+    decoded: &Decoded<f32, N>,
+    row: usize,
+    line: usize,
+    #[comptime] row_lines: usize,
+    #[comptime] lines: usize,
+) -> Vector<f32, N> {
+    let held = decoded.hold(
+        row,
+        line / lines * lines,
+        lines,
+        true,
+        comptime!((!row_lines.is_multiple_of(lines)).then_some(row_lines)),
+    );
+    let mut value = Vector::<f32, N>::empty();
+    #[unroll]
+    for k in 0..lines {
+        if line % lines == k {
+            value = decoded.held_line(&held, k);
+        }
+    }
+    value * Vector::new(decoded.row_scale_unchecked(row))
 }
 
 /// Every line of `input`, `lines` a row, read into registers decoded, a unit a line, and stored
@@ -2343,6 +2373,18 @@ fn decoded_lines<N: Size>(
     #[comptime] read: LineRead,
 ) {
     let input = input.tile(&space);
+    let codebook_staged = comptime!(matches!(
+        read,
+        LineRead::Held {
+            codebook_staged: true,
+            ..
+        }
+    ));
+    let input = if codebook_staged {
+        input.with_codebook_staged()
+    } else {
+        input
+    };
     let decoded = input.decoded::<f32, N>();
     let at = ABSOLUTE_POS;
     let (row, line) = (at / lines, at % lines);
@@ -2350,6 +2392,9 @@ fn decoded_lines<N: Size>(
         output[at] = match read {
             LineRead::Masked => decoded.read(row, line),
             LineRead::Untested => decoded.read_unchecked(row, line),
+            LineRead::Held { lines: held, .. } => {
+                read_held_line::<N>(&decoded, row, line, lines, held)
+            }
         };
     }
 }
@@ -2372,6 +2417,53 @@ fn an_untested_decoded_read_matches_the_masked_one() {
     for (bits, width) in [(8, 4), (2, 4), (16, 4)] {
         check_decoded_lines(Field::Index { bits }, width, LineRead::Untested);
     }
+}
+
+/// **A line held as its words decodes as the copy does.** Whether its run is one whole word, part
+/// of one, several, or passes the row's end.
+#[test]
+fn a_held_line_matches_the_copy() {
+    for (bits, width, lines) in [
+        (4, 4, 2),
+        (4, 4, 1),
+        (4, 4, 3),
+        (4, 4, 6),
+        (2, 4, 2),
+        (4, 2, 4),
+        (8, 4, 2),
+        (8, 4, 3),
+        (8, 2, 6),
+        (16, 4, 2),
+    ] {
+        let read = LineRead::Held {
+            lines,
+            codebook_staged: false,
+        };
+        check_decoded_lines(Field::Index { bits }, width, read);
+    }
+}
+
+/// **A held line looks its fields up in a table staged in shared memory**, of more entries than
+/// the cube has units as of fewer.
+#[test]
+fn a_held_line_reads_a_staged_table() {
+    for (bits, width, lines) in [(4, 4, 2), (8, 4, 2)] {
+        let read = LineRead::Held {
+            lines,
+            codebook_staged: true,
+        };
+        check_decoded_lines(Field::Index { bits }, width, read);
+    }
+}
+
+/// **Integer fields held as their words decode with no table**, sign extension included.
+#[test]
+fn a_held_line_of_integer_fields_scales_them() {
+    let read = LineRead::Held {
+        lines: 4,
+        codebook_staged: false,
+    };
+    check_decoded_lines(QuantValue::Q4S.into(), 2, read);
 }
 
 /// **A unit reads integer fields into its registers decoded, with no table.** Signed 4-bit values,
