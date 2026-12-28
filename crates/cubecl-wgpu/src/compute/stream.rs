@@ -401,12 +401,15 @@ impl WgpuStream {
         let mut staging_info = Vec::with_capacity(descriptors.len());
         let mut callbacks = Vec::with_capacity(descriptors.len());
 
+        // Reserve all staging buffers before recording any copies so a failed reservation leaves
+        // the command encoder untouched.
+        let mut pending = Vec::with_capacity(descriptors.len());
         for (resource, shape, elem_size) in descriptors {
             let size = shape.iter().product::<usize>() * elem_size;
 
             // Zero-sized resources don't need a GPU copy.
             if resource.size == 0 {
-                staging_info.push(None);
+                pending.push(None);
                 continue;
             }
 
@@ -414,17 +417,28 @@ impl WgpuStream {
             // memory is 32 bytes aligned (see WgpuStorage).
             let align = wgpu::COPY_BUFFER_ALIGNMENT;
             let aligned_len = resource.size.div_ceil(align) * align;
-            let (staging, binding) = self.auxiliary.reserve_staging(aligned_len).unwrap();
+            let (staging, binding) = match self.auxiliary.reserve_staging(aligned_len) {
+                Ok(reserved) => reserved,
+                Err(err) => return Box::pin(async move { Err(err.into()) }),
+            };
 
-            self.tasks_count += 1;
-            self.encoder.copy_buffer_to_buffer(
-                &resource.buffer,
-                resource.offset,
-                &staging.buffer,
-                0,
-                aligned_len,
-            );
-            staging_info.push(Some((staging, binding, size)));
+            pending.push(Some((resource, staging, binding, size, aligned_len)));
+        }
+
+        for entry in pending {
+            if let Some((resource, staging, binding, size, aligned_len)) = entry {
+                self.tasks_count += 1;
+                self.encoder.copy_buffer_to_buffer(
+                    &resource.buffer,
+                    resource.offset,
+                    &staging.buffer,
+                    0,
+                    aligned_len,
+                );
+                staging_info.push(Some((staging, binding, size)));
+            } else {
+                staging_info.push(None);
+            }
         }
 
         // Flush all commands to the queue, so GPU gets started on copying to the
