@@ -118,7 +118,6 @@ fn a_merge_keeps_what_the_environment_held_beside_what_it_brings() {
     assert_eq!(read(&application, "shared"), Some(20));
 }
 
-/// A merge brings the entries of every namespace its source holds.
 #[test]
 #[serial_test::serial]
 fn a_merge_brings_every_namespace() {
@@ -185,6 +184,22 @@ fn a_merge_that_brings_nothing_changes_nothing() {
 
     assert_eq!(environment::generation(), generation);
     assert_eq!(store().get(&"kernel".to_string()).copied(), Some(1));
+}
+
+/// Merging a source that holds nothing opens no target: one whose file is gone
+/// is not created again.
+#[test]
+#[serial_test::serial]
+fn a_merge_of_an_empty_source_leaves_the_target_unopened() {
+    let root = rooted();
+    let empty = EnvironmentId::create("empty", EnvironmentOrigin::Empty).unwrap();
+    let target = EnvironmentId::create("target", EnvironmentOrigin::Empty).unwrap();
+    let file = root.path().join("target.db");
+    std::fs::remove_file(&file).unwrap();
+
+    target.merge(EnvironmentOrigin::Fork(empty)).unwrap();
+
+    assert!(!file.exists());
 }
 
 /// A merged entry is imported: a value computed here replaces it, so a stale

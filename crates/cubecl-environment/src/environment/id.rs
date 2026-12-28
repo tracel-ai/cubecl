@@ -224,6 +224,10 @@ mod storage {
             let Some(source) = Incoming::new(self, origin)?.open(&scratch)? else {
                 return Ok(());
             };
+            // Opening the target would create or migrate it, for no entry.
+            if source.namespaces().is_empty() {
+                return Ok(());
+            }
             // Shared by every namespace: closing the last connection to a file
             // checkpoints and syncs its log, too slow to pay once per namespace.
             let database = Arc::new(self.open(Access::ReadWrite)?);
