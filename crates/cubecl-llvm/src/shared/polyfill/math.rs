@@ -29,7 +29,8 @@ use cubecl_core::{
 #[op_interface_impl]
 impl LowerOp for Dp4aOp {
     fn should_lower(&self, ctx: &Context) -> bool {
-        !device_has_dp4a(ctx)
+        // Only device without dp4a should lower.
+        !ctx.try_aux_ty::<SmArch>().is_some_and(SmArch::has_dp4a)
     }
 
     fn lower(&self, scope: &Scope) -> Vec<Value> {
@@ -41,11 +42,6 @@ impl LowerOp for Dp4aOp {
             self.c(ctx),
         )]
     }
-}
-
-/// Only a compilation for NVPTX states the device's architecture.
-fn device_has_dp4a(ctx: &Context) -> bool {
-    ctx.try_aux_ty::<SmArch>().is_some_and(SmArch::has_dp4a)
 }
 
 #[op_interface_impl]

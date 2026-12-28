@@ -250,7 +250,7 @@ fn cpp_options(
         warp_size: plane_lane_count as usize,
         supports_features: CppSupportedFeatures {
             fast_math: true,
-            dp4a: arch.has_dp4a(),
+            dp4a: version >= 61,
             grid_constants: version >= 70,
             fast_tanh: version >= 75 && toolkit >= CudaToolkitVersion::V12_8,
             clusters: version >= 90,
