@@ -118,6 +118,30 @@ fn a_merge_keeps_what_the_environment_held_beside_what_it_brings() {
     assert_eq!(read(&application, "shared"), Some(20));
 }
 
+/// A merge brings the entries of every namespace its source holds.
+#[test]
+#[serial_test::serial]
+fn a_merge_brings_every_namespace() {
+    let _root = rooted();
+    let namespaces = ["first", "second", "third"].map(|name| Namespace::scoped(name, "entries"));
+    let open = |namespace: &Namespace| -> Store<String, u32> {
+        Store::new(StoreOptions::new().storage(namespace.clone()))
+    };
+    let built = EnvironmentId::create("built", EnvironmentOrigin::Empty).unwrap();
+    built.activate().unwrap();
+    for (value, namespace) in (0..).zip(&namespaces) {
+        open(namespace).insert("key".to_string(), value).unwrap();
+    }
+    environment::activate(environment::DEFAULT);
+    let application = EnvironmentId::create("application", EnvironmentOrigin::Empty).unwrap();
+
+    application.merge(EnvironmentOrigin::Fork(built)).unwrap();
+
+    application.activate().unwrap();
+    let merged = namespaces.map(|namespace| open(&namespace).get(&"key".to_string()).copied());
+    assert_eq!(merged, [Some(0), Some(1), Some(2)]);
+}
+
 /// A merge into the active environment does not switch it, and a store
 /// opened before the merge reads the merged keys.
 ///
