@@ -8,6 +8,9 @@ extend-ignore-identifiers-re = [
     "HSA_*",
     "(?i).*ue4m3.*",
     "(?i).*ue8m0.*",
+    # `café` in an entry point name, the example of `entrypoint_base`: splitting reads `caf` and
+    # `ue` as misspellings.
+    ".*caf_ue9_.*",
 ]
 
 [default.extend-identifiers]
