@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 
 use cubecl::prelude::*;
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use crate::layout::storage::vector_tile::VectorTile;
 use crate::operand::packing::{Field, Packing};
 use crate::space::base::Space;
@@ -56,7 +57,7 @@ impl<O: Float, W: Size> Decoded<O, W> {
     ///
     /// - `first_line` is a multiple of `lines`.
     /// - The lines of a `seen` row lie in bounds of the operand, up to `end_line` where there is
-    ///   one, which starts a word.
+    ///   one, which starts a load.
     /// - The tile's values are packed.
     ///
     /// # Panics
@@ -119,26 +120,30 @@ pub struct HeldLines {
     blocks: LineBlocks,
 }
 
-/// A run of lines cut into blocks that share no word: the lines one word holds, or one line of
-/// whole words.
+/// A run of lines cut into blocks that share no load: the lines one load holds, or one line of
+/// whole loads.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct LineBlocks {
     block_count: usize,
     lines_per_block: usize,
     words_per_block: usize,
+    loads_per_block: usize,
 }
 
 impl LineBlocks {
-    /// The blocks of `lines` lines of `width` values, in words of `per_word` values. A block's
-    /// lines are a power of two dividing the run's, so a run starting on a multiple of `lines`
-    /// starts each block on a multiple of its own size, where it straddles no word.
-    fn new(lines: usize, width: usize, per_word: usize) -> Self {
-        let lines_per_word = (per_word / width).max(1);
-        let lines_per_block = lines_per_word.min(1 << lines.trailing_zeros());
+    /// The blocks of `lines` lines of `width` values, in words of `per_word` values read
+    /// `per_load` values a load. A block's lines are a power of two dividing the run's, so a run
+    /// starting on a multiple of `lines` starts each block on a multiple of its own size, where it
+    /// straddles no load.
+    fn new(lines: usize, width: usize, per_word: usize, per_load: usize) -> Self {
+        let lines_per_load = (per_load / width).max(1);
+        let lines_per_block = lines_per_load.min(1 << lines.trailing_zeros());
+        let values_per_block = lines_per_block * width;
         LineBlocks {
             block_count: lines / lines_per_block,
             lines_per_block,
-            words_per_block: (width / per_word).max(1),
+            words_per_block: (values_per_block / per_word).max(1),
+            loads_per_block: (values_per_block / per_load).max(1),
         }
     }
 
@@ -146,13 +151,19 @@ impl LineBlocks {
         self.block_count * self.words_per_block
     }
 
-    /// Where line `line` of the run, `width` values wide, lies in it: its first word, and the
-    /// first of its values among that word's.
-    fn place_of(self, line: usize, width: usize) -> (usize, usize) {
+    /// Words of each load a block takes: every one, but where the block is a part of its load.
+    fn words_per_load(self) -> usize {
+        self.words_per_block / self.loads_per_block
+    }
+
+    /// Where line `line` of the run, `width` values wide in words of `per_word`, lies in it: its
+    /// first word, and the first of its values among that word's.
+    fn place_of(self, line: usize, width: usize, per_word: usize) -> (usize, usize) {
         let block = line / self.lines_per_block;
+        let value = line % self.lines_per_block * width;
         (
-            block * self.words_per_block,
-            line % self.lines_per_block * width,
+            block * self.words_per_block + value / per_word,
+            value % per_word,
         )
     }
 }
@@ -228,7 +239,13 @@ fn read_packed_line<O: Float, W: Size>(
     let field = comptime!(packed_field(packing));
     let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word()));
     let width = W::value();
-    let load = word_load(window);
+    let load = window.vector_tile();
+    comptime!(assert!(
+        load.extents() == [(along, per_word)],
+        "Tile::decoded: packed values are read a word a load, along {along:?}; this tile loads \
+         {:?}. Bind it one word wide",
+        load.extents()
+    ));
     let varies = window.carried_scales().varies_along(comptime!(along));
     comptime!(assert!(
         width == 1 || !varies,
@@ -250,7 +267,7 @@ fn read_packed_line<O: Float, W: Size>(
     let mut values = Vector::<f32, W>::empty();
     #[unroll]
     for w in 0..words_per_line {
-        let at = word_coords(&first, w, per_word, rank);
+        let at = coords_past(&first, w * per_word, rank);
         let word = words.read(load.index(&at, &space)).extract(0usize);
         let word =
             Vector::<u32, Const<1>>::new(word_fields(word, start.shift_bits, fields, per_word));
@@ -272,7 +289,8 @@ fn read_packed_line<O: Float, W: Size>(
     }
 }
 
-/// [`Decoded::hold`] of lines `W` values wide.
+/// [`Decoded::hold`] of lines `W` values wide, read a load at a time at the width the words are
+/// bound at.
 #[cube]
 fn hold_lines<W: Size>(
     window: &Tile,
@@ -288,10 +306,13 @@ fn hold_lines<W: Size>(
     let field = comptime!(packed_field(packing));
     let (bits, per_word) = comptime!((field.size_bits() as u32, field.per_word()));
     let width = W::value();
-    let load = word_load(window);
-    let blocks = comptime!(LineBlocks::new(lines, width, per_word));
+    let load = load_along_row(window);
+    let per_load = comptime!(load.values());
+    let blocks = comptime!(LineBlocks::new(lines, width, per_word, per_load));
+    let words_per_load = blocks.words_per_load();
     let fields = comptime!((blocks.lines_per_block * width).min(per_word));
-    let words = window.nd_words::<Const<1>>(comptime!(Guard::Proved));
+    let size!(WP) = per_load / per_word;
+    let loads = window.nd_words::<WP>(comptime!(Guard::Proved));
 
     let mut held = Array::<u32>::new(blocks.word_count());
     #[unroll]
@@ -309,14 +330,23 @@ fn hold_lines<W: Size>(
             };
             if !ended {
                 let start = line_start(line, width, comptime!(per_word as u32), bits);
+                let first_word = word_in_load(
+                    start.along,
+                    comptime!(per_word as u32),
+                    comptime!(per_load as u32),
+                );
                 let mut first = coords.clone();
                 first.push(start.along);
                 #[unroll]
-                for w in 0..blocks.words_per_block {
-                    let at = word_coords(&first, w, per_word, rank);
-                    let word = words.read(load.index(&at, &space)).extract(0usize);
-                    held[b * blocks.words_per_block + w] =
-                        word_fields(word, start.shift_bits, fields, per_word);
+                for l in 0..blocks.loads_per_block {
+                    let at = coords_past(&first, l * per_load, rank);
+                    let loaded = loads.read(load.index(&at, &space));
+                    #[unroll]
+                    for w in 0..words_per_load {
+                        let word = word_of_load::<WP>(loaded, first_word, w, words_per_load);
+                        held[b * blocks.words_per_block + l * words_per_load + w] =
+                            word_fields(word, start.shift_bits, fields, per_word);
+                    }
                 }
             }
         }
@@ -338,15 +368,17 @@ fn decode_held_line<O: Float, W: Size>(
     let packing = window.packing();
     let blocks = comptime!(held.blocks);
     let width = W::value();
-    let fields = comptime!(packed_field(packing).per_word().min(width));
-    let (first_word, first_field) = comptime!(blocks.place_of(line, width));
+    let per_word = comptime!(packed_field(packing).per_word());
+    let fields = comptime!(per_word.min(width));
+    let words_per_line = comptime!(width / fields);
+    let (first_word, first_field) = comptime!(blocks.place_of(line, width, per_word));
     let size!(NF) = fields;
     let mem = window.mem("Decoded::held_line");
     let decoder = Decoder::new(packing, comptime!(DecodeSite::Registers));
 
     let mut values = Vector::<f32, W>::empty();
     #[unroll]
-    for w in 0..blocks.words_per_block {
+    for w in 0..words_per_line {
         let word = Vector::<u32, Const<1>>::new(held.words[first_word + w]);
         let values_of_word = values_of_fields::<NF>(mem.codebook(), &decoder, word, first_field);
         #[unroll]
@@ -384,18 +416,19 @@ fn held_row_scale(window: &Tile, row: usize, seen: bool) -> f32 {
     scale
 }
 
-/// What one load of a packed `window` covers: one word along the innermost dimension.
+/// What one load of a packed `window` covers: whole words along the innermost dimension.
 #[cube]
-fn word_load(window: &Tile) -> comptime_type!(VectorTile) {
-    let (load, packing) = (window.vector_tile(), window.packing());
+fn load_along_row(window: &Tile) -> comptime_type!(VectorTile) {
+    let load = window.vector_tile();
     let along = comptime!({
         let space = &window.placement().space;
         space.dimension_at(space.rank() - 1)
     });
     comptime!(assert!(
-        load.extents() == [(along, packed_field(packing).per_word())],
-        "Tile::decoded: packed values are read a word a load, along {along:?}; this tile loads \
-         {:?}. Bind it one word wide",
+        load.extents()
+            .iter()
+            .all(|&(dimension, _)| dimension == along),
+        "Decoded::hold: a run of lines is read along {along:?}; this tile loads {:?}",
         load.extents()
     ));
     load
@@ -464,20 +497,41 @@ fn line_start(
     }
 }
 
-/// Where word `w` of a line starting at `first` lies: `first` moved `w` words along the innermost
-/// of its `rank` dimensions.
+/// Which word of its load holds the value at `along`, in loads of `per_load` values.
+#[cube(harness)]
+fn word_in_load(along: u32, #[comptime] per_word: u32, #[comptime] per_load: u32) -> u32 {
+    (along % per_load) / per_word
+}
+
+/// Word `w` of the `words_per_load` a block takes of `loaded`: as it lies where the block takes
+/// every word, counted from `first_word` where it takes a part of them.
 #[cube]
-fn word_coords(
-    first: &Coords<u32>,
+fn word_of_load<WP: Size>(
+    loaded: Vector<u32, WP>,
+    first_word: u32,
     #[comptime] w: usize,
-    #[comptime] per_word: usize,
+    #[comptime] words_per_load: usize,
+) -> u32 {
+    let words_wide = WP::value();
+    if words_per_load < words_wide {
+        loaded.extract_dynamic(first_word.cast::<usize>() + w)
+    } else {
+        loaded.extract(w)
+    }
+}
+
+/// `first` moved `values` values along the innermost of its `rank` dimensions.
+#[cube]
+fn coords_past(
+    first: &Coords<u32>,
+    #[comptime] values: usize,
     #[comptime] rank: usize,
 ) -> Coords<u32> {
     let mut at = Coords::<u32>::new();
     #[unroll]
     for p in 0..rank {
         if p == rank - 1 {
-            at.push(first.at(p) + comptime!((w * per_word) as u32));
+            at.push(first.at(p) + comptime!(values as u32));
         } else {
             at.push(first.at(p));
         }
@@ -507,39 +561,55 @@ mod tests {
     extern crate cubecl as cubecl_runtime;
     use cubecl_runtime::TestRuntime;
 
-    fn blocks(block_count: usize, lines_per_block: usize, words_per_block: usize) -> LineBlocks {
+    fn blocks(
+        block_count: usize,
+        lines_per_block: usize,
+        words_per_block: usize,
+        loads_per_block: usize,
+    ) -> LineBlocks {
         LineBlocks {
             block_count,
             lines_per_block,
             words_per_block,
+            loads_per_block,
         }
     }
 
-    /// Lines narrower than a word share one, as many as it holds.
+    /// Lines narrower than a load share one, as many as it holds.
     #[test]
-    fn held_lines_share_their_word() {
-        assert_eq!(LineBlocks::new(4, 4, 8), blocks(2, 2, 1));
-        assert_eq!(LineBlocks::new(1, 4, 8), blocks(1, 1, 1));
+    fn held_lines_share_their_load() {
+        assert_eq!(LineBlocks::new(4, 4, 8, 8), blocks(2, 2, 1, 1));
+        assert_eq!(LineBlocks::new(4, 4, 8, 16), blocks(1, 4, 2, 1));
+        assert_eq!(LineBlocks::new(1, 4, 8, 8), blocks(1, 1, 1, 1));
     }
 
-    /// A run of three lines starts on odd ones too, where two lines straddle a word: each line
-    /// keeps a word of its own.
+    /// A run of three lines starts on odd ones too, where two lines straddle a load: each line
+    /// keeps a load of its own.
     #[test]
-    fn held_lines_never_straddle_a_word() {
-        assert_eq!(LineBlocks::new(3, 4, 8), blocks(3, 1, 1));
-        assert_eq!(LineBlocks::new(6, 2, 8), blocks(3, 2, 1));
+    fn held_lines_never_straddle_a_load() {
+        assert_eq!(LineBlocks::new(3, 4, 8, 8), blocks(3, 1, 1, 1));
+        assert_eq!(LineBlocks::new(6, 2, 8, 8), blocks(3, 2, 1, 1));
+        assert_eq!(LineBlocks::new(6, 4, 8, 32), blocks(3, 2, 1, 1));
     }
 
     #[test]
-    fn a_held_line_wider_than_a_word_keeps_every_word() {
-        assert_eq!(LineBlocks::new(2, 8, 4), blocks(2, 1, 2));
+    fn a_held_line_wider_than_a_load_takes_every_load() {
+        assert_eq!(LineBlocks::new(2, 8, 4, 4), blocks(2, 1, 2, 2));
     }
 
-    /// A line starts its block's word at the values of the lines before it there.
+    /// A line starts at the values of the lines before it in its block, past the words they fill.
     #[test]
     fn a_held_line_is_placed_in_its_block() {
-        assert_eq!(blocks(2, 2, 1).place_of(3, 4), (1, 4));
-        assert_eq!(blocks(2, 1, 2).place_of(1, 8), (2, 0));
+        assert_eq!(blocks(2, 2, 1, 1).place_of(3, 4, 8), (1, 4));
+        assert_eq!(blocks(1, 4, 2, 1).place_of(3, 4, 8), (1, 4));
+        assert_eq!(blocks(2, 1, 2, 2).place_of(1, 8, 4), (2, 0));
+    }
+
+    #[test]
+    fn a_value_lies_in_a_word_of_its_load() {
+        // Loads of two words of eight values: value 26 is in the second word of the second load.
+        assert_eq!(word_in_load::harness::<TestRuntime>(26, 8, 16), 1);
+        assert_eq!(word_in_load::harness::<TestRuntime>(18, 8, 16), 0);
     }
 
     /// A line narrower than a word sits up the word by the bits of the fields before it.

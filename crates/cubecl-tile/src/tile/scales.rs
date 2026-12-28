@@ -555,7 +555,7 @@ pub fn with_codebook_staged(this: &Tile) -> Tile {
     indexing(this, &staged)
 }
 
-/// `this`, its values indexing `codebook` instead of the table they did.
+/// `this`, its values indexing `codebook`.
 #[cube]
 fn indexing(this: &Tile, codebook: &Codebook) -> Tile {
     intrinsic!(|_| {

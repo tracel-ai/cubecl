@@ -2472,6 +2472,29 @@ fn a_held_line_matches_the_copy() {
     }
 }
 
+/// **A held line decodes the same whatever width its words are bound at**, its run a part of one
+/// load, one whole load or several.
+#[test]
+fn a_held_line_matches_the_copy_at_every_bound_width() {
+    for (words_wide, bits, width, lines) in [
+        (2, 4, 4, 1),
+        (2, 4, 4, 2),
+        (2, 4, 4, 4),
+        (2, 4, 4, 6),
+        (2, 4, 4, 8),
+        (2, 8, 4, 3),
+        (2, 16, 4, 2),
+        (4, 4, 2, 4),
+        (4, 8, 4, 4),
+    ] {
+        let read = LineRead::Held {
+            lines,
+            codebook_staged: false,
+        };
+        check_decoded_lines_bound(Field::Index { bits }, width, read, words_wide);
+    }
+}
+
 /// **Words one tile holds decode under another's scale.** The tile that holds them lies under
 /// none.
 #[test]
@@ -2520,9 +2543,15 @@ fn a_decoded_read_of_integer_fields_scales_them() {
     check_decoded_lines(QuantValue::Q4S.into(), 2, LineRead::Masked);
 }
 
-/// Each `field` of a `[4, 64]` operand under its row's scale, read `width` values a line as
-/// `read` says, against the host's decode: an index's entry of a table, an integer sign-extended.
+/// [`check_decoded_lines_bound`] of an operand bound one word wide.
 fn check_decoded_lines(field: Field, width: usize, read: LineRead) {
+    check_decoded_lines_bound(field, width, read, 1);
+}
+
+/// Each `field` of a `[4, 64]` operand under its row's scale, bound `words_wide` and read `width`
+/// values a line as `read` says, against the host's decode: an index's entry of a table, an integer
+/// sign-extended.
+fn check_decoded_lines_bound(field: Field, width: usize, read: LineRead, words_wide: usize) {
     let (rows, cols) = (4, 64);
     let bits = field.size_bits();
     let factor = 32 / bits;
@@ -2530,9 +2559,10 @@ fn check_decoded_lines(field: Field, width: usize, read: LineRead) {
 
     let client = cubecl::test_device().client();
     let max = client.properties().hardware.max_vector_size;
-    if width > max {
+    let widest = width.max(words_wide);
+    if widest > max {
         ValidationResult::Skipped(format!(
-            "device vectors cap at {max}, below the {width}-wide line"
+            "device vectors cap at {max}, below the {widest}-wide line"
         ))
         .enforce();
         return;
@@ -2576,7 +2606,7 @@ fn check_decoded_lines(field: Field, width: usize, read: LineRead) {
     let mut input = TileTensorLaunch::new(
         input.binding().into_tensor_arg(),
         u32::elem_type_native(),
-        1,
+        words_wide,
         TileSpec::direct(&[M, N]).packed(field),
     );
     if let Field::Index { .. } = field {
@@ -2618,7 +2648,8 @@ fn check_decoded_lines(field: Field, width: usize, read: LineRead) {
             let have = got.get_f32(&[m * cols + n]);
             assert!(
                 (have - want).abs() < 1e-6,
-                "{field:?} read {width} a line, at ({m}, {n}): got {have}, want {want}"
+                "{field:?} bound {words_wide} words wide and read {width} a line, at ({m}, {n}): \
+                 got {have}, want {want}"
             );
         }
     }
