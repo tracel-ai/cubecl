@@ -11,6 +11,7 @@ pub mod bf16;
 pub mod binary;
 pub mod branch;
 pub mod capture_status;
+pub mod checked_index;
 pub mod closure;
 pub mod cluster;
 pub mod cmma;
@@ -182,6 +183,7 @@ macro_rules! testgen_untyped {
 
         cubecl_core::testgen_sync_plane!();
         cubecl_core::testgen_tensor_indexing!();
+        cubecl_core::testgen_checked_index!();
         cubecl_core::testgen_debug!();
         cubecl_core::testgen_binary_untyped!();
         cubecl_core::testgen_cluster!();

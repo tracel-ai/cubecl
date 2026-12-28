@@ -1027,8 +1027,9 @@ pub trait Server:
 
     /// [`graph_prepare`](Server::graph_prepare) a retry of the recording just
     /// refused on `stream_id` for keeping a buffer it placed as a temporary,
-    /// or for missing more launch infos than its planning run left room for,
-    /// and answer whether there was one: nothing is prepared otherwise.
+    /// for finding no page for an allocation, or for missing more launch infos
+    /// than its planning run left room for, and answer whether there was one:
+    /// nothing is prepared otherwise.
     ///
     /// The refused recording's allocations place the retry's first planning
     /// run, so that run grows the room apart for every buffer the recording

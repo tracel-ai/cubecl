@@ -1,8 +1,10 @@
 use super::{EventStreamCreator, EventStreamSyncer};
 use crate::memory_management::{SharedMemoryBindings, release_or_leak};
 use crate::stream::PoolTainter;
+use cubecl_environment::collections::HashMap;
 use cubecl_environment::stream::StreamId;
-use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
+use std::sync::mpsc::{SendError, SyncSender};
 
 /// Memory another stream's work still reads, released once `event` is reached.
 #[derive(Debug)]
@@ -11,6 +13,16 @@ pub struct GcTask<E> {
     pub pinned: SharedMemoryBindings,
     /// Reached once the work that reads them is done.
     pub event: E,
+    /// Dropped last, once `event` is no longer waited on and `pinned` is let go.
+    pub pending: Arc<()>,
+}
+
+/// What the collector's thread is handed, in the order it takes them.
+enum GcMessage<E> {
+    /// Memory to release once its event is reached.
+    Release(GcTask<E>),
+    /// Answered once every release before it is done.
+    Settle(SyncSender<()>),
 }
 
 /// The thread that waits each [`GcTask`]'s event and then releases what it holds, joined when
@@ -20,24 +32,27 @@ pub struct GcTask<E> {
 /// before the streams that fed it are, rather than racing whatever tears that runtime down after
 /// them, as a process exiting does.
 pub struct GarbageCollector<B: EventStreamSyncer> {
+    /// Keyed by stream slot, each shared with every release pending on that slot's events.
+    pending: HashMap<usize, Arc<()>>,
     /// `None` once dropped, which ends the thread's loop.
-    sender: Option<SyncSender<GcTask<B::Event>>>,
+    sender: Option<SyncSender<GcMessage<B::Event>>>,
     thread: Option<cubecl_environment::thread::JoinHandle<()>>,
 }
 
 impl<B: EventStreamSyncer> GarbageCollector<B> {
     /// A collector with its thread started.
     pub fn new() -> Self {
-        let (sender, recv) = std::sync::mpsc::sync_channel::<GcTask<B::Event>>(8);
+        let (sender, recv) = std::sync::mpsc::sync_channel(8);
         let thread = cubecl_environment::thread::spawn(move || {
-            while let Ok(task) = recv.recv() {
-                match B::sync_host(task.event) {
-                    Ok(()) => core::mem::drop(task.pinned),
-                    Err(err) => release_or_leak(task.pinned, &err),
+            while let Ok(message) = recv.recv() {
+                match message {
+                    GcMessage::Release(task) => release::<B>(task),
+                    GcMessage::Settle(settled) => drop(settled.send(())),
                 }
             }
         });
         Self {
+            pending: HashMap::default(),
             sender: Some(sender),
             thread: Some(thread),
         }
@@ -51,7 +66,7 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
     ///
     /// When `current` was not created: resolving creates it.
     pub fn collect_pinned(
-        &self,
+        &mut self,
         tainter: &mut PoolTainter<EventStreamCreator<B>>,
         current: &StreamId,
         pinned: &mut SharedMemoryBindings,
@@ -59,8 +74,9 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
         if pinned.is_empty() {
             return;
         }
-        let stream = tainter
-            .pool_mut()
+        let pool = tainter.pool_mut();
+        let slot = pool.slot_of(current);
+        let stream = pool
             .get_mut(current)
             .expect("the current stream should be created by resolving it")
             .stream_mut();
@@ -73,10 +89,25 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
         // Waited on by the host alone: a second device stream waiting on this one can slow every
         // launch of a long recorded graph on HIP.
         let event = B::flush(stream);
+        let pending = self.pending.entry(slot).or_default().clone();
         self.collect(GcTask {
             pinned: held,
             event,
+            pending,
         });
+    }
+
+    /// Block until the thread waits on no event of the stream on `slot`, returning at once when
+    /// none is pending. Otherwise every release collected before this call is waited for.
+    pub fn settle(&self, slot: usize) {
+        let pending = self.pending.get(&slot);
+        if pending.is_none_or(|pending| Arc::strong_count(pending) == 1) {
+            return;
+        }
+        let (settled, wait) = std::sync::mpsc::sync_channel(1);
+        // Either end failing means the thread is gone, and it waits on nothing.
+        let _ = self.sender().send(GcMessage::Settle(settled));
+        let _ = wait.recv();
     }
 }
 
@@ -84,16 +115,28 @@ impl<B: EventStreamSyncer> GarbageCollector<B> {
     fn collect(&self, task: GcTask<B::Event>) {
         // Runs from `ResolvedStreams::drop`; if the collector thread panicked, leaking `pinned`
         // avoids a double-panic abort and prevents releasing memory whose event never completed.
-        if let Err(err) = self
-            .sender
+        let sent = self.sender().send(GcMessage::Release(task));
+        let Err(SendError(GcMessage::Release(task))) = sent else {
+            return;
+        };
+        log::error!("the stream garbage collector stopped; leaking pinned shared bindings");
+        core::mem::forget(task.pinned);
+    }
+
+    fn sender(&self) -> &SyncSender<GcMessage<B::Event>> {
+        self.sender
             .as_ref()
             .expect("the sender should live until the collector is dropped")
-            .send(task)
-        {
-            log::error!("the stream garbage collector stopped; leaking pinned shared bindings");
-            core::mem::forget(err.0.pinned);
-        }
     }
+}
+
+/// Wait `task`'s event and release what it pins.
+fn release<B: EventStreamSyncer>(task: GcTask<B::Event>) {
+    match B::sync_host(task.event) {
+        Ok(()) => core::mem::drop(task.pinned),
+        Err(err) => release_or_leak(task.pinned, &err),
+    }
+    core::mem::drop(task.pending);
 }
 
 impl<B: EventStreamSyncer> core::fmt::Debug for GarbageCollector<B> {
@@ -124,7 +167,6 @@ mod tests {
     use crate::stream::test_harness::service;
     use core::sync::atomic::{AtomicBool, Ordering};
     use core::time::Duration;
-    use std::sync::Arc;
     use std::sync::mpsc::channel;
 
     const STREAM: StreamId = StreamId { value: 1 };
@@ -173,7 +215,7 @@ mod tests {
         let observer = handle.memory.clone();
         let mut pinned = SharedMemoryBindings::default();
         pinned.push(handle.binding().memory);
-        let collector = GarbageCollector::new();
+        let mut collector = GarbageCollector::new();
 
         collector.collect_pinned(&mut tainter, &STREAM, &mut pinned);
 
