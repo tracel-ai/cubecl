@@ -36,9 +36,7 @@ pub fn build_kernel(
     });
     verify(&verifier, &sample, &written)?;
 
-    // `CHAINS` independent accumulators per lane, each retiring one fma (two flops) or one mul.
-    let ops_per_chain = if use_fma { 2 } else { 1 };
-    let ops_count = ops_per_chain
+    let ops_count = OPS_PER_STEP
         * CHAINS
         * config.cube_count
         * config.cube_dim.num_elems() as usize
@@ -49,6 +47,9 @@ pub fn build_kernel(
 
 /// Independent accumulator chains per lane to hide arithmetic latency.
 const CHAINS: usize = 4;
+
+/// The multiply and the add of one [`step`] of a chain.
+const OPS_PER_STEP: usize = 2;
 
 /// Vectors the kernel keeps live across its loop: the chains and their two operands.
 pub(crate) const LIVE_VECTORS: usize = CHAINS + 2;
@@ -98,8 +99,9 @@ pub fn compute_direct_throughput<I: Numeric, N: Size>(
     }
 }
 
-/// Retires one arithmetic op per chain: an fma (two flops) for floats, otherwise a mul
-/// (the slowest integer op, giving a lower bound).
+/// One multiply-add of a chain, fused for floats. The add is what keeps an integer chain from
+/// folding: a compiler that unrolls a loop of integer multiplies by `b` multiplies once by a power
+/// of `b` instead.
 #[cube]
 fn step<I: Numeric, N: Size>(
     s: Vector<I, N>,
@@ -107,5 +109,5 @@ fn step<I: Numeric, N: Size>(
     c: Vector<I, N>,
     #[comptime] use_fma: bool,
 ) -> Vector<I, N> {
-    if use_fma { fma(s, b, c) } else { s * b }
+    if use_fma { fma(s, b, c) } else { s * b + c }
 }

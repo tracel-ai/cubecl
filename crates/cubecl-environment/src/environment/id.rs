@@ -120,6 +120,7 @@ mod storage {
     use crate::sync::LazyLock;
     use alloc::boxed::Box;
     use alloc::string::ToString;
+    use alloc::sync::Arc;
     use std::path::{Path, PathBuf};
 
     /// The storage of this process; see [`EnvironmentId::storage`].
@@ -223,12 +224,16 @@ mod storage {
             let Some(source) = Incoming::new(self, origin)?.open(&scratch)? else {
                 return Ok(());
             };
-            // One handle per namespace, as `import` opens one keeper per
-            // namespace; an environment holds few namespaces, so the opens
-            // are few.
+            // Opening the target would create or migrate it, for no entry.
+            if source.namespaces().is_empty() {
+                return Ok(());
+            }
+            // Shared by every namespace: closing the last connection to a file
+            // checkpoints and syncs its log, too slow to pay once per namespace.
+            let database = Arc::new(self.open(Access::ReadWrite)?);
             let open = |namespace: &str| -> Result<Box<dyn EntryKeeper>, EnvironmentError> {
                 Ok(Box::new(DatabaseEntryKeeper::new(
-                    self.open(Access::ReadWrite)?,
+                    database.clone(),
                     namespace.to_string(),
                 )))
             };
