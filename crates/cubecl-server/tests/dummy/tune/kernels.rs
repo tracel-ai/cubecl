@@ -17,8 +17,11 @@ pub struct DummyElementwiseMultiplicationSlowWrong;
 impl DummyKernel for DummyElementwiseAdditionSlowWrong {
     fn compute(&self, inputs: &mut [&mut BytesResource]) {
         // Slow and wrong on purpose, for tests
-        let lhs = &inputs[0].read();
-        let out = &mut inputs[2].write();
+        let [lhs, _, out, ..] = inputs else {
+            panic!("expected at least 3 resources");
+        };
+        let lhs = lhs.read();
+        let out = out.write();
 
         let size = lhs.len();
 
@@ -35,9 +38,12 @@ impl DummyKernel for DummyElementwiseAdditionSlowWrong {
 
 impl DummyKernel for DummyElementwiseMultiplication {
     fn compute(&self, inputs: &mut [&mut BytesResource]) {
-        let lhs = &inputs[0].read();
-        let rhs = &inputs[1].read();
-        let out = &mut inputs[2].write();
+        let [lhs, rhs, out, ..] = inputs else {
+            panic!("expected at least 3 resources");
+        };
+        let lhs = lhs.read();
+        let rhs = rhs.read();
+        let out = out.write();
 
         let size = lhs.len();
 
@@ -54,8 +60,11 @@ impl DummyKernel for DummyElementwiseMultiplication {
 impl DummyKernel for DummyElementwiseMultiplicationSlowWrong {
     fn compute(&self, inputs: &mut [&mut BytesResource]) {
         // Slow and wrong on purpose, for tests
-        let lhs = &inputs[0].read();
-        let out = &mut inputs[2].write();
+        let [lhs, _, out, ..] = inputs else {
+            panic!("expected at least 3 resources");
+        };
+        let lhs = lhs.read();
+        let out = out.write();
 
         let size = lhs.len();
 

@@ -25,9 +25,12 @@ impl DummyKernel for DummyElementwiseAddition {
     fn compute(&self, inputs: &mut [&mut BytesResource]) {
         // Notice how the kernel is responsible for determining which inputs
         // are read-only and which are writable.
-        let lhs = &inputs[0].read();
-        let rhs = &inputs[1].read();
-        let out = &mut inputs[2].write();
+        let [lhs, rhs, out, ..] = inputs else {
+            panic!("expected at least 3 resources");
+        };
+        let lhs = lhs.read();
+        let rhs = rhs.read();
+        let out = out.write();
 
         let size = lhs.len();
 
