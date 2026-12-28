@@ -42,18 +42,15 @@ impl<O: Float, W: Size> Decoded<O, W> {
     /// As the kernel expands, on a window with a [`Boundary::Clamp`](crate::kind::Boundary::Clamp)
     /// dimension, whose reads must be clamped, or one walked backward, whose reads must be checked.
     pub fn read_unchecked(&self, row: usize, line: usize) -> Vector<O, W> {
-        let provable = self.window.guard_provable();
-        comptime!(assert!(
-            provable,
-            "Decoded::read_unchecked: a clamped or backward window's reads are checked, never untested"
-        ));
+        assert_read_untested(&self.window);
         self.read_under(row, line, comptime!(Guard::Proved))
     }
 
-    /// The `lines` lines of row `row` from `first_line` on, kept as the words that store them
-    /// ([`HeldLines`]) for [`held_line`](Self::held_line) to decode where each is used. Nothing
-    /// is read where not `seen`, nor of the lines from `end_line` on, which decode to values
-    /// nobody should use; `None` where the run holds no such line.
+    /// The `lines` lines of row `row` from `first_line` on, kept as the words that store them and
+    /// the scale they lie under ([`HeldLines`]) for [`held_line`](Self::held_line) to decode where
+    /// each is used. Nothing is read where not `seen`, and such a row's lines decode to zeros, nor
+    /// of the lines from `end_line` on, which decode to values nobody should use; `None` where the
+    /// run holds no such line.
     ///
     /// # Assumptions
     ///
@@ -61,6 +58,11 @@ impl<O: Float, W: Size> Decoded<O, W> {
     /// - The lines of a `seen` row lie in bounds of the operand, up to `end_line` where there is
     ///   one, which starts a word.
     /// - The tile's values are packed.
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, on scales that vary along a row, and on a window
+    /// [`read_unchecked`](Self::read_unchecked) refuses.
     pub fn hold(
         &self,
         row: usize,
@@ -69,28 +71,39 @@ impl<O: Float, W: Size> Decoded<O, W> {
         seen: bool,
         #[comptime] end_line: Option<usize>,
     ) -> HeldLines {
+        assert_read_untested(&self.window);
         hold_lines::<W>(&self.window, row, first_line, lines, seen, end_line)
     }
 
-    /// Line `line` of `held`, counted from the first it holds, decoded under no scale: its row's
-    /// is [`row_scale_unchecked`](Self::row_scale_unchecked), for the reader to multiply what it
-    /// sums the line into.
+    /// The lines `held` keeps, for this tile to decode: the same words, read through this tile's
+    /// table and under its scale of row `row`. What a reader takes of one run of words that two
+    /// tiles read.
     ///
     /// # Assumptions
     ///
-    /// - `held` was read by [`hold`](Self::hold) from the words this tile reads, at lines this
-    ///   wide.
-    pub fn held_line(&self, held: &HeldLines, #[comptime] line: usize) -> Vector<O, W> {
-        decode_held_line::<O, W>(&self.window, held, line)
-    }
-
-    /// What every value of row `row` is multiplied by, read untested.
+    /// - `held` was read by [`hold`](Self::hold), with the same `row` and `seen`, from a tile that
+    ///   reads the words this one does, at lines this wide.
     ///
     /// # Panics
     ///
     /// As the kernel expands, on scales that vary along a row.
-    pub fn row_scale_unchecked(&self, row: usize) -> f32 {
-        read_row_scale(&self.window, row)
+    pub fn hold_again(&self, held: &HeldLines, row: usize, seen: bool) -> HeldLines {
+        HeldLines {
+            words: held.words,
+            scale: held_row_scale(&self.window, row, seen),
+            blocks: comptime!(held.blocks),
+        }
+    }
+
+    /// Line `line` of `held`, counted from the first it holds, decoded as
+    /// [`read_unchecked`](Self::read_unchecked) serves it: under its row's scale.
+    ///
+    /// # Assumptions
+    ///
+    /// - `held` was read by this tile's [`hold`](Self::hold) or [`hold_again`](Self::hold_again),
+    ///   or by a window's of it, at lines this wide.
+    pub fn held_line(&self, held: &HeldLines, #[comptime] line: usize) -> Vector<O, W> {
+        decode_held_line::<O, W>(&self.window, held, line)
     }
 }
 
@@ -99,6 +112,9 @@ impl<O: Float, W: Size> Decoded<O, W> {
 #[derive(CubeType)]
 pub struct HeldLines {
     words: Array<u32>,
+    /// What every value of the row is multiplied by: every level of its scales, one where it lies
+    /// under none, and zero where the row was not seen.
+    scale: f32,
     #[cube(comptime)]
     blocks: LineBlocks,
 }
@@ -129,6 +145,16 @@ impl LineBlocks {
     fn word_count(self) -> usize {
         self.block_count * self.words_per_block
     }
+
+    /// Where line `line` of the run, `width` values wide, lies in it: its first word, and the
+    /// first of its values among that word's.
+    fn place_of(self, line: usize, width: usize) -> (usize, usize) {
+        let block = line / self.lines_per_block;
+        (
+            block * self.words_per_block,
+            line % self.lines_per_block * width,
+        )
+    }
 }
 
 #[cube]
@@ -155,6 +181,16 @@ pub fn decoded<O: Float, W: Size>(this: &Tile) -> Decoded<O, W> {
         window: this.clone(),
         line: PhantomData,
     }
+}
+
+/// Panics as the kernel expands where `window`'s reads must be checked.
+#[cube]
+fn assert_read_untested(window: &Tile) {
+    let provable = window.guard_provable();
+    comptime!(assert!(
+        provable,
+        "Tile::decoded: a clamped or backward window's reads are checked, never untested"
+    ));
 }
 
 /// The `line`-th line of row `row` of a plain `window`, read under `guard`.
@@ -263,7 +299,7 @@ fn hold_lines<W: Size>(
         held[w] = 0u32;
     }
     if seen {
-        let row = row_coords(row, &space);
+        let coords = row_coords(row, &space);
         #[unroll]
         for b in 0..blocks.block_count {
             let line = first_line + b * blocks.lines_per_block;
@@ -273,7 +309,7 @@ fn hold_lines<W: Size>(
             };
             if !ended {
                 let start = line_start(line, width, comptime!(per_word as u32), bits);
-                let mut first = row.clone();
+                let mut first = coords.clone();
                 first.push(start.along);
                 #[unroll]
                 for w in 0..blocks.words_per_block {
@@ -287,6 +323,7 @@ fn hold_lines<W: Size>(
     }
     HeldLines {
         words: held,
+        scale: held_row_scale(window, row, seen),
         blocks,
     }
 }
@@ -302,44 +339,49 @@ fn decode_held_line<O: Float, W: Size>(
     let blocks = comptime!(held.blocks);
     let width = W::value();
     let fields = comptime!(packed_field(packing).per_word().min(width));
-    let first_word = comptime!(line / blocks.lines_per_block * blocks.words_per_block);
-    let first_field = comptime!(line % blocks.lines_per_block * width);
+    let (first_word, first_field) = comptime!(blocks.place_of(line, width));
     let size!(NF) = fields;
     let mem = window.mem("Decoded::held_line");
     let decoder = Decoder::new(packing, comptime!(DecodeSite::Registers));
 
-    let mut values = Vector::<O, W>::empty();
+    let mut values = Vector::<f32, W>::empty();
     #[unroll]
     for w in 0..blocks.words_per_block {
         let word = Vector::<u32, Const<1>>::new(held.words[first_word + w]);
-        let values_of_word =
-            values_of_fields::<NF>(mem.codebook(), &decoder, word, comptime!(first_field));
+        let values_of_word = values_of_fields::<NF>(mem.codebook(), &decoder, word, first_field);
         #[unroll]
         for j in 0..fields {
-            values.insert(w * fields + j, O::cast_from(values_of_word.extract(j)));
+            values.insert(w * fields + j, values_of_word.extract(j));
         }
     }
-    values
+    decoder.scaled::<f32, O, W>(values, held.scale)
 }
 
-/// [`Decoded::row_scale_unchecked`] of `window`'s row `row`.
+/// [`HeldLines::scale`] of `window`'s row `row`.
 #[cube]
-fn read_row_scale(window: &Tile, row: usize) -> f32 {
+fn held_row_scale(window: &Tile, row: usize, seen: bool) -> f32 {
     let space = comptime!(window.placement().space.clone());
-    let along = comptime!(space.dimension_at(space.rank() - 1));
+    let along = space.dimension_at(space.rank() - 1);
     let varies = window.carried_scales().varies_along(along);
     comptime!(assert!(
         !varies,
-        "Decoded::row_scale_unchecked: the scales vary along {along:?}, so a row lies under several"
+        "Decoded::hold: the scales vary along {along:?}, so a held row lies under several"
     ));
-    let mut at = row_coords(row, &space);
-    at.push(0u32);
-    let decoder = Decoder::new(window.packing(), comptime!(DecodeSite::Registers));
-    decoder.scale::<f32>(window.carried_scales().at_coords(
-        &at,
-        space.clone(),
-        comptime!(Guard::Proved),
-    ))
+    let scaled = window.carried_scales().scaled();
+    let mut scale = 0.0f32;
+    if seen {
+        if comptime!(scaled) {
+            let mut first = row_coords(row, &space);
+            first.push(0u32);
+            scale =
+                window
+                    .carried_scales()
+                    .at_coords(&first, space.clone(), comptime!(Guard::Proved));
+        } else {
+            scale = 1.0;
+        }
+    }
+    scale
 }
 
 /// What one load of a packed `window` covers: one word along the innermost dimension.
@@ -491,6 +533,13 @@ mod tests {
     #[test]
     fn a_held_line_wider_than_a_word_keeps_every_word() {
         assert_eq!(LineBlocks::new(2, 8, 4), blocks(2, 1, 2));
+    }
+
+    /// A line starts its block's word at the values of the lines before it there.
+    #[test]
+    fn a_held_line_is_placed_in_its_block() {
+        assert_eq!(blocks(2, 2, 1).place_of(3, 4), (1, 4));
+        assert_eq!(blocks(2, 1, 2).place_of(1, 8), (2, 0));
     }
 
     /// A line narrower than a word sits up the word by the bits of the fields before it.

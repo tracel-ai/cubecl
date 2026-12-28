@@ -21,7 +21,7 @@ use cubecl::{
 use cubecl_common::{e2m1, e4m3, e5m2};
 
 use crate::tile::uncut;
-use cubecl_tile::kind::{Decoded, Field};
+use cubecl_tile::kind::{Decoded, Field, HeldLines};
 use cubecl_tile::layout::PhysicalAxisMap;
 use cubecl_tile::*;
 use half::f16;
@@ -2333,33 +2333,48 @@ enum LineRead {
     /// Held as its words with the `lines` of its run, then decoded (`Decoded::hold`), its table
     /// read from shared memory where `codebook_staged`.
     Held { lines: usize, codebook_staged: bool },
+    /// Held as its words by a tile under no scale, for the tile under them to decode
+    /// (`Decoded::hold_again`).
+    HeldAgain { lines: usize },
+    /// Added to the line a row that is not seen holds in its place.
+    HeldBesideUnseen { lines: usize },
 }
 
-/// Line `line` of row `row`, decoded out of the run of `lines` lines that holds it, under the
-/// row's scale.
+/// The run of `lines` lines that holds line `line` of row `row`.
 #[cube]
-fn read_held_line<N: Size>(
+fn hold_run_of<N: Size>(
     decoded: &Decoded<f32, N>,
     row: usize,
     line: usize,
     #[comptime] row_lines: usize,
     #[comptime] lines: usize,
-) -> Vector<f32, N> {
-    let held = decoded.hold(
+    seen: bool,
+) -> HeldLines {
+    decoded.hold(
         row,
         line / lines * lines,
         lines,
-        true,
-        comptime!((!row_lines.is_multiple_of(lines)).then_some(row_lines)),
-    );
+        seen,
+        (!row_lines.is_multiple_of(lines)).then_some(row_lines),
+    )
+}
+
+/// Line `line` of its row, decoded out of the run of `lines` lines `held` keeps.
+#[cube]
+fn line_of_run<N: Size>(
+    decoded: &Decoded<f32, N>,
+    held: &HeldLines,
+    line: usize,
+    #[comptime] lines: usize,
+) -> Vector<f32, N> {
     let mut value = Vector::<f32, N>::empty();
     #[unroll]
     for k in 0..lines {
         if line % lines == k {
-            value = decoded.held_line(&held, k);
+            value = decoded.held_line(held, k);
         }
     }
-    value * Vector::new(decoded.row_scale_unchecked(row))
+    value
 }
 
 /// Every line of `input`, `lines` a row, read into registers decoded, a unit a line, and stored
@@ -2392,8 +2407,22 @@ fn decoded_lines<N: Size>(
         output[at] = match read {
             LineRead::Masked => decoded.read(row, line),
             LineRead::Untested => decoded.read_unchecked(row, line),
-            LineRead::Held { lines: held, .. } => {
-                read_held_line::<N>(&decoded, row, line, lines, held)
+            LineRead::Held { lines: run, .. } => {
+                let held = hold_run_of::<N>(&decoded, row, line, lines, run, true);
+                line_of_run::<N>(&decoded, &held, line, run)
+            }
+            LineRead::HeldAgain { lines: run } => {
+                let (bare, _) = input.factor();
+                let bare = bare.decoded::<f32, N>();
+                let held = hold_run_of::<N>(&bare, row, line, lines, run, true);
+                let held = decoded.hold_again(&held, row, true);
+                line_of_run::<N>(&decoded, &held, line, run)
+            }
+            LineRead::HeldBesideUnseen { lines: run } => {
+                let held = hold_run_of::<N>(&decoded, row, line, lines, run, true);
+                let unseen = hold_run_of::<N>(&decoded, row, line, lines, run, false);
+                line_of_run::<N>(&decoded, &held, line, run)
+                    + line_of_run::<N>(&decoded, &unseen, line, run)
             }
         };
     }
@@ -2441,6 +2470,23 @@ fn a_held_line_matches_the_copy() {
         };
         check_decoded_lines(Field::Index { bits }, width, read);
     }
+}
+
+/// **Words one tile holds decode under another's scale.** The tile that holds them lies under
+/// none.
+#[test]
+fn a_line_held_by_another_tile_decodes_under_its_own_scale() {
+    check_decoded_lines(QuantValue::Q4S.into(), 2, LineRead::HeldAgain { lines: 4 });
+}
+
+/// **A row that is not seen decodes to zeros**, whatever its codes and its table.
+#[test]
+fn a_held_line_of_a_row_not_seen_is_zero() {
+    check_decoded_lines(
+        Field::Index { bits: 4 },
+        4,
+        LineRead::HeldBesideUnseen { lines: 2 },
+    );
 }
 
 /// **A held line looks its fields up in a table staged in shared memory**, of more entries than
