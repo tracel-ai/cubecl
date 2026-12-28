@@ -103,7 +103,7 @@ impl Codebook {
         }
     }
 
-    /// The entry each of `indices` names.
+    /// The entry each of `indices` names, in the table these values index.
     pub fn entries_of<V: Size>(&self, indices: Vector<u32, V>) -> Vector<f32, V> {
         look_up::<u32, f32, V>(self, indices)
     }

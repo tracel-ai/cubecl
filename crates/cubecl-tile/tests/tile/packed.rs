@@ -2377,6 +2377,48 @@ fn line_of_run<N: Size>(
     value
 }
 
+/// Line `line` of row `row`, held in its run of `lines` lines.
+#[cube]
+fn read_held<N: Size>(
+    decoded: &Decoded<f32, N>,
+    row: usize,
+    line: usize,
+    #[comptime] row_lines: usize,
+    #[comptime] lines: usize,
+    seen: bool,
+) -> Vector<f32, N> {
+    let held = hold_run_of::<N>(decoded, row, line, row_lines, lines, seen);
+    line_of_run::<N>(decoded, &held, line, lines)
+}
+
+/// [`read_held`] of a seen row of `input`, its words held by the tile under none of its scales.
+#[cube]
+fn read_held_by_another<N: Size>(
+    input: &Tile,
+    row: usize,
+    line: usize,
+    #[comptime] row_lines: usize,
+    #[comptime] lines: usize,
+) -> Vector<f32, N> {
+    let (bare, _) = input.factor();
+    let held = hold_run_of::<N>(&bare.decoded::<f32, N>(), row, line, row_lines, lines, true);
+    let decoded = input.decoded::<f32, N>();
+    let held = decoded.hold_again(&held, row, true);
+    line_of_run::<N>(&decoded, &held, line, lines)
+}
+
+/// `input`, its table where `read` looks its fields up.
+#[cube]
+fn with_table_of(input: Tile, #[comptime] read: LineRead) -> Tile {
+    match read {
+        LineRead::Held {
+            codebook_staged: true,
+            ..
+        } => input.with_codebook_staged(),
+        _ => input,
+    }
+}
+
 /// Every line of `input`, `lines` a row, read into registers decoded, a unit a line, and stored
 /// in `output`.
 #[cube(launch)]
@@ -2388,18 +2430,7 @@ fn decoded_lines<N: Size>(
     #[comptime] read: LineRead,
 ) {
     let input = input.tile(&space);
-    let codebook_staged = comptime!(matches!(
-        read,
-        LineRead::Held {
-            codebook_staged: true,
-            ..
-        }
-    ));
-    let input = if codebook_staged {
-        input.with_codebook_staged()
-    } else {
-        input
-    };
+    let input = with_table_of(input, read);
     let decoded = input.decoded::<f32, N>();
     let at = ABSOLUTE_POS;
     let (row, line) = (at / lines, at % lines);
@@ -2408,21 +2439,14 @@ fn decoded_lines<N: Size>(
             LineRead::Masked => decoded.read(row, line),
             LineRead::Untested => decoded.read_unchecked(row, line),
             LineRead::Held { lines: run, .. } => {
-                let held = hold_run_of::<N>(&decoded, row, line, lines, run, true);
-                line_of_run::<N>(&decoded, &held, line, run)
+                read_held::<N>(&decoded, row, line, lines, run, true)
             }
             LineRead::HeldAgain { lines: run } => {
-                let (bare, _) = input.factor();
-                let bare = bare.decoded::<f32, N>();
-                let held = hold_run_of::<N>(&bare, row, line, lines, run, true);
-                let held = decoded.hold_again(&held, row, true);
-                line_of_run::<N>(&decoded, &held, line, run)
+                read_held_by_another::<N>(&input, row, line, lines, run)
             }
             LineRead::HeldBesideUnseen { lines: run } => {
-                let held = hold_run_of::<N>(&decoded, row, line, lines, run, true);
-                let unseen = hold_run_of::<N>(&decoded, row, line, lines, run, false);
-                line_of_run::<N>(&decoded, &held, line, run)
-                    + line_of_run::<N>(&decoded, &unseen, line, run)
+                read_held::<N>(&decoded, row, line, lines, run, true)
+                    + read_held::<N>(&decoded, row, line, lines, run, false)
             }
         };
     }

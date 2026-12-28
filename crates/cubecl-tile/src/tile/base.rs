@@ -989,6 +989,11 @@ impl Tile {
     /// looks up many values takes once, before it windows the tile. The copy takes four bytes an
     /// entry, and the cube's units fill it together and synchronize.
     ///
+    /// # Assumptions
+    ///
+    /// - Every unit of the cube calls it.
+    /// - The tile's values index a table.
+    ///
     /// # Panics
     ///
     /// As the kernel expands, on values that index no table.
