@@ -3,6 +3,7 @@ pub mod byte_permute;
 pub mod cmp;
 pub mod constant;
 mod dispatch;
+pub mod dp4a;
 pub mod general;
 pub mod insert;
 pub mod math;
