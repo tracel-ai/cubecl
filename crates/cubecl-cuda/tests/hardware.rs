@@ -1,8 +1,12 @@
 //! What the runtime reads off the device it opens.
 
+use cubecl_core::{
+    ir::{ElemType, FloatKind, IntKind},
+    throughput::{ThroughputKey, ThroughputMode},
+};
 use cubecl_cuda::CudaRuntime;
 use cubecl_server::runtime::Runtime;
-use cubecl_std::throughput::measure_device_peaks;
+use cubecl_std::throughput::{measure_device_peaks, measure_peak_throughput};
 
 /// The L2 is reported as the last-level cache: every NVIDIA GPU has one, and a
 /// consumer that sizes a read past the cache reads past an assumed size
@@ -34,4 +38,25 @@ fn every_device_peak_measures_on_cuda() {
             "peak {key:?} should report a positive rate, got {value:?}"
         );
     }
+}
+
+/// No NVIDIA part issues `i32` multiply-adds faster than `f32` ones, so a rate well past theirs is
+/// a probe the compiler folded.
+#[test]
+fn i32_arithmetic_is_not_folded() {
+    let client = CudaRuntime::client(&Default::default());
+    let ops_per_s = |dtype| {
+        let key = ThroughputKey {
+            mode: ThroughputMode::ComputeDirect { dtype },
+        };
+        measure_peak_throughput(&client, key)
+            .expect("plain arithmetic should measure")
+            .ops_per_s()
+    };
+    let float = ops_per_s(ElemType::Float(FloatKind::F32));
+    let integer = ops_per_s(ElemType::Int(IntKind::I32));
+    assert!(
+        integer < 2.0 * float,
+        "`i32` at {integer:.3e} ops/s against `f32` at {float:.3e}"
+    );
 }

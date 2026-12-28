@@ -4,8 +4,8 @@ use crate::shared::offline_kernels::{
     ProductA, Wait, bf16_math_kernel, byte_permutes_kernel, carried_sum_around_walk_kernel,
     counted_walk_kernel, fence_poll_kernel, fence_send_kernel, fragment_registers_kernel,
     keep_largest_kernel, keep_largest_rounds_kernel, mma_rounds_kernel, nested_calls_kernel,
-    nested_calls_with_source_kernel, plane_moves_kernel, relay_kernel, scale_kernel,
-    strided_walk_kernel, struct_fields_kernel, tally_kernel, tile_product_kernel,
+    nested_calls_with_source_kernel, packed_dot_products_kernel, plane_moves_kernel, relay_kernel,
+    scale_kernel, strided_walk_kernel, struct_fields_kernel, tally_kernel, tile_product_kernel,
 };
 use crate::target::LlvmTarget;
 use crate::{PlironArtifact, PlironCompiler, PlironOptions, nvptx::ptx_version::PtxVersion};
@@ -23,6 +23,15 @@ use std::ffi::CStr;
 fn a_byte_permute_is_a_prmt() {
     let ptx = ptx_of(byte_permutes_kernel(), 60);
     assert_eq!(ptx.matches("prmt.b32").count(), 2, "{ptx}");
+}
+
+/// From `sm_61` a packed dot product is the part's own instruction; before it, the polyfill.
+#[test]
+fn a_packed_dot_product_is_a_dp4a_on_the_part_that_has_it() {
+    let ptx = ptx_of(packed_dot_products_kernel(), 61);
+    assert_eq!(ptx.matches("dp4a.s32.s32").count(), 1, "{ptx}");
+    let ptx = ptx_of(packed_dot_products_kernel(), 60);
+    assert!(!ptx.contains("dp4a"), "{ptx}");
 }
 
 #[test]
