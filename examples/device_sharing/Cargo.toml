@@ -21,5 +21,7 @@ wgpu = ["cubecl/wgpu"]
 cubecl = { workspace = true, default-features = true }
 half = { workspace = true }
 
-sum_things = { path = "../sum_things" }
 wgpu = { workspace = true, features = ["fragile-send-sync-non-atomic-wasm"] }
+
+[dev-dependencies]
+sum_things = { path = "../sum_things" }

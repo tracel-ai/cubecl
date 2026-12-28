@@ -19,6 +19,8 @@ mod part;
 mod peer_binder;
 mod profiler;
 mod reader;
+#[cfg(all(test, multi_threading))]
+mod reader_tests;
 mod transferrer;
 
 pub use base::Client;

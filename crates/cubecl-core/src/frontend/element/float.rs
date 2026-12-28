@@ -1,5 +1,6 @@
+use cubecl::prelude::Scope;
 use cubecl_ir::{
-    ConstantValue, ElemType, Scope,
+    ConstantValue, ElemType,
     types::scalar::{BFloat16Type, Float16Type, Float32Type, Float64Type},
 };
 use half::{bf16, f16};
@@ -84,19 +85,46 @@ pub trait Float:
     }
 }
 
-#[cube]
-pub trait FloatOps: CubePartialOrd + Sized {
+pub trait FloatOps:
+    CubePartialOrd + Sized + cubecl::prelude::CubeType<ExpandType: FloatOpsExpand>
+{
     fn min(self, other: Self) -> Self {
         cubecl::prelude::min(self, other)
     }
-
     fn max(self, other: Self) -> Self {
         cubecl::prelude::max(self, other)
     }
-
     fn clamp(self, min: Self, max: Self) -> Self {
         clamp(self, min, max)
     }
+    fn __expand_min(
+        scope: &Scope,
+        this: NativeExpand<Self>,
+        other: NativeExpand<Self>,
+    ) -> NativeExpand<Self> {
+        this.__expand_min_method(scope, other)
+    }
+    fn __expand_max(
+        scope: &Scope,
+        this: NativeExpand<Self>,
+        other: NativeExpand<Self>,
+    ) -> NativeExpand<Self> {
+        this.__expand_max_method(scope, other)
+    }
+    fn __expand_clamp(
+        scope: &Scope,
+        this: NativeExpand<Self>,
+        min: NativeExpand<Self>,
+        max: NativeExpand<Self>,
+    ) -> NativeExpand<Self> {
+        this.__expand_clamp_method(scope, min, max)
+    }
+}
+#[allow(clippy::too_many_arguments)]
+pub trait FloatOpsExpand {
+    fn __expand_min_method(self, scope: &Scope, other: Self) -> Self;
+    fn __expand_max_method(self, scope: &Scope, other: Self) -> Self;
+    fn __expand_clamp_method(self, scope: &Scope, min: Self, max: Self) -> Self;
 }
 
 impl<T: Float> FloatOps for T {}

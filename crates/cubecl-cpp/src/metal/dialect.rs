@@ -1,12 +1,7 @@
-use super::arch::MetalArchitecture;
-use crate::shared::{CppValue, SupportedMmaCombinations};
-use cubecl_core::ir::{
-    ElemType, FloatKind,
-    dialect::{
-        general::PrintfOp,
-        synchronization::{ScheduleBarrierOp, SyncOp, SyncPlaneStorageOp, SyncScope},
-    },
-    features::MmaConfig,
+use crate::shared::CppValue;
+use cubecl_core::ir::dialect::{
+    general::PrintfOp,
+    synchronization::{ScheduleBarrierOp, SyncOp, SyncPlaneStorageOp, SyncScope},
 };
 use itertools::Itertools;
 
@@ -79,46 +74,3 @@ metal_op!(SyncPlaneStorageOp, |_, _| {
 
 // MSL has no way to fence its compiler's scheduler.
 metal_op!(ScheduleBarrierOp, |_, _| String::new());
-
-// Coop Matrices dialect
-
-pub fn supported_cmma_combinations_metal(_arch: &MetalArchitecture) -> SupportedMmaCombinations {
-    let types = vec![
-        (
-            ElemType::Float(FloatKind::F16),
-            ElemType::Float(FloatKind::F16),
-            ElemType::Float(FloatKind::F16),
-        ),
-        (
-            ElemType::Float(FloatKind::F16),
-            ElemType::Float(FloatKind::F16),
-            ElemType::Float(FloatKind::F32),
-        ),
-        (
-            ElemType::Float(FloatKind::BF16),
-            ElemType::Float(FloatKind::BF16),
-            ElemType::Float(FloatKind::BF16),
-        ),
-        (
-            ElemType::Float(FloatKind::BF16),
-            ElemType::Float(FloatKind::BF16),
-            ElemType::Float(FloatKind::F32),
-        ),
-        (
-            ElemType::Float(FloatKind::F32),
-            ElemType::Float(FloatKind::F32),
-            ElemType::Float(FloatKind::F32),
-        ),
-    ];
-    types
-        .into_iter()
-        .map(|(a_type, b_type, cd_type)| MmaConfig {
-            a_type,
-            b_type,
-            cd_type,
-            m: 8,
-            n: 8,
-            k: 8,
-        })
-        .collect()
-}

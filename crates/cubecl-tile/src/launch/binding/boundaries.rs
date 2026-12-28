@@ -55,11 +55,13 @@ impl Boundaries {
         };
 
         // Whether coordinate dimension `pa` is checked whole lines at a time without clipping one:
-        // it is a single concrete dimension, the map never reaches below its start, and `width`
-        // divides its extent, so every line lies wholly before the edge or wholly past it. Only a
-        // zeroing mask is tested a line at a time, as a clamp moves each element; and only one this
-        // launch's extent decides, since under `AnyExtent` the kernel serves extents the width need
-        // not divide.
+        // the map never reaches below its start, and every vector line lies wholly before the edge
+        // or wholly past it. For a single concrete dimension, `width` divides its extent; for
+        // flattened dimensions (finest first), every dimension finer than the coarsest is settled
+        // and their combined stride is a positive multiple of `width`, so no line crosses a coarse
+        // edge. Only a zeroing mask is tested a line at a time, as a clamp moves each element; and
+        // only one this launch's extent decides, since under `AnyExtent` the kernel serves extents
+        // the width need not divide.
         let one_extent = !matches!(policy, Some(BoundaryPolicy::AnyExtent(_)));
         let whole_lines = |pa: usize| {
             one_extent
@@ -71,6 +73,17 @@ impl Boundaries {
                     .flattened_dimensions(concrete)
                     .is_some_and(|dimensions| match dimensions.as_slice() {
                         [dimension] => concrete.extent(*dimension).is_multiple_of(width),
+                        [inner @ .., _outer] if !inner.is_empty() => {
+                            inner.iter().all(|dimension| !overhangs.contains(dimension))
+                                && inner
+                                    .iter()
+                                    .try_fold(1usize, |stride, &dimension| {
+                                        stride.checked_mul(concrete.extent(dimension))
+                                    })
+                                    .is_some_and(|stride| {
+                                        stride > 0 && stride.is_multiple_of(width)
+                                    })
+                        }
                         _ => false,
                     })
         };
@@ -161,5 +174,51 @@ mod tests {
         let concrete = Space::new(&[(OH, 8), (RH, 3), (CI, 4)]);
         let boundaries = Boundaries::new(None, &p, &[OH, RH, CI], &concrete, &[], 1).unwrap();
         assert_eq!(boundaries.modes.as_slice(), &[Some(Boundary::Zero), None]);
+    }
+
+    #[test]
+    fn a_flattened_outer_overhang_checks_whole_lines_when_inner_stride_divides_width() {
+        const M: Dimension = Dimension(0);
+        const KB: Dimension = Dimension(1);
+        const KI: Dimension = Dimension(2);
+        let p = Projection::new(
+            &[M, KB, KI],
+            &[
+                PhysicalAxisMap::of(M),
+                PhysicalAxisMap::affine(&[(KB, 32), (KI, 1)]),
+            ],
+        );
+        let concrete = Space::new(&[(M, 4), (KB, 90), (KI, 32)]);
+
+        let ok = Boundaries::new(None, &p, &[M, KB, KI], &concrete, &[KB], 8).unwrap();
+        assert_eq!(ok.modes.as_slice(), &[None, Some(Boundary::Zero)]);
+
+        // An inner overhang can wrap across the block boundary and cut a line.
+        assert_eq!(
+            Boundaries::new(None, &p, &[M, KB, KI], &concrete, &[KI], 8).err(),
+            Some(Decline::UncheckableVectorEdge)
+        );
+
+        // An inner stride that `width` does not divide can straddle the coarse edge.
+        let narrow_inner = Projection::new(
+            &[M, KB, KI],
+            &[
+                PhysicalAxisMap::of(M),
+                PhysicalAxisMap::affine(&[(KB, 12), (KI, 1)]),
+            ],
+        );
+        let narrow_concrete = Space::new(&[(M, 4), (KB, 90), (KI, 12)]);
+        assert_eq!(
+            Boundaries::new(
+                None,
+                &narrow_inner,
+                &[M, KB, KI],
+                &narrow_concrete,
+                &[KB],
+                8
+            )
+            .err(),
+            Some(Decline::UncheckableVectorEdge)
+        );
     }
 }

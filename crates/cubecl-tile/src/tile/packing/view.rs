@@ -3,7 +3,6 @@
 
 use std::marker::PhantomData;
 
-use cubecl::ir::FloatKind;
 use cubecl::ir::VectorSize;
 use cubecl::ir::types::Fp8Format;
 use cubecl::post_processing::fp4::{e2m1_words_to_f16, e2m1_words_to_f16_placed};
@@ -14,6 +13,7 @@ use cubecl::post_processing::minifloat::{
 use cubecl::prelude::barrier::Barrier;
 use cubecl::quant::scheme::QuantValue;
 use cubecl::{e2m1x2, e4m3, e5m2};
+use cubecl::{ir::FloatKind, unexpanded};
 use cubecl_std::quant::fp4::{e2m1_packed_bits_to_float, float_to_e2m1_bits};
 
 use crate::operand::packing::{Field, Packing};
@@ -680,6 +680,30 @@ impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> VectorizedExp
 impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static> ViewOperations<Vector<F, NF>, C>
     for PackedView<'a, NQ, F, NF, C>
 {
+    fn read(&self, _: C) -> Vector<F, NF> {
+        unexpanded!()
+    }
+    fn read_checked(&self, _: C) -> Vector<F, NF> {
+        unexpanded!()
+    }
+    fn read_masked(&self, _: C, _: Vector<F, NF>) -> Vector<F, NF> {
+        unexpanded!()
+    }
+    fn read_unchecked(&self, _: C) -> Vector<F, NF> {
+        unexpanded!()
+    }
+    fn as_linear_slice(&self, _: C, _: C) -> &[Vector<F, NF>] {
+        unexpanded!()
+    }
+    fn tensor_map_load(&self, _: &Barrier, _: &mut [Vector<F, NF>], _: C) {
+        unexpanded!()
+    }
+    fn shape(&self) -> C {
+        unexpanded!()
+    }
+    fn is_in_bounds(&self, _: C) -> bool {
+        unexpanded!()
+    }
 }
 
 impl<'a, NQ: Size, F: Numeric, NF: Size, C: Coordinates + 'static>

@@ -2,7 +2,7 @@ use core::fmt::{self, Display, Write};
 
 use cubecl_core::prelude::Visibility;
 use cubecl_ir::{
-    AddressSpace, CanMaterialize, GlobalState, Pure,
+    AddressSpace, CanMaterialize, Pure,
     attributes::{
         ATTR_BUFFER_BINDING, ATTR_BUFFER_IO, BufferBindingAttr, BufferIOAttr, EntrypointInterface,
         FuncInterface,
@@ -352,13 +352,14 @@ pub struct ComputeShader {
     /// kernel's, not the shader's.
     pub io: Vec<BufferIOAttr>,
     pub shared_memory_size: usize,
-    pub ctx: Context,
+    /// The emitted WGSL source, rendered once during compilation so the IR context is dropped
+    /// before sharing the representation across threads.
+    pub source: String,
 }
 
 impl Display for ComputeShader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let module = self.ctx.aux_ty::<GlobalState>().module;
-        write!(f, "{}", module.to_wgsl(&self.ctx))
+        f.write_str(&self.source)
     }
 }
 

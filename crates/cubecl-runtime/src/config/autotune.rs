@@ -41,11 +41,15 @@ pub struct AutotuneConfig {
     #[serde(default)]
     pub disable_short_circuit: bool,
 
-    /// Whether to skip racing candidates and elect the first candidate in plan order that warms up
-    /// without error.
+    /// Whether to skip racing candidates and elect the first candidate in plan order that accepts
+    /// the call without error, suppressing live throughput probes during planning.
     ///
     /// Existing entries in the persistent store still serve their keys; an unmeasured winner is
-    /// kept in memory only and never written to the persistent store.
+    /// kept in memory only and never written to the persistent store. No warmup or race runs to
+    /// catch asynchronous server compilation or register-spill failures: callers assume the first
+    /// planned candidate that returns `Ok` can compile and launch on the target device, as an
+    /// asynchronous failure otherwise taints the output, counts as a work compilation failure, and
+    /// leaves that candidate cached as the winner.
     #[serde(default)]
     pub disable_races: bool,
 

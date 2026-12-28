@@ -944,6 +944,34 @@ pub trait Server:
         stream_id: StreamId,
     ) -> Result<(), ServerError>;
 
+    /// Like [`check`](Self::check), parking behind deferred launches when the server batches
+    /// compilation instead of resolving them on arrival.
+    ///
+    /// Returns `Ok(None)` when the check completed immediately with no failures,
+    /// `Ok(Some(future))` whenever pending launches were queued ahead of the check (including
+    /// when this call triggers their resolution) so the outcome surfaces through `future`, or
+    /// `Err` when an immediate check found failures. By default, runs [`check`](Self::check)
+    /// immediately and returns `Ok(None)`.
+    ///
+    /// # Guarantees
+    ///
+    /// - Performs no device barrier.
+    /// - Checks `handles` against all launches issued before this call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error immediately or through the returned future for buffer failures on
+    /// `handles` ([`ServerError::Several`], or another [`ServerError`] from the server), or a
+    /// [`ServerError`] when awaiting a returned future whose server dropped or whose preceding
+    /// batch panicked while waiting.
+    fn check_async(
+        &mut self,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
+    ) -> Result<Option<DynFut<Result<(), ServerError>>>, ServerError> {
+        self.check(handles, stream_id).map(|()| None)
+    }
+
     /// Executes the `kernel` over the given memory `handles`.
     ///
     /// Kernels have mutable access to every resource they are given
@@ -999,8 +1027,9 @@ pub trait Server:
 
     /// [`graph_prepare`](Server::graph_prepare) a retry of the recording just
     /// refused on `stream_id` for keeping a buffer it placed as a temporary,
-    /// or for missing more launch infos than its planning run left room for,
-    /// and answer whether there was one: nothing is prepared otherwise.
+    /// for finding no page for an allocation, or for missing more launch infos
+    /// than its planning run left room for, and answer whether there was one:
+    /// nothing is prepared otherwise.
     ///
     /// The refused recording's allocations place the retry's first planning
     /// run, so that run grows the room apart for every buffer the recording

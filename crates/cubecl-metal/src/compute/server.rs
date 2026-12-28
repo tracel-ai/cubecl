@@ -10,10 +10,12 @@ use crate::compute::driver::MetalBindings;
 use crate::compute::{Captures, Command, Window};
 use crate::{
     compute::context::MetalContext,
-    compute::pipelines::{MetalCompiledKernel, MetalPipelines},
+    compute::pipelines::{MetalCompiledKernel, MetalDeviceLoader},
     compute::stream::MetalEventStreamSyncer,
     memory::MetalStorage,
 };
+use cubecl_common::future::{self, DynFut};
+use cubecl_common::stream::StreamId;
 use cubecl_common::{
     bytes::Bytes,
     profile::{Duration, Instant, ProfileDuration, ProfileTicks},
@@ -28,10 +30,8 @@ use cubecl_core::{
         ServerUtilities,
     },
 };
-use cubecl_environment::future::{self, DynFut};
-use cubecl_environment::stream::StreamId;
 use cubecl_server::command::{CommandIssuer, DeviceStream, PeerLaunch, Refused};
-use cubecl_server::compiler::{ArtifactId, KernelLoader};
+use cubecl_server::compiler::{ArtifactId, KernelLoader, SharedKernel};
 use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::{
     execution::LaunchMode,
@@ -58,6 +58,7 @@ pub type MetalServer = DeferredServer<MetalComputeServer>;
 /// Eager Metal compute server wrapped by [`DeferredServer`] as [`MetalServer`].
 #[derive(Debug)]
 pub struct MetalComputeServer {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
     context: MetalContext,
     streams: MultiStream<MetalEventStreamSyncer>,
     pub(crate) utilities: Arc<ServerUtilities>,
@@ -83,10 +84,16 @@ impl MetalComputeServer {
             device.clone(),
             (*utilities.properties).clone(),
             compilation_options,
+            logger.clone(),
         );
 
-        let backend =
-            MetalEventStreamSyncer::new(device, mem_props, mem_config, logger.clone(), captures);
+        let backend = MetalEventStreamSyncer::new(
+            device.clone(),
+            mem_props,
+            mem_config,
+            logger.clone(),
+            captures,
+        );
 
         let config = {
             use cubecl_server::config::RuntimeConfig;
@@ -95,6 +102,7 @@ impl MetalComputeServer {
         let max_stream_count = config.streaming.max_stream_count;
 
         Self {
+            device,
             context,
             streams: MultiStream::new(logger, backend, max_stream_count),
             utilities,
@@ -257,7 +265,7 @@ impl Server for MetalComputeServer {
     ) -> Result<Vec<Bytes>, ServerError> {
         // Unnecessary: shared storage gives direct CPU access to GPU buffers.
         Err(IoError::UnsupportedIoOperation {
-            backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+            backtrace: cubecl_common::backtrace::BackTrace::capture(),
         }
         .into())
     }
@@ -353,7 +361,7 @@ impl Server for MetalComputeServer {
     }
 
     fn compile_queued(&mut self) {
-        self.context.compile_queued(&self.utilities.logger);
+        self.context.compile_queued();
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -534,15 +542,34 @@ impl Server for MetalComputeServer {
     }
 
     fn memory_report(&mut self, stream_id: StreamId) -> Option<StreamMemoryReport> {
+        // A stream that was never created has no memory to report.
+        self.streams.get_mut(&stream_id)?;
+        // The stream exists, so resolving it creates nothing and cannot fail.
         self.issue_command(stream_id)
             .ok()
             .map(|mut command| command.memory_report())
     }
 
+    fn stream_ids(&self) -> Vec<StreamId> {
+        self.streams.stream_ids().collect()
+    }
+
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.issue_command(stream_id)?;
-        command.memory_cleanup()?;
-        command.stream().complete_import_releases()
+        {
+            let mut command = self.issue_command(stream_id)?;
+            command.memory_cleanup()?;
+            command.stream().complete_import_releases()?;
+        }
+        self.kernels().evict_unrecorded();
+        Ok(())
+    }
+
+    fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
+        let budget = self.device.recommendedMaxWorkingSetSize();
+        let allocated = self.device.currentAllocatedSize() as u64;
+        let unified = self.device.hasUnifiedMemory();
+        let host_available = unified.then(unified_host_available_bytes).flatten();
+        available_device_bytes(budget, allocated, host_available)
     }
 
     fn allocation_mode(&mut self, mode: MemoryAllocationMode, stream_id: StreamId) {
@@ -561,9 +588,9 @@ impl CommandIssuer for MetalComputeServer {
 }
 
 impl DeferredRunner for MetalComputeServer {
-    type Target = MetalPipelines;
+    type Target = MetalDeviceLoader;
 
-    fn kernels(&mut self) -> &mut KernelLoader<MetalPipelines> {
+    fn kernels(&mut self) -> &mut KernelLoader<MetalDeviceLoader> {
         self.context.kernels_mut()
     }
 
@@ -575,7 +602,15 @@ impl DeferredRunner for MetalComputeServer {
         kernel: &dyn CubeKernel,
         id: &ArtifactId<()>,
     ) -> Result<MetalCompiledKernel, LaunchError> {
-        self.context.load(kernel, id, &self.utilities.logger)
+        self.context.load(kernel, id)
+    }
+
+    fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<()>,
+    ) -> Result<MetalCompiledKernel, LaunchError> {
+        self.context.load_owned(kernel, id)
     }
 
     unsafe fn dispatch_loaded(
@@ -671,5 +706,117 @@ impl ServerStorage for MetalComputeServer {
         self.streams.ensure_written([&binding].into_iter())?;
         let mut command = self.command(stream_id, [&binding].into_iter())?;
         Ok(command.managed_resource(binding)?)
+    }
+}
+
+/// Available Metal working-set bytes, bounded by `host_available` on unified-memory hosts and
+/// returning `None` when the device reports a zero working-set budget.
+fn available_device_bytes(budget: u64, allocated: u64, host_available: Option<u64>) -> Option<u64> {
+    if budget == 0 {
+        return None;
+    }
+    let metal_available = budget.saturating_sub(allocated);
+    Some(match host_available {
+        Some(host) => metal_available.min(host),
+        None => metal_available,
+    })
+}
+
+/// Free plus reclaimable RAM reported by Mach (`host_statistics64`) on unified-memory Apple hosts,
+/// bounded by XNU's `kern.memorystatus_level` pressure ceiling when available. Metal's
+/// `currentAllocatedSize` counts buffers, heaps and indirect command buffers for this process
+/// alone, omitting compiled Metal pipeline wired memory, host RSS, and other processes sharing
+/// the unified pool.
+fn unified_host_available_bytes() -> Option<u64> {
+    static HOST_PORT: std::sync::OnceLock<libc::mach_port_t> = std::sync::OnceLock::new();
+    // SAFETY: `mach_host_self` returns a valid host port send right; cached once for the process
+    // lifetime so no send right is leaked across calls.
+    let host = *HOST_PORT.get_or_init(|| unsafe {
+        #[allow(deprecated)]
+        libc::mach_host_self()
+    });
+    // SAFETY: `vm_statistics64_data_t` is a C POD struct of integer counters valid when zeroed.
+    let mut vm: libc::vm_statistics64_data_t = unsafe { core::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: `host` is the cached Mach host port and `vm` holds `HOST_VM_INFO64_COUNT` integer
+    // words matching `HOST_VM_INFO64`.
+    let status = unsafe {
+        libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            core::ptr::addr_of_mut!(vm).cast::<libc::integer_t>(),
+            &mut count,
+        )
+    };
+    if status != libc::KERN_SUCCESS {
+        return None;
+    }
+    // SAFETY: `vm_page_size` is an immutable system-initialized Mach global.
+    let page_size = unsafe { libc::vm_page_size as u64 };
+    // Both `free_count` and `external_page_count` include `speculative_count`, so subtract it once
+    // before summing clean free, reclaimable file-backed, purgeable, and cold compressor pages.
+    let reclaimable_pages = u64::from(vm.free_count)
+        .saturating_sub(u64::from(vm.speculative_count))
+        .saturating_add(u64::from(vm.external_page_count))
+        .saturating_add(u64::from(vm.purgeable_count))
+        .saturating_add(u64::from(vm.compressor_page_count));
+    let reclaimable_bytes = reclaimable_pages.saturating_mul(page_size);
+    let pressure_cap = unified_host_pressure_cap_bytes();
+    Some(match pressure_cap {
+        Some(cap) => reclaimable_bytes.min(cap),
+        None => reclaimable_bytes,
+    })
+}
+
+/// System-wide available RAM ceiling derived from XNU's `kern.memorystatus_level` (0..=100) and
+/// `hw.memsize`, ensuring cold compressed pages are never counted as available when swap/memory
+/// pressure is actually high.
+fn unified_host_pressure_cap_bytes() -> Option<u64> {
+    let memsize = sysctl_scalar::<u64>(c"hw.memsize")?;
+    let level = sysctl_scalar::<i32>(c"kern.memorystatus_level")?;
+    let clamped = u64::try_from(level).ok()?.min(100);
+    Some(memsize / 100 * clamped + (memsize % 100) * clamped / 100)
+}
+
+fn sysctl_scalar<T: Default>(name: &core::ffi::CStr) -> Option<T> {
+    let mut value = T::default();
+    let mut size = core::mem::size_of::<T>();
+    // SAFETY: `name` is NUL-terminated and `value` points to `size` writable bytes.
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            core::ptr::addr_of_mut!(value).cast(),
+            &mut size,
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && size == core::mem::size_of::<T>()).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_working_set_budget_reports_unknown_availability() {
+        assert_eq!(available_device_bytes(0, 0, Some(1024)), None);
+    }
+
+    #[test]
+    fn discrete_gpu_uses_metal_working_set_headroom() {
+        assert_eq!(available_device_bytes(1000, 300, None), Some(700));
+    }
+
+    #[test]
+    fn unified_host_availability_caps_metal_headroom() {
+        assert_eq!(available_device_bytes(1000, 300, Some(500)), Some(500));
+        assert_eq!(available_device_bytes(1000, 300, Some(900)), Some(700));
+    }
+
+    #[test]
+    fn unified_host_statistics_report_nonzero_available_ram() {
+        let available = unified_host_available_bytes().expect("host_statistics64 succeeds");
+        assert!(available > 0);
     }
 }

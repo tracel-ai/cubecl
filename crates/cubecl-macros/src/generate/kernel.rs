@@ -14,7 +14,7 @@ use crate::{
     parse::{
         kernel::{
             DefinedGeneric, ExecutionMode, KernelBody, KernelFn, Launch, anon_lifetime_to_static,
-            map_type_normalized, strip_ref,
+            map_type_normalized, strip_ref, tuple_to_binding,
         },
         signature::KernelReturns,
     },
@@ -91,7 +91,7 @@ impl KernelFn {
 
         let name = &self.full_name;
 
-        let (debug_source, debug_params) = if self.context.debug_symbols {
+        let (debug_source, debug_params) = if self.context.debug_capture.is_enabled() {
             let debug_source = frontend_type("debug_source_expand");
             // Only full debug data embeds the source, so other builds don't carry every file.
             let full = self.args.forces_full_debug_info();
@@ -114,13 +114,15 @@ impl KernelFn {
             } else {
                 quote_spanned! {self.span=> file!(), #source_text, line!(), column!()}
             };
-            let debug_source = quote_spanned! {self.span=>
+            let frame_stmt = quote_spanned! {self.span=>
                 let __cube_frame = #debug_source(scope, #name, #position);
             };
+            let capture = self.context.debug_capture;
+            let debug_source = capture.gate_stmt(frame_stmt);
             let debug_params = sig
                 .runtime_params()
                 .map(|it| &it.name)
-                .map(|name| name_debug_var(&name.to_string(), &quote![#name]))
+                .map(|name| capture.gate_stmt(name_debug_var(&name.to_string(), &quote![#name])))
                 .collect();
             (debug_source, debug_params)
         } else {
@@ -314,6 +316,11 @@ impl Launch {
                 true => quote![self.#name.clone()],
                 false => {
                     let mut mapped = it.ty.clone();
+                    // A tuple is a single launch argument, expanded as a whole by
+                    // `<(T0, ..) as LaunchArg>::expand`, so it must be passed as the
+                    // binding itself rather than mapped element by element, which
+                    // would turn `u: (F, F)` into `(u, u)`.
+                    tuple_to_binding(&mut mapped, name);
                     match map_type_normalized(&mut mapped, &|_| parse_quote![#name]) {
                         Ok(()) => quote![#mapped],
                         Err(err) => err.into_compile_error(),

@@ -334,12 +334,12 @@ fn kernel_test_shared_freed_in_a_loop(out: &mut [u32], rounds: u32, #[comptime] 
     }
 }
 
-/// Shared memory freed inside a loop is taken by what the same round declares after it: two arrays
-/// of five eighths of a cube's shared memory each fit, every round, and pass the right values.
+/// Checks that units exchange the expected values on every loop iteration when the
+/// second shared array reuses the first array's storage.
 ///
-/// Generated only for a runtime whose launch counts shared memory as the allocator lays it out
-/// ([`testgen_shared_freed_in_a_loop`]): one that counts every declaration apart refuses the
-/// launch, as a CPU runtime and wgpu do.
+/// Each array uses five eighths of the cube's shared memory budget. Only enable
+/// [`crate::testgen_shared_freed_in_a_loop`] where the compiler accounts for reuse, since
+/// counting the arrays separately would exceed the device limit.
 pub fn test_shared_freed_in_a_loop<R: Runtime>(client: Client) {
     let units = 32u32;
     let rounds = 3u32;
@@ -449,17 +449,15 @@ fn kernel_test_workgroup_uniform_load_vec<N: Size>(out: &mut [Vector<f32, N>]) {
 pub fn test_workgroup_uniform_load_vec<R: Runtime>(client: Client) {
     let lanes = 4usize;
     let max_cube_count = std::cmp::min(64, client.properties().hardware.max_units_per_cube);
-    let output = client.create_from_slice(f32::as_bytes(&vec![
-        0.0f32;
-        max_cube_count as usize * lanes
-    ]));
+    let len = max_cube_count as usize * lanes;
+    let output = client.create_from_slice(f32::as_bytes(&vec![0.0f32; len]));
 
     kernel_test_workgroup_uniform_load_vec::launch(
         &client,
         CubeCount::Static(1, 1, 1),
         CubeDim::new_2d(max_cube_count / 2, 2),
         lanes,
-        unsafe { BufferArg::from_raw_parts(output.clone(), 64) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), len) },
     );
 
     let actual = client.read_one_unchecked(output);

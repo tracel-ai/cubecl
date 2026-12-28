@@ -11,9 +11,7 @@ use cubecl_ir::{Scope, VectorSize};
 pub trait List<T: CubePrimitive>:
     SliceOperator<T> + CubeIndex<usize, Output = T> + CubeIndexMut<usize, Output = T> + Vectorized
 {
-    fn len(&self) -> usize {
-        unexpanded!();
-    }
+    fn len(&self) -> usize;
 }
 
 pub trait Vectorized: CubeType<ExpandType: VectorizedExpand> {

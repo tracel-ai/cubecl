@@ -9,5 +9,9 @@ fn main() {
     // Setup cfg aliases
     cfg_aliases! {
         multi_threading: { all(feature = "std", not(target_family = "wasm")) },
+        // Targets with a working `thread_local!` (includes single-threaded wasm with std).
+        stream_local: { feature = "std" },
+        // Tokio runtime support (never on wasm).
+        tokio_rt: { all(feature = "tokio", not(target_family = "wasm")) },
     }
 }

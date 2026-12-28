@@ -124,7 +124,15 @@ impl ThroughputCache {
 /// The namespace a device of `runtime` reporting `properties` keeps its measured peaks under.
 #[cfg(persistence)]
 fn device_namespace(runtime: &str, properties: &DeviceProperties) -> Namespace {
-    PROBES.namespace(&device_name(runtime, properties))
+    probes_namespace(&device_name(runtime, properties))
+}
+
+/// The namespace the cache named `name` stores its peaks under. The probes are kernels, so peaks
+/// measured at a lower optimization level are kept apart from the default level's.
+#[cfg(persistence)]
+fn probes_namespace(name: &str) -> Namespace {
+    let opt_level = CubeClRuntimeConfig::get().compilation.opt_level;
+    PROBES.namespace(&opt_level.tag_namespace(name, '@'))
 }
 
 /// Whether `bundle` holds a readable peak for every key in `keys` under `namespace`.
@@ -190,7 +198,7 @@ impl<K: ThroughputCacheKey> ThroughputCache<K> {
             values: HashMap::new(),
             #[cfg(persistence)]
             stored: (!CubeClRuntimeConfig::get().throughput.disable_cache)
-                .then(|| Store::new(StoreOptions::new().storage(PROBES.namespace(name)))),
+                .then(|| Store::new(StoreOptions::new().storage(probes_namespace(name)))),
         }
     }
 

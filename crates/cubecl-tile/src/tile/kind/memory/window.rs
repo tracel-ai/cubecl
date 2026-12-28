@@ -281,6 +281,14 @@ impl SourceWindow {
     }
 }
 
+/// Adds a signed `origin` and unsigned `offset`, clamping negative results to zero without
+/// branching.
+#[cube]
+fn shift_signed_to_unsigned(origin: i32, offset: u32) -> u32 {
+    let abs = origin.plus(offset.cast::<i32>());
+    select(abs >= 0i32, abs.cast::<u32>(), 0u32)
+}
+
 #[cube]
 impl Layout for Window {
     type Coordinates = CoordsDyn;
@@ -291,12 +299,12 @@ impl Layout for Window {
 
         #[unroll]
         for i in 0..self.origin.len() {
-            let abs = self.origin.at(i).plus(pos[i].cast::<i32>());
-            // Branchless: this runs per tap of every gathered read.
+            // Branchless: this runs per tap of every gathered read. Keep unsigned arithmetic pure
+            // when the origin cannot be negative so downstream div/mod optimizations stay intact.
             let shifted = if comptime!(self.signed) {
-                select(abs >= 0i32, abs.cast::<u32>(), 0u32)
+                shift_signed_to_unsigned(self.origin.at(i), pos[i])
             } else {
-                abs.cast::<u32>()
+                self.origin.at(i).cast::<u32>().plus(pos[i])
             };
             let shifted = match comptime!(self.boundaries.get(i).copied().flatten()) {
                 Some(Boundary::Clamp) => self.clamped(shifted, i),

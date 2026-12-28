@@ -10,6 +10,7 @@ use cubecl_ir::{
     try_cast_ty,
 };
 use cubecl_opt::passes::uniformity::{DEVICE_UNIFORM, op_dyn_uniformity};
+use pliron::value::DefiningEntity;
 use pliron_spirv::{
     ext::printf,
     ops::{self, InBoundsAccessChainOp, LoadOp},
@@ -22,6 +23,7 @@ use crate::{
     ops::{
         base::{binop_to_spirv_dialect, unop_to_spirv_dialect},
         builtin::const_int32,
+        convert::copy,
         to_spirv_dialect::ToSpirvDialectOp,
     },
     types::ty_to_spirv_dialect,
@@ -45,15 +47,24 @@ impl ToSpirvDialectOp for general::ReinterpretCastOp {
             .lookup_most_recent_type(input)
             .unwrap_or_else(|| input.get_type(ctx));
         let out_ty = ty_to_spirv_dialect(ctx, self.get_result(ctx).get_type(ctx));
-        // Emulated fp8 and u8 share one SPIR-V type, and a same-type bitcast is invalid.
-        if ty_to_spirv_dialect(ctx, from_ty) == out_ty {
+        let same_ty = ty_to_spirv_dialect(ctx, from_ty) == out_ty;
+        if same_ty && out_ty.deref(ctx).is::<PointerType>() {
+            // No cast goes by what a pointer points at.
             rewriter.replace_operation_with_values(ctx, op, vec![input]);
-        } else {
-            let new_op = ops::BitcastOp::new(ctx, out_ty, input);
-            rewriter.append_op(ctx, &new_op);
-            rewriter.replace_operation(ctx, op, new_op.get_operation());
-            decorate_uniform(ctx, new_op.get_operation(), uniformity);
+            return Ok(());
         }
+        let value = if same_ty {
+            // Signed and unsigned integers share one SPIR-V type, as emulated fp8 and u8 do, and a
+            // same-type bitcast is invalid.
+            copy(ctx, rewriter, input, out_ty)
+        } else {
+            let bitcast = ops::BitcastOp::new(ctx, out_ty, input);
+            rewriter.append_op_with_result(ctx, &bitcast)
+        };
+        if let DefiningEntity::Op(new_op) = value.defining_entity() {
+            decorate_uniform(ctx, new_op, uniformity);
+        }
+        rewriter.replace_operation_with_values(ctx, op, vec![value]);
         Ok(())
     }
 }

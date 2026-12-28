@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 use super::*;
 use crate::tensor::layout::{Coordinates, VirtualLayout, VirtualLayoutExpand};
 use cubecl::prelude::*;
-use cubecl_core::{self as cubecl, prelude::barrier::Barrier};
+use cubecl_core::{self as cubecl, prelude::barrier::Barrier, unexpanded};
 
 #[derive(CubeType)]
 pub struct VirtualView<T: CubePrimitive, C: Coordinates, S: Coordinates, V: ViewOperations<T, S>> {
@@ -101,6 +101,30 @@ macro_rules! impl_virtual_read {
         where
             V: $trait<T, S>,
         {
+            fn read(&self, _: C) -> T {
+                unexpanded!()
+            }
+            fn read_checked(&self, _: C) -> T {
+                unexpanded!()
+            }
+            fn read_masked(&self, _: C, _: T) -> T {
+                unexpanded!()
+            }
+            fn read_unchecked(&self, _: C) -> T {
+                unexpanded!()
+            }
+            fn as_linear_slice(&self, _: C, _: C) -> &[T] {
+                unexpanded!()
+            }
+            fn tensor_map_load(&self, _: &Barrier, _: &mut [T], _: C) {
+                unexpanded!()
+            }
+            fn shape(&self) -> C {
+                unexpanded!()
+            }
+            fn is_in_bounds(&self, _: C) -> bool {
+                unexpanded!()
+            }
         }
 
         impl<T: CubePrimitive, C: Coordinates, S: Coordinates, V> ViewOperationsExpand<T, C>
@@ -220,6 +244,18 @@ impl<T: CubePrimitive, C: Coordinates, S: Coordinates, V> ViewOperationsMut<T, C
 where
     V: ViewOperationsMut<T, S>,
 {
+    fn write(&self, _: C, _: T) {
+        unexpanded!()
+    }
+    fn write_checked(&self, _: C, _: T) {
+        unexpanded!()
+    }
+    fn as_linear_slice_mut(&self, _: C, _: C) -> &mut [T] {
+        unexpanded!()
+    }
+    fn tensor_map_store(&self, _: &[T], _: C) -> Pending<()> {
+        unexpanded!()
+    }
 }
 
 impl<T: CubePrimitive, C: Coordinates, S: Coordinates, V> ViewOperationsMutExpand<T, C>

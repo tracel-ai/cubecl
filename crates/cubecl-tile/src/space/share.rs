@@ -95,8 +95,7 @@ impl SplitShare {
     ///
     /// # Assumptions
     ///
-    /// `space` is the level's whole space, not the operand's projection, and `spanned` is a
-    /// subspace of it.
+    /// `space` holds every dimension `level` cuts, and `spanned` holds the operand's dimensions.
     pub fn new(level: &Level, space: &Space, spanned: &Space) -> SplitShare {
         match level.coverage() {
             Coverage::Walk => SplitShare::Whole,

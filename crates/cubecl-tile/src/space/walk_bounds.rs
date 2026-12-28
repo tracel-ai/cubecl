@@ -69,8 +69,7 @@ pub(crate) fn walk_within_bounds<B: WalkBoundedExpand>(
     };
     let level = this.path().next();
     let mut walk = Walk::__expand_of(scope, &sized, level.clone(), this.clone());
-    *walk.run_mut() = run
-        .filter(|&dimension| level.dimensions().eq([dimension]) && !level.is_reversed(dimension));
+    *walk.run_mut() = run.filter(|&dimension| level.steps_alone_in_order(dimension));
     // A walk stepping the run itself is as long as the run, empty for an empty one.
     match (bounds.entry_in_range(), walk.run()) {
         (Some(in_range), None) => over_what_is_held::expand(scope, walk, in_range),

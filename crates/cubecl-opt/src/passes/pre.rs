@@ -1,7 +1,7 @@
 use core::fmt;
 
 use alloc::collections::VecDeque;
-use cubecl_environment::collections::HashMap;
+use cubecl_common::collections::HashMap;
 use cubecl_ir::{
     dialect::{BlockPtrExt, general::PoisonOp},
     interfaces::{

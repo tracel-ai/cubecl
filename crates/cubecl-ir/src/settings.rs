@@ -33,7 +33,6 @@ impl Dim3 {
     }
 
     /// Create a new `Dim3` with the given x, y and z.
-    /// This is equivalent to the [new](Dim3::new) function.
     pub const fn new_3d(x: u32, y: u32, z: u32) -> Self {
         Self { x, y, z }
     }
@@ -126,7 +125,7 @@ pub enum FloatContraction {
 /// A backend that knows a binding is this small can address it with a 32-bit byte offset from a
 /// base shared by the whole launch, rather than a 64-bit address per access: on AMD GPUs, a load
 /// with its base in scalar registers. A launch marks a binding only when the device reports
-/// [`Features::narrow_bindings`](crate::Features::narrow_bindings), so on every other device the
+/// [`Features::narrow_bindings`](crate::features::Features::narrow_bindings), so on every other device the
 /// set is empty and the kernel compiles as if it did not exist.
 ///
 /// # Guarantees

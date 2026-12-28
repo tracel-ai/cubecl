@@ -516,6 +516,31 @@ impl Level {
         self.coverage != Coverage::Walk && self.shared_by.is_none() && self.cuts.contains(dimension)
     }
 
+    /// Whether each instance at this level may take multiple tiles along `dimension`, stepping
+    /// through them rather than holding one fixed tile on the grid.
+    pub(crate) fn steps(&self, dimension: Dimension) -> bool {
+        let Some(count) = self.count(dimension) else {
+            return false;
+        };
+        if self.coverage == Coverage::Walk || self.shared_by.is_some() {
+            return true;
+        }
+        match self.launch_order() {
+            Some(order) => order.cap().is_some(),
+            None => matches!(count, Count::AllAcross(_) | Count::InTurns { .. }),
+        }
+    }
+
+    /// Whether this level steps `dimension` in ascending order and steps no other dimension;
+    /// other dimensions may still be distributed one tile per worker on the grid.
+    pub(crate) fn steps_alone_in_order(&self, dimension: Dimension) -> bool {
+        self.steps(dimension)
+            && !self.is_reversed(dimension)
+            && self
+                .dimensions()
+                .all(|other| other == dimension || !self.steps(other))
+    }
+
     /// The grid axis `dimension` rides on a cube level: batches on `Z`, the others `X`, `Y`, `Z`
     /// in the order named.
     pub(crate) fn cube_axis(&self, dimension: Dimension) -> Option<CubeAxis> {
@@ -688,5 +713,70 @@ mod tests {
     #[should_panic = "a level states each of its dimensions once"]
     fn a_dimension_named_twice_is_refused() {
         let _ = Levels::leaf(&[(M, 16)]).cubes(&[M, M]).build();
+    }
+
+    #[test]
+    fn steps_alone_in_order_admits_single_walk_and_distributed_across_levels() {
+        let batch = Dimension(3);
+        let walk_one = Levels::leaf(&[(M, 16), (K, 16)]).walk_every(&[K]).build();
+        assert!(walk_one[0].steps_alone_in_order(K));
+        assert!(!walk_one[0].steps_alone_in_order(M));
+
+        let interleaved_cubes = Levels::leaf(&[(M, 16), (N, 8), (K, 32), (batch, 1)])
+            .cubes(&[M, N, K])
+            .across(K, 4)
+            .interleaved(K)
+            .batches(&[batch])
+            .build();
+        assert!(interleaved_cubes[0].steps_alone_in_order(K));
+        assert!(!interleaved_cubes[0].steps_alone_in_order(M));
+        assert!(!interleaved_cubes[0].steps_alone_in_order(batch));
+
+        let contiguous_cubes = Levels::leaf(&[(M, 16), (K, 32)])
+            .cubes(&[M, K])
+            .across(K, 4)
+            .reversed(M)
+            .build();
+        assert!(contiguous_cubes[0].steps_alone_in_order(K));
+
+        let shared_one = Levels::leaf(&[(K, 32)]).cubes(&[K]).shared_by(4).build();
+        assert!(shared_one[0].steps_alone_in_order(K));
+
+        let unit_turns = Level::copied_by(ComputeScope::Cube, Some(64));
+        assert!(unit_turns.steps_alone_in_order(COPIED_LINE_DIMENSION));
+    }
+
+    #[test]
+    fn steps_alone_in_order_refuses_reversed_multi_stepped_and_grid_levels() {
+        let walk_two = Levels::leaf(&[(M, 16), (K, 16)])
+            .walk_every(&[M, K])
+            .build();
+        assert!(!walk_two[0].steps_alone_in_order(K));
+
+        let grid_cubes = Levels::leaf(&[(M, 16), (K, 32)]).cubes(&[M, K]).build();
+        assert!(!grid_cubes[0].steps_alone_in_order(K));
+
+        let reversed_k = Levels::leaf(&[(M, 16), (K, 32)])
+            .cubes(&[M, K])
+            .across(K, 4)
+            .interleaved(K)
+            .reversed(K)
+            .build();
+        assert!(!reversed_k[0].steps_alone_in_order(K));
+
+        let two_across = Level::new(
+            Coverage::Distribute(ComputeScope::Cube),
+            &[
+                (M, 16, Count::AllAcross(2), Spread::Contiguous),
+                (K, 32, Count::AllAcross(4), Spread::Contiguous),
+            ],
+        );
+        assert!(!two_across.steps_alone_in_order(K));
+
+        let shared_two = Levels::leaf(&[(M, 16), (K, 32)])
+            .cubes(&[M, K])
+            .shared_by(4)
+            .build();
+        assert!(!shared_two[0].steps_alone_in_order(K));
     }
 }

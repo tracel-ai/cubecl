@@ -4,11 +4,35 @@ use crate::tensor::{
     r#virtual::{VirtualTensor, VirtualTensorExpand},
 };
 use cubecl::prelude::*;
-use cubecl_core::{self as cubecl, io::read_masked, prelude::barrier::Barrier};
+use cubecl_core::{self as cubecl, io::read_masked, prelude::barrier::Barrier, unexpanded};
 
 impl<T: Numeric, N: Size, IO: Clone> ViewOperations<Vector<T, N>, Coords1d>
     for VirtualTensor<T, N, IO>
 {
+    fn read(&self, _: Coords1d) -> Vector<T, N> {
+        unexpanded!()
+    }
+    fn read_checked(&self, _: Coords1d) -> Vector<T, N> {
+        unexpanded!()
+    }
+    fn read_masked(&self, _: Coords1d, _: Vector<T, N>) -> Vector<T, N> {
+        unexpanded!()
+    }
+    fn read_unchecked(&self, _: Coords1d) -> Vector<T, N> {
+        unexpanded!()
+    }
+    fn as_linear_slice(&self, _: Coords1d, _: Coords1d) -> &[Vector<T, N>] {
+        unexpanded!()
+    }
+    fn tensor_map_load(&self, _: &Barrier, _: &mut [Vector<T, N>], _: Coords1d) {
+        unexpanded!()
+    }
+    fn shape(&self) -> Coords1d {
+        unexpanded!()
+    }
+    fn is_in_bounds(&self, _: Coords1d) -> bool {
+        unexpanded!()
+    }
 }
 impl<T: Numeric, N: Size, IO: Clone> ViewOperationsExpand<Vector<T, N>, Coords1d>
     for VirtualTensorExpand<T, N, IO>
@@ -90,6 +114,18 @@ impl<T: Numeric, N: Size, IO: Clone> ViewOperationsExpand<Vector<T, N>, Coords1d
 impl<T: Numeric, N: Size> ViewOperationsMut<Vector<T, N>, Coords1d>
     for VirtualTensor<T, N, ReadWrite>
 {
+    fn write(&self, _: Coords1d, _: Vector<T, N>) {
+        unexpanded!()
+    }
+    fn write_checked(&self, _: Coords1d, _: Vector<T, N>) {
+        unexpanded!()
+    }
+    fn as_linear_slice_mut(&self, _: Coords1d, _: Coords1d) -> &mut [Vector<T, N>] {
+        unexpanded!()
+    }
+    fn tensor_map_store(&self, _: &[Vector<T, N>], _: Coords1d) -> Pending<()> {
+        unexpanded!()
+    }
 }
 impl<T: Numeric, N: Size> ViewOperationsMutExpand<Vector<T, N>, Coords1d>
     for VirtualTensorExpand<T, N, ReadWrite>

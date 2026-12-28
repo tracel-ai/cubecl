@@ -1504,6 +1504,17 @@ impl PlanePartition {
         }
     }
 
+    /// `(pair_edges, pair_grid)` for loading two neighbouring fragments along `along`.
+    fn pair_grid(
+        &self,
+        #[comptime] along: PairAxis,
+    ) -> comptime_type!(((usize, usize), (usize, usize))) {
+        comptime!(match along {
+            PairAxis::Rows => ((2 * self.rows, self.cols), (self.m_tiles / 2, self.n_tiles)),
+            PairAxis::Cols => ((self.rows, 2 * self.cols), (self.m_tiles, self.n_tiles / 2)),
+        })
+    }
+
     /// [`fill_from`](Self::fill_from) over a manual-mma grid: pairs where supported, else one
     /// fragment at a time.
     fn fill_mma_from<T: Numeric>(
@@ -1519,22 +1530,39 @@ impl PlanePartition {
             (0, _) => Some(PairAxis::Rows),
             _ => None,
         });
+        let paired = match along {
+            Some(dimension) => self.probe_mma_pair_from::<T>(frags, src, edges, dimension),
+            None => comptime!(None),
+        };
+        match comptime!(paired) {
+            Some((along, pairs, pair_level)) => {
+                self.fill_mma_pairs_from::<T>(frags, src, along, pairs, &pair_level, edges)
+            }
+            None => self.fill_mma_each_from::<T>(frags, src, load, level, edges),
+        }
+    }
+
+    /// Probe whether `src` supports paired `ldmatrix` loading along `dimension`, returning the
+    /// pair grid and level when supported.
+    fn probe_mma_pair_from<T: Numeric>(
+        &self,
+        frags: &Sequence<MmaData>,
+        src: &Tile,
+        #[comptime] edges: MatrixDimensions,
+        #[comptime] dimension: PairAxis,
+    ) -> comptime_type!(Option<(PairAxis, (usize, usize), Level)>) {
+        let (pair, pairs) = self.pair_grid(dimension);
+        let pair_level = comptime!(fragment_level(&src.placement().space, pair, pairs));
         let first = src.at(&Region::cell(
             comptime!(src.placement().depth),
             &src.placement().space,
-            level,
+            &pair_level,
             edges,
             0usize,
             0usize,
         ));
-        let pairs = match along {
-            Some(dimension) => frags.index(0usize).pairs_from::<T>(&first, dimension),
-            None => comptime!(false),
-        };
-        match comptime!(along.filter(|_| pairs)) {
-            Some(along) => self.fill_mma_pairs_from::<T>(frags, src, along, edges),
-            None => self.fill_mma_each_from::<T>(frags, src, load, level, edges),
-        }
+        let ok = frags.index(0usize).pairs_from::<T>(&first, dimension);
+        comptime!(ok.then_some((dimension, pairs, pair_level)))
     }
 
     /// [`fill_from`](Self::fill_from) over a manual-mma grid, one tile at a time.
@@ -1571,13 +1599,10 @@ impl PlanePartition {
         frags: &Sequence<MmaData>,
         src: &Tile,
         #[comptime] along: PairAxis,
+        #[comptime] pairs: (usize, usize),
+        #[comptime] level: &Level,
         #[comptime] edges: MatrixDimensions,
     ) {
-        let (pair, pairs) = comptime!(match along {
-            PairAxis::Rows => ((2 * self.rows, self.cols), (self.m_tiles / 2, self.n_tiles)),
-            PairAxis::Cols => ((self.rows, 2 * self.cols), (self.m_tiles, self.n_tiles / 2)),
-        });
-        let level = comptime!(fragment_level(&src.placement().space, pair, pairs));
         #[unroll]
         for pi in 0..pairs.0 {
             #[unroll]
@@ -1585,7 +1610,7 @@ impl PlanePartition {
                 let window = src.at(&Region::cell(
                     comptime!(src.placement().depth),
                     &src.placement().space,
-                    &level,
+                    level,
                     edges,
                     pi,
                     pj,

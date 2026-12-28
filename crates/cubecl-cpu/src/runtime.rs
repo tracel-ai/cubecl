@@ -179,7 +179,7 @@ impl DeviceService for CpuComputeServer {
             .cgroup_limits()
             .map(|g| g.total_memory)
             .unwrap_or(system.total_memory()) as usize;
-        let logger = cubecl_environment::sync::Arc::new(ServerLogger::default());
+        let logger = cubecl_common::sync::Arc::new(ServerLogger::default());
 
         let available_parallelism = std::thread::available_parallelism()
             .expect("the platform should report its available parallelism")
@@ -199,10 +199,12 @@ impl DeviceService for CpuComputeServer {
         // resident. GPU-like floor when the topology cannot be read.
         let max_shared_memory_size = affinity::l1d_cache_size().unwrap_or(64 * 1024);
         let native_f16 = host_has_f16_arithmetic();
-        let f16_evaluation = CubeClRuntimeConfig::get()
+        let runtime_config = CubeClRuntimeConfig::get();
+        let f16_evaluation = runtime_config
             .compilation
             .f16_evaluation
             .unwrap_or_else(|| F16Evaluation::for_native_f16(native_f16));
+        let opt_level = runtime_config.compilation.opt_level;
         let vector_registers = host_vector_registers();
         let load_width = vector_registers.width;
         let topology = HardwareProperties {
@@ -273,20 +275,14 @@ impl DeviceService for CpuComputeServer {
             logger,
             ContiguousMemoryLayoutPolicy::new(ALIGNMENT as usize),
         );
-        #[cfg(compilation_cache)]
-        let store = cubecl_server::compiler::ArtifactStore::new(
-            cubecl_server::compiler::ArtifactRoot::Cpu,
-            &fingerprint,
-        );
-
         CpuComputeServer::new(
             mem_properties,
             options.memory_config,
             f16_evaluation,
+            opt_level,
             Arc::new(utilities),
             captures,
-            #[cfg(compilation_cache)]
-            store,
+            fingerprint,
         )
     }
 

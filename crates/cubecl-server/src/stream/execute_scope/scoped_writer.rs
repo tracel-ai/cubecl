@@ -60,10 +60,11 @@ pub trait ScopedWriter: Sized {
     /// Settle `written` for work on `stream` that never started, failing with `error`: a read
     /// of one of its buffers fails on that error.
     ///
-    /// A race's launch refused before it ran claims nothing: its destinations keep the claims
-    /// they carried, and the race's next candidate writes them again. Claiming them would make
-    /// every later candidate that reads one skip and report this refusal as its own. A
-    /// measurement in flight and a recording window still hear of it.
+    /// A race's launch refused before it ran — or whose kernel panicked while expanding — claims
+    /// nothing: its destinations keep the claims they carried, and the race's next candidate writes
+    /// them again. Claiming them would make every later candidate that shares a buffer skip and
+    /// report this failure as its own. A measurement in flight and a recording window still hear of
+    /// it.
     ///
     /// # Guarantees
     ///
@@ -113,7 +114,8 @@ pub trait ScopedWriter: Sized {
     }
 }
 
-/// Whether `error` refused a race's launch before it ran.
+/// Whether `error` stopped a race's launch before it ran without tainting shared buffers: a
+/// refusal or an expansion panic drops only that candidate from its race.
 fn refused_by_race(error: &ServerError) -> bool {
-    error.is_refusal() && LaunchPurpose::running().is_race()
+    (error.is_refusal() || error.is_expansion_panic()) && LaunchPurpose::running().is_race()
 }

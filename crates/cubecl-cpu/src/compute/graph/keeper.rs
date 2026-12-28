@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
+use cubecl_common::stream::StreamId;
 use cubecl_core::server::BufferBinding;
-use cubecl_environment::stream::StreamId;
 use cubecl_server::id::GraphId;
 
 use super::CpuGraph;

@@ -1,5 +1,5 @@
 use crate::{
-    AddressType, ElemType, OpaqueType, SemanticType, Type,
+    AddressType, ElemType, FloatKind, IntKind, OpaqueType, SemanticType, Type, UIntKind,
     types::{LdMatrixForm, MatrixShape, StMatrixForm},
 };
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -51,6 +51,10 @@ pub struct Features {
     /// (`HostAtomicRange`): a wgpu device refuses that.
     #[cfg_attr(feature = "serde", serde(default))]
     pub host_memory_import: bool,
+    /// Whether the device can import a read-only file-backed range (`HostFileRange`) directly via
+    /// a clean read-only memory mapping without copying or dirtying host memory.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub file_memory_import: bool,
     /// Instructions the compiler lowers to a sequence of other instructions, where the device
     /// has none of its own. The instruction still works, but a caller choosing between ways to
     /// compute the same values can prefer one that does not reach for it.
@@ -101,6 +105,85 @@ pub struct Types {
     pub emulated_arithmetic: BTreeSet<ElemType>,
 }
 
+const BASELINE_GPU_SCALAR_TYPES: [ElemType; 15] = [
+    ElemType::Index,
+    ElemType::UInt(UIntKind::U8),
+    ElemType::UInt(UIntKind::U16),
+    ElemType::UInt(UIntKind::U32),
+    ElemType::UInt(UIntKind::U64),
+    ElemType::Int(IntKind::I8),
+    ElemType::Int(IntKind::I16),
+    ElemType::Int(IntKind::I32),
+    ElemType::Int(IntKind::I64),
+    ElemType::Float(FloatKind::BF16),
+    ElemType::Float(FloatKind::F16),
+    ElemType::Float(FloatKind::F32),
+    ElemType::Float(FloatKind::Flex32),
+    ElemType::Float(FloatKind::F64),
+    ElemType::Bool,
+];
+
+// Every target converts these, in software where it has no instruction for them: `ue8m0` is
+// the block scale of MXFP4 and MXFP8, so a device without it refuses both formats.
+const BASELINE_GPU_MINIFLOAT_TYPES: [FloatKind; 3] =
+    [FloatKind::E4M3, FloatKind::E5M2, FloatKind::UE8M0];
+
+const BASELINE_GPU_ATOMIC_TYPES: [ElemType; 5] = [
+    ElemType::Int(IntKind::I32),
+    ElemType::Int(IntKind::I64),
+    ElemType::UInt(UIntKind::U32),
+    ElemType::UInt(UIntKind::U64),
+    ElemType::Float(FloatKind::F32),
+];
+
+impl Types {
+    /// Baseline address, scalar, minifloat, and atomic type support shared by GPU backends
+    /// (CUDA, HIP, Metal).
+    ///
+    /// # Guarantees
+    ///
+    /// Returns a [`Types`] containing `U32` and `U64` addresses, every [`TypeUsage`] on the
+    /// baseline integer, float, index, and boolean scalars, `Conversion | Buffer` on `E4M3`,
+    /// `E5M2`, and `UE8M0`, and global and shared atomics with every [`AtomicUsage`] on `I32` and
+    /// `U32` and `Add | LoadStore | Exchange` on `I64`, `U64`, and `F32`.
+    pub fn gpu_baseline() -> Self {
+        let address = BTreeSet::from([AddressType::U32, AddressType::U64]);
+
+        let elem = BASELINE_GPU_SCALAR_TYPES
+            .into_iter()
+            .map(|ty| (ty, TypeUsage::all()))
+            .chain(BASELINE_GPU_MINIFLOAT_TYPES.into_iter().map(|kind| {
+                (
+                    ElemType::Float(kind),
+                    TypeUsage::Conversion | TypeUsage::Buffer,
+                )
+            }))
+            .collect();
+
+        let atomic: BTreeMap<Type, EnumSet<AtomicUsage>> = BASELINE_GPU_ATOMIC_TYPES
+            .into_iter()
+            .map(|ty| (Type::atomic(ty), baseline_gpu_atomic_usage(ty)))
+            .collect();
+
+        Self {
+            address,
+            elem,
+            shared_atomic: atomic.clone(),
+            atomic,
+            ..Self::default()
+        }
+    }
+}
+
+// Restricted to 32-bit integers because not every min/max/bitwise/CAS overload exists for
+// 64-bit and float atomics across the C++ dialects (CUDA, HIP, Metal).
+fn baseline_gpu_atomic_usage(ty: ElemType) -> EnumSet<AtomicUsage> {
+    match ty {
+        ElemType::Int(IntKind::I32) | ElemType::UInt(UIntKind::U32) => AtomicUsage::all(),
+        _ => AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange,
+    }
+}
+
 /// Matrix multiplication-related features
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
@@ -112,6 +195,9 @@ pub struct MatmulFeatures {
     /// [`cube_mma_reserved_shared_memory`](crate::HardwareProperties::cube_mma_reserved_shared_memory)
     /// to take this into account when generating a matmul config.
     pub cube_mma: BTreeSet<CubeMmaConfig>,
+    /// Cube MMA reads `A` and `B` from memory as it multiplies, so `execute` passes it views of
+    /// them instead of loading them first.
+    pub cube_mma_in_place: bool,
     /// The manual MMA feature enables cooperative matrix-multiply with manually managed data
     /// movement
     pub mma: BTreeSet<MmaConfig>,
@@ -465,5 +551,74 @@ impl Features {
     /// Whether the address type is supported in any way
     pub fn supports_address(&self, ty: impl Into<AddressType>) -> bool {
         self.types.address.contains(&ty.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_baseline_includes_32_and_64_bit_addresses() {
+        let types = Types::gpu_baseline();
+        assert_eq!(
+            types.address,
+            BTreeSet::from([AddressType::U32, AddressType::U64])
+        );
+    }
+
+    #[test]
+    fn gpu_baseline_enables_all_usages_for_baseline_scalars() {
+        let types = Types::gpu_baseline();
+        for ty in BASELINE_GPU_SCALAR_TYPES {
+            assert_eq!(types.elem.get(&ty), Some(&TypeUsage::all()), "{ty:?}");
+        }
+    }
+
+    #[test]
+    fn gpu_baseline_enables_conversion_and_buffer_for_minifloats_and_block_scales() {
+        let types = Types::gpu_baseline();
+        let expected = TypeUsage::Conversion | TypeUsage::Buffer;
+        for kind in BASELINE_GPU_MINIFLOAT_TYPES {
+            assert_eq!(
+                types.elem.get(&ElemType::Float(kind)),
+                Some(&expected),
+                "{kind:?}"
+            );
+        }
+        for scale in [
+            ScaleDtype::F32,
+            ScaleDtype::F16,
+            ScaleDtype::BF16,
+            ScaleDtype::UE8M0,
+            ScaleDtype::UE4M3,
+        ] {
+            let usage = types
+                .elem
+                .get(&ElemType::from_scale_dtype(scale))
+                .copied()
+                .unwrap_or_else(EnumSet::empty);
+            assert!(
+                usage.is_superset(expected),
+                "{scale:?} scales are not usable: {usage:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpu_baseline_registers_full_32_bit_and_reduced_64_bit_or_f32_atomics() {
+        let types = Types::gpu_baseline();
+        let reduced = AtomicUsage::Add | AtomicUsage::LoadStore | AtomicUsage::Exchange;
+        for (ty, expected) in [
+            (ElemType::Int(IntKind::I32), AtomicUsage::all()),
+            (ElemType::UInt(UIntKind::U32), AtomicUsage::all()),
+            (ElemType::Int(IntKind::I64), reduced),
+            (ElemType::UInt(UIntKind::U64), reduced),
+            (ElemType::Float(FloatKind::F32), reduced),
+        ] {
+            let atomic = Type::atomic(ty);
+            assert_eq!(types.atomic.get(&atomic), Some(&expected), "{ty:?}");
+            assert_eq!(types.shared_atomic.get(&atomic), Some(&expected), "{ty:?}");
+        }
     }
 }

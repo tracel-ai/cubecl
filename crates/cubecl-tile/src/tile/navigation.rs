@@ -200,9 +200,8 @@ fn window_factor(
 }
 
 #[cube]
-pub fn read_page_entry(this: &Tile, region: &Region) -> PageEntry {
-    let cut = this.at(region);
-    match &cut.kind() {
+pub fn pinned_page_entry(this: &Tile) -> PageEntry {
+    match &this.kind() {
         TileKind::Memory(g) => g.layout().pinned_entry(),
         TileKind::TmaGmem(_)
         | TileKind::Procedural(_)
@@ -210,6 +209,12 @@ pub fn read_page_entry(this: &Tile, region: &Region) -> PageEntry {
         | TileKind::PlaneTile(_)
         | TileKind::PlanePartition(_) => PageEntry::unlisted(),
     }
+}
+
+#[cube]
+pub fn read_page_entry(this: &Tile, region: &Region) -> PageEntry {
+    let cut = this.at(region);
+    pinned_page_entry(&cut)
 }
 
 #[cube]

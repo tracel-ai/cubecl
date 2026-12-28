@@ -131,6 +131,34 @@ pub struct MultiplyAccumulateOp {
 }
 synchronizes!(MultiplyAccumulateOp, SyncScope::Plane);
 
+/// `acc += lhs · rhs` over a cube-scoped accumulator, reading `lhs` (`m × k`) and `rhs` (`k × n`)
+/// from memory as it multiplies, each at its stride and laid out as its layout says.
+#[cube_op(name = "matrix.multiply_accumulate_from")]
+#[result_ty(none)]
+#[op_traits(CanMaterialize, HasSideEffects)]
+pub struct MultiplyAccumulateFromOp {
+    pub lhs: Value,
+    pub lhs_stride: Value,
+    pub rhs: Value,
+    pub rhs_stride: Value,
+    pub acc: Value,
+    pub lhs_layout: MatrixLayoutAttr,
+    pub rhs_layout: MatrixLayoutAttr,
+}
+synchronizes!(MultiplyAccumulateFromOp, SyncScope::Cube);
+
+#[op_interface_impl]
+impl MemoryEffectsOp for MultiplyAccumulateFromOp {
+    fn memory_effects(&self, ctx: &Context) -> Vec<MemoryEffect> {
+        vec![
+            MemoryEffect::Read((self.lhs(ctx), Extent::Unknown).into()),
+            MemoryEffect::Read((self.rhs(ctx), Extent::Unknown).into()),
+            MemoryEffect::Read(MemoryLocation::exact_pointer(self.acc(ctx))),
+            MemoryEffect::Write(MemoryLocation::exact_pointer(self.acc(ctx))),
+        ]
+    }
+}
+
 /// Cast a matrix from one type to another.
 /// Note: Unlike most matrix ops, this does not have implicit synchronization because there's no
 /// coordination between threads.

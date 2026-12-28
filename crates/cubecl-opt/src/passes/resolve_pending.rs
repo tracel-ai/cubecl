@@ -13,7 +13,7 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use cubecl_environment::collections::{HashMap, HashSet};
+use cubecl_common::collections::{HashMap, HashSet};
 use cubecl_ir::{
     dialect::{
         branch::ReturnOp,

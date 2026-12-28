@@ -4,9 +4,9 @@ use crate::device::{
         CallError, DeviceHandleSpec, ServiceCloseError, ServiceCreationError, SpawnedCall, exit,
     },
 };
+use crate::future::channel::oneshot;
+use crate::stream::StreamId;
 use core::time::Duration;
-use cubecl_environment::future::channel::oneshot;
-use cubecl_environment::stream::StreamId;
 use hashbrown::{HashMap, HashSet};
 use std::{
     any::{Any, TypeId},

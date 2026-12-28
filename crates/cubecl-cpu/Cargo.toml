@@ -45,8 +45,7 @@ cubecl-common = { workspace = true, features = [
 cubecl-core = { workspace = true, features = [
     "std",
 ] }
-cubecl-environment = { workspace = true }
-cubecl-llvm = { workspace = true }
+cubecl-llvm = { workspace = true, features = ["cpu"] }
 cubecl-server = { workspace = true, features = [
     "std",
     "storage-bytes",
@@ -74,6 +73,7 @@ ciborium = { workspace = true, features = ["std"] }
 cubecl-core = { workspace = true, default-features = true, features = [
     "export_tests",
 ] }
+cubecl-environment = { workspace = true }
 cubecl-std = { workspace = true, default-features = true, features = [
     "export_tests",
 ] }

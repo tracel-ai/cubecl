@@ -38,7 +38,6 @@ rusqlite = ["persistence"]
 std = [
     "cubecl-common/std",
     "cubecl-environment/std",
-    "toml",
     "thiserror/std",
     "dep:md-5",
 ]
@@ -68,7 +67,6 @@ num-traits = { workspace = true }
 pliron = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 smallvec = { workspace = true }
-toml = { workspace = true, optional = true }
 # The MD5 of the kernel source texts, for the source directory of the debug data.
 md-5 = { workspace = true, optional = true }
 
@@ -97,6 +95,7 @@ serde_json = { workspace = true, features = ["std"] }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
 test-log = { workspace = true, features = ["trace"] }
+toml = { workspace = true }
 
 [build-dependencies]
 cfg_aliases = { workspace = true }

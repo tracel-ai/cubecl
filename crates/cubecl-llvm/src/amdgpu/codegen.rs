@@ -3,7 +3,7 @@
 use crate::{
     amdgpu::{
         device_libs::{DeviceLibs, link_device_libs},
-        lld::link_relocatable,
+        lld::LldLinker,
         ocml::Ocml,
         printf::lower_printf_to_hostcall,
     },
@@ -12,18 +12,17 @@ use crate::{
         AmdGpuModule,
         buffer_params::{AtomicReads, annotate_buffer_params},
         debug_info::{check_debug_info, convert_module},
-        llvm_module::{EntryFunction, LlvmModule, TargetMachine, TargetSpec},
+        llvm_module::{EmitOptions, EntryFunction, LlvmModule},
         math_library::redirect_intrinsics,
+        target_machine::{TargetMachine, TargetSpec},
     },
 };
+use cubecl_common::bytes::Bytes;
 use cubecl_core::{
     codegen::KernelDump,
-    ir::{
-        amd::GfxArch,
-        settings::{DebugInfo, Dim3},
-    },
+    ir::{amd::GfxArch, settings::Dim3},
 };
-use cubecl_environment::bytes::Bytes;
+use cubecl_runtime::config::compilation::OptimizationLevel;
 use llvm_sys::{
     LLVMAtomicRMWBinOp,
     target_machine::{LLVMCodeGenFileType, LLVMCodeModel, LLVMRelocMode},
@@ -45,8 +44,6 @@ const AMDGPU_KERNEL_CC: u32 = 91;
 
 /// Wave32 feature for RDNA devices.
 const WAVE32: &str = "+wavefrontsize32";
-
-const PASS_PIPELINE: &CStr = c"default<O3>";
 
 static INIT_AMDGPU: Once = Once::new();
 
@@ -81,47 +78,61 @@ pub struct AmdGpuEntry {
     pub peers: Vec<usize>,
 }
 
-pub fn emit_code_object(
-    ctx: &Context,
-    module: ModuleOp,
-    entrypoint: &str,
-    arch: &GfxArch,
-    entry: AmdGpuEntry,
-    debug_info: DebugInfo,
-) -> Result<AmdGpuModule, String> {
-    let llvm_ctx = LLVMContext::default();
+/// Emits loadable AMDGPU code objects from lowered pliron modules.
+pub struct AmdGpuEmitter;
 
-    set_data_layout(ctx, module, DATA_LAYOUT.to_string());
-    let converted =
-        convert_module(ctx, &llvm_ctx, module, debug_info, true).map_err(|err| err.to_string())?;
+impl AmdGpuEmitter {
+    /// Converts `module` to LLVM IR, optimizes it, compiles it for `arch`, and links a code object.
+    ///
+    /// # Errors
+    /// When conversion, finalization, optimization, code generation, or linking fails.
+    pub fn emit(
+        &self,
+        ctx: &Context,
+        module: ModuleOp,
+        entrypoint: &str,
+        arch: &GfxArch,
+        entry: AmdGpuEntry,
+        options: EmitOptions,
+    ) -> Result<AmdGpuModule, String> {
+        let llvm_ctx = LLVMContext::default();
 
-    let module = LlvmModule::new(&converted.to_string())?;
-    check_debug_info(&module, entrypoint, debug_info);
-    finalize(&module, entrypoint, arch, &entry)?;
-    let ir = module.print();
-    let dump = KernelDump::new(entrypoint);
-    let (object, asm) = compile(module, arch, Assembly::wanted(&dump))?;
+        set_data_layout(ctx, module, DATA_LAYOUT.to_string());
+        let converted = convert_module(ctx, &llvm_ctx, module, options.debug_info, true)
+            .map_err(|err| err.to_string())?;
 
-    dump.write("amdgpu.ll", || &ir);
-    if let Some(asm) = &asm {
-        dump.write("amdgpu.s", || asm);
+        let module = LlvmModule::from_pliron(llvm_ctx, converted)?;
+        check_debug_info(&module, entrypoint, options.debug_info);
+        finalize(&module, entrypoint, arch, &entry)?;
+        let dump = KernelDump::new(entrypoint);
+        let ir = module.print_if_needed(options.keep_ir, &dump);
+        let (object, asm) = compile(module, arch, options.opt_level, Assembly::wanted(&dump))?;
+
+        dump_optional(&dump, "amdgpu.ll", ir.as_deref());
+        dump_optional(&dump, "amdgpu.s", asm.as_deref());
+
+        let code_object = Bytes::from_bytes_vec(LldLinker.link(&object, entrypoint)?);
+
+        Ok(AmdGpuModule {
+            code_object,
+            entrypoint: entrypoint.to_string(),
+            ir,
+            asm,
+            shared_memory_size: entry.shared_memory_size,
+            io: entry.io,
+        })
     }
+}
 
-    let code_object = Bytes::from_bytes_vec(link_relocatable(&object, entrypoint)?);
-
-    Ok(AmdGpuModule {
-        code_object,
-        entrypoint: entrypoint.to_string(),
-        ir,
-        asm,
-        shared_memory_size: entry.shared_memory_size,
-        io: entry.io,
-    })
+fn dump_optional(dump: &KernelDump, name: &str, text: Option<&str>) {
+    if let Some(text) = text {
+        dump.write(name, || text);
+    }
 }
 
 /// Whether a compile also emits the assembly, which only a debugging dump reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Assembly {
+pub enum Assembly {
     Keep,
     Skip,
 }
@@ -228,11 +239,13 @@ fn mark_atomics_device_local(entry: &EntryFunction<'_>) {
 fn compile(
     module: LlvmModule,
     arch: &GfxArch,
+    opt_level: OptimizationLevel,
     assembly: Assembly,
 ) -> Result<(Vec<u8>, Option<String>), String> {
     init_amdgpu();
 
-    let features = CString::new(features_for(arch)).expect("static feature string");
+    let features =
+        CString::new(features_for(arch)).expect("static feature string should have no NUL");
     // AMD code objects require position-independent code.
     let machine = TargetMachine::new(&TargetSpec {
         triple: TRIPLE,
@@ -240,18 +253,17 @@ fn compile(
         features: &features,
         reloc: LLVMRelocMode::LLVMRelocPIC,
         code_model: LLVMCodeModel::LLVMCodeModelDefault,
+        opt_level,
     })?;
     machine.set_data_layout(&module);
 
     // SAFETY: the module is live, stamped with the AMDGPU triple and layout.
     unsafe { lower_to_device_libs(module.raw(), arch)? };
-    module.run_passes(PASS_PIPELINE, &machine)?;
+    module.optimize(opt_level, &machine)?;
 
     // Emission consumes a module, so the assembly comes from a copy.
     let asm = if assembly == Assembly::Keep {
-        let copy = LlvmModule::new(&module.print())?;
-        let bytes = machine.emit(copy, LLVMCodeGenFileType::LLVMAssemblyFile)?;
-        Some(String::from_utf8_lossy(&bytes).into_owned())
+        Some(emit_assembly(&module, &machine)?)
     } else {
         None
     };
@@ -259,15 +271,21 @@ fn compile(
     Ok((object, asm))
 }
 
+fn emit_assembly(module: &LlvmModule, machine: &TargetMachine) -> Result<String, String> {
+    let copy = LlvmModule::new(&module.print())?;
+    let bytes = machine.emit(copy, LLVMCodeGenFileType::LLVMAssemblyFile)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// The object and assembly the finalized IR `ir` compiles to, for the tests that start from IR
 /// rather than from a kernel, in this module and in `amdgpu::offline_tests`.
 #[cfg(test)]
-pub(crate) fn compile_to_object(
+pub fn compile_to_object(
     ir: &str,
     arch: &GfxArch,
     assembly: Assembly,
 ) -> Result<(Vec<u8>, Option<String>), String> {
-    compile(LlvmModule::new(ir)?, arch, assembly)
+    compile(LlvmModule::new(ir)?, arch, OptimizationLevel::O3, assembly)
 }
 
 /// # Safety
@@ -390,7 +408,7 @@ entry:
             "the block should be sized at launch, not baked in:\n{asm}"
         );
 
-        crate::amdgpu::lld::link_relocatable(&object, "k").unwrap();
+        LldLinker.link(&object, "k").unwrap();
     }
 
     #[test]
@@ -424,7 +442,7 @@ entry:
                 "{name} should reach the matrix instruction:\n{asm}"
             );
 
-            crate::amdgpu::lld::link_relocatable(&object, "k").unwrap();
+            LldLinker.link(&object, "k").unwrap();
         }
     }
 
@@ -660,13 +678,120 @@ entry:
             "assembly should carry HSA metadata"
         );
 
-        let code = crate::amdgpu::lld::link_relocatable(&object, "k").unwrap();
+        let code = LldLinker.link(&object, "k").unwrap();
         assert_eq!(&code[..4], b"\x7fELF");
         assert_eq!(
             u16::from_le_bytes([code[16], code[17]]),
             3,
             "lld must give ET_DYN"
         );
+    }
+
+    #[test]
+    fn default_compile_omits_textual_ir() {
+        use crate::{
+            PlironCompiler, PlironOptions, shared::offline_kernels::scale_kernel,
+            target::LlvmTarget,
+        };
+        use cubecl_core::{Compiler, ir::AddressType};
+        use cubecl_runtime::kernel::CubeKernel;
+
+        let arch = GfxArch::parse("gfx1201");
+        let mut compiler = PlironCompiler {
+            target: LlvmTarget::AmdGpu,
+        };
+        let options = PlironOptions {
+            arch: Some(arch),
+            ..Default::default()
+        };
+        let module = into_amdgpu(
+            compiler
+                .compile(scale_kernel(AddressType::U32).define(), &options)
+                .unwrap(),
+        );
+        // A dump directory set for the run renders the IR for the dump.
+        let dumped = cubecl_core::codegen::KernelDump::new(&module.entrypoint).is_enabled();
+        assert_eq!(module.ir.is_some(), dumped);
+        assert_eq!(&module.code_object[..4], b"\x7fELF");
+    }
+
+    #[test]
+    fn keep_ir_retains_textual_ir() {
+        use crate::{
+            PlironCompiler, PlironOptions, shared::offline_kernels::scale_kernel,
+            target::LlvmTarget,
+        };
+        use cubecl_core::{Compiler, ir::AddressType};
+        use cubecl_runtime::kernel::CubeKernel;
+
+        let arch = GfxArch::parse("gfx1201");
+        let mut compiler = PlironCompiler {
+            target: LlvmTarget::AmdGpu,
+        };
+        let options = PlironOptions {
+            arch: Some(arch),
+            keep_ir: true,
+            ..Default::default()
+        };
+        let module = into_amdgpu(
+            compiler
+                .compile(scale_kernel(AddressType::U32).define(), &options)
+                .unwrap(),
+        );
+        let ir = module.ir.as_deref().expect("keep_ir should retain IR");
+        assert!(ir.contains("amdgpu_kernel"), "{ir}");
+    }
+
+    #[test]
+    fn real_kernels_compile_at_lower_opt_levels() {
+        use crate::{
+            PlironCompiler, PlironOptions,
+            shared::offline_kernels::{
+                bf16_math_kernel, cube_meeting_kernel, scale_kernel, tile_product_kernel,
+            },
+            target::LlvmTarget,
+        };
+        use cubecl_core::{Compiler, ir::AddressType};
+        use cubecl_runtime::kernel::CubeKernel;
+        use half::f16;
+
+        let arch = GfxArch::parse("gfx1201");
+        for level in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+        ] {
+            let mut compiler = PlironCompiler {
+                target: LlvmTarget::AmdGpu,
+            };
+            let options = PlironOptions {
+                arch: Some(arch.clone()),
+                opt_level: level,
+                ..Default::default()
+            };
+            for kernel in [
+                scale_kernel(AddressType::U32).define(),
+                cube_meeting_kernel().define(),
+                bf16_math_kernel().define(),
+                tile_product_kernel::<f16, f16, f16>((16, 16, 16)).define(),
+            ] {
+                let module = into_amdgpu(compiler.compile(kernel, &options).unwrap());
+                assert_eq!(&module.code_object[..4], b"\x7fELF", "{level}");
+                assert_eq!(
+                    u16::from_le_bytes([module.code_object[16], module.code_object[17]]),
+                    3,
+                    "{level}: lld should give ET_DYN"
+                );
+            }
+        }
+    }
+
+    fn into_amdgpu(artifact: crate::PlironArtifact) -> AmdGpuModule {
+        match artifact {
+            crate::PlironArtifact::AmdGpuCode(module) => module,
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("the AMDGPU target produces a code object"),
+        }
     }
 
     fn finalize_ir(

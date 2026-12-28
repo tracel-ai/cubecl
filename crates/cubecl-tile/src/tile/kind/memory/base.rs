@@ -518,8 +518,13 @@ impl Memory {
     }
 
     /// Scalar stride between matrix rows, `row` the coordinate a direct window's rows step along:
-    /// its axis in an untiled store, its innermost carrier in a tiled one. A gathered window steps
-    /// along its second-to-last axis.
+    /// its axis in an untiled store, its [`stepping_carrier`](BufferLayout::stepping_carrier) in a
+    /// tiled one. A gathered window steps along its second-to-last axis.
+    ///
+    /// # Assumptions
+    ///
+    /// For a direct window, `row` is below the window's rank and one load spans a single element
+    /// along `row`. For a gathered window, the layout's physical rank is at least `2`.
     pub fn row_stride_at(&self, #[comptime] row: usize) -> u32 {
         access::row_stride_at(self, row)
     }
@@ -617,6 +622,15 @@ impl Memory {
         #[comptime] guard: Guard,
     ) -> Masked<'_, Vector<I, WP>, CoordsDyn> {
         access::nd_words_as::<I, WP>(self, layout, guard)
+    }
+
+    /// A packed store's raw `u32` words viewed through `layout` under `guard`.
+    pub fn words_view<WP: Size, C: Coordinates + 'static, L: TileLayout<C>>(
+        &self,
+        layout: L,
+        #[comptime] guard: Guard,
+    ) -> Masked<'_, Vector<u32, WP>, C> {
+        access::words_view::<WP, C, L>(self, layout, guard)
     }
 
     /// The mutable twin of [`nd_words`](Memory::nd_words): a packed store's raw words, each written

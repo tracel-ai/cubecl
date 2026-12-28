@@ -41,7 +41,10 @@ impl ReadsLaunchValues for AmdGpuDispatch {
         let [x, y, z] = GRID_SIZE_OFFSETS.map(|offset| load_u32_at(scope, dispatch_ptr, offset));
         let cube_count =
             [(x, cube_dim.x), (y, cube_dim.y), (z, cube_dim.z)].map(|(grid_size, dim)| {
-                cube_count_component::expand(scope, grid_size.into(), dim).value(scope)
+                // The load is signless, and the division is `u32`.
+                let grid_size =
+                    u32::__expand_cast_from(scope, NativeExpand::<u32>::from(grid_size));
+                cube_count_component::expand(scope, grid_size, dim).value(scope)
             });
 
         LaunchValues {

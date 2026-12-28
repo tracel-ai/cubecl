@@ -1,4 +1,4 @@
-use super::{HostAtomicRange, HostRange};
+use super::{HostAtomicRange, HostFileRange, HostRange};
 
 /// Host memory a device imports and its kernels read in place, as
 /// [`Client::import_host_memory`](crate::client::Client::import_host_memory) takes it.
@@ -6,6 +6,8 @@ use super::{HostAtomicRange, HostRange};
 pub enum HostImport {
     /// A [`HostRange`] of read-only memory.
     Range(HostRange),
+    /// A [`HostFileRange`] backed by a file on disk, mapped read-only on unified-memory devices.
+    FileRange(HostFileRange),
     /// A [`HostAtomicRange`] the host stores to while kernels read it.
     AtomicRange(HostAtomicRange),
 }
@@ -15,6 +17,7 @@ impl HostImport {
     pub fn size_bytes(&self) -> u64 {
         match self {
             Self::Range(range) => range.len(),
+            Self::FileRange(range) => range.len(),
             Self::AtomicRange(words) => words.size_bytes() as u64,
         }
     }
@@ -23,6 +26,12 @@ impl HostImport {
 impl From<HostRange> for HostImport {
     fn from(range: HostRange) -> Self {
         Self::Range(range)
+    }
+}
+
+impl From<HostFileRange> for HostImport {
+    fn from(range: HostFileRange) -> Self {
+        Self::FileRange(range)
     }
 }
 

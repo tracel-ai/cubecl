@@ -1,7 +1,7 @@
+use crate::sync::reentrant::{ReentrantMutex, ReentrantMutexGuard};
 use alloc::boxed::Box;
 use core::any::{Any, TypeId};
 use core::cell::{Cell, RefCell};
-use cubecl_environment::sync::reentrant::{ReentrantMutex, ReentrantMutexGuard};
 use hashbrown::HashMap;
 use std::sync::Arc;
 

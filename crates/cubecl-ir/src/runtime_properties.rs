@@ -168,8 +168,8 @@ impl MmaProperties {
     /// plane: [`AccumulatorAsA::HalvesByParity`], memoized per `MmaProperties`.
     fn halves_by_parity(&self) -> bool {
         const MAX_CACHED_TARGET_COUNT: usize = 64;
-        static CACHE: cubecl_environment::sync::RwLock<alloc::vec::Vec<(MmaProperties, bool)>> =
-            cubecl_environment::sync::RwLock::new(alloc::vec::Vec::new());
+        static CACHE: cubecl_common::sync::RwLock<alloc::vec::Vec<(MmaProperties, bool)>> =
+            cubecl_common::sync::RwLock::new(alloc::vec::Vec::new());
 
         if let Some((_, matched)) = CACHE.read().iter().find(|(kept, _)| kept == self) {
             return *matched;

@@ -5,8 +5,10 @@ use crate::layout::projection::axis_map::Addressed;
 use crate::space::base::MAX_RANK;
 use cubecl::zspace::SmallVec;
 
+#[cfg(test)]
+use crate::layout::projection::axis_map::Digit;
 use crate::layout::projection::axis_map::{
-    Composition, Digit, Divisor, Offset, PhysicalAxisMap, Quotient, Radix, TermStep,
+    Composition, Divisor, Offset, PhysicalAxisMap, Quotient, Radix, TermStep,
 };
 use crate::layout::projection::in_kernel::{AnchorSlots, LineRead};
 use crate::layout::projection::walk_units::WalkUnits;
@@ -681,6 +683,7 @@ impl Projection {
     ///   too reads its start. A broadcast axis keeps its map.
     /// - Evaluated at a coordinate plus its start, an axis is the piece the buffer stores that
     ///   coordinate's value at.
+    #[cfg(test)]
     pub(crate) fn pieces_as_digits(
         &self,
         positional: &Projection,

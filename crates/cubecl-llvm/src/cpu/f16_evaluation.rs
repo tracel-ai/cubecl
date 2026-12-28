@@ -1,6 +1,7 @@
 //! CPU f16 evaluation precision.
 
 use crate::prelude::*;
+use cubecl_common::collections::HashMap;
 use cubecl_core::ir::{
     dialect::{
         cmp::{FMaxOp, FMinOp},
@@ -15,7 +16,6 @@ use cubecl_core::ir::{
         scalar::{Float16Type, Float32Type},
     },
 };
-use cubecl_environment::collections::HashMap;
 use pliron::graph::walkers::uninterruptible::mutable::walk_op;
 
 /// F32 evaluation of f16 arithmetic.

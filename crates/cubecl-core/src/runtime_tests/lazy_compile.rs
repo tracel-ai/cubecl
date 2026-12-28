@@ -7,7 +7,7 @@ use alloc::vec;
 use cubecl::prelude::*;
 use cubecl_common::bytes::Bytes;
 use cubecl_runtime::runtime::Runtime;
-use cubecl_runtime::server::Handle;
+use cubecl_runtime::server::{CopyDescriptor, Handle};
 
 #[cube(launch)]
 fn add(input: &[u32], output: &mut [u32], #[comptime] offset: u32) {
@@ -193,6 +193,26 @@ pub fn two_streams_parked_together_read_their_bytes<R: Runtime>() {
     });
 }
 
+pub fn two_streams_parked_together_read_lazy_async<R: Runtime>() {
+    let together = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for value in [3u32, 4] {
+            let together = &together;
+            scope.spawn(move || {
+                let client = client::<R>();
+                let input = client.create_from_slice(u32::as_bytes(&[value]));
+                let output = client.empty(size_of::<u32>());
+                together.wait();
+                launch_add(&client, &input, &output, 1100 + value);
+                let source = CopyDescriptor::new(output, [1].into(), [1].into(), size_of::<u32>());
+                let bytes = cubecl_common::future::block_on(client.read_lazy_async(source))
+                    .expect("the lazy read should succeed");
+                assert_eq!(u32::from_bytes(&bytes)[0], 2 * value + 1100);
+            });
+        }
+    });
+}
+
 pub fn a_lone_read_is_answered_after_the_delay<R: Runtime>() {
     let client = client::<R>();
     let input = client.create_from_slice(u32::as_bytes(&[6]));
@@ -208,7 +228,7 @@ pub fn a_sync_on_a_parked_stream_answers<R: Runtime>() {
     let output = client.empty(size_of::<u32>());
     launch_add(&client, &input, &output, 700);
 
-    cubecl_environment::future::reader::read_sync(client.sync_buffers([&output]))
+    cubecl_common::future::reader::read_sync(client.sync_buffers([&output]))
         .expect("the sync should answer once the launch ran");
 
     assert_eq!(read_u32(&client, output), 707);
@@ -228,7 +248,7 @@ pub fn a_profile_window_after_a_pending_launch_completes<R: Runtime>() {
             "lazy_compile_profile",
         )
         .expect("profiling after a pending launch should succeed");
-    let _ = cubecl_environment::future::block_on(measured.1.resolve());
+    let _ = cubecl_common::future::block_on(measured.1.resolve());
 
     assert_eq!(read_u32(&client, output), 809);
 }
@@ -268,6 +288,13 @@ macro_rules! testgen_lazy_compile {
         #[test]
         fn two_streams_parked_together_read_their_bytes() {
             $crate::runtime_tests::lazy_compile::two_streams_parked_together_read_their_bytes::<
+                $runtime,
+            >();
+        }
+
+        #[test]
+        fn two_streams_parked_together_read_lazy_async() {
+            $crate::runtime_tests::lazy_compile::two_streams_parked_together_read_lazy_async::<
                 $runtime,
             >();
         }

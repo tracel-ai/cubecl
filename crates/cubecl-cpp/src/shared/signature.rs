@@ -22,11 +22,14 @@ use pliron::{
         op_interfaces::SingleBlockRegionInterface,
         ops::{FuncOp, ModuleOp},
     },
+    dict_key,
     graph::walkers::uninterruptible::immutable::walk_op,
     irbuild::listener::DummyListener,
     pass::Pass,
     utils::table::{IMap, ISet},
 };
+
+dict_key!(ATTR_GRID_CONSTANT, "grid_constant");
 
 use crate::{
     shared::{
@@ -48,12 +51,24 @@ shared_op!(DeclareInfoTypeOp, |_, ctx| {
     out
 });
 
+#[cfg(feature = "cuda")]
 #[cube_op(name = "cpp.declare_complex_helpers")]
 #[result_ty(none)]
 pub struct DeclareComplexHelpersOp {}
 
+#[cfg(feature = "cuda")]
 shared_op!(DeclareComplexHelpersOp, |_, _| {
     crate::cuda::dialect::COMPLEX_HELPERS.into()
+});
+
+#[cfg(feature = "cuda")]
+#[cube_op(name = "cpp.declare_streaming_load_helpers")]
+#[result_ty(none)]
+pub struct DeclareStreamingLoadHelpersOp {}
+
+#[cfg(feature = "cuda")]
+shared_op!(DeclareStreamingLoadHelpersOp, |_, _| {
+    crate::cuda::dialect::STREAMING_LOAD_HELPERS.into()
 });
 
 #[cube_op(name = "cpp.load_info")]
@@ -269,6 +284,7 @@ pub trait RequiresIncludesType<T> {
     fn includes(&self, ctx: &Context) -> Vec<String>;
 }
 
+#[cfg(feature = "cuda")]
 macro_rules! op_includes {
     ($target: ty, [$($ty: ty),*] => $inc: expr) => {
         $(#[pliron::derive::op_interface_impl]
@@ -279,8 +295,10 @@ macro_rules! op_includes {
         })*
     };
 }
+#[cfg(feature = "cuda")]
 pub(crate) use op_includes;
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 macro_rules! ty_includes {
     ($target: ty, [$($ty: ty),*] => $inc: expr) => {
         $(#[pliron::derive::type_interface_impl]
@@ -291,6 +309,7 @@ macro_rules! ty_includes {
         })*
     };
 }
+#[cfg(any(feature = "cuda", feature = "hip"))]
 pub(crate) use ty_includes;
 
 macro_rules! nested_include_types {

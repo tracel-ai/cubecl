@@ -18,13 +18,10 @@ use pliron::{
     irbuild::match_rewrite::apply_match_rewrite,
 };
 
-use crate::{
-    cuda::signature::ATTR_GRID_CONSTANT,
-    shared::{
-        CompilationOptions, CompilationState, shared_op_with_out,
-        signature::{LoadDynMetaOp, LoadInfoOp},
-        ty::{InfoStructType, UniformPointerType},
-    },
+use crate::shared::{
+    CompilationOptions, CompilationState, shared_op_with_out,
+    signature::{ATTR_GRID_CONSTANT, LoadDynMetaOp, LoadInfoOp},
+    ty::{InfoStructType, UniformPointerType},
 };
 
 #[cube_op(name = "cpp.read_scalar", format = "$0 `[` attr($id, $IndexAttr) `]`")]
@@ -211,7 +208,7 @@ impl RewriteOp<StrideOp> for ReplaceStride {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests {
     use alloc::sync::Arc;
     use cubecl_core::{

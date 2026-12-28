@@ -55,7 +55,7 @@ extern "C" {
 /// A browser without the API grants nothing and refuses nothing, which
 /// leaves it exactly as unprotected as it was.
 async fn hold_lock_named(name: &str) -> Result<(), String> {
-    let (granted, was_granted) = async_channel::bounded::<bool>(1);
+    let (granted, was_granted) = crate::future::channel::bounded::<bool>(1);
 
     // The lock is held for as long as the promise the callback returns stays
     // pending, so a granted lock returns one that never settles; the

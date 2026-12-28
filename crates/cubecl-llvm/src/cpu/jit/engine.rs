@@ -8,16 +8,19 @@ use crate::{
     prelude::{Context, ModuleOp},
     shared::{
         debug_info::{check_debug_info, convert_module},
-        llvm_module::{LlvmModule, TargetMachine},
+        llvm_module::LlvmModule,
+        target_machine::TargetMachine,
     },
 };
+use cubecl_common::{backtrace::BackTrace, bytes::Bytes};
 use cubecl_core::{codegen::KernelDump, ir::settings::DebugInfo};
-use cubecl_environment::{backtrace::BackTrace, bytes::Bytes};
-use cubecl_runtime::{compiler::CompilationError, kernel::BufferIOAttr};
+use cubecl_runtime::{
+    compiler::CompilationError, config::compilation::OptimizationLevel, kernel::BufferIOAttr,
+};
 use llvm_sys::target_machine::LLVMCodeGenFileType;
 use pliron_llvm::llvm_sys::core::LLVMContext;
 use std::{
-    ffi::{CStr, c_void},
+    ffi::c_void,
     fmt::Display,
     sync::{Arc, Mutex, Once},
 };
@@ -25,6 +28,17 @@ use std::{
 /// Kernel ABI: buffer pointers, cube count x/y/z, unit position x/y/z,
 /// barrier state, metadata.
 type KernelFn = extern "C" fn(*mut *mut c_void, u32, u32, u32, u32, u32, u32, *mut u32, *mut u64);
+
+#[cfg(cubecl_frame_pointers)]
+const FRAME_POINTER_ATTR: &str = "frame-pointer";
+#[cfg(cubecl_frame_pointers)]
+const FRAME_POINTER_ALL: &str = "all";
+
+#[cfg(feature = "jitdump")]
+const UWTABLE_ATTR: &str = "uwtable";
+/// `uwtable(async)`, matching rustc's host unwind tables.
+#[cfg(feature = "jitdump")]
+const UWTABLE_ASYNC: u64 = 2;
 
 /// Resources and scheduling required for a launch.
 #[derive(Clone, Debug, Default)]
@@ -50,6 +64,12 @@ struct JitKernel {
 unsafe impl Send for JitKernel {}
 unsafe impl Sync for JitKernel {}
 
+/// A compiled CPU kernel held alive alongside its owning LLVM JIT.
+///
+/// # Guarantees
+///
+/// - The compiled entry point stays resident and immutable for as long as any clone of this engine
+///   lives.
 #[derive(Clone)]
 pub struct PlironEngine(Arc<JitKernel>);
 
@@ -58,11 +78,32 @@ static INIT_NATIVE: Once = Once::new();
 pub(crate) fn init_native() {
     INIT_NATIVE.call_once(|| {
         pliron_llvm::llvm_sys::target::initialize_native()
-            .expect("failed to initialize native target");
+            .expect("native LLVM target should initialize");
     });
 }
 
 impl PlironEngine {
+    /// Compiles `module` at [`OptimizationLevel::O3`] without debug data.
+    ///
+    /// # Assumptions
+    ///
+    /// - The linked LLVM build supports the host's native target.
+    /// - The compiled entry point `kernel_name` matches the CPU kernel ABI.
+    ///
+    /// # Guarantees
+    ///
+    /// - When `keep_object` is true, the emitted object bytes are available once from
+    ///   [`take_object_bytes`](Self::take_object_bytes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompilationError`] when conversion to LLVM IR, JIT creation, target-machine
+    /// setup, optimization, emission, or object loading fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native LLVM target fails to initialize, violating the native target
+    /// assumption.
     pub fn compile(
         ctx: &Context,
         module: ModuleOp,
@@ -70,7 +111,7 @@ impl PlironEngine {
         requirements: KernelRequirements,
         io: Vec<BufferIOAttr>,
         keep_object: bool,
-    ) -> pliron::result::Result<Self> {
+    ) -> Result<Self, CompilationError> {
         Self::compile_with_debug_info(
             ctx,
             module,
@@ -79,19 +120,33 @@ impl PlironEngine {
             io,
             DebugInfo::None,
             keep_object,
+            OptimizationLevel::O3,
         )
     }
 
-    /// [`compile`](Self::compile), for a kernel that carries `debug_info`. With debug data, the
-    /// profiler symbol files that the environment asks for are written. With `keep_object`, the
-    /// engine keeps the object code for [`take_object_bytes`](Self::take_object_bytes).
+    /// Compiles `module` at `opt_level`, carrying `debug_info` and writing profiler symbol files
+    /// requested by the environment when debug data is enabled.
+    ///
+    /// # Assumptions
+    ///
+    /// - The linked LLVM build supports the host's native target.
+    /// - The compiled entry point `kernel_name` matches the CPU kernel ABI.
+    ///
+    /// # Guarantees
+    ///
+    /// - When `keep_object` is true, the emitted object bytes are available once from
+    ///   [`take_object_bytes`](Self::take_object_bytes).
     ///
     /// # Errors
-    /// When the module does not convert to LLVM IR.
+    ///
+    /// Returns [`CompilationError`] when conversion to LLVM IR, JIT creation, target-machine
+    /// setup, optimization, emission, or object loading fails.
     ///
     /// # Panics
-    /// When LLVM cannot create the JIT or the target machine, or cannot optimize, emit or link
-    /// the kernel.
+    ///
+    /// Panics if the native LLVM target fails to initialize, violating the native target
+    /// assumption.
+    #[allow(clippy::too_many_arguments)]
     pub fn compile_with_debug_info(
         ctx: &Context,
         module: ModuleOp,
@@ -100,10 +155,11 @@ impl PlironEngine {
         io: Vec<BufferIOAttr>,
         debug_info: DebugInfo,
         keep_object: bool,
-    ) -> pliron::result::Result<Self> {
+        opt_level: OptimizationLevel,
+    ) -> Result<Self, CompilationError> {
         init_native();
 
-        let llvm_module = to_llvm_module(ctx, module, kernel_name, debug_info)?;
+        let llvm_module = Self::to_llvm_module(ctx, module, kernel_name, debug_info)?;
         let dump = KernelDump::new(kernel_name);
         dump.write("llvm.ll", || llvm_module.print());
 
@@ -112,42 +168,75 @@ impl PlironEngine {
             _ => JitSymbols::from_env(),
         };
         #[cfg(cubecl_frame_pointers)]
-        llvm_module.add_function_attribute("frame-pointer", "all");
+        llvm_module.add_function_attribute(FRAME_POINTER_ATTR, FRAME_POINTER_ALL);
         // The perf support plugin copies the `.eh_frame` of each kernel into the jitdump. Then
-        // `perf --call-graph dwarf` can unwind through the kernel. `2` is `uwtable(async)`, as rustc
-        // gives the host code.
+        // `perf --call-graph dwarf` can unwind through the kernel.
         #[cfg(feature = "jitdump")]
         if symbols.jitdump {
-            llvm_module.add_function_enum_attribute("uwtable", 2);
+            llvm_module.add_function_enum_attribute(UWTABLE_ATTR, UWTABLE_ASYNC);
         }
-        let jit = Jit::new(symbols, debug_info != DebugInfo::None).expect("failed to create LLJIT");
-        let machine = TargetMachine::native(&llvm_module, jit.code_model())
-            .unwrap_or_else(|err| panic!("failed to create native target machine: {err}"));
-        llvm_module
-            .run_passes(PASS_PIPELINE, &machine)
-            .unwrap_or_else(|err| panic!("LLVM optimization failed for '{kernel_name}': {err}"));
+        let jit = Jit::new(symbols, debug_info != DebugInfo::None)
+            .map_err(|err| generic_error(format!("failed to create LLJIT: {err}")))?;
+        let machine =
+            TargetMachine::native(&llvm_module, jit.code_model(), opt_level).map_err(|err| {
+                generic_error(format!("failed to create native target machine: {err}"))
+            })?;
+        llvm_module.optimize(opt_level, &machine).map_err(|err| {
+            generic_error(format!(
+                "LLVM optimization failed for '{kernel_name}': {err}"
+            ))
+        })?;
         dump.write("llvm.opt.ll", || llvm_module.print());
 
         let object = machine
             .emit(llvm_module, LLVMCodeGenFileType::LLVMObjectFile)
-            .unwrap_or_else(|err| panic!("LLVM code generation failed for '{kernel_name}': {err}"));
+            .map_err(|err| {
+                generic_error(format!(
+                    "LLVM code generation failed for '{kernel_name}': {err}"
+                ))
+            })?;
         dump.write("kernel.o", || &object);
 
-        let engine =
-            Self::load(jit, &object, kernel_name, requirements, io).unwrap_or_else(|err| {
-                panic!("failed to load compiled object for '{kernel_name}': {err}")
-            });
-        if keep_object {
-            *engine.0.object_bytes.lock().unwrap() = Some(Bytes::from_bytes_vec(object));
-        }
-        Ok(engine)
+        let (func, jit) = Self::load(jit, &object, kernel_name).map_err(|err| {
+            generic_error(format!(
+                "failed to load compiled object for '{kernel_name}': {err}"
+            ))
+        })?;
+        Ok(Self::from_loaded(
+            func,
+            jit,
+            requirements,
+            io,
+            keep_object.then(|| Bytes::from_bytes_vec(object)),
+        ))
     }
 
-    /// Load precompiled object bytes directly into the JIT linking layer.
+    /// Loads precompiled object `bytes` directly into a fresh JIT linking layer.
+    ///
+    /// # Assumptions
+    ///
+    /// - The linked LLVM build supports the host's native target.
+    ///
+    /// # Guarantees
+    ///
+    /// - Returns an engine ready to invoke `entrypoint` without retaining a copy of `bytes`.
     ///
     /// # Errors
-    /// When the JIT cannot link the object, or the object does not define `entrypoint`.
-    pub fn from_object(
+    ///
+    /// Returns [`CompilationError`] when the JIT cannot be created, cannot link `bytes`, or
+    /// `bytes` does not define `entrypoint`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native LLVM target fails to initialize, violating the native target
+    /// assumption.
+    ///
+    /// # Safety
+    ///
+    /// `entrypoint` in `bytes` is a function with the CPU kernel ABI, as
+    /// [`compile_with_debug_info`](Self::compile_with_debug_info) emits it for `requirements`
+    /// and `io`: running the engine calls it as one.
+    pub unsafe fn from_object(
         bytes: &[u8],
         entrypoint: &str,
         requirements: KernelRequirements,
@@ -155,46 +244,19 @@ impl PlironEngine {
     ) -> Result<Self, CompilationError> {
         init_native();
 
-        let generic = |reason| CompilationError::Generic {
-            reason,
-            backtrace: BackTrace::capture(),
-        };
         let jit = Jit::new(JitSymbols::default(), false)
-            .map_err(|err| generic(format!("failed to create the JIT: {err}")))?;
-        Self::load(jit, bytes, entrypoint, requirements, io).map_err(generic)
+            .map_err(|err| generic_error(format!("failed to create the JIT: {err}")))?;
+        let (func, jit) = Self::load(jit, bytes, entrypoint).map_err(generic_error)?;
+        Ok(Self::from_loaded(func, jit, requirements, io, None))
     }
 
-    /// Links the object code `bytes` into `jit`, and takes the kernel `entrypoint` from it.
-    fn load(
-        jit: Jit,
-        bytes: &[u8],
-        entrypoint: &str,
-        requirements: KernelRequirements,
-        io: Vec<BufferIOAttr>,
-    ) -> Result<Self, String> {
-        jit.add_object_file(bytes, entrypoint)
-            .map_err(|err| format!("failed to add object file to JIT: {err}"))?;
-        let addr = jit
-            .lookup(entrypoint)
-            .map_err(|err| format!("kernel symbol '{entrypoint}' not found: {err}"))?;
-        if let Some(size) = jit.symbol_size(entrypoint) {
-            write_perf_map(addr, size, entrypoint);
-        }
-        // SAFETY: The generated entry point matches `KernelFn`.
-        let func: KernelFn = unsafe { std::mem::transmute::<u64, KernelFn>(addr) };
-
-        Ok(PlironEngine(Arc::new(JitKernel {
-            func,
-            requirements,
-            io,
-            object_bytes: Mutex::new(None),
-            _jit: jit,
-        })))
-    }
-
-    /// Takes the precompiled object bytes by value, leaving None in the engine.
+    /// Takes the precompiled object bytes by value, leaving `None` in the engine.
     pub fn take_object_bytes(&self) -> Option<Bytes> {
-        self.0.object_bytes.lock().unwrap().take()
+        self.0
+            .object_bytes
+            .lock()
+            .expect("object bytes lock should not be poisoned")
+            .take()
     }
 
     pub fn requirements(&self) -> &KernelRequirements {
@@ -225,26 +287,67 @@ impl PlironEngine {
     }
 }
 
+impl PlironEngine {
+    /// Converts `module` to an LLVM module, with the DWARF of `debug_info`.
+    pub(crate) fn to_llvm_module(
+        ctx: &Context,
+        module: ModuleOp,
+        kernel_name: &str,
+        debug_info: DebugInfo,
+    ) -> Result<LlvmModule, CompilationError> {
+        let llvm_ctx = LLVMContext::default();
+        let llvm_module = convert_module(ctx, &llvm_ctx, module, debug_info, true)
+            .map_err(|err| generic_error(format!("converting to LLVM IR: {err}")))?;
+        let llvm_module = LlvmModule::from_pliron(llvm_ctx, llvm_module).map_err(|err| {
+            generic_error(format!(
+                "LLVM IR does not convert for '{kernel_name}': {err}"
+            ))
+        })?;
+        check_debug_info(&llvm_module, kernel_name, debug_info);
+        Ok(llvm_module)
+    }
+
+    /// Links the object code `bytes` into `jit`, and takes the kernel `entrypoint` from it.
+    fn load(jit: Jit, bytes: &[u8], entrypoint: &str) -> Result<(KernelFn, Jit), String> {
+        jit.add_object_file(bytes, entrypoint)
+            .map_err(|err| format!("failed to add object file to JIT: {err}"))?;
+        let addr = jit
+            .lookup(entrypoint)
+            .map_err(|err| format!("kernel symbol '{entrypoint}' not found: {err}"))?;
+        if let Some(size) = jit.symbol_size(entrypoint) {
+            write_perf_map(addr, size, entrypoint);
+        }
+        // SAFETY: The generated entry point matches `KernelFn`.
+        let func: KernelFn = unsafe { std::mem::transmute::<u64, KernelFn>(addr) };
+        Ok((func, jit))
+    }
+
+    fn from_loaded(
+        func: KernelFn,
+        jit: Jit,
+        requirements: KernelRequirements,
+        io: Vec<BufferIOAttr>,
+        kept_object: Option<Bytes>,
+    ) -> Self {
+        PlironEngine(Arc::new(JitKernel {
+            func,
+            requirements,
+            io,
+            object_bytes: Mutex::new(kept_object),
+            _jit: jit,
+        }))
+    }
+}
+
 impl Display for PlironEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "Pliron JIT engine")
     }
 }
 
-/// Converts `module` to an LLVM module, with the DWARF of `debug_info`.
-pub(crate) fn to_llvm_module(
-    ctx: &Context,
-    module: ModuleOp,
-    kernel_name: &str,
-    debug_info: DebugInfo,
-) -> pliron::result::Result<LlvmModule> {
-    let llvm_ctx = LLVMContext::default();
-    let llvm_module = convert_module(ctx, &llvm_ctx, module, debug_info, true)?;
-    let llvm_module = LlvmModule::new(&llvm_module.to_string())
-        .unwrap_or_else(|err| panic!("LLVM IR does not parse for '{kernel_name}': {err}"));
-    check_debug_info(&llvm_module, kernel_name, debug_info);
-    Ok(llvm_module)
+fn generic_error(reason: String) -> CompilationError {
+    CompilationError::Generic {
+        reason,
+        backtrace: BackTrace::capture(),
+    }
 }
-
-/// Optimization pipeline for JIT compilation.
-const PASS_PIPELINE: &CStr = c"default<O3>";

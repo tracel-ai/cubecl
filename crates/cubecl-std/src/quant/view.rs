@@ -263,6 +263,30 @@ impl<'a, Q: Scalar, NQ: Size, S: Scalar, F: Numeric, NF: Size, C: Coordinates + 
 impl<'a, Q: Scalar, NQ: Size, S: Scalar, F: Numeric, NF: Size, C: Coordinates + 'static>
     ViewOperations<Vector<F, NF>, C> for QuantizedView<'a, Q, NQ, S, F, NF, C>
 {
+    fn read(&self, _: C) -> Vector<F, NF> {
+        unexpanded!()
+    }
+    fn read_checked(&self, _: C) -> Vector<F, NF> {
+        unexpanded!()
+    }
+    fn read_masked(&self, _: C, _: Vector<F, NF>) -> Vector<F, NF> {
+        unexpanded!()
+    }
+    fn read_unchecked(&self, _: C) -> Vector<F, NF> {
+        unexpanded!()
+    }
+    fn as_linear_slice(&self, _: C, _: C) -> &[Vector<F, NF>] {
+        unexpanded!()
+    }
+    fn tensor_map_load(&self, _: &Barrier, _: &mut [Vector<F, NF>], _: C) {
+        unexpanded!()
+    }
+    fn shape(&self) -> C {
+        unexpanded!()
+    }
+    fn is_in_bounds(&self, _: C) -> bool {
+        unexpanded!()
+    }
 }
 
 impl<'a, Q: Scalar, NQ: Size, S: Scalar, F: Numeric, NF: Size, C: Coordinates + 'static>

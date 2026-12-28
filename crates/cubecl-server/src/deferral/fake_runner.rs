@@ -7,6 +7,7 @@ use cubecl_common::bytes::Bytes;
 use cubecl_common::device::{DeviceId, DeviceService, ServerUtilitiesHandle, ServiceId};
 use cubecl_common::profile::{Instant as ProfileInstant, ProfileDuration, TimingMethod};
 use cubecl_environment::backtrace::BackTrace;
+use cubecl_environment::collections::HashSet;
 use cubecl_environment::{future::DynFut, stream::StreamId};
 use cubecl_ir::{
     DeviceIdentity, DeviceProperties, ElemType, HardwareProperties, MemoryDeviceProperties,
@@ -16,8 +17,8 @@ use cubecl_ir::{
 use super::{DeferredRunner, DeferredServer, LoadedOf};
 use crate::allocator::ContiguousMemoryLayoutPolicy;
 use crate::compiler::{
-    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording, CompilationTarget,
-    KernelLoader,
+    ArtifactCompiler, ArtifactId, CompilationError, CompilationRecording, DeviceLoader,
+    DirectPreparation, KernelLoader, SharedKernel, TargetDescriptor,
 };
 use crate::execution::{LaunchMode, LaunchPurpose, StatisticsRecorder};
 use crate::id::KernelId;
@@ -94,8 +95,9 @@ impl ArtifactCompiler for FakeCompiler {
     type Variant = u32;
     type Lowered = ();
     type Artifact = ();
+    type Stored = ();
 
-    fn lower(
+    fn compile_ir(
         &self,
         kernel: &dyn CubeKernel,
         _id: &ArtifactId<u32>,
@@ -111,37 +113,27 @@ impl ArtifactCompiler for FakeCompiler {
         }
     }
 
-    fn finalize(&self, _id: &ArtifactId<u32>, _lowered: ()) -> Result<(), LaunchError> {
+    fn compile_artifact(&self, _id: &ArtifactId<u32>, _lowered: ()) -> Result<(), LaunchError> {
         Ok(())
     }
 }
 
 /// A device that loads every artifact and stores none.
 #[derive(Debug)]
-pub struct FakeTarget;
+pub struct FakeLoader;
 
-impl CompilationTarget for FakeTarget {
+impl DeviceLoader for FakeLoader {
     type Compiler = FakeCompiler;
+    type Preparer = DirectPreparation<u32, ()>;
     type Loaded = ();
 
-    fn compiler(&self) -> &FakeCompiler {
-        &FakeCompiler
-    }
-
-    fn persists(&self) -> bool {
-        false
-    }
-
-    fn stored(&mut self, _id: &ArtifactId<u32>) -> Option<()> {
-        None
-    }
-
-    fn load(&mut self, _id: &ArtifactId<u32>, _artifact: &()) -> Result<(), CompilationError> {
+    fn load(
+        &mut self,
+        _id: &ArtifactId<u32>,
+        _prepared: (),
+        _artifact: &(),
+    ) -> Result<(), CompilationError> {
         Ok(())
-    }
-
-    fn store(&mut self, _id: &ArtifactId<u32>, _artifact: (), _source: Option<&str>) -> bool {
-        false
     }
 }
 
@@ -157,6 +149,8 @@ pub enum Event {
     Read(StreamId),
     /// A sync on the stream.
     Sync(StreamId),
+    /// A check on the stream.
+    Check(StreamId),
     /// A host write on the stream.
     Write(StreamId),
     /// A launch forwarded with a mode other than `Execute`.
@@ -172,7 +166,7 @@ pub struct FakeServer {
     utilities: Arc<ServerUtilities>,
     /// The device's captures, for a test to open one.
     pub captures: DeviceCaptures,
-    kernels: KernelLoader<FakeTarget>,
+    kernels: KernelLoader<FakeLoader>,
     next_profile_id: u64,
     /// How many times the queued kernels were compiled.
     pub compile_queued_count: usize,
@@ -184,6 +178,8 @@ pub struct FakeServer {
     pub panicking: Option<u32>,
     /// Whether a read panics.
     pub panicking_read: bool,
+    /// Allocations left unwritten by a failed launch. Membership Usage: checked by `check`.
+    failed_buffers: HashSet<ManagedMemoryId>,
 }
 
 /// How the fake server refuses its next allocation.
@@ -226,24 +222,32 @@ impl FakeServer {
             TimingMethod::System,
             DeviceIdentity::default(),
         );
+        let logger = Arc::new(ServerLogger::default());
         let (utilities, captures) = ServerUtilities::init(
             service,
             "fake",
             device_props,
             TargetProperties::default(),
-            Arc::new(ServerLogger::default()),
+            Arc::clone(&logger),
             ContiguousMemoryLayoutPolicy::new(4),
         );
         Self {
             utilities: Arc::new(utilities),
             captures,
-            kernels: KernelLoader::new(FakeTarget),
+            kernels: KernelLoader::open(
+                Arc::new(FakeCompiler),
+                Arc::new(DirectPreparation::new()),
+                FakeLoader,
+                TargetDescriptor::unshared(),
+                logger,
+            ),
             next_profile_id: 1,
             compile_queued_count: 0,
             events: Vec::new(),
             refusal: None,
             panicking: None,
             panicking_read: false,
+            failed_buffers: HashSet::new(),
         }
     }
 
@@ -320,9 +324,19 @@ impl Server for FakeServer {
 
     fn check(
         &mut self,
-        _handles: Vec<BufferBinding>,
-        _stream_id: StreamId,
+        handles: Vec<BufferBinding>,
+        stream_id: StreamId,
     ) -> Result<(), ServerError> {
+        self.events.push(Event::Check(stream_id));
+        if handles
+            .iter()
+            .any(|binding| self.failed_buffers.contains(&binding.memory.id()))
+        {
+            return Err(ServerError::Generic {
+                reason: "a launch writing this buffer failed in this test".into(),
+                backtrace: BackTrace::capture(),
+            });
+        }
         Ok(())
     }
 
@@ -344,8 +358,7 @@ impl Server for FakeServer {
 
     fn compile_queued(&mut self) {
         self.compile_queued_count += 1;
-        let logger = self.utilities.logger.clone();
-        self.kernels.compile_queued(&logger);
+        self.kernels.compile_queued();
     }
 
     fn memory_report(&mut self, _stream_id: StreamId) -> Option<StreamMemoryReport> {
@@ -375,9 +388,9 @@ impl Server for FakeServer {
 }
 
 impl DeferredRunner for FakeServer {
-    type Target = FakeTarget;
+    type Target = FakeLoader;
 
-    fn kernels(&mut self) -> &mut KernelLoader<FakeTarget> {
+    fn kernels(&mut self) -> &mut KernelLoader<FakeLoader> {
         &mut self.kernels
     }
 
@@ -390,8 +403,15 @@ impl DeferredRunner for FakeServer {
         kernel: &dyn CubeKernel,
         id: &ArtifactId<u32>,
     ) -> Result<LoadedOf<Self>, LaunchError> {
-        let logger = self.utilities.logger.clone();
-        self.kernels.load(kernel, id, &logger)
+        self.kernels.load(kernel, id)
+    }
+
+    fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<u32>,
+    ) -> Result<LoadedOf<Self>, LaunchError> {
+        self.kernels.load_owned(kernel, id)
     }
 
     unsafe fn dispatch_loaded(
@@ -424,10 +444,11 @@ impl DeferredRunner for FakeServer {
         bindings: &KernelArguments,
         _stream_id: StreamId,
     ) {
-        let outputs = bindings
+        let outputs: Vec<ManagedMemoryId> = bindings
             .buffers_written(None)
             .map(|binding| binding.memory.id())
             .collect();
+        self.failed_buffers.extend(outputs.iter().copied());
         self.events.push(Event::Failed(outputs));
     }
 

@@ -77,9 +77,10 @@ impl ToLLVMDialect for SAbsOp {
         let is_int_min_poison = insert_bool_const(ctx, rewriter, false);
 
         let intrinsic_type = FuncType::get(ctx, res_ty, vec![elem_ty, bool_ty.into()], false);
+        let name = format!("llvm.abs.{}", llvm_mangled_ty(ctx, elem_ty));
         let op = llvm::CallIntrinsicOp::new(
             ctx,
-            "llvm.abs".into(),
+            name.into(),
             intrinsic_type,
             vec![input, is_int_min_poison],
         );

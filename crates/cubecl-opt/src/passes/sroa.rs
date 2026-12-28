@@ -28,7 +28,7 @@
 //!
 
 use alloc::vec::Vec;
-use cubecl_environment::collections::HashMap;
+use cubecl_common::collections::HashMap;
 use cubecl_ir::{
     dialect::RegionPtrExt,
     interfaces::memory_slot::{

@@ -17,8 +17,6 @@ pub(crate) mod llvm_module;
 pub(crate) mod llvm_options;
 #[cfg(feature = "nvptx")]
 pub(crate) mod loop_hints;
-#[cfg(any(feature = "amdgpu", feature = "nvptx"))]
-pub mod lowered_features;
 pub mod lowering;
 pub mod math_library;
 pub mod matrix;
@@ -30,6 +28,7 @@ pub mod plane;
 pub mod plane_reduce;
 pub mod polyfill;
 pub mod shared_memory;
+pub(crate) mod target_machine;
 pub mod tma;
 pub mod to_llvm;
 

@@ -17,26 +17,28 @@ workspace = true
 
 
 [features]
-default = ["std", "cubecl-core/default", "cubecl-runtime/default"]
+default = ["std", "cpu", "cubecl-core/default", "cubecl-runtime/default"]
+
+# Host CPU JIT compilation target.
+cpu = []
 
 # The perf support plugin of ORC, for `CUBECL_JIT_SYMBOLS=perf` or `jitdump`. It compiles a C++
 # shim, and it links JITLink's DWARF reader: the `gelu` example in release is 1.07 MB larger. LLVM
 # writes the jitdump on Linux only.
-jitdump = []
+jitdump = ["cpu"]
 
 pliron-dump = []
 std = ["cubecl-core/std", "cubecl-runtime/std"]
 
-amdgpu = []
+amdgpu = ["cubecl-core/amd"]
 nvptx = ["cubecl-core/nvidia"]
 
 
 [dependencies]
+cubecl-common = { workspace = true }
 cubecl-core = { workspace = true, features = [
-    "amd",
     "std",
 ] }
-cubecl-environment = { workspace = true }
 cubecl-opt = { workspace = true, features = [
     "std",
 ] }

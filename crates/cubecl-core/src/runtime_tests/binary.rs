@@ -6,7 +6,7 @@ use cubecl_common::powi_portable;
 use cubecl_runtime::runtime::Runtime;
 
 use crate::{self as cubecl, as_type};
-use cubecl_environment::sync::LazyLock;
+use cubecl_common::sync::LazyLock;
 
 use cubecl::prelude::*;
 use cubecl_ir::EnumSet;

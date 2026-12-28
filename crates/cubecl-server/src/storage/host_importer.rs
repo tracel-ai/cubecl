@@ -79,6 +79,12 @@ impl<A: HostMemoryApi> HostImporter<A> {
             HostImport::AtomicRange(words) => {
                 (HeldMemory::AtomicRange(words.clone()), words.as_ptr())
             }
+            HostImport::FileRange(_) => {
+                return Err(IoError::HostMemoryRefused {
+                    reason: "this backend does not import file-backed memory ranges".into(),
+                    backtrace: BackTrace::capture(),
+                });
+            }
         };
         self.import_held(held, first, host.size_bytes())
     }

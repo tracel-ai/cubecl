@@ -484,6 +484,9 @@ pub struct TileTensorLaunch {
     /// The projection's dynamic coefficients and divisors, then its dynamic offsets: an Arrival
     /// Usage each, handed to the kernel in order.
     runtime_map: (Vec<u32>, Vec<i32>),
+    /// Whether this operand's global buffer (and any attached non-scalar scale buffers) uses
+    /// evict-first streaming global loads.
+    streaming: bool,
 }
 
 /// The host side of the values: a tensor and the width it is bound at, or a tensor map, boxed for
@@ -613,8 +616,34 @@ impl TileTensorLaunch {
     /// ([`Tile::mul`]): words of block scales where `scale` is bound as [words](TileSpec::words),
     /// scales read as numbers otherwise. `c.scales(g).scales(t)` is `((c, g), t)`, which
     /// [`Tile::factor`] takes `t` out of, and `c.scales(g.scales(t))` is `(c, (g, t))`.
+    ///
+    /// # Panics
+    ///
+    /// Where these values are a pool of pages already and `scale` spans it unpaged: the table pages
+    /// the scales stated before it.
     pub fn scales(mut self, scale: TileTensorLaunch) -> Self {
+        if let Some(&paging) = self.spec.paging() {
+            assert!(
+                !scale.lies_unpaged((paging.sequence, paging.position)),
+                "TileTensorLaunch::scales: a pool's scales are stated before its table"
+            );
+        }
         self.scales.push(scale);
+        self
+    }
+
+    /// Mark this operand's global buffer and any attached non-scalar scale buffers for
+    /// evict-first streaming global loads, avoiding cache pollution when elements are read once.
+    ///
+    /// Tensor maps, procedural ones, 0-dimension per-tensor scales, codebooks, and index tables
+    /// remain unstreamed.
+    pub fn streaming(self) -> Self {
+        self.with_streaming(true)
+    }
+
+    /// [`streaming`](Self::streaming) toggled by `streaming`.
+    pub fn with_streaming(mut self, streaming: bool) -> Self {
+        self.streaming = streaming;
         self
     }
 
@@ -638,14 +667,15 @@ impl TileTensorLaunch {
     /// the one the position labels a page's positions, and sequence `b`'s position `s` lies in page
     /// `table[b, s / page_size]`, `page_size` the pool's extent along the position. The operand's
     /// extents along the two dimensions are the table's, checked on every read. The table is read
-    /// as each window is cut, once a page it holds. The scales of a
-    /// pool spanning either dimension are a pool of their own, placed by the same table before they
-    /// are stated.
+    /// as each window is cut, once a page it holds. A scale spanning either dimension is a pool of
+    /// its own, of the values' pages, with both keys on an axis each: one stated unplaced is paged
+    /// by the same table.
     ///
     /// # Errors
     ///
     /// The [`Decline`] for a table that is not plain `u32` entries over one axis per key, or for
-    /// values, or a scale level spanning the placed dimension, whose windows an entry cannot place.
+    /// values, or a scale level spanning the placed dimension, whose windows an entry cannot place,
+    /// or a scale of a pool that another table places or whose pages are not the values'.
     ///
     /// # Panics
     ///
@@ -795,6 +825,7 @@ impl TileTensorLaunch {
             index: None,
             codebook: None,
             runtime_map: (Vec::new(), Vec::new()),
+            streaming: false,
         }
     }
 
@@ -854,14 +885,85 @@ impl TileTensorLaunch {
         covering: bool,
     ) -> Result<Self, Decline> {
         self.spec = Arc::new(self.paged_spec(sequence, position, covering)?);
-        for scale in self.every_scale() {
-            let spans = |dimension| scale.spec.dimensions().contains(&dimension);
-            if (spans(sequence) || spans(position)) && scale.spec.paging().is_none() {
-                return Err(Decline::ScalesOfAPoolUnpaged);
-            }
+        let pool = self.pool_extents();
+        for scale in &mut self.scales {
+            scale.page_as_scale(&table, &indexing, (sequence, position), pool, covering)?;
         }
         self.index = Some((Box::new(table), indexing));
         Ok(self)
+    }
+
+    /// Pages this scale, and those it is under, by the pool's `table` wherever one spans either of
+    /// its `keys` and no table pages it already.
+    fn page_as_scale(
+        &mut self,
+        table: &TileTensorLaunch,
+        indexing: &Indexing,
+        keys: (Dimension, Dimension),
+        pool: Option<(usize, usize)>,
+        covering: bool,
+    ) -> Result<(), Decline> {
+        if self.spans_unpaged(keys) {
+            self.page_with(table, indexing, keys, pool, covering)?;
+        }
+        for scale in &mut self.scales {
+            scale.page_as_scale(table, indexing, keys, pool, covering)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this operand spans either of a pool's `keys` and no table pages it.
+    fn spans_unpaged(&self, keys: (Dimension, Dimension)) -> bool {
+        let spans = |dimension| self.spec.dimensions().contains(&dimension);
+        (spans(keys.0) || spans(keys.1)) && self.spec.paging().is_none()
+    }
+
+    /// [`spans_unpaged`](Self::spans_unpaged), of this operand or a scale it is under.
+    fn lies_unpaged(&self, keys: (Dimension, Dimension)) -> bool {
+        self.spans_unpaged(keys) || self.every_scale().any(|scale| scale.spans_unpaged(keys))
+    }
+
+    /// The pages this pool holds and the positions of one, where it is a pool.
+    fn pool_extents(&self) -> Option<(usize, usize)> {
+        let paging = self.spec.paging()?;
+        let ValuesLaunch::Tensor { tensor, .. } = &self.values else {
+            return None;
+        };
+        let (sequence_axis, _) = paging.axes(self.spec.projection()).ok()?;
+        Some((tensor.shape()[sequence_axis], paging.page_position_count))
+    }
+
+    /// Reads this scale as a pool of pages through a binding of its own of `table`.
+    fn page_with(
+        &mut self,
+        table: &TileTensorLaunch,
+        indexing: &Indexing,
+        (sequence, position): (Dimension, Dimension),
+        pool: Option<(usize, usize)>,
+        covering: bool,
+    ) -> Result<(), Decline> {
+        if self.index.is_some() {
+            return Err(Decline::ScaleOfAPoolPlacedElsewhere);
+        }
+        self.spec = Arc::new(self.paged_spec(sequence, position, covering)?);
+        // One table reads both, so an entry must name the same page of each.
+        if self.pool_extents() != pool {
+            return Err(Decline::ScalePoolOfOtherPages);
+        }
+        self.index = Some((Box::new(table.table_again()), indexing.clone()));
+        Ok(())
+    }
+
+    /// Another binding of this [plain table](Self::plain_table).
+    fn table_again(&self) -> Self {
+        let tensor = self
+            .plain_table()
+            .expect("a table should be plain, as checked before paging");
+        Self {
+            spec: self.spec.clone(),
+            runtime_map: self.runtime_map.clone(),
+            ..Self::new(tensor.clone(), self.element, 1, TileSpec::direct(&[]))
+        }
     }
 
     /// Every operand these values are under: what they are multiplied by, and what that is
@@ -953,6 +1055,9 @@ pub struct TileTensorCompilationArg {
     codebook: Option<Box<TileTensorCompilationArg>>,
     /// How many dynamic coefficients and offsets the runtime map holds.
     runtime_map: (usize, usize),
+    /// Whether this operand's global buffer (and attached non-scalar scales) emits streaming
+    /// global loads.
+    streaming: bool,
 }
 
 /// What the values compile to: a buffer's and the width it is bound at, or a tensor map's layout.
@@ -978,114 +1083,139 @@ impl LaunchArg for TileTensor<'static> {
     type CompilationArg = TileTensorCompilationArg;
 
     fn register(arg: Self::RuntimeArg, launcher: &mut KernelLauncher) -> Self::CompilationArg {
-        let TileTensorLaunch {
-            values,
-            spec,
-            element,
-            scales,
-            index,
-            codebook,
-            runtime_map: (coefficients, offsets),
-        } = arg;
-        let values = match values {
-            ValuesLaunch::Tensor { tensor, width } => {
-                register_tensor(tensor, element, width, launcher)
-            }
-            ValuesLaunch::TensorMap { map, layout, width } => {
-                register_tensor_map(map, layout, element, width, launcher)
-            }
-            ValuesLaunch::One => ValuesCompilationArg::One,
-        };
-        let scales = scales
-            .into_iter()
-            .map(|scale| TileTensor::register(scale, launcher))
-            .collect();
-        // The tables the values are read through are never written, whichever way the operand
-        // is taken: a launch refused before it runs leaves them unclaimed.
-        let index = index.map(|(table, indexing)| {
-            let table = launcher.declaring_io(BufferIOAttr::ReadOnly, |launcher| {
-                TileTensor::register(*table, launcher)
-            });
-            (Box::new(table), indexing)
-        });
-        let codebook = codebook.map(|table| {
-            Box::new(launcher.declaring_io(BufferIOAttr::ReadOnly, |launcher| {
-                TileTensor::register(*table, launcher)
-            }))
-        });
-        for coefficient in &coefficients {
-            coefficient.register(launcher);
-        }
-        for offset in &offsets {
-            offset.register(launcher);
-        }
-        TileTensorCompilationArg {
-            values,
-            spec,
-            element,
-            scales,
-            index,
-            codebook,
-            runtime_map: (coefficients.len(), offsets.len()),
-        }
+        register_tile_tensor(arg, false, launcher)
     }
 
     fn expand(
         arg: &Self::CompilationArg,
         builder: &mut KernelBuilder,
     ) -> TileTensorExpand<'static> {
-        let values = match &arg.values {
-            ValuesCompilationArg::Tensor { buffer, width } => {
-                expand_tensor(buffer, arg.element, *width, builder)
-            }
-            // The map and its layout kept apart: a tile builds the view where a box moves, at the
-            // element the map serves.
-            ValuesCompilationArg::TensorMap { layout, width } => ValuesExpand::TensorMap {
-                layout: layout.expand(Type::new(arg.element), builder),
-                map: builder.tensor_map(),
-                width: *width,
-            },
-            ValuesCompilationArg::One => ValuesExpand::One,
-        };
-        let scales = arg
-            .scales
-            .iter()
-            .map(|scale| TileTensor::expand(scale, builder))
-            .collect();
-        let index = arg.index.as_ref().map(|(table, indexing)| {
-            (
-                Box::new(TileTensor::expand(table, builder)),
-                indexing.clone(),
-            )
+        expand_tensor_arg(arg, false, builder)
+    }
+}
+
+/// Register `arg` into `launcher`, deduplicating read-only tensor bindings when `share_readonly`.
+fn register_tile_tensor(
+    arg: TileTensorLaunch,
+    share_readonly: bool,
+    launcher: &mut KernelLauncher,
+) -> TileTensorCompilationArg {
+    let TileTensorLaunch {
+        values,
+        spec,
+        element,
+        scales,
+        index,
+        codebook,
+        runtime_map: (coefficients, offsets),
+        streaming,
+    } = arg;
+    let values = match values {
+        ValuesLaunch::Tensor { tensor, width } => {
+            register_tensor(tensor, element, width, share_readonly, launcher)
+        }
+        ValuesLaunch::TensorMap { map, layout, width } => {
+            register_tensor_map(map, layout, element, width, launcher)
+        }
+        ValuesLaunch::One => ValuesCompilationArg::One,
+    };
+    let scales = scales
+        .into_iter()
+        .map(|scale| register_tile_tensor(scale, false, launcher))
+        .collect();
+    // The tables the values are read through are never written, whichever way the operand
+    // is taken: a launch refused before it runs leaves them unclaimed, and two operands sharing the
+    // same page or routing table reuse one read-only binding.
+    let index = index.map(|(table, indexing)| {
+        let table = launcher.declaring_io(BufferIOAttr::ReadOnly, |launcher| {
+            register_tile_tensor(*table, true, launcher)
         });
-        let codebook = arg
-            .codebook
-            .as_ref()
-            .map(|table| Box::new(TileTensor::expand(table, builder)));
-        let (coefficients, offsets) = arg.runtime_map;
-        let mut runtime_map = (
-            Coords::<u32>::__expand_new(&builder.scope),
-            Coords::<i32>::__expand_new(&builder.scope),
-        );
-        for _ in 0..coefficients {
-            let coefficient = u32::expand_scalar(builder);
-            runtime_map
-                .0
-                .__expand_push_method(&builder.scope, coefficient);
+        (Box::new(table), indexing)
+    });
+    let codebook = codebook.map(|table| {
+        Box::new(launcher.declaring_io(BufferIOAttr::ReadOnly, |launcher| {
+            register_tile_tensor(*table, false, launcher)
+        }))
+    });
+    for coefficient in &coefficients {
+        coefficient.register(launcher);
+    }
+    for offset in &offsets {
+        offset.register(launcher);
+    }
+    TileTensorCompilationArg {
+        values,
+        spec,
+        element,
+        scales,
+        index,
+        codebook,
+        runtime_map: (coefficients.len(), offsets.len()),
+        streaming,
+    }
+}
+
+/// Expand `arg`, inheriting `inherited_streaming` for global value buffers and non-scalar scales.
+fn expand_tensor_arg(
+    arg: &TileTensorCompilationArg,
+    inherited_streaming: bool,
+    builder: &mut KernelBuilder,
+) -> TileTensorExpand<'static> {
+    let streaming = arg.streaming || inherited_streaming;
+    let values = match &arg.values {
+        ValuesCompilationArg::Tensor { buffer, width } => {
+            expand_tensor(buffer, arg.element, *width, streaming, builder)
         }
-        for _ in 0..offsets {
-            let offset = i32::expand_scalar(builder);
-            runtime_map.1.__expand_push_method(&builder.scope, offset);
-        }
-        TileTensorExpand {
-            values,
-            spec: TileSpec::clone(&arg.spec),
-            element: arg.element,
-            scales,
-            index,
-            codebook,
-            runtime_map,
-        }
+        // The map and its layout kept apart: a tile builds the view where a box moves, at the
+        // element the map serves.
+        ValuesCompilationArg::TensorMap { layout, width } => ValuesExpand::TensorMap {
+            layout: layout.expand(Type::new(arg.element), builder),
+            map: builder.tensor_map(),
+            width: *width,
+        },
+        ValuesCompilationArg::One => ValuesExpand::One,
+    };
+    let scales = arg
+        .scales
+        .iter()
+        .map(|scale| {
+            let scale_streaming = streaming && !scale.spec.dimensions().is_empty();
+            expand_tensor_arg(scale, scale_streaming, builder)
+        })
+        .collect();
+    let index = arg.index.as_ref().map(|(table, indexing)| {
+        (
+            Box::new(expand_tensor_arg(table, false, builder)),
+            indexing.clone(),
+        )
+    });
+    let codebook = arg
+        .codebook
+        .as_ref()
+        .map(|table| Box::new(expand_tensor_arg(table, false, builder)));
+    let (coefficients, offsets) = arg.runtime_map;
+    let mut runtime_map = (
+        Coords::<u32>::__expand_new(&builder.scope),
+        Coords::<i32>::__expand_new(&builder.scope),
+    );
+    for _ in 0..coefficients {
+        let coefficient = u32::expand_scalar(builder);
+        runtime_map
+            .0
+            .__expand_push_method(&builder.scope, coefficient);
+    }
+    for _ in 0..offsets {
+        let offset = i32::expand_scalar(builder);
+        runtime_map.1.__expand_push_method(&builder.scope, offset);
+    }
+    TileTensorExpand {
+        values,
+        spec: TileSpec::clone(&arg.spec),
+        element: arg.element,
+        scales,
+        index,
+        codebook,
+        runtime_map,
     }
 }
 
@@ -1094,19 +1224,35 @@ fn register_tensor(
     tensor: TensorArg,
     element: ElemType,
     width: usize,
+    share_readonly: bool,
     launcher: &mut KernelLauncher,
 ) -> ValuesCompilationArg {
-    let line_size = element.size() * width;
     let rank = tensor.shape().len();
-    let buffer = match &tensor {
-        TensorArg::Handle { .. } => BufferCompilationArg { inplace: None },
-        TensorArg::Alias { input_pos, .. } => BufferCompilationArg {
-            inplace: Some(*input_pos),
-        },
+    let inplace = if share_readonly {
+        launcher.register_shared_readonly_tensor(tensor, element, width)
+    } else {
+        register_unshared_tensor(tensor, element, width, launcher)
     };
-    launcher.register_tensor(tensor, line_size);
     <usize as LaunchArg>::register(rank, launcher);
-    ValuesCompilationArg::Tensor { buffer, width }
+    ValuesCompilationArg::Tensor {
+        buffer: BufferCompilationArg { inplace },
+        width,
+    }
+}
+
+/// Register `tensor` without read-only deduplication, returning its aliased input position if any.
+fn register_unshared_tensor(
+    tensor: TensorArg,
+    element: ElemType,
+    width: usize,
+    launcher: &mut KernelLauncher,
+) -> Option<usize> {
+    let inplace = match &tensor {
+        TensorArg::Handle { .. } => None,
+        TensorArg::Alias { input_pos, .. } => Some(*input_pos),
+    };
+    launcher.register_tensor(tensor, element.size() * width);
+    inplace
 }
 
 /// Register `map`, serving `element`, and the `layout` landing a position in it.
@@ -1128,11 +1274,12 @@ fn expand_tensor(
     buffer: &BufferCompilationArg,
     element: ElemType,
     width: usize,
+    streaming: bool,
     builder: &mut KernelBuilder,
 ) -> ValuesExpand<'static> {
     let buffer = match buffer.inplace {
         Some(id) => builder.inplace(id),
-        None => expand_buffer(element, width, builder),
+        None => expand_buffer(element, width, streaming, builder),
     };
     let rank = <usize as LaunchArg>::expand(&(), builder);
     let scope = &builder.scope;
@@ -1156,14 +1303,23 @@ fn expand_tensor(
 }
 
 /// A new buffer of lines of `width` `element`s.
-fn expand_buffer(element: ElemType, width: usize, builder: &mut KernelBuilder) -> Value {
+fn expand_buffer(
+    element: ElemType,
+    width: usize,
+    streaming: bool,
+    builder: &mut KernelBuilder,
+) -> Value {
     let scope = &builder.scope;
     let held = element.to_type(scope.ctx());
     let line = match width {
         1 => held,
         width => VectorType::get(scope.ctx(), held, width).into(),
     };
-    builder.tensor(line)
+    if streaming {
+        builder.streaming_tensor(line)
+    } else {
+        builder.tensor(line)
+    }
 }
 
 impl IntoExpand for TileTensorExpand<'_> {
@@ -1263,6 +1419,7 @@ mod tests {
             index: None,
             codebook: None,
             runtime_map: (0, 0),
+            streaming: false,
         };
         TileTensor::expand(&arg, builder)
     }
@@ -1273,6 +1430,83 @@ mod tests {
             cubecl::ir::settings::ExecutionMode::Checked,
             cubecl::ir::AddressType::U32,
         )
+    }
+
+    const SEQUENCE: Dimension = Dimension(0);
+    const SLOT: Dimension = Dimension(1);
+    const FEATURE: Dimension = Dimension(2);
+
+    fn buffer(element: ElemType, dimensions: &[Dimension], shape: &[usize]) -> TileTensorLaunch {
+        let mut strides = vec![1; shape.len()];
+        for axis in (1..shape.len()).rev() {
+            strides[axis - 1] = strides[axis] * shape[axis];
+        }
+        let tensor = TensorArg::Alias {
+            input_pos: 0,
+            strides: zspace::Strides::new(&strides),
+            shape: zspace::Shape::from(shape.to_vec()),
+        };
+        TileTensorLaunch::new(tensor, element, 1, TileSpec::direct(dimensions))
+    }
+
+    fn scale_pool(pages: usize) -> TileTensorLaunch {
+        buffer(
+            ElemType::Float(FloatKind::F32),
+            &[SEQUENCE, SLOT],
+            &[pages, 8],
+        )
+    }
+
+    fn values_pool() -> TileTensorLaunch {
+        buffer(
+            ElemType::Float(FloatKind::F32),
+            &[SEQUENCE, SLOT, FEATURE],
+            &[4, 8, 2],
+        )
+    }
+
+    fn pages(pool: TileTensorLaunch) -> Result<TileTensorLaunch, Decline> {
+        let table = buffer(
+            ElemType::UInt(cubecl::ir::UIntKind::U32),
+            &[SEQUENCE, SLOT],
+            &[3, 3],
+        );
+        pool.indexed(table, Indexing::Coordinate(SEQUENCE))
+    }
+
+    /// A scale under a coarser one that spans no key is paged as one placed by hand is.
+    #[test]
+    fn an_unplaced_scale_is_paged_as_a_hand_placed_one_is() {
+        let tensor_scale = || buffer(ElemType::Float(FloatKind::F32), &[FEATURE], &[2]);
+        let unplaced = pages(values_pool().scales(tensor_scale().scales(scale_pool(4)))).unwrap();
+        let by_hand = pages(scale_pool(4)).unwrap();
+
+        let paged = &unplaced.scales[0].scales[0];
+        assert_eq!(paged.spec, by_hand.spec);
+        assert!(paged.index.is_some());
+        assert!(unplaced.scales[0].index.is_none());
+    }
+
+    #[test]
+    fn a_scale_pool_of_other_pages_is_declined() {
+        let declined = pages(values_pool().scales(scale_pool(2))).err();
+        assert_eq!(declined, Some(Decline::ScalePoolOfOtherPages));
+    }
+
+    #[test]
+    fn a_scale_another_table_places_is_declined() {
+        let runs = buffer(ElemType::UInt(cubecl::ir::UIntKind::U32), &[SLOT], &[8]);
+        let placed = scale_pool(4)
+            .indexed(runs, Indexing::Coordinate(SEQUENCE))
+            .unwrap();
+        let declined = pages(values_pool().scales(placed)).err();
+        assert_eq!(declined, Some(Decline::ScaleOfAPoolPlacedElsewhere));
+    }
+
+    #[test]
+    #[should_panic(expected = "a pool's scales are stated before its table")]
+    fn a_scale_stated_after_the_table_is_refused() {
+        let _ = pages(values_pool()).unwrap().scales(scale_pool(4));
     }
 
     #[test]
@@ -1299,6 +1533,7 @@ mod tests {
             index: None,
             codebook: None,
             runtime_map: (0, 0),
+            streaming: false,
         };
         TileTensor::expand(&arg, builder)
     }
@@ -1382,5 +1617,118 @@ mod tests {
             spec.boundary_modes(),
             &[Some(Boundary::Zero), Some(Boundary::Zero)]
         );
+    }
+
+    fn tensor_compilation_arg(
+        dimensions: &[Dimension],
+        element: ElemType,
+        streaming: bool,
+        scales: Vec<TileTensorCompilationArg>,
+    ) -> TileTensorCompilationArg {
+        TileTensorCompilationArg {
+            values: ValuesCompilationArg::Tensor {
+                buffer: BufferCompilationArg { inplace: None },
+                width: 1,
+            },
+            spec: Arc::new(TileSpec::direct(dimensions)),
+            element,
+            scales,
+            index: None,
+            codebook: None,
+            runtime_map: (0, 0),
+            streaming,
+        }
+    }
+
+    #[test]
+    fn streaming_builder_sets_compilation_arg_flag() {
+        let alias = || TensorArg::Alias {
+            input_pos: 0,
+            strides: zspace::Strides::new(&[1]),
+            shape: zspace::Shape::new([4]),
+        };
+        let spec = || TileSpec::direct(&[Dimension(0)]);
+        let element = ElemType::Float(FloatKind::F32);
+
+        let mut launcher = KernelLauncher::new(builder_settings());
+        let default_arg = TileTensor::register(
+            TileTensorLaunch::new(alias(), element, 1, spec()),
+            &mut launcher,
+        );
+        let streamed_arg = TileTensor::register(
+            TileTensorLaunch::new(alias(), element, 1, spec()).streaming(),
+            &mut launcher,
+        );
+        let toggled_off = TileTensor::register(
+            TileTensorLaunch::new(alias(), element, 1, spec())
+                .streaming()
+                .with_streaming(false),
+            &mut launcher,
+        );
+
+        assert!(!default_arg.streaming);
+        assert!(streamed_arg.streaming);
+        assert!(!toggled_off.streaming);
+    }
+
+    #[test]
+    fn streaming_expansion_marks_value_and_block_scales_only() {
+        use cubecl::ir::attributes::streaming_buffer_positions;
+
+        let f32_ty = ElemType::Float(FloatKind::F32);
+        let u32_ty = u32::elem_type_native();
+
+        let tensor_scale = tensor_compilation_arg(&[], f32_ty, false, Vec::new());
+        let block_scales = tensor_compilation_arg(
+            &[Dimension(0), Dimension(1)],
+            f32_ty,
+            false,
+            vec![tensor_scale],
+        );
+        let mut weights = tensor_compilation_arg(
+            &[Dimension(0), Dimension(1)],
+            u32_ty,
+            true,
+            vec![block_scales],
+        );
+        weights.index = Some((
+            Box::new(tensor_compilation_arg(
+                &[Dimension(2)],
+                u32_ty,
+                false,
+                Vec::new(),
+            )),
+            Indexing::Run(Dimension(0)),
+        ));
+        weights.codebook = Some(Box::new(tensor_compilation_arg(
+            &[Dimension(3)],
+            f32_ty,
+            false,
+            Vec::new(),
+        )));
+
+        let mut builder = KernelBuilder::new(builder_settings());
+        TileTensor::expand(&weights, &mut builder);
+        let scope = &builder.scope;
+        // Pos 0: weights (streaming), Pos 1: 2D block_scales (inherited streaming),
+        // Pos 2: 0D tensor_scale (cached), Pos 3: index table (cached), Pos 4: codebook (cached).
+        assert_eq!(
+            streaming_buffer_positions(scope.ctx(), scope.state().entry_func),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn non_streaming_expansion_marks_no_streaming_buffers() {
+        use cubecl::ir::attributes::streaming_buffer_positions;
+
+        let f32_ty = ElemType::Float(FloatKind::F32);
+        let block_scales = tensor_compilation_arg(&[Dimension(0)], f32_ty, false, Vec::new());
+        let weights = tensor_compilation_arg(&[Dimension(0)], f32_ty, false, vec![block_scales]);
+
+        let mut builder = KernelBuilder::new(builder_settings());
+        TileTensor::expand(&weights, &mut builder);
+        let scope = &builder.scope;
+        assert!(streaming_buffer_positions(scope.ctx(), scope.state().entry_func).is_empty());
     }
 }

@@ -1,9 +1,14 @@
 //! Target-specific synchronization.
 
 use crate::prelude::*;
-use cubecl_core::ir::dialect::synchronization::{
-    FenceOp, MemoryOrder, ScheduleBarrierOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp,
-    SyncScope,
+use cubecl_core::ir::dialect::{
+    atomic::AtomicLoadOp,
+    memory::LoadOp,
+    plane::{AtomicUniformLoadOp, UniformLoadOp},
+    synchronization::{
+        FenceOp, MemoryOrder, ScheduleBarrierOp, SyncAsyncProxyOp, SyncOp, SyncPlaneStorageOp,
+        SyncScope, SyncScopeAttr,
+    },
 };
 
 /// Only AMDGPU's scheduler takes a fence in the IR; elsewhere the barrier is nothing.
@@ -13,7 +18,10 @@ impl LowerOp for ScheduleBarrierOp {
         match scope.ctx().target() {
             #[cfg(feature = "amdgpu")]
             LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_schedule_barrier(scope),
-            _ => {}
+            #[cfg(feature = "cpu")]
+            LlvmTarget::Cpu => {}
+            #[cfg(feature = "nvptx")]
+            LlvmTarget::Nvptx => {}
         }
         vec![]
     }
@@ -25,11 +33,13 @@ impl LowerOp for SyncOp {
         let ctx = scope.ctx();
         let sync_scope = self.scope(ctx).0;
         let target = ctx.target();
+        #[cfg(feature = "cpu")]
         let op = self.get_operation();
 
         match sync_scope {
             SyncScope::Unit => {}
             SyncScope::Plane => match target {
+                #[cfg(feature = "cpu")]
                 LlvmTarget::Cpu => {}
                 #[cfg(feature = "amdgpu")]
                 LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_sync_plane(scope),
@@ -37,6 +47,7 @@ impl LowerOp for SyncOp {
                 LlvmTarget::Nvptx => crate::nvptx::synchronization::lower_sync_plane(scope),
             },
             SyncScope::Cube => match target {
+                #[cfg(feature = "cpu")]
                 LlvmTarget::Cpu => crate::cpu::synchronization::lower_sync_cube(scope, op),
                 #[cfg(feature = "amdgpu")]
                 LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_sync_cube(scope),
@@ -46,6 +57,7 @@ impl LowerOp for SyncOp {
             // The units of the cube meet, as at a cube barrier, and what each wrote to storage is
             // visible to every cube of the device, as what other cubes published is visible to it.
             SyncScope::Device => match target {
+                #[cfg(feature = "cpu")]
                 LlvmTarget::Cpu => crate::cpu::synchronization::lower_sync_cube(scope, op),
                 #[cfg(feature = "amdgpu")]
                 LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_sync_storage(scope),
@@ -54,6 +66,7 @@ impl LowerOp for SyncOp {
             },
             // The same, with the release and acquire reaching the host and peer devices.
             SyncScope::System => match target {
+                #[cfg(feature = "cpu")]
                 LlvmTarget::Cpu => crate::cpu::synchronization::lower_sync_cube(scope, op),
                 #[cfg(feature = "amdgpu")]
                 LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_sync_system(scope),
@@ -70,6 +83,7 @@ impl LowerOp for SyncOp {
 impl LowerOp for SyncPlaneStorageOp {
     fn lower(&self, scope: &Scope) -> Vec<Value> {
         match scope.ctx().target() {
+            #[cfg(feature = "cpu")]
             LlvmTarget::Cpu => {}
             #[cfg(feature = "amdgpu")]
             LlvmTarget::AmdGpu => crate::amdgpu::synchronization::lower_sync_plane_storage(scope),
@@ -88,7 +102,10 @@ impl LowerOp for SyncAsyncProxyOp {
         match scope.ctx().target() {
             #[cfg(feature = "nvptx")]
             LlvmTarget::Nvptx => crate::nvptx::synchronization::lower_sync_async_proxy(scope),
-            _ => {}
+            #[cfg(feature = "cpu")]
+            LlvmTarget::Cpu => {}
+            #[cfg(feature = "amdgpu")]
+            LlvmTarget::AmdGpu => {}
         }
         vec![]
     }
@@ -109,4 +126,36 @@ impl LowerOp for FenceOp {
         scope.register(&fence);
         vec![]
     }
+}
+
+#[op_interface_impl]
+impl LowerOp for UniformLoadOp {
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        load_between_barriers(scope, |scope| {
+            let ptr = self.ptr(scope.ctx());
+            scope.register_with_result(&LoadOp::new(scope.ctx_mut(), ptr))
+        })
+    }
+}
+
+#[op_interface_impl]
+impl LowerOp for AtomicUniformLoadOp {
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        load_between_barriers(scope, |scope| {
+            let ptr = self.ptr(scope.ctx());
+            scope.register_with_result(&AtomicLoadOp::new(scope.ctx_mut(), ptr))
+        })
+    }
+}
+
+/// The second barrier keeps a unit from writing the location before every unit has read it.
+fn load_between_barriers(scope: &Scope, load: impl FnOnce(&Scope) -> Value) -> Vec<Value> {
+    let barrier = || {
+        let scope_attr = SyncScopeAttr::new(SyncScope::Cube);
+        scope.register(&SyncOp::new(scope.ctx_mut(), scope_attr));
+    };
+    barrier();
+    let value = load(scope);
+    barrier();
+    vec![value]
 }

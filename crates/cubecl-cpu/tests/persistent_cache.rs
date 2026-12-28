@@ -7,16 +7,24 @@ use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
 use cubecl_cpu::compute::cache::CpuCacheEntry;
 use cubecl_cpu::compute::server::CpuServer;
-use cubecl_environment::persistence::{Database, Store};
+use cubecl_environment::persistence::{CacheOption, Database, Namespace, Store, StoreOptions};
 use cubecl_environment::records::{self, RecordLevel, Records, RecordsConfig};
 use cubecl_llvm::PlironEngine;
 use cubecl_server::compiler::{
-    ArtifactRoot, CompilationOutcome, CompilationRecord, KernelCacheKey, compilation_store,
+    ArtifactRoot, CompilationOutcome, CompilationRecord, KernelCacheKey,
 };
 use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig, compilation::CompilationConfig};
 use std::sync::Mutex;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn open_cpu_store(fingerprint: &str) -> Store<KernelCacheKey, CpuCacheEntry> {
+    Store::new(
+        StoreOptions::new()
+            .storage(Namespace::scoped(ArtifactRoot::Cpu.as_str(), fingerprint))
+            .cache(CacheOption::Lazy),
+    )
+}
 
 struct TempDir {
     path: std::path::PathBuf,
@@ -103,18 +111,20 @@ fn test_cold_vs_warm_launch() {
     assert_eq!(cold_records[0].record.outcome, CompilationOutcome::Compiled);
 
     // Verify stored object can be warm loaded and retains 0 object bytes
-    let mut store: Store<KernelCacheKey, CpuCacheEntry> =
-        compilation_store(ArtifactRoot::Cpu, &fingerprint).expect("store opens");
+    let mut store = open_cpu_store(&fingerprint);
     let mut entries = Vec::new();
     store.scan(|k, v| entries.push((k, v)));
     assert_eq!(entries.len(), 1);
     let (_, entry) = entries.pop().unwrap();
-    let warm_engine = PlironEngine::from_object(
-        &entry.object,
-        &entry.entrypoint_name,
-        cubecl_llvm::KernelRequirements::default(),
-        vec![],
-    )
+    // SAFETY: the entry holds the object the CPU runtime compiled for this kernel.
+    let warm_engine = unsafe {
+        PlironEngine::from_object(
+            &entry.object,
+            &entry.entrypoint_name,
+            cubecl_llvm::KernelRequirements::default(),
+            vec![],
+        )
+    }
     .expect("from_object loads valid engine");
     assert!(
         warm_engine.take_object_bytes().is_none(),
@@ -207,8 +217,7 @@ fn test_alignment_key_isolation() {
     drop(client);
 
     // Assert both variants generated separate store entries in the storage
-    let mut store: Store<KernelCacheKey, CpuCacheEntry> =
-        compilation_store(ArtifactRoot::Cpu, &fingerprint).expect("store opens");
+    let mut store = open_cpu_store(&fingerprint);
     let mut entries = Vec::new();
     store.scan(|k, v| entries.push((k, v)));
     assert_eq!(
@@ -257,8 +266,7 @@ fn test_corrupted_store_recovery() {
     drop(client1);
 
     // Open store and poison the entry with malformed bytes
-    let mut store: Store<KernelCacheKey, CpuCacheEntry> =
-        compilation_store(ArtifactRoot::Cpu, &fingerprint).expect("store opens");
+    let mut store = open_cpu_store(&fingerprint);
     let mut entries = Vec::new();
     store.scan(|k, v| entries.push((k, v)));
     assert_eq!(entries.len(), 1);
@@ -294,8 +302,7 @@ fn test_corrupted_store_recovery() {
     drop(client2);
 
     // Assert that the store entry was rewritten with valid object bytes
-    let mut store_after: Store<KernelCacheKey, CpuCacheEntry> =
-        compilation_store(ArtifactRoot::Cpu, &fingerprint).expect("store opens");
+    let mut store_after = open_cpu_store(&fingerprint);
     let mut entries_after = Vec::new();
     store_after.scan(|k, v| entries_after.push((k, v)));
     assert_eq!(entries_after.len(), 1);
@@ -342,8 +349,7 @@ fn test_object_bytes_not_retained() {
     drop(client);
 
     // Inspect the entry written by store()
-    let mut store: Store<KernelCacheKey, CpuCacheEntry> =
-        compilation_store(ArtifactRoot::Cpu, &fingerprint).expect("store opens");
+    let mut store = open_cpu_store(&fingerprint);
     let mut entries = Vec::new();
     store.scan(|k, v| entries.push((k, v)));
     assert_eq!(entries.len(), 1);
@@ -351,12 +357,15 @@ fn test_object_bytes_not_retained() {
 
     // 1. Simulating warm load (PlironEngine::from_object):
     // Warm-loaded engine must have 0 object bytes retained in memory.
-    let warm_engine = PlironEngine::from_object(
-        &entry.object,
-        &entry.entrypoint_name,
-        cubecl_llvm::KernelRequirements::default(),
-        vec![],
-    )
+    // SAFETY: the entry holds the object the CPU runtime compiled for this kernel.
+    let warm_engine = unsafe {
+        PlironEngine::from_object(
+            &entry.object,
+            &entry.entrypoint_name,
+            cubecl_llvm::KernelRequirements::default(),
+            vec![],
+        )
+    }
     .expect("from_object succeeds");
     assert!(
         warm_engine.take_object_bytes().is_none(),

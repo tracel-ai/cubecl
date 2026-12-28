@@ -3,8 +3,10 @@
 //! tile itself. `((c, g), t)` is `c` under `[g, t]`, and `(c, (g, t))` is `c` under `[g]`, `g`
 //! itself under `[t]`.
 
+use crate::algebra::constant::{Integer, IntegerExpand};
 use crate::tile::kind::memory::base::Guard;
 use crate::tile::packing::view::pack_line;
+use cubecl::e4m3;
 use cubecl::frontend::{
     AsMutExpand, AsRefExpand, CubeDebug, ExpandTypeClone, IntoExpand, PlaceExpand,
 };
@@ -12,7 +14,9 @@ use cubecl::ir::{ExpandValue, Scope, types::Fp8Format};
 use cubecl::prelude::*;
 use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl_std::tensor::layout::{Coords2d, CoordsDyn};
+use half::f16;
 
+use crate::layout::projection::{Divisor, Projection};
 use crate::layout::storage::vector_tile::VectorTile;
 use crate::operand::packing::{Field, Packing};
 use crate::ops::matmul::leaf::scale::Side;
@@ -29,7 +33,9 @@ use crate::tile::cell_scales::{CellScales, CellScalesExpand};
 use crate::tile::kind::base::TileKindExpand;
 use crate::tile::kind::memory::view::matrix::TileMatrix;
 use crate::tile::kind::procedural::kind::Procedural;
-use crate::tile::packing::decoder::{DecodeSite, Decoder, ScaleLevel, ScaleSplit};
+use crate::tile::packing::decoder::{
+    ConversionSupport, DecodeSite, Decoder, ScaleLevel, ScaleSplit, decode_facts,
+};
 
 /// The tiles a tile's stored values are multiplied by, in the order they were
 /// ([`Tile::mul`](crate::Tile::mul)), each a tile of its own.
@@ -154,6 +160,24 @@ impl Factor {
         ))
     }
 
+    /// Whether any scale tile in this factor overhangs its buffer, underflows a signed origin, or
+    /// clamps at a boundary.
+    pub fn overhangs(&self) -> comptime_type!(bool) {
+        intrinsic!(|scope| self.has_overhang(scope))
+    }
+
+    /// The packed field of the single innermost scale tile when `count` aligned consecutive scales
+    /// along `values`'s dimensions from `from` in lie contiguously in one `u32` word; `None`
+    /// otherwise.
+    pub fn innermost_packed_scale_field(
+        &self,
+        #[comptime] values: Space,
+        #[comptime] from: usize,
+        #[comptime] count: usize,
+    ) -> comptime_type!(Option<Field>) {
+        intrinsic!(|scope| self.packed_scale_field_in_word(scope, &values, from, count))
+    }
+
     /// Every scale outside the innermost, multiplied into one value read at the region's origin.
     pub fn coarse(&self) -> f32 {
         intrinsic!(|scope| self.coarse(scope))
@@ -220,6 +244,36 @@ impl Factor {
     #[allow(clippy::extra_unused_type_parameters)] // `F` is the source's float, which the expand reads.
     pub fn calibrate_from<F: Float>(&self, src: &Tile, coarse: f32, #[comptime] value: QuantValue) {
         intrinsic!(|scope| self.calibrate_innermost::<F>(scope, src, coarse, value))
+    }
+
+    /// The innermost scale word's sub-word phase (in scales, `0..per_word`) along the contraction
+    /// physical axis addressing any dimension in `along`: accepts `Divisor::Static(per_word)` (in
+    /// blocks) or `Divisor::Static(per_word * block_value_count)` (in values, divided by
+    /// `block_value_count`), and returns `0` where none is divided.
+    pub fn word_residue_modulo(
+        &self,
+        #[comptime] along: Vec<Dimension>,
+        #[comptime] per_word: usize,
+        #[comptime] block_value_count: usize,
+    ) -> u32 {
+        intrinsic!(|scope| self.innermost_word_residue(scope, &along, per_word, block_value_count))
+    }
+
+    /// The `(physical_axis, divisor)` of the innermost scale tile's contraction axis when its
+    /// divisor is neither `1`, `per_word`, nor `per_word * block_value_count`; `None` when valid
+    /// or not in memory.
+    pub fn invalid_word_divisor(
+        &self,
+        #[comptime] along: Vec<Dimension>,
+        #[comptime] per_word: usize,
+        #[comptime] block_value_count: usize,
+    ) -> comptime_type!(Option<(usize, Divisor)>) {
+        intrinsic!(|scope| self.innermost_invalid_word_divisor(
+            scope,
+            &along,
+            per_word,
+            block_value_count
+        ))
     }
 }
 
@@ -414,7 +468,9 @@ impl FactorExpand {
                 storage: StageStorage::STRIDED,
                 width: None,
                 contracted: None,
-                decoded: spec.request.decoded,
+                // The declared element is for operand values. Fragment loads need the
+                // original format of the block scales staged beside them.
+                decoded: None,
             },
             ..spec.clone()
         };
@@ -609,6 +665,57 @@ impl FactorExpand {
         in_memory && held_in_a_word && coarse_is_whole
     }
 
+    /// [`Factor::overhangs`] as the kernel expands.
+    fn has_overhang(&self, scope: &Scope) -> bool {
+        self.leaves()
+            .any(|scale| scale.clone().__expand_overhangs_method(scope))
+    }
+
+    /// [`Factor::innermost_packed_scale_field`] as the kernel expands.
+    fn packed_scale_field_in_word(
+        &self,
+        scope: &Scope,
+        values: &Space,
+        from: usize,
+        count: usize,
+    ) -> Option<Field> {
+        if self.depth() != 1 || count == 0 {
+            return None;
+        }
+        let inner = self.leaves().next()?;
+        if !matches!(inner.kind(), TileKindExpand::Memory(_)) {
+            return None;
+        }
+        let Packing::Packed { field } = inner.clone().__expand_packing_method(scope) else {
+            return None;
+        };
+        if !field.per_word().is_multiple_of(count) {
+            return None;
+        }
+        if count == 1 {
+            return Some(field);
+        }
+        let scale_dim = (from..values.rank())
+            .rev()
+            .map(|p| values.dimension_at(p))
+            .find(|&dim| self.innermost_varies_along(scope, dim))?;
+        if !values.extent(scale_dim).is_multiple_of(count) {
+            return None;
+        }
+        let projection = inner.clone().__expand_projection_method(scope);
+        if (0..projection.physical_rank()).any(|pa| projection.divisor(pa).bound() != 1) {
+            return None;
+        }
+        let scale_load = inner.clone().__expand_vector_tile_method(scope);
+        let load_extent = scale_load.extent_along(scale_dim);
+        // Require `scale_dim` origin alignment to `count` so a single packed scale word holds all
+        // `count` consecutive block scales without crossing a 32-bit word boundary.
+        let contiguous_in_word = scale_load.as_stated().step_along(scale_dim) == 1
+            && load_extent >= count
+            && load_extent.is_multiple_of(count);
+        contiguous_in_word.then_some(field)
+    }
+
     /// [`Factor::word_at`] as the kernel expands.
     fn innermost_word_at(
         &self,
@@ -625,6 +732,106 @@ impl FactorExpand {
             .clone()
             .__expand_scale_for_method::<u32>(scope, coords, values, Guard::Checked)
     }
+
+    /// [`Factor::word_residue_modulo`] as the kernel expands.
+    fn innermost_word_residue(
+        &self,
+        scope: &Scope,
+        along: &[Dimension],
+        per_word: usize,
+        block_value_count: usize,
+    ) -> NativeExpand<u32> {
+        let Some(scale) = self.leaves().next() else {
+            return NativeExpand::from_lit(scope, 0u32);
+        };
+        let TileKindExpand::Memory(mem) = scale.kind() else {
+            return NativeExpand::from_lit(scope, 0u32);
+        };
+        let projection = mem.clone().__expand_projection_method(scope);
+        let map = mem.__expand_map_method(scope);
+        match word_residue_axis(&projection, along, per_word, block_value_count) {
+            Ok(Some((pa, 1))) => map.residues.__expand_at_method(scope, pa.into()),
+            Ok(Some((pa, unit))) => {
+                let residue = map.residues.__expand_at_method(scope, pa.into());
+                if let Some(c) = residue.expand.as_const() {
+                    NativeExpand::from_lit(scope, c.as_u32() / unit as u32)
+                } else {
+                    let unit = NativeExpand::from_lit(scope, unit as u32);
+                    DivExpand::__expand_div_method(residue, scope, unit)
+                }
+            }
+            Ok(None) => NativeExpand::from_lit(scope, 0u32),
+            Err((pa, other)) => panic!(
+                "Factor::word_residue_modulo: expected static divisor {per_word} or {} along \
+                 word-packed scale axis {pa}, got {other:?}",
+                per_word * block_value_count
+            ),
+        }
+    }
+
+    /// [`Factor::invalid_word_divisor`] as the kernel expands.
+    fn innermost_invalid_word_divisor(
+        &self,
+        scope: &Scope,
+        along: &[Dimension],
+        per_word: usize,
+        block_value_count: usize,
+    ) -> Option<(usize, Divisor)> {
+        let scale = self.leaves().next()?;
+        let TileKindExpand::Memory(mem) = scale.kind() else {
+            return None;
+        };
+        let projection = mem.clone().__expand_projection_method(scope);
+        word_residue_axis(&projection, along, per_word, block_value_count).err()
+    }
+}
+
+/// The contraction physical axis of `projection` carrying a word-packing divisor along `along`:
+/// `Ok(Some((pa, 1)))` for `Divisor::Static(per_word)` (block-indexed), `Ok(Some((pa,
+/// block_value_count)))` for `Divisor::Static(per_word * block_value_count)` (value-indexed),
+/// `Ok(None)` when no contraction axis is divided, or `Err((pa, divisor))` on any other divisor.
+fn word_residue_axis(
+    projection: &Projection,
+    along: &[Dimension],
+    per_word: usize,
+    block_value_count: usize,
+) -> Result<Option<(usize, usize)>, (usize, Divisor)> {
+    let value_divisor = per_word * block_value_count;
+    for pa in (0..projection.physical_rank()).rev() {
+        let axis = projection.physical_axis(pa).as_stated();
+        if !along.iter().any(|&dim| axis.addresses(dim)) {
+            continue;
+        }
+        match axis.divisor {
+            Divisor::Static(d) if d == per_word => return Ok(Some((pa, 1))),
+            Divisor::Static(d) if d == value_divisor => return Ok(Some((pa, block_value_count))),
+            Divisor::Static(1) => continue,
+            other => return Err((pa, other)),
+        }
+    }
+    Ok(None)
+}
+
+/// The [`Guard`] for a tile read: checked when the tile overhangs its backing buffer, proved
+/// otherwise.
+pub(crate) fn guard_for_overhang(overhangs: bool) -> Guard {
+    if overhangs {
+        Guard::Checked
+    } else {
+        Guard::Proved
+    }
+}
+
+/// Decode two adjacent `e4m3` scales starting at `own0` from one packed `u32` `word` into `f16x2`.
+#[cube]
+pub(crate) fn decode_e4m3_pair_from_word(
+    inner: &Tile,
+    own0: &Coords<u32>,
+    word: u32,
+) -> Vector<f16, Const<2>> {
+    let shift = inner.position_in_word(own0).times(8u32);
+    let pair_u16 = u16::cast_from(word >> shift);
+    Vector::<f16, Const<2>>::cast_from(Vector::<e4m3, Const<2>>::reinterpret(pair_u16))
 }
 
 #[cube]
@@ -803,6 +1010,9 @@ pub struct FactorReader {
     pub dimensions: MatrixDimensions,
     #[cube(comptime)]
     pub vector_size: usize,
+    /// The values' vector load, used to map matrix load coordinates back to scalar coordinates.
+    #[cube(comptime)]
+    pub load: VectorTile,
     /// Whether there is a scale at all.
     #[cube(comptime)]
     pub scaled: bool,
@@ -817,6 +1027,19 @@ impl FactorReader {
         self.apply_scale::<E, V>(value, self.scale_at_pos(pos))
     }
 
+    /// Values covered by one innermost scale along the matrix's column dimensions, or
+    /// `vector_size` when unscaled.
+    pub fn scale_read(&self) -> comptime_type!(usize) {
+        if comptime!(self.scaled) {
+            self.per_line.values_a_scale(
+                comptime!(self.values.clone()),
+                comptime!(self.dimensions.col_split),
+            )
+        } else {
+            comptime!(self.vector_size)
+        }
+    }
+
     /// The scale covering the line at `pos` of the values' matrix (`per_line` at the line times
     /// `once`), or `1.0` when unscaled.
     pub fn scale_at_pos(&self, pos: Coords2d) -> f32 {
@@ -824,6 +1047,16 @@ impl FactorReader {
             self.scaled_factor_at_pos(pos)
         } else {
             1.0f32.runtime()
+        }
+    }
+
+    /// `count` consecutive scales covering the sub-blocks of line `pos`, each multiplied by `once`.
+    /// Loads a single packed `u32` word when all `count` scales lie contiguously inside it.
+    pub fn scales_at_pos(&self, pos: Coords2d, #[comptime] count: usize) -> Array<f32> {
+        if comptime!(self.scaled) {
+            self.scaled_scales_at_pos(pos, count)
+        } else {
+            unscaled_array(count)
         }
     }
 
@@ -859,24 +1092,146 @@ impl FactorReader {
     /// [`scale_at_pos`](Self::scale_at_pos) of a scaled factor.
     fn scaled_factor_at_pos(&self, pos: Coords2d) -> f32 {
         let (row, col) = pos;
-        let coords = TileMatrix::value_coords(
+        let coords = TileMatrix::value_coords_in_loads(
             row,
             col,
             self.matrix,
             comptime!(&self.values),
             comptime!(self.dimensions),
-            comptime!(self.vector_size),
+            comptime!(&self.load),
         );
         self.scale_at(&coords)
     }
 
+    /// [`scales_at_pos`](Self::scales_at_pos) on a scaled factor.
+    fn scaled_scales_at_pos(&self, pos: Coords2d, #[comptime] count: usize) -> Array<f32> {
+        if count == 1 {
+            single_scale_array(self.scaled_factor_at_pos(pos))
+        } else {
+            self.multi_scales_at_pos(pos, count)
+        }
+    }
+
+    /// [`scales_at_pos`](Self::scales_at_pos) for `count > 1` on a scaled factor.
+    fn multi_scales_at_pos(&self, pos: Coords2d, #[comptime] count: usize) -> Array<f32> {
+        let packed = self.per_line.innermost_packed_scale_field(
+            comptime!(self.values.clone()),
+            comptime!(self.dimensions.col_split),
+            count,
+        );
+        if comptime!(packed.is_some()) {
+            self.packed_word_scales_at_pos(
+                pos,
+                count,
+                comptime!(packed.expect("packed field should exist when checked")),
+            )
+        } else {
+            self.fallback_scales_at_pos(pos, count)
+        }
+    }
+
+    /// Read `count` scales from one packed `u32` word of the innermost scale tile.
+    fn packed_word_scales_at_pos(
+        &self,
+        pos: Coords2d,
+        #[comptime] count: usize,
+        #[comptime] field: Field,
+    ) -> Array<f32> {
+        let (row, col) = pos;
+        let inner = self.per_line.innermost_scale();
+        let overhangs = inner.overhangs();
+        let scale_guard = comptime!(guard_for_overhang(overhangs));
+        let col0 = col.times(comptime!(self.vector_size as u32));
+        let coords0 = TileMatrix::value_coords(
+            row,
+            col0,
+            self.matrix,
+            comptime!(&self.values),
+            comptime!(self.dimensions),
+            1usize,
+        );
+        let own0 = inner.scale_coords(&coords0, comptime!(&self.values));
+        let word = inner.scale_word_at(&own0, scale_guard);
+        let facts = decode_facts();
+        let fast_e4m3_pair = comptime!(
+            count == 2
+                && field.fp8() == Some(Fp8Format::E4M3)
+                && facts.e4m3_conversion == ConversionSupport::Native
+        );
+        if fast_e4m3_pair {
+            self.decode_e4m3_pair_scales(&inner, &own0, word)
+        } else {
+            self.decode_word_scales(&inner, row, col0, word, count)
+        }
+    }
+
+    /// Convert two adjacent `e4m3` scales from one `u32` word in a single packed conversion and
+    /// multiply by `once`.
+    fn decode_e4m3_pair_scales(&self, inner: &Tile, own0: &Coords<u32>, word: u32) -> Array<f32> {
+        let pair_f16 = decode_e4m3_pair_from_word(inner, own0, word);
+        let scaled =
+            Vector::<f32, Const<2>>::cast_from(pair_f16) * Vector::<f32, Const<2>>::new(self.once);
+        let mut out = Array::<f32>::new(2usize);
+        out[0usize] = scaled.extract(0usize);
+        out[1usize] = scaled.extract(1usize);
+        out
+    }
+
+    /// Decode `count` scales from one already-loaded `u32` word and multiply by `once`.
+    fn decode_word_scales(
+        &self,
+        inner: &Tile,
+        row: u32,
+        col0: u32,
+        word: u32,
+        #[comptime] count: usize,
+    ) -> Array<f32> {
+        let block_len = comptime!(self.vector_size / count);
+        let mut out = Array::<f32>::new(count);
+        #[unroll]
+        for b in 0..count {
+            let coords_b = TileMatrix::value_coords(
+                row,
+                col0.plus(comptime!((b * block_len) as u32)),
+                self.matrix,
+                comptime!(&self.values),
+                comptime!(self.dimensions),
+                1usize,
+            );
+            let own_b = inner.scale_coords(&coords_b, comptime!(&self.values));
+            out[b] = inner.scale_in_word::<f32>(word, &own_b) * self.once;
+        }
+        out
+    }
+
+    /// Fallback multi-scale read when scales are not packed contiguously in one word.
+    fn fallback_scales_at_pos(&self, pos: Coords2d, #[comptime] count: usize) -> Array<f32> {
+        let (row, col) = pos;
+        let col0 = col.times(comptime!(self.vector_size as u32));
+        let block_len = comptime!(self.vector_size / count);
+        let mut out = Array::<f32>::new(count);
+        #[unroll]
+        for b in 0..count {
+            let coords_b = TileMatrix::value_coords(
+                row,
+                col0.plus(comptime!((b * block_len) as u32)),
+                self.matrix,
+                comptime!(&self.values),
+                comptime!(self.dimensions),
+                1usize,
+            );
+            out[b] = self.scale_at(&coords_b);
+        }
+        out
+    }
+
     /// The scale covering the line at `coords` (`per_line` at the line times `once`).
     fn scale_at(&self, coords: &Coords<u32>) -> f32 {
-        let scale = self.per_line.at_coords(
-            coords,
-            comptime!(self.values.clone()),
-            comptime!(Guard::Checked),
-        );
+        let overhangs = self.per_line.overhangs();
+        let guard = comptime!(guard_for_overhang(overhangs));
+        let scale = self
+            .per_line
+            .at_coords(coords, comptime!(self.values.clone()), guard);
         scale * self.once
     }
 
@@ -896,6 +1251,25 @@ impl FactorReader {
     ) -> Vector<E, V> {
         self.scale_value::<E, V>(value, self.scale_at(coords))
     }
+}
+
+/// An array of `count` unit scales for an unscaled [`FactorReader`].
+#[cube]
+fn unscaled_array(#[comptime] count: usize) -> Array<f32> {
+    let mut out = Array::<f32>::new(count);
+    #[unroll]
+    for b in 0..count {
+        out[b] = 1.0f32.runtime();
+    }
+    out
+}
+
+/// A one-element scale array holding `scale`.
+#[cube]
+fn single_scale_array(scale: f32) -> Array<f32> {
+    let mut out = Array::<f32>::new(1usize);
+    out[0usize] = scale;
+    out
 }
 
 impl CubeType for Factor {
@@ -943,5 +1317,155 @@ fn fp8_format(scope: &Scope, scale: &TileExpand) -> Option<Fp8Format> {
             _ => None,
         },
         Packing::Words { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::projection::PhysicalAxisMap;
+    use crate::layout::projection::runtime_map::RuntimeMap;
+    use crate::test_scope::test_scope;
+    use crate::tile::kind::memory::base::Memory;
+
+    const M: Dimension = Dimension(0);
+    const K: Dimension = Dimension(1);
+    const KB: Dimension = Dimension(2);
+
+    /// A factor whose innermost scale is a memory tile carrying `projection` and `residues`.
+    fn memory_factor(scope: &Scope, projection: Projection, residues: Vec<usize>) -> FactorExpand {
+        let mut tile = Tile::__expand_shared::<u32>(
+            scope,
+            Space::new(&[(M, 16), (KB, 4)]),
+            StageStorage::STRIDED,
+        );
+        let TileKindExpand::Memory(mem) = tile.kind_mut() else {
+            unreachable!("Tile::shared builds a Memory tile");
+        };
+        let mut map = RuntimeMap::__expand_integral(scope, projection.physical_rank());
+        map.residues = Coords::<u32>::__expand_constant(scope, residues);
+        *mem = Memory::__expand_new(
+            scope,
+            mem.__expand_address_method(scope),
+            mem.__expand_store_method(scope).clone(),
+            mem.__expand_layout_method(scope).clone(),
+            mem.__expand_window_method(scope).clone(),
+            projection,
+            map,
+            mem.__expand_offsets_method(scope).clone(),
+            mem.__expand_access_method(scope),
+            mem.__expand_split_share_method(scope),
+            mem.__expand_source_window_method(scope).clone(),
+        );
+        FactorExpand::of(&tile)
+    }
+
+    #[test]
+    fn word_residue_picks_contraction_axis_and_ignores_outer_divisors() {
+        let scope = test_scope();
+        let projection = Projection::new(
+            &[M, KB],
+            &[
+                PhysicalAxisMap::of(M).over(2),
+                PhysicalAxisMap::of(KB).over(4),
+            ],
+        );
+        let factor = memory_factor(&scope, projection, vec![1, 3]);
+        assert_eq!(
+            factor.innermost_invalid_word_divisor(&scope, &[KB], 4, 32),
+            None
+        );
+        let residue = factor.innermost_word_residue(&scope, &[KB], 4, 32);
+        assert_eq!(residue.expand.as_const().map(|c| c.as_u32()), Some(3));
+    }
+
+    #[test]
+    fn word_residue_supports_value_indexed_contraction_divisor() {
+        let scope = test_scope();
+        let projection = Projection::new(
+            &[M, K],
+            &[PhysicalAxisMap::of(M), PhysicalAxisMap::of(K).over(4 * 32)],
+        );
+        let factor = memory_factor(&scope, projection, vec![0, 64]);
+        assert_eq!(
+            factor.innermost_invalid_word_divisor(&scope, &[K], 4, 32),
+            None
+        );
+        let residue = factor.innermost_word_residue(&scope, &[K], 4, 32);
+        assert_eq!(residue.expand.as_const().map(|c| c.as_u32()), Some(2));
+    }
+
+    #[test]
+    fn word_residue_is_zero_when_unscaled_non_memory_or_undivided() {
+        let scope = test_scope();
+
+        let empty = FactorExpand::default();
+        assert_eq!(
+            empty
+                .innermost_word_residue(&scope, &[KB], 4, 32)
+                .expand
+                .as_const()
+                .map(|c| c.as_u32()),
+            Some(0)
+        );
+
+        let procedural = FactorExpand::of(&Procedural::__expand_constant_tile::<f32>(&scope, 2.0));
+        assert_eq!(
+            procedural
+                .innermost_word_residue(&scope, &[KB], 4, 32)
+                .expand
+                .as_const()
+                .map(|c| c.as_u32()),
+            Some(0)
+        );
+
+        let undivided = memory_factor(&scope, Projection::direct(&[M, KB]), vec![0, 0]);
+        assert_eq!(
+            undivided.innermost_invalid_word_divisor(&scope, &[KB], 4, 32),
+            None
+        );
+        assert_eq!(
+            undivided
+                .innermost_word_residue(&scope, &[KB], 4, 32)
+                .expand
+                .as_const()
+                .map(|c| c.as_u32()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Factor::word_residue_modulo: expected static divisor 4 or 128")]
+    fn word_residue_panics_on_mismatched_contraction_divisor() {
+        let scope = test_scope();
+        let projection = Projection::new(
+            &[M, KB],
+            &[PhysicalAxisMap::of(M), PhysicalAxisMap::of(KB).over(2)],
+        );
+        let factor = memory_factor(&scope, projection, vec![0, 1]);
+        assert_eq!(
+            factor.innermost_invalid_word_divisor(&scope, &[KB], 4, 32),
+            Some((1, Divisor::Static(2)))
+        );
+        let _ = factor.innermost_word_residue(&scope, &[KB], 4, 32);
+    }
+
+    #[test]
+    #[should_panic(expected = "Factor::word_residue_modulo: expected static divisor 4 or 128")]
+    fn word_residue_panics_on_dynamic_contraction_divisor() {
+        let scope = test_scope();
+        let projection = Projection::new(
+            &[M, KB],
+            &[
+                PhysicalAxisMap::of(M),
+                PhysicalAxisMap::of(KB).over(Divisor::Dynamic { min: 4 }),
+            ],
+        );
+        let factor = memory_factor(&scope, projection, vec![0, 1]);
+        assert_eq!(
+            factor.innermost_invalid_word_divisor(&scope, &[KB], 4, 32),
+            Some((1, Divisor::Dynamic { min: 4 }))
+        );
+        let _ = factor.innermost_word_residue(&scope, &[KB], 4, 32);
     }
 }

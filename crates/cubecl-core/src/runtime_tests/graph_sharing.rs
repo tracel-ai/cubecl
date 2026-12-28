@@ -12,7 +12,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use cubecl::prelude::*;
 use cubecl_common::bytes::Bytes;
-use cubecl_environment::stream::StreamId;
+use cubecl_common::stream::StreamId;
 use cubecl_runtime::client::Graph;
 use cubecl_runtime::memory_management::{MemoryScope, MemoryUsage};
 use cubecl_runtime::runtime::Runtime;
@@ -733,7 +733,7 @@ pub fn a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools<R: R
             );
         };
         launch(CYCLE);
-        cubecl_environment::future::block_on(client.sync()).expect("the first launch runs");
+        cubecl_common::future::block_on(client.sync()).expect("the first launch runs");
         let tensor_allocations = || -> u64 {
             client
                 .memory_report(MemoryScope::CurrentStream)
@@ -749,7 +749,7 @@ pub fn a_cycle_of_distinct_shapes_grows_the_info_cache_not_the_tensor_pools<R: R
                 launch(elements);
             }
         }
-        cubecl_environment::future::block_on(client.sync()).expect("the cycle runs");
+        cubecl_common::future::block_on(client.sync()).expect("the cycle runs");
 
         assert_eq!(
             f32::from_bytes(&client.read_one(output.clone()).unwrap()).to_vec(),

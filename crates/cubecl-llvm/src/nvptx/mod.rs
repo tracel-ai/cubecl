@@ -4,7 +4,7 @@ pub mod abi;
 pub(crate) mod address;
 pub mod barrier;
 pub mod builtins;
-pub mod codegen;
+pub(crate) mod codegen;
 pub(crate) mod inline_asm;
 pub mod libdevice;
 pub mod matrix;

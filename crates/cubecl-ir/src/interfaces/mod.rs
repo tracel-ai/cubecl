@@ -274,7 +274,7 @@ pub trait CanonicalizeInterface {
 }
 
 /// An op of a dialect the backends don't know, such as the tile DSL's. Every backend runs
-/// [`LowerOpsPass`](crate::rewrite::LowerOpsPass) ahead of its own passes, which lowers it to ops
+/// [`LowerOpsPass`] ahead of its own passes, which lowers it to ops
 /// the backend knows.
 #[op_interface]
 pub trait LowerInterface {

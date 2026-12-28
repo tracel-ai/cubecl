@@ -1028,10 +1028,11 @@ fn matmul_m_across_cubes_that_do_not_divide() {
 
 #[test]
 fn matmul_m_three_each_across_cubes_leaves_a_short_run() {
-    // A run stopping at the edge of a buffer stored in tiles: a layout the launcher does not bind
-    // yet.
+    // The second cube's run goes two tiles past the space: a layout the launcher does not bind yet.
+    // Nothing masks those tiles, so the buffers hold them too, 24 rows for the 16 of the space.
     check_matmul_bound(
         16,
+        24,
         8,
         8,
         Levels::leaf(&[(M, 4), (N, 4), (K, 4)])
@@ -1098,9 +1099,10 @@ enum Binding {
     Launch,
     /// By the input's own statement: its stored tiles read through one projection, unchecked,
     /// the launch's units stated on it. For the two layouts the launcher refuses although this
-    /// reads them in bounds: a run of tiles that stops at the edge of the buffer (the launcher
-    /// masks the dimension, and nothing is masked inside a storage tile), and lines narrower than a
-    /// stored tile. Bind those through the launch once the launcher reads them.
+    /// reads them in bounds: a run of tiles that goes past the space, over a buffer that holds it
+    /// whole (the launcher masks the dimension, and nothing is masked inside a storage tile), and
+    /// lines narrower than a stored tile. Bind those through the launch once the launcher reads
+    /// them.
     Stated,
 }
 
@@ -1266,12 +1268,14 @@ fn every_walk_length_matches_the_whole_under_both_schedules() {
 /// Drives [`matmul_smem_ring`] for `C = A @ B`: the cube level over the walk it stages, through
 /// a run of boxes where `tiling` states one, both inputs staged, `depth` regions in flight.
 fn check_matmul(m: usize, n: usize, k: usize, tiling: Levels, depth: usize) {
-    check_matmul_bound(m, n, k, tiling, depth, Binding::Launch)
+    check_matmul_bound(m, m, n, k, tiling, depth, Binding::Launch)
 }
 
-/// [`check_matmul`] with every operand bound as `binding` says.
+/// [`check_matmul`] with every operand bound as `binding` says, over buffers of `held_m` rows, as
+/// many as the walk covers.
 fn check_matmul_bound(
     m: usize,
+    held_m: usize,
     n: usize,
     k: usize,
     tiling: Levels,
@@ -1288,15 +1292,16 @@ fn check_matmul_bound(
     );
     let (runs, steps) = runs_and_steps(&launcher);
 
-    let a = TileInput::builder(&client, launcher.space().subspace(&[M, K]))
+    let held = Space::new(&[(M, held_m), (N, n), (K, k)]);
+    let a = TileInput::builder(&client, held.subspace(&[M, K]))
         .tile(&[tile_edge, tile_edge])
         .arange();
-    let b = TileInput::builder(&client, launcher.space().subspace(&[K, N]))
+    let b = TileInput::builder(&client, held.subspace(&[K, N]))
         .tile(&[tile_edge, tile_edge])
         .arange();
     // Poisoned, not zeroed: the kernel owns the init, so anything `c` held must be gone from the
     // result.
-    let c = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
+    let c = TileInput::builder(&client, held.subspace(&[M, N]))
         .tile(&[tile_edge, tile_edge])
         .uniform(7, -100.0, 100.0);
 
@@ -1313,7 +1318,7 @@ fn check_matmul_bound(
         steps,
         depth,
     );
-    assert_tiled_matmul(&client, c.handle(), m, n, k, tile_edge);
+    assert_tiled_matmul(&client, c.handle(), held_m, n, k, tile_edge);
 }
 
 /// `mma` never takes the init from the caller: the accumulating kernel adds onto what `c`

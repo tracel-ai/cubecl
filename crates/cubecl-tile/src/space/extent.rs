@@ -305,7 +305,8 @@ impl Shape {
     /// How many contracted values one step consumes off a `width`-wide line of this operand.
     pub fn contracted_per_step(&self, contracted: &[Dimension], width: usize) -> usize {
         let lined = self.dimension_at(self.rank() - 1);
-        let whole_lines = match self.extent_raw(lined) {
+        let trailing_extent = self.trailing_contracted_extent(contracted);
+        let whole_lines = match trailing_extent {
             Extent::Static(extent) => extent.is_multiple_of(width),
             Extent::Dynamic => true,
         };
@@ -380,6 +381,25 @@ impl Shape {
                 .checked_mul(need)
                 .expect("the count of a box every divisor divides should fit a usize")
         })
+    }
+}
+
+impl Shape {
+    /// The product of the contiguous trailing dimensions of `self` that belong to `contracted`,
+    /// or [`Extent::Dynamic`] if any of them is dynamic.
+    fn trailing_contracted_extent(&self, contracted: &[Dimension]) -> Extent {
+        let mut product: usize = 1;
+        for p in (0..self.rank()).rev() {
+            let dim = self.dimension_at(p);
+            if !contracted.contains(&dim) {
+                break;
+            }
+            match self.extent_raw(dim) {
+                Extent::Static(extent) => product *= extent,
+                Extent::Dynamic => return Extent::Dynamic,
+            }
+        }
+        Extent::Static(product)
     }
 }
 
@@ -467,6 +487,17 @@ mod tests {
     fn a_line_across_the_contraction_consumes_one_value() {
         let lhs = Space::new(&[(K, 16), (M, 8)]);
         assert_eq!(lhs.shape().contracted_per_step(&[K], 4), 1);
+    }
+
+    /// A multi-block line spanning contiguous trailing contracted dimensions sums its full width
+    /// when it divides their combined extent.
+    #[test]
+    fn a_multi_dim_contracted_line_sums_its_width() {
+        let kb = Dimension(10);
+        let ki = Dimension(11);
+        let rhs = Space::new(&[(N, 8), (kb, 4), (ki, 16)]);
+        assert_eq!(rhs.shape().contracted_per_step(&[kb, ki], 32), 32);
+        assert_eq!(rhs.shape().contracted_per_step(&[kb, ki], 48), 1);
     }
 
     /// The widest whole run is the gcd of the widest line and the extent.

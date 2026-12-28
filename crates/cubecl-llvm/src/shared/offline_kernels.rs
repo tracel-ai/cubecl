@@ -3,7 +3,9 @@
 #![cfg_attr(not(any(feature = "amdgpu", feature = "nvptx")), allow(dead_code))]
 
 use cubecl_core as cubecl;
-use cubecl_core::ir::{features::MmaConfig, settings::DebugInfo};
+use cubecl_core::ir::features::MmaConfig;
+#[cfg(any(feature = "cpu", feature = "nvptx"))]
+use cubecl_core::ir::settings::DebugInfo;
 use cubecl_core::prelude::*;
 use cubecl_core::runtime_tests::offline::{self, offline_device_properties};
 #[cfg(feature = "nvptx")]
@@ -40,6 +42,7 @@ pub(crate) fn scale_kernel(address_type: AddressType) -> impl CubeKernel {
 }
 
 /// [`scale_kernel`] at 32-bit addresses, its input marked as a narrow binding and its output not.
+#[cfg(feature = "amdgpu")]
 pub(crate) fn narrow_input_scale_kernel() -> impl CubeKernel {
     let mut settings = KernelSettings::new(
         *CubeDim::new_1d(64),
@@ -57,6 +60,7 @@ pub(crate) fn narrow_input_scale_kernel() -> impl CubeKernel {
 }
 
 /// A buffer struct: two coordinates and two indices, 16 bytes.
+#[cfg(feature = "nvptx")]
 #[derive(CubeType, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Observation {
@@ -66,12 +70,14 @@ pub(crate) struct Observation {
     point: u32,
 }
 
+#[cfg(feature = "nvptx")]
 #[cube(launch)]
 fn struct_fields(obs: &[Observation], output: &mut [f32]) {
     let o = obs[ABSOLUTE_POS];
     output[ABSOLUTE_POS] = o.x + o.y + f32::cast_from(o.cam + o.point);
 }
 
+#[cfg(feature = "nvptx")]
 pub(crate) fn struct_fields_kernel() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(64),
@@ -527,8 +533,33 @@ pub(crate) fn byte_permutes_kernel() -> impl CubeKernel {
     )
 }
 
+#[cfg(feature = "nvptx")]
+#[cube(launch)]
+fn packed_dot_products(a: &[i32], b: &[i32], sums: &mut [i32]) {
+    let unit = UNIT_POS as usize;
+    sums[unit] = dp4a(a[unit], b[unit], sums[unit]);
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn packed_dot_products_kernel() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    packed_dot_products::PackedDotProducts::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
 /// A store to global memory and one to shared memory ahead of a cube barrier, and a load of each
 /// past it.
+#[cfg(feature = "amdgpu")]
 #[cube(launch)]
 fn cube_meeting(stored: &mut [u32], read: &[u32], out: &mut [u32]) {
     let mut handed = Shared::<[u32]>::new_slice(64usize);
@@ -539,6 +570,7 @@ fn cube_meeting(stored: &mut [u32], read: &[u32], out: &mut [u32]) {
     out[unit] = handed[63 - unit] + read[unit];
 }
 
+#[cfg(feature = "amdgpu")]
 pub(crate) fn cube_meeting_kernel() -> impl CubeKernel {
     // Two planes, or the barrier is a plane's own.
     let settings = KernelSettings::new(
@@ -733,6 +765,7 @@ pub(crate) fn tf32_round_constants_kernel() -> impl CubeKernel {
 }
 
 /// `nested_calls` of `cubecl-core` at `level`: two inlined `#[cube]` functions.
+#[cfg(any(feature = "cpu", feature = "nvptx"))]
 pub(crate) fn nested_calls_kernel(level: DebugInfo) -> impl CubeKernel {
     offline::nested_calls_kernel(device_properties(32), level)
 }
@@ -1559,11 +1592,11 @@ pub(crate) fn plane_group_pipeline_kernel() -> impl CubeKernel {
         AddressType::U32,
     );
     let mut props = (*device_properties(32)).clone();
-    props.features.matmul.wgmma.extend(
-        crate::nvptx::wgmma::configs(cubecl_core::ir::nvidia::SmArch::new(90, true))
-            .iter()
-            .copied(),
-    );
+    props
+        .features
+        .matmul
+        .wgmma
+        .extend(cubecl_core::ir::nvidia::SmArch::HOPPER.supported_wgmma_combinations());
     plane_group_pipeline::PlaneGroupPipeline::new(
         settings,
         Arc::new(props),
@@ -1605,11 +1638,11 @@ pub(crate) fn plane_group_short_tile_kernel() -> impl CubeKernel {
         AddressType::U32,
     );
     let mut props = (*device_properties(32)).clone();
-    props.features.matmul.wgmma.extend(
-        crate::nvptx::wgmma::configs(cubecl_core::ir::nvidia::SmArch::new(90, true))
-            .iter()
-            .copied(),
-    );
+    props
+        .features
+        .matmul
+        .wgmma
+        .extend(cubecl_core::ir::nvidia::SmArch::HOPPER.supported_wgmma_combinations());
     plane_group_short_tile::PlaneGroupShortTile::new(
         settings,
         Arc::new(props),

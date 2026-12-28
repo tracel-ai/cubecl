@@ -4,6 +4,8 @@
     any(feature = "spirv", all(feature = "msl", target_os = "macos"))
 ))]
 
+#[cfg(feature = "spirv")]
+use cubecl_core::{self as cubecl, prelude::*};
 use cubecl_environment::future::block_on;
 use cubecl_wgpu::{WgpuInitError, wgpu};
 
@@ -73,4 +75,46 @@ fn a_vulkan_card_describes_the_capacity_its_client_reports() {
 
         assert_eq!(described, reported);
     }
+}
+
+/// Writes, for each unit, its plane's size, the units active in it and whether they share a row.
+#[cfg(feature = "spirv")]
+#[cube(launch)]
+fn plane_shapes(output: &mut [u32]) {
+    let at = ABSOLUTE_POS * 3;
+    output[at] = PLANE_DIM;
+    output[at + 1] = plane_sum(1u32);
+    output[at + 2] = u32::cast_from(plane_min(UNIT_POS_Y) == plane_max(UNIT_POS_Y));
+}
+
+/// A device that reports one plane size runs its kernels at it, each row of a cube that wide one
+/// full plane, also where the driver has a range to pick from.
+#[cfg(feature = "spirv")]
+#[test]
+fn a_vulkan_device_runs_the_plane_size_it_reports() {
+    use cubecl_core::ir::features::Plane;
+    use cubecl_server::runtime::Runtime;
+    use cubecl_wgpu::{WgpuBackend, WgpuDevice, WgpuRuntime};
+
+    let client = <WgpuRuntime>::client(&WgpuDevice::default().on(WgpuBackend::Vulkan));
+    let hardware = &client.properties().hardware;
+    let plane_size = hardware.plane_size_max;
+    if !client.features().plane.contains(Plane::Ops) || hardware.plane_size_min != plane_size {
+        return;
+    }
+    let units = 4 * plane_size as usize;
+    let output = client.empty(units * 3 * size_of::<u32>());
+    plane_shapes::launch(
+        &client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new_2d(plane_size, 4),
+        // SAFETY: the buffer holds three elements for each of the `units` units.
+        unsafe { BufferArg::from_raw_parts(output.clone(), units * 3) },
+    );
+
+    let actual = client.read_one_unchecked(output);
+    assert_eq!(
+        u32::from_bytes(&actual),
+        [plane_size, plane_size, 1].repeat(units)
+    );
 }

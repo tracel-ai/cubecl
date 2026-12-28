@@ -1,13 +1,18 @@
 use cubecl::prelude::*;
 use cubecl_core as cubecl;
 
-/// The smallest window a probe reads: one the last-level cache of every GPU holds whole. A power
-/// of two, as every window is.
-pub const MIN_WINDOW_BYTES: u64 = 1 << 20;
+/// The smallest window a probe reads: one the L1 data cache of a GPU holds whole. A power of
+/// two, as every window is.
+pub const MIN_WINDOW_BYTES: u64 = 32 << 10;
 
 /// The largest window a probe reads: past every GPU's last-level cache, where the read is
 /// memory's.
 pub const MAX_WINDOW_BYTES: u64 = 256 << 20;
+
+/// Windows strictly below this threshold run more passes per unit over fewer cubes, keeping total
+/// read volume constant while reducing output write traffic so L1 probes are not write-throttled.
+const SMALL_WINDOW_THRESHOLD_BYTES: usize = 1 << 20;
+const SMALL_WINDOW_PASS_COUNT: u32 = 4;
 
 /// Vectors each unit reads for the one it writes, so the writes are noise against the reads.
 const READS_PER_UNIT: u32 = 64;
@@ -36,8 +41,14 @@ pub fn build_kernel(
     let window_bytes = window_bytes.clamp(MIN_WINDOW_BYTES, MAX_WINDOW_BYTES);
     let window_bytes = 1usize << window_bytes.ilog2();
     let window_vectors = window_bytes / (float * VECTOR);
+    let passes = if window_bytes < SMALL_WINDOW_THRESHOLD_BYTES {
+        SMALL_WINDOW_PASS_COUNT
+    } else {
+        1
+    };
+    let cubes = CUBES / passes;
     let cube_units = UNITS.min(client.properties().hardware.max_units_per_cube);
-    let units = (cube_units * CUBES) as usize;
+    let units = (cube_units * cubes) as usize;
     let input = client.empty(window_bytes);
     let output = client.empty(units * VECTOR * float);
     let sample = alloc::boxed::Box::new(move |iterations: usize| {
@@ -47,7 +58,7 @@ pub fn build_kernel(
                 for _ in 0..iterations {
                     cache_read::launch_unchecked(
                         &client,
-                        cubecl_core::CubeCount::Static(CUBES, 1, 1),
+                        cubecl_core::CubeCount::Static(cubes, 1, 1),
                         cubecl_core::server::CubeDim::new_1d(cube_units),
                         VECTOR,
                         cubecl_core::frontend::BufferArg::from_raw_parts(
@@ -58,6 +69,7 @@ pub fn build_kernel(
                             output.clone(),
                             units * VECTOR,
                         ),
+                        passes,
                         cubecl_core::ir::ElemType::Float(cubecl_core::ir::FloatKind::F32),
                     );
                 }
@@ -78,31 +90,36 @@ pub fn build_kernel(
         })
     });
 
-    let floats_read = units * READS_PER_UNIT as usize * VECTOR;
+    let floats_read = units * passes as usize * READS_PER_UNIT as usize * VECTOR;
     crate::throughput::KernelSampler::new(sample, floats_read, 1)
 }
 
-/// Every unit sums [`READS_PER_UNIT`] vectors of the window and writes the sum. Unit `u` reads
-/// vectors `u + i · stride`, wrapping around the window, the stride a `READS_PER_UNIT`th of it:
-/// consecutive units read consecutive vectors on every step, and a unit's own reads lie a whole
+/// Every unit sums `passes *` [`READS_PER_UNIT`] vectors of the window and writes the sum. Unit `u`
+/// reads vectors `u + i · stride`, wrapping around the window, the stride a `READS_PER_UNIT`th of
+/// it: consecutive units read consecutive vectors on every step, and a unit's own reads lie a whole
 /// stretch of the window apart, so a vector is read again only after the rest of the window was,
 /// and the window's size, not a unit's reach, decides which cache serves it.
 ///
 /// - `window`: the vectors read, a power of two of them, so a mask wraps a read around it
 ///   rather than a division at every read.
 /// - `output`: one vector a unit, its sum.
+/// - `passes`: how many [`READS_PER_UNIT`]-vector passes each unit sums before writing its output.
 #[cube(launch_unchecked)]
 fn cache_read<F: Float, N: Size>(
     window: &[Vector<F, N>],
     output: &mut [Vector<F, N>],
+    passes: u32,
     #[define(F)] _dtype: ElemType,
 ) {
     let wrap = window.len() - 1;
     let stride = window.len() / READS_PER_UNIT as usize + 1;
     let mut sum = Vector::<F, N>::cast_from(0u32);
-    #[unroll]
-    for i in 0..READS_PER_UNIT as usize {
-        sum += window[(ABSOLUTE_POS + i * stride) & wrap];
+    for pass in 0..passes {
+        let base = ABSOLUTE_POS + (pass as usize) * (READS_PER_UNIT as usize) * stride;
+        #[unroll]
+        for i in 0..READS_PER_UNIT as usize {
+            sum += window[(base + i * stride) & wrap];
+        }
     }
     output[ABSOLUTE_POS] = sum;
 }

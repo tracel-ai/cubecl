@@ -1,6 +1,6 @@
 use super::storage::gpu::{GpuResource, GpuStorage};
 use crate::compute::driver::Cuda;
-use crate::compute::modules::{CudaCompiledKernel, CudaModules};
+use crate::compute::modules::{CudaCompiledKernel, CudaDeviceLoader};
 use crate::compute::{
     Captures, Command, Window, context::CudaContext, stream::CudaEventStreamSyncer,
 };
@@ -24,7 +24,7 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::future::{self, DynFut};
 use cubecl_environment::stream::StreamId;
 use cubecl_server::command::{CollectiveServer, Collectives, CommandIssuer, PeerLaunch, Refused};
-use cubecl_server::compiler::{ArtifactId, KernelLoader};
+use cubecl_server::compiler::{ArtifactId, KernelLoader, SharedKernel};
 use cubecl_server::deferral::{DeferredRunner, DeferredServer};
 use cubecl_server::device::CudaDevice;
 use cubecl_server::{
@@ -189,7 +189,7 @@ impl Server for CudaComputeServer {
 
     fn compile_queued(&mut self) {
         self.unsafe_set_current();
-        self.ctx.compile_queued(self.streams.logger());
+        self.ctx.compile_queued();
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
@@ -670,8 +670,6 @@ impl CudaComputeServer {
     }
 
     fn unsafe_set_current(&self) {
-        // TODO: Should check if on the same thread before calling it, since now we don't switch
-        // thread except for device memory transfer.
         self.ctx.unsafe_set_current().unwrap();
     }
 
@@ -781,12 +779,7 @@ impl CudaComputeServer {
         // leaves the outputs carrying why.
         bindings.check_arguments()?;
         let address_type = kernel_id.address_type();
-        let info_by_value = self
-            .ctx
-            .compilation_options()
-            .cpp
-            .supports_features
-            .info_by_value;
+        let info_by_value = self.ctx.compilation_options().info_by_value;
         for peer in bindings.peers() {
             self.enable_peer(peer.binding().service.device)?;
         }
@@ -841,7 +834,9 @@ impl CudaComputeServer {
                     tensor_maps.push(tensor_map);
                 }
                 KernelResource::Peer(peer) => {
-                    let slot = peer_slots.next().expect("one slot per peer binding");
+                    let slot = peer_slots
+                        .next()
+                        .expect("each peer binding should have a slot");
                     resources.push(std::ptr::from_ref(slot) as *mut c_void);
                     peers.push(peer);
                 }
@@ -1286,9 +1281,9 @@ impl CommandIssuer for CudaComputeServer {
 }
 
 impl DeferredRunner for CudaComputeServer {
-    type Target = CudaModules;
+    type Target = CudaDeviceLoader;
 
-    fn kernels(&mut self) -> &mut KernelLoader<CudaModules> {
+    fn kernels(&mut self) -> &mut KernelLoader<CudaDeviceLoader> {
         self.ctx.kernels_mut()
     }
 
@@ -1301,7 +1296,16 @@ impl DeferredRunner for CudaComputeServer {
         id: &ArtifactId<()>,
     ) -> Result<CudaCompiledKernel, LaunchError> {
         self.unsafe_set_current();
-        self.ctx.load_kernel(kernel, id, self.streams.logger())
+        self.ctx.load_kernel(kernel, id)
+    }
+
+    fn load_owned_kernel(
+        &mut self,
+        kernel: SharedKernel,
+        id: &ArtifactId<()>,
+    ) -> Result<CudaCompiledKernel, LaunchError> {
+        self.unsafe_set_current();
+        self.ctx.load_owned_kernel(kernel, id)
     }
 
     unsafe fn dispatch_loaded(

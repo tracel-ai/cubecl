@@ -2,7 +2,7 @@ use super::*;
 use crate::tensor::{View, ViewExpand};
 use crate::tensor::{ViewMut, ViewMutExpand, layout::Coordinates};
 use cubecl::prelude::*;
-use cubecl_core::{self as cubecl, prelude::barrier::Barrier};
+use cubecl_core::{self as cubecl, prelude::barrier::Barrier, unexpanded};
 
 macro_rules! impl_base {
     ($ty: ident, $expand: ident) => {
@@ -13,7 +13,32 @@ macro_rules! impl_base {
             }
         }
 
-        impl<'a, T: CubePrimitive, C: Coordinates + 'a> ViewOperations<T, C> for $ty<'a, T, C> {}
+        impl<'a, T: CubePrimitive, C: Coordinates + 'a> ViewOperations<T, C> for $ty<'a, T, C> {
+            fn read(&self, _: C) -> T {
+                unexpanded!()
+            }
+            fn read_checked(&self, _: C) -> T {
+                unexpanded!()
+            }
+            fn read_masked(&self, _: C, _: T) -> T {
+                unexpanded!()
+            }
+            fn read_unchecked(&self, _: C) -> T {
+                unexpanded!()
+            }
+            fn as_linear_slice(&self, _: C, _: C) -> &[T] {
+                unexpanded!()
+            }
+            fn tensor_map_load(&self, _: &Barrier, _: &mut [T], _: C) {
+                unexpanded!()
+            }
+            fn shape(&self) -> C {
+                unexpanded!()
+            }
+            fn is_in_bounds(&self, _: C) -> bool {
+                unexpanded!()
+            }
+        }
         impl<'a, T: CubePrimitive, C: Coordinates + 'a> ViewOperationsExpand<T, C>
             for $expand<'a, T, C>
         {
@@ -83,7 +108,20 @@ macro_rules! impl_base {
 impl_base!(View, ViewExpand);
 impl_base!(ViewMut, ViewMutExpand);
 
-impl<'a, T: CubePrimitive, C: Coordinates + 'a> ViewOperationsMut<T, C> for ViewMut<'a, T, C> {}
+impl<'a, T: CubePrimitive, C: Coordinates + 'a> ViewOperationsMut<T, C> for ViewMut<'a, T, C> {
+    fn write(&self, _: C, _: T) {
+        unexpanded!()
+    }
+    fn write_checked(&self, _: C, _: T) {
+        unexpanded!()
+    }
+    fn as_linear_slice_mut(&self, _: C, _: C) -> &mut [T] {
+        unexpanded!()
+    }
+    fn tensor_map_store(&self, _: &[T], _: C) -> Pending<()> {
+        unexpanded!()
+    }
+}
 impl<'a, T: CubePrimitive, C: Coordinates + 'a> ViewOperationsMutExpand<T, C>
     for ViewMutExpand<'a, T, C>
 {

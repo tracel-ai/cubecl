@@ -3,6 +3,8 @@
 
 use crate::tile::kind::memory::base::Guard;
 use crate::tile::packing::view::place_at;
+use cubecl::ir::DeviceProperties;
+use cubecl::ir::features::Plane;
 use cubecl::prelude::*;
 use cubecl::quant::scheme::{QuantValue, ScaleDtype};
 use cubecl_std::quant::round::round_up_to_dtype;
@@ -130,7 +132,7 @@ fn copy_encoded<F: Float, I: Numeric, WP: Size>(
     let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
-    let loads = comptime!(load.as_stated().counts(&space).iter().product::<usize>());
+    let loads = comptime!(load_count(&load, &space));
     // The loads dealt to the units that fill, as a straight fill's lines are.
     for load in Walk::copy(&fill, comptime!(loads).runtime()) {
         encode_load_into::<F, I, WP, LW>(
@@ -291,7 +293,136 @@ pub fn calibrate<F: Float>(
     let holder = comptime!(this.placement().holder());
     let fill = this.copy_level();
     let fill = comptime!(fill.held_by(holder));
-    let blocks = comptime!((load.as_stated().counts(&space).iter().product::<usize>() * n) as u32);
+    let fill_units = fill.copied_units();
+    let blocks = comptime!(load_count(&load, &space) * n);
+    let block_lines = comptime!(block_line_count(&space, &from, &line));
+    let device = comptime::device_properties().comptime();
+    if comptime!(uses_plane_cooperative(
+        n,
+        holder,
+        fill_units,
+        blocks,
+        block_lines,
+        &device,
+    )) {
+        calibrate_plane_cooperative::<F, LW>(this, &read, coarse, &from, line, value, two_levels);
+    } else {
+        calibrate_per_unit::<F, N, LW>(this, &read, coarse, &from, line, value, two_levels);
+    }
+}
+
+/// Calibrate each scale of `this` cooperatively across the plane: every lane scans strided lines
+/// of the block (`max` over magnitudes reduced via `plane_max`, matching per-unit calibration),
+/// and lane 0 computes and writes the scale.
+///
+/// Assumes `this` holds one scale per load (`load.values() == 1`), is plane-held with full-plane
+/// participation, and executes on a device supporting `Plane::Ops` with `plane_size_max > 1`.
+#[cube]
+fn calibrate_plane_cooperative<F: Float, LW: Size>(
+    this: &mut Tile,
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    coarse: f32,
+    #[comptime] from: &Space,
+    #[comptime] line: VectorTile,
+    #[comptime] value: QuantValue,
+    #[comptime] two_levels: bool,
+) {
+    let load = this.vector_tile();
+    comptime!(assert_eq!(
+        load.values(),
+        1,
+        "calibrate_plane_cooperative should receive one scale per load"
+    ));
+    let packing = this.packing();
+    let dtype = comptime!(packing.scale_dtype(this.element()));
+    let space = comptime!(this.placement().space.clone());
+    let blocks = comptime!(ScaleBlocks::from_tile_spaces(
+        &load,
+        space.clone(),
+        from.clone(),
+        line.clone(),
+    ));
+    let lines = blocks.line_count();
+    let count = comptime!(load_count(&load, &space) as u32);
+    let unit = UNIT_POS_PLANE;
+    let width = PLANE_DIM;
+    for b in 0..count {
+        let start = load.start(b, &space);
+        let most = plane_block_largest::<F, LW>(read, &start, unit, width, &blocks, lines);
+        write_plane_scale::<F>(this, &start, unit, most, coarse, value, dtype, two_levels);
+    }
+}
+
+/// Largest magnitude of the block at `start`, reduced cooperatively across the plane with `max`
+/// and `plane_max` (matching per-unit calibration's NaN-dropping magnitude reduction).
+///
+/// Assumes every lane of the plane enters together (`unit == UNIT_POS_PLANE`,
+/// `width == PLANE_DIM > 1`), the device supports `Plane::Ops`, and `lines == blocks.line_count()`.
+#[cube]
+fn plane_block_largest<F: Float, LW: Size>(
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    start: &Coords<u32>,
+    unit: u32,
+    width: u32,
+    #[comptime] blocks: &ScaleBlocks,
+    #[comptime] lines: usize,
+) -> F {
+    let mut most = F::new(0.0);
+    let mut l = unit;
+    while l < comptime!(lines as u32) {
+        let at = block_line_at(start, 0u32, comptime!(None), l, blocks);
+        most = max(
+            most,
+            line_largest::<F, LW>(read, &at, &blocks.from, blocks.line.clone()),
+        );
+        l += width;
+    }
+    plane_max(most)
+}
+
+/// Compute and write a plane-reduced block scale from lane 0 into `this` at `start`.
+///
+/// Assumes `this` holds one scale per load, `most` is the uniform plane-reduced block maximum,
+/// and `unit == UNIT_POS_PLANE`.
+#[cube]
+fn write_plane_scale<F: Float>(
+    this: &mut Tile,
+    start: &Coords<u32>,
+    unit: u32,
+    most: F,
+    coarse: f32,
+    #[comptime] value: QuantValue,
+    #[comptime] dtype: ScaleDtype,
+    #[comptime] two_levels: bool,
+) {
+    if unit == 0 {
+        this.write_scales::<Const<1>>(
+            start,
+            Vector::new(f32::cast_from(block_scale::<F>(
+                most, coarse, value, dtype, two_levels,
+            ))),
+        );
+    }
+}
+
+/// Calibrate `this`'s scales one unit (or lane-shared word) per block.
+#[cube]
+fn calibrate_per_unit<F: Float, N: Size, LW: Size>(
+    this: &mut Tile,
+    read: &Masked<'_, Vector<F, LW>, CoordsDyn>,
+    coarse: f32,
+    #[comptime] from: &Space,
+    #[comptime] line: VectorTile,
+    #[comptime] value: QuantValue,
+    #[comptime] two_levels: bool,
+) {
+    let load = this.vector_tile();
+    let n = comptime!(load.values());
+    let space = comptime!(this.placement().space.clone());
+    let holder = comptime!(this.placement().holder());
+    let fill = this.copy_level();
+    let fill = comptime!(fill.held_by(holder));
+    let blocks = comptime!((load_count(&load, &space) * n) as u32);
     // Lanes share a word's blocks where the plane is a word wide; a unit alone, or a plane
     // narrower than a word, takes a word at a time. The plane's width is the launch's, the
     // same for every unit, so the shuffles below are the whole plane's.
@@ -303,7 +434,7 @@ pub fn calibrate<F: Float>(
     let width = DimensionDistribution::units_within(within, units, fillers) as u32;
     // A block too wide to scan unrolled, one scale a row, is scanned by a team of a plane's
     // lanes rather than by one unit while the others wait: lanes share no word of scales there.
-    let wide = comptime!(block_lines(&space, &from, &line) > UNROLLED_BLOCK_LINES);
+    let wide = comptime!(block_lines(&space, from, &line) > UNROLLED_BLOCK_LINES);
     let team = if wide {
         select(lanes, 1u32, block_team(shares, width, PLANE_DIM))
     } else {
@@ -322,14 +453,14 @@ pub fn calibrate<F: Float>(
         calibrate_word::<F, N, LW>(
             &mut scales,
             &*this,
-            &read,
+            read,
             &start,
             in_load,
             per,
             coarse,
             member,
             team,
-            &from,
+            from,
             line.clone(),
             value,
             two_levels,
@@ -542,6 +673,32 @@ struct ScaleBlocks {
     pub line: VectorTile,
 }
 
+impl ScaleBlocks {
+    /// Block geometry for a scale tile spanning `space` with `load` over a source spanning `from`
+    /// read in `line`s.
+    ///
+    /// Assumes `load` is stated along a single dimension and every dimension of `space` is present
+    /// in `from`.
+    fn from_tile_spaces(load: &VectorTile, space: Space, from: Space, line: VectorTile) -> Self {
+        let (along, _) = load.as_stated().along_one_dimension("Tile::quantize_from");
+        let block = block_subspace(&space, &from);
+        Self {
+            along,
+            space,
+            from,
+            block,
+            line,
+        }
+    }
+
+    /// Lines of `self.line` that cover one block.
+    ///
+    /// Assumes `self.line`'s space divides `self.block`.
+    fn line_count(&self) -> usize {
+        self.block.tiles(&self.line.space())
+    }
+}
+
 /// The scale of the `c`-th block of this tile's load of scales starting at `start`, calibrated
 /// from every `team`-th line from the `member`-th (every line of a block scanned unrolled): the block read out of `read`, a source spanning `from` in `line`s, every value
 /// at its scale's coordinates along the dimensions the scales span and every position along the
@@ -564,16 +721,13 @@ fn calibrate_block<F: Float, LW: Size>(
     let packing = this.packing();
     let dtype = comptime!(packing.scale_dtype(this.element()));
     let space = comptime!(this.placement().space.clone());
-    let (along, _) = comptime!(load.as_stated().along_one_dimension("Tile::quantize_from"));
-    let block = comptime!(block_of(&space, from));
-    let lines = block.tiles(&line.space());
-    let blocks = comptime!(ScaleBlocks {
-        along,
-        space: space.clone(),
-        from: from.clone(),
-        block: block.clone(),
-        line: line.clone(),
-    });
+    let blocks = comptime!(ScaleBlocks::from_tile_spaces(
+        &load,
+        space,
+        from.clone(),
+        line.clone(),
+    ));
+    let lines = blocks.line_count();
     let most = if comptime!(lines <= UNROLLED_BLOCK_LINES) {
         block_largest_unrolled::<F, LW>(read, start, c, &blocks, lines)
     } else {
@@ -814,20 +968,62 @@ fn scaled_in_source<F: Float, N: Size>(line: Vector<F, N>, scale: f32) -> (Vecto
     )
 }
 
+/// Total stated `load` tiles needed to cover `space`.
+///
+/// Assumes `load` is stated and divides `space` along every dimension `load` spans.
+fn load_count(load: &VectorTile, space: &Space) -> usize {
+    load.as_stated().counts(space).iter().product()
+}
+
+/// The subspace of `from` outside `space`: the dimensions one scale block covers.
+///
+/// Assumes every dimension of `space` is present in `from`.
+fn block_subspace(space: &Space, from: &Space) -> Space {
+    from.subspace(&from.shape().difference(space.shape()).collect::<Vec<_>>())
+}
+
+/// Lines of `line` that cover one block of `from` outside `space`.
+///
+/// Assumes every dimension of `space` is present in `from`, and `line`'s space divides that
+/// block subspace.
+fn block_line_count(space: &Space, from: &Space, line: &VectorTile) -> usize {
+    block_subspace(space, from).tiles(&line.space())
+}
+
+/// Whether calibration scans each block cooperatively across the plane rather than assigning one
+/// block per unit: requires one scale per load, a plane-held scale tile with full-plane fill
+/// participation, a device supporting `Plane::Ops` with `plane_size_max > 1`, and either a single
+/// block or a block deeper than [`UNROLLED_BLOCK_LINES`].
+fn uses_plane_cooperative(
+    scales_per_load: usize,
+    holder: ComputeScope,
+    fill_units: (ComputeScope, Option<usize>, usize),
+    blocks: usize,
+    block_lines: usize,
+    device: &DeviceProperties,
+) -> bool {
+    let (within, units, fillers) = fill_units;
+    scales_per_load == 1
+        && holder == ComputeScope::Plane
+        && within == ComputeScope::Plane
+        && units.is_none()
+        && fillers == 0
+        && device.features.plane.contains(Plane::Ops)
+        && device.hardware.plane_size_max > 1
+        && (blocks == 1 || block_lines > UNROLLED_BLOCK_LINES)
+}
+
 /// Whether each `load` of values spanning `values` is one block alone under its scale, the
 /// scales spanning `scales` in `scale_load`s: then a load's own lines calibrate its scale.
+///
+/// Assumes every dimension of `scales` is present in `values`.
 fn one_block_a_load(
     load: &VectorTile,
     values: &Space,
     scales: &Space,
     scale_load: &VectorTile,
 ) -> bool {
-    let block = values.subspace(
-        &values
-            .shape()
-            .difference(scales.shape())
-            .collect::<Vec<_>>(),
-    );
+    let block = block_subspace(scales, values);
     scale_load.values() == 1
         && load.values() == block.cells()
         && load.extents().iter().all(|&(dimension, extent)| {
@@ -1005,5 +1201,196 @@ mod tests {
             false,
         );
         assert_eq!(codes, vec![0.0, 0.0]);
+    }
+
+    fn plane_device(plane_ops: bool, plane_size_max: u32) -> DeviceProperties {
+        use cubecl::ir::features::Features;
+        use cubecl::ir::{DeviceIdentity, HardwareProperties, MemoryDeviceProperties};
+        use cubecl::profile::TimingMethod;
+
+        let hardware = HardwareProperties {
+            load_width: 128,
+            vector_register_count: None,
+            max_unit_register_count: None,
+            plane_size_min: plane_size_max,
+            plane_size_max,
+            max_bindings: 32,
+            max_shared_memory_size: 65536,
+            max_cube_count: (u32::MAX, u32::from(u16::MAX), u32::from(u16::MAX)),
+            max_units_per_cube: 1024,
+            max_cube_dim: (1024, 1024, 1024),
+            num_streaming_multiprocessors: None,
+            num_tensor_cores: None,
+            min_tensor_cores_dim: None,
+            num_cpu_cores: None,
+            num_cpu_physical_cores: None,
+            last_level_cache_size: None,
+            max_vector_size: VectorSize::MAX,
+            cube_mma_reserved_shared_memory: 0,
+        };
+        let mut device = DeviceProperties::new(
+            Features::default(),
+            MemoryDeviceProperties::new(u64::MAX, 256),
+            hardware,
+            TimingMethod::Device,
+            DeviceIdentity {
+                name: "test".to_string(),
+                fingerprint: "test".to_string(),
+                physical: None,
+            },
+        );
+        if plane_ops {
+            device.features.plane.insert(Plane::Ops);
+        }
+        device
+    }
+
+    const FULL_PLANE: (ComputeScope, Option<usize>, usize) = (ComputeScope::Plane, None, 0);
+
+    #[test]
+    fn plane_cooperative_calibration_activates_for_single_block_on_plane_device() {
+        let device = plane_device(true, 32);
+        assert!(uses_plane_cooperative(
+            1,
+            ComputeScope::Plane,
+            FULL_PLANE,
+            1,
+            4,
+            &device
+        ));
+    }
+
+    #[test]
+    fn plane_cooperative_calibration_activates_for_deep_blocks_past_unroll_limit() {
+        let device = plane_device(true, 32);
+        assert!(uses_plane_cooperative(
+            1,
+            ComputeScope::Plane,
+            FULL_PLANE,
+            4,
+            UNROLLED_BLOCK_LINES + 1,
+            &device
+        ));
+    }
+
+    #[test]
+    fn plane_cooperative_calibration_skips_multi_block_unrollable_tiles() {
+        let device = plane_device(true, 32);
+        assert!(!uses_plane_cooperative(
+            1,
+            ComputeScope::Plane,
+            FULL_PLANE,
+            4,
+            UNROLLED_BLOCK_LINES,
+            &device
+        ));
+    }
+
+    #[test]
+    fn plane_cooperative_calibration_skips_packed_scale_loads() {
+        let device = plane_device(true, 32);
+        assert!(!uses_plane_cooperative(
+            4,
+            ComputeScope::Plane,
+            FULL_PLANE,
+            1,
+            UNROLLED_BLOCK_LINES + 1,
+            &device
+        ));
+    }
+
+    #[test]
+    fn plane_cooperative_calibration_skips_non_plane_holders() {
+        let device = plane_device(true, 32);
+        assert!(!uses_plane_cooperative(
+            1,
+            ComputeScope::Unit,
+            FULL_PLANE,
+            1,
+            UNROLLED_BLOCK_LINES + 1,
+            &device
+        ));
+        assert!(!uses_plane_cooperative(
+            1,
+            ComputeScope::Cube,
+            FULL_PLANE,
+            1,
+            UNROLLED_BLOCK_LINES + 1,
+            &device
+        ));
+    }
+
+    #[test]
+    fn plane_cooperative_calibration_skips_partial_plane_participation() {
+        let device = plane_device(true, 32);
+        assert!(!uses_plane_cooperative(
+            1,
+            ComputeScope::Plane,
+            (ComputeScope::Unit, Some(1), 0),
+            1,
+            UNROLLED_BLOCK_LINES + 1,
+            &device
+        ));
+        assert!(!uses_plane_cooperative(
+            1,
+            ComputeScope::Plane,
+            (ComputeScope::Plane, Some(16), 0),
+            1,
+            UNROLLED_BLOCK_LINES + 1,
+            &device
+        ));
+        assert!(!uses_plane_cooperative(
+            1,
+            ComputeScope::Plane,
+            (ComputeScope::Plane, None, 1),
+            1,
+            UNROLLED_BLOCK_LINES + 1,
+            &device
+        ));
+    }
+
+    #[test]
+    fn plane_cooperative_calibration_skips_devices_without_plane_ops() {
+        let device = plane_device(false, 32);
+        assert!(!uses_plane_cooperative(
+            1,
+            ComputeScope::Plane,
+            FULL_PLANE,
+            1,
+            UNROLLED_BLOCK_LINES + 1,
+            &device
+        ));
+    }
+
+    #[test]
+    fn plane_cooperative_calibration_skips_single_lane_planes() {
+        let device = plane_device(true, 1);
+        assert!(!uses_plane_cooperative(
+            1,
+            ComputeScope::Plane,
+            FULL_PLANE,
+            1,
+            UNROLLED_BLOCK_LINES + 1,
+            &device
+        ));
+    }
+
+    #[test]
+    fn block_line_count_counts_lines_covering_dimensions_outside_scales() {
+        const ROW: Dimension = Dimension(0);
+        const COL: Dimension = Dimension(1);
+        let scales = Space::new(&[(ROW, 4)]);
+        let source = Space::new(&[(ROW, 4), (COL, 128)]);
+        let line = VectorTile::run(COL, 4);
+        assert_eq!(block_line_count(&scales, &source, &line), 32);
+    }
+
+    #[test]
+    fn load_count_counts_stated_loads_covering_a_space() {
+        const ROW: Dimension = Dimension(0);
+        const COL: Dimension = Dimension(1);
+        let space = Space::new(&[(ROW, 4), (COL, 16)]);
+        let load = VectorTile::run(COL, 4);
+        assert_eq!(load_count(&load, &space), 16);
     }
 }

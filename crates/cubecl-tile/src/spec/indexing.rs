@@ -64,10 +64,10 @@ impl Indexing {
     /// What an operand bound `width` values a line owes where an entry moves its window, the
     /// values' or a scale's spanning the placed dimension: a buffer that is not paged, one axis of
     /// which is the dimension alone, read one value a line where that axis is the innermost, since
-    /// an entry is an element and a line would straddle two. A coordinate moves that one axis by its
-    /// stride, so the buffer may be storage-tiled along its other axes, as a stack of matrices
-    /// stored in tiles is, slab by slab; no stored tile may span the dimension. A run is placed over
-    /// a buffer's labelled axes alone, as [`Tile::within`](crate::Tile::within) places, never a storage-tiled one.
+    /// an entry is an element and a line would straddle two. A coordinate and a run each move that
+    /// one axis by its stride, so the buffer may be storage-tiled or packed along its other axes,
+    /// as a stack of matrices stored in tiles is, slab by slab; no stored tile may span the
+    /// dimension.
     ///
     /// # Errors
     ///
@@ -124,18 +124,10 @@ impl Indexing {
         }
     }
 
-    /// Whether `spec` states a layout of its own along what this places: a stored tile spanning
-    /// the placed dimension for a coordinate; for a run, any storage tiling or gather.
+    /// Whether a stored tile of `spec` spans the placed dimension.
     fn meets_stated_layout(&self, spec: &TileSpec) -> bool {
-        let projection = &spec.projection();
-        match self {
-            Indexing::Coordinate(dimension) => {
-                spec.stored_tiles().iter().any(|&(d, _)| d == *dimension)
-            }
-            Indexing::Run(_) => {
-                projection.is_tiled() || !spec.stored_tiles().is_empty() || !projection.is_direct()
-            }
-        }
+        let dimension = self.dimension();
+        spec.stored_tiles().iter().any(|&(d, _)| d == dimension)
     }
 
     /// Whether a level of `levels` cuts the placed dimension: any for a coordinate, for a run one
@@ -294,10 +286,10 @@ mod tests {
     }
 
     #[test]
-    fn a_run_over_a_tiled_buffer_is_refused() {
+    fn a_run_places_a_dim_the_storage_tiling_leaves_whole() {
         assert_eq!(
             Indexing::Run(EXPERT).validate(&whole_slabs(), 1, &[M]),
-            Err(Decline::IndexOfAStatedLayout)
+            Ok(())
         );
     }
 
@@ -323,7 +315,7 @@ mod tests {
     /// A packed weight blocks its columns over two dimensions, so its projection is not direct; the
     /// expert is still one axis of its own, which is all a coordinate moves.
     #[test]
-    fn a_coordinate_places_a_whole_axis_of_a_gathered_operand_and_a_run_does_not() {
+    fn a_coordinate_and_a_run_place_a_whole_axis_of_a_gathered_operand() {
         let block = Dimension(4);
         let spec = TileSpec::new(Projection::new(
             &[EXPERT, K, N, block],
@@ -337,9 +329,6 @@ mod tests {
             Indexing::Coordinate(EXPERT).validate(&spec, 1, &[M]),
             Ok(())
         );
-        assert_eq!(
-            Indexing::Run(EXPERT).validate(&spec, 1, &[M]),
-            Err(Decline::IndexOfAStatedLayout)
-        );
+        assert_eq!(Indexing::Run(EXPERT).validate(&spec, 1, &[M]), Ok(()));
     }
 }

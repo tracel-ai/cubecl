@@ -7,6 +7,7 @@ use crate::{
     },
     params_storage_class,
 };
+use cubecl_common::backtrace::BackTrace;
 use cubecl_core::{
     Compiler, WgpuCompilationOptions,
     codegen::KernelDump,
@@ -27,7 +28,6 @@ use cubecl_core::{
     },
     prelude::{KernelDefinition, Visibility},
 };
-use cubecl_environment::backtrace::BackTrace;
 use cubecl_ir::{
     attributes::{ATTR_BUFFER_IO, BufferIOAttr, EntrypointInterface},
     dialect::{math, scf::BranchToSCFPass, ssa_matrix::MatrixToSSAPass},
@@ -212,6 +212,7 @@ impl SpirvCompiler {
         func_passes.add_pass(LowerOpsPass::default());
         func_passes.add_pass(SROAPass);
         func_passes.add_pass(CheckedIoPass::new(CheckedIo::new(
+            entry_func,
             settings.execution_mode,
             settings.kernel_name,
         )));
