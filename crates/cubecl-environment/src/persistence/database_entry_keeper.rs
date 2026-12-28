@@ -1,4 +1,5 @@
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 
 use super::database::describe;
 use super::{Access, Database, EntryKeeper, InsertSummary, Insertion, Namespace, Origin};
@@ -6,7 +7,7 @@ use crate::bytes::Bytes;
 
 /// One namespace of an environment's database file.
 pub struct DatabaseEntryKeeper {
-    database: Database,
+    database: Arc<Database>,
     namespace: String,
 }
 
@@ -18,14 +19,14 @@ impl DatabaseEntryKeeper {
     /// When the active environment's database can't be opened.
     pub fn open(namespace: &Namespace) -> Result<Self, String> {
         Ok(Self::new(
-            Database::try_open_active(Access::ReadWrite)?,
+            Arc::new(Database::try_open_active(Access::ReadWrite)?),
             namespace.as_str().to_string(),
         ))
     }
 
     /// The keeper of `namespace` in `database`, whichever file it was opened on: a saved
     /// environment's namespace, filled by a merge.
-    pub fn new(database: Database, namespace: String) -> Self {
+    pub fn new(database: Arc<Database>, namespace: String) -> Self {
         Self {
             database,
             namespace,
