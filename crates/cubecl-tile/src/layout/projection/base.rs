@@ -390,9 +390,7 @@ impl Projection {
         for dimension in self
             .physical
             .iter()
-            .flat_map(|m| m.as_stated().terms.iter())
-            .filter(|term| term.digit.is_some())
-            .map(|term| term.dimension)
+            .filter_map(|m| m.as_stated().digit_dimension())
         {
             if !dimensions.contains(&dimension) {
                 dimensions.push(dimension);
@@ -913,15 +911,14 @@ impl Projection {
     }
 
     /// A gathered operand must be untiled: each addressed dimension maps to one physical axis,
-    /// unless every axis it addresses reads a digit of it, beside digits of other dimensions or not.
+    /// unless every axis it addresses reads a digit of it.
     fn validate_gathered_dimension(&self, dimension: Dimension) -> Result<(), Decline> {
-        let count = (self.physical.iter())
-            .filter(|m| m.as_stated().addresses(dimension))
-            .count();
-        let mut read = (self.physical.iter())
-            .flat_map(|m| m.as_stated().terms.iter())
-            .filter(|term| term.dimension == dimension);
-        if count >= 2 && !read.all(|term| term.digit.is_some()) {
+        let mut addressing = self
+            .physical
+            .iter()
+            .filter(|m| m.as_stated().addresses(dimension));
+        let count = addressing.clone().count();
+        if count >= 2 && !addressing.all(|m| m.as_stated().digit_dimension() == Some(dimension)) {
             return Err(Decline::GatherDimensionAddressedTwice(dimension));
         }
         Ok(())
@@ -1184,33 +1181,6 @@ mod tests {
         assert_eq!(p.coordinate_rank(), 3);
         // 1 + 4 * 2 + 2 * 1, whatever the region's extent along `A`.
         assert_eq!(p.span(0, |d| if d == A { 16 } else { 3 }), 11);
-    }
-
-    /// The rows read a digit of `A = oh * 7 + ow` and one of `C = c * 4 + slice`, a slice being
-    /// five rows of the output.
-    #[test]
-    fn an_axis_reads_a_digit_of_each_of_two_flattened_dimensions() {
-        const SLICE: Dimension = Dimension(10);
-        const CHANNEL: Dimension = Dimension(11);
-        const C: Dimension = Dimension(12);
-        let sliced = Projection::new(
-            &[CHANNEL, SLICE, OH, OW, R, RW, B],
-            &[
-                PhysicalAxisMap::affine(&[(SLICE, 10), (OH, 2), (R, 1)]).shifted(-1),
-                PhysicalAxisMap::affine(&[(OW, 1), (RW, 1)]).shifted(-1),
-                PhysicalAxisMap::of(CHANNEL),
-                PhysicalAxisMap::of(B),
-            ],
-        );
-        let p = sliced
-            .flattened(C, &[(CHANNEL, 3), (SLICE, 4)])
-            .flattened(A, &[(OH, 5), (OW, 7)]);
-        assert_eq!(p.dimensions(), &[C, A, R, RW, B]);
-        assert_eq!(p.validate(4), Ok(()));
-        assert!(!p.is_tiled());
-        assert_eq!(&p.digit_dimensions()[..], &[C, A]);
-        // 1 + 3 * 10 + 4 * 2 + 2 * 1.
-        assert_eq!(p.span(0, |d| if d == A || d == C { 16 } else { 3 }), 41);
     }
 
     /// A flattened direct operand stores pieces of the one dimension, its radices the buffer's.
