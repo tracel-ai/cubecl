@@ -287,6 +287,14 @@ impl Tile {
         accumulator::sum_instruction(self)
     }
 
+    /// Whether the steps of a contraction into this sum run faster unrolled than in a loop: where
+    /// the target's compiler runs fragment loads as the kernel states them
+    /// ([`Instruction::loads_fragments_as_stated`]), and this sum is several fragments both ways,
+    /// so its products hold the fragments of both factors across one another.
+    pub fn prefers_unrolled_steps(&self) -> comptime_type!(bool) {
+        accumulator::prefers_unrolled_steps(self)
+    }
+
     /// What the planes holding this output sum `lhs · rhs` into under the sum of products,
     /// at the element `EA`, opened at zero, for a sum drained into an output: in the matrix
     /// instruction the device offers for the product, picked as the kernel expands

@@ -1,9 +1,9 @@
 //! What Metal says about a device, and the properties that follow from it.
 
 use crate::{
-    AddressType, DeviceIdentity, DeviceProperties, ElemType, FloatKind, HardwareProperties,
-    IntKind, MemoryDeviceProperties, MmaLanes, MmaProperties, PhysicalDevice, TargetProperties,
-    Type, UIntKind,
+    AddressType, DeviceIdentity, DeviceProperties, ElemType, FloatKind, FragmentLoadOrder,
+    HardwareProperties, IntKind, MemoryDeviceProperties, MmaLanes, MmaProperties, PhysicalDevice,
+    TargetProperties, Type, UIntKind,
     features::{AtomicUsage, CubeMmaConfig, EmulatedInstruction, MmaConfig, Plane, TypeUsage},
     types::MatrixLayout,
 };
@@ -87,6 +87,7 @@ impl MetalDeviceReport {
                 register_layout_b: MatrixLayout::RowMajor,
                 register_layout_acc: MatrixLayout::RowMajor,
                 lanes: MmaLanes::Simdgroup,
+                fragment_load_order: FragmentLoadOrder::AsStated,
                 ..MmaProperties::default()
             },
         }
