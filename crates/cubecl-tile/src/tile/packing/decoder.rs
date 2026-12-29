@@ -213,23 +213,21 @@ impl DecodeFacts {
                 ConversionSupport::Native => FieldDecode::Converted,
                 ConversionSupport::None => FieldDecode::Reinterpreted,
             },
-            Field::Quant(QuantValue::E4M3) => match self.e4m3_conversion {
-                ConversionSupport::Emulated => FieldDecode::PlacedByte {
+            Field::Quant(QuantValue::E4M3) => match (self.e4m3_conversion, self.native_f16) {
+                (ConversionSupport::Emulated, true) => FieldDecode::PlacedByte {
                     format: Fp8Format::E4M3,
                     lifted: !placed,
                 },
-                ConversionSupport::Native | ConversionSupport::None => {
-                    FieldDecode::Byte(Fp8Format::E4M3)
-                }
+                (ConversionSupport::Native, _) => FieldDecode::ConvertedByte(Fp8Format::E4M3),
+                _ => FieldDecode::Byte(Fp8Format::E4M3),
             },
-            Field::Quant(QuantValue::E5M2) => match self.e5m2_conversion {
-                ConversionSupport::Emulated => FieldDecode::PlacedByte {
+            Field::Quant(QuantValue::E5M2) => match (self.e5m2_conversion, self.native_f16) {
+                (ConversionSupport::Emulated, true) => FieldDecode::PlacedByte {
                     format: Fp8Format::E5M2,
                     lifted: !placed,
                 },
-                ConversionSupport::Native | ConversionSupport::None => {
-                    FieldDecode::Byte(Fp8Format::E5M2)
-                }
+                (ConversionSupport::Native, _) => FieldDecode::ConvertedByte(Fp8Format::E5M2),
+                _ => FieldDecode::Byte(Fp8Format::E5M2),
             },
             Field::Quant(
                 value @ (QuantValue::F32
@@ -687,8 +685,9 @@ mod tests {
     }
 
     #[test]
-    fn quant_fp8_decodes_placed_when_emulated_and_byte_otherwise() {
+    fn quant_fp8_decodes_placed_when_emulated_with_f16_converted_when_native_and_byte_otherwise() {
         let emulated = DecodeFacts {
+            native_f16: true,
             e4m3_conversion: ConversionSupport::Emulated,
             ..DecodeFacts::default()
         };
@@ -698,6 +697,23 @@ mod tests {
                 format: Fp8Format::E4M3,
                 lifted: false,
             }
+        );
+        let emulated_no_f16 = DecodeFacts {
+            native_f16: false,
+            e4m3_conversion: ConversionSupport::Emulated,
+            ..DecodeFacts::default()
+        };
+        assert_eq!(
+            emulated_no_f16.decode(Field::Quant(QuantValue::E4M3), true),
+            FieldDecode::Byte(Fp8Format::E4M3)
+        );
+        let native = DecodeFacts {
+            e4m3_conversion: ConversionSupport::Native,
+            ..DecodeFacts::default()
+        };
+        assert_eq!(
+            native.decode(Field::Quant(QuantValue::E4M3), true),
+            FieldDecode::ConvertedByte(Fp8Format::E4M3)
         );
         assert_eq!(
             DecodeFacts::default().decode(Field::Quant(QuantValue::E4M3), true),
