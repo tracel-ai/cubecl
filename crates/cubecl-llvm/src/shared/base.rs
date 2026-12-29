@@ -587,7 +587,7 @@ fn lower(
     func_passes.add_pass(InstCombinePass::default());
     // LLVM converts between `f32` and `bfloat`; a wider source would round twice through `f32`.
     func_passes.add_pass(LowerWideBf16CastPass::default());
-    NativeDecode::add_codec_passes(target.native_decodes(), &mut func_passes);
+    NativeDecode::add_codec_passes(target.native_decodes(), target.fast_f16(), &mut func_passes);
     func_passes.add_pass(LowerMinifloatComparePass::default());
     func_passes.add_pass(LowerComplexOpPass::default());
     target.epilogue(&mut func_passes);
