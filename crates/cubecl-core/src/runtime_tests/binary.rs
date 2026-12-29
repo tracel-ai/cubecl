@@ -1,6 +1,6 @@
 #![allow(clippy::approx_constant)]
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, vec::Vec};
 use core::fmt::Display;
 use cubecl_common::powi_portable;
 use cubecl_runtime::runtime::Runtime;
