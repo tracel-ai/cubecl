@@ -399,11 +399,14 @@ mod storage {
         Database::open_at(path, Access::ReadOnly).map_err(EnvironmentError::storage)
     }
 
-    /// The entries of `bundle` in its own file, when that file reads as its bytes would: still the
-    /// one opened once the connection is, and with no log beside it.
+    /// The entries of `bundle` in its own file, when that file reads as its bytes would: with no
+    /// log beside it, and still the one opened once the connection is.
     fn opened_in_place(bundle: &EnvironmentBundle) -> Option<Database> {
-        let database = opened_bundle(bundle.whole_file()?).ok()?;
-        (database.is_standalone() && bundle.whole_file().is_some()).then_some(database)
+        let file = bundle
+            .whole_file()
+            .filter(|file| Database::is_whole_at(file))?;
+        let database = opened_bundle(file).ok()?;
+        bundle.whole_file().is_some().then_some(database)
     }
 
     /// [`opened_bundle`], of the bytes of `bundle` written to `scratch`.

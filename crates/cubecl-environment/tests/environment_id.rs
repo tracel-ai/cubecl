@@ -5,7 +5,9 @@ use cubecl_environment::environment::{
     self, BuildStamp, EnvironmentBundle, EnvironmentError, EnvironmentId, EnvironmentOrigin,
     EnvironmentSummary, SaveOptions, SavedContent, UsedContent, WorkUses,
 };
-use cubecl_environment::persistence::{CacheOption, Namespace, Store, StoreOptions};
+use cubecl_environment::persistence::{
+    Access, CacheOption, Database, Namespace, Origin, Store, StoreOptions,
+};
 
 // The active environment is process-global, so these tests are serialized.
 
@@ -139,6 +141,96 @@ fn a_merge_of_a_bundle_file_leaves_the_file_as_it_was() {
 
     assert_eq!(read(&application, "kernel"), Some(1));
     assert_eq!(std::fs::read(&file).unwrap(), &saved.bytes[..]);
+}
+
+/// A bundle file last written in WAL mode merges, and nothing is left beside it.
+#[test]
+#[serial_test::serial]
+fn a_merge_of_a_wal_bundle_file_leaves_nothing_beside_it() {
+    let root = rooted();
+    let built = EnvironmentId::create("built", EnvironmentOrigin::Empty).unwrap();
+    warm(&built, &[("kernel", 1)]);
+    let application = EnvironmentId::create("application", EnvironmentOrigin::Empty).unwrap();
+    environment::activate(environment::DEFAULT);
+    let folder = root.path().join("saved");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("saved.cubecl");
+    let saved = built.save(SaveOptions::default()).unwrap();
+    std::fs::write(&file, &saved.bytes[..]).unwrap();
+    let database = Database::open_at(&file, Access::ReadWrite).unwrap();
+    assert!(!database.is_standalone());
+    drop(database);
+
+    application
+        .merge(EnvironmentOrigin::Bundle(
+            EnvironmentBundle::open(&file).unwrap(),
+        ))
+        .unwrap();
+
+    assert_eq!(read(&application, "kernel"), Some(1));
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+/// A log another file left beside a bundle file is not read into a merge of the bundle.
+#[test]
+#[serial_test::serial]
+fn a_merge_of_a_bundle_file_ignores_a_log_left_beside_it() {
+    let root = rooted();
+    let built = EnvironmentId::create("built", EnvironmentOrigin::Empty).unwrap();
+    warm(&built, &[("kernel", 1)]);
+    let application = EnvironmentId::create("application", EnvironmentOrigin::Empty).unwrap();
+    environment::activate(environment::DEFAULT);
+    let file = root.path().join("saved.cubecl");
+    let saved = built.save(SaveOptions::default()).unwrap();
+    std::fs::write(&file, &saved.bytes[..]).unwrap();
+    // The log of a copy that wrote to another key, taken while its connection holds it open.
+    let copy = root.path().join("copy.cubecl");
+    std::fs::copy(&file, &copy).unwrap();
+    let writer = Database::open_at(&copy, Access::ReadWrite).unwrap();
+    writer.insert("stale", b"key", b"value", Origin::Local);
+    std::fs::copy(
+        root.path().join("copy.cubecl-wal"),
+        root.path().join("saved.cubecl-wal"),
+    )
+    .unwrap();
+
+    application
+        .merge(EnvironmentOrigin::Bundle(
+            EnvironmentBundle::open(&file).unwrap(),
+        ))
+        .unwrap();
+
+    assert_eq!(read(&application, "kernel"), Some(1));
+    let merged = application.database(Access::ReadOnly).unwrap();
+    assert!(!merged.namespaces().iter().any(|name| name == "stale"));
+}
+
+/// A bundle whose file was replaced after it was opened merges the file it opened.
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn a_merge_of_a_replaced_bundle_file_brings_the_opened_one() {
+    let root = rooted();
+    let opened = EnvironmentId::create("opened", EnvironmentOrigin::Empty).unwrap();
+    warm(&opened, &[("kernel", 1)]);
+    let newer = EnvironmentId::create("newer", EnvironmentOrigin::Empty).unwrap();
+    warm(&newer, &[("kernel", 2)]);
+    let application = EnvironmentId::create("application", EnvironmentOrigin::Empty).unwrap();
+    environment::activate(environment::DEFAULT);
+    let file = root.path().join("saved.cubecl");
+    let staged = root.path().join("staged.cubecl");
+    for (path, id) in [(&file, &opened), (&staged, &newer)] {
+        let saved = id.save(SaveOptions::default()).unwrap();
+        std::fs::write(path, &saved.bytes[..]).unwrap();
+    }
+    let bundle = EnvironmentBundle::open(&file).unwrap();
+    std::fs::rename(&staged, &file).unwrap();
+
+    application
+        .merge(EnvironmentOrigin::Bundle(bundle))
+        .unwrap();
+
+    assert_eq!(read(&application, "kernel"), Some(1));
 }
 
 #[test]

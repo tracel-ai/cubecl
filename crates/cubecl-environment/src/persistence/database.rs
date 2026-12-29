@@ -405,6 +405,19 @@ impl Database {
         })
     }
 
+    /// Whether the file at `path` holds every entry a connection to it would read: it is
+    /// [standalone](Self::is_standalone) and no log lies beside it, which the engine would replay.
+    /// Opens no connection, since one to a file in WAL mode leaves files beside it.
+    #[cfg(native_cache)]
+    pub(crate) fn is_whole_at(path: &std::path::Path) -> bool {
+        let Ok(file) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let mut log = file.clone().into_os_string();
+        log.push("-wal");
+        file.to_str().is_some_and(is_standalone_file) && !std::path::Path::new(&log).exists()
+    }
+
     /// The keys of `namespace`, read without the values; a read that fails is logged and
     /// answers none.
     #[cfg(native_cache)]
