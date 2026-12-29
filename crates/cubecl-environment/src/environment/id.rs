@@ -108,7 +108,9 @@ impl EnvironmentError {
 #[cfg(native_cache)]
 mod storage {
     use super::*;
-    use crate::bundle::{BundleFormat, ExportOptions, SqliteBundle, export, import_into};
+    use crate::bundle::{
+        BundleFormat, ExportOptions, MissingEntries, SqliteBundle, export, import_into,
+    };
     use crate::bytes::{Bytes, Reader};
     use crate::environment::scratch_file::ScratchFile;
     use crate::environment::{
@@ -237,7 +239,8 @@ mod storage {
                     namespace.to_string(),
                 )))
             };
-            match import_into(&source, open)?.failed {
+            let missing = MissingEntries::new(&source, &database);
+            match import_into(&missing, open)?.failed {
                 0 => Ok(()),
                 failed => Err(EnvironmentError::Storage {
                     reason: alloc::format!("{failed} entries were refused"),
@@ -389,6 +392,33 @@ mod storage {
         .map_err(EnvironmentError::storage)
     }
 
+    /// The entries of the bundle file at `path`, its manifest checked: a bundle file is an
+    /// environment's database.
+    fn opened_bundle(path: &Path) -> Result<Database, EnvironmentError> {
+        drop(SqliteBundle::open(path).map_err(EnvironmentError::storage)?);
+        Database::open_at(path, Access::ReadOnly).map_err(EnvironmentError::storage)
+    }
+
+    /// The entries of `bundle` in its own file, when that file reads as its bytes would: still the
+    /// one opened once the connection is, and with no log beside it.
+    fn opened_in_place(bundle: &EnvironmentBundle) -> Option<Database> {
+        let database = opened_bundle(bundle.whole_file()?).ok()?;
+        (database.is_standalone() && bundle.whole_file().is_some()).then_some(database)
+    }
+
+    /// [`opened_bundle`], of the bytes of `bundle` written to `scratch`.
+    fn opened_copy(
+        bundle: &EnvironmentBundle,
+        scratch: &ScratchFile,
+    ) -> Result<Database, EnvironmentError> {
+        let bytes = bundle
+            .bytes
+            .read(Reader::new())
+            .map_err(EnvironmentError::storage)?;
+        std::fs::write(scratch.path(), bytes).map_err(EnvironmentError::storage)?;
+        opened_bundle(scratch.path())
+    }
+
     /// What an [`EnvironmentOrigin`] brings, read against the environment it
     /// goes into: the one check [`EnvironmentId::create`] and
     /// [`EnvironmentId::merge`] both run before reading anything.
@@ -430,26 +460,16 @@ mod storage {
         }
 
         /// The database the entries are read from, `None` when there are
-        /// none: a fork's source, or a bundle written to `scratch` and checked
-        /// to read.
+        /// none: a fork's source, or a bundle checked to read, in its own file
+        /// when it can be and written to `scratch` otherwise.
         fn open(self, scratch: &ScratchFile) -> Result<Option<Database>, EnvironmentError> {
             Ok(match self {
                 Self::Nothing | Self::Itself => None,
                 Self::Fork(source) => Some(source.open(Access::ReadOnly)?),
-                Self::Bundle(bundle) => {
-                    let bytes = bundle
-                        .bytes
-                        .read(Reader::new())
-                        .map_err(EnvironmentError::storage)?;
-                    std::fs::write(scratch.path(), bytes).map_err(EnvironmentError::storage)?;
-                    // Validates the manifest; the entries are then read as an
-                    // environment's, since a bundle file is one.
-                    drop(SqliteBundle::open(scratch.path()).map_err(EnvironmentError::storage)?);
-                    Some(
-                        Database::open_at(scratch.path(), Access::ReadOnly)
-                            .map_err(EnvironmentError::storage)?,
-                    )
-                }
+                Self::Bundle(bundle) => match opened_in_place(&bundle) {
+                    Some(database) => Some(database),
+                    None => Some(opened_copy(&bundle, scratch)?),
+                },
             })
         }
     }

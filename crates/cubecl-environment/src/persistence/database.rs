@@ -101,6 +101,9 @@ const SELECT: &str = "SELECT value FROM entries WHERE namespace = ?1 AND key = ?
 const SCAN: &str = "SELECT key, value, origin FROM entries WHERE namespace = ?1";
 
 #[cfg(native_cache)]
+const KEYS: &str = "SELECT key FROM entries WHERE namespace = ?1";
+
+#[cfg(native_cache)]
 const ENTRIES: &str = "SELECT namespace, key, value FROM entries";
 
 const PURGE: &str = "DELETE FROM entries WHERE namespace = ?1";
@@ -400,6 +403,19 @@ impl Database {
             runner: Runner::connected(&database, location()?)?,
             access,
         })
+    }
+
+    /// The keys of `namespace`, read without the values; a read that fails is logged and
+    /// answers none.
+    #[cfg(native_cache)]
+    pub(crate) fn keys(&self, namespace: &str) -> Vec<Vec<u8>> {
+        self.runner
+            .run("read the keys of", namespace, |connection| {
+                collect_rows(connection, KEYS, &[namespace.into()], |row| {
+                    row.blob_at(0).map(Vec::from)
+                })
+            })
+            .unwrap_or_default()
     }
 
     /// Runs `operation` on the connection, for the table beside the entries (a bundle's

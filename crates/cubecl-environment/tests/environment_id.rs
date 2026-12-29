@@ -118,6 +118,29 @@ fn a_merge_keeps_what_the_environment_held_beside_what_it_brings() {
     assert_eq!(read(&application, "shared"), Some(20));
 }
 
+/// A bundle opened from its file merges from that file and leaves it as it was.
+#[test]
+#[serial_test::serial]
+fn a_merge_of_a_bundle_file_leaves_the_file_as_it_was() {
+    let root = rooted();
+    let built = EnvironmentId::create("built", EnvironmentOrigin::Empty).unwrap();
+    warm(&built, &[("kernel", 1)]);
+    let application = EnvironmentId::create("application", EnvironmentOrigin::Empty).unwrap();
+    environment::activate(environment::DEFAULT);
+    let saved = built.save(SaveOptions::default()).unwrap();
+    let file = root.path().join("saved.cubecl");
+    std::fs::write(&file, &saved.bytes[..]).unwrap();
+
+    application
+        .merge(EnvironmentOrigin::Bundle(
+            EnvironmentBundle::open(&file).unwrap(),
+        ))
+        .unwrap();
+
+    assert_eq!(read(&application, "kernel"), Some(1));
+    assert_eq!(std::fs::read(&file).unwrap(), &saved.bytes[..]);
+}
+
 #[test]
 #[serial_test::serial]
 fn a_merge_brings_every_namespace() {

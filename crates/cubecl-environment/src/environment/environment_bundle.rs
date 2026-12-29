@@ -156,7 +156,7 @@ impl EnvironmentBundle {
     }
 
     /// The file the bytes are, whole, while they are still read from it.
-    fn whole_file(&self) -> Option<&Path> {
+    pub(crate) fn whole_file(&self) -> Option<&Path> {
         self.bytes.whole_file()
     }
 
