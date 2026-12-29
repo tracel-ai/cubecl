@@ -441,6 +441,32 @@ pub fn kernel_enum_slice(operations: &[Operation], output: &mut [u32]) {
     };
 }
 
+#[derive(CubeType, CubeTypeMut, IntoRuntime, Clone, Copy, Debug, PartialEq)]
+#[cube(runtime_variants)]
+#[repr(i32)]
+pub enum Direction {
+    Backward = -3,
+    Still = 0,
+    Forward,
+}
+
+/// Reverses each direction: writes variants, one with a negative discriminant, to a buffer.
+#[cube(launch)]
+pub fn kernel_enum_slice_write(input: &[Direction], output: &mut [Direction]) {
+    let i = UNIT_POS as usize;
+    match input[i] {
+        Direction::Backward => {
+            output[i] = Direction::new_Forward();
+        }
+        Direction::Still => {
+            output[i] = input[i];
+        }
+        Direction::Forward => {
+            output[i] = Direction::Backward;
+        }
+    };
+}
+
 const INSTRUCTIONS: [Instruction; 3] = [
     Instruction {
         lhs: 1.0,
@@ -490,6 +516,23 @@ pub fn test_enum_slice<R: Runtime>(client: Client) {
 
     let actual = client.read_one_unchecked(output);
     assert_eq!(u32::from_bytes(&actual), &[3, 1, 2]);
+}
+
+pub fn test_enum_slice_write<R: Runtime>(client: Client) {
+    let directions = [Direction::Backward, Direction::Still, Direction::Forward];
+    let input = client.create_from_slice(bytes_of(&directions));
+    let output = client.empty(core::mem::size_of_val(&directions));
+
+    kernel_enum_slice_write::launch(
+        &client,
+        CubeCount::new_single(),
+        CubeDim::new_1d(directions.len() as u32),
+        unsafe { BufferArg::from_raw_parts(input, directions.len()) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), directions.len()) },
+    );
+
+    let actual = client.read_one_unchecked(output);
+    assert_eq!(i32::from_bytes(&actual), &[1, 0, -3]);
 }
 
 #[allow(missing_docs)]
@@ -555,6 +598,12 @@ macro_rules! testgen_enums {
             fn enum_slice() {
                 let client = TestRuntime::client(&Default::default());
                 cubecl_core::runtime_tests::enums::test_enum_slice::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn enum_slice_write() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::enums::test_enum_slice_write::<TestRuntime>(client);
             }
 
             #[$crate::runtime_tests::test_log::test]

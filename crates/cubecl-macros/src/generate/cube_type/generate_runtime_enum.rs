@@ -573,7 +573,7 @@ impl CubeTypeVariant {
 
                     pub fn #expand_function(_: &#scope, value: <#ty as #cube_type>::ExpandType) -> #ident_ty_expand #generics {
                         #ident_ty_expand #generics {
-                            discriminant: #index.into(),
+                            discriminant: (#index).into(),
                             value
                         }
                     }
@@ -587,7 +587,7 @@ impl CubeTypeVariant {
 
                     pub fn #expand_function(scope: &#scope) -> #ident_ty_expand #generics {
                         #ident_ty_expand #generics {
-                            discriminant: #index.into(),
+                            discriminant: (#index).into(),
                             value: <#value_ty as #into_runtime>::__expand_runtime_method(Default::default(), scope),
                         }
                     }

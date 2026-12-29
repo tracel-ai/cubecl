@@ -1,0 +1,5 @@
+error: Only valueless variants are supported for `#[repr(i32)]` runtime enums
+ --> tests/error/runtime_enum_repr_i32_payload.rs:7:6
+  |
+7 | enum WithPayload {
+  |      ^^^^^^^^^^^
