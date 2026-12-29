@@ -184,7 +184,7 @@ pub fn struct_mutable_field_receiver(output: &mut [Cam]) {
 }
 
 /// The bytes of `structs`. `T` must have no padding.
-fn bytes_of<T: Copy>(structs: &[T]) -> &[u8] {
+pub(crate) fn bytes_of<T: Copy>(structs: &[T]) -> &[u8] {
     unsafe { core::slice::from_raw_parts(structs.as_ptr().cast(), size_of_val(structs)) }
 }
 

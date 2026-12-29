@@ -140,6 +140,47 @@ incorrect for enums that could be runtime but aren't (i.e. `ComptimeOption`). To
 detection and force a match to be comptime-variant, simply add `#[comptime]` above it. The same
 applies to `if let`.
 
+## Enums in buffers
+
+A runtime-variant enum with only valueless variants and `#[repr(i32)]` is stored as its `i32`
+discriminant. It can then be a field of a `#[repr(C)]` buffer struct or the element of a slice, and
+the host and the kernel share one definition:
+
+```rust,ignore
+use cubecl::prelude::*;
+
+#[derive(CubeType, CubeTypeMut, Clone, Copy)]
+#[cube(runtime_variants)]
+#[repr(i32)]
+pub enum Operation {
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(CubeType, Clone, Copy)]
+#[repr(C)]
+pub struct Instruction {
+    pub lhs: f32,
+    pub rhs: f32,
+    pub operation: Operation,
+}
+
+#[cube(launch)]
+pub fn kernel_enum_field(instructions: &[Instruction], output: &mut [f32]) {
+    let i = UNIT_POS as usize;
+    let instruction = instructions[i];
+    output[i] = match instruction.operation {
+        Operation::Add => instruction.lhs + instruction.rhs,
+        Operation::Sub => instruction.lhs - instruction.rhs,
+        Operation::Mul => instruction.lhs * instruction.rhs,
+    };
+}
+```
+
+The kernel doesn't check the stored value. As in Rust, a discriminant that is not a variant is
+undefined behavior: a `match` without a wildcard arm marks its default branch unreachable.
+
 ## Adding methods to enums
 
 You can implement methods for enums using the `#[cube]` attribute on the `impl` block:
