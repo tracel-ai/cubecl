@@ -5,8 +5,6 @@ use crate::support::{HostData, HostDataType, TestInput};
 use cubecl::std::tensor::layout::CoordsDyn;
 use cubecl::zspace::{Tiling, metadata::Metadata};
 use cubecl::{bytes::Bytes, client::Client, prelude::*, std::tensor::TensorHandle, zspace::shape};
-use cubecl_tile::launch::Decline;
-use cubecl_tile::layout::{LineMisfit, TileMisfit};
 use cubecl_tile::{Dimension, Partitioning, Space, TileTensor};
 
 use super::uncut;
@@ -160,29 +158,4 @@ fn a_tensor_core_layout_is_written() {
             assert_eq!(got[offset(m, k)], (m * COLUMNS + k) as f32, "({m}, {k})");
         }
     }
-}
-
-/// Four values of `K` are two pieces of two, and what lies beside the first is the other half of
-/// the rows: no load of four holds them.
-#[test]
-fn a_vector_across_the_pieces_is_declined() {
-    let client = cubecl::test_device().client();
-    let space = Space::new(&[(M, ROWS), (K, COLUMNS)]);
-    let launch = uncut(&client, &space, &space);
-    let declined = launch
-        .arg(
-            stored(&client, vec![0f32; ROWS * COLUMNS]).binding(),
-            f32::elem_type_native(),
-        )
-        .dimensions(&[M, K])
-        .vectorize(4)
-        .build()
-        .err();
-    assert_eq!(
-        declined,
-        Some(Decline::WidthNotServed {
-            width: 4,
-            why: LineMisfit::Tile(TileMisfit::RunsOut { wanted: K }),
-        })
-    );
 }

@@ -27,7 +27,7 @@ const_eval!(SMinOp, {
     custom: |lhs, rhs| {
         let const_val = lhs.or(rhs)?;
         let ty = const_val.get_type(ctx);
-        match const_val.as_const_val(ctx) {
+        match const_val.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_min_int(ctx, ty, val) => Some(int_attr(ctx, ty, val as i128)),
             _ => None
         }
@@ -37,7 +37,7 @@ simplify!(SMinOp, {
     // min(max_int, x) -> x
     |lhs, _| {
         let ty = lhs?.get_type(ctx);
-        match lhs?.as_const_val(ctx) {
+        match lhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_max_int(ctx, ty, val) => Some(self.rhs(ctx)),
             _ => None,
         }
@@ -45,7 +45,7 @@ simplify!(SMinOp, {
     // min(x, max_int) -> x
     |_, rhs| {
         let ty = rhs?.get_type(ctx);
-        match rhs?.as_const_val(ctx) {
+        match rhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_max_int(ctx, ty, val) => Some(self.lhs(ctx)),
             _ => None,
         }
@@ -71,7 +71,7 @@ simplify!(UMinOp, {
     // min(max_int, x) -> x
     |lhs, _| {
         let ty = lhs?.get_type(ctx);
-        match lhs?.as_const_val(ctx) {
+        match lhs?.as_const_val(ctx)? {
             ConstantValue::UInt(val) if is_max_uint(ctx, ty, val) => Some(self.rhs(ctx)),
             _ => None,
         }
@@ -79,7 +79,7 @@ simplify!(UMinOp, {
     // min(x, max_int) -> x
     |_, rhs| {
         let ty = rhs?.get_type(ctx);
-        match rhs?.as_const_val(ctx) {
+        match rhs?.as_const_val(ctx)? {
             ConstantValue::UInt(val) if is_max_uint(ctx, ty, val) => Some(self.lhs(ctx)),
             _ => None,
         }
@@ -110,7 +110,7 @@ const_eval!(SMaxOp, {
     custom: |lhs, rhs| {
         let const_val = lhs.or(rhs)?;
         let ty = const_val.get_type(ctx);
-        match const_val.as_const_val(ctx) {
+        match const_val.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_max_int(ctx, ty, val) => Some(int_attr(ctx, ty, val as i128)),
             _ => None
         }
@@ -120,7 +120,7 @@ simplify!(SMaxOp, {
     // max(min_int, x) -> x
     |lhs, _| {
         let ty = lhs?.get_type(ctx);
-        match lhs?.as_const_val(ctx) {
+        match lhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_min_int(ctx, ty, val) => Some(self.rhs(ctx)),
             _ => None,
         }
@@ -128,7 +128,7 @@ simplify!(SMaxOp, {
     // max(x, min_int) -> x
     |_, rhs| {
         let ty = rhs?.get_type(ctx);
-        match rhs?.as_const_val(ctx) {
+        match rhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_min_int(ctx, ty, val) => Some(self.lhs(ctx)),
             _ => None,
         }
@@ -148,7 +148,7 @@ const_eval!(UMaxOp, {
     custom: |lhs, rhs| {
         let const_val = lhs.or(rhs)?;
         let ty = const_val.get_type(ctx);
-        match const_val.as_const_val(ctx) {
+        match const_val.as_const_val(ctx)? {
             ConstantValue::UInt(val) if is_max_uint(ctx, ty, val) => Some(int_attr(ctx, ty, val as i128)),
             _ => None
         }
@@ -199,7 +199,7 @@ const_eval!(SClampOp, {
     // clamp(x, max_int, y) -> max_int
     custom: |_, min, _| {
         let ty = min?.get_type(ctx);
-        match min?.as_const_val(ctx) {
+        match min?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_max_int(ctx, ty, val) => Some(int_attr(ctx, ty, val as i128)),
             _ => None
         }
@@ -207,7 +207,7 @@ const_eval!(SClampOp, {
     // clamp(x, y, min_int) -> min_int
     custom: |_, _, max| {
         let ty = max?.get_type(ctx);
-        match max?.as_const_val(ctx) {
+        match max?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_min_int(ctx, ty, val) => Some(int_attr(ctx, ty, val as i128)),
             _ => None
         }
@@ -228,7 +228,7 @@ const_eval!(UClampOp, {
     // clamp(x, max_int, y) -> max_int
     custom: |_, min, _| {
         let ty = min?.get_type(ctx);
-        match min?.as_const_val(ctx) {
+        match min?.as_const_val(ctx)? {
             ConstantValue::UInt(val) if is_max_uint(ctx, ty, val) => Some(int_attr(ctx, ty, val as i128)),
             _ => None
         }
@@ -338,7 +338,7 @@ const_eval!(SLessThanOp, {
     // int < min_int -> false
     custom: |_, rhs| {
         let ty = rhs?.get_type(ctx);
-        match rhs?.as_const_val(ctx) {
+        match rhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_min_int(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), false),
             _ => None
         }
@@ -346,7 +346,7 @@ const_eval!(SLessThanOp, {
     // max_int < int -> false
     custom: |lhs, _| {
         let ty = lhs?.get_type(ctx);
-        match lhs?.as_const_val(ctx) {
+        match lhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_max_int(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), false),
             _ => None
         }
@@ -371,7 +371,7 @@ const_eval!(ULessThanOp, {
     // max_int < int -> false
     custom: |lhs, _| {
         let ty = lhs?.get_type(ctx);
-        match lhs?.as_const_val(ctx) {
+        match lhs?.as_const_val(ctx)? {
             ConstantValue::UInt(val) if is_max_uint(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), false),
             _ => None
         }
@@ -420,7 +420,7 @@ const_eval!(SGreaterThanOp, {
     // min_int > int -> false
     custom: |lhs, _| {
         let ty = lhs?.get_type(ctx);
-        match lhs?.as_const_val(ctx) {
+        match lhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_min_int(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), false),
             _ => None
         }
@@ -428,7 +428,7 @@ const_eval!(SGreaterThanOp, {
     // int > max_int -> false
     custom: |_, rhs| {
         let ty = rhs?.get_type(ctx);
-        match rhs?.as_const_val(ctx) {
+        match rhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_max_int(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), false),
             _ => None
         }
@@ -454,7 +454,7 @@ const_eval!(UGreaterThanOp, {
     // int > max_int -> false
     custom: |_, rhs| {
         let ty = rhs?.get_type(ctx);
-        match rhs?.as_const_val(ctx) {
+        match rhs?.as_const_val(ctx)? {
             ConstantValue::UInt(val) if is_max_uint(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), false),
             _ => None
         }
@@ -482,7 +482,7 @@ const_eval!(SLessThanOrEqualOp, {
     // min_int <= int -> true
     custom: |lhs, _| {
         let ty = lhs?.get_type(ctx);
-        match lhs?.as_const_val(ctx) {
+        match lhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_min_int(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), true),
             _ => None
         }
@@ -490,7 +490,7 @@ const_eval!(SLessThanOrEqualOp, {
     // int <= max_int -> true
     custom: |_, rhs| {
         let ty = rhs?.get_type(ctx);
-        match rhs?.as_const_val(ctx) {
+        match rhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_max_int(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), true),
             _ => None
         }
@@ -515,7 +515,7 @@ const_eval!(ULessThanOrEqualOp, {
     // int <= max_int -> true
     custom: |_, rhs| {
         let ty = rhs?.get_type(ctx);
-        match rhs?.as_const_val(ctx) {
+        match rhs?.as_const_val(ctx)? {
             ConstantValue::UInt(val) if is_max_uint(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), true),
             _ => None
         }
@@ -543,7 +543,7 @@ const_eval!(SGreaterThanOrEqualOp, {
     // int >= min_int -> true
     custom: |_, rhs| {
         let ty = rhs?.get_type(ctx);
-        match rhs?.as_const_val(ctx) {
+        match rhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_min_int(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), true),
             _ => None
         }
@@ -551,7 +551,7 @@ const_eval!(SGreaterThanOrEqualOp, {
     // max_int >= int -> true
     custom: |lhs, _| {
         let ty = lhs?.get_type(ctx);
-        match lhs?.as_const_val(ctx) {
+        match lhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if is_max_int(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), true),
             _ => None
         }
@@ -577,7 +577,7 @@ const_eval!(UGreaterThanOrEqualOp, {
     // max_int >= int -> true
     custom: |lhs, _| {
         let ty = lhs?.get_type(ctx);
-        match lhs?.as_const_val(ctx) {
+        match lhs?.as_const_val(ctx)? {
             ConstantValue::UInt(val) if is_max_uint(ctx, ty, val) => BoolAttr::per_lane(ctx, self.get_result(ctx), true),
             _ => None
         }

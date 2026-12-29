@@ -9,8 +9,7 @@ use cubecl_core::prelude::polyfills::plane::{
 };
 
 use crate::{
-    cuda::packed_ops::packable,
-    shared::{lowering::LowerOp, shared_op_with_out, unroll::unrolling},
+    shared::{lowering::LowerOp, packable, shared_op_with_out, unroll::unrolling},
     target::{CtxTarget, Target},
 };
 

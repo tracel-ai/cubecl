@@ -135,7 +135,9 @@ impl SparseForwardDataflowAnalysis for DynamicValueUniformity {
                 let op = branch.get_operation().deref(ctx);
                 let operand_lattices = op.operands().map(|operand| {
                     let lattice = this.get_lattice_element(solver, operand);
-                    lattice.deref().use_def_subscribe::<SparseForward<Self>>();
+                    lattice
+                        .deref()
+                        .use_def_subscribe(solver.analysis_id::<SparseForward<Self>>());
                     lattice.deref().value().0
                 });
                 let operand_lattices: SmallPtrVec<_> = operand_lattices.collect();
@@ -240,7 +242,9 @@ impl SparseForwardDataflowAnalysis for StrictValueUniformity {
                 let op = branch.get_operation().deref(ctx);
                 let operand_lattices = op.operands().map(|operand| {
                     let lattice = this.get_lattice_element(solver, operand);
-                    lattice.deref().use_def_subscribe::<SparseForward<Self>>();
+                    lattice
+                        .deref()
+                        .use_def_subscribe(solver.analysis_id::<SparseForward<Self>>());
                     lattice.deref().value().0
                 });
                 let operand_lattices: SmallPtrVec<_> = operand_lattices.collect();

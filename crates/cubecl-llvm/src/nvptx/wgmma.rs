@@ -17,20 +17,17 @@ use cubecl_core::ir::{
     dialect::matrix::{
         PLANE_GROUP_M, WgmmaCommitGroupOp, WgmmaDescriptorOp, WgmmaFenceOp, WgmmaFenceOperandOp,
         WgmmaMajor, WgmmaOp, WgmmaSwizzle, WgmmaWaitGroupOp, plane_group_elems_per_unit,
-        plane_group_k,
     },
     features::{WgmmaConfig, WgmmaElems},
     nvidia::SmArch,
     types::{MatrixIdent, MatrixShape},
 };
 use pliron::r#type::type_cast;
-use std::sync::LazyLock;
 
 const FENCE: &str = "llvm.nvvm.wgmma.fence.sync.aligned";
 const COMMIT_GROUP: &str = "llvm.nvvm.wgmma.commit_group.sync.aligned";
 const WAIT_GROUP: &str = "llvm.nvvm.wgmma.wait_group.sync.aligned";
 
-const N_MAX: u32 = 256;
 /// `A` held in registers is always four 32-bit registers per unit.
 const A_REGISTER_BITS: usize = 4 * 32;
 /// A descriptor holds its address and offsets in 14-bit fields of 16-byte units.
@@ -78,59 +75,6 @@ pub enum WgmmaError {
     DescriptorType(String),
 }
 
-/// The plane group MMA forms `arch` has: Hopper's alone, since Blackwell replaced them with
-/// `tcgen05`.
-pub fn configs(arch: SmArch) -> &'static [WgmmaConfig] {
-    match arch.version() {
-        90 => &HOPPER_FORMS,
-        _ => &[],
-    }
-}
-
-fn hopper_configs() -> Vec<WgmmaConfig> {
-    let f16 = ElemType::Float(FloatKind::F16);
-    let bf16 = ElemType::Float(FloatKind::BF16);
-    let tf32 = ElemType::Float(FloatKind::TF32);
-    let f32 = ElemType::Float(FloatKind::F32);
-    let e4m3 = ElemType::Float(FloatKind::E4M3);
-    let e5m2 = ElemType::Float(FloatKind::E5M2);
-    let s8 = ElemType::Int(IntKind::I8);
-    let u8 = ElemType::UInt(UIntKind::U8);
-    let s32 = ElemType::Int(IntKind::I32);
-
-    // Every form reads 32 bytes of K, and takes any `n` that is a multiple of 8.
-    let config = |a: ElemType, b, cd| WgmmaConfig {
-        elems: WgmmaElems { a, b, cd },
-        m: PLANE_GROUP_M as u32,
-        n_granularity: 8,
-        n_max: N_MAX,
-        k: plane_group_k(a.size()) as u32,
-    };
-
-    let mut configs = vec![
-        config(f16, f16, f16),
-        config(f16, f16, f32),
-        config(bf16, bf16, f32),
-        config(tf32, tf32, f32),
-    ];
-    for a in [e4m3, e5m2] {
-        for b in [e4m3, e5m2] {
-            configs.push(config(a, b, f16));
-            configs.push(config(a, b, f32));
-        }
-    }
-    // Integer forms also take n = 8 and 24, but every other size is a multiple of 16.
-    for a in [s8, u8] {
-        for b in [s8, u8] {
-            configs.push(WgmmaConfig {
-                n_granularity: 16,
-                ..config(a, b, s32)
-            });
-        }
-    }
-    configs
-}
-
 /// Where a plane group MMA reads `A` from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WgmmaASource {
@@ -158,12 +102,12 @@ impl WgmmaForm {
         a: WgmmaASource,
         b_major: WgmmaMajor,
     ) -> core::result::Result<Self, WgmmaError> {
-        let supported = &HOPPER_FORMS;
+        let supported = SmArch::HOPPER.supported_wgmma_combinations();
         if !supported.iter().any(|config| config.matches(elems, shape)) {
             return Err(WgmmaError::Unsupported {
                 elems,
                 shape,
-                supported: supported.to_vec(),
+                supported,
             });
         }
         let half = is_half(elems.a);
@@ -234,10 +178,6 @@ impl WgmmaForm {
         immediates
     }
 }
-
-/// Every form [`WgmmaForm`] spells, whatever the device: the lowering checks the instruction,
-/// and the device properties decide what a kernel may use.
-static HOPPER_FORMS: LazyLock<Vec<WgmmaConfig>> = LazyLock::new(hopper_configs);
 
 impl core::fmt::Display for WgmmaForm {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

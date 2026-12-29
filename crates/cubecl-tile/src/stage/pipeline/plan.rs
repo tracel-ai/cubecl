@@ -1,11 +1,15 @@
 //! Comptime plan shared by every slot of one stages ([`StagePlan`]).
 
 use super::payload::base::StageOperand;
-use crate::*;
+use crate::space::base::Space;
+use crate::space::partition::level::Level;
+use crate::stage::pipeline::slot::FIRST_SLOT;
+use crate::stage::rendezvous::base::Rendezvous;
+use crate::tile::kind::memory::stage::StageOwner;
 
 /// When a slot's buffer is brought to its region across the walk.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum Refill {
+pub enum Refill {
     /// Refilled every region.
     EveryRegion,
     /// Filled once, above the loop.
@@ -30,7 +34,7 @@ impl Refill {
 
 /// Comptime plan for every slot of one stages: rendezvous and per-operand refill.
 #[derive(Clone, PartialEq, Debug)]
-pub(crate) struct StagePlan {
+pub struct StagePlan {
     refills: Vec<Refill>,
     sync: Rendezvous,
     collective_full: bool,
@@ -45,7 +49,7 @@ impl StagePlan {
     /// that is `None` read where it lies. Where the walk
     /// sets planes aside to fill, they alone fill every operand, its cooperative share too
     /// ([`StageOwner::fill`]).
-    pub(crate) fn new(
+    pub fn new(
         operands: &[Option<StageOperand>],
         op_space: &Space,
         level: &Level,
@@ -58,7 +62,7 @@ impl StagePlan {
         let commits = Rendezvous::commits(&deliveries);
         let fences = Rendezvous::fences(&deliveries);
         // A barrier slot arrives `full` once per fill, so fixing one operand would break parity.
-        let can_fix_invariants = op_space.is_static() && sync != Rendezvous::Barrier;
+        let can_fix_invariants = op_space.shape().is_static() && sync != Rendezvous::Barrier;
         let refills = operands
             .iter()
             .map(|op| match op {
@@ -81,7 +85,7 @@ impl StagePlan {
     }
 
     /// When each of slot `slot`'s operands is filled, in payload order.
-    pub(crate) fn refills(&self, slot: usize) -> Vec<Refill> {
+    pub fn refills(&self, slot: usize) -> Vec<Refill> {
         match slot {
             FIRST_SLOT => self.refills.clone(),
             _ => self.refills.iter().map(|r| r.in_later_slot()).collect(),
@@ -89,32 +93,32 @@ impl StagePlan {
     }
 
     /// How this walk's slots rendezvous with their readers.
-    pub(crate) fn sync(&self) -> Rendezvous {
+    pub fn sync(&self) -> Rendezvous {
         self.sync
     }
 
     /// Whether every unit of the cube arrives at a slot's fill.
-    pub(crate) fn collective_full(&self) -> bool {
+    pub fn collective_full(&self) -> bool {
         self.collective_full
     }
 
     /// Whether a slot's units issue async copies its barrier must track.
-    pub(crate) fn commits(&self) -> bool {
+    pub fn commits(&self) -> bool {
         self.commits
     }
 
     /// Whether a slot's barriers are fenced into the async proxy for a bulk copy.
-    pub(crate) fn fences(&self) -> bool {
+    pub fn fences(&self) -> bool {
         self.fences
     }
 
     /// Planes that fill this walk's stages and take no tile.
-    pub(crate) fn fillers(&self) -> usize {
+    pub fn fillers(&self) -> usize {
         self.fillers
     }
 
     /// Who this walk's stages belong to: the cube, or each plane a copy of its own.
-    pub(crate) fn owner(&self) -> StageOwner {
+    pub fn owner(&self) -> StageOwner {
         self.owner
     }
 }
@@ -131,6 +135,9 @@ fn walk_invariant(level: &Level, space: &Space, operand: &StageOperand) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operand::copy_engine::CopyEngine;
+    use crate::space::dimension::Dimension;
+    use crate::space::partition::levels::Levels;
 
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
@@ -144,7 +151,7 @@ mod tests {
         (space, lhs, rhs)
     }
 
-    fn operand(delivery: Delivery, space: &Space) -> Option<StageOperand> {
+    fn operand(delivery: CopyEngine, space: &Space) -> Option<StageOperand> {
         Some(StageOperand {
             delivery,
             space: space.clone(),
@@ -159,9 +166,9 @@ mod tests {
         let (space, lhs, rhs) = spaces();
         let level = Level::every(&[(M, 4), (N, 8), (K, 8)]);
         let plan = |keys: Vec<Dimension>| {
-            let rhs = operand(Delivery::SyncPerUnit, &rhs).map(|rhs| StageOperand { keys, ..rhs });
+            let rhs = operand(CopyEngine::Units, &rhs).map(|rhs| StageOperand { keys, ..rhs });
             StagePlan::new(
-                &[operand(Delivery::SyncPerUnit, &lhs), rhs],
+                &[operand(CopyEngine::Units, &lhs), rhs],
                 &space,
                 &level,
                 StageOwner::CUBE,
@@ -177,8 +184,8 @@ mod tests {
         let level = Level::every(&[(M, 8), (N, 8), (K, 4)]);
         let plan = StagePlan::new(
             &[
-                operand(Delivery::SyncPerUnit, &lhs),
-                operand(Delivery::SyncPerUnit, &rhs),
+                operand(CopyEngine::Units, &lhs),
+                operand(CopyEngine::Units, &rhs),
             ],
             &space,
             &level,
@@ -195,8 +202,8 @@ mod tests {
         let level = Level::every(&[(M, 8), (N, 4), (K, 8)]);
         let plan = StagePlan::new(
             &[
-                operand(Delivery::SyncPerUnit, &lhs),
-                operand(Delivery::SyncPerUnit, &rhs),
+                operand(CopyEngine::Units, &lhs),
+                operand(CopyEngine::Units, &rhs),
             ],
             &space,
             &level,
@@ -212,7 +219,7 @@ mod tests {
         let (space, _, rhs) = spaces();
         let level = Level::every(&[(M, 8), (N, 8), (K, 4)]);
         StagePlan::new(
-            &[None, operand(Delivery::SyncPerUnit, &rhs)],
+            &[None, operand(CopyEngine::Units, &rhs)],
             &space,
             &level,
             StageOwner::CUBE,
@@ -243,7 +250,10 @@ mod tests {
             .filled_by(2)
             .level();
         let plan = StagePlan::new(
-            &[operand(Delivery::Tma, &lhs), operand(Delivery::Tma, &rhs)],
+            &[
+                operand(CopyEngine::Tma, &lhs),
+                operand(CopyEngine::Tma, &rhs),
+            ],
             &space,
             &level,
             StageOwner::CUBE,
@@ -263,8 +273,8 @@ mod tests {
             .level();
         let plan = StagePlan::new(
             &[
-                operand(Delivery::Tma, &lhs),
-                operand(Delivery::SyncPerUnit, &rhs),
+                operand(CopyEngine::Tma, &lhs),
+                operand(CopyEngine::Units, &rhs),
             ],
             &space,
             &level,
@@ -280,7 +290,10 @@ mod tests {
         let (space, lhs, rhs) = spaces();
         let level = Level::every(&[(M, 8), (N, 4), (K, 8)]);
         let plan = StagePlan::new(
-            &[operand(Delivery::Tma, &lhs), operand(Delivery::Tma, &rhs)],
+            &[
+                operand(CopyEngine::Tma, &lhs),
+                operand(CopyEngine::Tma, &rhs),
+            ],
             &space,
             &level,
             StageOwner::CUBE,

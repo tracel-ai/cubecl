@@ -7,16 +7,24 @@ use cubecl_core as cubecl;
 use cubecl_core::prelude::*;
 use cubecl_cpu::compute::cache::CpuCacheEntry;
 use cubecl_cpu::compute::server::CpuServer;
-use cubecl_environment::persistence::{Database, Store};
+use cubecl_environment::persistence::{CacheOption, Database, Namespace, Store, StoreOptions};
 use cubecl_environment::records::{self, RecordLevel, Records, RecordsConfig};
 use cubecl_llvm::PlironEngine;
 use cubecl_server::compiler::{
-    ArtifactRoot, CompilationOutcome, CompilationRecord, KernelCacheKey, compilation_store,
+    ArtifactRoot, CompilationOutcome, CompilationRecord, KernelCacheKey,
 };
 use cubecl_server::config::{CubeClRuntimeConfig, RuntimeConfig, compilation::CompilationConfig};
 use std::sync::Mutex;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn open_cpu_store(fingerprint: &str) -> Store<KernelCacheKey, CpuCacheEntry> {
+    Store::new(
+        StoreOptions::new()
+            .storage(Namespace::scoped(ArtifactRoot::Cpu.as_str(), fingerprint))
+            .cache(CacheOption::Lazy),
+    )
+}
 
 struct TempDir {
     path: std::path::PathBuf,
@@ -103,18 +111,20 @@ fn test_cold_vs_warm_launch() {
     assert_eq!(cold_records[0].record.outcome, CompilationOutcome::Compiled);
 
     // Verify stored object can be warm loaded and retains 0 object bytes
-    let mut store: Store<KernelCacheKey, CpuCacheEntry> =
-        compilation_store(ArtifactRoot::Cpu, &fingerprint).expect("store opens");
+    let mut store = open_cpu_store(&fingerprint);
     let mut entries = Vec::new();
     store.scan(|k, v| entries.push((k, v)));
     assert_eq!(entries.len(), 1);
     let (_, entry) = entries.pop().unwrap();
-    let warm_engine = PlironEngine::from_object(
-        &entry.object,
-        &entry.entrypoint_name,
-        cubecl_llvm::KernelRequirements::default(),
-        vec![],
-    )
+    // SAFETY: the entry holds the object the CPU runtime compiled for this kernel.
+    let warm_engine = unsafe {
+        PlironEngine::from_object(
+            &entry.object,
+            &entry.entrypoint_name,
+            cubecl_llvm::KernelRequirements::default(),
+            vec![],
+        )
+    }
     .expect("from_object loads valid engine");
     assert!(
         warm_engine.take_object_bytes().is_none(),
@@ -207,8 +217,7 @@ fn test_alignment_key_isolation() {
     drop(client);
 
     // Assert both variants generated separate store entries in the storage
-    let mut store: Store<KernelCacheKey, CpuCacheEntry> =
-        compilation_store(ArtifactRoot::Cpu, &fingerprint).expect("store opens");
+    let mut store = open_cpu_store(&fingerprint);
     let mut entries = Vec::new();
     store.scan(|k, v| entries.push((k, v)));
     assert_eq!(
@@ -257,8 +266,7 @@ fn test_corrupted_store_recovery() {
     drop(client1);
 
     // Open store and poison the entry with malformed bytes
-    let mut store: Store<KernelCacheKey, CpuCacheEntry> =
-        compilation_store(ArtifactRoot::Cpu, &fingerprint).expect("store opens");
+    let mut store = open_cpu_store(&fingerprint);
     let mut entries = Vec::new();
     store.scan(|k, v| entries.push((k, v)));
     assert_eq!(entries.len(), 1);
@@ -294,8 +302,7 @@ fn test_corrupted_store_recovery() {
     drop(client2);
 
     // Assert that the store entry was rewritten with valid object bytes
-    let mut store_after: Store<KernelCacheKey, CpuCacheEntry> =
-        compilation_store(ArtifactRoot::Cpu, &fingerprint).expect("store opens");
+    let mut store_after = open_cpu_store(&fingerprint);
     let mut entries_after = Vec::new();
     store_after.scan(|k, v| entries_after.push((k, v)));
     assert_eq!(entries_after.len(), 1);
@@ -342,8 +349,7 @@ fn test_object_bytes_not_retained() {
     drop(client);
 
     // Inspect the entry written by store()
-    let mut store: Store<KernelCacheKey, CpuCacheEntry> =
-        compilation_store(ArtifactRoot::Cpu, &fingerprint).expect("store opens");
+    let mut store = open_cpu_store(&fingerprint);
     let mut entries = Vec::new();
     store.scan(|k, v| entries.push((k, v)));
     assert_eq!(entries.len(), 1);
@@ -351,12 +357,15 @@ fn test_object_bytes_not_retained() {
 
     // 1. Simulating warm load (PlironEngine::from_object):
     // Warm-loaded engine must have 0 object bytes retained in memory.
-    let warm_engine = PlironEngine::from_object(
-        &entry.object,
-        &entry.entrypoint_name,
-        cubecl_llvm::KernelRequirements::default(),
-        vec![],
-    )
+    // SAFETY: the entry holds the object the CPU runtime compiled for this kernel.
+    let warm_engine = unsafe {
+        PlironEngine::from_object(
+            &entry.object,
+            &entry.entrypoint_name,
+            cubecl_llvm::KernelRequirements::default(),
+            vec![],
+        )
+    }
     .expect("from_object succeeds");
     assert!(
         warm_engine.take_object_bytes().is_none(),
@@ -377,11 +386,10 @@ fn test_object_bytes_not_retained() {
 /// race did.
 #[test]
 fn a_prune_keeps_only_the_kernel_the_work_launched() {
-    use cubecl_environment::environment::{EnvironmentId, PruneOptions};
-    use cubecl_server::compiler::WorkLaunchStore;
+    use cubecl_environment::environment::{BuildStamp, EnvironmentId, PruneOptions, UsedContent};
     use cubecl_server::prune::Prune;
     use cubecl_server::server::Handle;
-    use cubecl_server::tune::{Tunable, TunableSet, TuneCacheResult, Tuner};
+    use cubecl_server::tune::{LocalTuner, Tunable, TunableSet};
 
     let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp = TempDir::new("prune");
@@ -418,16 +426,10 @@ fn a_prune_keeps_only_the_kernel_the_work_launched() {
     let set = TunableSet::<String, Inputs, ()>::new_cloning_inputs(|_: &Inputs| "add".to_string())
         .with(Tunable::new("plus_one", adding(1)))
         .with(Tunable::new("plus_two", adding(2)));
-    let key = "add".to_string();
-    let tuner: Tuner<String> = Tuner::new("pruned", &client.hardware_identity());
+    let tuner = LocalTuner::<String, u8>::new("pruned");
 
-    let answer = tuner.check_tune(&key, &inputs, &set, &client, None);
-    let TuneCacheResult::Hit { fastest_index } = answer else {
-        panic!("the tune answers inline: {answer:?}");
-    };
-    set.fastest(fastest_index)
-        .execute(inputs.clone())
-        .expect("the pick runs");
+    // Tunes the key, then runs the pick as the work.
+    tuner.execute(&0, &client, std::sync::Arc::new(set), inputs.clone());
     // Read back, so the server has loaded the pick's kernel for the work.
     let _ = client.read_one_unchecked(inputs.2.clone());
     let pruned = EnvironmentId::active()
@@ -437,12 +439,13 @@ fn a_prune_keeps_only_the_kernel_the_work_launched() {
     assert_eq!(pruned.kernels.removed, 1, "{pruned:?}");
     assert_eq!(pruned.kernels.kept, 1, "{pruned:?}");
     let database = Database::open_active().unwrap();
+    let recorded = UsedContent::Kernels.namespace(BuildStamp::current());
     let mut work = Vec::new();
     let mut stored = Vec::new();
     let mut variants = Vec::new();
     for namespace in database.namespaces() {
         database.scan(&namespace, &mut |key, value| {
-            if namespace.starts_with(WorkLaunchStore::ROOT) {
+            if namespace == recorded.as_str() {
                 work.push(ciborium::from_reader::<u128, _>(key).unwrap());
             } else if namespace.starts_with("cpu")
                 && let Some(artifact) = KernelCacheKey::from_entry(key, value)

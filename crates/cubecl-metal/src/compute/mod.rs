@@ -3,13 +3,14 @@ pub(crate) mod capture;
 pub mod context;
 pub(crate) mod driver;
 pub(crate) mod pipelines;
+pub(crate) mod preparer;
 pub mod server;
-pub mod stream;
+pub(crate) mod stream;
 
 pub use context::MetalContext;
 pub use pipelines::MetalCompiledKernel;
 pub use server::MetalServer;
-pub use stream::{MetalEvent, MetalStream, MetalStreamBackend};
+pub use stream::{MetalEvent, MetalStream};
 
 /// One unit of work against the device — the shared
 /// [`Command`](cubecl_server::command::Command), driven by [`driver::Metal`].

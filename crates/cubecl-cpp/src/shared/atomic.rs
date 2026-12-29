@@ -267,12 +267,13 @@ shared_op_with_out!(AtomicXorOp, |op, ctx| {
     format!("{name}({ptr}, {value})")
 });
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "cuda", feature = "hip")))]
 mod tests {
-    use crate::{
-        shared::{CompilationOptions, CppCompiler},
-        target::{Cuda, Hip},
-    };
+    use crate::shared::{CompilationOptions, CppCompiler};
+    #[cfg(feature = "cuda")]
+    use crate::target::Cuda;
+    #[cfg(feature = "hip")]
+    use crate::target::Hip;
     use cubecl_core::{
         self as cubecl, Compiler,
         compute::KernelBuilder,
@@ -302,6 +303,7 @@ mod tests {
     }
 
     /// CUDA has no `atomicExch` for two bytes, so a 16-bit atomic store is a volatile store.
+    #[cfg(feature = "cuda")]
     #[test]
     fn a_16_bit_atomic_store_on_cuda_is_a_volatile_store() {
         let source = CppCompiler::<Cuda>::default()
@@ -316,6 +318,7 @@ mod tests {
     }
 
     /// HIP keeps the exchange, whose 16-bit overload it has.
+    #[cfg(feature = "hip")]
     #[test]
     fn a_16_bit_atomic_store_on_hip_is_an_exchange() {
         let source = CppCompiler::<Hip>::default()

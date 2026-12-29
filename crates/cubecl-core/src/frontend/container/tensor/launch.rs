@@ -20,7 +20,7 @@ pub struct TensorMeta {
 }
 
 /// Argument to be used for [tensors](Tensor) passed as arguments to kernels.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum TensorArg {
     /// The tensor is passed with a tensor handle.
     Handle {

@@ -93,6 +93,19 @@ fn calculate_padding(size: u64, memory_alignment: u64) -> u64 {
     (memory_alignment - size % memory_alignment) % memory_alignment
 }
 
+/// The page index a location carries for the page at `position` in its pool.
+///
+/// # Errors
+///
+/// [`IoError::PagesExhausted`] when `position` is past the last index a
+/// location can carry, for an allocation of `size` bytes.
+pub fn page_index(position: usize, size: u64) -> Result<u16, IoError> {
+    u16::try_from(position).map_err(|_| IoError::PagesExhausted {
+        size,
+        backtrace: BackTrace::capture(),
+    })
+}
+
 /// The error a lookup of a `kind` that a pool does not hold at `index` answers.
 pub fn missing(kind: &str, index: usize) -> IoError {
     IoError::NotFound {
@@ -183,5 +196,20 @@ mod tests {
             ),
             (1, 64, 128)
         );
+    }
+
+    /// The last position a location can number keeps its index.
+    #[test_log::test]
+    fn the_last_page_position_is_numbered() {
+        assert_eq!(page_index(usize::from(u16::MAX), 32).ok(), Some(u16::MAX));
+    }
+
+    /// A position past the last a location can number is refused.
+    #[test_log::test]
+    fn a_page_position_past_the_last_is_refused() {
+        assert!(matches!(
+            page_index(usize::from(u16::MAX) + 1, 32),
+            Err(IoError::PagesExhausted { .. })
+        ));
     }
 }

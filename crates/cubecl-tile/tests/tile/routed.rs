@@ -12,6 +12,7 @@
 use super::{Form, implied};
 use crate::support::{HostData, HostDataType, TestInput, skip_unless_plane_holds};
 use cubecl::{client::Client, prelude::*, std::tensor::TensorHandle, zspace::Shape};
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 /// Token.
@@ -35,7 +36,7 @@ const LINE: usize = 4;
 /// another cannot land on the right answer.
 const ROUTES: [u32; TOKENS] = [2, 0, 2, 1];
 
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `x[m, k]`.
 fn activations(depth: usize) -> Vec<f32> {
@@ -165,8 +166,14 @@ fn routed_staged_matmul_kernel(
         let e = routes[tok.coord(M)] as usize;
         let experts = tok.over(&expert).routed(EXPERT, e);
 
-        let mut stages = Stages::smem_single(&experts, &w, StageStorage::Strided, 1usize, None);
-        stages.pipelined(experts, |slot, slab| {
+        let mut stages = Stages::smem_single(
+            &experts,
+            &w,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(experts, |slot, slab| {
             let mut o = out
                 .at(slab)
                 .accumulating(SOFTWARE_MATMUL, Semiring::SumProd);
@@ -486,7 +493,7 @@ fn launch_routed_on(dimension: Dimension) -> f32 {
 
 /// A comptime decline inside a `#[cube]` verb does NOT reach the caller: expansion runs on a
 /// worker thread, so `Walk::routed`'s assert panics there and the launch returns as if nothing
-/// happened (see `CUBECL_DEBUG_LOG`; measured 2026-09-08). The routed decline must be host-side.
+/// happened (see `CUBECL_DEBUG_LOG`). The routed decline must be host-side.
 #[test]
 fn routing_a_dimension_of_the_space_is_the_only_case_checked_here() {
     assert_eq!(launch_routed_on(EXPERT), 1.0);

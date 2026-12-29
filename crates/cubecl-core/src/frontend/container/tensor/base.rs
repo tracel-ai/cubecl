@@ -199,7 +199,11 @@ impl<T: CubePrimitive> Iterator for &Tensor<T> {
     }
 }
 
-impl<T: CubePrimitive> List<T> for Tensor<T> {}
+impl<T: CubePrimitive> List<T> for Tensor<T> {
+    fn len(&self) -> usize {
+        unexpanded!()
+    }
+}
 
 impl<T: CubePrimitive> Deref for Tensor<T> {
     type Target = [T];

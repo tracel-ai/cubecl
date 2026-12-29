@@ -51,7 +51,16 @@ macro_rules! impl_iterable_indexed {
                 scope: &$crate::ir::Scope,
                 body: &mut dyn FnMut(&$crate::ir::Scope, Self::Item),
             ) {
-                $crate::frontend::iter::expand_indexed(self, scope, body);
+                $crate::frontend::iter::expand_indexed(self, scope, false, body);
+            }
+
+            fn expand_with_likely_uniform(
+                self,
+                scope: &$crate::ir::Scope,
+                likely_uniform: bool,
+                body: &mut dyn FnMut(&$crate::ir::Scope, Self::Item),
+            ) {
+                $crate::frontend::iter::expand_indexed(self, scope, likely_uniform, body);
             }
 
             fn expand_unroll(

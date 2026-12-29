@@ -3,7 +3,7 @@
 use cubecl_environment::bytes::Bytes;
 use cubecl_environment::environment::{
     self, BuildStamp, EnvironmentBundle, EnvironmentError, EnvironmentId, EnvironmentOrigin,
-    EnvironmentSummary, SaveOptions,
+    EnvironmentSummary, SaveOptions, SavedContent, UsedContent, WorkUses,
 };
 use cubecl_environment::persistence::{CacheOption, Namespace, Store, StoreOptions};
 
@@ -81,6 +81,19 @@ fn a_fork_copies_what_its_source_holds_now() {
     assert_eq!(read(&fork, "after"), None);
 }
 
+/// The active environment forks before anything wrote to it, its file not created yet: the
+/// fork is empty, not an error.
+#[test]
+#[serial_test::serial]
+fn a_fork_of_the_untouched_active_environment_is_empty() {
+    let _root = rooted();
+
+    let fork =
+        EnvironmentId::create("fork", EnvironmentOrigin::Fork(EnvironmentId::active())).unwrap();
+
+    assert_eq!(read(&fork, "kernel"), None);
+}
+
 /// A merge brings in the keys the environment lacks and leaves the ones it
 /// holds as they were: it adds what another environment computed, and never
 /// changes a value something may already have read.
@@ -103,6 +116,29 @@ fn a_merge_keeps_what_the_environment_held_beside_what_it_brings() {
     assert_eq!(read(&application, "kernel"), Some(1));
     assert_eq!(read(&application, "other"), Some(2));
     assert_eq!(read(&application, "shared"), Some(20));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_merge_brings_every_namespace() {
+    let _root = rooted();
+    let namespaces = ["first", "second", "third"].map(|name| Namespace::scoped(name, "entries"));
+    let open = |namespace: &Namespace| -> Store<String, u32> {
+        Store::new(StoreOptions::new().storage(namespace.clone()))
+    };
+    let built = EnvironmentId::create("built", EnvironmentOrigin::Empty).unwrap();
+    built.activate().unwrap();
+    for (value, namespace) in (0..).zip(&namespaces) {
+        open(namespace).insert("key".to_string(), value).unwrap();
+    }
+    environment::activate(environment::DEFAULT);
+    let application = EnvironmentId::create("application", EnvironmentOrigin::Empty).unwrap();
+
+    application.merge(EnvironmentOrigin::Fork(built)).unwrap();
+
+    application.activate().unwrap();
+    let merged = namespaces.map(|namespace| open(&namespace).get(&"key".to_string()).copied());
+    assert_eq!(merged, [Some(0), Some(1), Some(2)]);
 }
 
 /// A merge into the active environment does not switch it, and a store
@@ -148,6 +184,22 @@ fn a_merge_that_brings_nothing_changes_nothing() {
 
     assert_eq!(environment::generation(), generation);
     assert_eq!(store().get(&"kernel".to_string()).copied(), Some(1));
+}
+
+/// Merging a source that holds nothing opens no target: one whose file is gone
+/// is not created again.
+#[test]
+#[serial_test::serial]
+fn a_merge_of_an_empty_source_leaves_the_target_unopened() {
+    let root = rooted();
+    let empty = EnvironmentId::create("empty", EnvironmentOrigin::Empty).unwrap();
+    let target = EnvironmentId::create("target", EnvironmentOrigin::Empty).unwrap();
+    let file = root.path().join("target.db");
+    std::fs::remove_file(&file).unwrap();
+
+    target.merge(EnvironmentOrigin::Fork(empty)).unwrap();
+
+    assert!(!file.exists());
 }
 
 /// A merged entry is imported: a value computed here replaces it, so a stale
@@ -406,16 +458,61 @@ fn bytes_that_are_no_bundle_do_not_read() {
     ));
 }
 
+/// A save of the used tunes holds the tunes this build's work used,
+/// and nothing else of the environment: no other tune, no kernel, no
+/// record of the work. Merged elsewhere, they read as they were stored.
+#[test]
+#[serial_test::serial]
+fn a_save_of_the_used_tunes_holds_only_them() {
+    let _root = rooted();
+    let tuned = EnvironmentId::create("tuned", EnvironmentOrigin::Empty).unwrap();
+    plant(&tuned);
+    let table = Namespace::scoped("autotune", "hardware/tuner");
+    let mut tunes: Store<String, u32> = Store::new(StoreOptions::new().storage(table.clone()));
+    tunes.insert("used".to_string(), 1).unwrap();
+    tunes.insert("idle".to_string(), 2).unwrap();
+    let uses = UsedContent::Entries {
+        namespace: table.as_str().into(),
+    };
+    let mut record = WorkUses::from_store(Store::<String, ()>::new(
+        StoreOptions::new().storage(uses.namespace(BuildStamp::current())),
+    ));
+    record.record(&"used".to_string());
+    environment::activate(environment::DEFAULT);
+
+    let saved = tuned
+        .save(SaveOptions::new().content(SavedContent::UsedTunes))
+        .unwrap();
+    let carried = EnvironmentId::create("carried", EnvironmentOrigin::Bundle(saved)).unwrap();
+
+    carried.activate().unwrap();
+    let mut carried_tunes: Store<String, u32> =
+        Store::new(StoreOptions::new().storage(table).cache(CacheOption::Lazy));
+    let held = (
+        carried.summary().unwrap(),
+        carried_tunes.get_mut(&"used".to_string()).copied(),
+        carried_tunes.get_mut(&"idle".to_string()).copied(),
+    );
+    environment::activate(environment::DEFAULT);
+    let only_the_used_tune = EnvironmentSummary {
+        kernels: 0,
+        tunes: 1,
+        records: 0,
+    };
+    assert_eq!(held, (only_the_used_tune, Some(1), None));
+}
+
 /// What [`plant`] writes, counted.
 const PLANTED: EnvironmentSummary = EnvironmentSummary {
     kernels: 3,
-    autotune_answers: 2,
+    tunes: 2,
     records: 1,
 };
 
 /// Activates `id` and writes an entry or more under every root a summary
 /// tells apart: compiled kernels, a compiler's source map, autotune answers,
-/// records, the work's launches, and an application's own namespace.
+/// records, a record of what the work used, and an application's own
+/// namespace.
 fn plant(id: &EnvironmentId) {
     id.activate().unwrap();
     for (root, entries) in [
@@ -424,7 +521,7 @@ fn plant(id: &EnvironmentId) {
         ("cuda-second-line", 2),
         ("autotune", 2),
         ("records", 1),
-        ("launched", 4),
+        ("used", 4),
         ("my-application", 5),
     ] {
         let mut store: Store<String, u32> =

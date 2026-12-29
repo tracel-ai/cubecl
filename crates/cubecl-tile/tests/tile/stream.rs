@@ -29,6 +29,7 @@ use cubecl_tile::kind::Boundary;
 use cubecl_tile::launch::AccumulateArg;
 use cubecl_tile::launch::AccumulateArgLaunch;
 use cubecl_tile::launch::BoundaryPolicy;
+use cubecl_tile::stage::Pipelining;
 use cubecl_tile::*;
 
 const ROW: Dimension = Dimension(0);
@@ -253,7 +254,7 @@ const KK: Dimension = Dimension(4);
 const BB: Dimension = Dimension(5);
 
 /// The leaf's register block, held fixed across every kernel here.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// One step of the contraction into `acc`'s cell at `region`.
 #[cube]
@@ -285,7 +286,7 @@ fn stream_matmul<E: Numeric>(
     let portion = space.over(&outer).portion(inner.clone());
     for i in 0..portion.touched() {
         let region = portion.region(i);
-        let (from, steps) = portion.steps(i);
+        let (from, steps) = portion.nth_steps(i);
         let c_region = c.at(&region);
         let a_region = a.at(&region);
         let b_region = b.at(&region);
@@ -328,7 +329,7 @@ fn stream_matmul_staged_rhs<E: Numeric>(
     let portion = space.over(&outer).portion(inner.clone());
     for i in 0..portion.touched() {
         let region = portion.region(i);
-        let (from, steps) = portion.steps(i);
+        let (from, steps) = portion.nth_steps(i);
         let c_region = c.at(&region);
         let a_region = a.at(&region);
         let b_region = b.at(&region);
@@ -339,9 +340,14 @@ fn stream_matmul_staged_rhs<E: Numeric>(
             Semiring::SumProd,
         );
         let cells = region.over(&inner).range(from, steps);
-        let mut stages =
-            Stages::smem_single(&cells, &b_region, StageStorage::Strided, 1usize, None);
-        stages.pipelined(cells, |slot, cell| {
+        let mut stages = Stages::smem_single(
+            &cells,
+            &b_region,
+            StageStorage::STRIDED,
+            Pipelining::SINGLE,
+            None,
+        );
+        stages.walk(cells, |slot, cell| {
             let mut acc_cell = acc.at(cell);
             let a_cell = a_region.at(cell);
             slot.consume(|b_s| {
@@ -371,7 +377,7 @@ fn stream_matmul_prefix<E: Numeric>(
     let portion = space.over(&outer).portion_of(prefix);
     for i in 0..portion.touched() {
         let region = portion.region(i);
-        let (from, steps) = portion.steps(i);
+        let (from, steps) = portion.nth_steps(i);
         let c_region = c.at(&region);
         let a_region = a.at(&region);
         let b_region = b.at(&region);
@@ -820,7 +826,7 @@ fn merged_stream_matmul(
     let portion = space.walk().portion(steps.clone());
     for i in 0..portion.touched() {
         let region = portion.region(i);
-        let (from, count) = portion.steps(i);
+        let (from, count) = portion.nth_steps(i);
         let merge = slots.last_arrival::<Const<1>>(&space, &portion, i, arrivals);
         let (a_region, b_region) = (a.at(&region), b.at(&region));
         let acc = merge.tile().register_accumulator::<f32>(

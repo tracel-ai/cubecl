@@ -1,18 +1,18 @@
 use crate::throughput::KernelSampler;
 use cubecl::prelude::*;
 use cubecl_core as cubecl;
-use cubecl_runtime::throughput::{CmmaDims, ComputeCmmaConfig, ThroughputError, ThroughputKey};
+use cubecl_core::ir::ElemType;
+use cubecl_runtime::throughput::{CmmaDims, ComputeCmmaConfig, ThroughputError};
 
 use crate::throughput::{LaunchConfig, verify::verify};
 
 pub fn build_kernel(
     client: &Client,
-    key: ThroughputKey,
+    dtype: ElemType,
     cmma_config: ComputeCmmaConfig,
     config: LaunchConfig,
 ) -> Result<KernelSampler, ThroughputError> {
     let client = client.clone();
-    let dtype = key.dtype();
 
     let ops_per_cmma = 2 * cmma_config.cmma_dims.num_elems();
     let out_bytes =

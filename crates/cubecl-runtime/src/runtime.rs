@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 use cubecl_common::device::{Device, DeviceId};
+use cubecl_common::device_handle::{DeviceHandle, ServiceCloseError};
 use cubecl_ir::TargetProperties;
 use cubecl_zspace::{Shape, Strides};
 
@@ -21,6 +22,26 @@ pub trait Runtime: Sized + Send + Sync + 'static + core::fmt::Debug + Clone {
     /// server on first use.
     fn client(device: &Self::Device) -> Client {
         Client::load::<Self::Server>(device.to_id())
+    }
+
+    /// Release what the process holds on `device`: its server is dropped, with everything it
+    /// allocated. Other runtimes' services on a colliding id keep serving. Does nothing on a
+    /// transport whose calls run on the caller's thread, which has no runner to drop it on.
+    ///
+    /// # Assumptions
+    ///
+    /// Nothing holds a client of the device, a tensor's included.
+    ///
+    /// # Guarantees
+    ///
+    /// On success, the server has dropped. The next client starts the device anew.
+    ///
+    /// # Errors
+    ///
+    /// When the device's runner does not reach the release in time. The server may still be
+    /// serving.
+    fn release(device: &Self::Device) -> Result<(), ServiceCloseError> {
+        DeviceHandle::<Self::Server>::release(device.to_id())
     }
 
     /// Whether a tensor with `shape` and `strides` can be read as is. If the result is false, the

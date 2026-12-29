@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 use bumpalo::Bump;
 use cubecl_macros_internal::TypeHash;
 
-/// Bump allocator that runs drop on non-trivially droppable values on reset.
+/// Bump allocator that runs drop on non-trivially droppable values on reset, and when it drops.
 /// This is useful to prevent memory leaks without drastically affecting performance for the vast
 /// majority of values that do not need custom drops.
 ///
@@ -73,6 +73,31 @@ impl DropBump {
     }
 }
 
+impl Drop for DropBump {
+    fn drop(&mut self) {
+        // The bump frees its chunks on its own, but not what the values in them own.
+        self.reset();
+    }
+}
+
 fn drop_glue<T>(ptr: *mut ()) {
     unsafe { core::ptr::drop_in_place::<T>(ptr as *mut T) };
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::rc::Rc;
+
+    use super::*;
+
+    #[test]
+    fn dropping_the_arena_drops_its_values() {
+        let value = Rc::new(());
+        let mut arena = DropBump::new();
+        arena.alloc(value.clone());
+
+        drop(arena);
+
+        assert_eq!(Rc::strong_count(&value), 1);
+    }
 }

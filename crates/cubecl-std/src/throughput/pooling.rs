@@ -1,5 +1,5 @@
 use cubecl_common::device::ServiceId;
-use cubecl_environment::{collections::HashMap, sync::Mutex};
+use cubecl_common::{collections::HashMap, sync::Mutex};
 use cubecl_runtime::client::Client;
 
 /// How many sweeps are holding each device's pools open.

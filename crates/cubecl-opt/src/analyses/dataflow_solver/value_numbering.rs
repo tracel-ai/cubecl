@@ -123,7 +123,9 @@ pub struct ValueClasses;
 impl ValueClasses {
     fn get_value_number(&self, solver: &DataflowSolver, value: Value) -> Option<u64> {
         let number = solver.get_or_create::<ValueNumberLattice>(value);
-        number.deref().use_def_subscribe::<SparseForward<Self>>();
+        number
+            .deref()
+            .use_def_subscribe(solver.analysis_id::<SparseForward<Self>>());
         number.deref().value().value()
     }
 }

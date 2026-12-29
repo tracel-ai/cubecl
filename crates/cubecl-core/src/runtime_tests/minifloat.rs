@@ -736,6 +736,30 @@ pub mod fp4_e2m1x2 {
             assert_same_float(pair[1], high, "e2m1x2 high", byte as u32);
         }
     }
+
+    /// Every code in every position of a word placed consecutively by byte permutes is the
+    /// value the codes are placed as in pairs four apart: the code's value
+    /// [`E2M1_F16_LIFT`](crate::post_processing::fp4::E2M1_F16_LIFT) short, in the code's own lane.
+    pub fn consecutive_placement_matches_paired<R: Runtime>(client: Client) {
+        use crate::post_processing::fp4::{E2M1_F16_LIFT, e2m1_words_to_f16_consecutive};
+        let uses = client.features().type_usage(half::f16::elem_type_native());
+        if !uses.contains(TypeUsage::Conversion) || !uses.contains(TypeUsage::Buffer) {
+            println!("Unsupported, skipping");
+            return;
+        }
+        // Each code in every position, then every code in a position of its own.
+        let words = (0..16u32)
+            .map(|code| code * 0x1111_1111)
+            .chain([0x7654_3210, 0xFEDC_BA98]);
+        for word in words {
+            let placed = e2m1_words_to_f16_consecutive::harness::<R, Const<1>, Const<8>>(&[word]);
+            for (lane, value) in placed.iter().enumerate() {
+                let code = ((word >> (4 * lane)) & 0xF) as u8;
+                let expected = e2m1::from_bits(code).to_f32() / E2M1_F16_LIFT as f32;
+                assert_same_float(value.to_f32(), expected, "e2m1 placed", word);
+            }
+        }
+    }
 }
 
 pub mod fp8_ue8m0 {
@@ -1026,6 +1050,14 @@ macro_rules! testgen_minifloat {
                     bytes_per_vector,
                 );
             }
+        }
+
+        #[$crate::runtime_tests::test_log::test]
+        fn consecutive_placement_matches_paired() {
+            let client = TestRuntime::client(&Default::default());
+            cubecl_core::runtime_tests::minifloat::fp4_e2m1x2::consecutive_placement_matches_paired::<
+                TestRuntime,
+            >(client);
         }
 
         #[$crate::runtime_tests::test_log::test]

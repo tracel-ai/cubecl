@@ -108,21 +108,25 @@ pub enum Expression {
         var_ty: Option<syn::Type>,
         block: Block,
         scope: Scope,
+        likely_uniform: bool,
     },
     WhileLoop {
         cond: Box<Expression>,
         cond_scope: Scope,
         body: Block,
         scope: Scope,
+        likely_uniform: bool,
     },
     Loop {
         block: Block,
         scope: Scope,
+        likely_uniform: bool,
     },
     If {
         condition: Box<Expression>,
         then_block: Block,
         else_branch: Option<Box<Expression>>,
+        likely_uniform: bool,
     },
     Switch {
         value: Box<Expression>,

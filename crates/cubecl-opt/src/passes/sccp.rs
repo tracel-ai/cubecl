@@ -4,7 +4,7 @@ use pliron::{
     builtin::attr_interfaces::MaterializableAttr,
     irbuild::match_rewrite::{RewriterOrder, apply_match_rewrite},
     linked_list::ContainsLinkedList,
-    opts::constants::ConstFoldInterface,
+    opts::{constants::ConstFoldInterface, dce::dce},
     region::Region,
 };
 use smallvec::SmallVec;
@@ -136,6 +136,7 @@ impl Pass for SCCPPass {
             RewriterOrder::default(),
             op,
         )?;
+        res.ir_changed |= dce(op, ctx)?;
         Ok(res)
     }
 }

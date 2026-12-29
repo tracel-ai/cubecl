@@ -4,10 +4,10 @@ use crate::device::{
         CallError, DeviceHandleSpec, ServerUtilitiesHandle, ServiceCreationError, SpawnedCall,
     },
 };
+use crate::stream::StreamId;
+use crate::sync::{Arc, Mutex, RwLock};
 use alloc::boxed::Box;
 use core::any::{Any, TypeId};
-use cubecl_environment::stream::StreamId;
-use cubecl_environment::sync::{Arc, Mutex, RwLock};
 use hashbrown::HashMap;
 
 /// A handle to a specific device context (no-std version).
@@ -60,6 +60,16 @@ impl DeviceHandleSpec for MutexDeviceHandle {
             .clone();
 
         Self { state, device_id }
+    }
+
+    fn try_get<S: DeviceService>(device_id: DeviceId) -> Option<Self> {
+        let guard = DEVICE_REGISTRY.lock();
+        guard
+            .as_ref()
+            .and_then(|registry| registry.get(&device_id))
+            .and_then(|device_map| device_map.get(&TypeId::of::<S>()))
+            .cloned()
+            .map(|state| Self { state, device_id })
     }
 
     fn device_id(&self) -> DeviceId {

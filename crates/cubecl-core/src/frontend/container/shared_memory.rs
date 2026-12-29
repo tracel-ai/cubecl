@@ -176,7 +176,11 @@ fn len_static<T: CubePrimitive>(
     array_ty.deref(scope.ctx()).length.into()
 }
 
-impl<T: CubePrimitive> List<T> for Shared<[T]> {}
+impl<T: CubePrimitive> List<T> for Shared<[T]> {
+    fn len(&self) -> usize {
+        unexpanded!()
+    }
+}
 impl<T: CubePrimitive> ListExpand<T> for NativeExpand<Shared<[T]>> {
     fn __expand_len_method(&self, scope: &Scope) -> NativeExpand<usize> {
         Self::__expand_len_method(self, scope)

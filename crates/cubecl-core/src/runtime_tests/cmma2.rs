@@ -34,6 +34,11 @@ pub fn kernel_simple_f16_workgroup_gmem(
 }
 
 pub fn test_elemwise_cube<R: Runtime>(client: Client, cube_dimensions: u32) {
+    // Metal's cube MMA, the one that reads its operands in place, has no elementwise op.
+    if client.features().matmul.cube_mma_in_place {
+        println!("Unsupported, skipping");
+        return;
+    }
     let cd_ty = ElemType::Float(FloatKind::F32);
     let config = client.features().matmul.cube_mma.iter().find(|cfg| {
         cfg.cd_type == cd_ty

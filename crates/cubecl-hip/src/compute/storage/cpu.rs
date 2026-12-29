@@ -9,11 +9,11 @@ use std::{collections::HashMap, ffi::c_void};
 ///
 /// This storage handles allocation and deallocation of pinned (page-locked) host memory,
 /// which is optimized for fast data transfers between host and GPU in HIP applications.
+#[derive(Default)]
 pub struct PinnedMemoryStorage {
     memory: HashMap<StorageId, PinnedMemory>,
     /// The bytes `memory` holds.
     allocated: u64,
-    stream: cubecl_hip_sys::hipStream_t,
 }
 
 /// Internal representation of pinned memory with associated pointers.
@@ -29,22 +29,15 @@ struct PinnedMemory {
 }
 
 impl PinnedMemoryStorage {
-    /// Creates a new [`PinnedMemoryStorage`] instance.
-    ///
-    /// Initializes the storage with the default pinned memory alignment
-    /// defined by [`PINNED_MEMORY_ALIGNMENT`].
-    pub fn new(stream: cubecl_hip_sys::hipStream_t) -> Self {
-        Self {
-            memory: HashMap::new(),
-            allocated: 0,
-            stream,
-        }
+    /// Creates an empty [`PinnedMemoryStorage`].
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
 // SAFETY: `PinnedMemoryStorage` is only accessed from one thread at a time via the
-// `DeviceHandle`, which serializes all server access. The HIP stream and pinned memory
-// it manages are never shared across threads without synchronization.
+// `DeviceHandle`, which serializes all server access. The pinned memory it manages is
+// never shared across threads without synchronization.
 unsafe impl Send for PinnedMemoryStorage {}
 
 impl StorageAllocator for PinnedMemoryStorage {
@@ -78,7 +71,6 @@ impl StorageAllocator for PinnedMemoryStorage {
     fn allocate_bytes(&mut self, size: u64) -> Result<StorageHandle, IoError> {
         // SAFETY: Calling HIP FFI to allocate page-locked (pinned) host memory. The
         // `hipHostMallocMapped` flag makes the memory accessible from both host and device.
-        // We synchronize the stream afterward to ensure the allocation is visible.
         // The returned pointer is stored and freed via `hipFreeHost` on deallocation.
         let resource = unsafe {
             let mut ptr: *mut c_void = std::ptr::null_mut();
@@ -91,9 +83,6 @@ impl StorageAllocator for PinnedMemoryStorage {
             );
 
             checked("hipHostMalloc", result)?;
-
-            // For safety, reducing the odds of missing mapped memory page.
-            cubecl_hip_sys::hipStreamSynchronize(self.stream);
 
             PinnedMemory { ptr, size, dev_ptr }
         };

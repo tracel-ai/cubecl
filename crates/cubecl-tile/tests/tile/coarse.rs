@@ -29,7 +29,7 @@ const DEPTH: usize = 32;
 const BLOCK: usize = 8;
 const BLOCKS: usize = DEPTH / BLOCK;
 /// The software matmul the leaf runs.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// `c = a · b` with `a` coarse along the contracted dimension: one value per block of `K`, read by
 /// every `k` the block covers.

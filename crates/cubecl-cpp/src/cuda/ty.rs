@@ -1,9 +1,7 @@
 use cubecl_core::{
     cmma::MatrixType,
     ir::{
-        aligned,
         pliron::context::Context,
-        scalar, sized,
         types::{
             PointerType,
             barrier::{BarrierLevel, BarrierTokenType, BarrierType},
@@ -12,8 +10,12 @@ use cubecl_core::{
         },
     },
 };
-use pliron::derive::{format, pliron_type, type_interface_impl};
+use pliron::derive::type_interface_impl;
 
+use crate::shared::ty::{
+    BFloat16x2Type, Float6E2M3x2Type, Float6E3M2x2Type, Float8E4M3x2Type, Float8E5M2x2Type,
+    Float8E8M0x2Type, Float16x2Type,
+};
 use crate::{
     shared::{
         signature::{RequiresIncludesType, ty_includes},
@@ -63,90 +65,6 @@ cuda_ty!(UniformPointerType, |ty, ctx| format!(
     "{} const*",
     ty.inner.to_cpp(ctx)
 ));
-
-#[pliron_type(
-    name = "cpp.f16x2",
-    format = "",
-    generate_get = true,
-    verifier = "succ"
-)]
-#[derive(new, Hash, PartialEq, Eq, Debug, Clone, Copy)]
-pub struct Float16x2Type;
-sized!(Float16x2Type, size_of::<u32>());
-aligned!(Float16x2Type, align_of::<u32>());
-scalar!(Float16x2Type);
-
-#[pliron_type(
-    name = "cpp.bf16x2",
-    format = "",
-    generate_get = true,
-    verifier = "succ"
-)]
-#[derive(new, Hash, PartialEq, Eq, Debug, Clone, Copy)]
-pub struct BFloat16x2Type;
-sized!(BFloat16x2Type, size_of::<u32>());
-aligned!(BFloat16x2Type, align_of::<u32>());
-scalar!(BFloat16x2Type);
-
-#[pliron_type(
-    name = "cuda.ue8m0x2",
-    format = "",
-    generate_get = true,
-    verifier = "succ"
-)]
-#[derive(Debug, Hash, PartialEq, Eq)]
-pub struct Float8E8M0x2Type;
-sized!(Float8E8M0x2Type, size_of::<u16>());
-aligned!(Float8E8M0x2Type, align_of::<u16>());
-scalar!(Float8E8M0x2Type);
-
-#[pliron_type(
-    name = "cuda.e4m3x2",
-    format = "",
-    generate_get = true,
-    verifier = "succ"
-)]
-#[derive(Debug, Hash, PartialEq, Eq)]
-pub struct Float8E4M3x2Type;
-sized!(Float8E4M3x2Type, size_of::<u16>());
-aligned!(Float8E4M3x2Type, align_of::<u16>());
-scalar!(Float8E4M3x2Type);
-
-#[pliron_type(
-    name = "cuda.e5m2x2",
-    format = "",
-    generate_get = true,
-    verifier = "succ"
-)]
-#[derive(Debug, Hash, PartialEq, Eq)]
-pub struct Float8E5M2x2Type;
-sized!(Float8E5M2x2Type, size_of::<u16>());
-aligned!(Float8E5M2x2Type, align_of::<u16>());
-scalar!(Float8E5M2x2Type);
-
-#[pliron_type(
-    name = "cuda.e3m2x2",
-    format = "",
-    generate_get = true,
-    verifier = "succ"
-)]
-#[derive(Debug, Hash, PartialEq, Eq)]
-pub struct Float6E3M2x2Type;
-sized!(Float6E3M2x2Type, size_of::<u16>());
-aligned!(Float6E3M2x2Type, align_of::<u16>());
-scalar!(Float6E3M2x2Type);
-
-#[pliron_type(
-    name = "cuda.e2m3x2",
-    format = "",
-    generate_get = true,
-    verifier = "succ"
-)]
-#[derive(Debug, Hash, PartialEq, Eq)]
-pub struct Float6E2M3x2Type;
-sized!(Float6E2M3x2Type, size_of::<u16>());
-aligned!(Float6E2M3x2Type, align_of::<u16>());
-scalar!(Float6E2M3x2Type);
 
 ty_includes!(Cuda, [Complex32Type, Complex64Type] => "cuComplex.h");
 ty_includes!(Cuda, [MatrixType, TFloat32Type] => "mma.h");

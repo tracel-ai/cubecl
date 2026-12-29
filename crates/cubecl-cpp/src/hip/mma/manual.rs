@@ -1,20 +1,17 @@
 use cubecl_core::{
     cmma::MatrixIdent,
-    ir::{
-        ElemType, FloatKind, dialect::matrix::MmaManualOp, features::MmaConfig,
-        interfaces::TypedExt, prelude::*,
-    },
+    ir::{dialect::matrix::MmaManualOp, interfaces::TypedExt, prelude::*},
 };
 use itertools::Itertools;
 use pliron::{context::Context, value::Value};
 
 use crate::{
     hip::{
-        arch::{AMDArchitecture, AmdWmma},
+        arch::AmdWmma,
         hip_op,
         mma::{WmmaExecute, amd_wmma, compile_fragment_intrinsic},
     },
-    shared::{CppValue, SupportedMmaCombinations, SupportedScaledMmaCombinations, ty::TypeExtCPP},
+    shared::{CppValue, ty::TypeExtCPP},
 };
 
 hip_op!(MmaManualOp, compile_manual_mma);
@@ -34,7 +31,7 @@ pub(super) fn compile_manual_mma(op: &MmaManualOp, ctx: &Context) -> String {
     let extension = WmmaExecute::from_manual(shape, elem_a, elem_c);
 
     let cd_elems = shape.num_elems(MatrixIdent::Accumulator) / 32;
-    let ab_elems = amd_wmma(ctx).frag_ab_elems(shape.k);
+    let ab_elems = amd_wmma(ctx).frag_ab_elems_at_depth(shape.k);
 
     // RDNA3 spreads a 16 bit accumulator over 32 bit lanes, using only the low half of each, so
     // its elements sit at every other index. RDNA4 packs them densely.
@@ -51,14 +48,11 @@ pub(super) fn compile_manual_mma(op: &MmaManualOp, ctx: &Context) -> String {
         (0..len).map(|i| format!("{ptr}[{i}]")).join(", ")
     };
 
-    // On RDNA4, A and B lay out their registers alike, each lane holding one row of A or one
-    // column of B. Handing the instruction B as its A and A as its B computes the transposed
-    // product, which leaves each lane one row of the accumulator: the same layout as A, so a
-    // product can feed the next one as its A without leaving registers.
-    let (frag_a, frag_b) = match amd_wmma(ctx) {
-        AmdWmma::Rdna3 => (frag_a, frag_b),
-        AmdWmma::Rdna4 => (frag_b, frag_a),
-    };
+    // A and B lay out their registers alike, each lane holding one row of A or one column of B.
+    // Handing the instruction B as its A and A as its B computes the transposed product, which
+    // leaves each lane cells of one row of the accumulator, as A holds them, so a product can feed
+    // the next one as its A without leaving registers.
+    let (frag_a, frag_b) = (frag_b, frag_a);
     let frag_a = frag(frag_a, ab_elems);
     let frag_b = frag(frag_b, ab_elems);
     // C matrix needs to be padded for f16, because it only uses the low bytes. The simplest way is
@@ -102,46 +96,4 @@ pub(super) fn compile_manual_mma(op: &MmaManualOp, ctx: &Context) -> String {
     out.push_str("}}");
 
     out
-}
-
-pub fn supported_mma_combinations(arch: &AMDArchitecture) -> SupportedMmaCombinations {
-    // Correctness is wrong.
-    const ENABLED: bool = true;
-
-    if !ENABLED {
-        return Vec::new();
-    }
-
-    // Reference: https://gpuopen.com/learn/wmma_on_rdna3/
-    // Feel free to add more if additional intrinsics are supported for execute
-    let mut result: SupportedMmaCombinations = vec![];
-    if arch.wmma_generation().is_some() {
-        // Types fully supported.
-        let types = vec![
-            (
-                ElemType::Float(FloatKind::F16),
-                ElemType::Float(FloatKind::F32),
-            ),
-            (
-                ElemType::Float(FloatKind::BF16),
-                ElemType::Float(FloatKind::F32),
-            ),
-        ];
-        let combinations = types.into_iter().map(|(ab_elem, cd_elem)| MmaConfig {
-            a_type: ab_elem,
-            b_type: ab_elem,
-            cd_type: cd_elem,
-            m: 16,
-            n: 16,
-            k: 16,
-        });
-        result.extend(combinations);
-    }
-    result
-}
-
-pub fn supported_scaled_mma_combinations(
-    _arch: &AMDArchitecture,
-) -> SupportedScaledMmaCombinations {
-    vec![]
 }

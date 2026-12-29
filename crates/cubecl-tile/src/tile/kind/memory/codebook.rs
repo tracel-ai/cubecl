@@ -1,16 +1,17 @@
 //! A table the stored values index ([`Tile::lookup`](crate::Tile::lookup)), read back as
 //! `table[index]` widened to `f32`.
 
+use crate::tile::kind::memory::base::Guard;
 use std::sync::Arc;
 
-use cubecl::{ir::Scope, prelude::*, unexpanded};
+use cubecl::{ir::Scope, prelude::*};
 
 use cubecl_std::tensor::layout::CoordsDyn;
 
-use crate::*;
+use crate::tile::base::{Tile, TileExpand};
 
 /// A table as the values read it.
-pub(crate) trait CodebookRead {
+trait CodebookRead {
     /// The table's entry at `index`, widened to `f32`.
     fn entry(&self, scope: &Scope, index: NativeExpand<u32>) -> NativeExpand<f32>;
 }
@@ -49,36 +50,41 @@ fn look_up<T: Numeric, V: Size>(codebook: &Codebook, indices: Vector<T, V>) -> V
 
 /// The table these values index, if any. Empty is values that are numbers.
 #[derive(Clone)]
-pub(crate) struct Codebook;
+pub struct Codebook;
 
 #[derive(Clone, Default)]
-pub(crate) struct CodebookExpand {
+pub struct CodebookExpand {
     table: Option<Arc<dyn CodebookRead>>,
 }
 
+#[cube]
 impl Codebook {
     /// No table: what every operand carries until [`Tile::lookup`](crate::Tile::lookup).
-    pub(crate) fn none() -> Codebook {
-        unexpanded!()
+    pub fn none() -> Codebook {
+        intrinsic!(|_| CodebookExpand::default())
     }
 
     /// The entry the stored `index` names.
-    pub(crate) fn entry(&self, _index: u32) -> f32 {
-        unexpanded!()
+    pub fn entry(&self, index: u32) -> f32 {
+        intrinsic!(|scope| self
+            .table
+            .as_ref()
+            .expect("Codebook::entry: these values index no table")
+            .entry(scope, index))
     }
 
     /// Every value of `indices` replaced by its entry; unchanged when there is no table.
-    pub(crate) fn entries<T: Numeric, V: Size>(&self, _indices: Vector<T, V>) -> Vector<T, V> {
-        unexpanded!()
+    pub fn entries<T: Numeric, V: Size>(&self, indices: Vector<T, V>) -> Vector<T, V> {
+        if comptime!(self.present()) {
+            look_up::<T, V>(self, indices)
+        } else {
+            indices
+        }
     }
 
     /// Whether these values index a table at all.
-    pub(crate) fn present(&self) -> comptime_type!(bool) {
-        unexpanded!()
-    }
-
-    pub(crate) fn __expand_none(_scope: &Scope) -> CodebookExpand {
-        CodebookExpand::default()
+    pub fn present(&self) -> comptime_type!(bool) {
+        intrinsic!(|_| self.present())
     }
 }
 
@@ -86,41 +92,15 @@ impl CodebookExpand {
     /// A codebook reading `table`.
     // Expand-time data, held by one thread: `Arc` as the erased tensors hold theirs.
     #[allow(clippy::arc_with_non_send_sync)]
-    pub(crate) fn of(table: &TileExpand) -> Self {
+    pub fn of(table: &TileExpand) -> Self {
         CodebookExpand {
             table: Some(Arc::new(table.clone())),
         }
     }
 
     /// Whether these values index a table at all.
-    pub(crate) fn present(&self) -> bool {
+    pub fn present(&self) -> bool {
         self.table.is_some()
-    }
-
-    pub(crate) fn __expand_present_method(&self, _scope: &Scope) -> bool {
-        self.present()
-    }
-
-    pub(crate) fn __expand_entries_method<T: Numeric, V: Size>(
-        &self,
-        scope: &Scope,
-        indices: NativeExpand<Vector<T, V>>,
-    ) -> NativeExpand<Vector<T, V>> {
-        match self.table {
-            Some(_) => look_up::expand::<T, V>(scope, self, indices),
-            None => indices,
-        }
-    }
-
-    pub(crate) fn __expand_entry_method(
-        &self,
-        scope: &Scope,
-        index: NativeExpand<u32>,
-    ) -> NativeExpand<f32> {
-        self.table
-            .as_ref()
-            .expect("Codebook::entry: these values index no table")
-            .entry(scope, index)
     }
 }
 

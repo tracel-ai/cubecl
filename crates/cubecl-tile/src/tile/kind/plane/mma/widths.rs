@@ -5,12 +5,12 @@
 
 use cubecl::prelude::*;
 
-define_size!(pub(crate) NL);
-define_size!(pub(crate) NR);
-define_size!(pub(crate) NA);
-define_size!(pub(crate) NLB);
-define_size!(pub(crate) NRB);
-define_size!(pub(crate) NSB);
-define_scalar!(pub(crate) LhsCodes);
-define_scalar!(pub(crate) RhsCodes);
-define_scalar!(pub(crate) BlockScale);
+define_size!(pub NL);
+define_size!(pub NR);
+define_size!(pub NA);
+define_size!(pub NLB);
+define_size!(pub NRB);
+define_size!(pub NSB);
+define_scalar!(pub LhsCodes);
+define_scalar!(pub RhsCodes);
+define_scalar!(pub BlockScale);

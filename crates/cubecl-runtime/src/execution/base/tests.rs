@@ -1,5 +1,6 @@
 use super::super::{ProcessModeOverride, StatisticsCollector, StreamModeOverride};
 use super::*;
+use crate::tune::CandidateGathering;
 use cubecl_common::device::{DeviceId, ServiceId};
 use cubecl_environment::stream::StreamId;
 // `serial_test`'s macro expands to `vec!`, which a `no_std` crate has to
@@ -48,6 +49,16 @@ fn a_launch_compiles_under_compile_and_autotune() {
 
 #[test]
 #[serial_test::serial]
+fn a_launch_queues_inside_a_gathering_under_compile_and_autotune() {
+    let mode = under(ProcessMode::CompileAndAutotune, || {
+        let _gathering = CandidateGathering::open();
+        LaunchMode::new(stream(0, 7))
+    });
+    assert_eq!(mode, LaunchMode::Queue);
+}
+
+#[test]
+#[serial_test::serial]
 fn a_launch_runs_under_an_execute_override() {
     let mode = under(ProcessMode::Execute, || LaunchMode::new(stream(0, 7)));
     assert_eq!(mode, LaunchMode::Execute);
@@ -82,9 +93,9 @@ fn a_planning_stream_runs_where_an_override_runs_it() {
 #[test]
 #[serial_test::serial]
 fn a_planning_stream_resolves_where_an_override_discards_it() {
-    let gathering = StreamModeOverride::on_stream(StreamMode::Discard, stream(0, 9));
+    let discarding = StreamModeOverride::on_stream(StreamMode::Discard, stream(0, 9));
     assert_eq!(LaunchMode::planning(stream(0, 9)), LaunchMode::Resolve);
-    core::mem::drop(gathering);
+    core::mem::drop(discarding);
 }
 
 /// Under a process mode that discards every launch, a planning stream's
@@ -105,6 +116,25 @@ fn a_planning_stream_compiles_under_compile_and_autotune() {
         LaunchMode::planning(stream(0, 10))
     });
     assert_eq!(mode, LaunchMode::Compile);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_planning_stream_queues_inside_a_gathering_under_compile_and_autotune() {
+    let mode = under(ProcessMode::CompileAndAutotune, || {
+        let _gathering = CandidateGathering::open();
+        LaunchMode::planning(stream(0, 10))
+    });
+    assert_eq!(mode, LaunchMode::Queue);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_planning_stream_queues_inside_a_gathering_while_the_process_executes() {
+    let gathering = CandidateGathering::open();
+    let mode = LaunchMode::planning(stream(0, 9));
+    core::mem::drop(gathering);
+    assert_eq!(mode, LaunchMode::Queue);
 }
 
 /// A stream's mode holds for that stream of that device alone.

@@ -31,7 +31,7 @@ use cubecl_tile::{kind::Boundary, launch::BoundaryPolicy};
 
 /// What runs on the cells the last level cuts out: a sixteen-scalar register block, no edge
 /// specialization, no unit fan-out: the lines here run along the channel, not along `K`.
-const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::new(16);
+const SOFTWARE_MATMUL: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 // Output positions, window taps, and the one channel dimension every operand shares.
 const B: Dimension = Dimension(5);

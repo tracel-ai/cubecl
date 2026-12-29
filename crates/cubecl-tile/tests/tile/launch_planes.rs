@@ -99,7 +99,7 @@ fn plane_product<D: ServedDestination>(plane: &Region, a: &Tile, b: &Tile, dest:
         let sum = c_unit.register_accumulator::<f32>(
             &a_unit,
             &b_unit,
-            comptime!(SoftwareMatmul::new(BLOCK[0] * BLOCK[1])),
+            comptime!(SoftwareMatmul::with_register_budget(BLOCK[0] * BLOCK[1])),
             Semiring::SumProd,
         );
         for step in &unit {

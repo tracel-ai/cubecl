@@ -298,7 +298,7 @@ fn one_kernel_stores_into_a_buffer_or_a_caller_sink() {
 const M: Dimension = Dimension(2);
 const N: Dimension = Dimension(3);
 const K: Dimension = Dimension(4);
-const BLOCK: SoftwareMatmul = SoftwareMatmul::new(16);
+const BLOCK: SoftwareMatmul = SoftwareMatmul::with_register_budget(16);
 
 /// The promoted matmul over any destination: `K` sums in registers and the drain is the only
 /// touch of the output, which is the shape of a kernel a fused epilogue is handed to.

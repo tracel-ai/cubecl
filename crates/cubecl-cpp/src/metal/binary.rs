@@ -10,7 +10,10 @@ use cubecl_core::{
 
 use crate::{
     metal::metal_op_with_out,
-    shared::{CppValue, convert::no_msl_bfloat, lowering::LowerOp, unroll::unrolling},
+    shared::{
+        CppValue, binary::lower_target_binop, convert::no_msl_bfloat, lowering::LowerOp,
+        unroll::unrolling,
+    },
     target::Metal,
 };
 
@@ -86,6 +89,17 @@ metal_op_with_out!(FMaxOp, |op, ctx| {
     format!("max({lhs}, {rhs})")
 });
 no_msl_bfloat!(FMaxOp);
+
+lower_target_binop!(FRemOp, f32_remainder, Metal, |op, ctx| op
+    .lhs(ctx)
+    .scalar_ty(ctx)
+    .is_float32(ctx));
+
+// Expand floor modulo before the shared pass so it sees the remainder loop's locals.
+lower_target_binop!(FModFloorOp, float_mod_floor, Metal, |op, ctx| op
+    .lhs(ctx)
+    .scalar_ty(ctx)
+    .is_float32(ctx));
 
 metal_op_with_out!(PowfOp, |op, ctx| {
     let lhs = op.lhs(ctx).name(ctx);

@@ -77,9 +77,10 @@ impl ToLLVMDialect for SAbsOp {
         let is_int_min_poison = insert_bool_const(ctx, rewriter, false);
 
         let intrinsic_type = FuncType::get(ctx, res_ty, vec![elem_ty, bool_ty.into()], false);
+        let name = format!("llvm.abs.{}", llvm_mangled_ty(ctx, elem_ty));
         let op = llvm::CallIntrinsicOp::new(
             ctx,
-            "llvm.abs".into(),
+            name.into(),
             intrinsic_type,
             vec![input, is_int_min_poison],
         );
@@ -463,6 +464,30 @@ lower_binary_intrinsic_arith!(SaturatingSAddOp => "llvm.sadd.sat");
 lower_binary_intrinsic_arith!(SaturatingUAddOp => "llvm.uadd.sat");
 lower_binary_intrinsic_arith!(SaturatingSSubOp => "llvm.ssub.sat");
 lower_binary_intrinsic_arith!(SaturatingUSubOp => "llvm.usub.sat");
+
+#[op_interface_impl]
+impl ToLLVMDialect for LdexpOp {
+    fn rewrite(
+        &self,
+        ctx: &mut Context,
+        rewriter: &mut DialectConversionRewriter,
+        _operands_info: &OperandsInfo,
+    ) -> Result<()> {
+        let lhs = self.lhs(ctx);
+        let rhs = self.rhs(ctx);
+        let lhs_ty = lhs.get_type(ctx);
+        let rhs_ty = rhs.get_type(ctx);
+        let name = format!(
+            "llvm.ldexp.{}.{}",
+            llvm_mangled_ty(ctx, lhs_ty),
+            llvm_mangled_ty(ctx, rhs_ty)
+        );
+        let res_ty = cube_type_to_llvm(ctx, self.get_result(ctx).get_type(ctx));
+        let result = call_intrinsic(ctx, rewriter, &name, res_ty, vec![lhs, rhs]);
+        rewriter.replace_operation_with_values(ctx, self.get_operation(), vec![result]);
+        Ok(())
+    }
+}
 
 #[op_interface_impl]
 impl ToLLVMDialect for FNegOp {

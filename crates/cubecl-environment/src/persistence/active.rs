@@ -1,0 +1,39 @@
+//! The active environment's keepers, by namespace: the database's, or memory when it can't
+//! be opened.
+
+use alloc::boxed::Box;
+use core::ops::Range;
+
+use super::{EntryKeeper, MemoryEntryKeeper, Namespace};
+
+/// [`Namespace::open_keeper`].
+pub fn open(namespace: &Namespace) -> Box<dyn EntryKeeper> {
+    cfg_if::cfg_if! {
+        if #[cfg(any(native_cache, browser_cache))] {
+            match super::DatabaseEntryKeeper::open(namespace) {
+                Ok(keeper) => Box::new(keeper),
+                Err(error) => memory_after(namespace, &error),
+            }
+        } else {
+            Box::new(MemoryEntryKeeper::in_environment(namespace))
+        }
+    }
+}
+
+/// The memory keeper of `namespace` in the active environment, standing in for a database
+/// that failed to open with `error`, which is logged.
+#[cfg(any(native_cache, browser_cache))]
+fn memory_after(namespace: &Namespace, error: &str) -> Box<dyn EntryKeeper> {
+    log::warn!(
+        "Unable to open the {} cache for '{namespace}', using memory: {error}",
+        super::sql::ENGINE
+    );
+    Box::new(MemoryEntryKeeper::in_environment(namespace))
+}
+
+/// [`Namespace::purge_range`].
+pub fn purge_range(namespaces: Range<&str>) {
+    #[cfg(any(native_cache, browser_cache))]
+    super::database::purge_range(namespaces.clone());
+    MemoryEntryKeeper::purge_range(namespaces);
+}

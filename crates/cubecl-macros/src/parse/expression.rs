@@ -78,6 +78,9 @@ impl Expression {
                 let outer =
                     core::mem::replace(&mut context.in_short_circuit_operand, short_circuits);
                 let right = Self::from_expr_value(*binary.right, context);
+                // A comptime left operand picks the branch on the host with or without the
+                // wrapper.
+                context.in_short_circuit_operand = false;
                 let left = if operator.is_assign() {
                     Self::from_expr_lhs(*binary.left, context)
                 } else {
@@ -765,13 +768,13 @@ pub(crate) fn is_runtime_compatible_variant(pat: &Pat) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scope::Context;
+    use crate::scope::{Context, DebugCapture};
     use syn::parse_quote;
 
     // Calling a non-path expression like `out[0]()` used to panic in `fn_associated_type`.
     #[test]
     fn call_on_indexed_value_does_not_panic() {
-        let mut context = Context::new(parse_quote!(()), false, false);
+        let mut context = Context::new(parse_quote!(()), DebugCapture::None, false);
         let expr: Expr = parse_quote!(out[0]());
         assert!(Expression::from_expr(expr, &mut context).is_ok());
     }
@@ -780,14 +783,14 @@ mod tests {
     // used to make the `as_const().unwrap()` fold path panic.
     #[test]
     fn const_fold_on_unfoldable_const_binary_does_not_panic() {
-        let mut context = Context::new(parse_quote!(()), false, false);
+        let mut context = Context::new(parse_quote!(()), DebugCapture::None, false);
         let expr: Expr = parse_quote!(vectorization_of(x) + vectorization_of(x));
         assert!(Expression::from_expr(expr, &mut context).is_ok());
     }
 
     #[test]
     fn const_fold_on_unfoldable_const_unary_does_not_panic() {
-        let mut context = Context::new(parse_quote!(()), false, false);
+        let mut context = Context::new(parse_quote!(()), DebugCapture::None, false);
         let expr: Expr = parse_quote!(-vectorization_of(x));
         assert!(Expression::from_expr(expr, &mut context).is_ok());
     }

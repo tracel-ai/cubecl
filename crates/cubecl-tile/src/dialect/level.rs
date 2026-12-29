@@ -1,25 +1,20 @@
 //! `tile.level`: the tiles one instance takes at a level distributed over a scope.
 
-use cubecl::ir::{ExpandValue, OpInserter, Scope};
+use cubecl::ir::{OpInserter, Scope};
 use cubecl_ir::{
     RecursiveMemoryEffects, RecursiveSideEffects, RecursivelySpeculatable,
     dialect::branch::YieldOp, interfaces::LowerInterface, prelude::*,
 };
 use pliron::{
     basic_block::BasicBlock, derive::op_interface_impl, irbuild::inserter::OpInsertionPoint,
-    linked_list::ContainsLinkedList,
+    linked_list::ContainsLinkedList, value::Value,
 };
-
-use crate::CoordsExpand;
 
 /// The tiles one instance takes at a level distributed over a scope: which tile is whose.
 ///
 /// Its region computes them from the instance's position in the launch, as tracing wrote it, and
 /// yields the ones known only at runtime; its results stand for them. Its lowering inlines the
 /// region; a backend that runs the level's instances another way lowers it its own way.
-///
-/// With the test-only `sequential-levels` feature, it lowers instead to a loop over the level's
-/// instances, run by the first.
 #[pliron_op(
     name = "tile.level",
     format = "`: ` types(CharSpace(`,`)) ` ` region($0)",
@@ -29,29 +24,17 @@ use crate::CoordsExpand;
 #[op_traits(RecursiveMemoryEffects, RecursiveSideEffects, RecursivelySpeculatable)]
 pub struct LevelOp;
 
-/// A walk's `(counts, positions, scales)`, as traced.
-type TilesExpand = (
-    CoordsExpand<usize>,
-    CoordsExpand<usize>,
-    CoordsExpand<usize>,
-);
-
 impl LevelOp {
-    /// The `(counts, positions, scales)` `body` traces, inside a `tile.level` op.
-    pub(crate) fn trace(scope: &Scope, body: impl FnOnce(&Scope) -> TilesExpand) -> TilesExpand {
+    /// Traces `body` inside a `tile.level` op, yielding the runtime `Value`s it returns and
+    /// returning the traced carrier beside the op's corresponding result `Value`s in order.
+    pub(crate) fn trace<T>(
+        scope: &Scope,
+        body: impl FnOnce(&Scope) -> (T, Vec<Value>),
+    ) -> (T, Vec<Value>) {
         let block = BasicBlock::new(scope.ctx_mut(), None, vec![]);
         let child = scope.branch_child(OpInserter::new_at_block_end(block));
-        let (mut counts, mut positions, mut scales) = body(&child);
+        let (traced, yielded) = body(&child);
 
-        let mut runtime = counts
-            .runtime_mut()
-            .chain(positions.runtime_mut())
-            .chain(scales.runtime_mut())
-            .collect::<Vec<_>>();
-        let yielded = runtime
-            .iter()
-            .map(|v| v.expand.value(&child))
-            .collect::<Vec<_>>();
         let ctx = scope.ctx_mut();
         let types = yielded.iter().map(|v| v.get_type(ctx)).collect();
         let yield_op = Operation::new(
@@ -68,10 +51,10 @@ impl LevelOp {
         block.insert_at_front(op.deref(ctx).get_region(0), ctx);
         scope.register(&LevelOp { op });
 
-        for (i, v) in runtime.iter_mut().enumerate() {
-            **v = ExpandValue::Value(op.deref(scope.ctx()).get_result(i)).into();
-        }
-        (counts, positions, scales)
+        let results = (0..op.deref(scope.ctx()).get_num_results())
+            .map(|i| op.deref(scope.ctx()).get_result(i))
+            .collect();
+        (traced, results)
     }
 
     /// Moves the region's code before the op, and the values it yields in place of the results.
@@ -96,9 +79,31 @@ impl LevelOp {
 #[op_interface_impl]
 impl LowerInterface for LevelOp {
     fn lower(&self, ctx: &mut Context, rewriter: &mut MatchRewriter) -> Result<()> {
-        #[cfg(feature = "sequential-levels")]
-        super::sequential::run_on_first_instance(ctx, rewriter, self)?;
         self.inline(ctx, rewriter);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_scope::test_scope;
+    use cubecl::ir::{ElemType, ExpandValue, IntKind};
+
+    #[test]
+    fn trace_yields_and_returns_results_for_runtime_values() {
+        let scope = test_scope();
+        let (carrier, empty_results) = LevelOp::trace(&scope, |_| (42usize, Vec::new()));
+        assert_eq!(carrier, 42);
+        assert!(empty_results.is_empty());
+
+        let (tag, results) = LevelOp::trace(&scope, |child| {
+            let ty = ElemType::Int(IntKind::I32);
+            let a = ExpandValue::constant(1i32.into(), ty).value(child);
+            let b = ExpandValue::constant(2i32.into(), ty).value(child);
+            ("two", vec![a, b])
+        });
+        assert_eq!(tag, "two");
+        assert_eq!(results.len(), 2);
     }
 }

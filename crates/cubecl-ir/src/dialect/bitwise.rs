@@ -37,7 +37,7 @@ const_eval!(BitwiseAndOp, {
 });
 simplify!(BitwiseAndOp, {
     // -1 & x -> x
-    |lhs, _| match lhs?.as_const_val(ctx) {
+    |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Int(val) if val == -1 => {
             Some(self.rhs(ctx))
         }
@@ -47,7 +47,7 @@ simplify!(BitwiseAndOp, {
         _ => None?,
     },
     // x & -1 -> x
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Int(val) if val == -1 => {
             Some(self.lhs(ctx))
         }
@@ -123,7 +123,7 @@ const_eval!(ShiftLeftOp, {
     custom: |_, rhs| {
         let ty = self.lhs(ctx).get_type(ctx);
         let width = width(ctx, ty);
-        Some(match rhs?.as_const_val(ctx) {
+        Some(match rhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if val > 0 && width <= val as usize => int_attr(ctx, ty, 0),
             ConstantValue::UInt(val) if width <= val as usize => int_attr(ctx, ty, 0),
             _ => None?
@@ -149,7 +149,7 @@ const_eval!(ShiftRightOp, {
     custom: |_, rhs| {
         let ty = self.lhs(ctx).get_type(ctx);
         let width = width(ctx, ty);
-        Some(match rhs?.as_const_val(ctx) {
+        Some(match rhs?.as_const_val(ctx)? {
             ConstantValue::Int(val) if val > 0 && width <= val as usize => int_attr(ctx, ty, 0),
             ConstantValue::UInt(val) if width <= val as usize => int_attr(ctx, ty, 0),
             _ => None?

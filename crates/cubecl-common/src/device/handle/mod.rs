@@ -80,6 +80,20 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
         }
     }
 
+    /// Returns a handle to an already-initialized `S` on `device_id`, or `None` when none is
+    /// registered.
+    ///
+    /// # Guarantees
+    ///
+    /// Never initializes `S`, spawns a runner, or panics when the service is closed or exiting.
+    pub fn try_get(device_id: DeviceId) -> Option<Self> {
+        I::try_get::<S>(device_id).map(|handle| Self {
+            handle,
+            service: ServiceId::of::<S>(device_id),
+            cast: downcast::<S>,
+        })
+    }
+
     /// Stops serving `S` on `device_id` now, though handles to it remain, and drops it on its
     /// runner.
     ///
@@ -97,6 +111,24 @@ impl<S: DeviceService, I: DeviceHandleSpec> DeviceHandle<S, I> {
     /// when the runner does not reach the close in time. The service may still be serving.
     pub fn close(device_id: DeviceId) -> Result<(), ServiceCloseError> {
         I::close::<S>(device_id)
+    }
+
+    /// Drops `S` on `device_id` on its runner, once everything queued ahead of it has run. The
+    /// next handle to `S` starts it anew; the device's other services, another runtime's on a
+    /// colliding [`DeviceId`] included, keep serving.
+    ///
+    /// Only the threaded transport releases; any other keeps `S`.
+    ///
+    /// # Assumptions
+    ///
+    /// Nothing holds a handle to `S` on `device_id`.
+    ///
+    /// # Errors
+    ///
+    /// When called from inside a call on the service's own runner, which holds the service, or
+    /// when the runner does not reach the release in time. The service may still be serving.
+    pub fn release(device_id: DeviceId) -> Result<(), ServiceCloseError> {
+        I::release::<S>(device_id)
     }
 }
 

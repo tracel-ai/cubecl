@@ -1,13 +1,9 @@
 use std::fmt::Formatter;
 
 use crate::{
-    hip::{
-        arch::{AMDArchitecture, AmdWmma},
-        mma::amd_wmma,
-    },
+    hip::{arch::AmdWmma, mma::amd_wmma},
     shared::{
-        Architecture, CompilationOptions, CppValue, SupportedMmaCombinations, frag_ident_str,
-        frag_layout_str,
+        CompilationOptions, CppValue, frag_ident_str, frag_layout_str,
         ty::{TypeExtCPP, TypedExtCPP},
         wmma_api_base::{as_scalar_ptr, matrix_ty},
     },
@@ -15,9 +11,8 @@ use crate::{
 use cubecl_core::{
     cmma::{MatrixIdent, MatrixLayout, MatrixShape, MatrixType},
     ir::{
-        ContextExt, ElemType, FloatKind,
+        ContextExt,
         dialect::matrix::{CastOp, FillOp, LoadOp, MultiplyAccumulateOp, StoreOp},
-        features::MmaConfig,
         interfaces::TypedExt,
         types::MatrixScope,
     },
@@ -349,7 +344,7 @@ __device__ void {name}(const {input}& input, {output}& output) {{
 pub(super) fn compile_fragment_intrinsic(ctx: &Context, mat_ty: &MatrixType) -> String {
     // A/B hold `k` elements per lane on RDNA3 and `k / 2` on RDNA4. Accumulators always hold 8
     // lanes' worth, but RDNA3's 16 bit ones are padded out to 32 bits per element.
-    let ab_elems = amd_wmma(ctx).frag_ab_elems(mat_ty.shape.k);
+    let ab_elems = amd_wmma(ctx).frag_ab_elems_at_depth(mat_ty.shape.k);
     let acc_elems = match amd_wmma(ctx) {
         AmdWmma::Rdna3 => 16,
         AmdWmma::Rdna4 => 8,
@@ -451,46 +446,6 @@ pub(super) fn compile_cast_intrinsic(ctx: &Context, op: &CastOp) -> String {
     let input = input.name(ctx);
     let output = output.name(ctx);
     format!("{name}(*{input}, *{output});")
-}
-
-pub(super) fn supported_wmma_combinations_intrinsic(
-    arch: &AMDArchitecture,
-) -> SupportedMmaCombinations {
-    // Reference: https://gpuopen.com/learn/wmma_on_rdna3/
-    let mut result: SupportedMmaCombinations = vec![];
-    if arch.is_wmma_capable() {
-        // Types fully supported.
-        let types = vec![
-            (
-                ElemType::Float(FloatKind::F16), // m
-                ElemType::Float(FloatKind::F16), // n
-                ElemType::Float(FloatKind::F16), // k
-            ),
-            (
-                ElemType::Float(FloatKind::F16),
-                ElemType::Float(FloatKind::F16),
-                ElemType::Float(FloatKind::F32),
-            ),
-            (
-                ElemType::Float(FloatKind::BF16),
-                ElemType::Float(FloatKind::BF16),
-                ElemType::Float(FloatKind::F32),
-            ),
-        ];
-        let combinations: SupportedMmaCombinations = types
-            .into_iter()
-            .map(|(a, b, c)| MmaConfig {
-                a_type: a,
-                b_type: b,
-                cd_type: c,
-                m: 16,
-                n: 16,
-                k: 16,
-            })
-            .collect();
-        result.extend(combinations);
-    }
-    result
 }
 
 fn get_output_accumulator_index_step(

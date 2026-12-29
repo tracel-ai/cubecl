@@ -536,7 +536,7 @@ pub fn test_cse_region_regression<R: Runtime>(client: Client) {
         &client,
         CubeCount::Static(1, 1, 1),
         CubeDim::new(&client, 1),
-        unsafe { BufferArg::from_raw_parts(handle.clone(), 1) },
+        unsafe { BufferArg::from_raw_parts(handle.clone(), 2) },
         1,
     );
 

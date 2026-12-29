@@ -11,14 +11,16 @@ use crate::tensor::{
 /// Can be used to convert any set of coordinates to a comptime-sized sequence for use with TMA.
 #[cube]
 pub trait IntoDyn: Coordinates + LaunchArg + Send + Sync {
-    fn into_dyn(self) -> Sequence<i32> {
-        unexpanded!()
-    }
+    fn into_dyn(self) -> Sequence<i32>;
 }
 
 macro_rules! impl_tuple {
     ($(($T: ident, $t: ident)),*) => {
-        impl<$($T: Coordinates + CubePrimitive + LaunchArg),*> IntoDyn for ($($T),*) {}
+        impl<$($T: Coordinates + CubePrimitive + LaunchArg),*> IntoDyn for ($($T),*) {
+            fn into_dyn(self) -> Sequence<i32> {
+                unexpanded!()
+            }
+        }
 
         impl<$($T: Coordinates + CubePrimitive + LaunchArg),*> IntoDynExpand for ($(NativeExpand<$T>),*) {
             fn __expand_into_dyn_method(self, scope: &Scope) -> SequenceExpand<i32> {

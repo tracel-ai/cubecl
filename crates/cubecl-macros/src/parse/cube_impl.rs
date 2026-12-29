@@ -7,7 +7,7 @@ use syn::{
 use crate::{
     ReplaceDefines,
     parse::kernel::{KernelArgs, KernelBody},
-    scope::Context,
+    scope::{Context, DebugCapture},
 };
 
 use super::{helpers::RemoveHelpers, kernel::KernelFn};
@@ -138,7 +138,7 @@ impl CubeImplItem {
         // records the lines. The function only forwards to it.
         let context = Context::new(
             func.context.return_type.clone(),
-            false,
+            DebugCapture::None,
             func.context.is_intrinsic,
         );
         let context = core::mem::replace(&mut func.context, context);
@@ -211,7 +211,7 @@ impl CubeImplItem {
             // The forwarded-to function opens the frame.
             context: Context::new(
                 func.context.return_type.clone(),
-                false,
+                DebugCapture::None,
                 func.context.is_intrinsic,
             ),
             args: func.args.clone(),

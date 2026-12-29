@@ -29,6 +29,20 @@ impl IssuedLaunch {
         }
     }
 
+    /// A launch issued for `purpose` under no override: the work it triggers counts nowhere, even
+    /// if an override opens before it runs.
+    ///
+    /// # Guarantees
+    ///
+    /// Running a closure under the returned launch sets [`StatisticsRecorder::current`] to `None`
+    /// even while a process override is active.
+    pub fn unrecorded(purpose: LaunchPurpose) -> Self {
+        Self {
+            purpose,
+            recorder: None,
+        }
+    }
+
     /// Runs `launch` on this thread as this launch: the kernels it loads are
     /// loaded for its purpose, and the work it registers counts where it was
     /// issued.
@@ -47,6 +61,11 @@ impl IssuedLaunch {
     /// launch is running: `Some(None)` for one issued with no override open.
     pub fn running_recorder() -> Option<Option<StatisticsRecorder>> {
         running::recorder()
+    }
+
+    /// Whether the launch running on this thread carries a recorder, without cloning it.
+    pub(crate) fn is_recorded() -> Option<bool> {
+        running::is_recorded()
     }
 }
 
@@ -76,6 +95,15 @@ mod running {
                 .map(|launch| launch.recorder.clone())
         })
     }
+
+    pub fn is_recorded() -> Option<bool> {
+        RUNNING.with(|running| {
+            running
+                .borrow()
+                .as_ref()
+                .map(|launch| launch.recorder.is_some())
+        })
+    }
 }
 
 /// The launch running: with no threads to be local to, one for the process.
@@ -100,6 +128,13 @@ mod running {
             .as_ref()
             .map(|launch| launch.recorder.clone())
     }
+
+    pub fn is_recorded() -> Option<bool> {
+        RUNNING
+            .lock()
+            .as_ref()
+            .map(|launch| launch.recorder.is_some())
+    }
 }
 
 #[cfg(all(test, feature = "std"))]
@@ -116,10 +151,7 @@ mod small_tests {
 
     #[test]
     fn a_launch_issued_under_no_override_counts_nowhere() {
-        let issued = IssuedLaunch {
-            purpose: LaunchPurpose::Work,
-            recorder: None,
-        };
+        let issued = IssuedLaunch::unrecorded(LaunchPurpose::Work);
         assert!(issued.run(StatisticsRecorder::current).is_none());
     }
 }

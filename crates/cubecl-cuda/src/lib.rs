@@ -8,6 +8,7 @@ mod device;
 mod runtime;
 
 pub use compiler::{CudaCompilationOptions, CudaCompiler, CudaRepresentation};
+pub use cubecl_core::ir::devices::cuda::CUDA_MAX_BINDINGS;
 pub use device::*;
 pub use runtime::*;
 
@@ -71,11 +72,12 @@ mod tests {
     pub use half::f16;
 
     // The complex types are the C++ backend's: the LLVM backend does not lower them, so it does
-    // not advertise them (see `restrict_features`) and the tests for them are not generated.
+    // not advertise them (see `declare_support`) and the tests for them are not generated.
     // `testgen_complex_validation` runs either way -- it asserts that an unadvertised complex
     // operation is refused, which is what the LLVM backend must do and what the C++ backend
     // never reaches.
     cubecl_core::testgen_all!(f32: [f16, bf16, f32, f64], i32: [i8, i16, i32, i64], u32: [u8, u16, u32, u64]);
+    cubecl_core::testgen_host_atomic_memory!();
     // The launch counts shared memory as the allocator lays it out, freed bytes reused.
     cubecl_core::testgen_shared_freed_in_a_loop!();
 

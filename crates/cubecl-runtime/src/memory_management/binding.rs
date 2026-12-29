@@ -1,5 +1,7 @@
 use super::{ManagedMemoryDescriptor, ManagedMemoryId, WeakMemoryBinding};
+use crate::server::IoError;
 use alloc::sync::Arc;
+use cubecl_environment::backtrace::BackTrace;
 
 /// What a launch or a copy holds of an allocation: it keeps the allocation
 /// reserved, but does not count as a handle, so it never blocks writing the
@@ -31,6 +33,22 @@ impl ManagedMemoryBinding {
     /// This binding, without keeping its memory reserved.
     pub fn downgrade(&self) -> WeakMemoryBinding {
         WeakMemoryBinding::from_descriptor(&self.descriptor)
+    }
+
+    /// Whether the device may write this memory.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::HostMemoryRefused`] for [imported](crate::client::Client::import_host_memory)
+    /// host memory, which the device only reads.
+    pub fn ensure_device_writable(&self) -> Result<(), IoError> {
+        match self.descriptor.is_device_writable() {
+            true => Ok(()),
+            false => Err(IoError::HostMemoryRefused {
+                reason: "imported host memory is read-only on the device".into(),
+                backtrace: BackTrace::capture(),
+            }),
+        }
     }
 }
 

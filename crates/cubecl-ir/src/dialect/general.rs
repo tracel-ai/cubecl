@@ -72,24 +72,24 @@ Commutative!(BoolAndOp);
 const_eval!(BoolAndOp, {
     BoolAttr: |lhs, rhs| lhs && rhs,
     // false && x -> false
-    custom: |lhs, _| match lhs?.as_const_val(ctx) {
+    custom: |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Bool(false) => BoolAttr::per_lane(ctx, self.get_result(ctx), false),
         _ => None
     },
     // x && false -> false
-    custom: |_, rhs| match rhs?.as_const_val(ctx) {
+    custom: |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Bool(false) => BoolAttr::per_lane(ctx, self.get_result(ctx), false),
         _ => None
     }
 });
 simplify!(BoolAndOp, {
     // true && x -> x
-    |lhs, _| match lhs?.as_const_val(ctx) {
+    |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Bool(true) => Some(self.rhs(ctx)),
         _ => None,
     },
     // x && true -> x
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Bool(true) => Some(self.lhs(ctx)),
         _ => None,
     },
@@ -105,24 +105,24 @@ Commutative!(BoolOrOp);
 const_eval!(BoolOrOp, {
     BoolAttr: |lhs, rhs| lhs || rhs,
     // true || x -> true
-    custom: |lhs, _| match lhs?.as_const_val(ctx) {
+    custom: |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Bool(true) => BoolAttr::per_lane(ctx, self.get_result(ctx), true),
         _ => None
     },
     // x || true -> true
-    custom: |_, rhs| match rhs?.as_const_val(ctx) {
+    custom: |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Bool(true) => BoolAttr::per_lane(ctx, self.get_result(ctx), true),
         _ => None
     }
 });
 simplify!(BoolOrOp, {
     // false || x -> x
-    |lhs, _| match lhs?.as_const_val(ctx) {
+    |lhs, _| match lhs?.as_const_val(ctx)? {
         ConstantValue::Bool(false) => Some(self.rhs(ctx)),
         _ => None,
     },
     // false || x -> x
-    |_, rhs| match rhs?.as_const_val(ctx) {
+    |_, rhs| match rhs?.as_const_val(ctx)? {
         ConstantValue::Bool(false) => Some(self.lhs(ctx)),
         _ => None,
     },
@@ -152,7 +152,7 @@ const_eval!(CastOp, {
         if self.result_type(ctx).scalar_ty(ctx).is_tfloat32(ctx) {
             return None;
         }
-        let val = inp?.as_const_val(ctx);
+        let val = inp?.as_const_val(ctx)?;
         let out_ty = self.get_result(ctx).get_type(ctx).deref(ctx);
         let elem = type_cast::<dyn ScalarType>(&*out_ty)?.elem_type(ctx);
         Some(val.cast_to(elem).as_attribute(ctx, elem))
@@ -177,7 +177,7 @@ pub struct ReinterpretCastOp {
 const_eval!(ReinterpretCastOp, {
     custom: |inp| {
         // Too much weirdness around floats, don't bother dealing with it
-        let val = match inp?.as_const_val(ctx) {
+        let val = match inp?.as_const_val(ctx)? {
             ConstantValue::Int(val) => val as u64,
             ConstantValue::UInt(val) => val,
             _ => None?,
@@ -223,7 +223,7 @@ pub struct SelectOp {
     pub false_value: Value,
 }
 simplify!(SelectOp, {
-    |cond, _, _| match cond?.as_const_val(ctx) {
+    |cond, _, _| match cond?.as_const_val(ctx)? {
         ConstantValue::Bool(true) => Some(self.true_value(ctx)),
         ConstantValue::Bool(false) => Some(self.false_value(ctx)),
         _ => None,
@@ -385,5 +385,36 @@ impl PrintfOp {
 
     pub fn args(&self, ctx: &Context) -> Vec<Value> {
         self.get_operation().deref(ctx).operands().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::attributes::ZeroAttr;
+    use crate::types::{
+        VectorType,
+        scalar::{Float16Type, Float32Type},
+    };
+    use alloc::boxed::Box;
+    use pliron::attribute::AttrObj;
+    use pliron::builtin::ops::ConstantOp;
+    use pliron::opts::constants::ConstFoldInterface;
+
+    #[test]
+    fn cast_of_vector_zero_does_not_fold_or_panic() {
+        let mut ctx = Context::default();
+        let f16 = Float16Type::get(&ctx);
+        let f32 = Float32Type::get(&ctx);
+        let vec_f16 = VectorType::get(&ctx, f16.to_handle(), 4);
+        let vec_f32 = VectorType::get(&ctx, f32.to_handle(), 4);
+
+        let zero_attr: AttrObj = ZeroAttr::new(vec_f16).into();
+        let zero = ConstantOp::new(&mut ctx, Box::new(ZeroAttr::new(vec_f16)));
+        let input = zero.get_result(&ctx);
+        let cast = CastOp::new(&mut ctx, vec_f32.to_handle(), input);
+        let folded = cast.check_fold(&ctx, &[Some(zero_attr)]);
+
+        assert!(folded[0].is_none());
     }
 }

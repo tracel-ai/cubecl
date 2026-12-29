@@ -6,7 +6,7 @@ use cubecl_common::powi_portable;
 use cubecl_runtime::runtime::Runtime;
 
 use crate::{self as cubecl, as_type};
-use cubecl_environment::sync::LazyLock;
+use cubecl_common::sync::LazyLock;
 
 use cubecl::prelude::*;
 use cubecl_ir::EnumSet;
@@ -438,6 +438,42 @@ test_powi_impl!(
 );
 
 #[cube(launch_unchecked)]
+fn test_ldexp_kernel<F: Float, N: Size>(
+    lhs: &[Vector<F, N>],
+    rhs: &[Vector<i32, N>],
+    output: &mut [Vector<F, N>],
+) {
+    if ABSOLUTE_POS < rhs.len() {
+        output[ABSOLUTE_POS] = Ldexp::ldexp(lhs[ABSOLUTE_POS], rhs[ABSOLUTE_POS]);
+    }
+}
+
+pub fn test_ldexp<R: Runtime, F: Float + num_traits::Float + CubeElement + Display>(
+    client: Client,
+) {
+    let tiny = <F as num_traits::Float>::min_positive_value();
+    let tiny_exp = num_traits::cast::<F, i32>(-<F as num_traits::Float>::log2(tiny)).unwrap();
+    let lhs = [F::new(1.5), F::new(-3.), F::new(0.75), tiny];
+    let rhs = [3, -2, 0, tiny_exp];
+    let expected = [F::new(12.), F::new(-0.75), F::new(0.75), F::new(1.)];
+    for lanes in [1, 2, 4] {
+        let output = client.empty(size_of_val(&expected));
+        unsafe {
+            test_ldexp_kernel::launch_unchecked::<F>(
+                &client,
+                CubeCount::new_single(),
+                CubeDim::new_1d((lhs.len() / lanes) as u32),
+                lanes,
+                BufferArg::from_raw_parts(client.create_from_slice(F::as_bytes(&lhs)), lhs.len()),
+                BufferArg::from_raw_parts(client.create_from_slice(i32::as_bytes(&rhs)), rhs.len()),
+                BufferArg::from_raw_parts(output.clone(), expected.len()),
+            );
+        }
+        assert_equals_exact::<F>(&client, output, &expected);
+    }
+}
+
+#[cube(launch_unchecked)]
 fn test_powi_square_kernel<F: Float, N: Size>(
     input: &[Vector<F, N>],
     exponents: &[Vector<i32, N>],
@@ -618,12 +654,14 @@ pub fn test_powi_constants<R: Runtime, F: Float + num_traits::Float + CubeElemen
     }
 }
 
+/// Reads matching `lhs` and `rhs` slices and writes their truncating `remainder` and
+/// floor `modulo` to equally sized output slices.
 #[cube(launch_unchecked)]
-fn signed_remainder_kernel<I: Int, N: Size>(
-    lhs: &[Vector<I, N>],
-    rhs: &[Vector<I, N>],
-    remainder: &mut [Vector<I, N>],
-    modulo: &mut [Vector<I, N>],
+fn remainder_kernel<T: Numeric, N: Size>(
+    lhs: &[Vector<T, N>],
+    rhs: &[Vector<T, N>],
+    remainder: &mut [Vector<T, N>],
+    modulo: &mut [Vector<T, N>],
 ) {
     if ABSOLUTE_POS < lhs.len() {
         remainder[ABSOLUTE_POS] = lhs[ABSOLUTE_POS] % rhs[ABSOLUTE_POS];
@@ -631,15 +669,90 @@ fn signed_remainder_kernel<I: Int, N: Size>(
     }
 }
 
+fn check_remainders<T: Numeric + CubeElement + Display, const K: usize>(
+    client: &Client,
+    cases: [(T, T, T, T); K],
+) {
+    use cubecl_ir::features::TypeUsage;
+    let uses = T::supported_uses(client);
+    if !uses.contains(TypeUsage::Arithmetic) || !uses.contains(TypeUsage::Buffer) {
+        return;
+    }
+    for vector_size in [1, 4] {
+        let [lhs, rhs] = [cases.map(|c| c.0), cases.map(|c| c.1)]
+            .map(|values| client.create_from_slice(T::as_bytes(&values)));
+        let remainder = client.empty(K * size_of::<T>());
+        let modulo = client.empty(K * size_of::<T>());
+        unsafe {
+            remainder_kernel::launch_unchecked::<T>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(32),
+                vector_size,
+                BufferArg::from_raw_parts(lhs, K),
+                BufferArg::from_raw_parts(rhs, K),
+                BufferArg::from_raw_parts(remainder.clone(), K),
+                BufferArg::from_raw_parts(modulo.clone(), K),
+            );
+        }
+        assert_equals_exact(client, remainder, &cases.map(|c| c.2));
+        assert_equals_exact(client, modulo, &cases.map(|c| c.3));
+    }
+}
+
+/// Check both remainder conventions with scalar and mixed-exponent vector inputs.
+pub fn test_float_remainder<R: Runtime>(client: Client) {
+    let cases: [(f32, f32); 16] = [
+        (37.0, 37.0),
+        (30.0, 7.5),
+        (2.0, 0.4),
+        (180.1875, 1e-6),
+        (-7.0, 3.0),
+        (7.0, -3.0),
+        (-7.0, -3.0),
+        (-1e-20, 1.0),
+        (-f32::from_bits(1), 1.0),
+        (7.0f32.next_down(), 7.0),
+        (7.0f32.next_up(), 7.0),
+        (f32::MAX, 7.0),
+        // One vector with no scale gap, including the normal/subnormal boundary.
+        (7.0, 4.0),
+        (-7.0, 7.0),
+        (1.5 * f32::MIN_POSITIVE, f32::MIN_POSITIVE),
+        (f32::MIN_POSITIVE, f32::from_bits(3)),
+    ];
+    check_remainders(
+        &client,
+        cases.map(|(x, y)| {
+            let floor = if y > 0.0 {
+                x.rem_euclid(y)
+            } else {
+                -(-x).rem_euclid(-y)
+            };
+            (x, y, x % y, floor)
+        }),
+    );
+    // flex32 shares f32's width but must not enter its LLVM polyfill.
+    check_remainders::<flex32, _>(
+        &client,
+        [
+            (7.0, 2.0, 1.0, 1.0),
+            (-7.0, 2.0, -1.0, 1.0),
+            (7.0, -2.0, 1.0, -1.0),
+            (-7.0, -2.0, -1.0, -1.0),
+        ]
+        .map(|(x, y, r, m)| (x.into(), y.into(), r.into(), m.into())),
+    );
+}
+
 /// Signed remainder and floor modulo retain integer precision and their distinct sign rules.
 pub fn test_signed_remainder<R: Runtime>(client: Client) {
     macro_rules! check {
         ($ty:ty) => {{
-            use cubecl_ir::features::TypeUsage;
-            let uses = <$ty>::supported_uses(&client);
-            if uses.contains(TypeUsage::Arithmetic) && uses.contains(TypeUsage::Buffer) {
-                // MIN / -1 and division by zero have no portable result.
-                let cases: [($ty, $ty, $ty, $ty); 8] = [
+            // MIN / -1 and division by zero have no portable result.
+            check_remainders::<$ty, _>(
+                &client,
+                [
                     (-7, 3, -1, 2),
                     (7, -3, 1, -2),
                     (-7, -3, -1, -1),
@@ -648,28 +761,8 @@ pub fn test_signed_remainder<R: Runtime>(client: Client) {
                     (<$ty>::MIN, 3, -2, 1),
                     (<$ty>::MAX - 1, <$ty>::MAX, <$ty>::MAX - 1, <$ty>::MAX - 1),
                     (<$ty>::MIN + 1, -1, 0, 0),
-                ];
-                for vector_size in [1, 4] {
-                    let [lhs, rhs] = [cases.map(|c| c.0), cases.map(|c| c.1)]
-                        .map(|values| client.create_from_slice(<$ty>::as_bytes(&values)));
-                    let remainder = client.empty(cases.len() * core::mem::size_of::<$ty>());
-                    let modulo = client.empty(cases.len() * core::mem::size_of::<$ty>());
-                    unsafe {
-                        signed_remainder_kernel::launch_unchecked::<$ty>(
-                            &client,
-                            CubeCount::Static(1, 1, 1),
-                            CubeDim::new_1d(32),
-                            vector_size,
-                            BufferArg::from_raw_parts(lhs, cases.len()),
-                            BufferArg::from_raw_parts(rhs, cases.len()),
-                            BufferArg::from_raw_parts(remainder.clone(), cases.len()),
-                            BufferArg::from_raw_parts(modulo.clone(), cases.len()),
-                        );
-                    }
-                    assert_equals_exact::<$ty>(&client, remainder, &cases.map(|c| c.2));
-                    assert_equals_exact::<$ty>(&client, modulo, &cases.map(|c| c.3));
-                }
-            }
+                ],
+            );
         }};
     }
     check!(i32);
@@ -1262,8 +1355,8 @@ pub fn test_ieee_constant_folds<R: Runtime>(client: Client) {
                 // `v % 1.0` is the remainder, not `v`.
                 assert!((at(0, 0) - 0.5 as $ty).abs() <= <$ty>::EPSILON * 4.0);
                 assert_eq!(at(1, 0), 0.0 as $ty);
-                // `fmod(inf, 1)` and `fmod(NaN, 1)` are NaN.
                 if strict_ieee {
+                    assert_eq!(at(2, 0).to_bits(), (-0.0 as $ty).to_bits(), "-4 % 1");
                     assert!(at(4, 0).is_nan(), "fmod(NaN, 1)");
                     assert!(at(5, 0).is_nan(), "fmod(inf, 1)");
                 }
@@ -1329,6 +1422,7 @@ macro_rules! testgen_binary {
             add_test!(test_powi_square);
             add_test!(test_powi_exponents);
             add_test!(test_powi_constants);
+            add_test!(test_ldexp);
             add_test!(test_max);
             add_test!(test_min);
             add_test!(test_atan2);
@@ -1401,6 +1495,7 @@ macro_rules! testgen_binary_untyped {
             add_test!(test_powi_unsigned);
             add_test!(test_powi_negative_near_one);
             add_test!(test_signed_remainder);
+            add_test!(test_float_remainder);
             add_test!(test_self_div);
 
             #[$crate::runtime_tests::test_log::test]

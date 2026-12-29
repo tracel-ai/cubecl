@@ -34,8 +34,8 @@ extern "C" char *cubecl_link_device_bitcode(LLVMModuleRef dest,
   auto buffer =
       llvm::MemoryBuffer::getMemBuffer(llvm::StringRef(data, len), "device-lib",
                                        /*RequiresNullTerminator=*/false);
-  auto parsed =
-      llvm::parseBitcodeFile(buffer->getMemBufferRef(), module.getContext());
+  auto parsed = llvm::getOwningLazyBitcodeModule(
+      std::move(buffer), module.getContext(), /*ShouldLazyLoadMetadata=*/true);
   if (!parsed) {
     return owned("parsing device bitcode: " +
                  llvm::toString(parsed.takeError()));

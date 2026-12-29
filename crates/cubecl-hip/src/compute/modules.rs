@@ -1,27 +1,22 @@
-//! The half of HIP's compilation that runs where the server does: the
-//! compilation stores, and the modules loaded from what they hold.
+//! The half of HIP's compilation that runs on the device thread: building the
+//! sharing and persistence descriptor, and loading code objects into the active device.
 
 use crate::compiler::HipBackend;
 use crate::compute::artifact::{HipArtifact, HipArtifactCompiler};
 use crate::compute::status::checked;
 use cubecl_core::prelude::*;
 use cubecl_server::compiler::{
-    ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget, StoreNames,
+    ArtifactId, ArtifactRoot, CompilationError, CompilationScope, DeviceLoader, DirectPreparation,
+    PersistenceSpec, StoreNames, TargetDescriptor,
 };
+use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
 use std::ffi::CString;
 use std::sync::Arc;
 
-/// Loads HIP modules for one device, from the compilation store when it holds
-/// the kernel and from [`HipArtifactCompiler`] when it does not.
-#[derive(Debug)]
-pub(crate) struct HipModules {
-    compiler: HipArtifactCompiler,
-    /// Code objects kept by kernel and by C++ source, so a kernel expanding
-    /// to text already compiled skips HIP RTC. The LLVM backend emits a code
-    /// object directly, so there is no source to keep it by.
-    store: ArtifactStore<HipArtifact>,
-}
+/// Loads HIP modules on one device thread.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HipDeviceLoader;
 
 /// A loaded HIP module and what launching its kernel needs.
 #[derive(Debug, Clone)]
@@ -44,7 +39,14 @@ pub struct HipCompiledKernel {
     pub io: Option<Arc<[BufferIOAttr]>>,
 }
 
-impl HipModules {
+impl HipDeviceLoader {
+    /// Creates a new HIP device loader.
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Builds the cross-device sharing scope and persistent store specification for a HIP target.
+    ///
     /// `fingerprint` is the one the runtime already published on
     /// [`DeviceProperties::identity`], rather than one rebuilt here: the
     /// namespace a kernel is cached under and the identity a bundle is stamped
@@ -54,48 +56,44 @@ impl HipModules {
     /// `backend` is which one compiles here; see [`cache_namespace`].
     ///
     /// [`DeviceProperties::identity`]: cubecl_core::ir::DeviceProperties::identity
-    pub fn new(compiler: HipArtifactCompiler, fingerprint: String, backend: HipBackend) -> Self {
-        let fingerprint = cache_namespace(&fingerprint, backend);
+    ///
+    /// # Assumptions
+    ///
+    /// `fingerprint` matches the compiler's device architecture and target options.
+    pub fn target_descriptor(
+        fingerprint: &str,
+        backend: HipBackend,
+        opt_level: OptimizationLevel,
+    ) -> TargetDescriptor {
+        let fingerprint = cache_namespace(fingerprint, backend, opt_level);
+        let scope = CompilationScope::from_root(ArtifactRoot::Hip, &fingerprint);
 
-        Self {
-            compiler,
-            store: ArtifactStore::with_sources(
-                StoreNames {
+        TargetDescriptor {
+            scope: Some(scope),
+            persistence: PersistenceSpec::ByKernelAndSource {
+                names: StoreNames {
                     kernels: ArtifactRoot::Hip,
                     sources: ArtifactRoot::HipSources,
                 },
                 fingerprint,
-            ),
+            },
         }
     }
 }
 
-impl CompilationTarget for HipModules {
+impl DeviceLoader for HipDeviceLoader {
     type Compiler = HipArtifactCompiler;
+    type Preparer = DirectPreparation<(), HipArtifact>;
     type Loaded = HipCompiledKernel;
-
-    fn compiler(&self) -> &HipArtifactCompiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
-        self.store.persists()
-    }
-
-    fn stored(&mut self, id: &ArtifactId<()>) -> Option<HipArtifact> {
-        self.store.take(&id.kernel)
-    }
-
-    fn stored_for_source(&mut self, source: &str) -> Option<HipArtifact> {
-        self.store.take_by_source(source)
-    }
 
     fn load(
         &mut self,
         id: &ArtifactId<()>,
+        _prepared: (),
         artifact: &HipArtifact,
     ) -> Result<HipCompiledKernel, CompilationError> {
-        let func_name = CString::new(artifact.entrypoint_name.clone()).unwrap();
+        let func_name = CString::new(artifact.entrypoint_name.clone())
+            .expect("kernel entrypoint name should not contain interior nul bytes");
 
         // Create the HIP module
         let mut module: cubecl_hip_sys::hipModule_t = std::ptr::null_mut();
@@ -124,33 +122,112 @@ impl CompilationTarget for HipModules {
             io: artifact.io.clone().map(Arc::from),
         })
     }
-
-    fn store(&mut self, id: &ArtifactId<()>, artifact: HipArtifact, source: Option<&str>) -> bool {
-        self.store.keep(&id.kernel, artifact, source)
-    }
 }
 
 /// The namespace a backend's compiled artifacts live under.
 ///
 /// Both backends emit AMD code objects, so without the backend in the key a stale
 /// artifact from one would load and run happily under the other — tests passing
-/// while measuring nothing.
-fn cache_namespace(fingerprint: &str, backend: HipBackend) -> String {
-    let backend = match backend {
-        HipBackend::Cpp => "cpp",
-        HipBackend::Llvm => "llvm",
-    };
-    format!("{fingerprint}-{backend}")
+/// while measuring nothing. Non-default LLVM optimization levels get their own
+/// namespace so lower-optimization binaries never serve default `O3` runs.
+fn cache_namespace(fingerprint: &str, backend: HipBackend, opt_level: OptimizationLevel) -> String {
+    match backend {
+        #[cfg(feature = "cpp")]
+        HipBackend::Cpp => format!("{fingerprint}-cpp"),
+        HipBackend::Llvm => opt_level.tag_namespace(&format!("{fingerprint}-llvm"), '-'),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use cubecl_server::config::compilation::OptimizationLevel;
+
     /// See [`super::cache_namespace`] for why this must hold.
+    #[cfg(feature = "cpp")]
     #[test]
     fn cache_namespace_separates_backends() {
         assert_ne!(
-            super::cache_namespace("gfx1201-abc", crate::compiler::HipBackend::Cpp),
-            super::cache_namespace("gfx1201-abc", crate::compiler::HipBackend::Llvm),
+            super::cache_namespace(
+                "gfx1201-abc",
+                crate::compiler::HipBackend::Cpp,
+                OptimizationLevel::O3
+            ),
+            super::cache_namespace(
+                "gfx1201-abc",
+                crate::compiler::HipBackend::Llvm,
+                OptimizationLevel::O3
+            ),
+        );
+    }
+
+    #[test]
+    fn cache_namespace_separates_opt_levels() {
+        assert_eq!(
+            super::cache_namespace(
+                "gfx1201-abc",
+                crate::compiler::HipBackend::Llvm,
+                OptimizationLevel::O3
+            ),
+            "gfx1201-abc-llvm"
+        );
+        assert_ne!(
+            super::cache_namespace(
+                "gfx1201-abc",
+                crate::compiler::HipBackend::Llvm,
+                OptimizationLevel::O3
+            ),
+            super::cache_namespace(
+                "gfx1201-abc",
+                crate::compiler::HipBackend::Llvm,
+                OptimizationLevel::O1
+            ),
+        );
+    }
+
+    #[cfg(feature = "cpp")]
+    #[test]
+    fn cpp_cache_namespace_ignores_opt_level() {
+        let base = super::cache_namespace(
+            "gfx1201-abc",
+            crate::compiler::HipBackend::Cpp,
+            OptimizationLevel::O3,
+        );
+        for level in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+        ] {
+            assert_eq!(
+                super::cache_namespace("gfx1201-abc", crate::compiler::HipBackend::Cpp, level),
+                base,
+                "{level}"
+            );
+        }
+    }
+
+    #[test]
+    fn target_descriptor_sets_hip_persistence_and_scope() {
+        let descriptor = super::HipDeviceLoader::target_descriptor(
+            "gfx1201-abc",
+            crate::compiler::HipBackend::Llvm,
+            OptimizationLevel::O3,
+        );
+        assert_eq!(
+            descriptor.scope,
+            Some(cubecl_server::compiler::CompilationScope::from_root(
+                cubecl_server::compiler::ArtifactRoot::Hip,
+                "gfx1201-abc-llvm",
+            )),
+        );
+        assert_eq!(
+            descriptor.persistence,
+            cubecl_server::compiler::PersistenceSpec::ByKernelAndSource {
+                names: cubecl_server::compiler::StoreNames {
+                    kernels: cubecl_server::compiler::ArtifactRoot::Hip,
+                    sources: cubecl_server::compiler::ArtifactRoot::HipSources,
+                },
+                fingerprint: "gfx1201-abc-llvm".to_string(),
+            }
         );
     }
 }

@@ -1,15 +1,16 @@
-//! The half of Metal's compilation that needs the server: the MSL store, and
-//! the pipelines it hands out.
+//! Device-thread loader for Metal compute pipelines and target descriptor construction.
 
-use crate::compute::artifact::{MetalArtifact, MetalArtifactCompiler, MslCacheEntry};
-use cubecl_core::prelude::*;
+use crate::compute::artifact::{MetalArtifactCompiler, MslCacheEntry};
+use crate::compute::preparer::MetalPipelinePreparer;
+use cubecl_core::prelude::CubeDim;
 use cubecl_server::compiler::{
-    ArtifactId, ArtifactRoot, ArtifactStore, CompilationError, CompilationTarget,
+    ArtifactId, ArtifactRoot, CompilationError, CompilationScope, DeviceLoader, PersistenceSpec,
+    TargetDescriptor,
 };
 use cubecl_server::kernel::BufferIOAttr;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLComputePipelineState, MTLDevice, MTLSize};
+use objc2_metal::{MTLComputePipelineState, MTLSize};
 
 /// A compute pipeline and what launching it needs.
 #[derive(Debug, Clone)]
@@ -35,70 +36,47 @@ impl MetalCompiledKernel {
     }
 }
 
-/// Builds Metal pipelines for one device, from the MSL store when it holds the
-/// kernel and from [`MetalArtifactCompiler`] when it does not.
-#[derive(Debug)]
-pub(crate) struct MetalPipelines {
-    compiler: MetalArtifactCompiler,
-    /// MSL kept between runs, which saves the compilation to MSL; the
-    /// driver still builds the library from it.
-    msl_store: ArtifactStore<MslCacheEntry>,
-}
+/// Device-thread loader receiving Metal compute pipelines prepared by [`MetalPipelinePreparer`].
+#[derive(Debug, Default)]
+pub struct MetalDeviceLoader;
 
-impl MetalPipelines {
-    pub fn new(compiler: MetalArtifactCompiler) -> Self {
-        // The MSL is emitted from device-derived compilation options and
-        // validated against the device's shared-memory limit, so the device
-        // name is what keeps a bundle shipped across machines from serving
-        // sources built for another GPU.
-        let device_key = compiler.device().name().to_string();
+impl MetalDeviceLoader {
+    /// Creates a new Metal device loader.
+    pub fn new() -> Self {
+        Self
+    }
 
-        Self {
-            compiler,
-            msl_store: ArtifactStore::new(ArtifactRoot::Metal, format!("msl_{device_key}")),
+    /// Builds the compilation target descriptor scoped to `device_key`.
+    ///
+    /// The MSL is emitted from device-derived compilation options and validated against the
+    /// device's shared-memory limit, so the device name keeps artifacts compiled for another GPU
+    /// isolated across both cross-device sharing and persistent storage.
+    pub fn target_descriptor(device_key: &str) -> TargetDescriptor {
+        let fingerprint = format!("msl_{device_key}");
+        TargetDescriptor {
+            scope: Some(CompilationScope::from_root(
+                ArtifactRoot::Metal,
+                &fingerprint,
+            )),
+            persistence: PersistenceSpec::ByKernel {
+                root: ArtifactRoot::Metal,
+                fingerprint,
+            },
         }
     }
 }
 
-impl CompilationTarget for MetalPipelines {
+impl DeviceLoader for MetalDeviceLoader {
     type Compiler = MetalArtifactCompiler;
+    type Preparer = MetalPipelinePreparer;
     type Loaded = MetalCompiledKernel;
 
-    fn compiler(&self) -> &MetalArtifactCompiler {
-        &self.compiler
-    }
-
-    fn persists(&self) -> bool {
-        self.msl_store.persists()
-    }
-
-    fn stored(&mut self, id: &ArtifactId<()>) -> Option<MetalArtifact> {
-        let entry = self.msl_store.take(&id.kernel)?;
-        Some(MetalArtifact {
-            entry,
-            pipeline: None,
-        })
-    }
-
-    /// The pipeline finalizing built, or, for MSL read from the store, the
-    /// one the driver builds now.
     fn load(
         &mut self,
         _id: &ArtifactId<()>,
-        artifact: &MetalArtifact,
+        prepared: MetalCompiledKernel,
+        _artifact: &MslCacheEntry,
     ) -> Result<MetalCompiledKernel, CompilationError> {
-        match &artifact.pipeline {
-            Some(pipeline) => Ok(pipeline.clone()),
-            None => self.compiler.build(&artifact.entry),
-        }
-    }
-
-    fn store(
-        &mut self,
-        id: &ArtifactId<()>,
-        artifact: MetalArtifact,
-        _source: Option<&str>,
-    ) -> bool {
-        self.msl_store.keep(&id.kernel, artifact.entry, None)
+        Ok(prepared)
     }
 }

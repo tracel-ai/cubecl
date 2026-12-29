@@ -67,6 +67,6 @@ impl RuntimeConfig for CubeClRuntimeConfig {
 
     #[cfg(std_io)]
     fn override_from_env(self) -> Self {
-        super::env::override_from_env(self)
+        super::env::EnvOverrider.override_config(self)
     }
 }

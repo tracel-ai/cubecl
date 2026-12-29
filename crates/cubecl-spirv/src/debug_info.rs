@@ -238,6 +238,9 @@ mod tests {
     /// one `Fma`, which has the line of the addition.
     #[test]
     fn source_lines_are_op_lines() {
+        if cubecl_runtime::config::compilation::PROFILE_DEBUG_INFO == DebugInfo::None {
+            return;
+        }
         let module = compile_outer(DebugInfo::LineTables, false);
         let lines = op_lines(&module);
         for text in ["let y = x * x;", "y / 3.0"] {

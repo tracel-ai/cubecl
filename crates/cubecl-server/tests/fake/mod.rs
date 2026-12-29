@@ -9,20 +9,21 @@ use cubecl_ir::MemoryDeviceProperties;
 use cubecl_server::{
     command::{CopyLayout, DeviceResource, DeviceStream, Driver, GraphDriver, HostResource},
     id::KernelId,
+    info_memory::{InfoMemory, SlotReuse},
     logging::ServerLogger,
     memory_management::{
         ErrorGraph, FailureId, ManagedMemoryBinding, MemoryConfiguration, MemoryManagement,
         MemoryManagementOptions,
         drop_queue::{PendingDropQueue, StreamSyncer},
     },
-    metadata_cache::{MetadataCachePolicy, MetadataInfoCache},
-    server::{BufferBinding, DeviceCaptures, Handle, IoError, LaunchError, ServerError},
+    server::{BufferBinding, DeviceCaptures, IoError, LaunchError, ServerError},
     storage::{BytesStorage, StorageAllocator, StorageHandle, StorageId},
-    stream::{EventStreamBackend, StreamCapture, StreamMemory},
+    stream::{EventStreamSyncer, StreamCapture, Tainter},
 };
 use std::cell::Cell;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -72,14 +73,22 @@ impl StorageAllocator for FlakyStorage {
 #[derive(Debug)]
 pub struct Fake;
 
-#[derive(Debug)]
-pub struct FakeBackend;
+/// The fake's streams, which share one record of the device's captures, as a real backend's do.
+#[derive(Debug, Default)]
+pub struct FakeEventStreamSyncer {
+    captures: DeviceCaptures,
+}
 
 pub struct FakeFence;
 
 impl StreamSyncer for FakeFence {
     fn sync_host(self) -> Result<(), ServerError> {
         Ok(())
+    }
+
+    /// The fake device runs nothing asynchronously, so every fence is passed.
+    fn is_reached(&self) -> Result<bool, ServerError> {
+        Ok(true)
     }
 }
 
@@ -88,7 +97,9 @@ pub struct FakeStream {
     host_memory: MemoryManagement<BytesStorage>,
     drop_queue: PendingDropQueue<FakeFence>,
     capturing: StreamCapture,
-    info_cache: MetadataInfoCache<Handle>,
+    info_memory: InfoMemory<FlakyStorage>,
+    /// Holds back the events this stream records until it opens.
+    pub release_gate: Option<Arc<AtomicBool>>,
 }
 
 impl fmt::Debug for FakeStream {
@@ -97,7 +108,7 @@ impl fmt::Debug for FakeStream {
     }
 }
 
-impl StreamMemory for FakeStream {
+impl Tainter for FakeStream {
     fn failure(&self, binding: &BufferBinding) -> Option<FailureId> {
         self.device_memory.failure(&binding.memory, binding.range())
     }
@@ -119,7 +130,11 @@ impl DeviceStream for FakeStream {
     type HostStorage = BytesStorage;
     type Signal = ();
 
-    fn device_memory(&mut self) -> &mut MemoryManagement<Self::DeviceStorage> {
+    fn device_memory(&self) -> &MemoryManagement<Self::DeviceStorage> {
+        &self.device_memory
+    }
+
+    fn device_memory_mut(&mut self) -> &mut MemoryManagement<Self::DeviceStorage> {
         &mut self.device_memory
     }
 
@@ -131,12 +146,20 @@ impl DeviceStream for FakeStream {
         &mut self.drop_queue
     }
 
-    fn capturing(&mut self) -> &mut StreamCapture {
+    fn capturing(&self) -> &StreamCapture {
+        &self.capturing
+    }
+
+    fn capturing_mut(&mut self) -> &mut StreamCapture {
         &mut self.capturing
     }
 
-    fn info_cache(&mut self) -> &mut MetadataInfoCache<Handle> {
-        &mut self.info_cache
+    fn info_memory(&self) -> &InfoMemory<FlakyStorage> {
+        &self.info_memory
+    }
+
+    fn info_memory_mut(&mut self) -> &mut InfoMemory<FlakyStorage> {
+        &mut self.info_memory
     }
 
     fn signal(&self) -> Self::Signal {}
@@ -160,17 +183,22 @@ fn memory<S: StorageAllocator + Default>(name: &'static str) -> MemoryManagement
     )
 }
 
-impl EventStreamBackend for FakeBackend {
+impl EventStreamSyncer for FakeEventStreamSyncer {
     type Stream = FakeStream;
-    type Event = ();
+    type Event = Option<Arc<AtomicBool>>;
 
     fn create_stream(&self) -> Result<Self::Stream, ServerError> {
         Ok(FakeStream {
             device_memory: memory("device"),
             host_memory: memory("host"),
             drop_queue: Default::default(),
-            capturing: StreamCapture::new(&DeviceCaptures::default()),
-            info_cache: MetadataInfoCache::new(MetadataCachePolicy::default()),
+            capturing: StreamCapture::new(&self.captures),
+            release_gate: None,
+            info_memory: InfoMemory::new(
+                FlakyStorage::default(),
+                &MemoryDeviceProperties::new(512 * MIB, 32),
+                SlotReuse::StreamOrdered,
+            ),
         })
     }
 
@@ -178,23 +206,30 @@ impl EventStreamBackend for FakeBackend {
         0
     }
 
-    fn flush(_stream: &mut Self::Stream, _failures: &mut ErrorGraph) -> Self::Event {}
+    fn flush(stream: &mut Self::Stream) -> Self::Event {
+        stream.release_gate.clone()
+    }
 
-    fn wait_event(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
+    fn sync_device(_stream: &mut Self::Stream, _event: Self::Event) -> Result<(), ServerError> {
         Ok(())
     }
 
-    fn wait_event_sync(_event: Self::Event) -> Result<(), ServerError> {
+    fn sync_host(event: Self::Event) -> Result<(), ServerError> {
+        event.iter().for_each(|gate| {
+            while !gate.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
         Ok(())
     }
 
-    fn capturing(stream: &mut Self::Stream) -> &mut StreamCapture {
+    fn capturing_mut(stream: &mut Self::Stream) -> &mut StreamCapture {
         &mut stream.capturing
     }
 }
 
 impl Driver for Fake {
-    type Backend = FakeBackend;
+    type Backend = FakeEventStreamSyncer;
     type Stream = FakeStream;
     type Context = ();
     type LaunchArgs = ();
@@ -257,6 +292,8 @@ impl Driver for Fake {
 
 impl GraphDriver for Fake {
     type Executable = ();
+
+    const HOST_WAIT_VOIDS_CAPTURE: bool = true;
 
     fn begin(_stream: &mut Self::Stream) -> Result<(), ServerError> {
         Ok(())

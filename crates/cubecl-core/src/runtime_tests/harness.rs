@@ -443,12 +443,230 @@ pub fn test_harness_generic<R: Runtime>() {
     assert_eq!(truncate_sub::harness::<R, f32, i32>(2.75, 3), -1);
 }
 
+#[cube(harness(always))]
+fn tripled(x: u32) -> usize {
+    usize::cast_from(x) * 3
+}
+
+#[cube(harness(always))]
+fn index_and_twice(x: u32) -> (usize, u32) {
+    (usize::cast_from(x), x * 2)
+}
+
+/// A returned `usize` comes back whatever the kernel's address width.
+pub fn test_harness_address_return<R: Runtime>() {
+    assert_eq!(tripled::harness::<R>(14), 42);
+    assert_eq!(index_and_twice::harness::<R>(5), (5, 10));
+}
+
+#[cube(harness(always))]
+fn choose(flag: bool, a: u32, b: u32) -> u32 {
+    if flag { a } else { b }
+}
+
+#[cube(harness(always))]
+fn both(lhs: bool, rhs: bool) -> bool {
+    lhs && rhs
+}
+
+/// A truth goes up as a `u32` and is one again in the kernel.
+pub fn test_harness_bool_input<R: Runtime>() {
+    assert_eq!(choose::harness::<R>(true, 1, 2), 1);
+    assert_eq!(choose::harness::<R>(false, 1, 2), 2);
+    assert!(both::harness::<R>(true, true));
+    assert!(!both::harness::<R>(true, false));
+}
+
+/// A struct whose fields are an address and a truth.
+#[derive(CubeType, CubeLaunch, CubeHarness, Clone, Copy, Debug, PartialEq)]
+#[cube(harness(always))]
+pub struct Cursor {
+    index: usize,
+    open: bool,
+}
+
+#[cube(harness(always))]
+fn advance(cursor: Cursor, step: usize) -> Cursor {
+    Cursor {
+        index: cursor.index + step,
+        open: !cursor.open,
+    }
+}
+
+/// A cube type's `usize` and `bool` fields cross both ways.
+pub fn test_harness_address_and_bool_fields<R: Runtime>() {
+    assert_eq!(
+        advance::harness::<R>(
+            Cursor {
+                index: 4,
+                open: true
+            },
+            3
+        ),
+        Cursor {
+            index: 7,
+            open: false
+        }
+    );
+}
+
+#[cube(harness(always))]
+fn spread<F: Float>(range: (u32, u32), nested: (bool, (F, Pair))) -> (u32, F) {
+    let (flag, (scale, pair)) = nested;
+    let width = range.1 - range.0;
+    let width = if flag { width + pair.a } else { width };
+    (width, scale * F::cast_from(pair.b))
+}
+
+/// A tuple crosses element by element, nested tuples, generics and cube types included.
+pub fn test_harness_tuple_input<R: Runtime>() {
+    assert_eq!(
+        spread::harness::<R, f32>((3, 10), (true, (0.5, Pair { a: 2, b: -4 }))),
+        (9, -2.0)
+    );
+    assert_eq!(
+        spread::harness::<R, f32>((3, 10), (false, (2.0, Pair { a: 2, b: 3 }))),
+        (7, 6.0)
+    );
+}
+
+/// A list of comptime length, with a hand-written expand: each entry is its own value, so the
+/// type can't be launched as it is.
+pub struct Extents;
+
+pub struct ExtentsExpand {
+    /// The entries, read by their comptime index.
+    values: alloc::vec::Vec<NativeExpand<u32>>,
+}
+
+impl CubeType for Extents {
+    type ExpandType = ExtentsExpand;
+}
+
+impl Clone for ExtentsExpand {
+    fn clone(&self) -> Self {
+        Self {
+            values: self.values.clone(),
+        }
+    }
+}
+
+impl CubeDebug for ExtentsExpand {}
+
+impl ExpandTypeClone for ExtentsExpand {
+    fn clone_unchecked(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl IntoExpand for ExtentsExpand {
+    type Expand = Self;
+    fn into_expand(self, _scope: &Scope) -> Self {
+        self
+    }
+}
+
+impl AsRefExpand for ExtentsExpand {
+    fn __expand_ref_method(&self, _scope: &Scope) -> &Self {
+        self
+    }
+}
+
+impl AsMutExpand for ExtentsExpand {
+    fn __expand_ref_mut_method(&mut self, _scope: &Scope) -> &mut Self {
+        self
+    }
+}
+
+impl PlaceExpand for ExtentsExpand {
+    fn create_mut_place(self, _: &Scope) -> Self {
+        self
+    }
+    fn read_place(self, _: &Scope) -> Self {
+        self
+    }
+}
+
+#[cube]
+impl Extents {
+    /// The entry at comptime `i`.
+    pub fn at(&self, #[comptime] i: usize) -> u32 {
+        intrinsic!(|_| self.values[i])
+    }
+
+    /// The comptime length.
+    #[allow(clippy::len_without_is_empty)] // The length is known as the kernel compiles.
+    pub fn len(&self) -> comptime_type!(usize) {
+        intrinsic!(|_| self.values.len())
+    }
+}
+
+/// The entries go up as a sequence of scalars, one per entry, and become the list again in the
+/// kernel.
+impl HarnessInput for Extents {
+    type Carrier = Sequence<u32>;
+    type Host = alloc::vec::Vec<u32>;
+
+    fn carrier_arg(host: Self::Host) -> SequenceArg<u32> {
+        host.into_iter().collect()
+    }
+
+    fn __expand_from_carrier(_scope: &Scope, carrier: SequenceExpand<u32>) -> ExtentsExpand {
+        ExtentsExpand {
+            values: carrier.into_iter().collect(),
+        }
+    }
+}
+
+#[cube(harness(always))]
+fn volume(extents: Extents) -> u32 {
+    let mut total = 1u32;
+    #[unroll]
+    for i in 0..extents.len() {
+        total *= extents.at(i);
+    }
+    total
+}
+
+/// A cube type with a hand-written expand crosses through its `HarnessInput` carrier.
+pub fn test_harness_carried_input<R: Runtime>() {
+    assert_eq!(volume::harness::<R>(vec![2, 3, 4]), 24);
+    assert_eq!(volume::harness::<R>(vec![5]), 5);
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_harness {
     () => {
         mod harness {
             use super::*;
+
+            #[$crate::runtime_tests::test_log::test]
+            fn harness_address_return() {
+                cubecl_core::runtime_tests::harness::test_harness_address_return::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn harness_bool_input() {
+                cubecl_core::runtime_tests::harness::test_harness_bool_input::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn harness_address_and_bool_fields() {
+                cubecl_core::runtime_tests::harness::test_harness_address_and_bool_fields::<
+                    TestRuntime,
+                >();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn harness_tuple_input() {
+                cubecl_core::runtime_tests::harness::test_harness_tuple_input::<TestRuntime>();
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn harness_carried_input() {
+                cubecl_core::runtime_tests::harness::test_harness_carried_input::<TestRuntime>();
+            }
 
             #[$crate::runtime_tests::test_log::test]
             fn harness_bool() {
