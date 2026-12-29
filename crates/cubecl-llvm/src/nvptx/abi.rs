@@ -98,4 +98,8 @@ impl TargetLowering for NvptxLowering {
     fn native_decodes(&self) -> &'static [NativeDecode] {
         crate::nvptx::native_decode::native_decodes(&self.arch)
     }
+
+    fn fast_f16(&self) -> bool {
+        self.arch.version() >= 70
+    }
 }

@@ -27,4 +27,10 @@ pub trait TargetLowering {
     fn native_decodes(&self) -> &'static [NativeDecode] {
         &[]
     }
+
+    /// Whether the target has native `f16` arithmetic fast enough to decode fp8 through `f16`
+    /// placement.
+    fn fast_f16(&self) -> bool {
+        false
+    }
 }
