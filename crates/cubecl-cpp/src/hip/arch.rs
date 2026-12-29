@@ -24,22 +24,11 @@ impl Architecture for AMDArchitecture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hip::mma::HipCmmaCompiler;
 
     #[test]
     fn gfx103_rdna2_has_no_wmma() {
         assert!(!AMDArchitecture::GFX103.is_wmma_capable());
-        assert!(
-            HipCmmaCompiler::RocWmma
-                .supported_cmma_combinations(&AMDArchitecture::GFX103)
-                .is_empty()
-        );
         assert!(AMDArchitecture::GFX11.is_wmma_capable());
         assert!(AMDArchitecture::GFX12.is_wmma_capable());
-        assert!(
-            !HipCmmaCompiler::RocWmma
-                .supported_cmma_combinations(&AMDArchitecture::GFX11)
-                .is_empty()
-        );
     }
 }

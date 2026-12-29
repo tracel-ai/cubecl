@@ -533,6 +533,30 @@ pub(crate) fn byte_permutes_kernel() -> impl CubeKernel {
     )
 }
 
+#[cfg(feature = "nvptx")]
+#[cube(launch)]
+fn packed_dot_products(a: &[i32], b: &[i32], sums: &mut [i32]) {
+    let unit = UNIT_POS as usize;
+    sums[unit] = dp4a(a[unit], b[unit], sums[unit]);
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn packed_dot_products_kernel() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(32),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    packed_dot_products::PackedDotProducts::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
 /// A store to global memory and one to shared memory ahead of a cube barrier, and a load of each
 /// past it.
 #[cfg(feature = "amdgpu")]
@@ -1568,11 +1592,11 @@ pub(crate) fn plane_group_pipeline_kernel() -> impl CubeKernel {
         AddressType::U32,
     );
     let mut props = (*device_properties(32)).clone();
-    props.features.matmul.wgmma.extend(
-        crate::nvptx::wgmma::configs(cubecl_core::ir::nvidia::SmArch::new(90, true))
-            .iter()
-            .copied(),
-    );
+    props
+        .features
+        .matmul
+        .wgmma
+        .extend(cubecl_core::ir::nvidia::SmArch::HOPPER.supported_wgmma_combinations());
     plane_group_pipeline::PlaneGroupPipeline::new(
         settings,
         Arc::new(props),
@@ -1614,11 +1638,11 @@ pub(crate) fn plane_group_short_tile_kernel() -> impl CubeKernel {
         AddressType::U32,
     );
     let mut props = (*device_properties(32)).clone();
-    props.features.matmul.wgmma.extend(
-        crate::nvptx::wgmma::configs(cubecl_core::ir::nvidia::SmArch::new(90, true))
-            .iter()
-            .copied(),
-    );
+    props
+        .features
+        .matmul
+        .wgmma
+        .extend(cubecl_core::ir::nvidia::SmArch::HOPPER.supported_wgmma_combinations());
     plane_group_short_tile::PlaneGroupShortTile::new(
         settings,
         Arc::new(props),

@@ -357,9 +357,7 @@ impl WgpuCompiler for MslCompiler {
     }
 
     fn target_properties(&self) -> TargetProperties {
-        TargetProperties {
-            mma: cubecl_cpp::metal::mma::mma_properties_metal(),
-        }
+        cubecl_ir::devices::metal::MetalDeviceReport::target_properties()
     }
 
     fn compile_kernel(

@@ -11,7 +11,11 @@ use cubecl_ir::{
 };
 use pliron::{
     attribute::{Attribute, attr_cast},
-    builtin::{attributes::IntegerAttr, ops::ConstantOp, types::IntegerType},
+    builtin::{
+        attributes::IntegerAttr,
+        ops::ConstantOp,
+        types::{IntegerType, Signedness},
+    },
 };
 
 use crate::compiler::wgsl::{
@@ -205,6 +209,26 @@ pub fn fmt_cast_to(ctx: &Context, value: Value, to: TypeHandle) -> String {
         let to_ty = to.to_wgsl(ctx);
         let bitcast_ty = bitcast_ty.to_wgsl(ctx);
         return format!("{to_ty}(bitcast<{bitcast_ty}>({}))", value.name(ctx));
+    }
+
+    // Naga's SPIR-V extends a number by the sign of the type it becomes, not by that of the type it
+    // has. So it first becomes a 64-bit number of its own sign.
+    // Workaround for https://github.com/gfx-rs/wgpu/issues/10817
+    let from_signed = from_elem.is_signed_int(ctx);
+    let is_32bit = from_elem.is_int_of_width(ctx, 32) || from_elem.is_index(ctx);
+    let is_64bit_target = to_elem.is_int_of_width(ctx, 64);
+    if is_32bit && is_64bit_target && from_signed != to_elem.is_signed_int(ctx) {
+        let signedness = match from_signed {
+            true => Signedness::Signed,
+            false => Signedness::Unsigned,
+        };
+        let wide_elem = IntegerType::get(ctx, 64, signedness);
+        let wide_ty = same_vec_with_elem(ctx, from, wide_elem.into()).to_wgsl(ctx);
+        return format!(
+            "bitcast<{}>({wide_ty}({}))",
+            to.to_wgsl(ctx),
+            value.name(ctx)
+        );
     }
 
     // WGSL doesn't support direct bool to f16 casts, can go through f32 first.

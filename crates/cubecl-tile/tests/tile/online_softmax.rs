@@ -139,6 +139,7 @@ fn plane_attention<E: Float>(
                     &v_p,
                     Semiring::SumProd,
                     Scratch::OneTile,
+                    comptime!(None),
                 ),
                 false => out
                     .at(&plane)

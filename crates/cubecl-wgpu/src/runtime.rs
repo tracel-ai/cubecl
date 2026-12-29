@@ -263,10 +263,18 @@ fn backend_candidates(backend: WgpuBackend) -> alloc::vec::Vec<wgpu::Backend> {
     }
 }
 
-/// The instance each backend's devices come up on, kept so a device going away never destroys
-/// one. Locked whenever an instance is created or dropped: the Vulkan loader crashes when
-/// instances come and go on several threads at once.
-static INSTANCES: Mutex<Vec<(wgpu::Backend, wgpu::Instance)>> = Mutex::new(Vec::new());
+/// An instance limited to one backend.
+struct KeptInstance {
+    backend: wgpu::Backend,
+    flags: InstanceFlags,
+    instance: wgpu::Instance,
+}
+
+/// The instances adapters are listed from and devices come up on. Kept because creating one loads
+/// every driver, and so a device going away never destroys one. Locked whenever an instance is
+/// created or dropped: the Vulkan loader crashes when instances come and go on several threads at
+/// once.
+static INSTANCES: Mutex<Vec<KeptInstance>> = Mutex::new(Vec::new());
 
 /// The adapters `backend` has on this machine, asked through an instance limited to it.
 #[cfg(not(target_family = "wasm"))]
@@ -303,18 +311,26 @@ fn describe_adapter(adapter: &wgpu::Adapter) -> DeviceDescription {
 
 /// What `inspect` makes of the adapters `backend` has on this machine.
 ///
-/// The adapters are only lent: each keeps the instance it came from alive, and that instance
-/// has to be dropped here, under the [`INSTANCES`] lock.
+/// An instance without adapters is dropped, since it never sees a driver installed later. So is an
+/// `OpenGL` one, whose listing takes the context its devices draw with. The adapters are only lent:
+/// each keeps its instance alive, and that instance has to be dropped here, under the
+/// [`INSTANCES`] lock.
 #[cfg(not(target_family = "wasm"))]
 fn probe_with<R>(backend: wgpu::Backend, inspect: impl FnOnce(&[wgpu::Adapter]) -> R) -> R {
-    let _instances = INSTANCES.lock();
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: backend.into(),
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    inspect(&future::block_on(
-        instance.enumerate_adapters(backend.into()),
-    ))
+    let flags = InstanceFlags::default();
+    let mut instances = INSTANCES.lock();
+    let kept = kept_instance(&instances, backend, flags).filter(|_| backend != wgpu::Backend::Gl);
+    let is_new = kept.is_none();
+    let instance = kept.unwrap_or_else(|| new_instance(backend, flags));
+    let adapters = future::block_on(instance.enumerate_adapters(backend.into()));
+    if is_new && backend != wgpu::Backend::Gl && !adapters.is_empty() {
+        instances.push(KeptInstance {
+            backend,
+            flags,
+            instance: instance.clone(),
+        });
+    }
+    inspect(&adapters)
 }
 
 /// The graphics API a device on `backend` comes up on.
@@ -732,6 +748,16 @@ fn try_create_compute_server<C: WgpuCompiler>(
         adapter_info.subgroup_max_size = 128;
     }
 
+    #[cfg(feature = "spirv")]
+    let plane_size = backend::vulkan::plane_size::PlaneSizer::plane_size(&setup.device);
+    #[cfg(not(feature = "spirv"))]
+    let plane_size: Option<u32> = None;
+    #[cfg(feature = "spirv")]
+    {
+        adapter_info.subgroup_min_size = plane_size.unwrap_or(adapter_info.subgroup_min_size);
+        adapter_info.subgroup_max_size = plane_size.unwrap_or(adapter_info.subgroup_max_size);
+    }
+
     // WebGPU states no capacity. `register_features` fills it in where the
     // backend's own API states one and this build enabled that backend:
     // `spirv` for Vulkan, `msl` for Metal.
@@ -798,7 +824,13 @@ fn try_create_compute_server<C: WgpuCompiler>(
     // SPIR-V store on. Reported unconditionally, even in a WGSL-only build that
     // persists no compiled code: the measurement caches (autotune, throughput)
     // are named by it beside the adapter name, which alone is not an identity.
-    let fingerprint = format!("spirv_{}_{}", adapter_info.vendor, adapter_info.device);
+    // A requested plane size is part of it, since what was measured under the driver's own choice
+    // does not hold at another width.
+    let requested_plane = plane_size.map_or_else(String::new, |size| format!("_plane{size}"));
+    let fingerprint = format!(
+        "spirv_{}_{}{requested_plane}",
+        adapter_info.vendor, adapter_info.device
+    );
 
     let mut device_props = DeviceProperties::new(
         Default::default(),
@@ -840,8 +872,8 @@ fn try_create_compute_server<C: WgpuCompiler>(
             backend::vulkan::host_memory::HostImporter::new(&setup.device).has_extension();
     }
 
-    // PATCH: remove once wgpu supports `VK_EXT_subgroup_size_control` and this runtime requires
-    // full subgroups, so the adapter commits to an exact width on its own.
+    // PATCH: remove once wgpu supports `VK_EXT_subgroup_size_control`, so that a device this
+    // runtime did not open through Vulkan itself can also be asked for one width.
     //
     // A 32 to 64 plane range with plane ops is AMD RDNA under Vulkan: the driver may compile a
     // shader wave32 or wave64, so the range is honest and a kernel needing one width rightly
@@ -1073,19 +1105,40 @@ async fn request_adapter(
     Ok((instance, adapter))
 }
 
-/// The instance devices on `backend` come up on, created with the first device's `flags`.
+/// The instance devices on `backend` come up on with `flags`.
 fn device_instance(backend: wgpu::Backend, flags: InstanceFlags) -> wgpu::Instance {
     let mut instances = INSTANCES.lock();
-    if let Some((_, instance)) = instances.iter().find(|(api, _)| *api == backend) {
-        return instance.clone();
+    if let Some(instance) = kept_instance(&instances, backend, flags) {
+        return instance;
     }
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    let instance = new_instance(backend, flags);
+    instances.push(KeptInstance {
+        backend,
+        flags,
+        instance: instance.clone(),
+    });
+    instance
+}
+
+/// The instance of `instances` limited to `backend` and created with `flags`.
+fn kept_instance(
+    instances: &[KeptInstance],
+    backend: wgpu::Backend,
+    flags: InstanceFlags,
+) -> Option<wgpu::Instance> {
+    instances
+        .iter()
+        .find(|kept| kept.backend == backend && kept.flags == flags)
+        .map(|kept| kept.instance.clone())
+}
+
+/// An instance limited to `backend`, made under the [`INSTANCES`] lock.
+fn new_instance(backend: wgpu::Backend, flags: InstanceFlags) -> wgpu::Instance {
+    wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: backend.into(),
         flags,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    instances.push((backend, instance.clone()));
-    instance
+    })
 }
 
 async fn request_adapter_with_preference(
@@ -1264,6 +1317,23 @@ mod device_tests {
         assert_eq!(ids.len(), adapters);
         for id in ids {
             assert_eq!(WgpuDevice::from_id(id).backend, WgpuBackend::Auto);
+        }
+    }
+
+    /// Creating an instance loads every driver of its API, so listing twice must not do it twice.
+    #[test]
+    fn a_listed_api_keeps_one_instance_only_with_adapters() {
+        for backend in [WgpuBackend::Vulkan, WgpuBackend::Metal, WgpuBackend::Dx12] {
+            let api = resolve_backend(backend);
+            let has_adapters = !probe(api).is_empty();
+            probe(api);
+
+            let kept = INSTANCES
+                .lock()
+                .iter()
+                .filter(|kept| kept.backend == api && kept.flags == InstanceFlags::default())
+                .count();
+            assert_eq!(kept, usize::from(has_adapters), "{backend:?}");
         }
     }
 

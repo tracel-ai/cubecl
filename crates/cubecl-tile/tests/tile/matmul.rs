@@ -1028,10 +1028,11 @@ fn matmul_m_across_cubes_that_do_not_divide() {
 
 #[test]
 fn matmul_m_three_each_across_cubes_leaves_a_short_run() {
-    // A run stopping at the edge of a buffer stored in tiles: a layout the launcher does not bind
-    // yet.
+    // The second cube's run goes two tiles past the space: a layout the launcher does not bind yet.
+    // Nothing masks those tiles, so the buffers hold them too, 24 rows for the 16 of the space.
     check_matmul_bound(
         16,
+        24,
         8,
         8,
         Levels::leaf(&[(M, 4), (N, 4), (K, 4)])
@@ -1098,9 +1099,10 @@ enum Binding {
     Launch,
     /// By the input's own statement: its stored tiles read through one projection, unchecked,
     /// the launch's units stated on it. For the two layouts the launcher refuses although this
-    /// reads them in bounds: a run of tiles that stops at the edge of the buffer (the launcher
-    /// masks the dimension, and nothing is masked inside a storage tile), and lines narrower than a
-    /// stored tile. Bind those through the launch once the launcher reads them.
+    /// reads them in bounds: a run of tiles that goes past the space, over a buffer that holds it
+    /// whole (the launcher masks the dimension, and nothing is masked inside a storage tile), and
+    /// lines narrower than a stored tile. Bind those through the launch once the launcher reads
+    /// them.
     Stated,
 }
 
@@ -1266,12 +1268,14 @@ fn every_walk_length_matches_the_whole_under_both_schedules() {
 /// Drives [`matmul_smem_ring`] for `C = A @ B`: the cube level over the walk it stages, through
 /// a run of boxes where `tiling` states one, both inputs staged, `depth` regions in flight.
 fn check_matmul(m: usize, n: usize, k: usize, tiling: Levels, depth: usize) {
-    check_matmul_bound(m, n, k, tiling, depth, Binding::Launch)
+    check_matmul_bound(m, m, n, k, tiling, depth, Binding::Launch)
 }
 
-/// [`check_matmul`] with every operand bound as `binding` says.
+/// [`check_matmul`] with every operand bound as `binding` says, over buffers of `held_m` rows, as
+/// many as the walk covers.
 fn check_matmul_bound(
     m: usize,
+    held_m: usize,
     n: usize,
     k: usize,
     tiling: Levels,
@@ -1288,15 +1292,16 @@ fn check_matmul_bound(
     );
     let (runs, steps) = runs_and_steps(&launcher);
 
-    let a = TileInput::builder(&client, launcher.space().subspace(&[M, K]))
+    let held = Space::new(&[(M, held_m), (N, n), (K, k)]);
+    let a = TileInput::builder(&client, held.subspace(&[M, K]))
         .tile(&[tile_edge, tile_edge])
         .arange();
-    let b = TileInput::builder(&client, launcher.space().subspace(&[K, N]))
+    let b = TileInput::builder(&client, held.subspace(&[K, N]))
         .tile(&[tile_edge, tile_edge])
         .arange();
     // Poisoned, not zeroed: the kernel owns the init, so anything `c` held must be gone from the
     // result.
-    let c = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
+    let c = TileInput::builder(&client, held.subspace(&[M, N]))
         .tile(&[tile_edge, tile_edge])
         .uniform(7, -100.0, 100.0);
 
@@ -1313,7 +1318,7 @@ fn check_matmul_bound(
         steps,
         depth,
     );
-    assert_tiled_matmul(&client, c.handle(), m, n, k, tile_edge);
+    assert_tiled_matmul(&client, c.handle(), held_m, n, k, tile_edge);
 }
 
 /// `mma` never takes the init from the caller: the accumulating kernel adds onto what `c`
@@ -2966,6 +2971,128 @@ fn register_matmul_promoted_lined_lhs() {
         dtype,
     );
     assert_matmul_arange(&client, c.handle(), m, n, k);
+}
+
+/// The promoted block with the lhs's rows innermost, read a value at a time and in lines that each
+/// serve four rows, in a block as deep as it has rows and in one that is not.
+#[test]
+fn register_matmul_promoted_lhs_rows_innermost() {
+    for rows in [4, 8] {
+        for lhs_width in [1, 4] {
+            check_promoted_lhs_rows_innermost(rows, lhs_width);
+        }
+    }
+}
+
+/// The promoted block with the lhs's rows between two contracted dimensions, the block as deep in
+/// the inner one as it has rows.
+#[test]
+fn register_matmul_promoted_lhs_rows_between_contracted_dimensions() {
+    let client = cubecl::test_device().client();
+    let (m, n, outer, inner) = (4usize, 4usize, 2usize, 4usize);
+    let space = Space::new(&[(M, m), (N, n), (K, outer), (K2, inner)]);
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            space,
+            Levels::leaf(&[(M, m), (N, n), (K, outer), (K2, inner)])
+                .walk_every(&[M, N, K, K2])
+                .build(),
+        ),
+        Form::Static,
+    );
+    let operand = |dimensions: &[Dimension]| {
+        TileInput::builder(&client, launcher.space().subspace(dimensions))
+            .untiled()
+            .arange()
+    };
+    let a = operand(&[K, M, K2]);
+    let b = operand(&[K, K2, N]);
+    // Poisoned, not zeroed: the kernel owns the output whatever the buffer held.
+    let c = operand(&[M, N]);
+
+    promoted_matmul_in_place::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        a.arg(&launcher, 1),
+        b.arg(&launcher, 4),
+        c.arg(&launcher, 4),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        SoftwareMatmul::with_register_budget(m * n),
+        Semiring::SumProd,
+        f32::elem_type_native(),
+    );
+
+    let product = (0..m * n)
+        .map(|cell| {
+            let (i, j) = (cell / n, cell % n);
+            (0..outer * inner)
+                .map(|p| {
+                    let (p0, p1) = (p / inner, p % inner);
+                    (((p0 * m + i) * inner + p1) * (p * n + j)) as f32
+                })
+                .sum()
+        })
+        .collect();
+    let output = HostData::from_tensor_handle(&client, c.handle(), HostDataType::F32);
+    let (_, expected) = TestInput::builder(client, shape![m, n])
+        .custom(product)
+        .generate_with_f32_host_data();
+    assert_equals_approx(&output, &expected, 1e-3).enforce()
+}
+
+fn check_promoted_lhs_rows_innermost(m: usize, lhs_width: usize) {
+    let client = cubecl::test_device().client();
+    let (n, k, depth) = (4usize, 8usize, 4usize);
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            Space::new(&[(M, m), (N, n), (K, k)]),
+            Levels::leaf(&[(M, m), (N, n), (K, depth)])
+                .walk_every(&[M, N, K])
+                .build(),
+        ),
+        Form::Static,
+    );
+
+    let a = TileInput::builder(&client, launcher.space().subspace(&[K, M]))
+        .untiled()
+        .arange();
+    let b = TileInput::builder(&client, launcher.space().subspace(&[K, N]))
+        .untiled()
+        .arange();
+    // Poisoned, not zeroed: the kernel owns `out = Aᵀ·B` whatever the buffer held.
+    let c = TileInput::builder(&client, launcher.space().subspace(&[M, N]))
+        .untiled()
+        .arange();
+
+    promoted_matmul_in_place::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        a.arg(&launcher, lhs_width),
+        b.arg(&launcher, 4),
+        c.arg(&launcher, 4),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        SoftwareMatmul::with_register_budget(m * n),
+        Semiring::SumProd,
+        f32::elem_type_native(),
+    );
+
+    let product = (0..m * n)
+        .map(|cell| {
+            let (i, j) = (cell / n, cell % n);
+            (0..k).map(|p| ((p * m + i) * (p * n + j)) as f32).sum()
+        })
+        .collect();
+    let output = HostData::from_tensor_handle(&client, c.handle(), HostDataType::F32);
+    let (_, expected) = TestInput::builder(client, shape![m, n])
+        .custom(product)
+        .generate_with_f32_host_data();
+    assert_equals_approx(&output, &expected, 1e-3).enforce()
 }
 
 // ---- summing step: both operands lined along K --------------------------------

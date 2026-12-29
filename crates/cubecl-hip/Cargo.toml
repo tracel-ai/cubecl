@@ -69,6 +69,7 @@ half = { workspace = true }
 libloading = { workspace = true }
 paste = { workspace = true }
 serde = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 cubecl-core = { workspace = true, default-features = true, features = [

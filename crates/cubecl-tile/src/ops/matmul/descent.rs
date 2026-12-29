@@ -72,11 +72,23 @@ impl Descent {
         rhs: &Tile,
         #[comptime] fragments: FragmentLoads,
     ) {
+        Self::contract_with_load::<E, Lhs, Rhs>(acc, lhs, rhs, fragments, comptime!(None))
+    }
+
+    /// As [`contract`](Self::contract), honoring a `DeepLoad` already chosen before one operand
+    /// was pre-loaded into fragments.
+    fn contract_with_load<E: Numeric, Lhs: Numeric, Rhs: Numeric>(
+        acc: &mut Tile,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] fragments: FragmentLoads,
+        #[comptime] load: Option<DeepLoad>,
+    ) {
         // A clone holds the same fragments: writes through it land in `acc`.
         let grid = acc.clone();
         let descent = Self::of_tile(&grid, lhs, rhs);
         match comptime!((descent, fragments)) {
-            (Descent::Here, _) => Self::here::<E, Lhs, Rhs>(acc, lhs, rhs, fragments),
+            (Descent::Here, _) => Self::here::<E, Lhs, Rhs>(acc, lhs, rhs, fragments, load),
             (Descent::Steps(instruction), _) => Self::steps::<E, Lhs, Rhs>(
                 &grid,
                 lhs,
@@ -351,11 +363,12 @@ impl Descent {
         );
         for cell in acc.walk().unrolled() {
             let mut acc_cell = acc.at(&cell);
-            Self::contract::<E, Lhs, Rhs>(
+            Self::contract_with_load::<E, Lhs, Rhs>(
                 &mut acc_cell,
                 &lhs.at(&cell),
                 &rhs.at(&cell),
                 FragmentLoads::Whole,
+                comptime!(Some(load)),
             );
         }
     }
@@ -384,13 +397,16 @@ impl Descent {
         lhs: &Tile,
         rhs: &Tile,
         #[comptime] fragments: FragmentLoads,
+        #[comptime] load: Option<DeepLoad>,
     ) {
         let space = comptime!(acc.placement().space.clone());
         let tile_kind = acc.kind_mut();
         match tile_kind {
-            TileKind::PlaneTile(t) => plane_tile_mma::<E, Lhs, Rhs>(t, lhs, rhs, &space, fragments),
+            TileKind::PlaneTile(t) => {
+                plane_tile_mma::<E, Lhs, Rhs>(t, lhs, rhs, &space, fragments, load)
+            }
             TileKind::PlanePartition(p) => {
-                Self::contract_first_fragment::<E, Lhs, Rhs>(&*p, lhs, rhs, &space, fragments)
+                Self::contract_first_fragment::<E, Lhs, Rhs>(&*p, lhs, rhs, &space, fragments, load)
             }
             TileKind::Memory(g) => Self::contract_window::<E, Lhs, Rhs>(g, lhs, rhs, &space),
             TileKind::TmaGmem(_) => panic!("mma: a tma source is not an accumulator sink"),
@@ -407,9 +423,10 @@ impl Descent {
         rhs: &Tile,
         #[comptime] space: &Space,
         #[comptime] fragments: FragmentLoads,
+        #[comptime] load: Option<DeepLoad>,
     ) {
         let mut t = p.at(0usize, 0usize);
-        plane_tile_mma::<E, Lhs, Rhs>(&mut t, lhs, rhs, space, fragments)
+        plane_tile_mma::<E, Lhs, Rhs>(&mut t, lhs, rhs, space, fragments, load)
     }
 
     /// [`Descent::Here`] into the memory window `g`, contracted as it states.

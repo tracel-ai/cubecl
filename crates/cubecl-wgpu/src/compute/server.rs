@@ -148,8 +148,6 @@ impl<C: WgpuCompiler> WgpuComputeServer<C> {
         utilities: ServerUtilities,
         captures: DeviceCaptures,
     ) -> Self {
-        #[cfg(feature = "spirv")]
-        let adapter_info = device.adapter_info();
         let backend_scheduler = WgpuTaskEnqueuer::new(
             device.clone(),
             queue.clone(),
@@ -167,7 +165,7 @@ impl<C: WgpuCompiler> WgpuComputeServer<C> {
         let max_stream_count = config.streaming.max_stream_count;
 
         #[cfg(feature = "spirv")]
-        let fingerprint = format!("spirv_{}_{}", adapter_info.vendor, adapter_info.device);
+        let fingerprint = utilities.properties.identity.fingerprint.clone();
         let compiler = Arc::new(WgpuArtifactCompiler::new(
             (*utilities.properties).clone(),
             compilation_options,

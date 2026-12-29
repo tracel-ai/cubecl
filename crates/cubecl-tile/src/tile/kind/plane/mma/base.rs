@@ -160,8 +160,9 @@ impl MmaData {
         rhs: &Tile,
         #[comptime] k: usize,
         #[comptime] fragments: FragmentLoads,
+        #[comptime] load: DeepLoad,
     ) {
-        mma_leaf::mma::<A, L, R>(self, lhs, rhs, k, fragments)
+        mma_leaf::mma::<A, L, R>(self, lhs, rhs, k, fragments, load)
     }
 
     /// Allocate an accumulator fragment.

@@ -10,37 +10,17 @@
 //! device they run on.
 
 use cubecl_core::{
-    cmma::{MatrixLayout, MatrixShape},
+    cmma::MatrixShape,
     ir::{
-        MmaLanes, MmaProperties, SIMDGROUP_CELLS_PER_LANE, dialect::matrix::MmaManualOp,
-        interfaces::TypedExt, prelude::*,
+        SIMDGROUP_CELLS_PER_LANE, dialect::matrix::MmaManualOp, interfaces::TypedExt, prelude::*,
     },
 };
 use itertools::Itertools;
 
 use crate::{
-    metal::{arch::MetalArchitecture, metal_op, supported_cmma_combinations_metal},
-    shared::{CppValue, SupportedMmaCombinations, ty::TypeExtCPP},
+    metal::metal_op,
+    shared::{CppValue, ty::TypeExtCPP},
 };
-
-/// The manual MMA shapes and types: those of the simdgroup matrix, which one instruction runs
-/// either way.
-pub fn supported_mma_combinations_metal(arch: &MetalArchitecture) -> SupportedMmaCombinations {
-    supported_cmma_combinations_metal(arch)
-}
-
-/// How a lane's registers map onto an operand's cells (see the module documentation).
-pub fn mma_properties_metal() -> MmaProperties {
-    MmaProperties {
-        register_size_bits: 32,
-        const_plane_lane_count: 32,
-        register_layout_a: MatrixLayout::RowMajor,
-        register_layout_b: MatrixLayout::RowMajor,
-        register_layout_acc: MatrixLayout::RowMajor,
-        lanes: MmaLanes::Simdgroup,
-        ..MmaProperties::default()
-    }
-}
 
 metal_op!(MmaManualOp, |op, ctx| {
     let MatrixShape { m, n, k } = op.shape(ctx).0;

@@ -31,7 +31,6 @@ there is no system LLVM to install.
 | `nvptx`            | The NVPTX target: special registers, `shfl.sync`, `wmma`/`mma.sync`, libdevice |
 | `nvptx::codegen`   | LLVM IR to PTX, at the PTX version the installed driver loads                 |
 | `shared::llvm_module` | The LLVM module and target machine every target parses, optimizes and emits with |
-| `shared::lowered_features` | `restrict_features`: a device's features narrowed to what its GPU target lowers |
 | `shared::builtins` | The launch values each target reads, and every builtin derived from them       |
 | `shared::loop_hints` | What the lowering asks LLVM for on a loop its cost model would decide differently |
 

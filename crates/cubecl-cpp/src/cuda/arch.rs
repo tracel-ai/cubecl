@@ -12,9 +12,7 @@ pub struct CudaArchitecture {
 }
 
 impl CudaArchitecture {
-    /// Decided by the marketing name because CUDA exposes no attribute for it. No GTX-branded
-    /// Turing has tensor cores and every Turing that does shipped under another brand, so the
-    /// two coincide exactly at 7.5. The professional TU117 parts (T400 to T1000) are not caught.
+    /// Decided by the marketing name because CUDA exposes no attribute for it.
     pub fn has_tensor_cores(version: u32, name: &str) -> bool {
         SmArch::has_tensor_cores(version, name)
     }

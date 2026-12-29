@@ -21,6 +21,7 @@ workspace = true
 
 [features]
 amd = []
+apple = []
 default = ["serde"]
 nvidia = []
 
