@@ -786,11 +786,25 @@ fn registers_mma_from_memory<E: Numeric, EL: Numeric, ER: Numeric>(
     #[comptime] out: &Space,
 ) {
     let gathers = gather::needs_gather(lhs, rhs);
-    if comptime!(gathers) {
+    let rows_innermost = holds_rows_innermost(lhs, out);
+    if comptime!(gathers || rows_innermost) {
         gather::contract_held::<E, EL, ER>(d, lhs, rhs, out)
     } else {
         registers_mma_from_matrices::<E, EL, ER>(d, lhs, rhs, out)
     }
+}
+
+/// Whether `lhs` lies with cells of `out` inside its contracted values. A read of it as one matrix
+/// takes its last dimension for the contraction, and no check of extents tells the two apart where
+/// they are equal.
+#[cube]
+fn holds_rows_innermost(lhs: &Tile, #[comptime] out: &Space) -> comptime_type!(bool) {
+    let width = lhs.vector_size();
+    comptime!({
+        let space = &lhs.placement().space;
+        let contracted = space.shape().contracted_extent(out.shape());
+        out.contains(space.dimension_at(space.rank() - 1)) && (width > 1 || contracted > 1)
+    })
 }
 
 /// [`registers_mma_from_memory`] of factors each read as one matrix.
