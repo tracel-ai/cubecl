@@ -2984,6 +2984,65 @@ fn register_matmul_promoted_lhs_rows_innermost() {
     }
 }
 
+/// The promoted block with the lhs's rows between two contracted dimensions, the block as deep in
+/// the inner one as it has rows.
+#[test]
+fn register_matmul_promoted_lhs_rows_between_contracted_dimensions() {
+    let client = cubecl::test_device().client();
+    let (m, n, outer, inner) = (4usize, 4usize, 2usize, 4usize);
+    let space = Space::new(&[(M, m), (N, n), (K, outer), (K2, inner)]);
+    let launcher = implied(
+        &client,
+        Partitioning::new(
+            space,
+            Levels::leaf(&[(M, m), (N, n), (K, outer), (K2, inner)])
+                .walk_every(&[M, N, K, K2])
+                .build(),
+        ),
+        Form::Static,
+    );
+    let operand = |dimensions: &[Dimension]| {
+        TileInput::builder(&client, launcher.space().subspace(dimensions))
+            .untiled()
+            .arange()
+    };
+    let a = operand(&[K, M, K2]);
+    let b = operand(&[K, K2, N]);
+    // Poisoned, not zeroed: the kernel owns the output whatever the buffer held.
+    let c = operand(&[M, N]);
+
+    promoted_matmul_in_place::launch(
+        &client,
+        launcher.cube_count(),
+        launcher.cube_dim(),
+        a.arg(&launcher, 1),
+        b.arg(&launcher, 4),
+        c.arg(&launcher, 4),
+        launcher.partitioning_arg(),
+        launcher.partitioning().level(0),
+        SoftwareMatmul::with_register_budget(m * n),
+        Semiring::SumProd,
+        f32::elem_type_native(),
+    );
+
+    let product = (0..m * n)
+        .map(|cell| {
+            let (i, j) = (cell / n, cell % n);
+            (0..outer * inner)
+                .map(|p| {
+                    let (p0, p1) = (p / inner, p % inner);
+                    (((p0 * m + i) * inner + p1) * (p * n + j)) as f32
+                })
+                .sum()
+        })
+        .collect();
+    let output = HostData::from_tensor_handle(&client, c.handle(), HostDataType::F32);
+    let (_, expected) = TestInput::builder(client, shape![m, n])
+        .custom(product)
+        .generate_with_f32_host_data();
+    assert_equals_approx(&output, &expected, 1e-3).enforce()
+}
+
 fn check_promoted_lhs_rows_innermost(m: usize, lhs_width: usize) {
     let client = cubecl::test_device().client();
     let (n, k, depth) = (4usize, 8usize, 4usize);
