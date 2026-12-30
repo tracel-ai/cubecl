@@ -119,7 +119,15 @@ wgsl_op_with_out!(ShuffleXorOp; |op, ctx| {
 });
 wgsl_op_with_out!(ShuffleUpOp; |op, ctx| {
     let delta = op.delta(ctx).name(ctx);
-    format!("subgroupShuffleUp({}, {delta})", op.input(ctx).name(ctx))
+    let input = op.input(ctx);
+    let name = input.name(ctx);
+    let size = input.vector_size(ctx);
+    // On Windows Vulkan at 64 lanes, shuffle-up can mix components of
+    // adjacent f16 vectors. Shuffle in f32, which represents every finite f16.
+    if size > 1 && input.scalar_ty(ctx).is_float16(ctx) {
+        return format!("vec{size}<f16>(subgroupShuffleUp(vec{size}<f32>({name}), {delta}))");
+    }
+    format!("subgroupShuffleUp({name}, {delta})")
 });
 wgsl_op_with_out!(ShuffleDownOp; |op, ctx| {
     let delta = op.delta(ctx).name(ctx);

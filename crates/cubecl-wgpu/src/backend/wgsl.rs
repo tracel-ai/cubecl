@@ -37,21 +37,26 @@ pub async fn try_request_device(
     adapter: &wgpu::Adapter,
 ) -> Result<(wgpu::Device, wgpu::Queue), crate::WgpuInitError> {
     let limits = adapter.limits();
+    let descriptor = wgpu::DeviceDescriptor {
+        label: None,
+        required_features: adapter
+            .features()
+            .difference(Features::MAPPABLE_PRIMARY_BUFFERS),
+        required_limits: limits,
+        // The default is MemoryHints::Performance, which tries to do some bigger
+        // block allocations. However, we already batch allocations, so we
+        // can use MemoryHints::MemoryUsage to lower memory usage.
+        memory_hints: wgpu::MemoryHints::MemoryUsage,
+        trace: wgpu::Trace::Off,
+        // SAFETY: Enabling experimental passthrough shaders.
+        experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+    };
+    #[cfg(vulkan_memory)]
+    if let Some(device) = super::vulkan_device::try_sized_wgsl_device(adapter, &descriptor)? {
+        return Ok(device);
+    }
     adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: None,
-            required_features: adapter
-                .features()
-                .difference(Features::MAPPABLE_PRIMARY_BUFFERS),
-            required_limits: limits,
-            // The default is MemoryHints::Performance, which tries to do some bigger
-            // block allocations. However, we already batch allocations, so we
-            // can use MemoryHints::MemoryUsage to lower memory usage.
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            trace: wgpu::Trace::Off,
-            // SAFETY: Enabling experimental passthrough shaders.
-            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
-        })
+        .request_device(&descriptor)
         .await
         .map_err(|err| crate::WgpuInitError::RequestDevice {
             message: err.to_string(),
