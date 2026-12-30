@@ -82,4 +82,8 @@ impl TargetLowering for AmdGpuLowering {
     fn native_decodes(&self) -> &'static [NativeDecode] {
         crate::amdgpu::fp8::native_decodes(self.matrix)
     }
+
+    fn fast_f16(&self) -> bool {
+        true
+    }
 }

@@ -69,8 +69,12 @@ impl NativeDecode {
     }
 
     /// Adds the passes lowering the minifloat casts a target decoding `native` itself does not.
-    pub(crate) fn add_codec_passes(native: &'static [Self], passes: &mut OpPass<FuncOp, Passes>) {
-        let fp8 = LowerMinifloatCast::new(Default::default(), Fp8Container::Bytes);
+    pub(crate) fn add_codec_passes(
+        native: &'static [Self],
+        fast_f16: bool,
+        passes: &mut OpPass<FuncOp, Passes>,
+    ) {
+        let fp8 = LowerMinifloatCast::new(Default::default(), fast_f16, Fp8Container::Bytes);
         let fp8_native = [NativeDecode::E4M3, NativeDecode::E5M2, NativeDecode::UE8M0]
             .iter()
             .any(|format| native.contains(format));
