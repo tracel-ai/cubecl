@@ -92,10 +92,11 @@ impl WgpuPipelinePreparer {
             #[cfg(all(feature = "msl", target_os = "macos"))]
             ModuleSource::Msl(source) => self
                 .validated(|| unsafe {
+                    let source = with_safe_msl_math(source);
                     self.device.create_shader_module_passthrough(
                         wgpu::ShaderModuleDescriptorPassthrough {
                             label: Some(entrypoint_name),
-                            msl: Some(Cow::Borrowed(source)),
+                            msl: Some(source),
                             entry_points: Cow::Borrowed(&[wgpu::PassthroughShaderEntryPoint {
                                 name: entrypoint_name.into(),
                                 workgroup_size: cube_dim.into(),
@@ -315,5 +316,56 @@ fn refused(object: &str, entrypoint_name: &str, err: wgpu::Error) -> Compilation
     CompilationError::Generic {
         reason: format!("the device refused the {object} of kernel `{entrypoint_name}`: {err}"),
         backtrace: cubecl_environment::backtrace::BackTrace::capture(),
+    }
+}
+
+#[cfg(any(test, all(feature = "msl", target_os = "macos")))]
+const MSL_SAFE_MATH_PRAGMA: &str = "#if __METAL_VERSION__ >= 320\n\
+#pragma METAL fp math_mode(safe)\n\
+#else\n\
+#pragma clang fp reassociate(off)\n\
+#endif\n";
+
+/// Prepends the Metal safe floating-point math pragma to passthrough MSL sources (#2637).
+///
+/// `wgpu-hal` compiles passthrough MSL with a default `MTLCompileOptions`, leaving Apple's
+/// default `fast` math mode active (`cubecl-metal` sets `MTLMathMode::Safe`). Prepending the
+/// pragma aligns both Metal runtimes without modifying `wgpu`, while falling back to disabling
+/// algebraic reassociation on Metal Shading Language versions older than 3.2.
+#[cfg(any(test, all(feature = "msl", target_os = "macos")))]
+fn with_safe_msl_math(source: &str) -> Cow<'_, str> {
+    if source.contains("#pragma METAL fp math_mode") {
+        return Cow::Borrowed(source);
+    }
+    let mut patched = String::with_capacity(MSL_SAFE_MATH_PRAGMA.len() + source.len());
+    patched.push_str(MSL_SAFE_MATH_PRAGMA);
+    patched.push_str(source);
+    Cow::Owned(patched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepends_safe_math_pragma_to_msl_source() {
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\n";
+        let patched = with_safe_msl_math(msl);
+        assert!(matches!(patched, Cow::Owned(_)));
+        assert!(patched.starts_with(MSL_SAFE_MATH_PRAGMA));
+        assert!(patched.ends_with(msl));
+        assert!(patched.contains("#pragma METAL fp math_mode(safe)"));
+    }
+
+    #[test]
+    fn preserves_existing_msl_math_mode_pragma() {
+        let msl = "#pragma METAL fp math_mode(safe)\n#include <metal_stdlib>\n";
+        let patched = with_safe_msl_math(msl);
+        assert!(matches!(patched, Cow::Borrowed(_)));
+        assert_eq!(patched, msl);
+
+        let once = with_safe_msl_math("#include <metal_stdlib>\n");
+        let guard_patched = with_safe_msl_math(&once);
+        assert!(matches!(guard_patched, Cow::Borrowed(_)));
     }
 }
