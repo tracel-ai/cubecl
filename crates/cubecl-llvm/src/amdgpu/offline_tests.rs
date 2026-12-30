@@ -5,9 +5,9 @@ use crate::shared::offline_kernels::{
     Wait, bf16_math_kernel, byte_permutes_kernel, cdna_quantized_product_kernel,
     cube_meeting_kernel, e4m3_decode_kernel, e4m3_encode_kernel, fence_poll_kernel,
     fence_send_kernel, fragment_registers_kernel, keep_largest_kernel, manual_product_kernel,
-    narrow_input_scale_kernel, nested_calls_with_source_kernel, peer_tally_kernel,
-    pick_held_kernel, plane_moves_kernel, register_lines_kernel, relay_kernel, scale_held_kernel,
-    scale_kernel, tally_kernel, tile_product_in_plane, tile_product_kernel,
+    narrow_input_scale_kernel, nested_calls_with_source_kernel, packed_dot_products_kernel,
+    peer_tally_kernel, pick_held_kernel, plane_moves_kernel, register_lines_kernel, relay_kernel,
+    scale_held_kernel, scale_kernel, tally_kernel, tile_product_in_plane, tile_product_kernel,
     transposed_stage_product_kernel,
 };
 use crate::target::LlvmTarget;
@@ -262,6 +262,32 @@ fn a_byte_permute_is_one_instruction() {
     for arch in ["gfx90a", "gfx942", "gfx1151", "gfx1201"] {
         let asm = asm_of(byte_permutes_kernel(), arch);
         assert_eq!(asm.matches("v_perm_b32").count(), 1, "{arch}:\n{asm}");
+    }
+}
+
+/// On parts with packed signed byte dot products (`v_dot4_i32_i8`, its VOP2 accumulator form
+/// `v_dot4c_i32_i8`, or `v_dot4_i32_iu8`), `dp4a` is one instruction; on older parts without
+/// them, it lowers through the polyfill.
+#[test]
+fn a_packed_dot_product_is_an_sdot4_on_the_part_that_has_it() {
+    let dot4_count = |asm: &str| {
+        asm.lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with("v_dot4_i32_") || trimmed.starts_with("v_dot4c_i32_i8")
+            })
+            .count()
+    };
+    for arch in [
+        "gfx906", "gfx908", "gfx90a", "gfx942", "gfx1011", "gfx1012", "gfx1030", "gfx1100",
+        "gfx1151", "gfx1201",
+    ] {
+        let asm = asm_of(packed_dot_products_kernel(), arch);
+        assert_eq!(dot4_count(&asm), 1, "{arch}:\n{asm}");
+    }
+    for arch in ["gfx900", "gfx90c", "gfx1010", "gfx1013"] {
+        let asm = asm_of(packed_dot_products_kernel(), arch);
+        assert_eq!(dot4_count(&asm), 0, "{arch}:\n{asm}");
     }
 }
 

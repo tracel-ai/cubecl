@@ -3,6 +3,8 @@ use crate::{
     shared::polyfill::transcendental::{atan, atan2, cos, exp, exp2, ln, powf, sin, tanh},
 };
 pub use cubecl_core::frontend::polyfills::powi;
+#[cfg(feature = "amdgpu")]
+use cubecl_core::ir::amd::GfxArch;
 #[cfg(feature = "nvptx")]
 use cubecl_core::ir::nvidia::SmArch;
 use cubecl_core::{
@@ -36,7 +38,7 @@ impl LowerOp for Dp4aOp {
             #[cfg(feature = "cpu")]
             LlvmTarget::Cpu => true,
             #[cfg(feature = "amdgpu")]
-            LlvmTarget::AmdGpu => true,
+            LlvmTarget::AmdGpu => !ctx.aux_ty::<GfxArch>().has_dp4a(),
         }
     }
 
