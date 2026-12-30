@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+use alloc::sync::Arc;
 use std::marker::PhantomData;
 
 use crate::WgpuCompiler;
@@ -182,14 +184,12 @@ impl<C: WgpuCompiler> Runtime for WgpuRuntime<C> {
                 // The adapter it lands on is chosen at creation.
                 WgpuDeviceKind::DefaultDevice | WgpuDeviceKind::Existing(_) => return None,
             };
-            let (api, _) = settle(device.backend)?;
-            probe_with(api, |adapters| {
-                let adapter = adapters
-                    .iter()
-                    .filter(|adapter| adapter.get_info().device_type == kind)
-                    .nth(index)?;
-                Some(describe_adapter(adapter))
-            })
+            let (_, adapters) = settle(device.backend)?;
+            adapters
+                .iter()
+                .filter(|adapter| adapter.info.device_type == kind)
+                .nth(index)
+                .map(|adapter| adapter.description.clone())
         }
     }
 }
@@ -211,7 +211,7 @@ fn adapters_on(backend: WgpuBackend) -> Vec<DeviceId> {
 
     #[cfg(not(target_family = "wasm"))]
     let ids = settle(backend)
-        .map(|(_, adapters)| adapter_device_ids(adapters))
+        .map(|(_, adapters)| adapter_device_ids(&adapters))
         .unwrap_or_default();
 
     ids.into_iter()
@@ -228,7 +228,7 @@ fn adapters_on(backend: WgpuBackend) -> Vec<DeviceId> {
 /// stopping at Vulkan leaves that GPU unreachable through `Auto`, and wgpu
 /// declining a machine it could have served.
 #[cfg(not(target_family = "wasm"))]
-fn settle(backend: WgpuBackend) -> Option<(wgpu::Backend, Vec<wgpu::AdapterInfo>)> {
+fn settle(backend: WgpuBackend) -> Option<(wgpu::Backend, Arc<[ListedAdapter]>)> {
     let mut software_only = None;
 
     for api in backend_candidates(backend) {
@@ -236,7 +236,7 @@ fn settle(backend: WgpuBackend) -> Option<(wgpu::Backend, Vec<wgpu::AdapterInfo>
 
         if adapters
             .iter()
-            .any(|adapter| adapter.device_type != wgpu::DeviceType::Cpu)
+            .any(|adapter| adapter.info.device_type != wgpu::DeviceType::Cpu)
         {
             return Some((api, adapters));
         }
@@ -263,25 +263,52 @@ fn backend_candidates(backend: WgpuBackend) -> alloc::vec::Vec<wgpu::Backend> {
     }
 }
 
-/// An instance limited to one backend.
-struct KeptInstance {
-    backend: wgpu::Backend,
-    flags: InstanceFlags,
-    instance: wgpu::Instance,
+/// The instance each backend's devices come up on, kept so a device going away never destroys
+/// one. Locked whenever an instance is created or dropped: the Vulkan loader crashes when
+/// instances come and go on several threads at once.
+static INSTANCES: Mutex<Vec<(wgpu::Backend, wgpu::Instance)>> = Mutex::new(Vec::new());
+
+/// What a listing read of one adapter, kept without the adapter so that no driver stays loaded
+/// for it.
+#[cfg(not(target_family = "wasm"))]
+struct ListedAdapter {
+    pub info: wgpu::AdapterInfo,
+    pub description: DeviceDescription,
 }
 
-/// The instances adapters are listed from and devices come up on. Kept because creating one loads
-/// every driver, and so a device going away never destroys one. Locked whenever an instance is
-/// created or dropped: the Vulkan loader crashes when instances come and go on several threads at
-/// once.
-static INSTANCES: Mutex<Vec<KeptInstance>> = Mutex::new(Vec::new());
-
-/// The adapters `backend` has on this machine, asked through an instance limited to it.
+/// The adapters each graphics API listed, remembered because asking again loads every driver.
+/// Locked before [`INSTANCES`], never after.
 #[cfg(not(target_family = "wasm"))]
-fn probe(backend: wgpu::Backend) -> Vec<wgpu::AdapterInfo> {
-    probe_with(backend, |adapters| {
-        adapters.iter().map(wgpu::Adapter::get_info).collect()
-    })
+static ADAPTERS: Mutex<Vec<(wgpu::Backend, Arc<[ListedAdapter]>)>> = Mutex::new(Vec::new());
+
+/// The adapters `backend` has on this machine, as its first listing that found any had them.
+#[cfg(not(target_family = "wasm"))]
+fn probe(backend: wgpu::Backend) -> Arc<[ListedAdapter]> {
+    let mut listed = ADAPTERS.lock();
+    if let Some((_, adapters)) = listed.iter().find(|(api, _)| *api == backend) {
+        return adapters.clone();
+    }
+    let adapters = list_adapters(backend);
+    if !adapters.is_empty() {
+        listed.push((backend, adapters.clone()));
+    }
+    adapters
+}
+
+/// Lists the adapters of `backend` through an instance of its own, dropped with them under the
+/// [`INSTANCES`] lock.
+#[cfg(not(target_family = "wasm"))]
+fn list_adapters(backend: wgpu::Backend) -> Arc<[ListedAdapter]> {
+    let _instances = INSTANCES.lock();
+    let instance = new_instance(backend, InstanceFlags::default());
+    let adapters = future::block_on(instance.enumerate_adapters(backend.into()));
+    adapters
+        .iter()
+        .map(|adapter| ListedAdapter {
+            info: adapter.get_info(),
+            description: describe_adapter(adapter),
+        })
+        .collect()
 }
 
 /// What `adapter` says about its hardware.
@@ -309,30 +336,6 @@ fn describe_adapter(adapter: &wgpu::Adapter) -> DeviceDescription {
     description
 }
 
-/// What `inspect` makes of the adapters `backend` has on this machine.
-///
-/// An instance without adapters is dropped, since it never sees a driver installed later. So is an
-/// `OpenGL` one, whose listing takes the context its devices draw with. The adapters are only lent:
-/// each keeps its instance alive, and that instance has to be dropped here, under the
-/// [`INSTANCES`] lock.
-#[cfg(not(target_family = "wasm"))]
-fn probe_with<R>(backend: wgpu::Backend, inspect: impl FnOnce(&[wgpu::Adapter]) -> R) -> R {
-    let flags = InstanceFlags::default();
-    let mut instances = INSTANCES.lock();
-    let kept = kept_instance(&instances, backend, flags).filter(|_| backend != wgpu::Backend::Gl);
-    let is_new = kept.is_none();
-    let instance = kept.unwrap_or_else(|| new_instance(backend, flags));
-    let adapters = future::block_on(instance.enumerate_adapters(backend.into()));
-    if is_new && backend != wgpu::Backend::Gl && !adapters.is_empty() {
-        instances.push(KeptInstance {
-            backend,
-            flags,
-            instance: instance.clone(),
-        });
-    }
-    inspect(&adapters)
-}
-
 /// The graphics API a device on `backend` comes up on.
 ///
 /// The one pinned, where one is. Otherwise the first of the chain
@@ -356,13 +359,13 @@ pub(crate) fn resolve_backend(backend: WgpuBackend) -> wgpu::Backend {
 /// counter over the mixed list hands out ids for devices that do not exist.
 /// `Cpu` carries no index in `WgpuDevice`, so it stays at zero.
 #[cfg(not(target_family = "wasm"))]
-fn adapter_device_ids(adapters: Vec<wgpu::AdapterInfo>) -> Vec<DeviceId> {
+fn adapter_device_ids(adapters: &[ListedAdapter]) -> Vec<DeviceId> {
     let mut next = [0u16; 7];
 
     adapters
-        .into_iter()
+        .iter()
         .map(|adapter| {
-            let type_id = match adapter.device_type {
+            let type_id = match adapter.info.device_type {
                 wgpu::DeviceType::DiscreteGpu => 0,
                 wgpu::DeviceType::IntegratedGpu => 1,
                 wgpu::DeviceType::VirtualGpu => 2,
@@ -891,7 +894,7 @@ fn try_create_compute_server<C: WgpuCompiler>(
         && adapter_info.device_type == wgpu::DeviceType::IntegratedGpu
         && !probe(setup.backend)
             .iter()
-            .any(|adapter| adapter.device_type == wgpu::DeviceType::DiscreteGpu)
+            .any(|adapter| adapter.info.device_type == wgpu::DeviceType::DiscreteGpu)
     {
         device_props.hardware.plane_size_min = 64;
     }
@@ -991,7 +994,7 @@ async fn try_create_setup(device: &WgpuDevice) -> Result<WgpuSetup, WgpuInitErro
         let adapters = probe(api);
         if adapters
             .iter()
-            .any(|adapter| adapter.device_type != wgpu::DeviceType::Cpu)
+            .any(|adapter| adapter.info.device_type != wgpu::DeviceType::Cpu)
         {
             backend = Some(api);
             break;
@@ -1105,31 +1108,15 @@ async fn request_adapter(
     Ok((instance, adapter))
 }
 
-/// The instance devices on `backend` come up on with `flags`.
+/// The instance devices on `backend` come up on, created with the first device's `flags`.
 fn device_instance(backend: wgpu::Backend, flags: InstanceFlags) -> wgpu::Instance {
     let mut instances = INSTANCES.lock();
-    if let Some(instance) = kept_instance(&instances, backend, flags) {
-        return instance;
+    if let Some((_, instance)) = instances.iter().find(|(api, _)| *api == backend) {
+        return instance.clone();
     }
     let instance = new_instance(backend, flags);
-    instances.push(KeptInstance {
-        backend,
-        flags,
-        instance: instance.clone(),
-    });
+    instances.push((backend, instance.clone()));
     instance
-}
-
-/// The instance of `instances` limited to `backend` and created with `flags`.
-fn kept_instance(
-    instances: &[KeptInstance],
-    backend: wgpu::Backend,
-    flags: InstanceFlags,
-) -> Option<wgpu::Instance> {
-    instances
-        .iter()
-        .find(|kept| kept.backend == backend && kept.flags == flags)
-        .map(|kept| kept.instance.clone())
 }
 
 /// An instance limited to `backend`, made under the [`INSTANCES`] lock.
@@ -1320,20 +1307,18 @@ mod device_tests {
         }
     }
 
-    /// Creating an instance loads every driver of its API, so listing twice must not do it twice.
+    /// Asking an API loads every driver of it, so a second listing reads what the first one found.
     #[test]
-    fn a_listed_api_keeps_one_instance_only_with_adapters() {
-        for backend in [WgpuBackend::Vulkan, WgpuBackend::Metal, WgpuBackend::Dx12] {
+    fn a_listed_api_is_asked_once() {
+        for backend in PINNED {
             let api = resolve_backend(backend);
-            let has_adapters = !probe(api).is_empty();
-            probe(api);
+            let first = probe(api);
+            let second = probe(api);
 
-            let kept = INSTANCES
-                .lock()
-                .iter()
-                .filter(|kept| kept.backend == api && kept.flags == InstanceFlags::default())
-                .count();
-            assert_eq!(kept, usize::from(has_adapters), "{backend:?}");
+            assert!(
+                first.is_empty() || Arc::ptr_eq(&first, &second),
+                "{backend:?}"
+            );
         }
     }
 
