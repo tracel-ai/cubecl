@@ -173,9 +173,11 @@ fn scale_held(input: &[f32], output: &mut [f32], #[comptime] n: usize) {
     }
     for r in 0..input.len() {
         let factor = input[r];
+        // Keep the values live independently. Reading a neighbour here couples all 320
+        // updates across iterations and makes the spill test very slow to compile.
         #[unroll]
         for i in 0..n {
-            held[i] = held[i] * factor + held[(i + 1) % n];
+            held[i] *= factor;
         }
     }
     #[unroll]
