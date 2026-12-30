@@ -19,6 +19,7 @@ use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::memory::view::masked::Masked;
 use crate::tile::kind::plane::registers::RegisterData;
 use crate::tile::packing::decoder::{DecodeSite, Decoder};
+use cubecl::ir::{ElemType, FloatKind};
 
 #[cube]
 pub fn register_data<Acc: Numeric, In: Numeric>(
@@ -36,9 +37,10 @@ pub fn register_data<Acc: Numeric, In: Numeric>(
     ));
 
     let size!(V) = input.vector_size();
-    // A sum reads its input placed: an `e2m1` value decoded without its lift, which the line's
-    // scale carries, one multiply a line rather than one a value.
-    if comptime!(monoid == Monoid::Sum) {
+    let acc_elem = elem_type_of::<Acc>();
+    // A sum reads its input placed when `Acc` has exponent range for `scale * lift` (`f16` tops
+    // out at `65504`, where `scale * 256` overflows for `scale >= 256`).
+    if comptime!(monoid == Monoid::Sum && acc_elem != ElemType::Float(FloatKind::F16)) {
         register_data_placed::<Acc, In, V>(acc, input, acc_space, monoid);
     } else {
         register_data_body::<Acc, In, V>(acc, input, acc_space, monoid, false);
@@ -122,8 +124,9 @@ pub fn memory<Acc: Numeric, In: Numeric>(
     #[comptime] monoid: Monoid,
 ) {
     let size!(V) = input.vector_size();
-    // Read placed under a sum, as [`register_data`] does.
-    if comptime!(monoid == Monoid::Sum) {
+    let acc_elem = elem_type_of::<Acc>();
+    // Read placed under a sum when `Acc` has exponent range for `scale * lift`, as `register_data` does.
+    if comptime!(monoid == Monoid::Sum && acc_elem != ElemType::Float(FloatKind::F16)) {
         memory_placed::<Acc, In, V>(acc, input, acc_space, monoid);
     } else {
         memory_body::<Acc, In, V>(acc, input, acc_space, monoid, false);

@@ -452,25 +452,14 @@ mod tests {
     fn fp8_native_conversion_starts_at_ada() {
         let e4m3 = ElemType::Float(FloatKind::E4M3);
         let e5m2 = ElemType::Float(FloatKind::E5M2);
-        for cap in [61, 75, 86] {
-            assert!(
-                llvm_features(&card(cap)).conversion_is_emulated(e4m3),
-                "sm_{cap}"
-            );
-            assert!(
-                llvm_features(&card(cap)).conversion_is_emulated(e5m2),
-                "sm_{cap}"
-            );
-        }
-        for cap in [89, 90, 120] {
-            assert!(
-                !llvm_features(&card(cap)).conversion_is_emulated(e4m3),
-                "sm_{cap}"
-            );
-            assert!(
-                !llvm_features(&card(cap)).conversion_is_emulated(e5m2),
-                "sm_{cap}"
-            );
+        for codegen in [Codegen::Llvm, Codegen::Cpp] {
+            let sm86 = card(86).device_properties(codegen, TOOLKIT).features;
+            assert!(sm86.conversion_is_emulated(e4m3), "sm_86 {codegen:?}");
+            assert!(sm86.conversion_is_emulated(e5m2), "sm_86 {codegen:?}");
+
+            let sm89 = card(89).device_properties(codegen, TOOLKIT).features;
+            assert!(!sm89.conversion_is_emulated(e4m3), "sm_89 {codegen:?}");
+            assert!(!sm89.conversion_is_emulated(e5m2), "sm_89 {codegen:?}");
         }
     }
 

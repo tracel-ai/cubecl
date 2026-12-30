@@ -97,6 +97,8 @@ pub fn register_types(props: &mut DeviceProperties, adapter: &wgpu::Adapter) {
     for ty in [FloatKind::E4M3, FloatKind::E5M2, FloatKind::UE8M0] {
         props.register_type_usage(ElemType::Float(ty), TypeUsage::Conversion);
     }
+    props.register_emulated_conversion(ElemType::Float(FloatKind::E4M3));
+    props.register_emulated_conversion(ElemType::Float(FloatKind::E5M2));
 
     for ty in supported_atomic_types {
         props.register_atomic_type_usage(
