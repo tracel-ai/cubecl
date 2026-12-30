@@ -37,8 +37,22 @@ pub struct StageRequest {
     pub width: Option<usize>,
     /// The Dimension a contraction sums the staged operands along, where the caller states one.
     pub contracted: Option<Dimension>,
+    /// The Dimension a contraction sums the second operand of a pair along (`None` means the
+    /// second operand states no contraction).
+    pub rhs_contracted: Option<Dimension>,
     /// The element a stage that decodes its operand holds; `f32` where `None`.
     pub decoded: Option<ElemType>,
+}
+
+impl StageRequest {
+    /// This request narrowed for the second operand of an [`OperandPair`](super::pair::OperandPair).
+    pub fn for_rhs(&self) -> Self {
+        Self {
+            contracted: self.rhs_contracted,
+            rhs_contracted: None,
+            ..self.clone()
+        }
+    }
 }
 
 /// What shapes a slot's buffers: the level and depth it stages at, what its caller asks of it,

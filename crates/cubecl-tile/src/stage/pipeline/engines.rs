@@ -169,6 +169,7 @@ mod tests {
             storage: StageStorage::STRIDED,
             width: None,
             contracted: None,
+            rhs_contracted: None,
             decoded: None,
         };
         let operand = global_memory_tile(&scope, &space, 4, Packing::Plain);
@@ -204,6 +205,7 @@ mod tests {
             storage: StageStorage::STRIDED,
             width: None,
             contracted: None,
+            rhs_contracted: None,
             decoded: None,
         };
         let packing = Packing::Packed {
