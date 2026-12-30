@@ -29,7 +29,8 @@ pub enum FieldDecode {
     /// [`E2M1_F16_LIFT`] short of it.
     Placed { lifted: bool },
     /// An 8-bit float code decoded from its bits as `f16` pairs, lifted to its value or placed
-    /// [`fp8_f16_lift`] short of it.
+    /// [`fp8_f16_lift`] short of it. Assumes `e4m3` inputs contain no NaN codes (`0x7F`/`0xFF`),
+    /// which place as `±480.0`.
     PlacedByte { format: Fp8Format, lifted: bool },
     /// An 8-bit float code, read back through the format's own decoder.
     Byte(Fp8Format),
@@ -105,6 +106,11 @@ impl ConversionSupport {
 pub enum DecodeSite {
     /// A stage a decoding copy fills: a float code read placed, its lift carried by its scale,
     /// each value multiplied in `f32` and rounded once.
+    ///
+    /// # Assumptions
+    ///
+    /// - For un-lifted placed codes (`e2m1` lift `2^14`, `e4m3` lift `2^8`), every block scale
+    ///   times the decode lift remains finite in `f32` (for `e4m3` with `UE8M0`, scales `< 2^120`).
     Stage,
     /// Registers a reader holds at their own element: values read as the tile serves them,
     /// multiplied in `f32` and rounded once.
@@ -120,6 +126,11 @@ pub enum DecodeSite {
     Fragment,
     /// An accumulator: values read placed where `placed` is set, multiplied in the accumulator's
     /// element.
+    ///
+    /// # Assumptions
+    ///
+    /// - When `placed` is set, every scale times the decode lift remains finite in the
+    ///   accumulator's element (narrow `f16` accumulators pass `placed = false`).
     Accumulator { placed: bool },
 }
 
@@ -154,8 +165,12 @@ pub struct ScaleLevel {
 ///
 /// # Assumptions
 ///
-/// - The device keeps `f16` subnormals: a narrow decode lands placed `e2m1` codes as small as
-///   `2^-15`. No device property reports whether `f16` subnormals are flushed.
+/// - The device keeps `f16` subnormals: a narrow `e2m1` decode lands codes as small as `2^-15`,
+///   and [`FieldDecode::PlacedByte`] lands `e4m3` and `e5m2` subnormals as small as `2^-17` and
+///   `2^-16` at every [`DecodeSite`]. No device property reports whether `f16` subnormals are
+///   flushed.
+/// - Quantized `e4m3` operands ([`Field::Quant(QuantValue::E4M3)`]) contain no `e4m3` NaN codes
+///   (`0x7F`/`0xFF`), which [`FieldDecode::PlacedByte`] decodes as `±480.0`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct DecodeFacts {
     /// Whether `f16` arithmetic runs on the device without emulation.
@@ -213,24 +228,12 @@ impl DecodeFacts {
                 ConversionSupport::Native => FieldDecode::Converted,
                 ConversionSupport::None => FieldDecode::Reinterpreted,
             },
-            Field::Quant(QuantValue::E4M3) => match self.e4m3_conversion {
-                ConversionSupport::Emulated => FieldDecode::PlacedByte {
-                    format: Fp8Format::E4M3,
-                    lifted: !placed,
-                },
-                ConversionSupport::Native | ConversionSupport::None => {
-                    FieldDecode::Byte(Fp8Format::E4M3)
-                }
-            },
-            Field::Quant(QuantValue::E5M2) => match self.e5m2_conversion {
-                ConversionSupport::Emulated => FieldDecode::PlacedByte {
-                    format: Fp8Format::E5M2,
-                    lifted: !placed,
-                },
-                ConversionSupport::Native | ConversionSupport::None => {
-                    FieldDecode::Byte(Fp8Format::E5M2)
-                }
-            },
+            Field::Quant(QuantValue::E4M3) => {
+                self.decode_quant_fp8(Fp8Format::E4M3, self.e4m3_conversion, placed)
+            }
+            Field::Quant(QuantValue::E5M2) => {
+                self.decode_quant_fp8(Fp8Format::E5M2, self.e5m2_conversion, placed)
+            }
             Field::Quant(
                 value @ (QuantValue::F32
                 | QuantValue::F16
@@ -272,6 +275,22 @@ impl DecodeFacts {
     /// What values stored as `packing` and read with `placed` are short of on this device.
     pub fn packing_lift(self, packing: Packing, placed: bool) -> f64 {
         self.decode_packing(packing, placed).lift()
+    }
+
+    fn decode_quant_fp8(
+        self,
+        format: Fp8Format,
+        support: ConversionSupport,
+        placed: bool,
+    ) -> FieldDecode {
+        match (support, self.native_f16) {
+            (ConversionSupport::Emulated, true) => FieldDecode::PlacedByte {
+                format,
+                lifted: !placed,
+            },
+            (ConversionSupport::Native, _) => FieldDecode::ConvertedByte(format),
+            _ => FieldDecode::Byte(format),
+        }
     }
 }
 
@@ -687,22 +706,52 @@ mod tests {
     }
 
     #[test]
-    fn quant_fp8_decodes_placed_when_emulated_and_byte_otherwise() {
-        let emulated = DecodeFacts {
-            e4m3_conversion: ConversionSupport::Emulated,
-            ..DecodeFacts::default()
-        };
-        assert_eq!(
-            emulated.decode(Field::Quant(QuantValue::E4M3), true),
-            FieldDecode::PlacedByte {
-                format: Fp8Format::E4M3,
-                lifted: false,
-            }
-        );
-        assert_eq!(
-            DecodeFacts::default().decode(Field::Quant(QuantValue::E4M3), true),
-            FieldDecode::Byte(Fp8Format::E4M3)
-        );
+    fn quant_fp8_decodes_placed_when_emulated_with_f16_converted_when_native_and_byte_otherwise() {
+        for (quant, format) in [
+            (QuantValue::E4M3, Fp8Format::E4M3),
+            (QuantValue::E5M2, Fp8Format::E5M2),
+        ] {
+            let facts_with = |support, native_f16| match format {
+                Fp8Format::E4M3 => DecodeFacts {
+                    native_f16,
+                    e4m3_conversion: support,
+                    ..DecodeFacts::default()
+                },
+                Fp8Format::E5M2 => DecodeFacts {
+                    native_f16,
+                    e5m2_conversion: support,
+                    ..DecodeFacts::default()
+                },
+                Fp8Format::UE8M0 => unreachable!(),
+            };
+            let emulated = facts_with(ConversionSupport::Emulated, true);
+            assert_eq!(
+                emulated.decode(Field::Quant(quant), true),
+                FieldDecode::PlacedByte {
+                    format,
+                    lifted: false,
+                }
+            );
+            assert_eq!(
+                emulated.decode(Field::Quant(quant), false),
+                FieldDecode::PlacedByte {
+                    format,
+                    lifted: true,
+                }
+            );
+            assert_eq!(
+                facts_with(ConversionSupport::Emulated, false).decode(Field::Quant(quant), true),
+                FieldDecode::Byte(format)
+            );
+            assert_eq!(
+                facts_with(ConversionSupport::Native, false).decode(Field::Quant(quant), true),
+                FieldDecode::ConvertedByte(format)
+            );
+            assert_eq!(
+                DecodeFacts::default().decode(Field::Quant(quant), true),
+                FieldDecode::Byte(format)
+            );
+        }
     }
 
     #[test]
