@@ -102,44 +102,81 @@ pub(super) fn add2_dd(x: Dd, y: Dd) -> Dd {
     dd(sum, exact_add(error, exact_add(x.lo, y.lo)))
 }
 
+const VELTKAMP_SPLIT: f64 = 134_217_729.0; // 2^27 + 1
+const SPLIT_SCALE_DOWN: f64 = 5.551_115_123_125_783e-17; // 2^-54
+const SPLIT_SCALE_UP: f64 = 1.801_439_850_948_198_4e16; // 2^54
+const SPLIT_SAFE_MAX: f64 = 1.0e290;
+
+#[cube]
+fn split_26(a: f64) -> (f64, f64) {
+    let c = exact_mul(a, VELTKAMP_SPLIT);
+    let hi = exact_sub(c, exact_sub(c, a));
+    let lo = exact_sub(a, hi);
+    (hi, lo)
+}
+
+/// Error-free product `x * y = hi + lo` via Veltkamp-Dekker 27-bit splitting so `lo` remains
+/// exact even on Vulkan/DX12 drivers (such as Intel Gen9 Mesa ANV) whose 64-bit `fma` lowers to
+/// unfused `a * b + c`.
 #[cube]
 pub(super) fn mul_ff(x: f64, y: f64) -> Dd {
-    let s = exact_mul(x, y);
-    dd(s, fma(x, y, -s))
+    let scale_x = x.abs() > SPLIT_SAFE_MAX;
+    let scale_y = y.abs() > SPLIT_SAFE_MAX;
+    let sx = select(scale_x, x * SPLIT_SCALE_DOWN, x);
+    let sy = select(scale_y, y * SPLIT_SCALE_DOWN, y);
+
+    let p = exact_mul(sx, sy);
+    let (xh, xl) = split_26(sx);
+    let (yh, yl) = split_26(sy);
+    let e1 = exact_sub(exact_mul(xh, yh), p);
+    let e2 = exact_add(e1, exact_mul(xh, yl));
+    let e3 = exact_add(e2, exact_mul(xl, yh));
+    let err = exact_add(e3, exact_mul(xl, yl));
+
+    let factor = select(scale_x, SPLIT_SCALE_UP, 1.0) * select(scale_y, SPLIT_SCALE_UP, 1.0);
+    dd(exact_mul(p, factor), exact_mul(err, factor))
 }
 
 #[cube]
 pub(super) fn mul_df(x: Dd, y: f64) -> Dd {
-    let s = exact_mul(x.hi, y);
-    dd(s, fma(x.lo, y, fma(x.hi, y, -s)))
+    let p = mul_ff(x.hi, y);
+    dd(p.hi, exact_add(p.lo, exact_mul(x.lo, y)))
 }
 
 #[cube]
 pub(super) fn mul_dd(x: Dd, y: Dd) -> Dd {
-    let s = exact_mul(x.hi, y.hi);
-    dd(s, fma(x.hi, y.lo, fma(x.lo, y.hi, fma(x.hi, y.hi, -s))))
+    let p = mul_ff(x.hi, y.hi);
+    let cross = exact_add(exact_mul(x.hi, y.lo), exact_mul(x.lo, y.hi));
+    dd(p.hi, exact_add(p.lo, cross))
 }
 
 #[cube]
 pub(super) fn square(x: Dd) -> Dd {
-    let s = exact_mul(x.hi, x.hi);
-    dd(s, fma(exact_add(x.hi, x.hi), x.lo, fma(x.hi, x.hi, -s)))
+    let p = mul_ff(x.hi, x.hi);
+    dd(
+        p.hi,
+        exact_add(p.lo, exact_mul(exact_add(x.hi, x.hi), x.lo)),
+    )
 }
 
 #[cube]
 pub(super) fn div_dd(n: Dd, d: Dd) -> Dd {
     let recip = 1.0 / d.hi;
     let quotient = exact_mul(n.hi, recip);
-    let quotient_error = fma(recip, n.hi, -quotient);
-    let recip_error = fma(-d.lo, recip, fma(-d.hi, recip, 1.0));
-    let lo = fma(quotient, recip_error, fma(n.lo, recip, quotient_error));
-    dd(quotient, lo)
+    let p = mul_ff(quotient, d.hi);
+    let rem = exact_add(
+        exact_sub(exact_sub(n.hi, p.hi), p.lo),
+        exact_sub(n.lo, exact_mul(quotient, d.lo)),
+    );
+    normalize(dd(quotient, exact_mul(rem, recip)))
 }
 
 #[cube]
 pub(super) fn recip_f(d: f64) -> Dd {
     let s = 1.0 / d;
-    dd(s, exact_mul(s, fma(-d, s, 1.0)))
+    let p = mul_ff(d, s);
+    let err = exact_sub(exact_sub(1.0, p.hi), p.lo);
+    dd(s, exact_mul(s, err))
 }
 
 #[cube]

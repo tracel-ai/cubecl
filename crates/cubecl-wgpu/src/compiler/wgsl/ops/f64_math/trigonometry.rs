@@ -14,9 +14,6 @@ const PI_C: f64 = 1.224_646_786_410_718_9e-16;
 const PI_D: f64 = 1.273_663_432_702_19e-24;
 const TRIG_RANGE_MAX: f64 = 1e14;
 
-// pi in two parts for arguments below `TRIG_RANGE_MAX2`.
-const PI_A2: f64 = PI_HI;
-const PI_B2: f64 = PI_LO;
 const TRIG_RANGE_MAX2: f64 = 15.0;
 
 /// `tan` uses Payne-Hanek reduction from here on.
@@ -95,13 +92,12 @@ const INV_TWO_PI_WORDS: [u32; 38] = [
 pub(super) fn sin(x: f64) -> f64 {
     let quotient = (x * FRAC_1_PI).round();
     let mut half_turns = i32::cast_from(quotient);
-    let mut reduced = fma(quotient, -PI_A2, x);
-    reduced = fma(quotient, -PI_B2, reduced);
+    let mut reduced = reduce_four_parts(x, 0.0, quotient, 1.0);
 
     let in_two_part_range = x.abs() < TRIG_RANGE_MAX2;
     if !in_two_part_range {
         let quotient_high = (x * (FRAC_1_PI / SPLIT)).trunc() * SPLIT;
-        let quotient_low = fma(x, FRAC_1_PI, -quotient_high).round();
+        let quotient_low = (x * FRAC_1_PI - quotient_high).round();
         half_turns = i32::cast_from(quotient_low);
         reduced = reduce_four_parts(x, quotient_high, quotient_low, 1.0);
 
@@ -136,8 +132,7 @@ pub(super) fn sin(x: f64) -> f64 {
 pub(super) fn cos(x: f64) -> f64 {
     let quotient = fma(2.0, fma(x, FRAC_1_PI, -0.5).round(), 1.0);
     let mut quarter_turns = i32::cast_from(quotient);
-    let mut reduced = fma(quotient, -PI_A2 * 0.5, x);
-    reduced = fma(quotient, -PI_B2 * 0.5, reduced);
+    let mut reduced = reduce_four_parts(x, 0.0, quotient, 0.5);
 
     let in_two_part_range = x.abs() < TRIG_RANGE_MAX2;
     if !in_two_part_range {
@@ -176,8 +171,7 @@ pub(super) fn cos(x: f64) -> f64 {
 pub(super) fn tan(x: f64) -> f64 {
     let quotient = (x * FRAC_2_PI).round();
     let mut quarter_turns = i32::cast_from(quotient);
-    let mut reduced = fma(quotient, -PI_A2 * 0.5, x);
-    reduced = fma(quotient, -PI_B2 * 0.5, reduced);
+    let mut reduced = reduce_four_parts(x, 0.0, quotient, 0.5);
 
     let in_two_part_range = x.abs() < TRIG_RANGE_MAX2;
     if !in_two_part_range {

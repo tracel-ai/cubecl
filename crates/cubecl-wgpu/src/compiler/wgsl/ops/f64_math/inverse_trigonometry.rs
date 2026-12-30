@@ -4,7 +4,7 @@
 use cubecl_core::{self as cubecl, prelude::*};
 
 use super::base::{FRAC_PI_2, FRAC_PI_4, PI, PI_HI, PI_LO, mul_sign, poly, sign_bit};
-use super::double_double::{add_df, dd};
+use super::double_double::{add_df, add2_df, dd, exact_add, mul_df};
 
 const ASIN_COEFFICIENTS: [f64; 12] = [
     0.031_615_876_506_539_346,
@@ -104,5 +104,7 @@ fn atan2k(y: f64, x: f64) -> f64 {
     let ratio = numerator / denominator;
     let square = ratio * ratio;
     let angle = fma(ratio, square * poly(square, ATAN_COEFFICIENTS), ratio);
-    fma(f64::cast_from(quadrant), FRAC_PI_2, angle)
+    let offset = mul_df(dd(PI_HI * 0.5, PI_LO * 0.5), f64::cast_from(quadrant));
+    let sum = add2_df(offset, angle);
+    exact_add(sum.hi, sum.lo)
 }
