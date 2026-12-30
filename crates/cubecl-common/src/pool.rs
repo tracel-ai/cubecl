@@ -1,9 +1,10 @@
 //! A dynamically-growing pool of single-cell items handed out as exclusive, non-cloneable handles.
 
 use crate::sync::{AtomicBool, Ordering};
-use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 
 /// Resets a pooled value so the pool can hand it out again.
 pub trait Reclaim {
@@ -29,11 +30,11 @@ impl<T: Default + Reclaim> Default for LeaseSlot<T> {
     }
 }
 
-// SAFETY: `leased` guarantees at most one live `LeaseHandle` references an item at a
-// time, so writes through the `UnsafeCell` are never aliased by another writer, and the pool only
-// ever forms shared references to the item (to read/write `leased`).
-unsafe impl<T: Default + Reclaim> Send for LeaseSlot<T> {}
-unsafe impl<T: Default + Reclaim> Sync for LeaseSlot<T> {}
+// SAFETY: `leased` guarantees at most one live `LeaseHandle` accesses the `UnsafeCell` at a
+// time, so reads and writes are never aliased by another handle, and the pool only reads/writes
+// `leased`. `T: Send` is required because a slot's value may be moved across threads via a handle.
+unsafe impl<T: Default + Reclaim + Send> Send for LeaseSlot<T> {}
+unsafe impl<T: Default + Reclaim + Send> Sync for LeaseSlot<T> {}
 
 /// Pool of reusable values with single-cell items that are not cloneable.
 ///
@@ -42,9 +43,9 @@ unsafe impl<T: Default + Reclaim> Sync for LeaseSlot<T> {}
 /// value and frees the slot, so allocations are reused across acquires instead of allocating anew.
 #[derive(Default)]
 pub struct LeasePool<T: Default + Reclaim> {
-    /// Boxed so each item keeps a stable address when the `Vec` grows — handles hold raw pointers
-    /// into these allocations, which must stay valid across `push`.
-    items: Vec<Box<LeaseSlot<T>>>,
+    /// Reference-counted so each item keeps a stable address when the `Vec` grows and outlives
+    /// every live handle even if the pool is dropped first.
+    items: Vec<Arc<LeaseSlot<T>>>,
 }
 
 impl<T: Default + Reclaim> core::fmt::Debug for LeasePool<T> {
@@ -65,49 +66,50 @@ impl<T: Default + Reclaim> LeasePool<T> {
 
     /// Take an item, reusing a free pooled item when available.
     pub fn acquire(&mut self) -> LeaseHandle<T> {
-        let item: &LeaseSlot<T> = match self.items.iter().find(|item| {
+        let item: Arc<LeaseSlot<T>> = match self.items.iter().find(|item| {
             item.leased
                 .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
         }) {
-            Some(item) => item,
+            Some(item) => Arc::clone(item),
             None => {
-                let item = Box::new(LeaseSlot::default());
+                let item = Arc::new(LeaseSlot::default());
                 item.leased.store(true, Ordering::Release);
-                self.items.push(item);
-                self.items.last().unwrap()
+                self.items.push(Arc::clone(&item));
+                item
             }
         };
 
-        LeaseHandle { item }
+        LeaseHandle {
+            item,
+            _marker: PhantomData,
+        }
     }
 }
 
 /// Handle to a pooled item. Reclaims the value and frees its slot when dropped.
 ///
-/// The pointee is owned by the [`LeasePool`], which never removes items, so it outlives
-/// every handle. An atomic `leased` flag keeps the reference unique for the handle's lifetime.
+/// Each handle shares ownership of its slot via [`Arc`], so it remains valid even if the
+/// [`LeasePool`] is dropped first. An atomic `leased` flag keeps access unique for the
+/// handle's lifetime.
 pub struct LeaseHandle<T: Default + Reclaim> {
-    item: *const LeaseSlot<T>,
+    item: Arc<LeaseSlot<T>>,
+    _marker: PhantomData<T>,
 }
-
-// SAFETY: the handle may be moved across threads by its holder. The pointee is `Send + Sync` and,
-// per the `leased` flag invariant, uniquely owned by this handle.
-unsafe impl<T: Default + Reclaim> Send for LeaseHandle<T> {}
 
 impl<T: Default + Reclaim> core::ops::Deref for LeaseHandle<T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        // SAFETY: unique access is guaranteed by the `leased` flag; the pointee outlives the handle.
-        unsafe { &*(*self.item).item.get() }
+        // SAFETY: unique access is guaranteed by the `leased` flag; `Arc` keeps the slot alive.
+        unsafe { &*self.item.item.get() }
     }
 }
 
 impl<T: Default + Reclaim> core::ops::DerefMut for LeaseHandle<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: see `deref`; `&mut self` guarantees no other reference through this handle.
-        unsafe { &mut *(*self.item).item.get() }
+        unsafe { &mut *self.item.item.get() }
     }
 }
 
@@ -119,12 +121,11 @@ impl<T: Default + Reclaim> core::fmt::Debug for LeaseHandle<T> {
 
 impl<T: Default + Reclaim> Drop for LeaseHandle<T> {
     fn drop(&mut self) {
-        // SAFETY: the pool outlives the handle, so the pointee is still valid.
-        let item = unsafe { &*self.item };
         // Reclaim any value not drained by the holder (e.g. a caller that failed mid-use), keeping
-        // the allocation for the next acquire.
-        unsafe { &mut *item.item.get() }.reclaim();
-        item.leased.store(false, Ordering::Release);
+        // the allocation for the next acquire if the pool is still alive.
+        // SAFETY: unique access is guaranteed by the `leased` flag; `Arc` keeps the slot alive.
+        unsafe { &mut *self.item.item.get() }.reclaim();
+        self.item.leased.store(false, Ordering::Release);
     }
 }
 
@@ -201,5 +202,31 @@ mod tests {
         }
         // Only ever one live handle at a time, so the pool holds exactly one item.
         assert_eq!(pool.len(), 1);
+    }
+
+    fn handle_after_pool_drop() -> LeaseHandle<Probe> {
+        let mut pool = LeasePool::<Probe>::with_capacity(0);
+        let mut handle = pool.acquire();
+        handle.0.push(42);
+        handle
+    }
+
+    #[test]
+    fn deref_after_pool_drop() {
+        let handle = handle_after_pool_drop();
+        assert_eq!(handle.0, vec![42]);
+    }
+
+    #[test]
+    fn deref_mut_after_pool_drop() {
+        let mut handle = handle_after_pool_drop();
+        handle.0.push(7);
+        assert_eq!(handle.0, vec![42, 7]);
+    }
+
+    #[test]
+    fn drop_after_pool_drop() {
+        let handle = handle_after_pool_drop();
+        drop(handle);
     }
 }
