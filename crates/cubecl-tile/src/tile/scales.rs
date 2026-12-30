@@ -1114,6 +1114,7 @@ mod tests {
                 storage: StageStorage::STRIDED,
                 width: None,
                 contracted: Some(K),
+                rhs_contracted: None,
                 decoded,
             },
         };

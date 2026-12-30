@@ -5,7 +5,9 @@ use crate::tile::kind::base::TileKindExpand;
 use cubecl::prelude::barrier::Barrier;
 use cubecl::prelude::*;
 
+use crate::layout::row_arrangement::StageOrder;
 use crate::operand::copy_engine::{CopyEngine, Issuer, Landing};
+use crate::operand::packing::Packing;
 use crate::space::base::Space;
 use crate::stage::engine::tma::issue_box;
 use crate::tile::base::Tile;
@@ -265,7 +267,17 @@ impl Meeting {
         // Bound before the match, which borrows the kind.
         let space = comptime!(dst.placement().space.clone());
         let staged = dst.packing();
-        if src.decodes_into(staged) {
+        let order = dst.stage_order();
+        let quantized = src.quantized();
+        let beside = src.scales_beside();
+        let src_packing = src.packing();
+        let transposed_packed = comptime!(
+            order != StageOrder::AsSource
+                && !quantized
+                && !beside
+                && matches!(src_packing, Packing::Packed { .. })
+        );
+        if src.decodes_into(staged) && comptime!(!transposed_packed) {
             dst.dequantize_from(src);
         } else {
             self.fill_with_scales(dst, src, &space);

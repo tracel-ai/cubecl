@@ -49,7 +49,7 @@ fn order_for_fragments(
     chunks: RowChunks,
     mma: &MmaProperties,
 ) -> StageOrder {
-    if stage.delivery != CopyEngine::Units || !stage.source.copied_as_it_lies() {
+    if stage.delivery != CopyEngine::Units || !stage.source.transposable() {
         return StageOrder::AsSource;
     }
     let space = &stage.space;
@@ -91,7 +91,7 @@ pub struct FactorStage {
     /// The Space the stage covers.
     pub space: Space,
     /// The Dimension a contraction sums the operand along, as the caller staging it states it:
-    /// `None` for an operand it states none for, such as attention's keys and values.
+    /// `None` for an operand that states no contraction.
     pub contracted: Option<Dimension>,
     /// The bits of one of the stage's values.
     pub elem_bits: usize,
@@ -112,6 +112,9 @@ pub struct StageSource {
     pub served: bool,
     /// The operand's values are plain: not packed, not scaled and indexing no table.
     pub plain: bool,
+    /// The operand's values are unscaled packed codes decoded into the stage by its fill
+    /// (for example an `e4m3`/`e5m2` cache decoded to `f16`/`bf16`), with no scales or codebook.
+    pub unscaled_packed: bool,
     /// The stage's lines are as wide as the operand's own.
     pub own_width: bool,
     /// The operand is a window of memory, neither read through a tensor map nor computed.
@@ -124,6 +127,13 @@ impl StageSource {
     /// Whether the stage's fill copies the operand's values as they lie: every fact holds.
     pub(crate) fn copied_as_it_lies(&self) -> bool {
         self.served && self.plain && self.own_width && self.memory && self.direct
+    }
+
+    /// Whether the stage's fill can transpose blocks of source lines in registers along a
+    /// contracted run: either copied as it lies, or unscaled packed codes decoded on load.
+    pub(crate) fn transposable(&self) -> bool {
+        self.copied_as_it_lies()
+            || (self.unscaled_packed && self.own_width && self.memory && self.direct)
     }
 }
 
@@ -406,6 +416,7 @@ mod tests {
     const AS_IT_LIES: StageSource = StageSource {
         served: true,
         plain: true,
+        unscaled_packed: false,
         own_width: true,
         memory: true,
         direct: true,
@@ -671,5 +682,73 @@ mod tests {
         let bytes = storage.bytes_read_by_fragments(&stage, &element_wise());
         assert_eq!(bytes, 32 * 24 * 2);
         assert_eq!(bytes, laid.bytes(&stage.space, 1, 16));
+    }
+
+    /// An unscaled packed source decoded into the stage (such as an `e4m3` value cache decoded to
+    /// `f16`/`bf16`) is laid along its contracted run on an element-wise strided-read target.
+    #[test]
+    fn an_unscaled_packed_decoded_stage_is_laid_along_contracted_run() {
+        let stage = FactorStage {
+            source: StageSource {
+                served: false,
+                plain: false,
+                unscaled_packed: true,
+                own_width: true,
+                memory: true,
+                direct: true,
+            },
+            ..rhs(Some(K), CopyEngine::Units)
+        };
+        let storage = tiled(RowChunks::Padded).ordered_for_fragments(&stage, &element_wise());
+        assert_eq!(
+            storage,
+            StageStorage::Tiled {
+                block: vec![(M, 16), (N, 16), (K, 16)],
+                chunks: RowChunks::Padded,
+                order: StageOrder::AlongRun {
+                    dimension: K,
+                    run: 8
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn a_stage_source_is_transposable_only_when_facts_hold() {
+        let base = StageSource {
+            served: false,
+            plain: false,
+            unscaled_packed: true,
+            own_width: true,
+            memory: true,
+            direct: true,
+        };
+        let failing = [
+            StageSource {
+                own_width: false,
+                ..base
+            },
+            StageSource {
+                memory: false,
+                ..base
+            },
+            StageSource {
+                direct: false,
+                ..base
+            },
+            StageSource {
+                unscaled_packed: false,
+                ..base
+            },
+        ];
+        for source in failing {
+            assert!(!source.transposable(), "{source:?}");
+            let stage = FactorStage {
+                source,
+                ..rhs(Some(K), CopyEngine::Units)
+            };
+            let storage = tiled(RowChunks::Padded).ordered_for_fragments(&stage, &element_wise());
+            assert_eq!(storage.order(), StageOrder::AsSource, "{source:?}");
+        }
     }
 }

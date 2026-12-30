@@ -9,6 +9,7 @@ use cubecl_std::tensor::layout::CoordsDyn;
 
 use super::straight::fill_extent;
 use crate::layout::projection::buffer_layout::BufferLayout;
+use crate::layout::projection::in_kernel::ProjectionInKernel;
 use crate::layout::row_arrangement::stage_order::StageOrder;
 use crate::operand::copy_engine::CopyEngine;
 use crate::operand::storage::Write;
@@ -323,6 +324,12 @@ pub fn run_blocks(
     comptime!(RunBlocks::new(space, order, width, elem_bits, &fill))
 }
 
+/// Cooperatively fills a whole unmasked `AlongRun` stage `this` (`vector_size == 1`) from a
+/// direct unscaled `Plain` or `Packed` (no scales or codebook) memory window `src`, transposing
+/// each source block in registers before storing `R`-wide vectors along the contracted run.
+///
+/// Assumes `src` has no scales or codebook, its innermost extent is a multiple of `SW`, and
+/// `this`'s `AlongRun` `run` divides the padded row pitch.
 #[cube]
 pub fn fill_transposed<T: Numeric, SW: Size>(
     this: &mut Memory,
@@ -337,10 +344,17 @@ pub fn fill_transposed<T: Numeric, SW: Size>(
     let blocks = this.run_blocks(space, sw, bits);
     let fill = comptime!(this.access().copy.clone());
     let layout = this.layout().clone();
-    let s = src.edged(
-        src.window_view_storage::<T, SW>(comptime!(Guard::Checked)),
-        check,
-    );
+    let s = if comptime!(src.store().packing().as_stored()) {
+        src.edged(
+            src.window_view_storage::<T, SW>(comptime!(Guard::Checked)),
+            check,
+        )
+    } else {
+        src.packed::<T, SW, CoordsDyn, ProjectionInKernel>(
+            src.dimension_projection(space),
+            comptime!(Guard::Checked),
+        )
+    };
     let size!(R) = comptime!(blocks.run);
     let d = this.lines_storage_mut::<T, R>();
     let budget = crate::stage::transport::register_budget();
