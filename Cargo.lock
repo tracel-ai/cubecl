@@ -1098,6 +1098,7 @@ dependencies = [
  "tynm",
  "wasm-bindgen-futures",
  "web-time",
+ "windows-sys 0.61.2",
  "xxhash-rust",
 ]
 

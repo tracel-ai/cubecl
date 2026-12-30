@@ -410,8 +410,9 @@ impl Bytes {
     ///   regular file at `path`; returns `None` otherwise.
     /// - The path is checked when `whole_file` is called, not when the caller
     ///   opens it; a file replaced at `path` in between is not prevented.
-    /// - For [`OpenedFile`](super::OpenedFile)-backed bytes, path identity is
-    ///   verified only on Unix; other platforms return `None`.
+    /// - For [`OpenedFile`](super::OpenedFile)-backed bytes, Unix and Windows
+    ///   check that the path still names the held file. If identity cannot
+    ///   be verified, this returns `None`.
     #[cfg(feature = "std")]
     pub fn whole_file(&self) -> Option<&std::path::Path> {
         self.accessor.whole_file()

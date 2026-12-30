@@ -34,6 +34,7 @@ std = [
     "rand/thread_rng",
     "dep:futures-lite",
     "dep:parking_lot",
+    "dep:windows-sys",
     "oneshot/std",
     "async-channel/std",
 ]
@@ -87,6 +88,9 @@ xxhash-rust = { workspace = true, features = [
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = ["Win32_Storage_FileSystem"] }
 
 [target.'cfg(target_has_atomic = "ptr")'.dependencies]
 # `oneshot` reaches for compare-and-swap with no way to route around its
