@@ -8,6 +8,7 @@ pub mod scalar_extract;
 pub mod sccp;
 pub mod simple_cse;
 pub mod sink_broadcast;
+pub mod sink_loads;
 pub mod sroa;
 pub mod stack_move;
 pub mod uniformity;

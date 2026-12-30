@@ -14,7 +14,6 @@ use crate::nvptx::{
     ptx_version::PtxVersion,
 };
 use crate::prelude::ContextExt;
-use crate::shared::native_decode::NativeDecode;
 #[cfg(feature = "cpu")]
 use crate::shared::shared_memory::declares_shared_memory;
 #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
@@ -587,7 +586,7 @@ fn lower(
     func_passes.add_pass(InstCombinePass::default());
     // LLVM converts between `f32` and `bfloat`; a wider source would round twice through `f32`.
     func_passes.add_pass(LowerWideBf16CastPass::default());
-    NativeDecode::add_codec_passes(target.native_decodes(), &mut func_passes);
+    target.codec_passes(&mut func_passes);
     func_passes.add_pass(LowerMinifloatComparePass::default());
     func_passes.add_pass(LowerComplexOpPass::default());
     target.epilogue(&mut func_passes);
