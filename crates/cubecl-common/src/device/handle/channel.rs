@@ -271,6 +271,32 @@ std::thread_local! {
     static UNANSWERED_PANIC: RefCell<Option<CallError>> = const { RefCell::new(None) };
 }
 
+/// Drops every service and held panic on the current runner thread before its thread body
+/// returns.
+///
+/// Rust destroys thread-locals in reverse order of first use on that thread. `STATES` is
+/// touched as the runner starts its first service, whereas libraries invoked later inside
+/// tasks (such as persistence caches or allocators) initialize their own thread-locals
+/// afterwards and therefore have them destroyed *before* `STATES`. Clearing `STATES` while
+/// the thread body is still running ensures service destructors run while every thread-local
+/// on the thread is still alive.
+fn teardown_runner_thread_locals() {
+    let slots = STATES.with(|states| match states.try_borrow_mut() {
+        Ok(mut map) => core::mem::take(&mut *map),
+        Err(_) => HashMap::new(),
+    });
+    if exit::is_exiting() {
+        core::mem::forget(slots);
+    } else {
+        for (_, slot) in slots {
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(slot)));
+        }
+    }
+    let held_panic = UNANSWERED_PANIC.with_borrow_mut(Option::take);
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(held_panic)));
+    SERVER_THREAD.with_borrow_mut(|cell| *cell = None);
+}
+
 /// `result` as the answer of a call that waits on this runner, or the panic of a task nobody
 /// waited on, queued before it, which this answer then reports in its place.
 ///
@@ -1158,20 +1184,14 @@ mod custom_channel {
     /// late it notices a shutdown, never how late it runs work.
     const PARK_STEP_SERVER: Duration = Duration::from_micros(150);
 
-    /// The client has the buffer to fill plus we add a factor of two to account for the double
-    /// buffering approach.
-    const CLIENT_BUDGET_FACTOR: u32 = CHANNEL_MAX_TASK as u32 * 2u32;
-
-    /// Number of `spin_loop` iterations on the client before yielding when the
-    /// queue is full. Longer than the server budget because a producer stall is
-    /// expected to resolve quickly (the server only needs to swap buffers).
-    const SPIN_BUDGET_CLIENT: u32 = SPIN_BUDGET_SERVER * CLIENT_BUDGET_FACTOR;
-    /// Number of `thread::yield_now` calls on the client after the spin budget
-    /// is exhausted, before dropping to sleeping.
-    const YIELD_BUDGET_CLIENT: u32 = YIELD_BUDGET_SERVER * CLIENT_BUDGET_FACTOR;
-    /// Sleep duration on the client once both budgets are exhausted. Kept short
-    /// to avoid stalling the producer's critical path.
-    const SLEEP_STEP_CLIENT: Duration = Duration::from_micros(75);
+    /// Number of `spin_loop` iterations on a producer before parking when the
+    /// queue is full. Kept short (~2-3 µs) so an immediate buffer swap resolves
+    /// without a syscall, while longer server work (such as kernel compilation)
+    /// parks waiting producers instead of starving the server thread (#2066, #1910).
+    const SPIN_BUDGET_CLIENT: u32 = 256;
+    /// Maximum park step for a waiting producer; `Server::fetch` unparks waiting
+    /// producers as soon as it swaps in a fresh buffer.
+    const PARK_STEP_CLIENT: Duration = Duration::from_millis(1);
 
     /// The client-side handle used to enqueue tasks.
     pub struct DeviceClient {
@@ -1212,6 +1232,7 @@ mod custom_channel {
                 .spawn(move || {
                     init();
                     server.start();
+                    super::teardown_runner_thread_locals();
                 })
                 .unwrap();
 
@@ -1244,15 +1265,14 @@ mod custom_channel {
                     }
                 }
 
-                // The queue is full; back off until the server flushes/swaps buffers.
+                // The queue is full; spin briefly for an imminent buffer swap, then park until
+                // `Server::fetch` swaps buffers and unparks waiting producers.
                 if idle_count < SPIN_BUDGET_CLIENT {
                     spin_loop();
-                } else if idle_count < SPIN_BUDGET_CLIENT + YIELD_BUDGET_CLIENT {
-                    std::thread::yield_now();
+                    idle_count += 1;
                 } else {
-                    std::thread::sleep(SLEEP_STEP_CLIENT);
+                    self.state.park_client();
                 }
-                idle_count = idle_count.saturating_add(1);
             }
         }
 
@@ -1279,6 +1299,11 @@ mod custom_channel {
         server: OnceLock<Thread>,
         /// Whether the server is parked, or about to be ([`Server::park`]).
         parked: AtomicBool,
+        /// Fast-path flag indicating one or more producers are parked waiting for a buffer swap.
+        has_waiting_clients: AtomicBool,
+        /// Producers parked on a full buffer, woken by [`Server::fetch`] after resetting
+        /// `available_index`.
+        client_waiters: crate::sync::Mutex<Vec<Thread>>,
         /// The CPU the client that last filled a buffer ran on, which the server follows to its
         /// last-level cache ([`ServerPlacement`]).
         issuer_cpu: AtomicU32,
@@ -1345,6 +1370,42 @@ mod custom_channel {
             // bounds checked above, and the &mut doesn't escape.
             unsafe { &mut *self.queue_ptr.load(Ordering::Acquire).add(index) }.init(func);
         }
+
+        /// Parks a producer blocked on a full buffer until [`Server::fetch`] swaps in an empty
+        /// buffer (or [`PARK_STEP_CLIENT`] elapses).
+        ///
+        /// `has_waiting_clients` is raised under `client_waiters` before re-reading
+        /// `available_index` with `SeqCst`, pairing with `Server::fetch` storing
+        /// `available_index = 0` (`SeqCst`) before reading `has_waiting_clients` (`SeqCst`).
+        fn park_client(&self) {
+            {
+                let mut waiters = self.client_waiters.lock();
+                self.has_waiting_clients.store(true, Ordering::SeqCst);
+                if (self.available_index.load(Ordering::SeqCst) as usize) < CHANNEL_MAX_TASK {
+                    if waiters.is_empty() {
+                        self.has_waiting_clients.store(false, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                let current = std::thread::current();
+                if !waiters.iter().any(|thread| thread.id() == current.id()) {
+                    waiters.push(current);
+                }
+            }
+            std::thread::park_timeout(PARK_STEP_CLIENT);
+        }
+
+        /// Drains and unparks every producer waiting for a fresh client buffer.
+        fn wake_waiting_clients(&self) {
+            let waiters = {
+                let mut guard = self.client_waiters.lock();
+                self.has_waiting_clients.store(false, Ordering::SeqCst);
+                core::mem::take(&mut *guard)
+            };
+            for thread in waiters {
+                thread.unpark();
+            }
+        }
     }
 
     /// Owns a task buffer and its associated large-closure arena.
@@ -1394,6 +1455,8 @@ mod custom_channel {
                 shutdown: AtomicBool::new(false),
                 server: OnceLock::new(),
                 parked: AtomicBool::new(false),
+                has_waiting_clients: AtomicBool::new(false),
+                client_waiters: crate::sync::Mutex::new(Vec::new()),
                 issuer_cpu: AtomicU32::new(placement::UNKNOWN_CPU),
                 runner_id,
             });
@@ -1537,6 +1600,10 @@ mod custom_channel {
             //
             // It is very important to be the last thing to reset.
             self.state.available_index.store(0, Ordering::SeqCst);
+
+            if self.state.has_waiting_clients.load(Ordering::SeqCst) {
+                self.state.wake_waiting_clients();
+            }
         }
     }
 }
@@ -2722,5 +2789,118 @@ mod tests {
             "unexpected creation error: {debug}"
         );
         assert_eq!(handle.submit_blocking(|state| state.counter).unwrap(), 0);
+    }
+
+    /// Regression test for #1981: a service whose `Drop` accesses a thread-local initialized
+    /// *after* `STATES` on the runner thread must not panic with `AccessError` when the runner
+    /// winds down.
+    #[test]
+    fn test_runner_shutdown_drops_services_while_later_thread_locals_are_alive() {
+        std::thread_local! {
+            static LATE_TLS: RefCell<usize> = const { RefCell::new(0) };
+        }
+
+        static DROP_OBSERVED_TLS: AtomicUsize = AtomicUsize::new(0);
+
+        struct LateTlsService;
+
+        impl DeviceService for LateTlsService {
+            fn init(_id: DeviceId) -> Self {
+                Self
+            }
+
+            fn utilities(&self) -> ServerUtilitiesHandle {
+                Arc::new(())
+            }
+        }
+
+        impl Drop for LateTlsService {
+            fn drop(&mut self) {
+                let observed = LATE_TLS
+                    .try_with(|cell| *cell.borrow())
+                    .expect("LATE_TLS must still be alive when DeviceService drops");
+                DROP_OBSERVED_TLS.store(observed, Ordering::SeqCst);
+            }
+        }
+
+        {
+            let handle = DeviceFixture::new(
+                DeviceHandle::<LateTlsService, ChannelDeviceHandle>::new,
+                shutdown_device,
+            );
+            // Touch `LATE_TLS` inside a task so its first initialization on the runner thread
+            // happens strictly after `STATES`.
+            handle
+                .submit_blocking(|_| {
+                    LATE_TLS.with(|cell| *cell.borrow_mut() = 77);
+                })
+                .unwrap();
+        }
+
+        assert_eq!(DROP_OBSERVED_TLS.load(Ordering::SeqCst), 77);
+    }
+
+    /// Regression test for #2066 and #1910: when many producer threads contend on a full queue
+    /// while the server thread executes slow work (such as kernel compilation), producers park
+    /// rather than burning CPU across all cores.
+    #[test]
+    #[cfg(all(not(miri), target_os = "linux"))]
+    fn test_contended_producers_park_when_server_is_busy() {
+        use std::sync::atomic::AtomicU64;
+
+        const THREADS: usize = 24;
+        const TASKS_PER_THREAD: usize = 64;
+
+        fn thread_cpu_time() -> Duration {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `CLOCK_THREAD_CPUTIME_ID` writes the calling thread's CPU time into `ts`.
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            assert_eq!(rc, 0);
+            Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+        }
+
+        let handle = mock_fixture();
+        // Warm the runner thread before timing.
+        handle.submit_blocking(|_| ()).unwrap();
+
+        let executed = Arc::new(AtomicUsize::new(0));
+        let producer_cpu_ns = AtomicU64::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let handle = &handle;
+                let executed = &executed;
+                let producer_cpu_ns = &producer_cpu_ns;
+                s.spawn(move || {
+                    let start_cpu = thread_cpu_time();
+                    for _ in 0..TASKS_PER_THREAD {
+                        let executed = Arc::clone(executed);
+                        handle.submit(move |_| {
+                            let n = executed.fetch_add(1, Ordering::Relaxed) + 1;
+                            // Simulate a 2 ms compilation stall once per 32-task batch.
+                            if n.is_multiple_of(CHANNEL_MAX_TASK) {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        });
+                    }
+                    let used = thread_cpu_time().saturating_sub(start_cpu);
+                    producer_cpu_ns.fetch_add(used.as_nanos() as u64, Ordering::Relaxed);
+                });
+            }
+        });
+        handle.submit_blocking(|_| ()).unwrap();
+
+        let cpu_used = Duration::from_nanos(producer_cpu_ns.load(Ordering::Relaxed));
+        assert_eq!(executed.load(Ordering::SeqCst), THREADS * TASKS_PER_THREAD);
+        // 48 batches * 2 ms = ~96 ms of server work across 24 waiting producers (~2.3 thread-seconds
+        // of waiting). Unparked spinning burned >1.5 s of producer CPU time; parked producers use
+        // only a few milliseconds across all 24 threads combined.
+        assert!(
+            cpu_used < Duration::from_millis(150),
+            "contended producers burned too much CPU while waiting on full queue: {cpu_used:?}"
+        );
     }
 }
