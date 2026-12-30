@@ -23,6 +23,7 @@ use crate::tile::kind::memory::base::Memory;
 use crate::tile::kind::memory::view::masked::Masked;
 use crate::tile::kind::memory::view::masked_mut::MaskedMut;
 use crate::tile::packing::decoder::{DecodeSite, Decoder};
+use cubecl::post_processing::minifloat::{fp8_words_to_f16_placed, ue8m0_bits_to_f32};
 
 /// Where the lines of a decoded load land: the `load` it reads over `space`, its values stored
 /// as `stored_as`, and the window over `dst` they are written into, in `lands`.
@@ -160,8 +161,8 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     for s in 0..scales {
         let first = line_coords(&start, &load, s * lines_under * vw, &space);
         let decode = match comptime!(mode) {
-            ScaledDecodeMode::Ue8m0Bf16 => {
-                ue8m0_decode_checked(this.carried_scales(), &first, &space)
+            ScaledDecodeMode::Ue8m0Bf16 | ScaledDecodeMode::Fp8Ue8m0Bf16(_) => {
+                ue8m0_decode_checked(this.carried_scales(), &first, &space, mode)
             }
             _ => ScaledDecode::under::<O>(
                 this.carried_scales()
@@ -188,11 +189,12 @@ fn ue8m0_decode_checked(
     scales: &Factor,
     first: &Coords<u32>,
     #[comptime] space: &Space,
+    #[comptime] mode: ScaledDecodeMode,
 ) -> ScaledDecode {
     let inner = scales.innermost_scale();
     let own = inner.scale_coords(first, space);
     let word = inner.scale_word_at(&own, comptime!(Guard::Checked));
-    ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own))
+    ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own), mode)
 }
 
 /// Scales a load of these values lands its lines, as `lands` holds them, under: one for the
@@ -233,6 +235,26 @@ impl LoadDecode {
             && self.loaded.is_multiple_of(E2M1_CODES_PER_WORD)
             && self.line.is_multiple_of(E2M1_CODES_PER_WORD)
     }
+
+    /// The 8-bit float format when the load's values are placed `e4m3`/`e5m2` words (emulated
+    /// conversion with native `f16`) in whole words of the load and of its lines.
+    fn holds_placed_fp8_words(
+        self,
+        facts: crate::tile::packing::decoder::DecodeFacts,
+    ) -> Option<Fp8Format> {
+        let Packing::Packed { field } = self.stored_as else {
+            return None;
+        };
+        let crate::tile::packing::decoder::FieldDecode::PlacedByte {
+            format,
+            lifted: false,
+        } = facts.decode(field, true)
+        else {
+            return None;
+        };
+        (self.loaded.is_multiple_of(FP8_PER_WORD) && self.line.is_multiple_of(FP8_PER_WORD))
+            .then_some(format)
+    }
 }
 
 /// Which byte-lookup product table 16-bit float decoding uses on the current device.
@@ -254,6 +276,7 @@ enum ScaledDecodeMode {
     Float16DirectTable,
     Bf16ShiftedTable,
     Ue8m0Bf16,
+    Fp8Ue8m0Bf16(Fp8Format),
 }
 
 /// Which [`ScaledDecodeMode`] a load decoding into `O` uses: `Fp8Table` for 8-bit floats,
@@ -261,7 +284,9 @@ enum ScaledDecodeMode {
 /// executes `byte_permute` natively, `Bf16ShiftedTable` for `bf16` when the device emulates
 /// `bf16` conversion, executes `byte_permute` natively, and supports plane operations under
 /// non-uniform control flow, `Ue8m0Bf16` for `bf16` under a single `ue8m0` block scale without a
-/// codebook when byte-permute tables are unavailable, and `Generic` otherwise.
+/// codebook when byte-permute tables are unavailable, `Fp8Ue8m0Bf16` for placed `e4m3`/`e5m2`
+/// words into `bf16` under a single `ue8m0` block scale without a codebook when `bf16` conversion
+/// is emulated, and `Generic` otherwise.
 #[cube]
 fn scaled_decode_mode<O: Numeric>(
     #[comptime] load: LoadDecode,
@@ -269,10 +294,17 @@ fn scaled_decode_mode<O: Numeric>(
     scales: &Factor,
 ) -> comptime_type!(ScaledDecodeMode) {
     let facts = crate::tile::packing::decoder::decode_facts();
-    let eligible_words = comptime!(load.holds_e2m1_words(facts) && !mem.codebook().present());
+    let no_codebook = comptime!(!mem.codebook().present());
+    let eligible_words = comptime!(load.holds_e2m1_words(facts) && no_codebook);
+    let eligible_fp8 = comptime!(if no_codebook {
+        load.holds_placed_fp8_words(facts)
+    } else {
+        None
+    });
     let into_fp8 = is_fp8::<O>();
     let float16_table = float16_product_table::<O>();
     let into_bf16 = is_bf16::<O>();
+    let bf16_emulated = bf16_conversion_emulated();
     let depth = scales.depth();
     let inner_fp8 = scales.inner_fp8();
     let fetchable = scales.fetches_as_stored();
@@ -284,7 +316,12 @@ fn scaled_decode_mode<O: Numeric>(
         (true, false, ProductTable::None) if into_bf16 && single_ue8m0 => {
             ScaledDecodeMode::Ue8m0Bf16
         }
-        _ => ScaledDecodeMode::Generic,
+        _ => match eligible_fp8 {
+            Some(format) if into_bf16 && single_ue8m0 && bf16_emulated => {
+                ScaledDecodeMode::Fp8Ue8m0Bf16(format)
+            }
+            _ => ScaledDecodeMode::Generic,
+        },
     })
 }
 
@@ -319,7 +356,9 @@ impl ScaledDecode {
                 e2m1_direct_16bit_products_scaled_by::<O>(scale)
             }
             ScaledDecodeMode::Bf16ShiftedTable => e2m1_bf16_products_scaled_by(scale),
-            ScaledDecodeMode::Generic | ScaledDecodeMode::Ue8m0Bf16 => (
+            ScaledDecodeMode::Generic
+            | ScaledDecodeMode::Ue8m0Bf16
+            | ScaledDecodeMode::Fp8Ue8m0Bf16(_) => (
                 0u32.runtime(),
                 0u32.runtime(),
                 0u32.runtime(),
@@ -337,7 +376,7 @@ impl ScaledDecode {
         }
     }
 
-    fn under_ue8m0(ue8m0: u32) -> ScaledDecode {
+    fn under_ue8m0(ue8m0: u32, #[comptime] mode: ScaledDecodeMode) -> ScaledDecode {
         ScaledDecode {
             scale: 0.0f32.runtime(),
             ue8m0,
@@ -345,7 +384,7 @@ impl ScaledDecode {
             products_high: 0u32.runtime(),
             products_hi_low: 0u32.runtime(),
             products_hi_high: 0u32.runtime(),
-            mode: ScaledDecodeMode::Ue8m0Bf16,
+            mode,
         }
     }
 
@@ -362,7 +401,9 @@ impl ScaledDecode {
             ScaledDecodeMode::Float16DirectTable | ScaledDecodeMode::Bf16ShiftedTable => {
                 self.looked_up_float16::<O, I, WP, VW>(held, offset)
             }
-            ScaledDecodeMode::Generic | ScaledDecodeMode::Ue8m0Bf16 => {
+            ScaledDecodeMode::Generic
+            | ScaledDecodeMode::Ue8m0Bf16
+            | ScaledDecodeMode::Fp8Ue8m0Bf16(_) => {
                 decode_line::<S, O, I, WP, VW>(held, offset, mem, stored_as, self.scale)
             }
         }
@@ -576,6 +617,114 @@ fn write_ue8m0_bf16_lines<O: Numeric, I: Numeric, WP: Size, VW: Size>(
     }
 }
 
+/// Inclusive `ue8m0` fast-path bounds `(min, max)` and `f16`-placement lift exponent for `format`
+/// such that the lifted `f32` factor `2^(ue8m0 - 127 + lift_exp)` and every placed code product
+/// stay normal and finite in `bf16` with low 16 `f32` bits identically zero.
+const fn fp8_ue8m0_bf16_params(format: Fp8Format) -> (u32, u32, u32) {
+    match format {
+        // `e4m3`: lift 2^8; min nonzero 2^-9 -> normal bf16 (>= 2^-126) at ue8m0 >= 10;
+        // max placed 480 -> finite bf16 and normal f32 lifted scale (ue8m0 + 8 <= 253) at ue8m0 <= 245.
+        Fp8Format::E4M3 => (10, 245, 8),
+        // `e5m2`: lift 2^0; min nonzero 2^-16 -> normal bf16 at ue8m0 >= 17;
+        // max finite 57344 (< 2^16) -> finite bf16 at ue8m0 <= 238.
+        Fp8Format::E5M2 => (17, 238, 0),
+        Fp8Format::UE8M0 => panic!("fp8_ue8m0_bf16_params: UE8M0 does not place on f16"),
+    }
+}
+
+#[cube]
+fn fp8_ue8m0_bf16_is_fast(ue8m0: u32, #[comptime] format: Fp8Format) -> bool {
+    let (fast_min, fast_max, _) = comptime!(fp8_ue8m0_bf16_params(format));
+    let in_fast_range = (ue8m0 - fast_min) <= comptime!(fast_max - fast_min);
+    let plane_uniform = plane_all_non_uniform_supported();
+    if comptime!(plane_uniform) {
+        plane_all(in_fast_range)
+    } else {
+        in_fast_range
+    }
+}
+
+/// Unpacks one 4-code `e4m3`/`e5m2` word directly into two `u32` words of packed `bf16` pairs
+/// (`[c0,c1]`, `[c2,c3]`) under `scale = 2^(ue8m0 - 127 + lift_exp)` within the format's normal
+/// `ue8m0` range. Every scaled value has at most 3 mantissa bits so bits `0..16` of the `f32`
+/// product are identically zero and `(u_lo >> 16) | u_hi` packs two `bf16` lanes with no rounding.
+#[cube]
+fn fp8_word_ue8m0_bf16_fpu(
+    word: u32,
+    scale: Vector<f32, Const<4>>,
+    #[comptime] format: Fp8Format,
+) -> (u32, u32) {
+    let placed = fp8_words_to_f16_placed::<Const<1>, Const<4>>(Vector::new(word), format);
+    let scaled = Vector::<f32, Const<4>>::cast_from(placed) * scale;
+    let bits = Vector::<u32, Const<4>>::reinterpret(scaled);
+    (
+        (bits.extract(0usize) >> 16u32) | bits.extract(1usize),
+        (bits.extract(2usize) >> 16u32) | bits.extract(3usize),
+    )
+}
+
+#[cfg(test)]
+#[cube(harness)]
+fn fp8_word_ue8m0_bf16_fpu_harness(
+    word: u32,
+    scale: f32,
+    #[comptime] format: Fp8Format,
+) -> (u32, u32) {
+    fp8_word_ue8m0_bf16_fpu(word, Vector::<f32, Const<4>>::new(scale), format)
+}
+
+#[cube]
+fn fp8_ue8m0_bf16_line<O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    held: Vector<I, WP>,
+    #[comptime] offset: usize,
+    scale: Vector<f32, Const<4>>,
+    #[comptime] format: Fp8Format,
+) -> Vector<O, VW> {
+    let width = VW::value();
+    let size!(VB) = comptime!(width / FLOAT16_PER_WORD_COUNT);
+    let mut words = Vector::<u32, VB>::empty();
+    #[unroll]
+    for w in 0..comptime!(width / FP8_PER_WORD) {
+        let word = u32::cast_from(held.extract(comptime!(offset / FP8_PER_WORD + w)));
+        let (w0, w1) = fp8_word_ue8m0_bf16_fpu(word, scale, format);
+        words.insert(2 * w, w0);
+        words.insert(2 * w + 1, w1);
+    }
+    Vector::<O, VW>::reinterpret(words)
+}
+
+#[cube]
+fn write_fp8_ue8m0_bf16_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    ue8m0: u32,
+    #[comptime] format: Fp8Format,
+    held: Vector<I, WP>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    start: &Coords<u32>,
+    #[comptime] first: usize,
+    #[comptime] count: usize,
+    #[comptime] landed: &DecodedLanding,
+    mem: &Memory,
+) {
+    if fp8_ue8m0_bf16_is_fast(ue8m0, format) {
+        let (_, _, lift_exp) = comptime!(fp8_ue8m0_bf16_params(format));
+        let scale =
+            Vector::<f32, Const<4>>::cast_from(f32::reinterpret((ue8m0 + lift_exp) << 23u32));
+        let vw = VW::value();
+        #[unroll]
+        for c in 0..count {
+            let offset = comptime!((first + c) * vw);
+            let decoded = fp8_ue8m0_bf16_line::<O, I, WP, VW>(held, offset, scale, format);
+            write_landed_line(out, start, offset, landed, decoded);
+        }
+    } else {
+        let scale = ue8m0_bits_to_f32::<Const<1>>(Vector::new(ue8m0)).extract(0usize);
+        let fallback = ScaledDecode::under::<O>(scale, ScaledDecodeMode::Generic);
+        write_general_lines::<S, O, I, WP, VW>(
+            &fallback, held, out, start, first, count, landed, mem,
+        );
+    }
+}
+
 #[cube]
 fn write_general_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     decode: &ScaledDecode,
@@ -609,18 +758,36 @@ fn write_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     #[comptime] landed: &DecodedLanding,
     mem: &Memory,
 ) {
-    if comptime!(decode.mode == ScaledDecodeMode::Ue8m0Bf16) {
-        write_ue8m0_bf16_lines::<O, I, WP, VW>(
-            decode.ue8m0,
-            held,
-            out,
-            start,
-            first,
-            count,
-            landed,
-        );
-    } else {
-        write_general_lines::<S, O, I, WP, VW>(decode, held, out, start, first, count, landed, mem);
+    match comptime!(decode.mode) {
+        ScaledDecodeMode::Ue8m0Bf16 => {
+            write_ue8m0_bf16_lines::<O, I, WP, VW>(
+                decode.ue8m0,
+                held,
+                out,
+                start,
+                first,
+                count,
+                landed,
+            );
+        }
+        ScaledDecodeMode::Fp8Ue8m0Bf16(format) => {
+            write_fp8_ue8m0_bf16_lines::<S, O, I, WP, VW>(
+                decode.ue8m0,
+                format,
+                held,
+                out,
+                start,
+                first,
+                count,
+                landed,
+                mem,
+            );
+        }
+        _ => {
+            write_general_lines::<S, O, I, WP, VW>(
+                decode, held, out, start, first, count, landed, mem,
+            );
+        }
     }
 }
 
@@ -870,8 +1037,8 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         );
         let word = scales[t * per_load + s];
         let decode = match mode {
-            ScaledDecodeMode::Ue8m0Bf16 => {
-                ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own))
+            ScaledDecodeMode::Ue8m0Bf16 | ScaledDecodeMode::Fp8Ue8m0Bf16(_) => {
+                ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own), mode)
             }
             _ => ScaledDecode::under::<O>(inner.scale_in_word::<f32>(word, &own) * coarse, mode),
         };
@@ -1395,6 +1562,20 @@ fn float16_product_table_for(elem: ElemType, device: Option<&DeviceProperties>) 
     }
 }
 
+/// Whether the device emulates `bf16` conversions in software.
+#[cube]
+fn bf16_conversion_emulated() -> comptime_type!(bool) {
+    intrinsic!(|scope| scope
+        .state()
+        .device_properties
+        .as_ref()
+        .is_some_and(|device| {
+            device
+                .features
+                .conversion_is_emulated(ElemType::Float(FloatKind::BF16))
+        }))
+}
+
 /// Whether the device supports plane operations under non-uniform control flow, allowing a
 /// wave-uniform branch so the compiler does not if-convert a slow edge fallback into the hot path.
 #[cube]
@@ -1447,6 +1628,112 @@ mod tests {
         };
         assert!(e2m1_load(16, 8).holds_e2m1_words(Default::default()));
         assert!(e2m1_load(16, 8).holds_e2m1_words(emulated));
+    }
+
+    #[test]
+    fn a_load_of_whole_placed_fp8_words_holds_them() {
+        let emulated_f16 = crate::tile::packing::decoder::DecodeFacts {
+            native_f16: true,
+            e4m3_conversion: crate::tile::packing::decoder::ConversionSupport::Emulated,
+            e5m2_conversion: crate::tile::packing::decoder::ConversionSupport::Emulated,
+            ..Default::default()
+        };
+        let native_fp8 = crate::tile::packing::decoder::DecodeFacts {
+            native_f16: true,
+            e4m3_conversion: crate::tile::packing::decoder::ConversionSupport::Native,
+            e5m2_conversion: crate::tile::packing::decoder::ConversionSupport::Native,
+            ..Default::default()
+        };
+        for (qv, fmt) in [
+            (QuantValue::E4M3, Fp8Format::E4M3),
+            (QuantValue::E5M2, Fp8Format::E5M2),
+        ] {
+            let load = LoadDecode {
+                stored_as: Packing::Packed {
+                    field: Field::Quant(qv),
+                },
+                loaded: 16,
+                line: 8,
+            };
+            assert_eq!(load.holds_placed_fp8_words(emulated_f16), Some(fmt));
+            assert_eq!(load.holds_placed_fp8_words(native_fp8), None);
+        }
+    }
+
+    #[test]
+    fn fp8_ue8m0_bf16_fast_path_is_bit_exact_across_all_256_codes() {
+        use cubecl::{e4m3, e5m2, ue8m0};
+        let client = cubecl_runtime::test_client();
+        let supported = client
+            .properties()
+            .features
+            .type_usage(ElemType::Float(FloatKind::BF16))
+            .contains(cubecl_ir::features::TypeUsage::Conversion)
+            && client
+                .properties()
+                .features
+                .type_usage(ElemType::Float(FloatKind::F16))
+                .contains(cubecl_ir::features::TypeUsage::Arithmetic);
+        if !supported {
+            eprintln!("skipped: device lacks BF16 conversion or F16 arithmetic");
+            return;
+        }
+        for (format, scales) in [
+            (Fp8Format::E4M3, [10u32, 11, 64, 127, 200, 244, 245]),
+            (Fp8Format::E5M2, [17u32, 18, 64, 127, 200, 237, 238]),
+        ] {
+            let (_, _, lift_exp) = fp8_ue8m0_bf16_params(format);
+            for scale_bits in scales {
+                let lifted_scale = f32::from_bits((scale_bits + lift_exp) << 23);
+                let scale = ue8m0::from_bits(scale_bits as u8).to_f32();
+                for base in (0u32..256).step_by(4) {
+                    let word = base | ((base + 1) << 8) | ((base + 2) << 16) | ((base + 3) << 24);
+                    let (w0, w1) = fp8_word_ue8m0_bf16_fpu_harness::harness::<TestRuntime>(
+                        word,
+                        lifted_scale,
+                        format,
+                    );
+                    let got_bits = [
+                        (w0 & 0xffff) as u16,
+                        (w0 >> 16) as u16,
+                        (w1 & 0xffff) as u16,
+                        (w1 >> 16) as u16,
+                    ];
+                    for (lane, bits) in got_bits.into_iter().enumerate() {
+                        let code = (base as usize + lane) as u8;
+                        let val = match format {
+                            // PlacedByte decodes 0x7F/0xFF as +-480.0 (quantized inputs carry no NaN).
+                            Fp8Format::E4M3 if (code & 0x7f) == 0x7f => {
+                                if (code & 0x80) != 0 {
+                                    -480.0f32
+                                } else {
+                                    480.0f32
+                                }
+                            }
+                            Fp8Format::E4M3 => e4m3::from_bits(code).to_f32(),
+                            Fp8Format::E5M2 => e5m2::from_bits(code).to_f32(),
+                            Fp8Format::UE8M0 => unreachable!(),
+                        };
+                        let want = bf16::from_f32(val * scale);
+                        let got = bf16::from_bits(bits);
+                        if want.is_nan() {
+                            assert!(
+                                got.is_nan(),
+                                "{format:?} ue8m0={scale_bits} code={code:#04x}: expected NaN, got {got:?} ({bits:#06x})"
+                            );
+                        } else {
+                            assert_eq!(
+                                got.to_bits(),
+                                want.to_bits(),
+                                "{format:?} ue8m0={scale_bits} code={code:#04x}: got {got} ({:#06x}) != want {want} ({:#06x})",
+                                got.to_bits(),
+                                want.to_bits(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
