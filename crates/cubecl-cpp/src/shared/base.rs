@@ -253,8 +253,10 @@ where
             Target::Cuda => EnumSet::all(),
             Target::Hip | Target::Metal => EnumSet::empty(),
         };
+        let fast_f16 = matches!(T::target(), Target::Hip | Target::Metal);
         func_passes.add_pass(LowerMinifloatCastPass::new(LowerMinifloatCast::new(
             native_fp8,
+            fast_f16,
             Fp8Container::Bytes,
         )));
         // CUDA converts fp4 with cuda_fp4.h. Metal decodes it through `f16` pairs.

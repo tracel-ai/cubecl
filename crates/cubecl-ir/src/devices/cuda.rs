@@ -106,6 +106,7 @@ impl CudaDeviceReport {
         register_vector_f32_atomics(arch, toolkit, &mut props);
         register_blackwell(arch, &mut props);
         register_sm_120_matrix_forms(arch, &mut props);
+        register_fp8(arch, &mut props);
         register_fp4(arch, toolkit, &mut props);
         register_matrix_instructions(arch, toolkit, &mut props);
 
@@ -332,6 +333,15 @@ fn register_sm_120_matrix_forms(arch: SmArch, props: &mut DeviceProperties) {
     matmul.stmatrix_forms.insert(StMatrixForm::M16N8B8);
 }
 
+fn register_fp8(arch: SmArch, props: &mut DeviceProperties) {
+    if arch.version() >= 89 {
+        return;
+    }
+    // Below sm_89 both cuda_fp8.h and cubecl-llvm lower e4m3 and e5m2 conversions in software.
+    props.register_emulated_conversion(ElemType::Float(FloatKind::E4M3));
+    props.register_emulated_conversion(ElemType::Float(FloatKind::E5M2));
+}
+
 fn register_fp4(arch: SmArch, toolkit: CudaToolkitVersion, props: &mut DeviceProperties) {
     let stored = TypeUsage::Conversion | TypeUsage::Buffer;
     props.register_type_usage(E2M1X2, stored);
@@ -436,6 +446,21 @@ mod tests {
         assert!(!llvm_features(&card(100)).conversion_is_emulated(E2M1X2));
         assert!(!llvm_features(&card(120)).conversion_is_emulated(E2M1X2));
         assert!(llvm_features(&card(130)).conversion_is_emulated(E2M1X2));
+    }
+
+    #[test]
+    fn fp8_native_conversion_starts_at_ada() {
+        let e4m3 = ElemType::Float(FloatKind::E4M3);
+        let e5m2 = ElemType::Float(FloatKind::E5M2);
+        for codegen in [Codegen::Llvm, Codegen::Cpp] {
+            let sm86 = card(86).device_properties(codegen, TOOLKIT).features;
+            assert!(sm86.conversion_is_emulated(e4m3), "sm_86 {codegen:?}");
+            assert!(sm86.conversion_is_emulated(e5m2), "sm_86 {codegen:?}");
+
+            let sm89 = card(89).device_properties(codegen, TOOLKIT).features;
+            assert!(!sm89.conversion_is_emulated(e4m3), "sm_89 {codegen:?}");
+            assert!(!sm89.conversion_is_emulated(e5m2), "sm_89 {codegen:?}");
+        }
     }
 
     #[test]
