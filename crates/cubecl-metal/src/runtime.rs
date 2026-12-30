@@ -73,9 +73,7 @@ impl Runtime for MetalRuntime {
         MetalDeviceReport::target_properties()
     }
 
-    /// The server refuses a GPU without Metal 3 (a paravirtual one, say), so such a
-    /// machine has no usable Metal device and the default device falls through to the
-    /// next runtime instead of failing to start.
+    /// The server needs Metal 3.
     fn is_available() -> bool {
         crate::device::default_device()
             .is_some_and(|device| device.supportsFamily(MTLGPUFamily::Metal3))
