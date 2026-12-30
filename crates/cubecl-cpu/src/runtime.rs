@@ -84,6 +84,9 @@ fn register_supported_types(props: &mut DeviceProperties) {
             TypeUsage::Conversion | TypeUsage::Buffer,
         );
     }
+    // CPU lowers fp8 conversions in software (`LowerMinifloatCast`).
+    props.register_emulated_conversion(ElemType::Float(FloatKind::E4M3));
+    props.register_emulated_conversion(ElemType::Float(FloatKind::E5M2));
 
     for ty in supported_atomic_types {
         props.register_atomic_type_usage(Type::atomic(ty), AtomicUsage::all());

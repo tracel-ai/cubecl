@@ -224,11 +224,16 @@ fn register_common(props: &mut DeviceProperties) {
     props.features.plane.insert(Plane::NonUniformControlFlow);
 }
 
+/// Registers `e4m3` and `e5m2` conversions as software-emulated on `props`.
+fn register_emulated_fp8(props: &mut DeviceProperties) {
+    props.register_emulated_conversion(ElemType::Float(FloatKind::E4M3));
+    props.register_emulated_conversion(ElemType::Float(FloatKind::E5M2));
+}
+
 /// The matrix instructions HIP C++ writes.
 fn register_cpp(arch: &GfxArch, props: &mut DeviceProperties) {
     // HIP C++ lowers fp8 conversions in software on every AMD part.
-    props.register_emulated_conversion(ElemType::Float(FloatKind::E4M3));
-    props.register_emulated_conversion(ElemType::Float(FloatKind::E5M2));
+    register_emulated_fp8(props);
 
     let family = arch.family();
     let HipCppMatrices { cmma, mma } = HipCppMatrices::of(&family);
@@ -249,8 +254,7 @@ fn register_llvm(arch: &GfxArch, props: &mut DeviceProperties) {
     // Only RDNA4 has native OCP fp8 conversions; earlier AMD parts lower e4m3 and e5m2 in
     // software, so packed readers decode their bits as `f16` pairs and fold the lift into scales.
     if !matches!(matrix, Some(AmdMatrixCore::Wmma(AmdWmma::Rdna4))) {
-        props.register_emulated_conversion(ElemType::Float(FloatKind::E4M3));
-        props.register_emulated_conversion(ElemType::Float(FloatKind::E5M2));
+        register_emulated_fp8(props);
     }
     GpuTarget::AmdGpu { matrix }.declare_support(props);
 }
@@ -375,7 +379,7 @@ mod tests {
     fn only_rdna4_converts_fp8_natively_under_llvm() {
         let e4m3 = ElemType::Float(FloatKind::E4M3);
         let e5m2 = ElemType::Float(FloatKind::E5M2);
-        for (arch, lanes) in [("gfx1151", 32), ("gfx1100", 32), ("gfx942", 64)] {
+        for (arch, lanes) in [("gfx1030", 32), ("gfx1151", 32), ("gfx942", 64)] {
             let features = card(arch, lanes)
                 .device_properties(Codegen::Llvm)
                 .unwrap()
