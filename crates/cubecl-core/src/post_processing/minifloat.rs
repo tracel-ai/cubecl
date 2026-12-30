@@ -11,9 +11,9 @@ use cubecl_ir::{
     },
     interfaces::TypedExt,
     prelude::*,
-    types::Fp8Format,
+    types::{Fp8Format, scalar::BFloat16Type},
 };
-use half::f16;
+use half::{bf16, f16};
 use pliron::r#type::TypeHandle;
 
 use crate::{self as cubecl, prelude::*};
@@ -206,6 +206,19 @@ fn fix_placed_nan<V: Size>(
     } else {
         values
     }
+}
+
+/// Narrows `f32` values whose low 16 bits are zero to `bf16` by keeping the high 16 bits of each
+/// lane, avoiding software round-to-nearest-even and NaN-quietening sequences on targets without
+/// native `f32 -> bf16` conversion.
+///
+/// Assumes every lane of `values` is already exact in `bf16` (low 16 bits zero, and any NaN
+/// already quieted) and the target supports `f32`↔`u32` and `u16`↔`bf16` bitcasts.
+#[cube]
+fn f32_exact_to_bf16<N: Size>(values: Vector<f32, N>) -> Vector<bf16, N> {
+    let bits = Vector::<u32, N>::reinterpret(values);
+    let high = Vector::<u16, N>::cast_from(bits >> Vector::new(u16::BITS));
+    Vector::<bf16, N>::reinterpret(high)
 }
 
 #[cube]
@@ -423,8 +436,10 @@ pub type LowerMinifloatCastPass = MatchRewritePass<LowerMinifloatCast>;
 /// # Assumptions
 ///
 /// - When `half` is `true`, the target supports native `f16` arithmetic, comparisons, selects, and
-///   `u16`/`u32`↔`f16` bitcasts, and preserves `f16` subnormals (no `f16` FTZ/DAZ; `e4m3`
-///   subnormals place as `f16` subnormals down to `2^-17` before the lift multiply).
+///   `u16`/`u32`↔`f16`, `u32`↔`f32`, and `u16`↔`bf16` bitcasts, preserves `f16` subnormals across
+///   arithmetic and `f16 -> f32` widening (no `f16` FTZ/DAZ; `e4m3` subnormals place as `f16`
+///   subnormals down to `2^-17` before the lift multiply, and `e5m2` subnormals widen directly),
+///   and quiets `f16` signaling NaNs on `f16 -> f32` widening when quiet `bf16` NaNs are required.
 /// - When `container` is [`Fp8Container::Words`], fp8 vectors have a lane count divisible by 4.
 ///
 /// # Guarantees
@@ -486,9 +501,9 @@ impl MatchRewrite for LowerMinifloatCast {
 }
 
 impl LowerMinifloatCast {
-    /// Decodes an emulated `format` input `value` to `f16` (when `half` is set, `format` places on
-    /// `f16`, and `result_ty` is a non-minifloat float) or `f32`. Assumes size `N` is registered
-    /// on `scope` to `value`'s lane count.
+    /// Decodes an emulated `format` input `value` to `f16` or `bf16` (when `half` is set, `format`
+    /// places on `f16`, and `result_ty` is a non-minifloat float) or `f32`. Assumes size `N` is
+    /// registered on `scope` to `value`'s lane count.
     fn decode(
         &self,
         scope: &Scope,
@@ -498,15 +513,17 @@ impl LowerMinifloatCast {
     ) -> Value {
         let to_float = result_ty.scalar_ty(scope.ctx()).is_float(scope.ctx());
         if self.half && fp8_places_on_f16(format) && to_float {
-            let lanes = N::__expand_value(scope);
-            if lanes.is_multiple_of(LANES_PER_WORD) {
-                let words = reinterpret_value(scope, value, words_type(scope));
-                return fp8_words_to_f16_exact::expand::<W, N>(scope, words.into(), format)
-                    .read_value(scope);
+            let f16_value = self.decode_to_f16(scope, value, format);
+            if result_ty
+                .scalar_ty(scope.ctx())
+                .deref(scope.ctx())
+                .is::<BFloat16Type>()
+            {
+                let f32_value =
+                    cast_value(scope, f16_value, Vector::<f32, N>::__expand_as_type(scope));
+                return f32_exact_to_bf16::expand::<N>(scope, f32_value.into()).read_value(scope);
             }
-            let bits = self.byte_lanes(scope, value);
-            return fp8_bytes_to_f16_exact::expand::<N>(scope, bits.into(), format)
-                .read_value(scope);
+            return f16_value;
         }
         let bits = self.byte_lanes(scope, value);
         match format {
@@ -514,6 +531,19 @@ impl LowerMinifloatCast {
             _ => fp8_bits_to_f32::expand::<N>(scope, bits.into(), format),
         }
         .read_value(scope)
+    }
+
+    /// Decodes an emulated `format` input `value` into `Vector<f16, N>`, operating four codes per
+    /// word when `N` is word-aligned and lane by lane otherwise. Assumes size `N` is registered on
+    /// `scope` to `value`'s lane count.
+    fn decode_to_f16(&self, scope: &Scope, value: Value, format: Fp8Format) -> Value {
+        if N::__expand_value(scope).is_multiple_of(LANES_PER_WORD) {
+            let words = reinterpret_value(scope, value, words_type(scope));
+            return fp8_words_to_f16_exact::expand::<W, N>(scope, words.into(), format)
+                .read_value(scope);
+        }
+        let bits = self.byte_lanes(scope, value);
+        fp8_bytes_to_f16_exact::expand::<N>(scope, bits.into(), format).read_value(scope)
     }
 
     /// Reinterprets or unpacks `value` into `N` `u32` lanes, each holding one fp8 code in its low

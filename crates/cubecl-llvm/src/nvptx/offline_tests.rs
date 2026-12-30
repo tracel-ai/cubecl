@@ -83,19 +83,28 @@ fn fp4_decodes_on_the_part_where_it_converts() {
 /// `sm_70` to `sm_88` it decodes through `f16` placement; below `sm_70` it falls back to `f32`.
 #[test]
 fn e4m3_decodes_on_the_part_where_it_converts() {
-    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_decode_kernel(), 89);
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::e4m3_decode_kernel::<half::f16>(),
+        89,
+    );
     assert_eq!(
         ptx.matches("cvt.rn.f16x2.e4m3x2").count(),
         2,
         "one conversion per pair of the word:\n{ptx}"
     );
-    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_decode_kernel(), 80);
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::e4m3_decode_kernel::<half::f16>(),
+        80,
+    );
     assert!(!ptx.contains("e4m3x2"), "the software codec:\n{ptx}");
     assert!(
         ptx.contains("mul.f16") || ptx.contains("mul.rn.f16"),
         "sm_80 decodes through f16 placement:\n{ptx}"
     );
-    let ptx = ptx_of(crate::shared::offline_kernels::e4m3_decode_kernel(), 60);
+    let ptx = ptx_of(
+        crate::shared::offline_kernels::e4m3_decode_kernel::<half::f16>(),
+        60,
+    );
     assert!(!ptx.contains("e4m3x2"), "the software codec:\n{ptx}");
     assert!(
         !ptx.contains("mul.f16") && !ptx.contains("mul.rn.f16"),
