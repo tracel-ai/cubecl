@@ -141,7 +141,7 @@ pub fn fp8_words_to_f16<W: Size, V: Size>(
 ) -> Vector<f16, V> {
     let placed = fp8_words_to_f16_placed::<W, V>(words, format);
     let lift = comptime![fp8_f16_lift(format)];
-    if comptime!(lift == 1.0) {
+    if lift == 1.0 {
         placed
     } else {
         placed * Vector::new(f16::new(lift))
@@ -184,7 +184,7 @@ fn fp8_bytes_to_f16_exact<N: Size>(
         | ((bits & Vector::new(FP8_SIGN_BIT)) << Vector::new(sign_shift));
     let placed_u16 = Vector::<u16, N>::cast_from(placed_u32);
     let placed = Vector::<f16, N>::reinterpret(placed_u16);
-    let values = if comptime!(lift == 1.0) {
+    let values = if lift == 1.0 {
         placed
     } else {
         placed * Vector::new(f16::new(lift))
