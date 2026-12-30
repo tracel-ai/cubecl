@@ -429,21 +429,26 @@ pub(crate) fn fp4_round_trip_kernel() -> impl CubeKernel {
     )
 }
 
-/// A word read as four `e4m3` scales and cast to four `f16`: what a reader of an NVFP4 weight's
-/// block scales does.
+/// A word read as four `e4m3` codes and cast to four `F`: what a reader of `e4m3` block scales
+/// or an `e4m3` cache decoded into a stage holds.
+///
+/// # Operands
+///
+/// - `words`: packed `u32` words, each holding four `e4m3` codes (lowest byte first).
+/// - `out`: destination buffer receiving one `Vector<F, Const<4>>` per word.
 #[cube(launch)]
-fn e4m3_decode(words: &[u32], out: &mut [Vector<half::f16, Const<4>>]) {
-    let scales = Vector::<cubecl_core::e4m3, Const<4>>::reinterpret(words[ABSOLUTE_POS]);
-    out[ABSOLUTE_POS] = Vector::cast_from(scales);
+fn e4m3_decode<F: Float>(words: &[u32], out: &mut [Vector<F, Const<4>>]) {
+    let codes = Vector::<cubecl_core::e4m3, Const<4>>::reinterpret(words[ABSOLUTE_POS]);
+    out[ABSOLUTE_POS] = Vector::<F, Const<4>>::cast_from(codes);
 }
 
-pub(crate) fn e4m3_decode_kernel() -> impl CubeKernel {
+pub fn e4m3_decode_kernel<F: Float>() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(32),
         ExecutionMode::Unchecked,
         AddressType::U32,
     );
-    e4m3_decode::E4m3Decode::new(
+    e4m3_decode::E4m3Decode::<F>::new(
         settings,
         device_properties(32),
         Arc::new(TargetProperties::default()),

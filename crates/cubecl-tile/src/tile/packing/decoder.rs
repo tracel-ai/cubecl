@@ -34,7 +34,8 @@ pub enum FieldDecode {
     PlacedByte { format: Fp8Format, lifted: bool },
     /// An 8-bit float code, read back through the format's own decoder.
     Byte(Fp8Format),
-    /// An 8-bit float code the device converts: a word cast as four of them.
+    /// An 8-bit float code converted through an fp8 vector cast (hardware conversion when native,
+    /// or the compiler's software codec when emulated with native `f16`).
     ConvertedByte(Fp8Format),
     /// A whole float, read back by reinterpreting the bits of its slot.
     Bits(FloatKind),
@@ -166,9 +167,9 @@ pub struct ScaleLevel {
 /// # Assumptions
 ///
 /// - The device keeps `f16` subnormals: a narrow `e2m1` decode lands codes as small as `2^-15`,
-///   and [`FieldDecode::PlacedByte`] lands `e4m3` and `e5m2` subnormals as small as `2^-17` and
-///   `2^-16` at every [`DecodeSite`]. No device property reports whether `f16` subnormals are
-///   flushed.
+///   and [`FieldDecode::PlacedByte`] and emulated [`FieldDecode::ConvertedByte`] land `e4m3` and
+///   `e5m2` subnormals as small as `2^-17` and `2^-16` at every [`DecodeSite`]. No device property
+///   reports whether `f16` subnormals are flushed.
 /// - Quantized `e4m3` operands ([`Field::Quant(QuantValue::E4M3)`]) contain no `e4m3` NaN codes
 ///   (`0x7F`/`0xFF`), which [`FieldDecode::PlacedByte`] decodes as `±480.0`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -242,18 +243,8 @@ impl DecodeFacts {
                 | QuantValue::Index4
                 | QuantValue::Index2),
             ) => self.decode(Field::from(value), placed),
-            Field::Fp8(Fp8Format::E4M3) => match self.e4m3_conversion {
-                ConversionSupport::Native => FieldDecode::ConvertedByte(Fp8Format::E4M3),
-                ConversionSupport::Emulated | ConversionSupport::None => {
-                    FieldDecode::Byte(Fp8Format::E4M3)
-                }
-            },
-            Field::Fp8(Fp8Format::E5M2) => match self.e5m2_conversion {
-                ConversionSupport::Native => FieldDecode::ConvertedByte(Fp8Format::E5M2),
-                ConversionSupport::Emulated | ConversionSupport::None => {
-                    FieldDecode::Byte(Fp8Format::E5M2)
-                }
-            },
+            Field::Fp8(Fp8Format::E4M3) => self.decode_fp8(Fp8Format::E4M3, self.e4m3_conversion),
+            Field::Fp8(Fp8Format::E5M2) => self.decode_fp8(Fp8Format::E5M2, self.e5m2_conversion),
             Field::Fp8(Fp8Format::UE8M0) => FieldDecode::Byte(Fp8Format::UE8M0),
             Field::Float(kind) => FieldDecode::Bits(kind),
             Field::Index { .. } => FieldDecode::Unsigned,
@@ -276,7 +267,9 @@ impl DecodeFacts {
     pub fn packing_lift(self, packing: Packing, placed: bool) -> f64 {
         self.decode_packing(packing, placed).lift()
     }
+}
 
+impl DecodeFacts {
     fn decode_quant_fp8(
         self,
         format: Fp8Format,
@@ -289,6 +282,15 @@ impl DecodeFacts {
                 lifted: !placed,
             },
             (ConversionSupport::Native, _) => FieldDecode::ConvertedByte(format),
+            _ => FieldDecode::Byte(format),
+        }
+    }
+
+    fn decode_fp8(self, format: Fp8Format, support: ConversionSupport) -> FieldDecode {
+        match (support, self.native_f16) {
+            (ConversionSupport::Native, _) | (ConversionSupport::Emulated, true) => {
+                FieldDecode::ConvertedByte(format)
+            }
             _ => FieldDecode::Byte(format),
         }
     }
@@ -617,6 +619,38 @@ mod tests {
     }
 
     #[test]
+    fn emulated_unscaled_fp8_converts_when_f16_is_native() {
+        let emulated_f16 = DecodeFacts {
+            native_f16: true,
+            e4m3_conversion: ConversionSupport::Emulated,
+            e5m2_conversion: ConversionSupport::Emulated,
+            ..native()
+        };
+        for format in [Fp8Format::E4M3, Fp8Format::E5M2] {
+            assert_eq!(
+                emulated_f16.decode(Field::Fp8(format), false),
+                FieldDecode::ConvertedByte(format)
+            );
+        }
+    }
+
+    #[test]
+    fn emulated_unscaled_fp8_stays_byte_without_native_f16() {
+        let emulated_no_f16 = DecodeFacts {
+            native_f16: false,
+            e4m3_conversion: ConversionSupport::Emulated,
+            e5m2_conversion: ConversionSupport::Emulated,
+            ..native()
+        };
+        for format in [Fp8Format::E4M3, Fp8Format::E5M2] {
+            assert_eq!(
+                emulated_no_f16.decode(Field::Fp8(format), false),
+                FieldDecode::Byte(format)
+            );
+        }
+    }
+
+    #[test]
     fn a_fragment_multiplies_in_its_element_under_a_wide_split() {
         let wide = nvfp4_split(F16, Some(F16), native());
         assert!(wide.multiplies_in_element(DecodeSite::Fragment));
@@ -755,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn fp8_scale_fields_convert_only_when_native() {
+    fn fp8_scale_fields_convert_when_native_and_stay_byte_when_unsupported() {
         let hardware = DecodeFacts {
             e4m3_conversion: ConversionSupport::Native,
             ..DecodeFacts::default()
