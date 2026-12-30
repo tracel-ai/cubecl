@@ -266,6 +266,9 @@ mod tests {
             let [atan2, powf] = binary_transcendentals_of(&lhs, &rhs, width);
             for (i, (&a, &b)) in lhs.iter().zip(&rhs).enumerate() {
                 assert_matches_library("atan2", a, atan2[i], a.atan2(b));
+                if b == 0.0 {
+                    assert_eq!(powf[i], 1.0, "powf({a:?}, {b:?}) at width {width}");
+                }
                 assert_matches_library("powf", a, powf[i], a.powf(b));
             }
         }
