@@ -3,9 +3,7 @@
 use crate::{
     amdgpu::builtins::AmdGpuDispatch,
     prelude::*,
-    shared::{
-        builtins::InsertGpuBuiltinsPass, metadata::rebuild_func_type, native_decode::NativeDecode,
-    },
+    shared::{builtins::InsertGpuBuiltinsPass, metadata::rebuild_func_type},
 };
 use cubecl_core::ir::amd::AmdMatrixCore;
 use cubecl_opt::passes::{alloc_shared_memory::AllocateSharedMemoryBlockPass, pre::SSCMPre};
@@ -79,11 +77,11 @@ impl TargetLowering for AmdGpuLowering {
         passes.add_pass(SSCMPre);
     }
 
-    fn native_decodes(&self) -> &'static [NativeDecode] {
-        crate::amdgpu::fp8::native_decodes(self.matrix)
-    }
-
-    fn fast_f16(&self) -> bool {
-        true
+    fn codec_passes(&self, passes: &mut OpPass<FuncOp, Passes>) {
+        crate::shared::native_decode::add_codec_passes(
+            crate::amdgpu::fp8::native_decodes(self.matrix),
+            true,
+            passes,
+        );
     }
 }

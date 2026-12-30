@@ -67,29 +67,32 @@ impl NativeDecode {
             .filter(|format| matches!(format, NativeDecode::E4M3 | NativeDecode::E5M2))
             .filter(|_| from_f32)
     }
+}
 
-    /// Adds the passes lowering the minifloat casts a target decoding `native` itself does not.
-    pub(crate) fn add_codec_passes(
-        native: &'static [Self],
-        fast_f16: bool,
-        passes: &mut OpPass<FuncOp, Passes>,
-    ) {
-        let fp8 = LowerMinifloatCast::new(Default::default(), fast_f16, Fp8Container::Bytes);
-        let fp8_native = [NativeDecode::E4M3, NativeDecode::E5M2, NativeDecode::UE8M0]
-            .iter()
-            .any(|format| native.contains(format));
-        match fp8_native {
-            false => passes.add_pass(LowerMinifloatCastPass::new(fp8)),
-            true => passes.add_pass(MatchRewritePass::new(LowerSoftwareMinifloatCast {
-                codec: fp8,
-                native,
-            })),
-        }
-        let fp4 = LowerFp4Cast::new(true, Fp8Container::Bytes);
-        match native.contains(&NativeDecode::E2M1x2) {
-            true => passes.add_pass(MatchRewritePass::new(LowerSoftwareFp4Cast(fp4))),
-            false => passes.add_pass(LowerFp4CastPass::new(fp4)),
-        }
+/// Adds the passes lowering the minifloat casts a target decoding `native` itself does not.
+///
+/// Assumes `fast_f16` is `true` only on targets with native `f16` arithmetic, comparisons, and
+/// selects that preserve `f16` subnormals.
+pub(crate) fn add_codec_passes(
+    native: &'static [NativeDecode],
+    fast_f16: bool,
+    passes: &mut OpPass<FuncOp, Passes>,
+) {
+    let fp8 = LowerMinifloatCast::new(Default::default(), fast_f16, Fp8Container::Bytes);
+    let fp8_native = [NativeDecode::E4M3, NativeDecode::E5M2, NativeDecode::UE8M0]
+        .iter()
+        .any(|format| native.contains(format));
+    match fp8_native {
+        false => passes.add_pass(LowerMinifloatCastPass::new(fp8)),
+        true => passes.add_pass(MatchRewritePass::new(LowerSoftwareMinifloatCast {
+            codec: fp8,
+            native,
+        })),
+    }
+    let fp4 = LowerFp4Cast::new(true, Fp8Container::Bytes);
+    match native.contains(&NativeDecode::E2M1x2) {
+        true => passes.add_pass(MatchRewritePass::new(LowerSoftwareFp4Cast(fp4))),
+        false => passes.add_pass(LowerFp4CastPass::new(fp4)),
     }
 }
 
