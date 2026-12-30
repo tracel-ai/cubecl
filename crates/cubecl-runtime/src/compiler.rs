@@ -101,6 +101,98 @@ impl SpillReport {
     }
 }
 
+/// Per-kernel resource attributes queried from the GPU driver after loading a module function.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(serializable, derive(serde::Serialize, serde::Deserialize))]
+pub struct KernelResourceAttributes {
+    /// Registers allocated per unit (`NUM_REGS`).
+    pub num_regs: u32,
+    /// Per-unit local / scratch memory reserved in bytes (`LOCAL_SIZE_BYTES`).
+    pub local_size_bytes: usize,
+    /// Statically allocated shared memory per cube in bytes (`SHARED_SIZE_BYTES`).
+    pub shared_size_bytes: usize,
+    /// Maximum units per cube the compiled function allows (`MAX_THREADS_PER_BLOCK`).
+    pub max_threads_per_block: u32,
+}
+
+impl KernelResourceAttributes {
+    /// Rejects a launch configuration whose `cube_dim` exceeds this compiled function's
+    /// [`max_threads_per_block`](Self::max_threads_per_block) when the driver reports a positive
+    /// limit.
+    pub fn validate_cube_dim(
+        &self,
+        entrypoint: &str,
+        cube_dim: cubecl_ir::settings::Dim3,
+    ) -> Result<(), CompilationError> {
+        let requested = cube_dim.num_elems();
+        if self.max_threads_per_block > 0 && requested > self.max_threads_per_block {
+            return Err(CompilationError::Generic {
+                reason: alloc::format!(
+                    "kernel `{entrypoint}` requests {requested} units per cube ({cube_dim:?}), \
+                     exceeding its compiled limit of {} ({self})",
+                    self.max_threads_per_block
+                ),
+                backtrace: BackTrace::capture(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl core::fmt::Display for KernelResourceAttributes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "regs={}, local_bytes={}, static_shared_bytes={}, max_threads_per_block={}",
+            self.num_regs,
+            self.local_size_bytes,
+            self.shared_size_bytes,
+            self.max_threads_per_block
+        )
+    }
+}
+
+#[cfg(test)]
+mod resource_attribute_tests {
+    use super::*;
+    use cubecl_ir::settings::Dim3;
+
+    #[test]
+    fn cube_dim_within_compiled_limit_is_accepted() {
+        let attrs = KernelResourceAttributes {
+            num_regs: 32,
+            local_size_bytes: 0,
+            shared_size_bytes: 128,
+            max_threads_per_block: 256,
+        };
+        assert!(
+            attrs
+                .validate_cube_dim("my_kernel", Dim3::new_1d(256))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn cube_dim_above_compiled_limit_is_refused_with_attributes() {
+        let attrs = KernelResourceAttributes {
+            num_regs: 96,
+            local_size_bytes: 4096,
+            shared_size_bytes: 0,
+            max_threads_per_block: 256,
+        };
+        let err = attrs
+            .validate_cube_dim("heavy_kernel", Dim3::new_1d(512))
+            .expect_err("512 units should exceed compiled max_threads_per_block=256");
+        assert!(err.is_refusal());
+        let msg = err.to_string();
+        assert!(msg.contains("heavy_kernel"), "{msg}");
+        assert!(msg.contains("512"), "{msg}");
+        assert!(msg.contains("256"), "{msg}");
+        assert!(msg.contains("regs=96"), "{msg}");
+        assert!(msg.contains("local_bytes=4096"), "{msg}");
+    }
+}
+
 impl CompilationError {
     /// Whether the device that emitted the error is poisoned.
     pub fn is_device_poisoned(&self) -> bool {
