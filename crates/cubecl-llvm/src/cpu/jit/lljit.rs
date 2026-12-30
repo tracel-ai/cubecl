@@ -104,11 +104,63 @@ impl Jit {
             sizes
         });
 
-        Ok(Self {
+        let jit = Self {
             jit,
             runtime_dyld,
             sizes,
-        })
+        };
+        #[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
+        jit.define_half_conversions()?;
+        Ok(jit)
+    }
+
+    /// The MSVC runtime does not export the half conversions that LLVM emits as libcalls.
+    #[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
+    fn define_half_conversions(&self) -> Result<(), String> {
+        use llvm_sys::orc2::{
+            LLVMJITEvaluatedSymbol, LLVMJITSymbolFlags, LLVMJITSymbolGenericFlags::*,
+            LLVMOrcAbsoluteSymbols, LLVMOrcCSymbolMapPair, LLVMOrcDisposeMaterializationUnit,
+            LLVMOrcJITDylibDefine, lljit::LLVMOrcLLJITMangleAndIntern,
+        };
+
+        // A bfloat returns in the low 16 bits of XMM0 on x86-64. Use an f32 carrier so the
+        // bits travel in the floating-point return register.
+        extern "C" fn truncsfbf2(x: f32) -> f32 {
+            f32::from_bits(u32::from(half::bf16::from_f32(x).to_bits()))
+        }
+
+        // Use the address of Rust's compiler builtin. Narrowing through f32 would round twice.
+        unsafe extern "C" {
+            fn __truncdfhf2();
+        }
+
+        let mut symbols = [
+            (c"__truncsfbf2", truncsfbf2 as *const ()),
+            (c"__truncdfhf2", __truncdfhf2 as *const ()),
+        ]
+        .map(|(name, address)| LLVMOrcCSymbolMapPair {
+            // SAFETY: the JIT is live and the name is a C string.
+            Name: unsafe { LLVMOrcLLJITMangleAndIntern(self.jit, name.as_ptr()) },
+            Sym: LLVMJITEvaluatedSymbol {
+                Address: address as u64,
+                Flags: LLVMJITSymbolFlags {
+                    GenericFlags: LLVMJITSymbolGenericFlagsExported as u8
+                        | LLVMJITSymbolGenericFlagsCallable as u8,
+                    TargetFlags: 0,
+                },
+            },
+        });
+        // SAFETY: the addresses live for the process. AbsoluteSymbols takes the interned
+        // names. The library takes the materialization unit only on success.
+        unsafe {
+            let unit = LLVMOrcAbsoluteSymbols(symbols.as_mut_ptr(), symbols.len());
+            let dylib = LLVMOrcLLJITGetMainJITDylib(self.jit);
+            let err = LLVMOrcJITDylibDefine(dylib, unit);
+            if !err.is_null() {
+                LLVMOrcDisposeMaterializationUnit(unit);
+            }
+            error_message(err)
+        }
     }
 
     /// The code model of the objects this JIT links. `RuntimeDyld` puts the GOT entries and the
