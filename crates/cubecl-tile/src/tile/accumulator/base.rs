@@ -201,6 +201,14 @@ pub fn sum_instruction(this: &Tile) -> comptime_type!(Instruction) {
 }
 
 #[cube]
+pub fn prefers_unrolled_steps(this: &Tile) -> comptime_type!(bool) {
+    let instruction = sum_instruction(this);
+    let ((rows, columns), _, _) = this.fragment_grid();
+    let target = comptime::target_properties().comptime();
+    comptime!(rows > 1 && columns > 1 && instruction.loads_fragments_as_stated(&target))
+}
+
+#[cube]
 pub fn rescaled_accumulator<EA: Numeric>(
     this: &Tile,
     lhs: &Tile,

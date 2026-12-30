@@ -786,11 +786,33 @@ fn registers_mma_from_memory<E: Numeric, EL: Numeric, ER: Numeric>(
     #[comptime] out: &Space,
 ) {
     let gathers = gather::needs_gather(lhs, rhs);
-    if comptime!(gathers) {
+    let rows_innermost = holds_rows_innermost(lhs, out);
+    if comptime!(gathers || rows_innermost) {
         gather::contract_held::<E, EL, ER>(d, lhs, rhs, out)
     } else {
         registers_mma_from_matrices::<E, EL, ER>(d, lhs, rhs, out)
     }
+}
+
+/// [`rows_inside_contraction`] of the values `lhs` holds.
+#[cube]
+fn holds_rows_innermost(lhs: &Tile, #[comptime] out: &Space) -> comptime_type!(bool) {
+    let width = lhs.vector_size();
+    comptime!(rows_inside_contraction(&lhs.placement().space, out, width))
+}
+
+/// Whether a lhs over `lhs`, read `width` values a line, lies with cells of `out` inside its
+/// contracted values. A read of it as one matrix takes its last dimensions for the contraction, and
+/// no check of extents tells the two apart where they are equal.
+fn rows_inside_contraction(lhs: &Space, out: &Space, width: usize) -> bool {
+    let kept_after_contracted = lhs
+        .dimensions()
+        .filter(|&dimension| lhs.extent(dimension) > 1)
+        .map(|dimension| out.contains(dimension))
+        .skip_while(|&kept| kept)
+        .any(|kept| kept);
+    let lined_along_rows = width > 1 && out.contains(lhs.dimension_at(lhs.rank() - 1));
+    kept_after_contracted || lined_along_rows
 }
 
 /// [`registers_mma_from_memory`] of factors each read as one matrix.
@@ -921,6 +943,25 @@ mod tests {
     const M: Dimension = Dimension(0);
     const N: Dimension = Dimension(1);
     const K: Dimension = Dimension(2);
+
+    /// A dimension of one cell lies inside nothing, and every contracted dimension counts, not the
+    /// last alone.
+    #[test]
+    fn rows_lie_inside_the_contraction_where_any_kept_cells_follow_it() {
+        const K2: Dimension = Dimension(3);
+        let out = Space::new(&[(M, 4), (N, 4)]);
+        let inside = |lhs: &[(Dimension, usize)], width| {
+            super::rows_inside_contraction(&Space::new(lhs), &out, width)
+        };
+        assert!(!inside(&[(M, 4), (K, 4)], 1));
+        assert!(!inside(&[(M, 4), (K, 4)], 4));
+        assert!(!inside(&[(K, 8), (M, 1)], 1));
+        assert!(!inside(&[(K, 1), (M, 4)], 1));
+        assert!(inside(&[(K, 1), (M, 4)], 4));
+        assert!(inside(&[(K, 4), (M, 4)], 1));
+        assert!(inside(&[(K, 4), (M, 4), (K2, 4)], 1));
+        assert!(inside(&[(K, 4), (M, 4), (K2, 1)], 1));
+    }
 
     fn cuda_f16_mma_properties() -> std::sync::Arc<DeviceProperties> {
         let mut features = Features::default();
