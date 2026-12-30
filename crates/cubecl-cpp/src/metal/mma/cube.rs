@@ -66,15 +66,16 @@ pub(crate) fn declare(ctx: &Context, matrix: Value) -> String {
 pub(crate) fn load(ctx: &Context, op: &LoadOp) -> String {
     let matrix = op.matrix(ctx);
     let source = op.source(ctx);
-    if is_coherent_device_ptr(ctx, source) {
-        return coherent_transfer(ctx, matrix, source, op.stride(ctx), op.layout(ctx).0, true);
+    let layout = op.layout(ctx).0;
+    if needs_elementwise_transfer(ctx, source, layout) {
+        return elementwise_transfer(ctx, matrix, source, op.stride(ctx), layout, true);
     }
     let ty = matrix_ty(ctx, matrix);
     let view = view(
         &as_scalar_ptr(ctx, source),
         dims(ty.shape, ty.ident),
         op.stride(ctx).name(ctx).as_ref(),
-        op.layout(ctx).0,
+        layout,
     );
     format!("{}->load({view});\n", matrix.name(ctx))
 }
@@ -123,8 +124,8 @@ pub(crate) fn store(
     stride: Value,
     layout: MatrixLayout,
 ) -> String {
-    if is_coherent_device_ptr(ctx, destination) {
-        return coherent_transfer(ctx, matrix, destination, stride, layout, false);
+    if needs_elementwise_transfer(ctx, destination, layout) {
+        return elementwise_transfer(ctx, matrix, destination, stride, layout, false);
     }
     let ty = matrix_ty(ctx, matrix);
     let view = view(
@@ -136,12 +137,21 @@ pub(crate) fn store(
     format!("{}->store({view});\n", matrix.name(ctx))
 }
 
-/// Element-wise `cooperative_tensor` load or store through a `coherent(device) device T *` pointer.
+/// Whether `cooperative_tensor::load` / `store` can't move a matrix through `ptr` in `layout`.
 ///
-/// MPP's `cooperative_tensor::load` / `store` static-assert an unqualified element type on the
-/// tensor view and reject `coherent(device) T`. Iterating `get_multidimensional_index` preserves
-/// `coherent(device)` on every memory access.
-fn coherent_transfer(
+/// They static-assert an unqualified element type on the tensor view, so they reject
+/// `coherent(device) T`. They also have no transpose: the view's first dimension is always the
+/// matrix's columns, and strides of `{stride, 1}` don't transpose it either, so a column major
+/// matrix would come out as if it were row major.
+fn needs_elementwise_transfer(ctx: &Context, ptr: Value, layout: MatrixLayout) -> bool {
+    layout == MatrixLayout::ColMajor || is_coherent_device_ptr(ctx, ptr)
+}
+
+/// Element-wise `cooperative_tensor` load or store, where [`needs_elementwise_transfer`].
+///
+/// Iterating `get_multidimensional_index`, whose first index is the column, places every element
+/// by `layout` and keeps `ptr`'s address space and `coherent(device)` on every memory access.
+fn elementwise_transfer(
     ctx: &Context,
     matrix: Value,
     ptr: Value,
@@ -293,6 +303,24 @@ mod tests {
         sync_cube();
     }
 
+    #[cube(launch)]
+    fn cube_sync_only_cube_mma_col_major(lhs: &[f32], rhs: &[f32], init: &[f32], out: &mut [f32]) {
+        let a = MatrixView::new(lhs, 16u32, MatrixLayout::RowMajor);
+        let b = MatrixView::new(rhs, 32u32, MatrixLayout::RowMajor);
+        let mut acc = Matrix::<f32, Cube>::from_value(
+            MatrixIdent::Accumulator,
+            16usize,
+            32usize,
+            16usize,
+            MatrixLayout::Undefined,
+            0.0f32,
+        );
+        cmma::load_with_layout(&mut acc, init, 40u32, MatrixLayout::ColMajor);
+        cmma::execute(&a, &b, &acc, &acc);
+        cmma::store(out, &acc, 40u32, MatrixLayout::ColMajor);
+        sync_cube();
+    }
+
     fn metal4_properties() -> Arc<DeviceProperties> {
         let mut props = offline_device_properties(32);
         register_metal_features(&mut props);
@@ -360,6 +388,40 @@ mod tests {
         assert!(
             source.contains("->store(tensor("),
             "non-coherent cube-MMA should keep cooperative_tensor::store:\n{source}"
+        );
+    }
+
+    /// `cooperative_tensor::load` / `store` have no transpose, so column major goes element-wise
+    /// through plain `device` pointers.
+    #[test]
+    fn cube_sync_only_cube_mma_transposes_col_major() {
+        let kernel = cube_sync_only_cube_mma_col_major::CubeSyncOnlyCubeMmaColMajor::new(
+            settings(),
+            metal4_properties(),
+            Arc::new(TargetProperties::default()),
+            BufferCompilationArg { inplace: None },
+            BufferCompilationArg { inplace: None },
+            BufferCompilationArg { inplace: None },
+            BufferCompilationArg { inplace: None },
+        );
+        let source = CppCompiler::<Metal>::default()
+            .compile(kernel.define(), &CompilationOptions::default())
+            .unwrap()
+            .to_string();
+
+        let offset = "ulong(_cubecl_ct_idx[0]) * _cubecl_ct_stride + ulong(_cubecl_ct_idx[1])";
+        assert_eq!(
+            source.matches(offset).count(),
+            2,
+            "column major load and store must both stride over columns:\n{source}"
+        );
+        assert!(
+            !source.contains("->load(tensor(") && !source.contains("->store(tensor("),
+            "column major must not go through cooperative_tensor::load/store:\n{source}"
+        );
+        assert!(
+            !source.contains("coherent(device)"),
+            "cube-sync-only kernel must not emit coherent(device):\n{source}"
         );
     }
 }
