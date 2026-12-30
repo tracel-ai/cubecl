@@ -1,6 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "windows"))]
 
-//! End-to-end hardware verification of [`ThroughputMode::ComputeCmma`] on ROCm HIP.
+//! End-to-end hardware verification of [`ThroughputMode::ComputeCmma`] on `ROCm` HIP.
 
 use cubecl_core::throughput::ThroughputMode;
 use cubecl_hip::HipRuntime;
