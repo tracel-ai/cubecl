@@ -212,20 +212,6 @@ fn has_u64_bitwise(ctx: &Context) -> bool {
 }
 
 #[cube]
-fn u64_reverse<I: Int, N: Size>(x: Vector<I, N>) -> Vector<I, N> {
-    let shift = Vector::new(I::new(32));
-
-    let low = Vector::<u32, N>::cast_from(x);
-    let high = Vector::<u32, N>::cast_from(x >> shift);
-
-    let low_rev = Vector::reverse_bits(low);
-    let high_rev = Vector::reverse_bits(high);
-    // Swap low and high values
-    let high = Vector::cast_from(low_rev) << shift;
-    high | Vector::cast_from(high_rev)
-}
-
-#[cube]
 fn u64_count_bits<I: Int, N: Size>(x: Vector<I, N>) -> Vector<u32, N> {
     let shift = Vector::new(I::new(32));
 

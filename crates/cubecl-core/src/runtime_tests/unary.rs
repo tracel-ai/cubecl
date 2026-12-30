@@ -1377,6 +1377,11 @@ test_unary_impl_int!(test_reverse_bits, I, ReverseBits::reverse_bits, [
         expected: as_type![I: shift!(0b0100_0111), shift!(0b0000_0001), shift!(0b1111_1111), shift!(0b1000_0011)]
     },
     {
+        input_vectorization: 2,
+        input: as_type![I: shift!(0x80), shift!(0x01) | 0x02, 0, -1],
+        expected: as_type![I: 1, shift!(0x40) | 0x80, 0, -1]
+    },
+    {
         input_vectorization: 4,
         input: as_type![I: 0b1110_0010, 0b1000_0000, 0b1111_1111, 0b1100_0001],
         expected: as_type![I: shift!(0b0100_0111), shift!(0b0000_0001), shift!(0b1111_1111), shift!(0b1000_0011)]

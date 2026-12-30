@@ -41,6 +41,12 @@ mod tests {
     cubecl_std::testgen_quantized_view!(f32);
     cubecl_core::testgen_profiling!();
 
+    #[test]
+    fn test_reverse_bits_u64() {
+        let client = TestRuntime::client(&Default::default());
+        cubecl_core::runtime_tests::unary::test_reverse_bits::<TestRuntime, u64>(client);
+    }
+
     /// A kernel that brings its own WGSL, the way a template kernel downstream
     /// does: no representation for the runtime to read, only text for naga.
     mod precompiled {

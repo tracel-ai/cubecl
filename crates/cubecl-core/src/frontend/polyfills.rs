@@ -674,6 +674,20 @@ pub fn to_radians<T: Float, N: Size>(input: Vector<T, N>) -> Vector<T, N> {
 pub mod bitwise {
     use super::*;
 
+    /// Reverse each 32-bit half and exchange their positions.
+    #[cube]
+    pub fn u64_reverse<I: Int, N: Size>(x: Vector<I, N>) -> Vector<I, N> {
+        let shift = Vector::new(I::new(32));
+
+        let low = Vector::<u32, N>::cast_from(x);
+        let high = Vector::<u32, N>::cast_from(x >> shift);
+
+        let low_rev = Vector::reverse_bits(low);
+        let high_rev = Vector::reverse_bits(high);
+        let high = Vector::cast_from(low_rev) << shift;
+        high | Vector::cast_from(high_rev)
+    }
+
     #[cube]
     pub fn u64_leading_zeros<I: Int, N: Size>(x: Vector<I, N>) -> Vector<u32, N> {
         let shift = Vector::new(I::new(32));

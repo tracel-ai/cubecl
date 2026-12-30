@@ -59,6 +59,10 @@ impl LowerOp for BytePermuteOp {
     }
 }
 
+// WGSL reverseBits only defines 32-bit scalar and vector overloads.
+lower_unop!(ReverseBitsOp, u64_reverse, |op, ctx| {
+    op.input(ctx).scalar_ty(ctx).is_int_of_width(ctx, 64)
+});
 lower_unop!(LeadingZerosBitsOp, u64_leading_zeros, |op, ctx| {
     op.input(ctx).scalar_ty(ctx).is_int_of_width(ctx, 64)
 });
