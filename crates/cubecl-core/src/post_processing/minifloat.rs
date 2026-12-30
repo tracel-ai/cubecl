@@ -31,6 +31,7 @@ const FP8_MAGNITUDE_MASK: u32 = FP8_SIGN_BIT - 1;
 const SIGN_SHIFT: u32 = u32::BITS - u8::BITS;
 const F16_MANTISSA_BITS: u32 = f16::MANTISSA_DIGITS - 1;
 const F16_EXPONENT_BIAS: u32 = (f16::MAX_EXP - 1) as u32;
+const F16_NAN_BITS: u16 = 0x7E00;
 /// Two codes sixteen bits apart, the halves of an `f16` pair: their magnitudes, and their signs.
 const FP8_PAIR_MAGNITUDE_MASK: u32 = FP8_MAGNITUDE_MASK | (FP8_MAGNITUDE_MASK << u16::BITS);
 const FP8_PAIR_SIGN_MASK: u32 = FP8_SIGN_BIT | (FP8_SIGN_BIT << u16::BITS);
@@ -124,7 +125,13 @@ pub fn fp8_f16_lift(format: Fp8Format) -> f64 {
 ///
 /// One multiply for every lane lifts the placed values
 /// ([`fp8_words_to_f16_placed`]) to their values, exactly, the
-/// factor being a power of two.
+/// factor being a power of two (omitted when the lift is `1.0`).
+///
+/// # Assumptions
+///
+/// - `fp8_places_on_f16(format)` holds (`E4M3` or `E5M2`).
+/// - `V::value() == 4 * W::value()`.
+/// - Target `f16` arithmetic preserves `f16` subnormals (no `f16` FTZ/DAZ).
 ///
 /// [`fp8_words_to_f16_placed`]: fn@fp8_words_to_f16_placed
 #[cube]
@@ -132,8 +139,80 @@ pub fn fp8_words_to_f16<W: Size, V: Size>(
     words: Vector<u32, W>,
     #[comptime] format: Fp8Format,
 ) -> Vector<f16, V> {
+    let placed = fp8_words_to_f16_placed::<W, V>(words, format);
     let lift = comptime![fp8_f16_lift(format)];
-    fp8_words_to_f16_placed::<W, V>(words, format) * Vector::new(f16::new(lift))
+    if lift == 1.0 {
+        placed
+    } else {
+        placed * Vector::new(f16::new(lift))
+    }
+}
+
+/// The four `format` codes of each word of `words`, lowest byte first, decoded to `f16`,
+/// preserving `e4m3`'s NaN codes (`0x7F` and `0xFF`, whose placed values are the only codes past
+/// `e4m3`'s largest finite magnitude).
+///
+/// Assumes `fp8_places_on_f16(format)`, `V::value() == 4 * W::value()`, and that target `f16`
+/// arithmetic preserves `f16` subnormals.
+#[cube]
+fn fp8_words_to_f16_exact<W: Size, V: Size>(
+    words: Vector<u32, W>,
+    #[comptime] format: Fp8Format,
+) -> Vector<f16, V> {
+    let values = fp8_words_to_f16::<W, V>(words, format);
+    fix_placed_nan::<V>(values, format)
+}
+
+/// `N` `format` codes in the low byte of each lane of `bits`, decoded to `f16` by placement and
+/// one lift multiply, preserving `e4m3`'s NaN codes.
+///
+/// Assumes `fp8_places_on_f16(format)` and that target `f16` arithmetic preserves `f16`
+/// subnormals.
+#[cube]
+fn fp8_bytes_to_f16_exact<N: Size>(
+    bits: Vector<u32, N>,
+    #[comptime] format: Fp8Format,
+) -> Vector<f16, N> {
+    comptime!(assert!(
+        fp8_places_on_f16(format),
+        "fp8_bytes_to_f16_exact: a {format:?} code does not place on an f16"
+    ));
+    let magnitude_shift = comptime![F16_MANTISSA_BITS - format.mantissa_bits()];
+    let sign_shift = comptime![u16::BITS - u8::BITS];
+    let lift = comptime![fp8_f16_lift(format)];
+    let placed_u32 = ((bits & Vector::new(FP8_MAGNITUDE_MASK)) << Vector::new(magnitude_shift))
+        | ((bits & Vector::new(FP8_SIGN_BIT)) << Vector::new(sign_shift));
+    let placed_u16 = Vector::<u16, N>::cast_from(placed_u32);
+    let placed = Vector::<f16, N>::reinterpret(placed_u16);
+    let values = if lift == 1.0 {
+        placed
+    } else {
+        placed * Vector::new(f16::new(lift))
+    };
+    fix_placed_nan::<N>(values, format)
+}
+
+/// Replaces `e4m3`'s placed NaN values (`±480.0`) with canonical `f16` NaN (`0x7E00`).
+///
+/// Assumes `values` is the lifted `f16` placement output for `format`, where for `E4M3` only
+/// codes `0x7F` and `0xFF` exceed `E4M3::max_value()`.
+#[cube]
+fn fix_placed_nan<V: Size>(
+    values: Vector<f16, V>,
+    #[comptime] format: Fp8Format,
+) -> Vector<f16, V> {
+    if comptime!(matches!(format, Fp8Format::E4M3)) {
+        fix_e4m3_nan::<V>(values)
+    } else {
+        values
+    }
+}
+
+#[cube]
+fn fix_e4m3_nan<V: Size>(values: Vector<f16, V>) -> Vector<f16, V> {
+    let max_finite = Vector::new(f16::new(comptime!(Fp8Format::E4M3.max_value() as f64)));
+    let nan = Vector::<f16, V>::new(f16::reinterpret(u16::new(F16_NAN_BITS as i64)));
+    select_many(values.abs().greater_than(&max_finite), nan, values)
 }
 
 /// The four `format` codes of each word of `words`, lowest byte first, placed as `f16` each
@@ -151,6 +230,13 @@ pub fn fp8_words_to_f16<W: Size, V: Size>(
 /// An `e4m3` NaN code (magnitude all ones) has no counterpart at this placement and reads as a
 /// finite value; a quantizer writes one only for a NaN input. `e5m2`'s infinities and NaNs land
 /// on the `f16`'s own.
+///
+/// # Assumptions
+///
+/// - `fp8_places_on_f16(format)` holds (`E4M3` or `E5M2`).
+/// - `V::value() == 4 * W::value()`.
+/// - Target `f16` arithmetic preserves `f16` subnormals (down to `2^-17` for `e4m3`, `2^-16` for
+///   `e5m2`).
 #[cube]
 pub fn fp8_words_to_f16_placed<W: Size, V: Size>(
     words: Vector<u32, W>,
@@ -159,6 +245,16 @@ pub fn fp8_words_to_f16_placed<W: Size, V: Size>(
     comptime!(assert!(
         fp8_places_on_f16(format),
         "fp8_words_to_f16_placed: a {format:?} code does not place on an f16"
+    ));
+    let lanes = V::value();
+    let word_count = W::value();
+    comptime!(assert_eq!(
+        lanes,
+        LANES_PER_WORD * word_count,
+        "fp8_words_to_f16_placed: expected {} lanes for {} words, got {}",
+        LANES_PER_WORD * word_count,
+        word_count,
+        lanes
     ));
     let magnitude_shift = comptime![F16_MANTISSA_BITS - format.mantissa_bits()];
     let sign_shift = comptime![u16::BITS - u8::BITS];
@@ -321,10 +417,24 @@ pub enum Fp8Container {
 pub type LowerMinifloatCastPass = MatchRewritePass<LowerMinifloatCast>;
 
 /// Lowers every cast from or to an fp8 format the backend does not convert natively onto the
-/// software polyfill, through `f32`.
+/// software polyfill: through `f16` placement when `half` is set and the format places on `f16`,
+/// and through `f32` otherwise.
+///
+/// # Assumptions
+///
+/// - When `half` is `true`, the target supports native `f16` arithmetic, comparisons, selects, and
+///   `u16`/`u32`↔`f16` bitcasts, and preserves `f16` subnormals (no `f16` FTZ/DAZ; `e4m3`
+///   subnormals place as `f16` subnormals down to `2^-17` before the lift multiply).
+/// - When `container` is [`Fp8Container::Words`], fp8 vectors have a lane count divisible by 4.
+///
+/// # Guarantees
+///
+/// - Every emulated `e4m3` and `e5m2` code decodes bit-exact to IEEE `f16` / `bf16` / `f32`,
+///   preserving `±0.0`, subnormals, `±Inf` (`e5m2`), and NaN.
 #[derive(new, Clone, Copy, Debug, Default, NamedRewrite)]
 pub struct LowerMinifloatCast {
     native: EnumSet<Fp8Format>,
+    half: bool,
     container: Fp8Container,
 }
 
@@ -364,7 +474,7 @@ impl MatchRewrite for LowerMinifloatCast {
         // Bool sources and targets go through the `f32` cast the backends already lower.
         let mut value = input;
         if let Some(format) = self.emulated(ctx, input) {
-            value = self.decode(&scope, value, format);
+            value = self.decode(&scope, value, format, result_ty);
         }
         let value = match self.emulated(ctx, result_ty) {
             Some(format) => self.encode(&scope, value, format, result_ty),
@@ -376,23 +486,51 @@ impl MatchRewrite for LowerMinifloatCast {
 }
 
 impl LowerMinifloatCast {
-    fn decode(&self, scope: &Scope, value: Value, format: Fp8Format) -> Value {
-        let bits = match self.container {
-            Fp8Container::Bytes => {
-                let bytes =
-                    reinterpret_value(scope, value, Vector::<u8, N>::__expand_as_type(scope));
-                cast_value(scope, bytes, Vector::<u32, N>::__expand_as_type(scope))
-            }
-            Fp8Container::Words => {
+    /// Decodes an emulated `format` input `value` to `f16` (when `half` is set, `format` places on
+    /// `f16`, and `result_ty` is a non-minifloat float) or `f32`. Assumes size `N` is registered
+    /// on `scope` to `value`'s lane count.
+    fn decode(
+        &self,
+        scope: &Scope,
+        value: Value,
+        format: Fp8Format,
+        result_ty: TypeHandle,
+    ) -> Value {
+        let to_float = result_ty.scalar_ty(scope.ctx()).is_float(scope.ctx());
+        if self.half && fp8_places_on_f16(format) && to_float {
+            let lanes = N::__expand_value(scope);
+            if lanes.is_multiple_of(LANES_PER_WORD) {
                 let words = reinterpret_value(scope, value, words_type(scope));
-                unpack_words::expand::<N, W>(scope, words.into()).read_value(scope)
+                return fp8_words_to_f16_exact::expand::<W, N>(scope, words.into(), format)
+                    .read_value(scope);
             }
-        };
+            let bits = self.byte_lanes(scope, value);
+            return fp8_bytes_to_f16_exact::expand::<N>(scope, bits.into(), format)
+                .read_value(scope);
+        }
+        let bits = self.byte_lanes(scope, value);
         match format {
             Fp8Format::UE8M0 => ue8m0_bits_to_f32::expand::<N>(scope, bits.into()),
             _ => fp8_bits_to_f32::expand::<N>(scope, bits.into(), format),
         }
         .read_value(scope)
+    }
+
+    /// Reinterprets or unpacks `value` into `N` `u32` lanes, each holding one fp8 code in its low
+    /// byte. Assumes size `N` is registered on `scope`.
+    fn byte_lanes(&self, scope: &Scope, value: Value) -> Value {
+        match self.container {
+            Fp8Container::Bytes => cast_value(
+                scope,
+                reinterpret_value(scope, value, Vector::<u8, N>::__expand_as_type(scope)),
+                Vector::<u32, N>::__expand_as_type(scope),
+            ),
+            Fp8Container::Words => unpack_words::expand::<N, W>(
+                scope,
+                reinterpret_value(scope, value, words_type(scope)).into(),
+            )
+            .read_value(scope),
+        }
     }
 
     fn encode(

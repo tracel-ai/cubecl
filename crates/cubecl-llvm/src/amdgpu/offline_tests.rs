@@ -277,6 +277,16 @@ fn e4m3_converts_on_the_part_where_it_is_ocp() {
     for arch in ["gfx1151", "gfx942"] {
         let asm = asm_of(e4m3_encode_kernel(), arch);
         assert_eq!(count(&asm, "fp8"), 0, "{arch}, the software codec:\n{asm}");
+        let decode = asm_of(e4m3_decode_kernel(), arch);
+        assert_eq!(
+            count(&decode, "fp8"),
+            0,
+            "{arch}, software decode:\n{decode}"
+        );
+        assert!(
+            decode.contains("mul_f16"),
+            "{arch}, emulated decode places through f16:\n{decode}"
+        );
     }
 }
 

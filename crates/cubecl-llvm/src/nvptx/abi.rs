@@ -6,7 +6,6 @@ use crate::{
     shared::{
         builtins::InsertGpuBuiltinsPass,
         metadata::{CtxGridConstants, rebuild_func_type},
-        native_decode::NativeDecode,
     },
 };
 use cubecl_core::ir::attributes::ATTR_TENSOR_MAP_BINDING;
@@ -95,7 +94,11 @@ impl TargetLowering for NvptxLowering {
         passes.add_pass(SSCMPre);
     }
 
-    fn native_decodes(&self) -> &'static [NativeDecode] {
-        crate::nvptx::native_decode::native_decodes(&self.arch)
+    fn codec_passes(&self, passes: &mut OpPass<FuncOp, Passes>) {
+        crate::shared::native_decode::add_codec_passes(
+            crate::nvptx::native_decode::native_decodes(&self.arch),
+            self.arch.version() >= 70,
+            passes,
+        );
     }
 }

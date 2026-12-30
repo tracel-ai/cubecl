@@ -231,6 +231,7 @@ impl SpirvCompiler {
         func_passes.add_pass(LowerWideBf16CastPass::default());
         func_passes.add_pass(LowerMinifloatCastPass::new(LowerMinifloatCast::new(
             native_fp8,
+            false,
             Fp8Container::Bytes,
         )));
         func_passes.add_pass(LowerMinifloatComparePass::new(LowerMinifloatCompare::new(
