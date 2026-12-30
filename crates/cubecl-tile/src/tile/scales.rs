@@ -21,7 +21,7 @@ use crate::tile::base::{Tile, TileExpand};
 use crate::tile::factor::{FactorExpand, FactorReader, FactorReaderExpand};
 use crate::tile::kind::base::{TileKind, TileKindExpand};
 use crate::tile::kind::memory::base::MemoryExpand;
-use crate::tile::kind::memory::codebook::CodebookExpand;
+use crate::tile::kind::memory::codebook::{Codebook, CodebookExpand};
 use crate::tile::kind::plane::base::{PlanePartitionExpand, PlaneTileExpand};
 use crate::tile::kind::procedural::erased::Identity;
 use crate::tile::kind::procedural::kind::Procedural;
@@ -544,6 +544,26 @@ pub fn lookup(this: &Tile, table: &Tile) -> Tile {
                 panic!("Tile::lookup: a table is indexed by values stored in memory")
             }
         }
+        out
+    })
+}
+
+/// [`Tile::with_codebook_staged`].
+#[cube]
+pub fn with_codebook_staged(this: &Tile) -> Tile {
+    let staged = this.mem("Tile::with_codebook_staged").codebook().staged();
+    indexing(this, &staged)
+}
+
+/// `this`, its values indexing `codebook`.
+#[cube]
+fn indexing(this: &Tile, codebook: &Codebook) -> Tile {
+    intrinsic!(|_| {
+        let mut out = this.clone();
+        let TileKindExpand::Memory(memory) = out.kind_mut() else {
+            panic!("Tile::with_codebook_staged: a table is indexed by values stored in memory")
+        };
+        memory.set_codebook(codebook.clone());
         out
     })
 }

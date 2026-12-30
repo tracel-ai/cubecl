@@ -83,7 +83,7 @@ pub mod kind {
     pub use crate::tile::accumulator::smem_accumulation::SmemAccumulation;
     pub use crate::tile::accumulator::smem_slots::SmemSlotsAccumulation;
     pub use crate::tile::kind::memory::global::GlobalOperand;
-    pub use crate::tile::kind::memory::view::decoded::Decoded;
+    pub use crate::tile::kind::memory::view::decoded::{Decoded, HeldLines};
     pub use crate::tile::kind::memory::view::masked::Masked;
     pub use crate::tile::kind::memory::view::masked_mut::MaskedMut;
 }
