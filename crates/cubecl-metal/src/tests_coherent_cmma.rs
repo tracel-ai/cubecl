@@ -501,3 +501,197 @@ fn coherent_cmma_f16_roundtrip_matches_cpu() {
         .expect("coherent f16 cmma kernel should execute");
     assert_eq!(f16::from_bytes(&bytes), expected.as_slice());
 }
+
+#[cube(launch)]
+fn non_coherent_cube_cmma_row_and_col_store(
+    lhs: &[f32],
+    rhs: &[f32],
+    row: &mut [f32],
+    col: &mut [f32],
+) {
+    let a = cmma::MatrixView::new(lhs, 32u32, MatrixLayout::RowMajor);
+    let b = cmma::MatrixView::new(rhs, 32u32, MatrixLayout::RowMajor);
+    let acc = Matrix::<f32, cmma::Cube>::from_value(
+        MatrixIdent::Accumulator,
+        32usize,
+        32usize,
+        32usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    cmma::execute(&a, &b, &acc, &acc);
+    cmma::store(row, &acc, 32u32, MatrixLayout::RowMajor);
+    cmma::store(col, &acc, 32u32, MatrixLayout::ColMajor);
+}
+
+#[test]
+fn non_coherent_cube_cmma_row_and_col_store_matches_cpu() {
+    let c = R::client(&Default::default());
+    if !c.properties().features.matmul.cube_mma_in_place {
+        return;
+    }
+    let eye: Vec<f32> = (0..1024)
+        .map(|i| if i % 33 == 0 { 1.0 } else { 0.0 })
+        .collect();
+    let b: Vec<f32> = (0..1024).map(|i| i as f32).collect();
+    let upload = |v: &[f32]| c.create_from_slice(f32::as_bytes(v));
+    let row = upload(&[f32::NAN; 1024]);
+    let col = upload(&[f32::NAN; 1024]);
+    // SAFETY: One cube reads two distinct 32x32 inputs and writes disjoint outputs.
+    unsafe {
+        non_coherent_cube_cmma_row_and_col_store::launch(
+            &c,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(128),
+            BufferArg::from_raw_parts(upload(&eye), 1024),
+            BufferArg::from_raw_parts(upload(&b), 1024),
+            BufferArg::from_raw_parts(row.clone(), 1024),
+            BufferArg::from_raw_parts(col.clone(), 1024),
+        );
+    }
+    let rows = c.read_one(row).unwrap();
+    let cols = c.read_one(col).unwrap();
+    let r = f32::from_bytes(&rows);
+    let s = f32::from_bytes(&cols);
+    assert_eq!(r, &b);
+    assert_eq!(s.len(), 1024);
+    let mismatches = (0..1024)
+        .filter(|&i| s[i] != b[i % 32 * 32 + i / 32])
+        .count();
+    assert_eq!(mismatches, 0);
+}
+
+#[cube(launch)]
+fn last_arrival_cube_cmma_handoff(
+    lhs: &[f32],
+    rhs: &[f32],
+    rows: &mut [f32],
+    cols: &mut [f32],
+    counter: &[Atomic<u32>],
+    out: &mut [f32],
+) {
+    let lo = CUBE_POS * 1024usize;
+    let hi = lo + 1024usize;
+    let base = 16usize + CUBE_POS * 1536usize;
+    let end = base + 1536usize;
+    let a = cmma::MatrixView::new(&lhs[lo..hi], 32u32, MatrixLayout::RowMajor);
+    let b = cmma::MatrixView::new(&rhs[lo..hi], 32u32, MatrixLayout::RowMajor);
+    let mut acc = Matrix::<f32, cmma::Cube>::from_value(
+        MatrixIdent::Accumulator,
+        32usize,
+        32usize,
+        32usize,
+        MatrixLayout::Undefined,
+        0.0f32,
+    );
+    cmma::load_with_layout(&mut acc, &rows[base..end], 48u32, MatrixLayout::RowMajor);
+    cmma::execute(&a, &b, &acc, &acc);
+    cmma::store(&mut rows[base..end], &acc, 48u32, MatrixLayout::RowMajor);
+    cmma::store(&mut cols[base..end], &acc, 48u32, MatrixLayout::ColMajor);
+    sync_storage();
+    let mut arrived = Shared::<u32>::new();
+    if UNIT_POS == 0 {
+        *arrived = counter[0].fetch_add(1u32);
+    }
+    sync_cube();
+    if *arrived == (CUBE_COUNT - 1) as u32 {
+        sync_storage();
+        for i in range_stepped(UNIT_POS as usize, 1024usize, CUBE_DIM as usize) {
+            let r = i / 32usize;
+            let c = i % 32usize;
+            let mut row_sum = 0.0f32;
+            let mut col_sum = 0.0f32;
+            for t in 0..CUBE_COUNT {
+                let j = 16usize + t * 1536usize;
+                row_sum += rows[j + r * 48usize + c];
+                col_sum += cols[j + c * 48usize + r];
+            }
+            out[i] = row_sum;
+            out[1024usize + i] = col_sum;
+        }
+        if UNIT_POS == 0 {
+            counter[0].store(0u32);
+        }
+    }
+}
+
+#[test]
+fn last_arrival_cube_cmma_handoff_matches_cpu() {
+    let client = R::client(&Default::default());
+    let features = &client.properties().features;
+    if !features.device_memory_scope || !features.matmul.cube_mma_in_place {
+        return;
+    }
+    const N: usize = 32;
+    const PITCH: usize = 48;
+    const OFFSET: usize = 16;
+    const CUBES: usize = 16;
+    const AREA: usize = N * N;
+    const SIZE: usize = 2 * OFFSET + CUBES * N * PITCH;
+    let counter = client.create_from_slice(u32::as_bytes(&[0]));
+    let upload = |data: &[f32]| client.create_from_slice(f32::as_bytes(data));
+    for round in 0..20 {
+        let values = |salt: usize| {
+            (0..CUBES * AREA)
+                .map(|i| ((i * salt + round * 7 + i / 19) % 13) as f32 - 6.)
+                .collect::<Vec<_>>()
+        };
+        let lhs = values(3);
+        let rhs = values(5);
+        let mut rows = vec![31337f32; SIZE];
+        let mut expected_rows = rows.clone();
+        let mut cols = vec![-31337f32; SIZE];
+        let mut expected = vec![0f32; AREA];
+        for t in 0..CUBES {
+            let j = OFFSET + t * N * PITCH;
+            let k = t * AREA;
+            for r in 0..N {
+                for c in 0..N {
+                    let seed = ((3 * t + c + 5 * r + round) % 17) as f32 - 8.;
+                    let dot: f32 = (0..N)
+                        .map(|d| lhs[k + r * N + d] * rhs[k + d * N + c])
+                        .sum();
+                    rows[j + r * PITCH + c] = seed;
+                    expected_rows[j + r * PITCH + c] = seed + dot;
+                    cols[j + c * PITCH + r] = seed + dot;
+                    expected[r * N + c] += seed + dot;
+                }
+            }
+        }
+        let row_h = upload(&rows);
+        let col_h = upload(&vec![-31337.; SIZE]);
+        let out = upload(&vec![f32::NAN; 2 * AREA]);
+        // SAFETY: All views cover their declared lengths and each cube owns a disjoint tile.
+        unsafe {
+            last_arrival_cube_cmma_handoff::launch(
+                &client,
+                CubeCount::Static(CUBES as u32, 1, 1),
+                CubeDim::new_1d(128),
+                BufferArg::from_raw_parts(upload(&lhs), lhs.len()),
+                BufferArg::from_raw_parts(upload(&rhs), rhs.len()),
+                BufferArg::from_raw_parts(row_h.clone(), SIZE),
+                BufferArg::from_raw_parts(col_h.clone(), SIZE),
+                BufferArg::from_raw_parts(counter.clone(), 1),
+                BufferArg::from_raw_parts(out.clone(), 2 * AREA),
+            );
+        }
+        let result = client.read_one(out).unwrap();
+        assert_eq!(f32::from_bytes(&result).len(), 2 * AREA);
+        for (i, &actual) in f32::from_bytes(&result).iter().enumerate() {
+            assert_eq!(actual, expected[i % AREA], "round {round}, sum index {i}");
+        }
+        let result = client.read_one(counter.clone()).unwrap();
+        assert_eq!(u32::from_bytes(&result), &[0]);
+        let rb = client.read_one(row_h).unwrap();
+        let cb = client.read_one(col_h).unwrap();
+        for (name, actual, expected) in [
+            ("row", f32::from_bytes(&rb), expected_rows),
+            ("col", f32::from_bytes(&cb), cols),
+        ] {
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &e)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, e, "round {round} {name} index {i}");
+            }
+        }
+    }
+}
