@@ -13,8 +13,9 @@ for:
 
 Each one arrives as a `PlironArtifact`, which a runtime calls into.
 
-LLVM is vendored through `tracel-llvm-bundler` by this crate's `build.rs`, so
-there is no system LLVM to install.
+LLVM is resolved and linked by `llvm-sys` itself: set `LLVM_SYS_231_PREFIX`
+to an LLVM 23.1 install prefix, or put its `bin/` on `PATH`. The C++ shims
+compile against the same install llvm-sys exports to this crate's `build.rs`.
 
 ## Layout
 

@@ -1,0 +1,41 @@
+name: Install LLVM
+description: >
+  Download the tracel LLVM bundle for the runner platform and export
+  LLVM_SYS_231_PREFIX so llvm-sys resolves and links it. cubecl's LLVM
+  backends need a discoverable LLVM 23.1; the bundle is the deterministic
+  source (the same release the tracel-llvm-bundler used to fetch at build
+  time).
+inputs:
+  version:
+    description: tracel-llvm release version, without the leading `v`.
+    required: false
+    default: "23.1.0-5"
+runs:
+  using: composite
+  steps:
+    - name: Download and extract the tracel LLVM bundle
+      shell: bash
+      env:
+        LLVM_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "${{ runner.os }}-${{ runner.arch }}" in
+          Linux-X64)   asset="linux-x64.tar.xz" ;;
+          Linux-ARM64) asset="linux-AArch64.tar.xz" ;;
+          macOS-ARM64) asset="macos-AArch64.tar.xz" ;;
+          *)
+            echo "::error::No tracel LLVM bundle for ${{ runner.os }}-${{ runner.arch }}"
+            exit 1
+            ;;
+        esac
+        url="https://github.com/tracel-ai/tracel-llvm/releases/download/v${LLVM_VERSION}/${asset}"
+        archive="$RUNNER_TEMP/tracel-llvm-${LLVM_VERSION}.tar.xz"
+        prefix="$RUNNER_TEMP/tracel-llvm-${LLVM_VERSION}"
+        echo "Downloading $url"
+        curl -fL --retry 3 --retry-all-errors --retry-max-time 900 "$url" -o "$archive"
+        rm -rf "$prefix"
+        mkdir -p "$prefix"
+        # The archive holds a single top-level `tracel-llvm-<version>/` directory.
+        tar -xJf "$archive" -C "$prefix" --strip-components=1
+        echo "LLVM_SYS_231_PREFIX=$prefix" >> "$GITHUB_ENV"
+        "$prefix/bin/llvm-config" --version
