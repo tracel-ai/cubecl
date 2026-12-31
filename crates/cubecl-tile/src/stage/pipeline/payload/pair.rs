@@ -178,9 +178,13 @@ impl Payload<OperandPair> for OperandPair {
         #[comptime] spec: StageSpec,
         #[comptime] refills: Vec<Refill>,
     ) -> OperandPair {
+        let rhs_spec = comptime!(StageSpec {
+            request: spec.request.for_rhs(),
+            ..spec.clone()
+        });
         OperandPair {
-            lhs: staged_operand(&self.lhs, &first.lhs, spec.clone(), refills[0]),
-            rhs: staged_operand(&self.rhs, &first.rhs, comptime!(spec), refills[1]),
+            lhs: staged_operand(&self.lhs, &first.lhs, spec, refills[0]),
+            rhs: staged_operand(&self.rhs, &first.rhs, rhs_spec, refills[1]),
             staged: comptime!(self.staged),
         }
     }
@@ -196,6 +200,7 @@ impl Payload<OperandPair> for OperandPair {
         #[comptime] request: StageRequest,
         #[comptime] owner: StageOwner,
     ) -> OperandPair {
+        let rhs_request = comptime!(request.for_rhs());
         OperandPair {
             lhs: moved_if_staged(
                 &self.lhs,
@@ -208,7 +213,7 @@ impl Payload<OperandPair> for OperandPair {
                 &self.rhs,
                 comptime!(self.staged.rhs()),
                 &level,
-                &request,
+                &rhs_request,
                 owner,
             ),
             staged: comptime!(self.staged),

@@ -178,6 +178,7 @@ impl Stages<OperandPair> {
             storage,
             width: None,
             contracted: None,
+            rhs_contracted: None,
             decoded,
         });
         Stages::pair(
@@ -205,6 +206,7 @@ impl Stages<OperandPair> {
             storage,
             width: None,
             contracted: None,
+            rhs_contracted: None,
             decoded,
         });
         Stages::pair(walk, lhs, rhs, staged, request, pipelining, None)
@@ -250,9 +252,62 @@ impl Stages<OperandPair> {
             storage,
             width: None,
             contracted: Some(contracted),
+            rhs_contracted: Some(contracted),
             decoded,
         });
         Stages::pair(walk, lhs, rhs, staged, request, pipelining, room)
+    }
+
+    /// [`smem`](Stages::smem) where each operand of the pair is contracted along its own
+    /// Dimension (`lhs_contracted`, `rhs_contracted`), laying each stage out in the order its
+    /// fragments read it in ([`StageStorage::ordered_for_fragments`]).
+    ///
+    /// # Assumptions
+    ///
+    /// - `lhs` and `rhs` span `walk`'s space and, where `Some`, their respective contracted
+    ///   Dimensions.
+    /// - `storage` is a shared-memory [`StageStorage`] whose tiled block edges (if tiled) lie
+    ///   within each operand's stage space.
+    /// - `pipelining` requests at least one slot.
+    ///
+    /// # Guarantees
+    ///
+    /// - Both `lhs` and `rhs` are staged in shared memory, each ordered via
+    ///   [`StageStorage::ordered_for_fragments`] using its own contracted Dimension (leaving an
+    ///   operand in [`StageOrder::AsSource`] where its contracted Dimension is `None`).
+    ///
+    /// # Panics
+    ///
+    /// As the kernel expands, where `storage` is invalid for the walk or operand space (for
+    /// example, a tiled block edge missing from the block space, or [`StageStorage::Lines`] on a
+    /// plane-owned walk), or where `pipelining` requests zero slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn smem_contracted_pair(
+        walk: &Walk,
+        lhs: &Tile,
+        rhs: &Tile,
+        #[comptime] lhs_contracted: Option<Dimension>,
+        #[comptime] rhs_contracted: Option<Dimension>,
+        #[comptime] storage: StageStorage,
+        #[comptime] pipelining: Pipelining,
+        #[comptime] decoded: Option<ElemType>,
+    ) -> Stages<OperandPair> {
+        let request = comptime!(StageRequest {
+            storage,
+            width: None,
+            contracted: lhs_contracted,
+            rhs_contracted,
+            decoded,
+        });
+        Stages::pair(
+            walk,
+            lhs,
+            rhs,
+            comptime!(StagedOperands::Both),
+            request,
+            pipelining,
+            None,
+        )
     }
 }
 
@@ -270,6 +325,7 @@ impl Stages<Tile> {
             storage,
             width: None,
             contracted: None,
+            rhs_contracted: None,
             decoded,
         });
         Stages::new(walk, input, request, pipelining, None)
@@ -288,6 +344,7 @@ impl Stages<Tile> {
             storage,
             width,
             contracted: None,
+            rhs_contracted: None,
             decoded,
         });
         Stages::new(walk, input, request, pipelining, None)

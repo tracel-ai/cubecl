@@ -153,6 +153,9 @@ fn factor_stage<S: Numeric>(
         source: StageSource {
             served: element == StageElement::Served,
             plain: packing == Packing::Plain && !quantized,
+            unscaled_packed: element == StageElement::Decoded
+                && matches!(packing, Packing::Packed { .. })
+                && !quantized,
             own_width: width.is_none(),
             memory,
             direct: projection.is_direct(),
@@ -328,12 +331,13 @@ fn unpadded_vector_size(
     // source's loads: as wide as every region below the stage cuts whole along its innermost
     // dimension (and at most one swizzle chunk where the stage swizzles its rows), or a step
     // would start mid-line. A stage laid along a run holds one value a line, of every source
-    // line's.
-    if decodes {
+    // line's (`StageOrder::line_width` returns `1` for `AlongRun`).
+    let line_width = if decodes {
         decoded_vector_size(space, below, source_width, storage, elem_bytes)
     } else {
-        storage.order().line_width(source_width)
-    }
+        source_width
+    };
+    storage.order().line_width(line_width)
 }
 
 /// The values one line of a decoded stage over `space` holds, its operand served `source_width`

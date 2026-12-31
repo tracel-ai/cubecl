@@ -468,6 +468,7 @@ impl FactorExpand {
                 storage: StageStorage::STRIDED,
                 width: None,
                 contracted: None,
+                rhs_contracted: None,
                 // The declared element is for operand values. Fragment loads need the
                 // original format of the block scales staged beside them.
                 decoded: None,
