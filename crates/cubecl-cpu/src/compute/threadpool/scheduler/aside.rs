@@ -29,7 +29,11 @@ impl AsideScheduler {
     }
 
     pub fn send(&mut self, index: usize, task: ComputeTask) {
-        let _ = self.tx[index].send(task);
+        let _ = self.tx[index % self.tx.len()].send(task);
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.tx.len()
     }
 }
 

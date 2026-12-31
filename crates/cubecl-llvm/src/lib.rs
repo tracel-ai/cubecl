@@ -24,7 +24,7 @@ pub mod target;
 #[cfg(feature = "cpu")]
 pub use cpu::host_cpu_target;
 #[cfg(feature = "cpu")]
-pub use cpu::jit::data::{PlironData, SharedData};
+pub use cpu::jit::data::{CubeState, PlironData, SharedData};
 #[cfg(feature = "cpu")]
 pub use cpu::jit::engine::{KernelRequirements, PlironEngine};
 #[cfg(feature = "cpu")]
