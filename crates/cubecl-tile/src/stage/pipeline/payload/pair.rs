@@ -200,7 +200,7 @@ impl Payload<OperandPair> for OperandPair {
         #[comptime] request: StageRequest,
         #[comptime] owner: StageOwner,
     ) -> OperandPair {
-        let rhs_request = comptime!(request.for_rhs());
+        let rhs_request = request.for_rhs();
         OperandPair {
             lhs: moved_if_staged(
                 &self.lhs,
