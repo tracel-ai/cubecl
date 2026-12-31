@@ -159,13 +159,19 @@ impl TransportKind {
                 access.whole
                     && !access.overhang.masks()
                     && access.write == Write::Replace
-                    && src.packing == Packing::Plain
+                    && matches!(src.packing, Packing::Plain | Packing::Packed { .. })
+                    && !matches!(
+                        src.packing,
+                        Packing::Packed {
+                            field: crate::operand::packing::Field::Index { .. }
+                        }
+                    )
                     && dst.vector_size == 1
                     && !src.gathered
                     && dst.addressed
                     && src.addressed,
                 "TransportKind: a stage laid along a run is a whole buffer one value a line that \
-                 replaces, filled from a plain operand as it lies"
+                 replaces, filled from an unscaled operand as it lies"
             ),
             // A padded stage assembles each destination line from scalar source cells.
             TransportKind::Straight => assert!(
@@ -556,5 +562,23 @@ mod tests {
             ..plain_at_width(4)
         };
         kind(plain_at_width(4), gathered, &windowed);
+    }
+
+    #[test]
+    fn an_unscaled_packed_source_transposes_into_an_along_run_stage() {
+        let dst = StoreForm {
+            order: StageOrder::AlongRun {
+                dimension: K,
+                run: 8,
+            },
+            ..plain_at_width(1)
+        };
+        let src = StoreForm {
+            packing: Packing::Packed {
+                field: crate::operand::packing::Field::Fp8(cubecl::ir::types::Fp8Format::E4M3),
+            },
+            ..plain_at_width(8)
+        };
+        assert_eq!(kind(dst, src, &access()), TransportKind::Transposed);
     }
 }
