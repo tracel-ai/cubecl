@@ -276,8 +276,8 @@ impl<T: CubeOrd> OrdExpand for NativeExpand<T> {
         let less = ordering_disc("Less");
         let equal = ordering_disc("Equal");
         let greater = ordering_disc("Greater");
-        let eq_or_gt = select::expand(scope, lhs_gt_rhs, greater, equal);
-        let discriminant = select::expand(scope, lhs_lt_rhs, less, eq_or_gt);
+        let eq_or_gt = select::expand(scope, lhs_gt_rhs, greater.into(), equal.into());
+        let discriminant = select::expand(scope, lhs_lt_rhs, less.into(), eq_or_gt.into());
         OrderingExpand {
             discriminant,
             value: (),
@@ -409,8 +409,8 @@ impl<T: CubePartialOrd> PartialOrdExpand for NativeExpand<T> {
         let less = ordering_disc("Less");
         let equal = ordering_disc("Equal");
         let greater = ordering_disc("Greater");
-        let eq_or_gt = select::expand(scope, lhs_gt_rhs, greater, equal);
-        let discriminant = select::expand(scope, lhs_lt_rhs, less, eq_or_gt);
+        let eq_or_gt = select::expand(scope, lhs_gt_rhs, greater.into(), equal.into());
+        let discriminant = select::expand(scope, lhs_lt_rhs, less.into(), eq_or_gt.into());
         Option::__expand_new_Some(
             scope,
             OrderingExpand {

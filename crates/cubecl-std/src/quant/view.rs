@@ -332,7 +332,7 @@ impl<'a, Q: Scalar, NQ: Size, S: Scalar, F: Numeric, NF: Size, C: Coordinates + 
         let value = self.dequant(scope, value, |scope| {
             self.scales.clone().__expand_read_checked_method(scope, pos)
         });
-        select::expand::<Vector<F, NF>>(scope, in_bounds, value, mask_value)
+        select::expand::<Vector<F, NF>>(scope, in_bounds, value.into(), mask_value.into())
     }
 
     fn __expand_read_unchecked_method(

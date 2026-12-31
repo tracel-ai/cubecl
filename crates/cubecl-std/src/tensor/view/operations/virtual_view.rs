@@ -151,7 +151,7 @@ macro_rules! impl_virtual_read {
                     .__expand_to_source_pos_checked_method(scope, pos);
                 let zero = T::__expand_cast_from(scope, 0.into());
                 let value = self.view.__expand_read_checked_method(scope, read_pos);
-                select::expand::<T>(scope, in_bounds, value, zero)
+                select::expand::<T>(scope, in_bounds, value.into(), zero.into())
             }
 
             fn __expand_read_masked_method(
@@ -169,7 +169,7 @@ macro_rules! impl_virtual_read {
                 let value =
                     self.view
                         .__expand_read_masked_method(scope, read_pos, mask_value.clone());
-                select::expand::<T>(scope, in_bounds, value, mask_value)
+                select::expand::<T>(scope, in_bounds, value.into(), mask_value.into())
             }
 
             fn __expand_read_unchecked_method(
