@@ -71,8 +71,10 @@ impl NativeDecode {
 
 /// Adds the passes lowering the minifloat casts a target decoding `native` itself does not.
 ///
-/// Assumes `fast_f16` is `true` only on targets with native `f16` arithmetic, comparisons, and
-/// selects that preserve `f16` subnormals.
+/// Assumes that when `fast_f16` is `true`, the target supports native `f16` arithmetic,
+/// comparisons, selects, and `u16`/`u32`↔`f16`, `u32`↔`f32`, and `u16`↔`bf16` bitcasts,
+/// preserves `f16` subnormals across arithmetic and `f16 -> f32` widening, and quiets `f16`
+/// signaling NaNs on `f16 -> f32` widening when quiet `bf16` NaNs are required.
 pub(crate) fn add_codec_passes(
     native: &'static [NativeDecode],
     fast_f16: bool,
