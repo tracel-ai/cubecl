@@ -7,7 +7,7 @@ mod _impl {
     pub struct WgpuPoll {
         active_handle: std::sync::Arc<()>,
         cancel_sender: std::sync::mpsc::Sender<()>,
-        poll_thread: JoinHandle<()>,
+        poll_thread: Option<JoinHandle<()>>,
     }
 
     impl WgpuPoll {
@@ -41,23 +41,63 @@ mod _impl {
             Self {
                 active_handle,
                 cancel_sender,
-                poll_thread,
+                poll_thread: Some(poll_thread),
             }
         }
         /// Get a handle, as long as it's alive the polling will be active.
         pub fn start_polling(&self) -> std::sync::Arc<()> {
             let handle = self.active_handle.clone();
-            self.poll_thread.thread().unpark();
+            self.poll_thread.as_ref().unwrap().thread().unpark();
             handle
         }
     }
 
     impl Drop for WgpuPoll {
         fn drop(&mut self) {
-            self.cancel_sender
-                .send(())
-                .expect("Failed to shutdown polling thread.");
-            self.poll_thread.thread().unpark();
+            let thread = self.poll_thread.take().unwrap();
+            let _ = self.cancel_sender.send(());
+            thread.thread().unpark();
+            // The worker owns a device and queue. Their destruction must finish
+            // before the device runner can report that shutdown is complete.
+            if thread.join().is_err() {
+                log::warn!("wgpu polling thread panicked during shutdown");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn dropping_the_poller_waits_for_worker_teardown() {
+            use std::sync::mpsc::{RecvTimeoutError, channel};
+            use std::time::Duration;
+
+            let (cancel_sender, cancel) = channel();
+            let (stopping, started) = channel();
+            let (release, gate) = channel();
+            let poll_thread = std::thread::spawn(move || {
+                cancel.recv().unwrap();
+                stopping.send(()).unwrap();
+                gate.recv().unwrap();
+            });
+            let poll = WgpuPoll {
+                active_handle: Default::default(),
+                cancel_sender,
+                poll_thread: Some(poll_thread),
+            };
+
+            let (returned, finished) = channel();
+            let owner = std::thread::spawn(move || {
+                drop(poll);
+                returned.send(()).unwrap();
+            });
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let early_return = finished.recv_timeout(Duration::from_millis(100));
+            release.send(()).unwrap();
+            owner.join().unwrap();
+            assert_eq!(early_return, Err(RecvTimeoutError::Timeout));
         }
     }
 }
