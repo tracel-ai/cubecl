@@ -67,7 +67,10 @@ impl BitOrAssign for ChangeResult {
 mod solver {
     use core::cell::{Ref, RefMut};
 
-    use pliron::{printable::indented_nl, utils::table::IMap};
+    use pliron::{
+        printable::indented_nl,
+        utils::table::{HSet, IMap},
+    };
 
     use super::*;
 
@@ -79,6 +82,40 @@ mod solver {
     pub struct AnalysisId(u8);
 
     pub type SolverWorkItem = (ProgramPoint, AnalysisId);
+
+    struct Worklist<T = SolverWorkItem> {
+        queue: VecDeque<T>,
+        queued: HSet<T>,
+    }
+
+    impl<T> Default for Worklist<T> {
+        fn default() -> Self {
+            Self {
+                queue: VecDeque::new(),
+                queued: HSet::default(),
+            }
+        }
+    }
+
+    impl<T: Copy + Eq + Hash> Worklist<T> {
+        fn push(&mut self, item: T) {
+            if self.queued.insert(item) {
+                self.queue.push_back(item);
+            }
+        }
+
+        fn pop_front(&mut self) -> Option<T> {
+            let item = self.queue.pop_front()?;
+            self.queued.remove(&item);
+            Some(item)
+        }
+
+        fn extend(&mut self, items: impl IntoIterator<Item = T>) {
+            for item in items {
+                self.push(item);
+            }
+        }
+    }
 
     /// Read-only ref, can read but not update state.
     pub struct ReadRef<'a, T: PrintableState> {
@@ -144,7 +181,7 @@ mod solver {
         preloaded_analyses: Vec<TypeId>,
         unloaded_analyses: Vec<TypeId>,
         child_analyses: IMap<TypeId, Box<dyn DataflowAnalysis>>,
-        worklist: RefCell<VecDeque<SolverWorkItem>>,
+        worklist: RefCell<Worklist>,
         anchor_hash: FixedState,
         analysis_states: RefCell<AnalysisStates>,
         /// Non-solver analyses
@@ -421,7 +458,7 @@ mod solver {
         }
 
         pub fn enqueue(&self, work_item: SolverWorkItem) {
-            self.worklist.borrow_mut().push_back(work_item);
+            self.worklist.borrow_mut().push(work_item);
         }
 
         /// Recompute starting from a set of program points, can be used for incremental updates
@@ -489,6 +526,30 @@ mod solver {
             }
 
             writeln!(f, "{}}}", indented_nl(state))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Worklist;
+
+        #[test]
+        fn deduplicates_queued_items_and_allows_reenqueue_after_pop() {
+            let mut worklist = Worklist::default();
+            worklist.push(1);
+            worklist.push(1);
+            worklist.push(2);
+            worklist.push(1);
+            assert_eq!(worklist.pop_front(), Some(1));
+            worklist.push(1);
+            assert_eq!(worklist.pop_front(), Some(2));
+            assert_eq!(worklist.pop_front(), Some(1));
+            assert_eq!(worklist.pop_front(), None);
+
+            worklist.extend([3, 3, 4, 3]);
+            assert_eq!(worklist.pop_front(), Some(3));
+            assert_eq!(worklist.pop_front(), Some(4));
+            assert_eq!(worklist.pop_front(), None);
         }
     }
 }
