@@ -160,8 +160,8 @@ fn decode_load_into<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     for s in 0..scales {
         let first = line_coords(&start, &load, s * lines_under * vw, &space);
         let decode = match comptime!(mode) {
-            ScaledDecodeMode::Ue8m0Bf16 => {
-                ue8m0_decode_checked(this.carried_scales(), &first, &space)
+            ScaledDecodeMode::Ue8m0Bf16 | ScaledDecodeMode::Ue8m0E4m3F16 => {
+                ue8m0_decode_checked(this.carried_scales(), &first, &space, mode)
             }
             _ => ScaledDecode::under::<O>(
                 this.carried_scales()
@@ -188,11 +188,12 @@ fn ue8m0_decode_checked(
     scales: &Factor,
     first: &Coords<u32>,
     #[comptime] space: &Space,
+    #[comptime] mode: ScaledDecodeMode,
 ) -> ScaledDecode {
     let inner = scales.innermost_scale();
     let own = inner.scale_coords(first, space);
     let word = inner.scale_word_at(&own, comptime!(Guard::Checked));
-    ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own))
+    ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own), mode)
 }
 
 /// Scales a load of these values lands its lines, as `lands` holds them, under: one for the
@@ -233,6 +234,23 @@ impl LoadDecode {
             && self.loaded.is_multiple_of(E2M1_CODES_PER_WORD)
             && self.line.is_multiple_of(E2M1_CODES_PER_WORD)
     }
+    /// Whether the load's values are `e4m3` codes placed onto `f16` (emulated `e4m3` with native
+    /// `f16`) in whole words of the load and of its lines.
+    fn holds_placed_e4m3_words(self, facts: crate::tile::packing::decoder::DecodeFacts) -> bool {
+        let placed_e4m3 = matches!(
+            self.stored_as,
+            Packing::Packed {
+                field: crate::operand::packing::Field::Quant(
+                    cubecl::quant::scheme::QuantValue::E4M3
+                )
+            }
+        ) && facts.e4m3_conversion
+            == crate::tile::packing::decoder::ConversionSupport::Emulated
+            && facts.native_f16;
+        placed_e4m3
+            && self.loaded.is_multiple_of(FP8_PER_WORD)
+            && self.line.is_multiple_of(FP8_PER_WORD)
+    }
 }
 
 /// Which byte-lookup product table 16-bit float decoding uses on the current device.
@@ -246,7 +264,7 @@ enum ProductTable {
     Bf16Shifted,
 }
 
-/// How [`ScaledDecode`] turns packed `e2m1` words into decoded lines under one scale.
+/// How [`ScaledDecode`] turns packed `e2m1` or `e4m3` words into decoded lines under one scale.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ScaledDecodeMode {
     Generic,
@@ -254,6 +272,7 @@ enum ScaledDecodeMode {
     Float16DirectTable,
     Bf16ShiftedTable,
     Ue8m0Bf16,
+    Ue8m0E4m3F16,
 }
 
 /// Which [`ScaledDecodeMode`] a load decoding into `O` uses: `Fp8Table` for 8-bit floats,
@@ -261,7 +280,9 @@ enum ScaledDecodeMode {
 /// executes `byte_permute` natively, `Bf16ShiftedTable` for `bf16` when the device emulates
 /// `bf16` conversion, executes `byte_permute` natively, and supports plane operations under
 /// non-uniform control flow, `Ue8m0Bf16` for `bf16` under a single `ue8m0` block scale without a
-/// codebook when byte-permute tables are unavailable, and `Generic` otherwise.
+/// codebook when byte-permute tables are unavailable, `Ue8m0E4m3F16` for emulated `e4m3` placed
+/// onto `f16` under a single `ue8m0` block scale when `byte_permute` is native, and `Generic`
+/// otherwise.
 #[cube]
 fn scaled_decode_mode<O: Numeric>(
     #[comptime] load: LoadDecode,
@@ -270,9 +291,12 @@ fn scaled_decode_mode<O: Numeric>(
 ) -> comptime_type!(ScaledDecodeMode) {
     let facts = crate::tile::packing::decoder::decode_facts();
     let eligible_words = comptime!(load.holds_e2m1_words(facts) && !mem.codebook().present());
+    let eligible_e4m3 = comptime!(load.holds_placed_e4m3_words(facts) && !mem.codebook().present());
     let into_fp8 = is_fp8::<O>();
     let float16_table = float16_product_table::<O>();
     let into_bf16 = is_bf16::<O>();
+    let into_f16 = is_f16::<O>();
+    let native_byte_permute = byte_permute_native();
     let depth = scales.depth();
     let inner_fp8 = scales.inner_fp8();
     let fetchable = scales.fetches_as_stored();
@@ -283,6 +307,9 @@ fn scaled_decode_mode<O: Numeric>(
         (true, false, ProductTable::Bf16Shifted) => ScaledDecodeMode::Bf16ShiftedTable,
         (true, false, ProductTable::None) if into_bf16 && single_ue8m0 => {
             ScaledDecodeMode::Ue8m0Bf16
+        }
+        _ if eligible_e4m3 && into_f16 && single_ue8m0 && native_byte_permute => {
+            ScaledDecodeMode::Ue8m0E4m3F16
         }
         _ => ScaledDecodeMode::Generic,
     })
@@ -319,7 +346,9 @@ impl ScaledDecode {
                 e2m1_direct_16bit_products_scaled_by::<O>(scale)
             }
             ScaledDecodeMode::Bf16ShiftedTable => e2m1_bf16_products_scaled_by(scale),
-            ScaledDecodeMode::Generic | ScaledDecodeMode::Ue8m0Bf16 => (
+            ScaledDecodeMode::Generic
+            | ScaledDecodeMode::Ue8m0Bf16
+            | ScaledDecodeMode::Ue8m0E4m3F16 => (
                 0u32.runtime(),
                 0u32.runtime(),
                 0u32.runtime(),
@@ -337,7 +366,7 @@ impl ScaledDecode {
         }
     }
 
-    fn under_ue8m0(ue8m0: u32) -> ScaledDecode {
+    fn under_ue8m0(ue8m0: u32, #[comptime] mode: ScaledDecodeMode) -> ScaledDecode {
         ScaledDecode {
             scale: 0.0f32.runtime(),
             ue8m0,
@@ -345,7 +374,7 @@ impl ScaledDecode {
             products_high: 0u32.runtime(),
             products_hi_low: 0u32.runtime(),
             products_hi_high: 0u32.runtime(),
-            mode: ScaledDecodeMode::Ue8m0Bf16,
+            mode,
         }
     }
 
@@ -362,7 +391,9 @@ impl ScaledDecode {
             ScaledDecodeMode::Float16DirectTable | ScaledDecodeMode::Bf16ShiftedTable => {
                 self.looked_up_float16::<O, I, WP, VW>(held, offset)
             }
-            ScaledDecodeMode::Generic | ScaledDecodeMode::Ue8m0Bf16 => {
+            ScaledDecodeMode::Generic
+            | ScaledDecodeMode::Ue8m0Bf16
+            | ScaledDecodeMode::Ue8m0E4m3F16 => {
                 decode_line::<S, O, I, WP, VW>(held, offset, mem, stored_as, self.scale)
             }
         }
@@ -609,18 +640,33 @@ fn write_decoded_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
     #[comptime] landed: &DecodedLanding,
     mem: &Memory,
 ) {
-    if comptime!(decode.mode == ScaledDecodeMode::Ue8m0Bf16) {
-        write_ue8m0_bf16_lines::<O, I, WP, VW>(
-            decode.ue8m0,
-            held,
-            out,
-            start,
-            first,
-            count,
-            landed,
-        );
-    } else {
-        write_general_lines::<S, O, I, WP, VW>(decode, held, out, start, first, count, landed, mem);
+    match comptime!(decode.mode) {
+        ScaledDecodeMode::Ue8m0Bf16 => {
+            write_ue8m0_bf16_lines::<O, I, WP, VW>(
+                decode.ue8m0,
+                held,
+                out,
+                start,
+                first,
+                count,
+                landed,
+            );
+        }
+        ScaledDecodeMode::Ue8m0E4m3F16 => {
+            write_ue8m0_e4m3_f16_lines::<S, O, I, WP, VW>(
+                decode.ue8m0,
+                held,
+                out,
+                start,
+                first,
+                count,
+                landed,
+                mem,
+            );
+        }
+        _ => write_general_lines::<S, O, I, WP, VW>(
+            decode, held, out, start, first, count, landed, mem,
+        ),
     }
 }
 
@@ -870,8 +916,8 @@ fn store_decoded_turn<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
         );
         let word = scales[t * per_load + s];
         let decode = match mode {
-            ScaledDecodeMode::Ue8m0Bf16 => {
-                ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own))
+            ScaledDecodeMode::Ue8m0Bf16 | ScaledDecodeMode::Ue8m0E4m3F16 => {
+                ScaledDecode::under_ue8m0(inner.scale_byte_in_word(word, &own), mode)
             }
             _ => ScaledDecode::under::<O>(inner.scale_in_word::<f32>(word, &own) * coarse, mode),
         };
@@ -1217,6 +1263,150 @@ fn e2m1_word_ue8m0_bf16_checked(word: u32, ue8m0: u32) -> (u32, u32, u32, u32) {
     }
 }
 
+/// Normal `ue8m0` exponent range (`[105, 134]`) for which the lifted `f16` power-of-two scale
+/// `2^(ue8m0 - 119)` is a normal finite `f16` (`2^-14..=2^15`). Multiplying placed `e4m3` codes
+/// (`e4m3 * 2^-8`) by it in `f16` matches `f32` multiply rounded once to `f16` bit-for-bit across
+/// all finite `e4m3` values (with `f16` subnormals preserved).
+const UE8M0_E4M3_F16_FAST_MIN: u32 = 105;
+const UE8M0_E4M3_F16_FAST_MAX: u32 = 134;
+/// Offset converting `ue8m0 in 105..=134` to the normal `f16` biased exponent `1..=30`.
+const UE8M0_E4M3_F16_BIAS_OFFSET: u32 = 104;
+const F16_EXP_SHIFT: u32 = 10;
+/// Two `e4m3` bytes spaced 16 bits apart: magnitude and sign masks, and shifts placing them onto
+/// two `f16` lanes in one `u32`.
+const FP8_PAIR_MAG_MASK: u32 = 0x007f_007f;
+const FP8_PAIR_SIGN_MASK: u32 = 0x0080_0080;
+const FP8_TO_F16_MAG_SHIFT: u32 = 7;
+const FP8_TO_F16_SIGN_SHIFT: u32 = 8;
+/// Byte-permute selectors interleaving `[a0, b0]` and `[a1, b1]` from two packed `f16x2` words.
+const INTERLEAVE_HALVES_LOW: u32 = 0x0504_0100;
+const INTERLEAVE_HALVES_HIGH: u32 = 0x0706_0302;
+
+/// Packed `f16x2` power-of-two factor `[2^(ue8m0 - 119), 2^(ue8m0 - 119)]` for
+/// `ue8m0 in 105..=134`.
+#[cube]
+fn ue8m0_e4m3_f16_scale_h2(ue8m0: u32) -> Vector<f16, Const<2>> {
+    let exp_bits = (ue8m0 - UE8M0_E4M3_F16_BIAS_OFFSET) << F16_EXP_SHIFT;
+    Vector::<f16, Const<2>>::reinterpret(exp_bits | (exp_bits << 16u32))
+}
+
+/// Whether `ue8m0` lies in the normal-scale `f16x2` fast range (`105..=134`), made wave-uniform
+/// when supported so the compiler does not if-convert the cold `f32` fallback into the hot loop.
+#[cube]
+fn ue8m0_e4m3_f16_is_fast(ue8m0: u32) -> bool {
+    let in_fast_range = (ue8m0 - UE8M0_E4M3_F16_FAST_MIN)
+        <= comptime!(UE8M0_E4M3_F16_FAST_MAX - UE8M0_E4M3_F16_FAST_MIN);
+    let plane_uniform = plane_all_non_uniform_supported();
+    if comptime!(plane_uniform) {
+        plane_all(in_fast_range)
+    } else {
+        in_fast_range
+    }
+}
+
+/// Decode four `e4m3` bytes packed in `word` (lowest byte first) into two `u32` words holding
+/// packed `f16` pairs (`[c0, c1]`, `[c2, c3]`), scaled by `scale_h2 = [2^(ue8m0 - 119); 2]`.
+///
+/// Assumes `e4m3` inputs contain no NaN codes (`0x7F`/`0xFF`), `ue8m0 in 105..=134`, and target
+/// `f16` arithmetic preserves `f16` subnormals.
+#[cube]
+fn e4m3_word_ue8m0_f16_h2(word: u32, scale_h2: Vector<f16, Const<2>>) -> (u32, u32) {
+    let b02 = ((word & FP8_PAIR_MAG_MASK) << FP8_TO_F16_MAG_SHIFT)
+        | ((word & FP8_PAIR_SIGN_MASK) << FP8_TO_F16_SIGN_SHIFT);
+    let odd = word >> 8u32;
+    let b13 = ((odd & FP8_PAIR_MAG_MASK) << FP8_TO_F16_MAG_SHIFT)
+        | ((odd & FP8_PAIR_SIGN_MASK) << FP8_TO_F16_SIGN_SHIFT);
+    let p02 =
+        Vector::<u32, Const<1>>::reinterpret(Vector::<f16, Const<2>>::reinterpret(b02) * scale_h2)
+            .extract(0usize);
+    let p13 =
+        Vector::<u32, Const<1>>::reinterpret(Vector::<f16, Const<2>>::reinterpret(b13) * scale_h2)
+            .extract(0usize);
+    (
+        byte_permute(p02, p13, INTERLEAVE_HALVES_LOW.runtime()),
+        byte_permute(p02, p13, INTERLEAVE_HALVES_HIGH.runtime()),
+    )
+}
+
+/// Decode `VW` packed `e4m3` codes from `held` starting at `offset` into `Vector<O, VW>` (`O` is
+/// `f16`) under `scale_h2 = [2^(ue8m0 - 119); 2]`.
+#[cube]
+fn e4m3_ue8m0_f16_line<O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    held: Vector<I, WP>,
+    #[comptime] offset: usize,
+    scale_h2: Vector<f16, Const<2>>,
+) -> Vector<O, VW> {
+    let width = VW::value();
+    let size!(VB) = comptime!(width / FLOAT16_PER_WORD_COUNT);
+    let mut words = Vector::<u32, VB>::empty();
+    #[unroll]
+    for w in 0..comptime!(width / FP8_PER_WORD) {
+        let word = u32::cast_from(held.extract(comptime!(offset / FP8_PER_WORD + w)));
+        let (w0, w1) = e4m3_word_ue8m0_f16_h2(word, scale_h2);
+        words.insert(2 * w, w0);
+        words.insert(2 * w + 1, w1);
+    }
+    Vector::<O, VW>::reinterpret(words)
+}
+
+/// Decode `count` lines of packed `e4m3` codes under one `ue8m0` scale byte into `f16`, taking
+/// the `f16x2` multiply fast path on `[105, 134]` and falling back to the exact `f32` path
+/// outside that range.
+#[cube]
+fn write_ue8m0_e4m3_f16_lines<S: Numeric, O: Numeric, I: Numeric, WP: Size, VW: Size>(
+    ue8m0: u32,
+    held: Vector<I, WP>,
+    out: &mut MaskedMut<'_, Vector<O, VW>, CoordsDyn>,
+    start: &Coords<u32>,
+    #[comptime] first: usize,
+    #[comptime] count: usize,
+    #[comptime] landed: &DecodedLanding,
+    mem: &Memory,
+) {
+    if ue8m0_e4m3_f16_is_fast(ue8m0) {
+        let scale_h2 = ue8m0_e4m3_f16_scale_h2(ue8m0);
+        let vw = VW::value();
+        #[unroll]
+        for c in 0..count {
+            let offset = comptime!((first + c) * vw);
+            let decoded = e4m3_ue8m0_f16_line::<O, I, WP, VW>(held, offset, scale_h2);
+            write_landed_line(out, start, offset, landed, decoded);
+        }
+    } else {
+        let scale =
+            cubecl::post_processing::minifloat::ue8m0_bits_to_f32::<Const<1>>(Vector::new(ue8m0))
+                .extract(0usize);
+        let decode = ScaledDecode::under::<O>(scale, ScaledDecodeMode::Generic);
+        write_general_lines::<S, O, I, WP, VW>(
+            &decode, held, out, start, first, count, landed, mem,
+        );
+    }
+}
+
+/// Harness exercising the `f16x2` fast path (`ue8m0 in 105..=134`) and `f32` fallback for one
+/// 4-byte `e4m3` word.
+#[cfg(test)]
+#[cube(harness)]
+fn e4m3_word_ue8m0_f16_checked(word: u32, ue8m0: u32) -> (u32, u32) {
+    if ue8m0_e4m3_f16_is_fast(ue8m0) {
+        e4m3_word_ue8m0_f16_h2(word, ue8m0_e4m3_f16_scale_h2(ue8m0))
+    } else {
+        let scale =
+            cubecl::post_processing::minifloat::ue8m0_bits_to_f32::<Const<1>>(Vector::new(ue8m0))
+                .extract(0usize);
+        let placed = cubecl::post_processing::minifloat::fp8_words_to_f16_placed::<
+            Const<1>,
+            Const<4>,
+        >(Vector::new(word), Fp8Format::E4M3);
+        let scaled = Vector::<f16, Const<4>>::cast_from(
+            (Vector::<f32, Const<4>>::cast_from(placed) * Vector::new(256.0f32))
+                * Vector::new(scale),
+        );
+        let words = Vector::<u32, Const<2>>::reinterpret(scaled);
+        (words.extract(0usize), words.extract(1usize))
+    }
+}
+
 /// Pack two `f32` values rounded to 16-bit float `O` into one `u32` (first in low 16 bits, second
 /// in high).
 #[cube]
@@ -1361,6 +1551,25 @@ fn is_fp8<O: Numeric>() -> comptime_type!(bool) {
 #[cube]
 fn is_bf16<O: Numeric>() -> comptime_type!(bool) {
     intrinsic!(|scope| matches!(O::elem_type(scope), ElemType::Float(FloatKind::BF16)))
+}
+
+/// Whether `O` is `f16`.
+#[allow(clippy::extra_unused_type_parameters)] // Read by the expansion.
+#[cube]
+fn is_f16<O: Numeric>() -> comptime_type!(bool) {
+    intrinsic!(|scope| matches!(O::elem_type(scope), ElemType::Float(FloatKind::F16)))
+}
+
+/// Whether `byte_permute` executes natively on the scope's device.
+#[cube]
+fn byte_permute_native() -> comptime_type!(bool) {
+    intrinsic!(|scope| scope
+        .state()
+        .device_properties
+        .as_ref()
+        .is_some_and(|device| !device
+            .features
+            .instruction_is_emulated(EmulatedInstruction::BytePermute)))
 }
 
 /// Which 16-bit product table `elem` uses on `device`: `Float16Direct` for `bf16` or `f16` when
@@ -1854,6 +2063,137 @@ mod tests {
                             got.to_bits(),
                             want.to_bits(),
                             "ue8m0={scale_bits} (scale={scale}) code={code}: got {got} ({:#06x}) != want {want} ({:#06x})",
+                            got.to_bits(),
+                            want.to_bits(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Exhaustive CPU proof over all `256 x 256 = 65,536` `(e4m3, ue8m0)` pairs:
+    /// - Confirms exact IEEE-754 bit identity of `f16(placed) * f16(2^(ue8m0 - 119))` against
+    ///   `f16::from_f32(e4m3_to_f32(b) * ue8m0_to_f32(s))` for every finite `e4m3` code (excluding
+    ///   NaN codes `0x7F`/`0xFF`, which `fp8_words_to_f16_placed` does not preserve) on
+    ///   `ue8m0 in 95..=134` (subnormal + normal `f16` scales) and on our normal-scale fast path
+    ///   `ue8m0 in 105..=134`.
+    #[test]
+    fn e4m3_ue8m0_f16_scaling_is_bit_exact_over_all_65536_pairs() {
+        use cubecl::{e4m3, ue8m0};
+        use half::f16;
+
+        let place_e4m3 = |b: u8| -> f16 {
+            let mag = (u16::from(b & 0x7f)) << FP8_TO_F16_MAG_SHIFT;
+            let sign = (u16::from(b & 0x80)) << FP8_TO_F16_SIGN_SHIFT;
+            f16::from_bits(mag | sign)
+        };
+
+        let mut exact_flags = [false; 256];
+        for s in 0u32..=255 {
+            let scale_f32 = ue8m0::from_bits(s as u8).to_f32();
+            let scale_f16 = f16::from_f32(scale_f32 * 256.0f32);
+            let mut all_exact = true;
+            for b in 0u8..=255 {
+                if (b & 0x7f) == 0x7f {
+                    // `e4m3` NaN codes are excluded by `fp8_words_to_f16_placed`'s contract.
+                    continue;
+                }
+                let got = place_e4m3(b) * scale_f16;
+                let want = f16::from_f32(e4m3::from_bits(b).to_f32() * scale_f32);
+                let ok = if want.is_nan() {
+                    got.is_nan()
+                } else {
+                    got.to_bits() == want.to_bits()
+                };
+                if !ok {
+                    all_exact = false;
+                    break;
+                }
+            }
+            exact_flags[s as usize] = all_exact;
+            if (UE8M0_E4M3_F16_FAST_MIN..=UE8M0_E4M3_F16_FAST_MAX).contains(&s) {
+                let fast_scale_bits = ((s - UE8M0_E4M3_F16_BIAS_OFFSET) << F16_EXP_SHIFT) as u16;
+                let fast_scale = f16::from_bits(fast_scale_bits);
+                assert!(
+                    fast_scale.is_normal(),
+                    "ue8m0={s}: fast scale {fast_scale_bits:#06x} must be normal f16"
+                );
+                assert_eq!(
+                    fast_scale.to_bits(),
+                    scale_f16.to_bits(),
+                    "ue8m0={s}: fast scale bits mismatch"
+                );
+                assert!(
+                    all_exact,
+                    "ue8m0={s} inside [{UE8M0_E4M3_F16_FAST_MIN}, {UE8M0_E4M3_F16_FAST_MAX}] was not bit-exact"
+                );
+            }
+        }
+        // Print the exact sets of non-exact and exact `ue8m0` exponents for visibility.
+        let non_exact: Vec<usize> = exact_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(s, &ok)| (!ok).then_some(s))
+            .collect();
+        eprintln!("non-exact ue8m0 bytes: {non_exact:?}");
+        // Verify our chosen normal-scale fast range is 100% bit-exact, while `95..=104` also hold
+        // under IEEE-754 subnormals and the adjacent boundary exponents fail when using `f16` scale.
+        assert!((95..=134).all(|s| exact_flags[s]));
+        assert!(!exact_flags[94] || !exact_flags[135]);
+    }
+
+    /// Every `(e4m3, ue8m0)` pair (`256 x 256 = 65,536`, skipping `e4m3` NaN codes `0x7F`/`0xFF`)
+    /// decodes through `e4m3_word_ue8m0_f16_checked` bit-identically to
+    /// `f16::from_f32(e4m3.to_f32() * ue8m0.to_f32())` across both the `f16x2` fast path
+    /// (`ue8m0 in 105..=134`) and the `f32` fallback.
+    #[test]
+    fn e4m3_ue8m0_f16_harness_matches_f32_rounding_for_all_65536_pairs() {
+        use cubecl::{e4m3, ue8m0};
+        use half::f16;
+        let client = cubecl_runtime::test_client();
+        let supported = client
+            .properties()
+            .features
+            .type_usage(ElemType::Float(FloatKind::F16))
+            .contains(TypeUsage::Conversion)
+            && !client
+                .properties()
+                .features
+                .instruction_is_emulated(EmulatedInstruction::BytePermute);
+        if !supported {
+            eprintln!("skipped: device lacks F16 conversion or native byte_permute");
+            return;
+        }
+        for s in 0u32..=255 {
+            let scale = ue8m0::from_bits(s as u8).to_f32();
+            // Pack 4 consecutive `e4m3` codes per `u32` word (64 words cover all 256 codes).
+            for base in (0u32..256).step_by(4) {
+                let word = base | ((base + 1) << 8) | ((base + 2) << 16) | ((base + 3) << 24);
+                let (w0, w1) = e4m3_word_ue8m0_f16_checked::harness::<TestRuntime>(word, s);
+                let got_bits = [
+                    (w0 & 0xffff) as u16,
+                    (w0 >> 16) as u16,
+                    (w1 & 0xffff) as u16,
+                    (w1 >> 16) as u16,
+                ];
+                for (lane, bits) in got_bits.into_iter().enumerate() {
+                    let code = (base + lane as u32) as u8;
+                    if (code & 0x7f) == 0x7f {
+                        continue;
+                    }
+                    let want = f16::from_f32(e4m3::from_bits(code).to_f32() * scale);
+                    let got = f16::from_bits(bits);
+                    if want.is_nan() {
+                        assert!(
+                            got.is_nan(),
+                            "ue8m0={s} code={code}: expected NaN, got {got:?} ({bits:#06x})"
+                        );
+                    } else {
+                        assert_eq!(
+                            got.to_bits(),
+                            want.to_bits(),
+                            "ue8m0={s} (scale={scale}) code={code}: got {got} ({:#06x}) != want {want} ({:#06x})",
                             got.to_bits(),
                             want.to_bits(),
                         );
