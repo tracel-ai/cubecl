@@ -270,14 +270,14 @@ fn a_byte_permute_is_one_instruction() {
 #[test]
 fn e4m3_converts_on_the_part_where_it_is_ocp() {
     let count = |asm: &str, op: &str| asm.matches(op).count();
-    let asm = asm_of(e4m3_decode_kernel(), "gfx1201");
+    let asm = asm_of(e4m3_decode_kernel::<half::f16>(), "gfx1201");
     assert_eq!(count(&asm, "v_cvt_f32_fp8"), 4, "one a code:\n{asm}");
     let asm = asm_of(e4m3_encode_kernel(), "gfx1201");
     assert_eq!(count(&asm, "v_cvt_pk_fp8_f32"), 2, "one a pair:\n{asm}");
     for arch in ["gfx1151", "gfx942"] {
         let asm = asm_of(e4m3_encode_kernel(), arch);
         assert_eq!(count(&asm, "fp8"), 0, "{arch}, the software codec:\n{asm}");
-        let decode = asm_of(e4m3_decode_kernel(), arch);
+        let decode = asm_of(e4m3_decode_kernel::<half::f16>(), arch);
         assert_eq!(
             count(&decode, "fp8"),
             0,
@@ -286,6 +286,23 @@ fn e4m3_converts_on_the_part_where_it_is_ocp() {
         assert!(
             decode.contains("mul_f16"),
             "{arch}, emulated decode places through f16:\n{decode}"
+        );
+    }
+}
+
+/// Emulated `e4m3 -> bf16` places through `f16` and keeps the high 16 bits of the widened `f32`
+/// without emitting software `f32 -> bf16` round-to-nearest-even rounding.
+#[test]
+fn emulated_e4m3_to_bf16_narrows_without_software_rounding() {
+    for arch in ["gfx1151", "gfx942"] {
+        let decode_bf16 = asm_of(e4m3_decode_kernel::<half::bf16>(), arch);
+        assert!(
+            decode_bf16.contains("mul_f16"),
+            "{arch}, emulated e4m3->bf16 places through f16:\n{decode_bf16}"
+        );
+        assert!(
+            !decode_bf16.contains("v_add3_u32") && !decode_bf16.contains("v_cmp_u_f32"),
+            "{arch}, emulated e4m3->bf16 must not emit software f32->bf16 rounding:\n{decode_bf16}"
         );
     }
 }
