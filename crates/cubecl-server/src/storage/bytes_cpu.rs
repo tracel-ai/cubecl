@@ -2,13 +2,14 @@ use crate::server::IoError;
 
 use super::{StorageAllocator, StorageHandle, StorageId, StorageUtilization};
 use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+use alloc::sync::Arc;
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_environment::collections::HashMap;
 
 /// The bytes storage maps ids to pointers of bytes in a contiguous layout.
 #[derive(Default)]
 pub struct BytesStorage {
-    memory: HashMap<StorageId, AllocatedBytes>,
+    memory: HashMap<StorageId, Arc<AllocatedBytes>>,
     /// The bytes `memory` holds.
     allocated: u64,
 }
@@ -24,21 +25,35 @@ impl core::fmt::Debug for BytesStorage {
     }
 }
 
-/// Can send to other threads.
-unsafe impl Send for BytesStorage {}
-unsafe impl Send for BytesResource {}
-
-/// This struct is a pointer to a memory chunk or slice.
+/// This struct is a reference-counted handle to a memory chunk or slice.
 #[derive(Debug)]
 pub struct BytesResource {
-    ptr: *mut u8,
+    allocation: Arc<AllocatedBytes>,
     utilization: StorageUtilization,
 }
 
-/// This struct refers to a specific (contiguous) layout of bytes.
+/// This struct owns a specific (contiguous) layout of bytes.
+#[derive(Debug)]
 struct AllocatedBytes {
     ptr: *mut u8,
     layout: Layout,
+}
+
+// SAFETY: `AllocatedBytes` owns its heap allocation through `Arc`; the pointer
+// stays valid across threads until the last `Arc` drops.
+unsafe impl Send for AllocatedBytes {}
+unsafe impl Sync for AllocatedBytes {}
+
+impl Drop for AllocatedBytes {
+    fn drop(&mut self) {
+        if self.layout.size() > 0 {
+            // SAFETY: `ptr` was allocated with `alloc_zeroed(self.layout)` with `size > 0`,
+            // and `Drop` runs only when the last `Arc<AllocatedBytes>` is dropped.
+            unsafe {
+                dealloc(self.ptr, self.layout);
+            }
+        }
+    }
 }
 
 impl BytesResource {
@@ -47,22 +62,27 @@ impl BytesResource {
         (
             // SAFETY:
             // - `BytesStorage::get` checks the part lies within its allocation.
-            unsafe { self.ptr.add(self.utilization.offset_bytes as usize) },
+            unsafe {
+                self.allocation
+                    .ptr
+                    .add(self.utilization.offset_bytes as usize)
+            },
             self.utilization.size_bytes as usize,
         )
     }
 
     /// Returns the resource as a mutable slice of bytes.
     ///
-    /// The lifetime `'a` is the lifetime of the underlying `BytesStorage` allocation,
-    /// not of `self`. The `&mut self` ensures only one mutable slice is created per
-    /// resource. Multiple resources may point to non-overlapping regions of the same
-    /// allocation (like `split_at_mut`); each resource owns its region exclusively.
-    pub fn write<'a>(&mut self) -> &'a mut [u8] {
+    /// The returned slice is tied to `&mut self`, and `self` keeps the underlying
+    /// allocation alive for as long as it exists. Multiple resources may point to
+    /// non-overlapping regions of the same allocation (like `split_at_mut`); each
+    /// resource owns its region exclusively.
+    pub fn write(&mut self) -> &mut [u8] {
         let (ptr, len) = self.get_write_ptr_and_length();
 
         // SAFETY:
-        // - ptr is non-null and aligned (from BytesStorage::alloc).
+        // - ptr is non-null and aligned (from BytesStorage::allocate_bytes).
+        // - The allocation stays alive for at least `&mut self` via `self.allocation`.
         // - The region [ptr..ptr+len) is within one allocation, which `BytesStorage::get` checks.
         // - Memory is initialized (BytesStorage uses alloc_zeroed).
         // - `&mut self` ensures exclusive access to this resource's region.
@@ -73,12 +93,14 @@ impl BytesResource {
 
     /// Returns the resource as an immutable slice of bytes.
     ///
-    /// See [`write`](Self::write) for lifetime and safety notes.
-    pub fn read<'a>(&self) -> &'a [u8] {
+    /// The returned slice is tied to `&self`, and `self` keeps the underlying
+    /// allocation alive for as long as it exists.
+    pub fn read(&self) -> &[u8] {
         let (ptr, len) = self.get_write_ptr_and_length();
 
         // SAFETY:
-        // - ptr is non-null and aligned (from BytesStorage::alloc).
+        // - ptr is non-null and aligned (from BytesStorage::allocate_bytes).
+        // - The allocation stays alive for at least `&self` via `self.allocation`.
         // - The region [ptr..ptr+len) is within one allocation, which `BytesStorage::get` checks.
         // - Memory is initialized (BytesStorage uses alloc_zeroed).
         unsafe { core::slice::from_raw_parts(ptr, len) }
@@ -96,12 +118,15 @@ impl StorageAllocator for BytesStorage {
         // Every read and write of the resource offsets its pointer by the
         // handle, so this is checked rather than assumed.
         assert!(
-            handle.offset() + handle.size() <= allocated_bytes.layout.size() as u64,
+            handle
+                .offset()
+                .checked_add(handle.size())
+                .is_some_and(|end| end <= allocated_bytes.layout.size() as u64),
             "the handle should lie within its allocation"
         );
 
         BytesResource {
-            ptr: allocated_bytes.ptr,
+            allocation: Arc::clone(allocated_bytes),
             utilization: handle.utilization.clone(),
         }
     }
@@ -123,7 +148,7 @@ impl StorageAllocator for BytesStorage {
                 ptr: core::ptr::without_provenance_mut(Self::ALIGNMENT),
                 layout: Layout::from_size_align(0, Self::ALIGNMENT).unwrap(),
             };
-            self.memory.insert(id, memory);
+            self.memory.insert(id, Arc::new(memory));
         } else {
             unsafe {
                 let layout = Layout::from_size_align(size as usize, Self::ALIGNMENT).unwrap();
@@ -139,7 +164,7 @@ impl StorageAllocator for BytesStorage {
                     });
                 }
                 let memory = AllocatedBytes { ptr, layout };
-                self.memory.insert(id, memory);
+                self.memory.insert(id, Arc::new(memory));
             }
         }
 
@@ -149,11 +174,6 @@ impl StorageAllocator for BytesStorage {
     fn deallocate(&mut self, id: StorageId) {
         if let Some(memory) = self.memory.remove(&id) {
             self.allocated -= memory.layout.size() as u64;
-            if memory.layout.size() > 0 {
-                unsafe {
-                    dealloc(memory.ptr, memory.layout);
-                }
-            }
         }
     }
 
@@ -259,5 +279,54 @@ mod tests {
             assert!(storage.get(region).read().iter().all(|&b| b == i as u8));
         }
         storage.deallocate(base.id);
+    }
+
+    #[test_log::test]
+    fn test_resource_outlives_deallocate_and_storage_drop() {
+        let mut storage = BytesStorage::default();
+        let handle = storage.allocate_bytes(64).unwrap();
+        let mut resource = storage.get(&handle);
+        resource.write().fill(0x5A);
+
+        storage.deallocate(handle.id);
+        assert_eq!(storage.bytes_allocated(), 0);
+        drop(storage);
+
+        assert_eq!(resource.read().len(), 64);
+        assert!(resource.read().iter().all(|&b| b == 0x5A));
+        resource.write().fill(0xA5);
+        assert!(resource.read().iter().all(|&b| b == 0xA5));
+    }
+
+    #[test_log::test]
+    fn test_zero_size_resource_after_deallocate() {
+        let mut storage = BytesStorage::default();
+        let handle = storage.allocate_bytes(0).unwrap();
+        let mut resource = storage.get(&handle);
+        storage.deallocate(handle.id);
+
+        assert!(resource.read().is_empty());
+        assert!(resource.write().is_empty());
+    }
+
+    #[cfg(feature = "std")]
+    #[test_log::test]
+    fn test_read_after_cross_thread_deallocate() {
+        let mut storage = BytesStorage::default();
+        let handle = storage.allocate_bytes(64).unwrap();
+        let resource = storage.get(&handle);
+        let id = handle.id;
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            storage.deallocate(id);
+            let _ = done_tx.send(());
+        });
+
+        done_rx.recv().expect("deallocate finished");
+        let bytes = resource.read();
+        assert_eq!(bytes.len(), 64);
+        assert!(bytes.iter().all(|&b| b == 0));
+        let _ = worker.join();
     }
 }

@@ -129,14 +129,17 @@ impl FakeServer {
             .touch(stream, location);
     }
 
-    /// The bytes behind `handle`, as the device holds them.
-    fn bytes(&mut self, stream: StreamId, handle: &Handle) -> &'static mut [u8] {
+    /// The resource behind `handle`, as the device holds it.
+    fn bytes(
+        &mut self,
+        stream: StreamId,
+        handle: &Handle,
+    ) -> cubecl_server::storage::BytesResource {
         self.command(stream)
             .stream()
             .device_memory_mut()
             .get_resource(handle.memory.clone().binding(), None, None)
             .unwrap()
-            .write()
     }
 }
 
@@ -339,7 +342,7 @@ fn a_buffer_a_planning_run_kept_leaves_the_room_another_graph_replays_over() {
         replayed,
         "the first planning run carves the room the first graph's replays write"
     );
-    server.bytes(OWNER, &kept).fill(0xAB);
+    server.bytes(OWNER, &kept).write().fill(0xAB);
     assert!(!server.end_run(OWNER).unwrap(), "a first run");
     server.start_run(OWNER).unwrap();
     assert!(!server.end_run(OWNER).unwrap(), "it allocated otherwise");
@@ -353,7 +356,11 @@ fn a_buffer_a_planning_run_kept_leaves_the_room_another_graph_replays_over() {
         "the kept buffer still sits where the first graph's replays write"
     );
     assert!(
-        server.bytes(OWNER, &kept).iter().all(|&byte| byte == 0xAB),
+        server
+            .bytes(OWNER, &kept)
+            .read()
+            .iter()
+            .all(|&byte| byte == 0xAB),
         "the kept buffer moved without its bytes"
     );
     let _second = server.seal(OWNER).unwrap();
