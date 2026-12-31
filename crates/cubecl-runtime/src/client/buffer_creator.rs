@@ -1,15 +1,15 @@
 use super::{
     Client,
-    call::{answer_or_closed, on_stream, only, submit_quietly},
-    locality::{contiguous_bytes, expect_local, flat_bytes},
+    call::{answer_or_closed, on_stream, on_stream_as, only, submit_quietly},
+    locality::{contiguous_bytes, expect_local, flat_bytes, local},
 };
 use crate::{
     memory_management::MemoryAllocationMode,
     server::{
         CopyDescriptor, Handle, IoError, MemoryLayout, MemoryLayoutDescriptor,
-        MemoryLayoutStrategy, Server, ServerError,
+        MemoryLayoutStrategy, Server, ServerError, ServerStorage, UnregisterExternalError,
     },
-    storage::HostImport,
+    storage::{HostImport, StorageAllocator},
 };
 use alloc::{format, vec, vec::Vec};
 use cubecl_common::{
@@ -189,6 +189,37 @@ impl<'a> BufferCreator<'a> {
         }
         on_stream(self.client, move |server, stream_id| {
             server.import_host_memory(host, stream_id)
+        })
+    }
+
+    /// A handle to `resource`, allocated outside the runtime, on a server of type `S`.
+    pub fn register_external<S: ServerStorage>(
+        &self,
+        resource: <S::Storage as StorageAllocator>::Resource,
+    ) -> Result<Handle, ServerError> {
+        on_stream_as::<S, _>(self.client, move |server, stream_id| {
+            server.register_external(resource, stream_id)
+        })
+    }
+
+    /// The resource `handle`, registered from outside the runtime, was registered with, on a
+    /// server of type `S`, or `handle` back with why it was refused.
+    pub fn unregister_external<S: ServerStorage>(
+        &self,
+        handle: Handle,
+    ) -> Result<<S::Storage as StorageAllocator>::Resource, UnregisterExternalError> {
+        if let Err(error) = local(self.client.service_id(), &handle.to_binding()) {
+            return Err(UnregisterExternalError::new(handle, error));
+        }
+        // Lent to the call, so a call refused before it runs leaves the handle to give back.
+        let mut handle = Some(handle);
+        on_stream_as::<S, _>(self.client, |server, stream_id| {
+            let handle = handle.take().expect("the call should take the handle once");
+            Ok(server.unregister_external(handle, stream_id))
+        })
+        .unwrap_or_else(|error| {
+            let handle = handle.expect("a call refused before it runs should leave the handle");
+            Err(UnregisterExternalError::new(handle, error))
         })
     }
 

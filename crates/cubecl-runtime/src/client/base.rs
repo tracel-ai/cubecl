@@ -20,7 +20,7 @@ use crate::{
     server::{
         CommunicationSkips, CopyDescriptor, CubeCount, Handle, KernelArguments, MemoryLayout,
         MemoryLayoutDescriptor, PeerAccess, ProfileError, ReduceOperation, Server, ServerError,
-        ServerStorage, ServerUtilities,
+        ServerStorage, ServerUtilities, UnregisterExternalError,
     },
     storage::{HostImport, ManagedResource, StorageAllocator},
     throughput::{ThroughputError, ThroughputKey, ThroughputValue},
@@ -536,6 +536,61 @@ impl Client {
     /// [`HostAtomicRange`](crate::storage::HostAtomicRange) on a runtime that imports none.
     pub fn import_host_memory(&self, host: impl Into<HostImport>) -> Result<Handle, ServerError> {
         BufferCreator::new(self).import_host_memory(host.into())
+    }
+
+    /// A handle to `resource`, storage allocated outside the runtime on this client's device, on
+    /// a server of type `S`: kernels use it in place, nothing is copied.
+    ///
+    /// # Guarantees
+    ///
+    /// - The handle is used like any other: bound to kernels, read, written and sliced. But no
+    ///   handle of it, not even one held alone, is
+    ///   [mutable in place](crate::server::Handle::can_mut), so an operation never puts its
+    ///   output over the owner's data, while a [write](Self::write) or a launch aimed at the
+    ///   handle writes the owner's memory.
+    /// - The runtime never moves `resource`, never hands it to another allocation and never
+    ///   counts it among the bytes it allocated.
+    /// - The runtime holds `resource` until [`unregister_external`](Self::unregister_external)
+    ///   hands it back or, once the handle and every binding of it are dropped, an explicit
+    ///   cleanup releases it, which [`memory_cleanup`](Self::memory_cleanup) and an out-of-memory
+    ///   retry both run. A periodic cleanup leaves it alone.
+    ///
+    /// # Errors
+    ///
+    /// [`ServerError::ServiceMismatch`] when the server is not an `S`, and
+    /// [`IoError::ExternalResourceRefused`](crate::server::IoError::ExternalResourceRefused) on a
+    /// runtime that registers none, while a stream records a graph, or for a resource the server
+    /// refuses.
+    pub fn register_external<S: ServerStorage>(
+        &self,
+        resource: <S::Storage as StorageAllocator>::Resource,
+    ) -> Result<Handle, ServerError> {
+        BufferCreator::new(self).register_external::<S>(resource)
+    }
+
+    /// Hand back the resource `handle` was [registered](Self::register_external) with, on a
+    /// server of type `S`, once no other handle or binding holds it: a release of this one
+    /// registration, where a [memory cleanup](Self::memory_cleanup) releases every pool.
+    ///
+    /// # Guarantees
+    ///
+    /// The work queued on `handle`, on any stream, is submitted before the resource comes back.
+    /// Every refusal gives `handle` back, still registered and as usable as before, to retry once
+    /// nothing else holds its memory.
+    ///
+    /// # Errors
+    ///
+    /// `handle`, back, in an [`UnregisterExternalError`] with
+    /// [`ServerError::ServiceMismatch`] when the server is not an `S`,
+    /// [`ServerError::ForeignHandle`] for a handle of another device, and
+    /// [`IoError::ExternalResourceRefused`](crate::server::IoError::ExternalResourceRefused) on a
+    /// runtime that registers none, for a handle not registered from outside, while another
+    /// handle or binding holds its memory, or while a stream records a graph.
+    pub fn unregister_external<S: ServerStorage>(
+        &self,
+        handle: Handle,
+    ) -> Result<<S::Storage as StorageAllocator>::Resource, UnregisterExternalError> {
+        BufferCreator::new(self).unregister_external::<S>(handle)
     }
 
     /// Reserves `shape` in the storage, and returns a tensor handle for it.

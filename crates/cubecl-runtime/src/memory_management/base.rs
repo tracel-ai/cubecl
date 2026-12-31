@@ -197,6 +197,10 @@ pub struct MemoryPoolsReport {
     /// [`usage`](Self::usage), which is the device's.
     #[serde(default = "MemoryPoolReport::empty_direct")]
     pub imported: MemoryPoolReport,
+    /// The device memory registered from outside the runtime, each registration its own
+    /// allocation, which stays its owner's.
+    #[serde(default = "MemoryPoolReport::empty_direct")]
+    pub external: MemoryPoolReport,
 }
 
 impl MemoryReport {
@@ -227,7 +231,7 @@ impl MemoryPoolsReport {
     pub fn usage(&self) -> MemoryUsage {
         self.dynamic
             .iter()
-            .chain([&self.persistent, &self.dedicated])
+            .chain([&self.persistent, &self.dedicated, &self.external])
             .fold(MemoryUsage::default(), |usage, pool| {
                 usage.combine(pool.usage.clone())
             })
@@ -279,6 +283,7 @@ mod tests {
                 persistent: pool(bytes),
                 dedicated: pool(bytes),
                 imported: MemoryPoolReport::empty_direct(),
+                external: MemoryPoolReport::empty_direct(),
             },
             auxiliary: Vec::new(),
         }
@@ -301,6 +306,15 @@ mod tests {
     #[test]
     fn pools_usage_sums_dynamic_persistent_and_dedicated() {
         assert_eq!(stream(0, 1).pools.usage().in_use_bytes, 3);
+    }
+
+    /// External storage is device memory, so it counts toward the usage.
+    #[test]
+    fn pools_usage_counts_external_storage() {
+        let mut pools = stream(0, 1).pools;
+        pools.external = pool(10);
+
+        assert_eq!(pools.usage().in_use_bytes, 13);
     }
 
     /// A device report is the sum of its streams.

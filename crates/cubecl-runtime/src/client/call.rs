@@ -5,7 +5,8 @@
 
 use super::Client;
 use crate::server::{Server, ServerError};
-use alloc::{boxed::Box, format, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
+use core::any::{Any, TypeId};
 use cubecl_common::device_handle::{CallError, DeviceHandle};
 use cubecl_environment::{backtrace::BackTrace, future::DynFut, stream::StreamId};
 
@@ -39,6 +40,33 @@ pub fn on_stream<R: Send, E: From<ServerError> + Send>(
             .device()
             .submit_blocking(move |server| call(server, stream_id)),
     )
+}
+
+/// [`on_stream`], with the server as the `S` it is.
+///
+/// # Errors
+///
+/// [`ServerError::ServiceMismatch`] when the client's server is not an `S`, before `call` is
+/// queued, and whatever `call` answers.
+pub fn on_stream_as<S: Server, R: Send>(
+    client: &Client,
+    call: impl FnOnce(&mut S, StreamId) -> Result<R, ServerError> + Send,
+) -> Result<R, ServerError> {
+    // The client is erased over its server type, so a caller naming one is checked here, before
+    // a downcast on the device thread turns the mismatch into a panic.
+    if TypeId::of::<S>() != client.service_id().service {
+        return Err(ServerError::ServiceMismatch {
+            client: format!("{}", client.service_id()),
+            requested: String::from(core::any::type_name::<S>()),
+            backtrace: BackTrace::capture(),
+        });
+    }
+    on_stream(client, move |server, stream_id| {
+        let server = (server as &mut dyn Any)
+            .downcast_mut::<S>()
+            .expect("the server should be an `S`, as checked before submitting");
+        call(server, stream_id)
+    })
 }
 
 /// [`on_stream`], for a call that answers with a future.

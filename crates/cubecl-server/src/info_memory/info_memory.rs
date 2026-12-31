@@ -283,6 +283,7 @@ impl<S: StorageAllocator> InfoMemory<S> {
                 persistent: unused_pool(MemoryPoolKind::Persistent),
                 dedicated: unused_pool(MemoryPoolKind::Direct),
                 imported: unused_pool(MemoryPoolKind::Direct),
+                external: unused_pool(MemoryPoolKind::Direct),
             },
         }
     }

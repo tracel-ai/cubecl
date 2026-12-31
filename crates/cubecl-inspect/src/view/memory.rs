@@ -83,6 +83,7 @@ fn named_pools<'a>(
         .chain([
             (format!("{prefix} persistent"), &pools.persistent),
             (format!("{prefix} dedicated"), &pools.dedicated),
+            (format!("{prefix} external"), &pools.external),
         ])
 }
 
