@@ -258,29 +258,36 @@ impl Stages<OperandPair> {
         Stages::pair(walk, lhs, rhs, staged, request, pipelining, room)
     }
 
-    /// [`smem`](Stages::smem) where each operand of the pair is contracted along its own
-    /// Dimension (`lhs_contracted`, `rhs_contracted`), laying each stage out in the order its
-    /// fragments read it in ([`StageStorage::ordered_for_fragments`]).
+    /// [`smem`](Stages::smem) with each operand of the pair contracted along its own Dimension,
+    /// laying each stage out in the order its fragments read it in
+    /// ([`StageStorage::ordered_for_fragments`]).
     ///
     /// # Assumptions
     ///
-    /// - `lhs` and `rhs` span `walk`'s space and, where `Some`, their respective contracted
-    ///   Dimensions.
-    /// - `storage` is a shared-memory [`StageStorage`] whose tiled block edges (if tiled) lie
-    ///   within each operand's stage space.
-    /// - `pipelining` requests at least one slot.
+    /// - `walk` is owned by the cube or by each plane, and by the cube whenever either operand is
+    ///   gathered, delivered by an async or bulk copy, or staged in its stored packed form, or
+    ///   whenever the walk sets filler planes aside.
+    /// - Each operand is a stageable source (memory, tensor map, or procedural tile) spanning its
+    ///   contracted Dimension when stated (`lhs_contracted` for `lhs`, `rhs_contracted` for
+    ///   `rhs`).
+    /// - `storage` is a shared-memory [`StageStorage`] (`Strided` or `Tiled`) in
+    ///   [`StageOrder::AsSource`]; when `Tiled`, `block` states an edge for every dimension of
+    ///   each operand's stage space that divides its extent.
     ///
     /// # Guarantees
     ///
-    /// - Both `lhs` and `rhs` are staged in shared memory, each ordered via
-    ///   [`StageStorage::ordered_for_fragments`] using its own contracted Dimension (leaving an
-    ///   operand in [`StageOrder::AsSource`] where its contracted Dimension is `None`).
+    /// - Both operands are staged in shared memory, each ordered via
+    ///   [`StageStorage::ordered_for_fragments`] using its own contracted Dimension (staying in
+    ///   [`StageOrder::AsSource`] where its contracted Dimension is `None`).
     ///
     /// # Panics
     ///
-    /// As the kernel expands, where `storage` is invalid for the walk or operand space (for
-    /// example, a tiled block edge missing from the block space, or [`StageStorage::Lines`] on a
-    /// plane-owned walk), or where `pipelining` requests zero slots.
+    /// As the kernel expands, when any Assumption is violated:
+    /// - `walk` is owned by a unit or plane group, or a plane-owned walk stages a gathered,
+    ///   async/bulk-delivered, or stored packed operand, or sets filler planes aside.
+    /// - Either operand is a resident fragment.
+    /// - `storage` is `Tiled` with a `block` missing a dimension of an operand's stage space or
+    ///   holding an edge that does not divide its extent.
     #[allow(clippy::too_many_arguments)]
     pub fn smem_contracted_pair(
         walk: &Walk,

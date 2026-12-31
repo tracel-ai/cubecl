@@ -411,6 +411,20 @@ impl Packing {
 }
 
 impl Packing {
+    /// Whether these values are stored as packed non-index fields that a transposed fill can
+    /// unpack in registers into a stage laid along a run.
+    pub(crate) fn is_transposable_packed(self) -> bool {
+        matches!(
+            self,
+            Packing::Packed { field }
+                if !matches!(
+                    field,
+                    Field::Index { .. }
+                        | Field::Quant(QuantValue::Index2 | QuantValue::Index4 | QuantValue::Index8)
+                )
+        )
+    }
+
     /// Values per stored element: one, unless a `u32` holds several fields.
     fn factor(&self) -> usize {
         match self {
@@ -596,5 +610,45 @@ mod tests {
             }
         }
         assert!(!exact(448.0 * 256.0));
+    }
+
+    #[test]
+    fn transposable_packed_accepts_non_index_packed_fields() {
+        for field in [
+            Field::Fp8(Fp8Format::E4M3),
+            Field::Fp8(Fp8Format::E5M2),
+            Field::Float(FloatKind::F16),
+            Field::Quant(QuantValue::Q4S),
+            Field::Quant(QuantValue::E2M1),
+        ] {
+            assert!(
+                Packing::Packed { field }.is_transposable_packed(),
+                "{field:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transposable_packed_rejects_plain_words_and_index_fields() {
+        for packing in [
+            Packing::Plain,
+            Packing::Words {
+                field: Field::Fp8(Fp8Format::E4M3),
+            },
+            Packing::Packed {
+                field: Field::Index { bits: 4 },
+            },
+            Packing::Packed {
+                field: Field::Quant(QuantValue::Index2),
+            },
+            Packing::Packed {
+                field: Field::Quant(QuantValue::Index4),
+            },
+            Packing::Packed {
+                field: Field::Quant(QuantValue::Index8),
+            },
+        ] {
+            assert!(!packing.is_transposable_packed(), "{packing:?}");
+        }
     }
 }

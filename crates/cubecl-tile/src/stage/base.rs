@@ -104,7 +104,7 @@ pub struct FactorStage {
 }
 
 /// What a stage's fill does with its operand's values: the facts that decide whether it copies
-/// them as they lie.
+/// them as they lie or transposes them in registers along a contracted run.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct StageSource {
     /// The stage holds the values the operand serves, neither decoded by its fill nor kept as
@@ -112,12 +112,14 @@ pub struct StageSource {
     pub served: bool,
     /// The operand's values are plain: not packed, not scaled and indexing no table.
     pub plain: bool,
-    /// The operand's values are unscaled packed codes decoded into the stage by its fill
-    /// (for example an `e4m3`/`e5m2` cache decoded to `f16`/`bf16`), with no scales or codebook.
+    /// The operand's values are unscaled non-index packed codes decoded into the stage by its
+    /// fill (for example an `e4m3`/`e5m2` cache decoded to `f16`/`bf16`), with no scales or
+    /// codebook.
     pub unscaled_packed: bool,
     /// The stage's lines are as wide as the operand's own.
     pub own_width: bool,
-    /// The operand is a window of memory, neither read through a tensor map nor computed.
+    /// The operand is an addressed window of memory, neither read through a tensor map, a call,
+    /// nor computed.
     pub memory: bool,
     /// The operand's projection maps its Space directly onto its buffer, gathering nothing.
     pub direct: bool,

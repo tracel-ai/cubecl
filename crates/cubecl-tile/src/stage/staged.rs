@@ -7,6 +7,7 @@ use cubecl::prelude::*;
 
 use crate::layout::projection::base::Projection;
 use crate::layout::row_arrangement::base::RowChunks;
+use crate::layout::row_arrangement::stage_order::StageOrder;
 use crate::operand::copy_engine::CopyEngine;
 use crate::operand::packing::Packing;
 use crate::space::base::Space;
@@ -126,6 +127,20 @@ fn stage_memory<S: Numeric>(
     }
 }
 
+/// Whether `operand` is backed by an addressable memory buffer rather than a call or another tile
+/// kind.
+#[cube]
+fn is_addressed_memory(operand: &Tile) -> comptime_type!(bool) {
+    match &operand.kind() {
+        TileKind::Memory(m) => m.store().addressed(),
+        TileKind::Procedural(_)
+        | TileKind::PlaneTile(_)
+        | TileKind::PlanePartition(_)
+        | TileKind::TmaGmem(_)
+        | TileKind::Lines(_) => comptime!(false),
+    }
+}
+
 /// The facts of `operand`'s stage over `space` that the order its fragments read it in is
 /// decided by, holding `element` and served `width` wide where stated, `contracted` the
 /// Dimension its caller states a contraction sums it along.
@@ -139,7 +154,7 @@ fn factor_stage<S: Numeric>(
 ) -> comptime_type!(FactorStage) {
     let packing = operand.packing();
     let quantized = operand.quantized();
-    let memory = operand.is_memory();
+    let memory = is_addressed_memory(operand);
     let projection = operand.projection();
     let delivery = operand.delivery();
     let source_width = operand.vector_size();
@@ -154,7 +169,7 @@ fn factor_stage<S: Numeric>(
             served: element == StageElement::Served,
             plain: packing == Packing::Plain && !quantized,
             unscaled_packed: element == StageElement::Decoded
-                && matches!(packing, Packing::Packed { .. })
+                && packing.is_transposable_packed()
                 && !quantized,
             own_width: width.is_none(),
             memory,
@@ -318,7 +333,8 @@ fn padded_vector_size(source_width: usize, width: usize) -> usize {
 ///
 /// # Assumptions
 ///
-/// - When `decodes` is true, `space` has at least one dimension and `elem_bytes` is positive.
+/// - When `decodes` is true and `storage` is in [`StageOrder::AsSource`], `space` has at least
+///   one dimension and `elem_bytes` is positive.
 fn unpadded_vector_size(
     space: &Space,
     below: &[Level],
@@ -327,17 +343,18 @@ fn unpadded_vector_size(
     elem_bytes: usize,
     decodes: bool,
 ) -> usize {
-    // A decoding fill writes the stage value by value, so its lines need only divide the
-    // source's loads: as wide as every region below the stage cuts whole along its innermost
-    // dimension (and at most one swizzle chunk where the stage swizzles its rows), or a step
-    // would start mid-line. A stage laid along a run holds one value a line, of every source
-    // line's (`StageOrder::line_width` returns `1` for `AlongRun`).
-    let line_width = if decodes {
-        decoded_vector_size(space, below, source_width, storage, elem_bytes)
-    } else {
-        source_width
-    };
-    storage.order().line_width(line_width)
+    // A stage laid along a run holds one value a line, of every source line's. A decoding fill in
+    // source order writes the stage value by value, so its lines need only divide the source's
+    // loads: as wide as every region below the stage cuts whole along its innermost dimension
+    // (and at most one swizzle chunk where the stage swizzles its rows), or a step would start
+    // mid-line.
+    match storage.order() {
+        StageOrder::AlongRun { .. } => 1,
+        StageOrder::AsSource if decodes => {
+            decoded_vector_size(space, below, source_width, storage, elem_bytes)
+        }
+        StageOrder::AsSource => source_width,
+    }
 }
 
 /// The values one line of a decoded stage over `space` holds, its operand served `source_width`
@@ -493,5 +510,87 @@ mod tests {
             unpadded_vector_size(&space, &[], 16, &along_run, 2, false),
             1
         );
+    }
+
+    #[test]
+    fn unpadded_vector_size_returns_one_for_along_run_when_decoding() {
+        let space = Space::new(&[(M, 16), (K, 16)]);
+        let along_run = tiled_storage(
+            RowChunks::Padded,
+            StageOrder::AlongRun {
+                dimension: M,
+                run: 4,
+            },
+        );
+        assert_eq!(
+            unpadded_vector_size(&space, &[], 16, &along_run, 2, true),
+            1
+        );
+    }
+
+    fn factor_packed_stage(field: crate::operand::packing::Field) -> FactorStage {
+        use crate::operand::packing::Packing;
+        use crate::tile::kind::memory::base::Memory;
+        use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
+
+        let scope = test_scope();
+        let space = Space::new(&[(M, 16), (K, 16)]);
+        let stage = SmemStage {
+            space: space.clone(),
+            vector_size: 8,
+            storage: StageStorage::STRIDED,
+            units: Some(64),
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let operand =
+            Memory::__expand_smem_packed::<u32>(&scope, &stage, Packing::Packed { field });
+        super::factor_stage::expand::<half::f16>(
+            &scope,
+            &operand,
+            &space,
+            None,
+            StageElement::Decoded,
+            Some(K),
+        )
+    }
+
+    #[test]
+    fn factor_stage_marks_unscaled_fp8_packed_decoded_stage_transposable() {
+        use crate::operand::packing::Field;
+        use cubecl::ir::types::Fp8Format;
+
+        let factor = factor_packed_stage(Field::Fp8(Fp8Format::E4M3));
+        assert!(factor.source.unscaled_packed);
+        assert!(factor.source.transposable());
+    }
+
+    #[test]
+    fn factor_stage_excludes_index_packed_field_from_unscaled_packed() {
+        use crate::operand::packing::Field;
+
+        let factor = factor_packed_stage(Field::Index { bits: 4 });
+        assert!(!factor.source.unscaled_packed);
+        assert!(!factor.source.transposable());
+    }
+
+    #[test]
+    fn factor_stage_marks_unaddressed_read_call_as_not_memory() {
+        let scope = test_scope();
+        let space = Space::new(&[(M, 16), (K, 16)]);
+        let tile = Tile::__expand_shared::<f32>(&scope, space.clone(), StageStorage::STRIDED);
+        let acc = tile.__expand_smem_slots_accumulation_method::<f32>(&scope, 2);
+        let source = acc.__expand_source_method(&scope);
+        let factor = super::factor_stage::expand::<f32>(
+            &scope,
+            source,
+            &space,
+            None,
+            StageElement::Served,
+            Some(K),
+        );
+        assert!(!factor.source.memory);
+        assert!(!factor.source.copied_as_it_lies());
+        assert!(!factor.source.transposable());
     }
 }

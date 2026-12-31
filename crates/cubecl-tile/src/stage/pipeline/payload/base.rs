@@ -35,7 +35,8 @@ pub struct StageRequest {
     pub storage: StageStorage,
     /// The line width the stage is served at, in cells; `None` for the stage's own.
     pub width: Option<usize>,
-    /// The Dimension a contraction sums the staged operands along, where the caller states one.
+    /// The Dimension a contraction sums the operand along (or the first operand of a pair),
+    /// where the caller states one.
     pub contracted: Option<Dimension>,
     /// The Dimension a contraction sums the second operand of a pair along (`None` means the
     /// second operand states no contraction).
@@ -189,4 +190,34 @@ pub fn stage_bytes_of(stage: &Tile) -> comptime_type!(usize) {
     let values = stage.mem("stage_bytes_of").store().declared_bytes();
     let scales = stage.staged_scales_bytes();
     comptime!(values + scales)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl::ir::FloatKind;
+
+    const M: Dimension = Dimension(0);
+    const K: Dimension = Dimension(1);
+
+    #[test]
+    fn for_rhs_selects_rhs_contracted_and_preserves_other_fields() {
+        let request = StageRequest {
+            storage: StageStorage::STRIDED,
+            width: Some(4),
+            contracted: Some(M),
+            rhs_contracted: Some(K),
+            decoded: Some(ElemType::Float(FloatKind::F16)),
+        };
+        assert_eq!(
+            request.for_rhs(),
+            StageRequest {
+                storage: StageStorage::STRIDED,
+                width: Some(4),
+                contracted: Some(K),
+                rhs_contracted: None,
+                decoded: Some(ElemType::Float(FloatKind::F16)),
+            }
+        );
+    }
 }

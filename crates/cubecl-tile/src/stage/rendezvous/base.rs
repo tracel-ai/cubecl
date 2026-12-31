@@ -7,7 +7,6 @@ use cubecl::prelude::*;
 
 use crate::layout::row_arrangement::StageOrder;
 use crate::operand::copy_engine::{CopyEngine, Issuer, Landing};
-use crate::operand::packing::Packing;
 use crate::space::base::Space;
 use crate::stage::engine::tma::issue_box;
 use crate::tile::base::Tile;
@@ -269,13 +268,9 @@ impl Meeting {
         let staged = dst.packing();
         let order = dst.stage_order();
         let quantized = src.quantized();
-        let beside = src.scales_beside();
         let src_packing = src.packing();
         let transposed_packed = comptime!(
-            order != StageOrder::AsSource
-                && !quantized
-                && !beside
-                && matches!(src_packing, Packing::Packed { .. })
+            order != StageOrder::AsSource && !quantized && src_packing.is_transposable_packed()
         );
         if src.decodes_into(staged) && comptime!(!transposed_packed) {
             dst.dequantize_from(src);
@@ -365,13 +360,16 @@ impl Meeting {
         empty.invalidate();
     }
 
-    /// [`fill`](Meeting::fill) a source that decodes nothing, and the scales staged beside it.
+    /// [`fill`](Meeting::fill) a source filled through its transport (copying as it lies or
+    /// unpacking an unscaled non-index packed source along a run), and any scales staged beside
+    /// it.
     fn fill_with_scales(&self, dst: &mut Tile, src: &Tile, #[comptime] space: &Space) {
         self.fill_as_it_lies(dst, src, space);
         dst.fill_scales_from(src, self);
     }
 
-    /// [`fill`](Meeting::fill) a source that decodes nothing.
+    /// [`fill`](Meeting::fill) a source's values through its transport (copying as it lies or
+    /// unpacking an unscaled non-index packed source along a run).
     fn fill_as_it_lies(&self, dst: &mut Tile, src: &Tile, #[comptime] space: &Space) {
         match self {
             Meeting::Barrier { full, elected, .. } => {
@@ -499,5 +497,48 @@ mod tests {
             Rendezvous::Barrier
         );
         assert_eq!(Rendezvous::for_engine(CopyEngine::Tma), Rendezvous::Barrier);
+    }
+
+    #[test]
+    fn meeting_fill_transposes_unscaled_packed_source_into_along_run_stage() {
+        use crate::layout::row_arrangement::base::RowChunks;
+        use crate::operand::packing::{Field, Packing};
+        use crate::space::dimension::Dimension;
+        use crate::stage::base::StageStorage;
+        use crate::test_scope::test_scope;
+        use crate::tile::kind::memory::base::Memory;
+        use crate::tile::kind::memory::stage::SmemStage;
+        use cubecl::ir::types::Fp8Format;
+
+        const K: Dimension = Dimension(0);
+        const N: Dimension = Dimension(1);
+
+        let scope = test_scope();
+        let space = Space::new(&[(K, 16), (N, 16)]);
+        let dst_storage = StageStorage::Tiled {
+            block: vec![(K, 16), (N, 16)],
+            chunks: RowChunks::Padded,
+            order: StageOrder::AlongRun {
+                dimension: K,
+                run: 8,
+            },
+        };
+        let mut dst = Memory::__expand_smem::<half::f16>(&scope, &space, 1, dst_storage, 64);
+        let src_stage = SmemStage {
+            space,
+            vector_size: 8,
+            storage: StageStorage::STRIDED,
+            units: Some(64),
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let src = Memory::__expand_smem_packed::<u32>(
+            &scope,
+            &src_stage,
+            Packing::Packed {
+                field: Field::Fp8(Fp8Format::E4M3),
+            },
+        );
+        MeetingExpand::Cube.__expand_fill_method(&scope, &mut dst, &src);
     }
 }

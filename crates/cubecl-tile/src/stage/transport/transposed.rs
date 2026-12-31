@@ -324,12 +324,19 @@ pub fn run_blocks(
     comptime!(RunBlocks::new(space, order, width, elem_bits, &fill))
 }
 
-/// Cooperatively fills a whole unmasked `AlongRun` stage `this` (`vector_size == 1`) from a
-/// direct unscaled `Plain` or `Packed` (no scales or codebook) memory window `src`, transposing
-/// each source block in registers before storing `R`-wide vectors along the contracted run.
+/// Cooperatively fills an [`AlongRun`](StageOrder::AlongRun) stage `this` from a memory window
+/// `src`, transposing each source block in registers before storing [`RunBlocks::run`]-wide
+/// vectors along the contracted run.
 ///
-/// Assumes `src` has no scales or codebook, its innermost extent is a multiple of `SW`, and
-/// `this`'s `AlongRun` `run` divides the padded row pitch.
+/// # Assumptions
+///
+/// - `src` is a direct, addressed, unscaled, unplaced
+///   [`Plain`](crate::operand::packing::Packing::Plain) or non-index
+///   [`Packed`](crate::operand::packing::Packing::Packed) memory window with
+///   `SW == src.store().vector_size()` dividing the innermost extent of `space`.
+/// - `this` is a whole, unmasked, direct, addressed [`StageOrder::AlongRun`] stage with
+///   `vector_size == 1`, static `space` extents, and `run` dividing its padded row pitch.
+/// - Entered cooperatively by all units named by `this.access().copy`.
 #[cube]
 pub fn fill_transposed<T: Numeric, SW: Size>(
     this: &mut Memory,
@@ -504,5 +511,47 @@ mod tests {
         let fill = Level::copied_by_cube(4);
         let blocks = blocks_for_units(4);
         assert_eq!(blocks.fetched_lines(&fill), Some(8));
+    }
+
+    #[test]
+    fn fill_transposed_expands_for_unscaled_packed_source() {
+        use crate::layout::row_arrangement::base::RowChunks;
+        use crate::operand::packing::{Field, Packing};
+        use crate::stage::base::StageStorage;
+        use crate::test_scope::test_scope;
+        use crate::tile::kind::base::TileKindExpand;
+        use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
+        use cubecl::ir::types::Fp8Format;
+
+        let scope = test_scope();
+        let (space, order) = along_k();
+        let dst_storage = StageStorage::Tiled {
+            block: vec![(K, 16), (N, 16)],
+            chunks: RowChunks::Padded,
+            order,
+        };
+        let mut dst_tile = Memory::__expand_smem::<half::f16>(&scope, &space, 1, dst_storage, 64);
+        let TileKindExpand::Memory(dst) = dst_tile.kind_mut() else {
+            panic!("expected memory tile for destination stage");
+        };
+        let src_stage = SmemStage {
+            space: space.clone(),
+            vector_size: 8,
+            storage: StageStorage::STRIDED,
+            units: Some(64),
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let src_tile = Memory::__expand_smem_packed::<u32>(
+            &scope,
+            &src_stage,
+            Packing::Packed {
+                field: Field::Fp8(Fp8Format::E4M3),
+            },
+        );
+        let TileKindExpand::Memory(src) = src_tile.kind() else {
+            panic!("expected memory tile for packed source");
+        };
+        super::fill_transposed::expand::<half::f16, Const<8>>(&scope, dst, src, &space);
     }
 }
