@@ -1,8 +1,13 @@
-use alloc::string::String;
+use alloc::{boxed::Box, string::String};
 use core::hash::Hash;
 use pliron::derive::format;
 
-use cubecl_ir::{ElemType, Scope, metadata::Info, pliron::value::Value, settings::KernelSettings};
+use cubecl_ir::{
+    ElemType, Scope,
+    metadata::Info,
+    pliron::value::Value,
+    settings::{ExecutionMode, KernelSettings},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::CompilationError;
@@ -114,6 +119,51 @@ pub trait CubeKernel: KernelMetadata {
     }
 }
 
+/// A kernel whose execution mode the configured bounds-check policy overrides.
+///
+/// The id and the expanded settings name the same overriding mode: every compilation cache is
+/// keyed by the id, while the compiler reads the settings. Everything else is answered by the
+/// kernel being launched, so the artifact remains the one of that kernel in another mode rather
+/// than one of this wrapper.
+pub(crate) struct CheckModeKernel {
+    kernel: Box<dyn CubeKernel>,
+    id: KernelId,
+}
+
+impl CheckModeKernel {
+    /// `kernel` with its execution mode overridden by `mode`.
+    pub(crate) fn new(kernel: Box<dyn CubeKernel>, mode: ExecutionMode) -> Self {
+        let id = kernel.id().with_mode(mode);
+        Self { kernel, id }
+    }
+}
+
+impl KernelMetadata for CheckModeKernel {
+    fn name(&self) -> &'static str {
+        self.kernel.name()
+    }
+
+    fn id(&self) -> KernelId {
+        self.id.clone()
+    }
+
+    fn address_type(&self) -> ElemType {
+        self.kernel.address_type()
+    }
+}
+
+impl CubeKernel for CheckModeKernel {
+    fn define(&self) -> KernelDefinition {
+        let mut definition = self.kernel.define();
+        definition.settings.execution_mode = self.id.mode();
+        definition
+    }
+
+    fn source(&self) -> Option<PrecompiledSource> {
+        self.kernel.source()
+    }
+}
+
 /// `kernel`'s [definition](CubeKernel::define), or the panic its expansion raised, as a
 /// [`CompilationError`].
 ///
@@ -165,5 +215,59 @@ fn expand_kernel<K: CubeKernel + ?Sized>(kernel: &K) -> Result<KernelDefinition,
     #[cfg(not(feature = "std"))]
     {
         Ok(kernel.define())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl_ir::{AddressType, UIntKind, settings::Dim3};
+
+    struct UncheckedKernel;
+
+    impl KernelMetadata for UncheckedKernel {
+        fn id(&self) -> KernelId {
+            KernelId::new::<Self>().with_mode(ExecutionMode::Unchecked)
+        }
+
+        fn address_type(&self) -> ElemType {
+            ElemType::UInt(UIntKind::U32)
+        }
+    }
+
+    impl CubeKernel for UncheckedKernel {
+        fn define(&self) -> KernelDefinition {
+            let settings = KernelSettings::new(
+                Dim3::new_single(),
+                ExecutionMode::Unchecked,
+                AddressType::U32,
+            );
+            KernelDefinition {
+                body: Scope::root(settings.clone()),
+                info: Info::default(),
+                settings,
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_mode_kernel_rewrites_its_id_and_definition() {
+        let kernel = CheckModeKernel::new(Box::new(UncheckedKernel), ExecutionMode::Validate);
+
+        assert_eq!(kernel.id().mode(), ExecutionMode::Validate);
+        assert_eq!(
+            kernel.define().settings.execution_mode,
+            ExecutionMode::Validate
+        );
+    }
+
+    #[test]
+    fn a_check_mode_kernel_answers_as_the_kernel_it_wraps() {
+        let expected_id = UncheckedKernel.id().with_mode(ExecutionMode::Checked);
+        let kernel = CheckModeKernel::new(Box::new(UncheckedKernel), ExecutionMode::Checked);
+
+        assert_eq!(kernel.id(), expected_id);
+        assert_eq!(kernel.name(), UncheckedKernel.name());
+        assert_eq!(kernel.address_type(), UncheckedKernel.address_type());
     }
 }
