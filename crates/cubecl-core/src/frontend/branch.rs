@@ -1,3 +1,5 @@
+use core::marker::PhantomData;
+
 use alloc::vec::Vec;
 use cubecl_ir::{
     ExpandState, ExpandValue, OpInserter,
@@ -35,8 +37,8 @@ use pliron::{
 use crate::{
     IntoRuntime,
     frontend::{
-        CubePrimitive, ReadValue, RuntimeAssign, assign, assign_binop_expand, binary_expand,
-        zeroed_mut_of_type,
+        CubePrimitive, IntoExpand, ReadValue, RuntimeAssign, assign, assign_binop_expand,
+        binary_expand, zeroed_mut_of_type,
     },
     prelude::{CubeEnum, ExpandTypeClone},
 };
@@ -379,6 +381,126 @@ pub fn if_else_expr_expand_with_likely_uniform<C: RuntimeAssign>(
         }
     }
 }
+
+/// Value `if` whose arms are struct literals.
+///
+/// `if_else_expr_expand` stores the result with `RuntimeAssign::init_mut`. A
+/// `#[derive(CubeType)]` struct does not implement that, so each field is given
+/// its own slot in the parent scope and both arms assign the field.
+pub fn if_else_struct_lit_expand<T>(
+    scope: &Scope,
+    condition: NativeExpand<bool>,
+    likely_uniform: bool,
+    then_block: impl FnOnce(&Scope) -> T,
+    make_slot: impl FnOnce(&T, &Scope) -> T,
+    assign: impl FnOnce(&mut T, T, &Scope),
+) -> IfElseStructLitExpand<T> {
+    let comptime_cond = condition.expand.as_const().map(|it| it.as_bool());
+    match comptime_cond {
+        Some(true) => IfElseStructLitExpand::ComptimeThen(then_block(scope)),
+        Some(false) => IfElseStructLitExpand::ComptimeElse,
+        None => {
+            let cond = condition.read_value(scope);
+            let if_op = new_if_op(scope, cond, likely_uniform);
+            let then_body = if_op.then_block(scope.ctx());
+            let then_child = scope.branch_child(OpInserter::new_at_block_start(then_body));
+            let ret = then_block(&then_child);
+            let mut out = make_slot(&ret, scope);
+            assign(&mut out, ret, &then_child);
+            then_child.terminate_yield();
+
+            IfElseStructLitExpand::Runtime {
+                out,
+                if_op,
+                then_child,
+            }
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+pub enum IfElseStructLitExpand<T> {
+    ComptimeThen(T),
+    ComptimeElse,
+    Runtime {
+        out: T,
+        if_op: IfOp,
+        then_child: Scope,
+    },
+}
+
+impl<T> IfElseStructLitExpand<T> {
+    pub fn or_else(
+        self,
+        scope: &Scope,
+        else_block: impl FnOnce(&Scope) -> T,
+        assign: impl FnOnce(&mut T, T, &Scope),
+    ) -> T {
+        match self {
+            Self::Runtime {
+                mut out,
+                if_op,
+                then_child,
+            } => {
+                let else_body = if_op.else_block(scope.ctx());
+                let else_child = scope.branch_child(OpInserter::new_at_block_start(else_body));
+                let ret = else_block(&else_child);
+                assign(&mut out, ret, &else_child);
+                else_child.terminate_yield();
+
+                scope.register(&if_op);
+                scope.update_flags_after_branch(&[then_child, else_child]);
+                out
+            }
+            Self::ComptimeElse => else_block(scope),
+            Self::ComptimeThen(ret) => ret,
+        }
+    }
+}
+
+/// Selects how a field of a struct literal is stored by `if_else_struct_lit_expand`.
+///
+/// The macro only sees the literal, so it can't tell runtime fields from `#[cube(comptime)]` ones.
+/// Calling through `&&StructField` picks [`RuntimeStructField`] when the field holds an expand
+/// type, and falls back to [`ComptimeStructField`] otherwise.
+pub struct StructField<T>(PhantomData<T>);
+
+impl<T> StructField<T> {
+    pub fn of(_field: &T) -> Self {
+        Self(PhantomData)
+    }
+}
+
+pub trait RuntimeStructField<T: IntoExpand<Expand = T>> {
+    fn slot(&self, scope: &Scope, value: &T) -> T
+    where
+        T: RuntimeAssign,
+    {
+        value.init_mut(scope)
+    }
+
+    fn assign(&self, scope: &Scope, slot: &mut T, value: T)
+    where
+        T: RuntimeAssign,
+    {
+        slot.__expand_assign_method(scope, value);
+    }
+}
+
+impl<T: IntoExpand<Expand = T>> RuntimeStructField<T> for &StructField<T> {}
+
+/// Same handling as `#[derive(CubeTypeMut)]` gives comptime fields.
+pub trait ComptimeStructField<T: Clone> {
+    fn slot(&self, _scope: &Scope, value: &T) -> T {
+        value.clone()
+    }
+
+    fn assign(&self, _scope: &Scope, slot: &mut T, value: T) {
+        *slot = value;
+    }
+}
+
+impl<T: Clone> ComptimeStructField<T> for StructField<T> {}
 
 pub struct SwitchExpand<I: Int> {
     switch_op: SwitchOp,
