@@ -376,15 +376,29 @@ pub fn expand_byte_permute_polyfill(
 /// loses relative precision below about `1e-3`. Recovering those bits with `(1 + x) - 1` does
 /// not survive compilers that fold it back to `x` (the Vulkan drivers do), so near zero this
 /// uses `ln(1 + x) = 2 atanh(s)` with `s = x / (2 + x)` instead, which has no cancellation.
-/// For `|s| < 1/3` (`-0.5 < x < 1`) eight terms of the odd atanh series keep f32 within a few
-/// ulp; outside that range `1 + x` is exact or its rounding is already small relative to the
-/// result, so the plain log is used. `s` is NaN for infinite `x`, which also picks the plain log.
+/// For `|s| < 1/3` (`-0.5 < x < 1`) the odd atanh series is used, whose number of terms follows the
+/// precision of `T`: eight (truncated at about `1e-9` relative to the result) are enough for f32
+/// and narrower types, while f64 takes sixteen (about `2e-17`, under its epsilon of `2.2e-16`).
+/// Outside that range `1 + x` is exact or its rounding is already small relative to the result, so
+/// the plain log is used. `s` is NaN for infinite `x`, which also picks the plain log.
 #[cube]
 pub fn log1p<T: Float, N: Size>(x: Vector<T, N>) -> Vector<T, N> {
     let two = Vector::new(T::new(2.0));
     let s = x / (x + two);
     let s2 = s * s;
     let mut p = Vector::new(T::new(1.0 / 15.0));
+    if T::size_bits().comptime() > 32 {
+        // Eight more terms, from s^30/31 down to s^16/17, keep f64 within a few ulp.
+        p = Vector::new(T::new(1.0 / 31.0));
+        p = p * s2 + Vector::new(T::new(1.0 / 29.0));
+        p = p * s2 + Vector::new(T::new(1.0 / 27.0));
+        p = p * s2 + Vector::new(T::new(1.0 / 25.0));
+        p = p * s2 + Vector::new(T::new(1.0 / 23.0));
+        p = p * s2 + Vector::new(T::new(1.0 / 21.0));
+        p = p * s2 + Vector::new(T::new(1.0 / 19.0));
+        p = p * s2 + Vector::new(T::new(1.0 / 17.0));
+        p = p * s2 + Vector::new(T::new(1.0 / 15.0));
+    }
     p = p * s2 + Vector::new(T::new(1.0 / 13.0));
     p = p * s2 + Vector::new(T::new(1.0 / 11.0));
     p = p * s2 + Vector::new(T::new(1.0 / 9.0));
