@@ -16,6 +16,8 @@ pub(crate) type MetalCompiler = cubecl_cpp::shared::CppCompiler<cubecl_cpp::targ
 #[cfg(test)]
 mod tests_bf16_cast;
 #[cfg(test)]
+mod tests_coherent_cmma;
+#[cfg(test)]
 mod tests_expm1;
 #[cfg(test)]
 mod tests_multistream;

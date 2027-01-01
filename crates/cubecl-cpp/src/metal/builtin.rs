@@ -5,7 +5,7 @@ use cubecl_core::{
     ir::{
         Builtin, Scope,
         attributes::{FuncInterface, IndexAttr},
-        dialect::general::ReadBuiltinOp,
+        dialect::{general::ReadBuiltinOp, matrix},
         ident,
         prelude::*,
     },
@@ -100,6 +100,34 @@ impl MetalBuiltin for Builtin {
     }
 }
 
+/// The entry function's `[[thread_index_in_simdgroup]]` parameter, when present.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct MslSimdgroupLane(pub Option<Value>);
+
+/// `CubeCL` inlines all helper functions into `entry_func` before `append_msl_builtins` runs (the
+/// same invariant relied on by the `ReadBuiltinOp` scan below), so scanning `entry_func` covers
+/// every matrix op that will be emitted.
+fn needs_simdgroup_lane_for_coherent_matrix(ctx: &Context, op: Ptr<Operation>) -> bool {
+    let mut needed = false;
+    visit_all_ops_of_type::<matrix::LoadOp, _>(ctx, &mut needed, op, |ctx, needed, load| {
+        if !crate::metal::mma::cube::is_cube(ctx, load.matrix(ctx))
+            && crate::metal::ty::is_coherent_device_ptr(ctx, load.source(ctx))
+        {
+            *needed = true;
+        }
+    });
+    if !needed {
+        visit_all_ops_of_type::<matrix::StoreOp, _>(ctx, &mut needed, op, |ctx, needed, store| {
+            if !crate::metal::mma::cube::is_cube(ctx, store.matrix(ctx))
+                && crate::metal::ty::is_coherent_device_ptr(ctx, store.destination(ctx))
+            {
+                *needed = true;
+            }
+        });
+    }
+    needed
+}
+
 pub fn append_msl_builtins(ctx: &mut Context, entry_func: FuncOp) {
     let op = entry_func.get_operation();
     let mut used = HashSet::new();
@@ -109,6 +137,10 @@ pub fn append_msl_builtins(ctx: &mut Context, entry_func: FuncOp) {
         ops.insert(op);
         used.insert(built_in_attr(op.builtin(ctx).0));
     });
+
+    if needs_simdgroup_lane_for_coherent_matrix(ctx, op) {
+        used.insert(BuiltInAttr::ThreadIndexInSIMDgroup);
+    }
 
     let values = used
         .into_iter()
@@ -121,6 +153,10 @@ pub fn append_msl_builtins(ctx: &mut Context, entry_func: FuncOp) {
             (attr, value)
         })
         .collect::<HashMap<_, _>>();
+
+    ctx.set_aux_ty(MslSimdgroupLane(
+        values.get(&BuiltInAttr::ThreadIndexInSIMDgroup).copied(),
+    ));
 
     let mut rewriter = IRRewriter::<DummyListener>::default();
 

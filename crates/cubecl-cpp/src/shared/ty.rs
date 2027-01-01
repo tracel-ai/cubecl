@@ -339,11 +339,14 @@ fn find_global_arg(ctx: &Context, idx: usize) -> (pliron::builtin::ops::FuncOp, 
     (func, arg_pos.0)
 }
 
-fn find_global_constness(ctx: &Context, idx: usize) -> bool {
+pub fn find_global_io(ctx: &Context, idx: usize) -> BufferIOAttr {
     let (func, arg_pos) = find_global_arg(ctx, idx);
     let io = func.get_arg_attr::<BufferIOAttr>(ctx, arg_pos, &ATTR_BUFFER_IO);
-    !io.expect("Global buffer binding should have IO attribute")
-        .is_writable()
+    *io.expect("Global buffer binding should have IO attribute")
+}
+
+fn find_global_constness(ctx: &Context, idx: usize) -> bool {
+    !find_global_io(ctx, idx).is_writable()
 }
 
 /// Whether global binding `idx` is read-only, non-peer, and marked for streaming loads.
