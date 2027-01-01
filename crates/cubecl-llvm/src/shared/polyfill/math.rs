@@ -1,3 +1,5 @@
+#[cfg(feature = "nvptx")]
+use crate::shared::to_llvm::math::allows_approximation;
 use crate::{
     prelude::*,
     shared::polyfill::transcendental::{atan, atan2, cos, exp, exp2, ln, powf, sin, tanh},
@@ -203,7 +205,28 @@ fn inverse_sqrt<F: Float, N: Size>(x: Vector<F, N>) -> Vector<F, N> {
     Vector::one() / x.sqrt()
 }
 
-lower_unary_math_arith!(RsqrtOp => inverse_sqrt);
+#[op_interface_impl]
+impl LowerOp for RsqrtOp {
+    fn should_lower(&self, ctx: &Context) -> bool {
+        match ctx.target() {
+            #[cfg(feature = "nvptx")]
+            LlvmTarget::Nvptx => !allows_approximation(ctx, self),
+            #[cfg(feature = "cpu")]
+            LlvmTarget::Cpu => true,
+            #[cfg(feature = "amdgpu")]
+            LlvmTarget::AmdGpu => true,
+        }
+    }
+
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        define_scalar!(T);
+        define_size!(S);
+        let value = self.input(scope.ctx());
+        scope.register_value_type::<T, S>(value);
+        vec![inverse_sqrt::expand::<T, S>(scope, value.into()).read_value(scope)]
+    }
+}
+
 lower_unary_math_arith!(CbrtOp => cbrt);
 lower_unary_math_arith!(RcbrtOp => inverse_cbrt);
 lower_unary_math_arith!(ErfOp => erf);

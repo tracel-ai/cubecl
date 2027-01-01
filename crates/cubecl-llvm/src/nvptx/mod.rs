@@ -2,6 +2,7 @@
 
 pub mod abi;
 pub(crate) mod address;
+pub(crate) mod approximate;
 pub mod barrier;
 pub mod builtins;
 pub(crate) mod codegen;

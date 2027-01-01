@@ -34,8 +34,10 @@ use crate::{
 };
 
 mod entrypoint;
+mod fast_math;
 
 pub use entrypoint::*;
+pub use fast_math::*;
 
 macro_rules! materialize_const {
     ($ty: ty) => {

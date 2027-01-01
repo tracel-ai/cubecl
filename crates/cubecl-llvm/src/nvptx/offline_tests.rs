@@ -2,10 +2,11 @@
 
 use crate::shared::offline_kernels::{
     ProductA, Wait, bf16_math_kernel, byte_permutes_kernel, carried_sum_around_walk_kernel,
-    counted_walk_kernel, fence_poll_kernel, fence_send_kernel, fragment_registers_kernel,
-    keep_largest_kernel, keep_largest_rounds_kernel, mma_rounds_kernel, nested_calls_kernel,
-    nested_calls_with_source_kernel, packed_dot_products_kernel, plane_moves_kernel, relay_kernel,
-    scale_kernel, strided_walk_kernel, struct_fields_kernel, tally_kernel, tile_product_kernel,
+    counted_walk_kernel, fast_math_scope_kernel, fast_transcendentals_kernel, fence_poll_kernel,
+    fence_send_kernel, fragment_registers_kernel, keep_largest_kernel, keep_largest_rounds_kernel,
+    mma_rounds_kernel, nested_calls_kernel, nested_calls_with_source_kernel,
+    packed_dot_products_kernel, plane_moves_kernel, relay_kernel, scale_kernel,
+    strided_walk_kernel, struct_fields_kernel, tally_kernel, tile_product_kernel,
 };
 use crate::target::LlvmTarget;
 use crate::{PlironArtifact, PlironCompiler, PlironOptions, nvptx::ptx_version::PtxVersion};
@@ -32,6 +33,39 @@ fn a_packed_dot_product_is_a_dp4a_on_the_part_that_has_it() {
     assert_eq!(ptx.matches("dp4a.s32.s32").count(), 1, "{ptx}");
     let ptx = ptx_of(packed_dot_products_kernel(), 60);
     assert!(!ptx.contains("dp4a"), "{ptx}");
+}
+
+/// Only the function that allows for it gets the approximate instructions.
+#[test]
+fn fast_math_approximates_f32_in_its_own_scope() {
+    let ptx = ptx_of(fast_math_scope_kernel::<f32>(), 89);
+    for (op, count) in [
+        ("div.rn.f32", 1),
+        ("sqrt.rn.f32", 2),
+        ("rcp.rn.f32", 1),
+        ("div.approx.ftz.f32", 1),
+        ("\tsqrt.approx.ftz.f32", 1),
+        ("rsqrt.approx.ftz.f32", 1),
+    ] {
+        assert_eq!(ptx.matches(op).count(), count, "{op}:\n{ptx}");
+    }
+}
+
+/// One instruction a lane, and nothing of libdevice.
+#[test]
+fn fast_math_approximates_each_lane_of_a_vector() {
+    let ptx = ptx_of(fast_transcendentals_kernel(), 89);
+    for op in ["ex2", "lg2", "sin", "cos"] {
+        let instruction = format!("{op}.approx.ftz.f32");
+        assert_eq!(ptx.matches(&instruction).count(), 2, "{op}:\n{ptx}");
+    }
+    assert!(!ptx.contains(".func"), "{ptx}");
+}
+
+#[test]
+fn fast_math_keeps_f64_exact() {
+    let ptx = ptx_of(fast_math_scope_kernel::<f64>(), 89);
+    assert!(!ptx.contains(".approx"), "{ptx}");
 }
 
 #[test]

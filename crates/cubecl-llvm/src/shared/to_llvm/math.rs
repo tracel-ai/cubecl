@@ -1,14 +1,54 @@
-use crate::prelude::*;
+use crate::{prelude::*, shared::to_llvm::lower_by_target};
 use cubecl_core::ir::dialect::{
     bitwise::*,
     cmp::{FMaxNanOp, FMaxOp, FMinNanOp, FMinOp, SMaxOp, SMinOp, UMaxOp, UMinOp},
     general::{BoolAndOp, BoolNotOp, BoolOrOp},
     math::*,
 };
-use cubecl_core::ir::settings::FloatContraction;
+use cubecl_core::ir::{FastMath, attributes::fast_math, settings::FloatContraction};
+
+/// Whether the [`FastMath`] flags of `op` allow for an approximation. Only for f32: an f64 estimate
+/// falls too far short of its type.
+pub(crate) fn allows_approximation(ctx: &Context, op: &dyn OneResultInterface) -> bool {
+    use FastMath::*;
+    let required = match op.get_operation().is_op::<FDivOp>(ctx) {
+        true => AllowReciprocal | ReducedPrecision | UnsignedZero | NotInf,
+        false => ReducedPrecision | NotNaN | NotInf,
+    };
+    op.get_result(ctx).scalar_ty(ctx).is_float32(ctx)
+        && required.is_subset(fast_math(ctx, op.get_operation()))
+}
+
+/// Replaces `$op` by its approximation in [`crate::nvptx::approximate`] if its flags allow for one,
+/// and returns from the rewrite.
+macro_rules! approximate_on_nvptx {
+    ($op:expr, $approximation:ident($($operand:expr),+), $ctx:expr, $rewriter:expr) => {
+        #[cfg(feature = "nvptx")]
+        if $ctx.target() == LlvmTarget::Nvptx && allows_approximation($ctx, $op) {
+            let value =
+                crate::nvptx::approximate::$approximation($ctx, $rewriter, $($operand),+);
+            $rewriter.replace_operation_with_values($ctx, $op.get_operation(), vec![value]);
+            return Ok(());
+        }
+    };
+}
+
+/// Lets LLVM approximate `op`, for the targets where that is all it takes.
+fn approximate(ctx: &Context, op: &dyn OneResultInterface) -> FastmathFlagsAttr {
+    match allows_approximation(ctx, op) {
+        true => FastmathFlagsAttr(FastmathFlags::AFN),
+        false => FastmathFlagsAttr::default(),
+    }
+}
 
 macro_rules! lower_unary_intrinsic_arith {
     ($cube_op:ty => $llvm_op:expr) => {
+        lower_unary_intrinsic_arith!($cube_op => $llvm_op, no_fast_math,);
+    };
+    ($cube_op:ty => $llvm_op:expr, approximate::$approximation:ident) => {
+        lower_unary_intrinsic_arith!($cube_op => $llvm_op, approximate, $approximation);
+    };
+    ($cube_op:ty => $llvm_op:expr, $flags:ident, $($approximation:ident)?) => {
         #[op_interface_impl]
         impl ToLLVMDialect for $cube_op {
             fn rewrite(
@@ -18,6 +58,7 @@ macro_rules! lower_unary_intrinsic_arith {
                 _operands_info: &OperandsInfo,
             ) -> Result<()> {
                 let input = self.input(ctx);
+                $(approximate_on_nvptx!(self, $approximation(input), ctx, rewriter);)?
                 let elem_ty = input.get_type(ctx);
                 let res_ty = cube_type_to_llvm(ctx, self.get_result(ctx).get_type(ctx));
                 let intrinsic_type = FuncType::get(ctx, res_ty, vec![elem_ty], false);
@@ -28,6 +69,10 @@ macro_rules! lower_unary_intrinsic_arith {
 
                 let op =
                     llvm::CallIntrinsicOp::new(ctx, llvm_op.into(), intrinsic_type, vec![input]);
+                let flags = $flags(ctx, self);
+                if flags != FastmathFlagsAttr::default() {
+                    op.set_attr_llvm_intrinsic_fastmath_flags(ctx, flags);
+                }
 
                 rewriter.insert_op(ctx, &op);
                 rewriter.replace_operation_with_values(
@@ -42,11 +87,11 @@ macro_rules! lower_unary_intrinsic_arith {
 }
 
 lower_unary_intrinsic_arith!(FAbsOp => "llvm.fabs");
-lower_unary_intrinsic_arith!(ExpOp => "llvm.exp");
-lower_unary_intrinsic_arith!(Exp2Op => "llvm.exp2");
-lower_unary_intrinsic_arith!(LogOp => "llvm.log");
-lower_unary_intrinsic_arith!(SinOp => "llvm.sin");
-lower_unary_intrinsic_arith!(CosOp => "llvm.cos");
+lower_unary_intrinsic_arith!(ExpOp => "llvm.exp", approximate::exp);
+lower_unary_intrinsic_arith!(Exp2Op => "llvm.exp2", approximate::exp2);
+lower_unary_intrinsic_arith!(LogOp => "llvm.log", approximate::log);
+lower_unary_intrinsic_arith!(SinOp => "llvm.sin", approximate::sin);
+lower_unary_intrinsic_arith!(CosOp => "llvm.cos", approximate::cos);
 lower_unary_intrinsic_arith!(TanOp => "llvm.tan");
 lower_unary_intrinsic_arith!(SinhOp => "llvm.sinh");
 lower_unary_intrinsic_arith!(CoshOp => "llvm.cosh");
@@ -54,12 +99,33 @@ lower_unary_intrinsic_arith!(TanhOp => "llvm.tanh");
 lower_unary_intrinsic_arith!(ArcSinOp => "llvm.asin");
 lower_unary_intrinsic_arith!(ArcCosOp => "llvm.acos");
 lower_unary_intrinsic_arith!(ArcTanOp => "llvm.atan");
-lower_unary_intrinsic_arith!(SqrtOp => "llvm.sqrt");
+lower_unary_intrinsic_arith!(SqrtOp => "llvm.sqrt", approximate::sqrt);
 lower_unary_intrinsic_arith!(RoundOp => "llvm.roundeven");
 lower_unary_intrinsic_arith!(FloorOp => "llvm.floor");
 lower_unary_intrinsic_arith!(CeilOp => "llvm.ceil");
 lower_unary_intrinsic_arith!(TruncOp => "llvm.trunc");
 lower_unary_intrinsic_arith!(ReverseBitsOp => "llvm.bitreverse");
+
+lower_by_target!(
+    RsqrtOp,
+    ["nvptx" Nvptx => approximate_rsqrt],
+    |_: &RsqrtOp, _: &mut Context, _: &mut DialectConversionRewriter, _| -> Result<()> {
+        unreachable!("the polyfill lowers an inverse square root on every other target")
+    }
+);
+
+/// The polyfill leaves only the ones that allow for an approximation.
+#[cfg(feature = "nvptx")]
+fn approximate_rsqrt(
+    op: &RsqrtOp,
+    ctx: &mut Context,
+    rw: &mut DialectConversionRewriter,
+    _info: &OperandsInfo,
+) -> Result<()> {
+    let value = crate::nvptx::approximate::inverse_sqrt(ctx, rw, op.input(ctx));
+    rw.replace_operation_with_values(ctx, op.get_operation(), vec![value]);
+    Ok(())
+}
 
 /// Integer absolute value wraps at `INT_MIN`.
 #[op_interface_impl]
@@ -370,7 +436,7 @@ impl ToLLVMDialect for BoolNotOp {
 
 /// Lets LLVM fuse a product with the add or subtract that consumes it, on every target, unless
 /// the kernel turned [float contraction](FloatContraction) off.
-fn fma_contraction(ctx: &Context) -> FastmathFlagsAttr {
+fn fma_contraction(ctx: &Context, _op: &dyn OneResultInterface) -> FastmathFlagsAttr {
     match ctx.float_contraction() {
         FloatContraction::Allowed => FastmathFlagsAttr(FastmathFlags::CONTRACT),
         FloatContraction::Off => FastmathFlagsAttr::default(),
@@ -378,7 +444,13 @@ fn fma_contraction(ctx: &Context) -> FastmathFlagsAttr {
 }
 
 macro_rules! lower_float_bin_arith {
-    ($cube_op:ty => $llvm_op:ty, $flags:expr) => {
+    ($cube_op:ty => $llvm_op:ty, $flags:ident) => {
+        lower_float_bin_arith!($cube_op => $llvm_op, $flags,);
+    };
+    ($cube_op:ty => $llvm_op:ty, approximate::$approximation:ident) => {
+        lower_float_bin_arith!($cube_op => $llvm_op, approximate, $approximation);
+    };
+    ($cube_op:ty => $llvm_op:ty, $flags:ident, $($approximation:ident)?) => {
         #[op_interface_impl]
         impl ToLLVMDialect for $cube_op {
             fn rewrite(
@@ -389,7 +461,8 @@ macro_rules! lower_float_bin_arith {
             ) -> Result<()> {
                 let lhs = self.lhs(ctx);
                 let rhs = self.rhs(ctx);
-                let flags = $flags(ctx);
+                $(approximate_on_nvptx!(self, $approximation(lhs, rhs), ctx, rewriter);)?
+                let flags = $flags(ctx, self);
                 let op = <$llvm_op>::new_with_fast_math_flags(ctx, lhs, rhs, flags);
                 rewriter.insert_op(ctx, &op);
                 rewriter.replace_operation_with_values(
@@ -403,14 +476,14 @@ macro_rules! lower_float_bin_arith {
     };
 }
 
-fn no_fast_math(_ctx: &Context) -> FastmathFlagsAttr {
+fn no_fast_math(_ctx: &Context, _op: &dyn OneResultInterface) -> FastmathFlagsAttr {
     FastmathFlagsAttr::default()
 }
 
 lower_float_bin_arith!(FAddOp => llvm::FAddOp, fma_contraction);
 lower_float_bin_arith!(FSubOp => llvm::FSubOp, fma_contraction);
 lower_float_bin_arith!(FMulOp => llvm::FMulOp, fma_contraction);
-lower_float_bin_arith!(FDivOp => llvm::FDivOp, no_fast_math);
+lower_float_bin_arith!(FDivOp => llvm::FDivOp, approximate::div);
 lower_float_bin_arith!(FRemOp => llvm::FRemOp, no_fast_math);
 
 macro_rules! lower_binary_intrinsic_arith {

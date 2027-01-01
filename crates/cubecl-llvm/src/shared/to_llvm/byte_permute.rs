@@ -1,7 +1,7 @@
 //! The byte permute, one instruction on the GPU targets, which take a word at a time.
 
 #[cfg(any(feature = "amdgpu", feature = "nvptx"))]
-use crate::shared::to_llvm::vector::{extract_lane, insert_vector_construct};
+use crate::shared::to_llvm::vector::per_lane;
 use crate::{prelude::*, shared::to_llvm::lower_by_target};
 use cubecl_core::ir::dialect::bitwise::BytePermuteOp;
 
@@ -73,34 +73,7 @@ fn per_word(
 ) -> Result<()> {
     let operands = [op.low(ctx), op.high(ctx), op.selectors(ctx)];
     let ty = cube_type_to_llvm(ctx, op.result_type(ctx));
-    let lanes = ty
-        .deref(ctx)
-        .downcast_ref::<LlvmVectorType>()
-        .map(|vector| vector.num_elements() as usize);
-
-    let permuted = match lanes {
-        None => permute(ctx, rw, operands),
-        Some(lanes) => per_lane(ctx, rw, ty, lanes, operands, &permute),
-    };
+    let permuted = per_lane(ctx, rw, ty, operands, permute);
     rw.replace_operation_with_values(ctx, op.get_operation(), vec![permuted]);
     Ok(())
-}
-
-/// The vector of type `ty` whose each of `lanes` lanes is `permute` of that lane of `operands`.
-#[cfg(any(feature = "amdgpu", feature = "nvptx"))]
-fn per_lane(
-    ctx: &mut Context,
-    rw: &mut DialectConversionRewriter,
-    ty: TypeHandle,
-    lanes: usize,
-    operands: [Value; 3],
-    permute: &impl Fn(&mut Context, &mut DialectConversionRewriter, [Value; 3]) -> Value,
-) -> Value {
-    let words = (0..lanes)
-        .map(|lane| {
-            let words = operands.map(|operand| extract_lane(ctx, rw, operand, lane));
-            permute(ctx, rw, words)
-        })
-        .collect();
-    insert_vector_construct(ctx, rw, ty, words)
 }

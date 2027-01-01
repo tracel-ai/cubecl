@@ -38,25 +38,25 @@ enabled flags, but the implementation is driver-specific.
 
 #### CUDA/HIP
 
-These targets only expose specific intrinsics. These intrinsics are used when all their required
-flags are present. Only `f32` is supported for these intrinsics, other float types are not affected
-by math flags on CUDA/HIP. Note that some of these are guesswork, because CUDA lacks documentation
-on special value handling.
+An operation is approximated when all its required flags are present. Only `f32` is supported, other
+float types are not affected by math flags on CUDA/HIP. Note that some of these are guesswork,
+because CUDA lacks documentation on special value handling.
 
-| CubeCL Function   | Intrinsic           | Required Flags                                                  |
-| ----------------- | ------------------- | --------------------------------------------------------------- |
-| `a / b`           | `__fdividef(a, b)`  | `AllowReciprocal \| ReducedPrecision \| UnsignedZero \| NotInf` |
-| `exp(a)`          | `__expf(a)`         | `ReducedPrecision \| NotNaN \| NotInf`                          |
-| `log(a)`          | `__logf(a)`         | `ReducedPrecision \| NotNaN \| NotInf`                          |
-| `sin(a)`          | `__sinf(a)`         | `ReducedPrecision \| NotNaN \| NotInf`                          |
-| `cos(a)`          | `__cosf(a)`         | `ReducedPrecision \| NotNaN \| NotInf`                          |
-| `tanh(a)`         | `__tanhf(a)`        | `ReducedPrecision \| NotNaN \| NotInf`                          |
-| `powf(a)`         | `__powf(a)`         | `ReducedPrecision \| NotNaN \| NotInf`                          |
-| `sqrt(a)`         | `__fsqrt_rn(a)`     | `ReducedPrecision \| NotNaN \| NotInf`                          |
-| `inverse_sqrt(a)` | `__frsqrt_rn(a)`    | `ReducedPrecision \| NotNaN \| NotInf`                          |
-| `recip(a)`        | `__frcp_rn(a)`      | `AllowReciprocal \| ReducedPrecision \| UnsignedZero \| NotInf` |
-| `normalize(a)`    | n/a (`__frsqrt_rn`) | `ReducedPrecision \| NotNaN \| NotInf`                          |
-| `magnitude(a)`    | n/a (`__fsqrt_rn`)  | `ReducedPrecision \| NotNaN \| NotInf`                          |
+On CUDA each is a single PTX instruction, which also flushes subnormal numbers to zero. `exp` and
+`log` scale its operand or result. On HIP, LLVM picks the approximation.
+
+| CubeCL Function   | PTX instruction | Required Flags                                                  |
+| ----------------- | --------------- | --------------------------------------------------------------- |
+| `a / b`           | `div.approx`    | `AllowReciprocal \| ReducedPrecision \| UnsignedZero \| NotInf` |
+| `recip(a)`        | `div.approx`    | `AllowReciprocal \| ReducedPrecision \| UnsignedZero \| NotInf` |
+| `sqrt(a)`         | `sqrt.approx`   | `ReducedPrecision \| NotNaN \| NotInf`                          |
+| `inverse_sqrt(a)` | `rsqrt.approx`  | `ReducedPrecision \| NotNaN \| NotInf`                          |
+| `magnitude(a)`    | `sqrt.approx`   | `ReducedPrecision \| NotNaN \| NotInf`                          |
+| `exp(a)`          | `ex2.approx`    | `ReducedPrecision \| NotNaN \| NotInf`                          |
+| `exp2(a)`         | `ex2.approx`    | `ReducedPrecision \| NotNaN \| NotInf`                          |
+| `log(a)`          | `lg2.approx`    | `ReducedPrecision \| NotNaN \| NotInf`                          |
+| `sin(a)`          | `sin.approx`    | `ReducedPrecision \| NotNaN \| NotInf`                          |
+| `cos(a)`          | `cos.approx`    | `ReducedPrecision \| NotNaN \| NotInf`                          |
 
 #### Other Backends
 

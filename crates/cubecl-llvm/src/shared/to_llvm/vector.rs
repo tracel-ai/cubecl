@@ -46,6 +46,32 @@ pub fn extract_lane(
     insert(ctx, rw, &op)
 }
 
+/// The value of type `ty` whose each lane is `compute` of that lane of `operands`, or `compute` of
+/// the operands themselves when `ty` is a scalar.
+#[cfg(any(feature = "amdgpu", feature = "nvptx"))]
+pub(crate) fn per_lane<const N: usize>(
+    ctx: &mut Context,
+    rw: &mut DialectConversionRewriter,
+    ty: TypeHandle,
+    operands: [Value; N],
+    compute: impl Fn(&mut Context, &mut DialectConversionRewriter, [Value; N]) -> Value,
+) -> Value {
+    let lanes = ty
+        .deref(ctx)
+        .downcast_ref::<LlvmVectorType>()
+        .map(|vector| vector.num_elements() as usize);
+    let Some(lanes) = lanes else {
+        return compute(ctx, rw, operands);
+    };
+    let values = (0..lanes)
+        .map(|lane| {
+            let operands = operands.map(|operand| extract_lane(ctx, rw, operand, lane));
+            compute(ctx, rw, operands)
+        })
+        .collect();
+    insert_vector_construct(ctx, rw, ty, values)
+}
+
 pub fn insert_vector_construct(
     ctx: &mut Context,
     rewriter: &mut impl Inserter,
