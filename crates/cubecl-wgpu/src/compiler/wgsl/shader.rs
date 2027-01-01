@@ -1,5 +1,7 @@
 use core::fmt::{self, Display, Write};
 
+use std::collections::BTreeSet;
+
 use cubecl_core::prelude::Visibility;
 use cubecl_ir::{
     AddressSpace, CanMaterialize, Pure,
@@ -19,9 +21,9 @@ use itertools::Itertools;
 use pliron::{
     basic_block::BasicBlock,
     builtin::{
-        attributes::IdentifierAttr,
-        ops::{FuncOp, ModuleOp},
-        types::UnitType,
+        attributes::{IdentifierAttr, IntegerAttr},
+        ops::{ConstantOp, FuncOp, ModuleOp},
+        types::{IntegerType, Signedness, UnitType},
     },
     common_traits::Named,
     identifier::Identifier,
@@ -35,6 +37,7 @@ use crate::compiler::wgsl::builtin::BuiltIn;
 use crate::compiler::wgsl::{
     KernelInfo,
     builtin::{ATTR_BUILTIN, BuiltInAttr},
+    ops::general::{non_finite_bits_name, non_finite_float_bits},
     to_wgsl::{OpExtWgsl, OpToWgsl, TypeExtWgsl, wgsl_op, wgsl_op_with_out},
     value::WgslValue,
 };
@@ -339,6 +342,68 @@ fn visit_structs_nested(
             visit_structs_nested(ctx, field.ty, structs);
         }
         structs.insert(struct_ty);
+    }
+}
+
+#[cube_op(
+    name = "wgsl.declare_non_finite_bits",
+    format = "attr($name, $IdentifierAttr) attr($value, $IntegerAttr)"
+)]
+#[result_ty(none)]
+pub struct DeclareNonFiniteBitsOp {
+    name: IdentifierAttr,
+    value: IntegerAttr,
+}
+
+wgsl_op!(DeclareNonFiniteBitsOp, |op, ctx| {
+    let bits = op.value(ctx).value().to_u64() as u32;
+    format!(
+        "var<private> {}: u32 = {bits:#x}u;\n",
+        op.name(ctx).as_ref()
+    )
+});
+
+/// Declares module-scope `var<private>` bit-pattern variables for every surviving non-finite
+/// [`FloatAttr`] constant so WGSL `bitcast<f32>(...)` is evaluated at runtime rather than as a
+/// const-expression (which Tint/Chrome rejects for infinities and NaNs).
+#[derive(Default)]
+pub struct DeclareNonFiniteBitsPass;
+
+#[pass_name]
+impl Pass for DeclareNonFiniteBitsPass {
+    fn run(
+        &mut self,
+        op: Ptr<Operation>,
+        ctx: &mut Context,
+        _analyses: &mut AnalysisManager,
+    ) -> Result<PassResult> {
+        let module = op.as_op::<ModuleOp>(ctx).expect("Should be run on module");
+        let mut bits = BTreeSet::new();
+
+        visit_all_ops_of_type::<ConstantOp, _>(ctx, &mut bits, op, |ctx, bits, op| {
+            let value = op.get_value(ctx);
+            if let Some(pattern) = non_finite_float_bits(ctx, &*value) {
+                bits.insert(pattern);
+            }
+        });
+
+        let mut res = PassResult::default();
+        let u32_ty = IntegerType::get(ctx, 32, Signedness::Unsigned);
+        for pattern in bits.into_iter().rev() {
+            let name = non_finite_bits_name(pattern);
+            let value = IntegerAttr::new(
+                u32_ty,
+                pliron::utils::apint::APInt::from_u64(
+                    pattern.into(),
+                    core::num::NonZero::new(32).unwrap(),
+                ),
+            );
+            let decl = DeclareNonFiniteBitsOp::new(ctx, ident(name), value);
+            decl.get_operation()
+                .insert_at_front(module.get_body(ctx, 0), ctx);
+            res.ir_changed |= IRStatus::Changed;
+        }
+        Ok(res)
     }
 }
 
