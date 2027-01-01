@@ -591,7 +591,7 @@ impl<E: SliceElement> SliceExpand<E> {
 /// Implemented for every [`CubePrimitive`], constant sized arrays, and [`HostShareable`] structs.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be an element in a slice",
-    note = "slice elements are floats, ints, arrays, vectors, or #[repr(C)] structs deriving CubeType"
+    note = "slice elements are floats, ints, arrays, vectors, #[repr(C)] structs deriving CubeType, or valueless #[repr(i32)] enums with #[cube(runtime_variants)]"
 )]
 pub trait SliceElement: CubeType + ConstantTyped + Sized + 'static {
     /// The place of the element `elem` points to.

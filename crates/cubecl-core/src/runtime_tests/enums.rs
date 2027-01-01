@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use cubecl_runtime::{runtime::Runtime, server::Handle};
 
+use super::structs::bytes_of;
 use crate::{self as cubecl, IntoRuntime, as_bytes};
 use cubecl::prelude::*;
 use cubecl_macros::CubeTypeMut;
@@ -396,6 +397,144 @@ pub fn test_comptime_option_scalar<R: Runtime>(client: &Client) {
     assert_eq!(read(ComptimeOptionArgs::None), 999.0);
 }
 
+#[derive(CubeType, CubeTypeMut, Clone, Copy, Debug, PartialEq)]
+#[cube(runtime_variants)]
+#[repr(i32)]
+pub enum Operation {
+    Add,
+    Sub = 5,
+    Mul,
+}
+
+#[derive(CubeType, Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct Instruction {
+    pub lhs: f32,
+    pub rhs: f32,
+    pub operation: Operation,
+}
+
+#[cube(launch)]
+pub fn kernel_enum_struct_field(instructions: &[Instruction], output: &mut [f32]) {
+    let i = UNIT_POS as usize;
+    let instruction = instructions[i];
+    output[i] = match instruction.operation {
+        Operation::Add => instruction.lhs + instruction.rhs,
+        Operation::Sub => instruction.lhs - instruction.rhs,
+        Operation::Mul => instruction.lhs * instruction.rhs,
+    };
+}
+
+#[cube(launch)]
+pub fn kernel_enum_slice(operations: &[Operation], output: &mut [u32]) {
+    let i = UNIT_POS as usize;
+    match operations[i] {
+        Operation::Add => {
+            output[i] = 1u32;
+        }
+        Operation::Sub => {
+            output[i] = 2u32;
+        }
+        Operation::Mul => {
+            output[i] = 3u32;
+        }
+    };
+}
+
+#[derive(CubeType, CubeTypeMut, IntoRuntime, Clone, Copy, Debug, PartialEq)]
+#[cube(runtime_variants)]
+#[repr(i32)]
+pub enum Direction {
+    Backward = -3,
+    Still = 0,
+    Forward,
+}
+
+/// Reverses each direction: writes variants, one with a negative discriminant, to a buffer.
+#[cube(launch)]
+pub fn kernel_enum_slice_write(input: &[Direction], output: &mut [Direction]) {
+    let i = UNIT_POS as usize;
+    match input[i] {
+        Direction::Backward => {
+            output[i] = Direction::new_Forward();
+        }
+        Direction::Still => {
+            output[i] = input[i];
+        }
+        Direction::Forward => {
+            output[i] = Direction::Backward;
+        }
+    };
+}
+
+const INSTRUCTIONS: [Instruction; 3] = [
+    Instruction {
+        lhs: 1.0,
+        rhs: 2.0,
+        operation: Operation::Mul,
+    },
+    Instruction {
+        lhs: 3.0,
+        rhs: 4.0,
+        operation: Operation::Add,
+    },
+    Instruction {
+        lhs: 5.0,
+        rhs: 6.0,
+        operation: Operation::Sub,
+    },
+];
+
+pub fn test_enum_struct_field<R: Runtime>(client: Client) {
+    let input = client.create_from_slice(bytes_of(&INSTRUCTIONS));
+    let output = client.empty(INSTRUCTIONS.len() * core::mem::size_of::<f32>());
+
+    kernel_enum_struct_field::launch(
+        &client,
+        CubeCount::new_single(),
+        CubeDim::new_1d(INSTRUCTIONS.len() as u32),
+        unsafe { BufferArg::from_raw_parts(input, INSTRUCTIONS.len()) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), INSTRUCTIONS.len()) },
+    );
+
+    let actual = client.read_one_unchecked(output);
+    assert_eq!(f32::from_bytes(&actual), &[2.0, 7.0, -1.0]);
+}
+
+pub fn test_enum_slice<R: Runtime>(client: Client) {
+    let operations = INSTRUCTIONS.map(|instruction| instruction.operation);
+    let input = client.create_from_slice(bytes_of(&operations));
+    let output = client.empty(operations.len() * core::mem::size_of::<u32>());
+
+    kernel_enum_slice::launch(
+        &client,
+        CubeCount::new_single(),
+        CubeDim::new_1d(operations.len() as u32),
+        unsafe { BufferArg::from_raw_parts(input, operations.len()) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), operations.len()) },
+    );
+
+    let actual = client.read_one_unchecked(output);
+    assert_eq!(u32::from_bytes(&actual), &[3, 1, 2]);
+}
+
+pub fn test_enum_slice_write<R: Runtime>(client: Client) {
+    let directions = [Direction::Backward, Direction::Still, Direction::Forward];
+    let input = client.create_from_slice(bytes_of(&directions));
+    let output = client.empty(core::mem::size_of_val(&directions));
+
+    kernel_enum_slice_write::launch(
+        &client,
+        CubeCount::new_single(),
+        CubeDim::new_1d(directions.len() as u32),
+        unsafe { BufferArg::from_raw_parts(input, directions.len()) },
+        unsafe { BufferArg::from_raw_parts(output.clone(), directions.len()) },
+    );
+
+    let actual = client.read_one_unchecked(output);
+    assert_eq!(i32::from_bytes(&actual), &[1, 0, -3]);
+}
+
 #[allow(missing_docs)]
 #[macro_export]
 macro_rules! testgen_enums {
@@ -447,6 +586,24 @@ macro_rules! testgen_enums {
                 cubecl_core::runtime_tests::enums::test_runtime_variants_empty_wildcard::<
                     TestRuntime,
                 >(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn enum_struct_field() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::enums::test_enum_struct_field::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn enum_slice() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::enums::test_enum_slice::<TestRuntime>(client);
+            }
+
+            #[$crate::runtime_tests::test_log::test]
+            fn enum_slice_write() {
+                let client = TestRuntime::client(&Default::default());
+                cubecl_core::runtime_tests::enums::test_enum_slice_write::<TestRuntime>(client);
             }
 
             #[$crate::runtime_tests::test_log::test]

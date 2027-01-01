@@ -1,7 +1,10 @@
 use darling::{FromDeriveInput, util::Flag};
 use proc_macro2::Span;
 use quote::format_ident;
-use syn::{Expr, ExprLit, Generics, Ident, Lit, spanned::Spanned};
+use syn::{
+    Attribute, Expr, ExprLit, Generics, Ident, Lit, Meta, Token, punctuated::Punctuated,
+    spanned::Spanned,
+};
 
 #[derive(Debug)]
 pub struct CubeTypeEnum {
@@ -14,6 +17,8 @@ pub struct CubeTypeEnum {
     pub with_constructors: bool,
     pub skip_bounds: bool,
     pub derive: Option<syn::Meta>,
+    /// `#[repr(i32)]`: a valueless runtime enum can be a buffer element.
+    pub repr_i32: bool,
 }
 
 #[derive(Debug, FromDeriveInput)]
@@ -60,6 +65,7 @@ impl FromDeriveInput for CubeTypeEnum {
                 with_constructors: !repr.no_constructors.is_present(),
                 skip_bounds: repr.skip_bounds.is_present(),
                 derive: repr.derive,
+                repr_i32: parse_repr_i32(&input.attrs)?,
                 variants: variants
                     .iter()
                     .map(|a| -> Result<_, syn::Error> {
@@ -108,6 +114,17 @@ impl FromDeriveInput for CubeTypeEnum {
             _ => Err(darling::Error::custom("Only enum are supported.")),
         }
     }
+}
+
+/// Whether `attrs` declare `#[repr(i32)]`.
+fn parse_repr_i32(attrs: &[Attribute]) -> syn::Result<bool> {
+    for attr in attrs.iter().filter(|attr| attr.path().is_ident("repr")) {
+        let metas = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+        if metas.iter().any(|meta| meta.path().is_ident("i32")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl CubeTypeEnum {

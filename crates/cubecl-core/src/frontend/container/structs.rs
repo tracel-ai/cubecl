@@ -21,7 +21,7 @@ use crate::prelude::*;
 ///
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be shared between CPU and GPU",
-    note = "shareable types are are floats, ints, arrays, or #[repr(C)] structs containing shareable fields"
+    note = "shareable types are floats, ints, arrays, #[repr(C)] structs containing shareable fields, or valueless #[repr(i32)] enums with #[cube(runtime_variants)]"
 )]
 pub trait HostShareable: CubeType + ConstantTyped {
     /// The places of this value's parts

@@ -33,11 +33,13 @@ impl CubeTypeEnum {
             let expand_value_ty = self.expand_value_ty();
             let cube_type_impl = self.cube_type_impl_runtime();
             let expand_type_impl = self.expand_type_impl_runtime();
+            let shareable_impl = self.shareable_impl_runtime();
 
             quote! {
                 #expand_value_ty
                 #cube_type_impl
                 #expand_type_impl
+                #shareable_impl
             }
         }
     }
@@ -175,6 +177,58 @@ impl CubeTypeEnum {
             }
 
             #constructors
+        }
+    }
+
+    /// For a `#[repr(i32)]` enum: a buffer element stored as its discriminant.
+    fn shareable_impl_runtime(&self) -> TokenStream {
+        if !self.repr_i32 {
+            return TokenStream::new();
+        }
+        if self
+            .variants
+            .iter()
+            .any(|v| !matches!(v.kind, VariantKind::Empty))
+        {
+            return syn::Error::new(
+                self.ident.span(),
+                "Only valueless variants are supported for `#[repr(i32)]` runtime enums",
+            )
+            .into_compile_error();
+        }
+
+        let shareable = prelude_type("HostShareable");
+        let const_typed = prelude_type("ConstantTyped");
+        let slice_element = prelude_type("SliceElement");
+        let value = prelude_type("ExpandValue");
+        let scope = prelude_type("Scope");
+        let type_handle = prelude_type("TypeHandle");
+
+        let name = &self.ident;
+        let name_expand = &self.name_expand;
+        let (generics, generic_names, where_clause) = self.generics.split_for_impl();
+
+        quote! {
+            impl #generics #const_typed for #name #generic_names #where_clause {
+                fn __expand_as_type(scope: &#scope) -> #type_handle {
+                    <i32 as #const_typed>::__expand_as_type(scope)
+                }
+            }
+
+            impl #generics #shareable for #name #generic_names #where_clause {
+                fn __expand_runtime_place(scope: &#scope, ptr: #value) -> Self::ExpandType {
+                    #name_expand {
+                        discriminant: <i32 as #shareable>::__expand_runtime_place(scope, ptr),
+                        value: (),
+                    }
+                }
+            }
+
+            impl #generics #slice_element for #name #generic_names #where_clause {
+                fn __expand_place(scope: &#scope, elem: #value) -> Self::ExpandType {
+                    <Self as #shareable>::__expand_runtime_place(scope, elem)
+                }
+            }
         }
     }
 
@@ -519,7 +573,7 @@ impl CubeTypeVariant {
 
                     pub fn #expand_function(_: &#scope, value: <#ty as #cube_type>::ExpandType) -> #ident_ty_expand #generics {
                         #ident_ty_expand #generics {
-                            discriminant: #index.into(),
+                            discriminant: (#index).into(),
                             value
                         }
                     }
@@ -533,7 +587,7 @@ impl CubeTypeVariant {
 
                     pub fn #expand_function(scope: &#scope) -> #ident_ty_expand #generics {
                         #ident_ty_expand #generics {
-                            discriminant: #index.into(),
+                            discriminant: (#index).into(),
                             value: <#value_ty as #into_runtime>::__expand_runtime_method(Default::default(), scope),
                         }
                     }
