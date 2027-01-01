@@ -113,33 +113,46 @@ pub(crate) const fn f64_to_fp4(x: f64) -> u8 {
     res | sign
 }
 
+/// Lookup table for MXFP4 E2M1 codes (low nibble) to exact `f64` values.
+/// Code `0x8` maps to `-0.0` (`0x8000_0000_0000_0000`).
+const FP4_TO_F64_LUT: [f64; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
 /// Convert raw FP4 bits to f64.
 /// Input is expected to be a 4-bit value in the low nibble of the byte.
-pub(crate) fn fp4_to_f64(fp4_bits: u8) -> f64 {
-    // Extract sign bit (bit 3)
-    let sign = (fp4_bits >> 3) & 1;
+pub(crate) const fn fp4_to_f64(fp4_bits: u8) -> f64 {
+    FP4_TO_F64_LUT[(fp4_bits & 0x0F) as usize]
+}
 
-    // Extract exponent (bits 1-2)
-    let exp_bits = (fp4_bits >> 1) & 0x3;
+#[cfg(test)]
+mod tests {
+    use super::fp4_to_f64;
 
-    // Extract mantissa (bit 0)
-    let mant_bit = fp4_bits & 1;
+    const EXPECTED_E2M1_BITS: [u64; 16] = [
+        0x0000_0000_0000_0000, //  0.0
+        0x3FE0_0000_0000_0000, //  0.5
+        0x3FF0_0000_0000_0000, //  1.0
+        0x3FF8_0000_0000_0000, //  1.5
+        0x4000_0000_0000_0000, //  2.0
+        0x4008_0000_0000_0000, //  3.0
+        0x4010_0000_0000_0000, //  4.0
+        0x4018_0000_0000_0000, //  6.0
+        0x8000_0000_0000_0000, // -0.0
+        0xBFE0_0000_0000_0000, // -0.5
+        0xBFF0_0000_0000_0000, // -1.0
+        0xBFF8_0000_0000_0000, // -1.5
+        0xC000_0000_0000_0000, // -2.0
+        0xC008_0000_0000_0000, // -3.0
+        0xC010_0000_0000_0000, // -4.0
+        0xC018_0000_0000_0000, // -6.0
+    ];
 
-    // E2M1 format with bias 1
-    let fp4_exp_bias = 1;
-
-    if exp_bits == 0 {
-        // Denormal: exponent is 0, so actual exponent is 1 - bias = 0
-        // Value = (-1)^sign * 2^0 * (0.mantissa) = (-1)^sign * mantissa/2
-        let value = mant_bit as f64 * 0.5;
-        if sign != 0 { -value } else { value }
-    } else {
-        // Normal: exponent is exp_bits - bias
-        let actual_exp = exp_bits as i32 - fp4_exp_bias;
-        // Value = (-1)^sign * 2^actual_exp * (1.mantissa)
-        let significand = 1.0 + (mant_bit as f64 * 0.5);
-        // Changed from `2.0_f64.powi(actual_exp)`, which needs std; `actual_exp` is 0, 1 or 2.
-        let value = significand * (1 << actual_exp) as f64;
-        if sign != 0 { -value } else { value }
+    #[test]
+    fn fp4_to_f64_matches_all_u8_bit_patterns() {
+        for bits in 0..=u8::MAX {
+            let expected = EXPECTED_E2M1_BITS[(bits & 0x0F) as usize];
+            assert_eq!(fp4_to_f64(bits).to_bits(), expected, "bits=0x{bits:02X}");
+        }
     }
 }
