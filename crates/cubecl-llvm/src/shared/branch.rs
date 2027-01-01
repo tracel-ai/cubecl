@@ -16,6 +16,8 @@ use cubecl_core::ir::dialect::{
     scf::{ForOp, IfOp, SwitchOp, WhileOp},
 };
 #[cfg(feature = "nvptx")]
+use cubecl_core::ir::attributes::IndexAttr;
+#[cfg(feature = "nvptx")]
 use cubecl_core::ir::interfaces::aliasing::PointerExt;
 #[cfg(feature = "nvptx")]
 use pliron::linked_list::ContainsLinkedList;
@@ -380,16 +382,9 @@ impl LoopShape {
     /// The bounds are checked first: they are read off their definitions, where the array
     /// check walks the body.
     fn new(ctx: &Context, op: Ptr<Operation>, start: Value, end: Value, step: Value) -> Self {
-        let constant = |value: Value| {
-            value
-                .defining_op()
-                .is_some_and(|def| Operation::get_op::<ConstantOp>(def, ctx).is_some())
-        };
         if issues_bulk_copies(ctx, op) {
             LoopShape::IssuesBulkCopies
-        } else if constant(start)
-            && constant(end)
-            && constant(step)
+        } else if within_full_unroll_budget(ctx, op, start, end, step)
             && steps_through_local_array(ctx, op)
         {
             LoopShape::ConstantOverLocalArray
@@ -397,6 +392,105 @@ impl LoopShape {
             LoopShape::Other
         }
     }
+}
+
+/// Hard cap on constant trip count for forced `llvm.loop.unroll.full` on NVPTX.
+/// Covers small local-array loops (e.g. a 64-step top-k accumulator) while preventing
+/// multi-thousand-turn loops from exploding LLVM's `LoopFullUnrollPass` (#2514).
+#[cfg(feature = "nvptx")]
+const MAX_FULL_UNROLL_TRIPS: u64 = 256;
+
+/// Hard cap on `trip_count * body_op_count` for forced `llvm.loop.unroll.full` on NVPTX.
+#[cfg(feature = "nvptx")]
+const MAX_FULL_UNROLL_OPS: u64 = 4096;
+
+/// Extracts a constant integer bound from a `ConstantOp` defining `value`.
+#[cfg(feature = "nvptx")]
+fn constant_int_bound(ctx: &Context, value: Value) -> Option<i128> {
+    let def = value.defining_op()?;
+    let constant = Operation::get_op::<ConstantOp>(def, ctx)?;
+    let attr = constant.get_value(ctx);
+    let attr: &dyn pliron::attribute::Attribute = &*attr;
+    if let Some(int) = attr.downcast_ref::<IntegerAttr>() {
+        if int.get_type().deref(ctx).signedness() == Signedness::Signed {
+            Some(i128::from(int.value().to_i64()))
+        } else {
+            Some(i128::from(int.value().to_u64()))
+        }
+    } else {
+        attr.downcast_ref::<IndexAttr>().map(|idx| idx.0 as i128)
+    }
+}
+
+/// Computes the constant trip count of a `for` loop when `start`, `end`, and `step` are known
+/// constants and `step > 0`.
+#[cfg(feature = "nvptx")]
+fn constant_trip_count(start: i128, end: i128, step: i128) -> Option<u64> {
+    if step <= 0 {
+        return None;
+    }
+    if end <= start {
+        return Some(0);
+    }
+    let span = end.checked_sub(start)? as u128;
+    let trips = span.div_ceil(step as u128);
+    u64::try_from(trips).ok()
+}
+
+/// Returns `true` when the loop has a constant trip count and `trip_count * body_ops` fits
+/// within the forced full-unroll budget.
+#[cfg(feature = "nvptx")]
+fn within_full_unroll_budget(
+    ctx: &Context,
+    looped: Ptr<Operation>,
+    start: Value,
+    end: Value,
+    step: Value,
+) -> bool {
+    let Some(trips) = constant_int_bound(ctx, start)
+        .zip(constant_int_bound(ctx, end))
+        .zip(constant_int_bound(ctx, step))
+        .and_then(|((s, e), step)| constant_trip_count(s, e, step))
+    else {
+        return false;
+    };
+    if trips == 0 || trips > MAX_FULL_UNROLL_TRIPS {
+        return false;
+    }
+    let max_ops = MAX_FULL_UNROLL_OPS / trips;
+    body_ops_within(ctx, looped, max_ops)
+}
+
+/// Counts operations strictly inside `looped`, stopping early once the count exceeds `limit`.
+#[cfg(feature = "nvptx")]
+fn body_ops_within(ctx: &Context, looped: Ptr<Operation>, limit: u64) -> bool {
+    use pliron::graph::walkers::{
+        IRNode, WALKCONFIG_PREORDER_FORWARD,
+        interruptible::{immutable::walk_op, walk_advance, walk_break},
+    };
+
+    let mut state = (looped, limit, 0u64);
+    !walk_op(
+        ctx,
+        &mut state,
+        &WALKCONFIG_PREORDER_FORWARD,
+        looped,
+        |_ctx, (looped, limit, count), node| {
+            let IRNode::Operation(op) = node else {
+                return walk_advance();
+            };
+            if op == *looped {
+                return walk_advance();
+            }
+            *count += 1;
+            if *count > *limit {
+                walk_break(())
+            } else {
+                walk_advance()
+            }
+        },
+    )
+    .is_break()
 }
 
 /// Whether the body of `looped` issues a bulk tensor copy, stopping at the first.
@@ -596,5 +690,23 @@ mod tests {
         for &target in targets {
             assert_eq!(LoopShape::Other.hint(target), None, "{target:?}");
         }
+    }
+
+    #[test]
+    fn constant_trip_count_respects_bounds() {
+        assert_eq!(constant_trip_count(0, 64, 1), Some(64));
+        assert_eq!(constant_trip_count(0, 65, 2), Some(33));
+        assert_eq!(constant_trip_count(10, 10, 1), Some(0));
+        assert_eq!(constant_trip_count(10, 5, 1), Some(0));
+        assert_eq!(constant_trip_count(0, 4096, 1), Some(4096));
+        assert_eq!(constant_trip_count(0, 10, 0), None);
+        assert_eq!(constant_trip_count(10, 0, -1), None);
+    }
+
+    #[test]
+    fn full_unroll_budget_rejects_large_trip_counts() {
+        assert!(64 <= MAX_FULL_UNROLL_TRIPS);
+        assert!(4096 > MAX_FULL_UNROLL_TRIPS);
+        assert!(MAX_FULL_UNROLL_OPS / 64 >= 64);
     }
 }
