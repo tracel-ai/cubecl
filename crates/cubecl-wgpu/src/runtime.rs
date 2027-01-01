@@ -991,6 +991,12 @@ async fn try_create_setup(device: &WgpuDevice) -> Result<WgpuSetup, WgpuInitErro
         if !wgpu::Instance::enabled_backend_features().contains(api.into()) {
             continue;
         }
+        // Probing is only for choosing between APIs. A pinned one is the only candidate, and
+        // `request_adapter` below reports the error if it has no adapter.
+        if device.backend != WgpuBackend::Auto {
+            backend = Some(api);
+            break;
+        }
         let adapters = probe(api);
         if adapters
             .iter()
@@ -1099,13 +1105,35 @@ async fn request_adapter(
         _ => {
             request_adapter_with_preference(&instance, wgpu::PowerPreference::HighPerformance).await
         }
-    }
-    .map_err(|message| WgpuInitError::AdapterUnavailable {
-        device: device.clone(),
-        message,
-    })?;
+    };
 
-    Ok((instance, adapter))
+    match adapter {
+        Ok(adapter) => Ok((instance, adapter)),
+        Err(message) => {
+            // `instance` is a second handle to the one in `INSTANCES`, and the instance is only
+            // destroyed with its last handle. Release this one first, so that removing the other
+            // destroys the instance while `INSTANCES` is locked.
+            drop(instance);
+            #[cfg(not(target_family = "wasm"))]
+            forget_empty_instance(backend);
+            Err(WgpuInitError::AdapterUnavailable {
+                device: device.clone(),
+                message,
+            })
+        }
+    }
+}
+
+/// Remove the instance kept for `backend` from [`INSTANCES`] if it has no adapter at all.
+///
+/// An instance loads the drivers when it is created and never looks for new ones. If none was
+/// available then, reusing it would fail every later attempt, so the next attempt has to create
+/// a new one. An instance that has some adapter, just not the requested one, is kept.
+#[cfg(not(target_family = "wasm"))]
+fn forget_empty_instance(backend: wgpu::Backend) {
+    INSTANCES.lock().retain(|(api, instance)| {
+        *api != backend || !future::block_on(instance.enumerate_adapters(backend.into())).is_empty()
+    });
 }
 
 /// The instance devices on `backend` come up on, created with the first device's `flags`.
@@ -1290,6 +1318,26 @@ mod device_tests {
         WgpuBackend::Dx12,
         WgpuBackend::Gl,
     ];
+
+    /// An instance that found no adapter is not kept, or a driver that shows
+    /// up later would never be seen. wgpu's no-op API stands in for an API
+    /// without a driver: it has no adapters unless they are explicitly enabled.
+    #[test]
+    fn an_instance_without_adapters_is_not_kept() {
+        let device = WgpuDevice::new(WgpuDeviceKind::DefaultDevice);
+        let result = future::block_on(request_adapter(&device, wgpu::Backend::Noop));
+
+        assert!(matches!(
+            result,
+            Err(WgpuInitError::AdapterUnavailable { .. })
+        ));
+        assert!(
+            !INSTANCES
+                .lock()
+                .iter()
+                .any(|(api, _)| *api == wgpu::Backend::Noop)
+        );
+    }
 
     /// One adapter is one device. Listing it again for every graphics API
     /// that reaches it makes a single GPU look like several, and whatever
