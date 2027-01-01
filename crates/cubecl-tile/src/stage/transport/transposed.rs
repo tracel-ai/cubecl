@@ -343,6 +343,10 @@ pub fn fill_transposed<T: Numeric, SW: Size>(
     src: &Memory,
     #[comptime] space: &Space,
 ) {
+    comptime!(assert!(
+        !src.store().is_placed(),
+        "Memory::fill_transposed: placed packed source should not be transposed without lifting"
+    ));
     let check = comptime!(src.access().overhang.masks());
     let sw = SW::value();
     comptime!(fill_extent(space, sw, sw, check));
@@ -513,8 +517,7 @@ mod tests {
         assert_eq!(blocks.fetched_lines(&fill), Some(8));
     }
 
-    #[test]
-    fn fill_transposed_expands_for_unscaled_packed_source() {
+    fn expand_fill_transposed_packed(placed: bool) -> Scope {
         use crate::layout::row_arrangement::base::RowChunks;
         use crate::operand::packing::{Field, Packing};
         use crate::stage::base::StageStorage;
@@ -549,9 +552,67 @@ mod tests {
                 field: Field::Fp8(Fp8Format::E4M3),
             },
         );
+        let src_tile = if placed {
+            src_tile.__expand_placed_method(&scope)
+        } else {
+            src_tile
+        };
         let TileKindExpand::Memory(src) = src_tile.kind() else {
             panic!("expected memory tile for packed source");
         };
         super::fill_transposed::expand::<half::f16, Const<8>>(&scope, dst, src, &space);
+        scope
+    }
+
+    #[test]
+    fn fill_transposed_expands_for_unscaled_packed_source() {
+        use cubecl_ir::dialect::{
+            base::OperationPtrExt,
+            general::{CastOp, ReinterpretCastOp},
+            memory::{LoadOp, StoreOp},
+        };
+        use pliron::{
+            graph::walkers::{
+                IRNode, WALKCONFIG_PREORDER_FORWARD, uninterruptible::immutable::walk_op,
+            },
+            op::Op,
+        };
+
+        let scope = expand_fill_transposed_packed(false);
+        let ctx = scope.ctx();
+        let mut counts = (0usize, 0usize, 0usize);
+        walk_op(
+            ctx,
+            &mut counts,
+            &WALKCONFIG_PREORDER_FORWARD,
+            scope.state().entry_func.get_operation(),
+            |ctx, (loads, unpacks, stores), node| {
+                let IRNode::Operation(op) = node else {
+                    return;
+                };
+                if op.is_op::<LoadOp>(ctx) {
+                    *loads += 1;
+                }
+                if op.is_op::<CastOp>(ctx) || op.is_op::<ReinterpretCastOp>(ctx) {
+                    *unpacks += 1;
+                }
+                if op.is_op::<StoreOp>(ctx) {
+                    *stores += 1;
+                }
+            },
+        );
+        let (loads, unpacks, stores) = counts;
+        assert!(loads > 0, "expected packed source loads to be emitted");
+        assert!(unpacks > 0, "expected packed unpack ops to be emitted");
+        assert!(
+            stores > 0,
+            "expected transposed vector stores to be emitted"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "placed packed source should not be transposed without lifting")]
+    fn fill_transposed_panics_on_placed_packed_source() {
+        let _ = expand_fill_transposed_packed(true);
     }
 }

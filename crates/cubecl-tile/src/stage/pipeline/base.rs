@@ -267,9 +267,9 @@ impl Stages<OperandPair> {
     /// - `walk` is owned by the cube or by each plane, and by the cube whenever either operand is
     ///   gathered, delivered by an async or bulk copy, or staged in its stored packed form, or
     ///   whenever the walk sets filler planes aside.
-    /// - Each operand is a stageable source (memory, tensor map, or procedural tile) spanning its
-    ///   contracted Dimension when stated (`lhs_contracted` for `lhs`, `rhs_contracted` for
-    ///   `rhs`).
+    /// - Each operand is a stageable source (memory, tensor map, or procedural tile) whose stage
+    ///   space (`walk.level().child(&operand.space)`) has static extents and spans its contracted
+    ///   Dimension when stated (`lhs_contracted` for `lhs`, `rhs_contracted` for `rhs`).
     /// - `storage` is a shared-memory [`StageStorage`] (`Strided` or `Tiled`) in
     ///   [`StageOrder::AsSource`]; when `Tiled`, `block` states an edge for every dimension of
     ///   each operand's stage space that divides its extent.
@@ -285,9 +285,11 @@ impl Stages<OperandPair> {
     /// As the kernel expands, when any Assumption is violated:
     /// - `walk` is owned by a unit or plane group, or a plane-owned walk stages a gathered,
     ///   async/bulk-delivered, or stored packed operand, or sets filler planes aside.
-    /// - Either operand is a resident fragment.
-    /// - `storage` is `Tiled` with a `block` missing a dimension of an operand's stage space or
-    ///   holding an edge that does not divide its extent.
+    /// - Either operand is a resident fragment, or its stage space
+    ///   (`walk.level().child(&operand.space)`) has a dynamic extent.
+    /// - `storage` is [`StageStorage::Lines`] (for both plane-owned and cube-owned walks), uses an
+    ///   order other than [`StageOrder::AsSource`], or is `Tiled` with a `block` missing a
+    ///   dimension of an operand's stage space or holding an edge that does not divide its extent.
     #[allow(clippy::too_many_arguments)]
     pub fn smem_contracted_pair(
         walk: &Walk,

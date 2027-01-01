@@ -154,6 +154,7 @@ fn factor_stage<S: Numeric>(
 ) -> comptime_type!(FactorStage) {
     let packing = operand.packing();
     let quantized = operand.quantized();
+    let placed = operand.is_placed();
     let memory = is_addressed_memory(operand);
     let projection = operand.projection();
     let delivery = operand.delivery();
@@ -170,7 +171,8 @@ fn factor_stage<S: Numeric>(
             plain: packing == Packing::Plain && !quantized,
             unscaled_packed: element == StageElement::Decoded
                 && packing.is_transposable_packed()
-                && !quantized,
+                && !quantized
+                && !placed,
             own_width: width.is_none(),
             memory,
             direct: projection.is_direct(),
@@ -514,21 +516,23 @@ mod tests {
 
     #[test]
     fn unpadded_vector_size_returns_one_for_along_run_when_decoding() {
-        let space = Space::new(&[(M, 16), (K, 16)]);
+        // Empty space and zero element width would panic in `decoded_vector_size`, proving
+        // `StageOrder::AlongRun` short-circuits before inspecting space or chunk geometry.
+        let space = Space::new(&[]);
         let along_run = tiled_storage(
-            RowChunks::Padded,
+            RowChunks::Swizzled,
             StageOrder::AlongRun {
                 dimension: M,
                 run: 4,
             },
         );
         assert_eq!(
-            unpadded_vector_size(&space, &[], 16, &along_run, 2, true),
+            unpadded_vector_size(&space, &[], 16, &along_run, 0, true),
             1
         );
     }
 
-    fn factor_packed_stage(field: crate::operand::packing::Field) -> FactorStage {
+    fn factor_packed_stage(field: crate::operand::packing::Field, placed: bool) -> FactorStage {
         use crate::operand::packing::Packing;
         use crate::tile::kind::memory::base::Memory;
         use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
@@ -545,6 +549,11 @@ mod tests {
         };
         let operand =
             Memory::__expand_smem_packed::<u32>(&scope, &stage, Packing::Packed { field });
+        let operand = if placed {
+            operand.__expand_placed_method(&scope)
+        } else {
+            operand
+        };
         super::factor_stage::expand::<half::f16>(
             &scope,
             &operand,
@@ -560,7 +569,7 @@ mod tests {
         use crate::operand::packing::Field;
         use cubecl::ir::types::Fp8Format;
 
-        let factor = factor_packed_stage(Field::Fp8(Fp8Format::E4M3));
+        let factor = factor_packed_stage(Field::Fp8(Fp8Format::E4M3), false);
         assert!(factor.source.unscaled_packed);
         assert!(factor.source.transposable());
     }
@@ -569,7 +578,17 @@ mod tests {
     fn factor_stage_excludes_index_packed_field_from_unscaled_packed() {
         use crate::operand::packing::Field;
 
-        let factor = factor_packed_stage(Field::Index { bits: 4 });
+        let factor = factor_packed_stage(Field::Index { bits: 4 }, false);
+        assert!(!factor.source.unscaled_packed);
+        assert!(!factor.source.transposable());
+    }
+
+    #[test]
+    fn factor_stage_excludes_placed_packed_source_from_unscaled_packed() {
+        use crate::operand::packing::Field;
+        use cubecl::ir::types::Fp8Format;
+
+        let factor = factor_packed_stage(Field::Fp8(Fp8Format::E4M3), true);
         assert!(!factor.source.unscaled_packed);
         assert!(!factor.source.transposable());
     }

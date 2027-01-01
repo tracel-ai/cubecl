@@ -268,9 +268,13 @@ impl Meeting {
         let staged = dst.packing();
         let order = dst.stage_order();
         let quantized = src.quantized();
+        let placed = src.is_placed();
         let src_packing = src.packing();
         let transposed_packed = comptime!(
-            order != StageOrder::AsSource && !quantized && src_packing.is_transposable_packed()
+            order != StageOrder::AsSource
+                && !quantized
+                && !placed
+                && src_packing.is_transposable_packed()
         );
         if src.decodes_into(staged) && comptime!(!transposed_packed) {
             dst.dequantize_from(src);
@@ -499,8 +503,13 @@ mod tests {
         assert_eq!(Rendezvous::for_engine(CopyEngine::Tma), Rendezvous::Barrier);
     }
 
-    #[test]
-    fn meeting_fill_transposes_unscaled_packed_source_into_along_run_stage() {
+    fn fill_packed_fp8_into_stage(
+        dst_order: StageOrder,
+        placed: bool,
+    ) -> (
+        Scope,
+        Vec<pliron::context::Ptr<pliron::operation::Operation>>,
+    ) {
         use crate::layout::row_arrangement::base::RowChunks;
         use crate::operand::packing::{Field, Packing};
         use crate::space::dimension::Dimension;
@@ -509,6 +518,7 @@ mod tests {
         use crate::tile::kind::memory::base::Memory;
         use crate::tile::kind::memory::stage::SmemStage;
         use cubecl::ir::types::Fp8Format;
+        use pliron::linked_list::ContainsLinkedList;
 
         const K: Dimension = Dimension(0);
         const N: Dimension = Dimension(1);
@@ -518,10 +528,7 @@ mod tests {
         let dst_storage = StageStorage::Tiled {
             block: vec![(K, 16), (N, 16)],
             chunks: RowChunks::Padded,
-            order: StageOrder::AlongRun {
-                dimension: K,
-                run: 8,
-            },
+            order: dst_order,
         };
         let mut dst = Memory::__expand_smem::<half::f16>(&scope, &space, 1, dst_storage, 64);
         let src_stage = SmemStage {
@@ -539,6 +546,61 @@ mod tests {
                 field: Field::Fp8(Fp8Format::E4M3),
             },
         );
+        let src = if placed {
+            src.__expand_placed_method(&scope)
+        } else {
+            src
+        };
         MeetingExpand::Cube.__expand_fill_method(&scope, &mut dst, &src);
+        let block = scope.state().entry_func.get_entry_block(scope.ctx());
+        let ops = block.deref(scope.ctx()).iter(scope.ctx()).collect();
+        (scope, ops)
+    }
+
+    #[test]
+    fn meeting_fill_transposes_unscaled_packed_source_into_along_run_stage() {
+        use crate::dialect::{CopyOp, DequantizeOp};
+        use crate::space::dimension::Dimension;
+        use cubecl_ir::dialect::base::OperationPtrExt;
+
+        let (scope, ops) = fill_packed_fp8_into_stage(
+            StageOrder::AlongRun {
+                dimension: Dimension(0),
+                run: 8,
+            },
+            false,
+        );
+        let ctx = scope.ctx();
+        assert!(ops.iter().any(|&op| op.is_op::<CopyOp>(ctx)));
+        assert!(!ops.iter().any(|&op| op.is_op::<DequantizeOp>(ctx)));
+    }
+
+    #[test]
+    fn meeting_fill_dequantizes_unscaled_packed_source_into_as_source_stage() {
+        use crate::dialect::{CopyOp, DequantizeOp};
+        use cubecl_ir::dialect::base::OperationPtrExt;
+
+        let (scope, ops) = fill_packed_fp8_into_stage(StageOrder::AsSource, false);
+        let ctx = scope.ctx();
+        assert!(ops.iter().any(|&op| op.is_op::<DequantizeOp>(ctx)));
+        assert!(!ops.iter().any(|&op| op.is_op::<CopyOp>(ctx)));
+    }
+
+    #[test]
+    fn meeting_fill_dequantizes_placed_packed_source_into_along_run_stage() {
+        use crate::dialect::{CopyOp, DequantizeOp};
+        use crate::space::dimension::Dimension;
+        use cubecl_ir::dialect::base::OperationPtrExt;
+
+        let (scope, ops) = fill_packed_fp8_into_stage(
+            StageOrder::AlongRun {
+                dimension: Dimension(0),
+                run: 8,
+            },
+            true,
+        );
+        let ctx = scope.ctx();
+        assert!(ops.iter().any(|&op| op.is_op::<DequantizeOp>(ctx)));
+        assert!(!ops.iter().any(|&op| op.is_op::<CopyOp>(ctx)));
     }
 }

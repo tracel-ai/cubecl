@@ -87,6 +87,15 @@ impl Field {
         u32::BITS as usize / self.size_bits()
     }
 
+    /// Whether the slot holds a codebook index rather than a numeric value.
+    pub fn is_index(self) -> bool {
+        matches!(
+            self,
+            Field::Index { .. }
+                | Field::Quant(QuantValue::Index2 | QuantValue::Index4 | QuantValue::Index8)
+        )
+    }
+
     /// Whether every value a code of this field stands for is also a value of `element`, so a
     /// decode into `element` under a power of two near one keeps it exactly: an `e2m1` or a
     /// 4-bit integer code into `e4m3` or `e5m2`, an 8-bit float into itself or a wider float. A
@@ -396,6 +405,12 @@ impl Packing {
     pub fn as_stored(self) -> bool {
         matches!(self, Packing::Plain | Packing::Words { .. })
     }
+
+    /// Whether these values are stored as packed non-index fields that a transposed fill can
+    /// unpack in registers into a stage laid along a run.
+    pub fn is_transposable_packed(self) -> bool {
+        matches!(self, Packing::Packed { field } if !field.is_index())
+    }
 }
 
 impl Packing {
@@ -411,20 +426,6 @@ impl Packing {
 }
 
 impl Packing {
-    /// Whether these values are stored as packed non-index fields that a transposed fill can
-    /// unpack in registers into a stage laid along a run.
-    pub(crate) fn is_transposable_packed(self) -> bool {
-        matches!(
-            self,
-            Packing::Packed { field }
-                if !matches!(
-                    field,
-                    Field::Index { .. }
-                        | Field::Quant(QuantValue::Index2 | QuantValue::Index4 | QuantValue::Index8)
-                )
-        )
-    }
-
     /// Values per stored element: one, unless a `u32` holds several fields.
     fn factor(&self) -> usize {
         match self {

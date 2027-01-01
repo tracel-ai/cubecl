@@ -159,13 +159,16 @@ impl TransportKind {
                 access.whole
                     && !access.overhang.masks()
                     && access.write == Write::Replace
+                    && dst.packing == Packing::Plain
+                    && !dst.gathered
                     && (src.packing == Packing::Plain || src.packing.is_transposable_packed())
                     && dst.vector_size == 1
                     && !src.gathered
                     && dst.addressed
                     && src.addressed,
-                "TransportKind: a stage laid along a run is a whole buffer one value a line that \
-                 replaces, filled from a plain or unscaled non-index packed source"
+                "TransportKind: a stage laid along a run is a plain, direct, whole buffer one \
+                 value a line that replaces, filled from a plain or unscaled non-index packed \
+                 source"
             ),
             // A padded stage assembles each destination line from scalar source cells.
             TransportKind::Straight => assert!(
@@ -592,5 +595,27 @@ mod tests {
             ..plain_at_width(8)
         };
         kind(along_run(), src, &access());
+    }
+
+    #[test]
+    #[should_panic(expected = "plain, direct, whole buffer one value a line")]
+    fn a_words_destination_refuses_an_along_run_stage() {
+        let dst = StoreForm {
+            packing: Packing::Words {
+                field: Field::Fp8(Fp8Format::E4M3),
+            },
+            ..along_run()
+        };
+        kind(dst, plain_at_width(8), &access());
+    }
+
+    #[test]
+    #[should_panic(expected = "plain, direct, whole buffer one value a line")]
+    fn a_gathered_destination_refuses_an_along_run_stage() {
+        let dst = StoreForm {
+            gathered: true,
+            ..along_run()
+        };
+        kind(dst, plain_at_width(8), &access());
     }
 }
