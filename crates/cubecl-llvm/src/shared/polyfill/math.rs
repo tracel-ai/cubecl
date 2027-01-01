@@ -172,9 +172,32 @@ fn s_mod_floor<I: Int, N: Size>(lhs: Vector<I, N>, rhs: Vector<I, N>) -> Vector<
 
 lower_binary_math_arith!(SModFloorOp => s_mod_floor);
 
+/// Numerically stable `asinh(x)` across the full finite range of `F`.
+///
+/// Uses odd symmetry on `|x|` to avoid catastrophic cancellation for negative inputs,
+/// `ln(|x|) + ln(2)` for large `|x|` so `x * x` cannot overflow, `x` for tiny `|x|`
+/// (preserving `-0.0`), and `log1p(|x| + |x|^2 / (1 + sqrt(1 + |x|^2)))` in between.
 #[cube]
 fn arc_sinh<F: Float, N: Size>(x: Vector<F, N>) -> Vector<F, N> {
-    (x + (x * x + Vector::one()).sqrt()).ln()
+    let bits = F::size_bits().comptime();
+    let (large_bound, small_bound) = if bits <= 16 {
+        (64.0, 1.0 / 64.0)
+    } else if bits <= 32 {
+        (4096.0, 1.0 / 4096.0)
+    } else {
+        (268_435_456.0, 1.0 / 268_435_456.0)
+    };
+    let zero = Vector::<F, N>::zero();
+    let one = Vector::<F, N>::one();
+    let ax = x.abs();
+    let ax2 = ax * ax;
+    let mid = log1p(ax + ax2 / (one + (one + ax2).sqrt()));
+    let large = ax.ln() + Vector::new(F::new(core::f64::consts::LN_2));
+    let is_large = ax.greater_than(&Vector::new(F::new(large_bound)));
+    let mag = select_many(is_large, large, mid);
+    let signed = select_many(x.less_than(&zero), zero - mag, mag);
+    let is_small = ax.less_than(&Vector::new(F::new(small_bound)));
+    select_many(is_small, x, signed)
 }
 
 lower_unary_math_arith!(ArcSinhOp => arc_sinh);
