@@ -329,7 +329,10 @@ const EXCLUDED_CAPS: &[Capability] = {
     &[Kernel, Vector16, Float16Buffer, ImageBasic, ImageReadWrite, ImageMipmap, Pipes,
     DeviceEnqueue, LiteralSampler, SubgroupDispatch, NamedBarrier, PipeStorage]
 };
-const PREFERRED_CAPS: &[Capability] = &[Capability::GroupNonUniformArithmetic];
+const PREFERRED_CAPS: &[Capability] = &[
+    Capability::GroupNonUniformArithmetic,
+    Capability::DotProductFloat16AccFloat32VALVE,
+];
 const PREFERRED_EXTS: &[&str] = &[
     "SPV_KHR_physical_storage_buffer",
     "SPV_NV_cooperative_matrix2", // Migrate to shared one eventually
