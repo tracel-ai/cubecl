@@ -487,3 +487,133 @@ fn cuda_graph_sees_host_store_to_imported_atomic_range() {
     let client = CudaRuntime::client(&Default::default());
     cubecl_core::runtime_tests::host_memory::test_graph_sees_host_store_to_atomic_range(client);
 }
+
+/// Capturing a graph retains its loaded `CUmodule` handles even after an environment switch and
+/// `memory_cleanup` evict and unload unpinned modules from the kernel cache, and destroying the
+/// graph afterward unloads the retired module cleanly.
+#[test]
+fn cuda_graph_survives_environment_switch_and_module_unload() {
+    struct RestoreEnv(std::sync::Arc<str>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            cubecl_environment::environment::activate(&self.0);
+        }
+    }
+
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreEnv(cubecl_environment::environment::active());
+    let client = CudaRuntime::client(&Default::default());
+
+    let n = 4usize;
+    let input = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
+    let output = client.empty(n * core::mem::size_of::<f32>());
+    let scratch = client.empty(n * core::mem::size_of::<f32>());
+
+    let launch_add = |client: &Client| {
+        add_one::launch(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new(client, n),
+            unsafe { BufferArg::from_raw_parts(input.clone(), n) },
+            unsafe { BufferArg::from_raw_parts(output.clone(), n) },
+        );
+    };
+
+    // Load an uncaptured kernel alongside the captured one so the switch retires at least one
+    // module immediately while keeping the captured graph's module pinned.
+    mul_two::launch(
+        &client,
+        CubeCount::Static(1, 1, 1),
+        CubeDim::new(&client, n),
+        unsafe { BufferArg::from_raw_parts(input.clone(), n) },
+        unsafe { BufferArg::from_raw_parts(scratch.clone(), n) },
+    );
+    let _ = client.read_one(scratch).unwrap();
+
+    let (graph, ()) = client.capture(|| launch_add(&client)).expect("capture");
+
+    // Advance the environment generation and run cleanup, which clears the kernel cache and
+    // calls `cuModuleUnload` on every unpinned retired module.
+    cubecl_environment::environment::activate("cuda-graph-module-pin-test");
+    client
+        .memory_cleanup()
+        .expect("memory_cleanup should succeed after environment switch");
+
+    // Rewrite input and replay: the captured graph's module must still be loaded.
+    client.write(
+        &input,
+        Bytes::from_bytes_vec(f32::as_bytes(&[10.0, 20.0, 30.0, 40.0]).to_vec()),
+    );
+    unsafe { graph.replay() }.expect("replay should succeed after kernel cache eviction");
+    let out = client.read_one(output.clone()).unwrap();
+    assert_eq!(f32::from_bytes(&out), &[11.0, 21.0, 31.0, 41.0]);
+
+    // Destroying the graph releases the last reference to the old module and unloads it.
+    drop(graph);
+    client
+        .memory_cleanup()
+        .expect("memory_cleanup should succeed after graph destroy");
+
+    // Launching eagerly afterward reloads cleanly into the new environment.
+    client.write(
+        &input,
+        Bytes::from_bytes_vec(f32::as_bytes(&[20.0, 30.0, 40.0, 50.0]).to_vec()),
+    );
+    launch_add(&client);
+    let out = client.read_one(output).unwrap();
+    assert_eq!(f32::from_bytes(&out), &[21.0, 31.0, 41.0, 51.0]);
+}
+
+/// A refused capture releases any modules retained on the capturing stream so a subsequent
+/// environment switch and cleanup can unload them and run cleanly.
+#[test]
+fn cuda_graph_refused_capture_releases_capturing_modules_and_allows_unload() {
+    struct RestoreEnv(std::sync::Arc<str>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            cubecl_environment::environment::activate(&self.0);
+        }
+    }
+
+    let _guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _restore = RestoreEnv(cubecl_environment::environment::active());
+    let client = CudaRuntime::client(&Default::default());
+
+    let n = 4usize;
+    let input = client.create_from_slice(f32::as_bytes(&[1.0, 2.0, 3.0, 4.0]));
+    let output = client.empty(n * core::mem::size_of::<f32>());
+
+    let launch_add = |client: &Client| {
+        add_one::launch(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new(client, n),
+            unsafe { BufferArg::from_raw_parts(input.clone(), n) },
+            unsafe { BufferArg::from_raw_parts(output.clone(), n) },
+        );
+    };
+
+    client.graph_prepare().expect("graph_prepare");
+    launch_add(&client);
+    client.graph_end_run().expect("graph_end_run");
+    client.start_capture().expect("start_capture");
+    launch_add(&client);
+    // Force pool growth mid-capture so `stop_capture` refuses the graph.
+    let grown = client.empty(3_145_741);
+    assert!(
+        client.stop_capture().is_err(),
+        "capture growing the pool should be refused"
+    );
+    drop(grown);
+
+    // Switch environment and clean up; the refused capture must not keep the device stuck
+    // thinking a capture is still active or pin the old module.
+    cubecl_environment::environment::activate("cuda-graph-refused-capture-module-test");
+    client
+        .memory_cleanup()
+        .expect("memory_cleanup should succeed after refused capture");
+
+    launch_add(&client);
+    let out = client.read_one(output).unwrap();
+    assert_eq!(f32::from_bytes(&out), &[2.0, 3.0, 4.0, 5.0]);
+}

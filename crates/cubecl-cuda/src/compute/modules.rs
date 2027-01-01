@@ -3,7 +3,9 @@
 
 use crate::compiler::CudaBackend;
 use crate::compute::artifact::{CudaArtifact, CudaArtifactCompiler, CudaArtifactTarget};
+use crate::compute::cuda_module::CudaModule;
 use crate::compute::events::{driver_error, poisons_device};
+use crate::compute::module_retirer::ModuleRetirer;
 use cubecl_core::{ir::settings::DebugInfo, prelude::*};
 use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
@@ -22,6 +24,7 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct CudaDeviceLoader {
     compiler: Arc<CudaArtifactCompiler>,
+    retirer: Arc<ModuleRetirer>,
 }
 
 /// A loaded CUDA function and what launching it needs.
@@ -30,6 +33,9 @@ pub struct CudaCompiledKernel {
     pub cube_dim: CubeDim,
     pub shared_mem_bytes: usize,
     pub func: *mut CUfunc_st,
+    /// Loaded CUDA module owning `func`; keeps the module resident while cached or referenced by
+    /// a captured graph, retiring it for `cuModuleUnload` once the last reference drops.
+    pub module: Arc<CudaModule>,
     /// What the kernel does with each buffer binding, by buffer position --
     /// the compiler's answer, carried here because on a cache hit nothing
     /// else of the compilation survives. `None` for entries persisted before
@@ -39,9 +45,10 @@ pub struct CudaCompiledKernel {
 }
 
 impl CudaDeviceLoader {
-    /// Creates a device loader backed by `compiler` for driver-downgrade PTX re-assembly.
-    pub fn new(compiler: Arc<CudaArtifactCompiler>) -> Self {
-        Self { compiler }
+    /// Creates a device loader backed by `compiler` for driver-downgrade PTX re-assembly and
+    /// `retirer` for deferred `cuModuleUnload` retirement.
+    pub fn new(compiler: Arc<CudaArtifactCompiler>, retirer: Arc<ModuleRetirer>) -> Self {
+        Self { compiler, retirer }
     }
 
     /// Builds the cross-device sharing scope and persistent store specification for `target` and
@@ -101,7 +108,7 @@ impl DeviceLoader for CudaDeviceLoader {
         // are not checked again.
         // SAFETY: both are machine code a driver assembled: the artifact's, and the one assembled
         // again from its PTX.
-        let module = unsafe {
+        let raw_module = unsafe {
             match load_cubin(&artifact.cubin) {
                 Err(err) if !poisons_device(err.0) => {
                     load_cubin(&self.compiler.assemble(&artifact.ptx, line_info)?.cubin)
@@ -110,18 +117,21 @@ impl DeviceLoader for CudaDeviceLoader {
             }
         }
         .map_err(module_error)?;
-        // SAFETY: `module` is loaded, and `func_name` a null-terminated `CString` matching the
-        // kernel entry point in it.
-        let func = unsafe { cudarc::driver::result::module::get_function(module, func_name) }
+        // Wrap immediately in RAII `CudaModule` so a `get_function` error also retires the module.
+        let module = Arc::new(CudaModule::new(raw_module, Arc::clone(&self.retirer)));
+        // SAFETY: `raw_module` is loaded and kept alive by `module`, and `func_name` is a
+        // null-terminated `CString` matching the kernel entry point in it.
+        let func = unsafe { cudarc::driver::result::module::get_function(raw_module, func_name) }
             .map_err(|err| CompilationError::Generic {
-                reason: format!("Unable to fetch the function from the module: {err:?}"),
-                backtrace: BackTrace::capture(),
-            })?;
+            reason: format!("Unable to fetch the function from the module: {err:?}"),
+            backtrace: BackTrace::capture(),
+        })?;
 
         Ok(CudaCompiledKernel {
             cube_dim: id.kernel.cube_dim().into(),
             shared_mem_bytes: artifact.shared_mem_bytes,
             func,
+            module,
             io: artifact.io.clone().map(Arc::from),
         })
     }

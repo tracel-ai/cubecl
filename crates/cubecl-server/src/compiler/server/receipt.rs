@@ -86,6 +86,18 @@ impl<A, S> CompilationReceipt<A, S> {
         }
     }
 
+    /// Whether this receipt holds a reusable-source slot (either a ready shared-source hold or a
+    /// deterministic source failure hold) that should stay live until the enclosing batch settles.
+    pub fn holds_shared_source(&self) -> bool {
+        matches!(
+            self.state,
+            ReceiptState::Ready {
+                source_hold: Some(_),
+                ..
+            } | ReceiptState::SourceFailure { .. }
+        )
+    }
+
     /// Confirms that the artifact loaded on the device, persisting it immediately if this
     /// generation has not already persisted it. Slot retirement occurs when this receipt drops.
     pub fn confirm_loaded(&mut self, encode: impl FnOnce(&A) -> Option<S>) -> bool
@@ -237,5 +249,39 @@ mod tests {
         drop(r1);
         drop(r2);
         assert_eq!(tracker.active_slot_counts().kernel_count, 0);
+    }
+
+    #[test]
+    fn holds_shared_source_reflects_source_slot_ownership() {
+        let tracker = Arc::new(ScopeTracker::<u32, u32>::new(ArtifactStorer::open(
+            &PersistenceSpec::Disabled,
+        )));
+        let key = ActiveKernelKey {
+            environment_generation: None,
+            cache_key: KernelCacheKey::new(&KernelId::new::<Dummy>(), BuildStamp::current()),
+        };
+        let source_key = ActiveSourceKey {
+            environment_generation: None,
+            source_hash: StableHasher::hash_one(&"shared-src"),
+        };
+
+        let noop: CompilationReceipt<u32, u32> = CompilationReceipt::noop();
+        assert!(!noop.holds_shared_source());
+
+        let ready_no_source =
+            CompilationReceipt::new(Arc::clone(&tracker), key, Arc::new(1), None, None);
+        assert!(!ready_no_source.holds_shared_source());
+
+        let ready_with_source = CompilationReceipt::new(
+            Arc::clone(&tracker),
+            key,
+            Arc::new(1),
+            Some(Arc::from("shared-src")),
+            Some((source_key, 1)),
+        );
+        assert!(ready_with_source.holds_shared_source());
+
+        let source_failure = CompilationReceipt::source_failure(tracker, source_key, 2);
+        assert!(source_failure.holds_shared_source());
     }
 }

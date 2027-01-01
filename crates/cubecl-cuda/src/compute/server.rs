@@ -1,4 +1,5 @@
 use super::storage::gpu::{GpuResource, GpuStorage};
+use crate::compute::cuda_module::CudaModule;
 use crate::compute::driver::Cuda;
 use crate::compute::modules::{CudaCompiledKernel, CudaDeviceLoader};
 use crate::compute::{
@@ -45,14 +46,13 @@ use cudarc::driver::sys::{
     CUstream, CUtensorMap, CUtensorMapDataType, CUtensorMapFloatOOBfill, CUtensorMapInterleave,
     CUtensorMapL2promotion, CUtensorMapSwizzle, cuTensorMapEncodeIm2col, cuTensorMapEncodeTiled,
 };
-use std::{ffi::c_void, sync::Arc};
+use std::{collections::HashMap, ffi::c_void, sync::Arc};
 
 /// The CUDA device's server with cross-stream deferred batch JIT compilation.
 pub type CudaServer = DeferredServer<CudaComputeServer>;
 
 #[derive(Debug)]
 pub struct CudaComputeServer {
-    ctx: CudaContext,
     device_id: DeviceId,
     streams: MultiStream<CudaEventStreamSyncer>,
     utilities: Arc<ServerUtilities>,
@@ -64,6 +64,11 @@ pub struct CudaComputeServer {
     /// buffers it retained). Referencing graphs by id keeps the raw
     /// `CUgraphExec` inside the server, never boxed across the actor boundary.
     graphs: Captures,
+    /// Loaded CUDA modules referenced by live captured graphs, keeping each `CUmodule` alive
+    /// until `graph_destroy` destroys the executable. Keyed Usage: insert on `end_capture`,
+    /// remove on `graph_destroy`.
+    graph_modules: HashMap<GraphId, Box<[Arc<CudaModule>]>>,
+    ctx: CudaContext,
 }
 
 impl Drop for CudaComputeServer {
@@ -79,8 +84,12 @@ impl Drop for CudaComputeServer {
             if let Ok(mut command) = self.issue_command(stream_id) {
                 let _ = command.memory_cleanup();
             }
+            if let Some(stream) = self.streams.get_mut(&stream_id) {
+                stream.capturing_modules.clear();
+            }
         }
         self.graphs.clear();
+        self.graph_modules.clear();
     }
 }
 
@@ -190,14 +199,18 @@ impl Server for CudaComputeServer {
     fn compile_queued(&mut self) {
         self.unsafe_set_current();
         self.ctx.compile_queued();
+        self.drain_retired_modules_if_idle();
     }
 
     fn flush(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         // A flush reports nothing: a failure lives on the buffers the work
         // left unwritten, and a read of one of them is what surfaces it.
-        let mut command = self.issue_command(stream_id)?;
-        command.flush_drops();
-        command.flush_storage();
+        {
+            let mut command = self.issue_command(stream_id)?;
+            command.flush_drops();
+            command.flush_storage();
+        }
+        self.drain_retired_modules_if_idle();
 
         Ok(())
     }
@@ -224,28 +237,22 @@ impl Server for CudaComputeServer {
 
     fn begin_capture(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
         let mut command = self.issue_command(stream_id)?;
-        Window::on(&mut command).begin()
+        Window::on(&mut command).begin()?;
+        command.stream().capturing_modules.clear();
+        Ok(())
     }
 
     fn end_capture(&mut self, stream_id: StreamId) -> Result<GraphId, ServerError> {
         let id = GraphId::new();
-        let instantiated = {
+        let (instantiated, modules) = {
             let mut command = self.issue_command(stream_id)?;
-            Window::on(&mut command).instantiate(stream_id, id)
+            let instantiated = Window::on(&mut command).instantiate(stream_id, id);
+            let modules = command.stream().drain_capturing_modules();
+            (instantiated, modules)
         };
         match instantiated {
-            Ok(graph) => {
-                self.graphs.insert(id, graph);
-                Ok(id)
-            }
-            // No graph is handed back, so the recorded launches never run:
-            // every buffer they were given is left as it was. The caller gets
-            // the error below; the taint is what makes a read of one of those
-            // buffers fail on some other stream, which heard nothing.
-            Err(Refused { error, written }) => {
-                self.streams.taint(error.clone(), written.iter());
-                Err(error)
-            }
+            Ok(graph) => self.finish_captured_graph(id, graph, modules),
+            Err(refused) => self.reject_captured_graph(refused, modules),
         }
     }
 
@@ -285,6 +292,8 @@ impl Server for CudaComputeServer {
         let synced = cubecl_environment::future::block_on(self.sync(Vec::new(), stream_id));
         let stream = self.streams.get_mut(&stream_id);
         self.graphs.destroy(graph, stream);
+        self.graph_modules.remove(&graph);
+        self.drain_retired_modules_if_idle();
         if let Err(err) = synced {
             // Claimed rather than reported at large: work on this stream that
             // shares no buffer with the graph has nothing to do with this and
@@ -371,8 +380,13 @@ impl Server for CudaComputeServer {
     }
 
     fn memory_cleanup(&mut self, stream_id: StreamId) -> Result<(), ServerError> {
-        let mut command = self.issue_command(stream_id)?;
-        command.memory_cleanup()
+        {
+            let mut command = self.issue_command(stream_id)?;
+            command.memory_cleanup()?;
+        }
+        self.ctx.kernels_mut().evict_unrecorded();
+        self.drain_retired_modules_if_idle();
+        Ok(())
     }
 
     fn memory_available(&mut self, _stream_id: StreamId) -> Option<u64> {
@@ -665,7 +679,43 @@ impl CudaComputeServer {
             utilities: Arc::new(utilities),
             collectives: Collectives::new(device_id),
             graphs: Captures::default(),
+            graph_modules: HashMap::new(),
             ctx,
+        }
+    }
+
+    fn finish_captured_graph(
+        &mut self,
+        id: GraphId,
+        graph: cubecl_server::command::Graph<Cuda>,
+        modules: Box<[Arc<CudaModule>]>,
+    ) -> Result<GraphId, ServerError> {
+        self.graphs.insert(id, graph);
+        self.graph_modules.insert(id, modules);
+        self.drain_retired_modules_if_idle();
+        Ok(id)
+    }
+
+    fn reject_captured_graph(
+        &mut self,
+        Refused { error, written }: Refused,
+        modules: Box<[Arc<CudaModule>]>,
+    ) -> Result<GraphId, ServerError> {
+        // No graph is handed back, so the recorded launches never run:
+        // every buffer they were given is left as it was. The caller gets
+        // the error below; the taint is what makes a read of one of those
+        // buffers fail on some other stream, which heard nothing.
+        drop(modules);
+        self.drain_retired_modules_if_idle();
+        self.streams.taint(error.clone(), written.iter());
+        Err(error)
+    }
+
+    /// Synchronizes the CUDA context and unloads retired `CUmodule` handles whenever no stream is
+    /// actively capturing a CUDA graph.
+    fn drain_retired_modules_if_idle(&mut self) {
+        if !self.utilities.captures.any_recording() {
+            self.ctx.drain_retired_modules();
         }
     }
 
@@ -1296,7 +1346,9 @@ impl DeferredRunner for CudaComputeServer {
         id: &ArtifactId<()>,
     ) -> Result<CudaCompiledKernel, LaunchError> {
         self.unsafe_set_current();
-        self.ctx.load_kernel(kernel, id)
+        let loaded = self.ctx.load_kernel(kernel, id);
+        self.drain_retired_modules_if_idle();
+        loaded
     }
 
     fn load_owned_kernel(
@@ -1305,7 +1357,9 @@ impl DeferredRunner for CudaComputeServer {
         id: &ArtifactId<()>,
     ) -> Result<CudaCompiledKernel, LaunchError> {
         self.unsafe_set_current();
-        self.ctx.load_owned_kernel(kernel, id)
+        let loaded = self.ctx.load_owned_kernel(kernel, id);
+        self.drain_retired_modules_if_idle();
+        loaded
     }
 
     unsafe fn dispatch_loaded(

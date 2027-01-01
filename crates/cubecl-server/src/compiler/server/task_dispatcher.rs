@@ -8,9 +8,15 @@ use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use std::{
     sync::{Condvar, Mutex, MutexGuard, PoisonError},
     thread::JoinHandle,
+    time::Duration,
 };
 
 type QueuedTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// Duration a compilation worker thread waits with an empty queue before exiting so idle
+/// compiler threads release their thread-local C++/LLVM/driver allocator arenas back to the OS.
+#[cfg(multi_threading)]
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Dispatches compilation tasks to either a fixed-size lazy worker pool (enforcing
 /// `active_workers + active_inline_permits <= worker_count` with inline priority) or
@@ -26,11 +32,7 @@ impl TaskDispatcher {
     pub fn with_worker_count(worker_count: usize) -> Self {
         #[cfg(multi_threading)]
         {
-            Self {
-                scheduler: Some(Arc::new(SlotScheduler::with_worker_count(
-                    worker_count.max(1),
-                ))),
-            }
+            Self::with_worker_count_and_idle_timeout(worker_count, WORKER_IDLE_TIMEOUT)
         }
         #[cfg(not(multi_threading))]
         {
@@ -76,6 +78,18 @@ impl TaskDispatcher {
             return scheduler.schedule_inline(work);
         }
         work()
+    }
+}
+
+#[cfg(multi_threading)]
+impl TaskDispatcher {
+    fn with_worker_count_and_idle_timeout(worker_count: usize, idle_timeout: Duration) -> Self {
+        Self {
+            scheduler: Some(Arc::new(SlotScheduler::with_worker_count(
+                worker_count.max(1),
+                idle_timeout,
+            ))),
+        }
     }
 }
 
@@ -136,12 +150,30 @@ fn run_worker_loop(scheduler: Arc<SlotScheduler>) {
         };
         task();
     }
+    scheduler.trim_heap_if_quiescent();
 }
+
+/// Releases free heap pages held by glibc arenas back to the OS once all compiler workers go idle.
+#[cfg(all(multi_threading, target_os = "linux", target_env = "gnu"))]
+fn trim_process_heap() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> core::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc heap-reclamation call with no pointer
+    // arguments.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(all(multi_threading, not(all(target_os = "linux", target_env = "gnu"))))]
+fn trim_process_heap() {}
 
 /// Coordinates the shared task queue and inline-priority execution slots across threads.
 #[cfg(multi_threading)]
 struct SlotScheduler {
     worker_count: usize,
+    idle_timeout: Duration,
     queuer: Mutex<TaskQueuer>,
     available: Condvar,
 }
@@ -171,9 +203,10 @@ impl SlotScheduler {
 
 #[cfg(multi_threading)]
 impl SlotScheduler {
-    fn with_worker_count(worker_count: usize) -> Self {
+    fn with_worker_count(worker_count: usize, idle_timeout: Duration) -> Self {
         Self {
             worker_count,
+            idle_timeout,
             queuer: Mutex::new(TaskQueuer::with_worker_count(worker_count)),
             available: Condvar::new(),
         }
@@ -200,7 +233,40 @@ impl SlotScheduler {
     }
 
     fn take_next(&self) -> Option<QueuedTask> {
-        self.wait_for(self.lock_queuer(), TaskQueuer::try_take_next)
+        let mut queuer = self.lock_queuer();
+        loop {
+            if let Some(decision) = queuer.try_take_next() {
+                return decision;
+            }
+            let (guard, wait_result) = self
+                .available
+                .wait_timeout(queuer, self.idle_timeout)
+                .unwrap_or_else(PoisonError::into_inner);
+            queuer = guard;
+            if let Some(decision) = queuer.try_take_next() {
+                return decision;
+            }
+            if wait_result.timed_out() && queuer.try_retire_idle_worker() {
+                return None;
+            }
+        }
+    }
+
+    fn trim_heap_if_quiescent(&self) {
+        let quiescent = {
+            let queuer = self.lock_queuer();
+            queuer.spawned_worker_count == 0 && queuer.active_count == 0 && queuer.tasks.is_empty()
+        };
+        if quiescent {
+            trim_process_heap();
+        }
+    }
+
+    fn reap_finished_workers(&self) {
+        let finished = self.lock_queuer().take_finished_workers();
+        for handle in finished {
+            let _ = handle.join();
+        }
     }
 
     fn pop_worker(&self) -> Option<JoinHandle<()>> {
@@ -208,6 +274,7 @@ impl SlotScheduler {
     }
 
     fn spawn_worker(self: &Arc<Self>) {
+        self.reap_finished_workers();
         let scheduler = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name(alloc::string::String::from("cubecl-compiler"))
@@ -284,8 +351,8 @@ impl SlotScheduler {
 struct TaskQueuer {
     /// Pending worker tasks in FIFO order. Arrival Usage: pushed at back, popped from front.
     tasks: VecDeque<QueuedTask>,
-    /// Spawned worker thread handles joined on drop. Arrival Usage: pushed on spawn, popped on
-    /// drop.
+    /// Spawned worker thread handles reaped on spawn and joined on drop. Arrival Usage: pushed
+    /// on spawn, popped on drop; Position Usage: indexed and swap-removed when finished.
     workers: Vec<JoinHandle<()>>,
     worker_count: usize,
     active_count: usize,
@@ -321,6 +388,27 @@ impl TaskQueuer {
             spawned_worker_count: 0,
             closed: false,
         }
+    }
+
+    fn try_retire_idle_worker(&mut self) -> bool {
+        if self.closed || !self.tasks.is_empty() {
+            return false;
+        }
+        self.spawned_worker_count = self.spawned_worker_count.saturating_sub(1);
+        true
+    }
+
+    fn take_finished_workers(&mut self) -> Vec<JoinHandle<()>> {
+        let mut finished = Vec::new();
+        let mut index = 0;
+        while index < self.workers.len() {
+            if self.workers[index].is_finished() {
+                finished.push(self.workers.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        finished
     }
 
     fn rollback_and_check_replacement(&mut self) -> bool {
@@ -565,6 +653,82 @@ mod tests {
                     .expect("replacement worker should drain queued task after panic"),
                 99
             );
+        }
+
+        #[test]
+        fn pool_executor_retires_idle_workers_after_timeout() {
+            let pool =
+                TaskDispatcher::with_worker_count_and_idle_timeout(2, Duration::from_millis(25));
+            let scheduler = Arc::clone(
+                pool.scheduler
+                    .as_ref()
+                    .expect("pooled dispatcher should have scheduler"),
+            );
+            let (tx, rx) = mpsc::channel();
+            pool.dispatch(Box::new(move || {
+                let _ = tx.send(1usize);
+            }));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while scheduler.lock_queuer().spawned_worker_count > 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "idle worker should retire after timeout"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        fn pool_executor_respawns_and_reaps_after_idle_retirement() {
+            let pool =
+                TaskDispatcher::with_worker_count_and_idle_timeout(2, Duration::from_millis(25));
+            let scheduler = Arc::clone(
+                pool.scheduler
+                    .as_ref()
+                    .expect("pooled dispatcher should have scheduler"),
+            );
+            let (tx, rx) = mpsc::channel();
+            pool.dispatch(Box::new(move || {
+                let _ = tx.send(1usize);
+            }));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while scheduler.lock_queuer().spawned_worker_count > 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "idle worker should retire after timeout"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            let (tx2, rx2) = mpsc::channel();
+            pool.dispatch(Box::new(move || {
+                let _ = tx2.send(2usize);
+            }));
+            assert_eq!(rx2.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+            assert!(scheduler.lock_queuer().workers.len() <= 2);
+        }
+
+        #[test]
+        fn task_queuer_refuses_idle_retirement_when_tasks_queued_or_closed() {
+            let mut queuer = TaskQueuer::with_worker_count(2);
+            queuer.queue(Box::new(|| {}));
+            assert!(
+                !queuer.try_retire_idle_worker(),
+                "worker should not retire while tasks remain queued"
+            );
+            assert_eq!(queuer.spawned_worker_count, 1);
+
+            queuer.tasks.clear();
+            queuer.closed = true;
+            assert!(
+                !queuer.try_retire_idle_worker(),
+                "worker should not retire via idle path once closed"
+            );
+            assert_eq!(queuer.spawned_worker_count, 1);
         }
     }
 }

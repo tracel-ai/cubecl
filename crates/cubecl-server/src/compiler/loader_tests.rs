@@ -81,11 +81,19 @@ struct FakeCompiler {
     persist_only_with_source: AtomicBool,
     lowered_on: Mutex<alloc::collections::BTreeMap<u32, String>>,
     finalized_on: Mutex<alloc::collections::BTreeMap<u32, String>>,
+    unloaded_in_flight: Option<Arc<(AtomicUsize, AtomicUsize)>>,
 }
 
 impl FakeCompiler {
     fn lowered(&self) -> usize {
         self.lowered.load(Ordering::Relaxed)
+    }
+
+    fn record_in_flight_start(&self) {
+        if let Some(counters) = &self.unloaded_in_flight {
+            let current = counters.0.fetch_add(1, Ordering::AcqRel) + 1;
+            counters.1.fetch_max(current, Ordering::AcqRel);
+        }
     }
 }
 
@@ -167,7 +175,10 @@ impl ArtifactCompiler for FakeCompiler {
                 reason: "refused".into(),
                 backtrace: BackTrace::capture(),
             }),
-            false => Ok(lowered.0),
+            false => {
+                self.record_in_flight_start();
+                Ok(lowered.0)
+            }
         }
     }
 
@@ -188,6 +199,22 @@ impl ArtifactCompiler for FakeCompiler {
 #[derive(Debug, Default)]
 struct FakeLoader {
     rejecting: Option<u32>,
+    unloaded_in_flight: Option<Arc<(AtomicUsize, AtomicUsize)>>,
+    load_delay: core::time::Duration,
+}
+
+impl FakeLoader {
+    fn wait_load_delay(&self) {
+        if !self.load_delay.is_zero() {
+            std::thread::sleep(self.load_delay);
+        }
+    }
+
+    fn record_in_flight_finish(&self) {
+        if let Some(counters) = &self.unloaded_in_flight {
+            counters.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl DeviceLoader for FakeLoader {
@@ -201,6 +228,8 @@ impl DeviceLoader for FakeLoader {
         _prepared: (),
         artifact: &u32,
     ) -> Result<u32, CompilationError> {
+        self.wait_load_delay();
+        self.record_in_flight_finish();
         match self.rejecting.is_some_and(|number| *loaded == id(number)) {
             true => Err(CompilationError::Validation {
                 reason: "rejected".into(),
@@ -1159,6 +1188,100 @@ fn evict_unrecorded_drops_tuning_only_kernels_and_keeps_work_kernels() {
         None,
         "tuning-only kernels are evicted"
     );
+}
+
+#[test]
+#[serial_test::serial(records)]
+fn compile_queued_bounds_in_flight_artifacts_to_window() {
+    let counters = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+    let compiler = Arc::new(FakeCompiler {
+        unloaded_in_flight: Some(Arc::clone(&counters)),
+        ..Default::default()
+    });
+    let loader_backend = FakeLoader {
+        rejecting: None,
+        unloaded_in_flight: Some(Arc::clone(&counters)),
+        load_delay: core::time::Duration::from_millis(5),
+    };
+    let mut loader = KernelLoader::open_for_test(
+        Arc::clone(&compiler),
+        Arc::new(DirectPreparation::new()),
+        loader_backend,
+        None,
+        ArtifactStorer::open(&PersistenceSpec::Disabled),
+        None,
+        SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        },
+        Arc::new(ServerLogger::default()),
+        CompilationService::with_worker_count(2),
+    );
+
+    for number in 0..20 {
+        loader.enqueue(Box::new(Numbered(number)), ());
+    }
+    loader.compile_queued();
+
+    assert_eq!(compiler.lowered(), 20);
+    assert_eq!(counters.0.load(Ordering::Acquire), 0);
+    assert!(
+        counters.1.load(Ordering::Acquire) <= 4,
+        "at most 2 * worker_count (4) compiled artifacts should sit unloaded at once, saw {}",
+        counters.1.load(Ordering::Acquire)
+    );
+}
+
+#[test]
+#[serial_test::serial(records)]
+fn clear_drops_loaded_kernels_and_forces_recompilation() {
+    let mut r = simple_rig(2);
+    assert_eq!(r.loader.load(&Numbered(1), &id(1)).unwrap(), 1);
+    assert_eq!(r.compiler.lowered(), 1);
+
+    r.loader.clear();
+    assert_eq!(r.loader.get(&id(1)), None);
+
+    assert_eq!(r.loader.load(&Numbered(1), &id(1)).unwrap(), 1);
+    assert_eq!(r.compiler.lowered(), 2);
+}
+
+#[test]
+#[serial_test::serial(records)]
+fn load_with_long_queue_deduplicates_shared_source_across_window_boundaries() {
+    let compiler = Arc::new(FakeCompiler::default());
+    compiler.shared_source.store(true, Ordering::Relaxed);
+    let mut loader = KernelLoader::open_for_test(
+        Arc::clone(&compiler),
+        Arc::new(DirectPreparation::new()),
+        FakeLoader::default(),
+        None,
+        ArtifactStorer::open(&PersistenceSpec::Disabled),
+        None,
+        SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        },
+        Arc::new(ServerLogger::default()),
+        CompilationService::with_worker_count(2),
+    );
+
+    // Queue 12 kernels (> 2 * worker_count = 4) sharing one reusable source without persistence,
+    // plus a borrowed kernel, verifying `batch_receipts` keeps the shared source slot alive
+    // across window boundaries.
+    for number in 0..12 {
+        loader.enqueue(Box::new(Numbered(number)), ());
+    }
+    loader.load(&Numbered(12), &id(12)).unwrap();
+
+    assert_eq!(
+        compiler.finalized.load(Ordering::Relaxed),
+        1,
+        "shared source should finalize once across all window slices in the batch"
+    );
+    for number in 0..=12 {
+        assert!(loader.get(&id(number)).is_some());
+    }
 }
 
 #[cfg(compilation_cache)]

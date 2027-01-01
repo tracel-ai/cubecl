@@ -49,6 +49,10 @@ struct PendingBatchEntry<V> {
     pub purpose: LaunchPurpose,
 }
 
+/// Maximum concurrent in-flight compilations per worker submitted at once during a batch so
+/// workers stay saturated without hoarding hundreds of compiled artifacts ahead of device loading.
+const IN_FLIGHT_WINDOW_PER_WORKER_COUNT: usize = 2;
+
 /// Orchestrates hot-path cache hits, queueing, pipelined batch compilation, register-spill
 /// refusal, work-use tracking, and statistics recording for one device.
 pub struct KernelResolver<L: DeviceLoader> {
@@ -64,6 +68,10 @@ pub struct KernelResolver<L: DeviceLoader> {
     /// Failures from the latest batch kept until reported by their own launch or cleared by the
     /// next batch. Keyed Usage: lookup, insert, remove, and clear.
     failed: HashMap<ArtifactId<VariantOf<L>>, LaunchError>,
+    /// Reusable per-request metadata slots for the active compilation batch. Scratch Usage.
+    batch_entries: Vec<Option<PendingBatchEntry<VariantOf<L>>>>,
+    /// Reusable shared-source receipt holds kept until the active batch settles. Scratch Usage.
+    batch_receipts: Vec<CompilationReceipt<ArtifactOf<L>, StoredOf<L>>>,
     spill_refusal: SpillRefusal,
 }
 
@@ -94,6 +102,8 @@ impl<L: DeviceLoader> KernelResolver<L> {
             work,
             queue: KernelQueuer::new(),
             failed: HashMap::new(),
+            batch_entries: Vec::new(),
+            batch_receipts: Vec::new(),
             spill_refusal: SpillRefusal {
                 everywhere: config.compilation.refuse_register_spills,
                 in_races: config.compilation.refuse_register_spills_in_races,
@@ -194,6 +204,11 @@ impl<L: DeviceLoader> KernelResolver<L> {
     pub fn evict_unrecorded(&mut self) {
         self.loaded.evict_unrecorded();
     }
+
+    /// Drops every loaded kernel from the in-memory cache.
+    pub fn clear(&mut self) {
+        self.loaded.clear();
+    }
 }
 
 #[cfg(test)]
@@ -227,6 +242,8 @@ impl<L: DeviceLoader> KernelResolver<L> {
             work,
             queue: KernelQueuer::new(),
             failed: HashMap::new(),
+            batch_entries: Vec::new(),
+            batch_receipts: Vec::new(),
             spill_refusal,
         }
     }
@@ -362,11 +379,19 @@ impl<L: DeviceLoader> KernelResolver<L> {
         let batch_span = Span::new();
         let options = self.submission_options();
         let (sender, mut receiver) = BatchReceiver::channel_with_expected_count(queued_count);
-        let mut entries = Vec::with_capacity(kernel_count);
+        self.reset_batch_scratch(kernel_count);
 
-        self.submit_queued_items(queued, options, &mut entries, sender);
+        // Stream queued compilations through a bounded in-flight window so at most a small
+        // multiple of `worker_count` artifacts sit in RAM at once while workers stay busy.
+        let window_limit = self
+            .service
+            .worker_count()
+            .saturating_mul(IN_FLIGHT_WINDOW_PER_WORKER_COUNT)
+            .max(1);
+        let mut pending = queued.into_iter().enumerate();
+        let mut sender = self.submit_initial_window(&mut pending, window_limit, options, sender);
         let asked_completed = borrowed.map(|(kernel, id, purpose)| {
-            self.submit_borrowed_item(queued_count, kernel, id, purpose, options, &mut entries)
+            self.submit_borrowed_item(queued_count, kernel, id, purpose, options)
         });
 
         // Drain queued items before settling `asked_completed` so any shared reusable source
@@ -374,62 +399,104 @@ impl<L: DeviceLoader> KernelResolver<L> {
         // persistent caching is disabled.
         let mut stored = false;
         let mut compiled_count = 0usize;
-        let mut batch_receipts = Vec::with_capacity(kernel_count);
-        for completed in core::iter::from_fn(|| receiver.next_completed()).chain(asked_completed) {
-            self.settle_and_accumulate(
-                &mut entries,
-                &mut batch_receipts,
-                completed,
-                &mut stored,
-                &mut compiled_count,
-            );
+        while let Some(completed) = receiver.next_completed() {
+            self.settle_and_accumulate(completed, &mut stored, &mut compiled_count);
+            sender = self.submit_next_queued(&mut pending, options, sender);
         }
-        drop(batch_receipts);
+        drop(sender);
+        self.settle_optional_item(asked_completed, &mut stored, &mut compiled_count);
+        self.clear_batch_scratch();
 
         let thread_count = self.service.worker_count().min(compiled_count).max(1);
         CompilationRecording::record_batch(batch_span, kernel_count, thread_count, stored);
     }
 
-    fn submit_queued_items(
-        &self,
-        queued: Vec<QueuedKernel<VariantOf<L>>>,
+    fn reset_batch_scratch(&mut self, kernel_count: usize) {
+        self.batch_entries.clear();
+        self.batch_entries.resize_with(kernel_count, || None);
+        self.batch_receipts.clear();
+    }
+
+    fn clear_batch_scratch(&mut self) {
+        self.batch_entries.clear();
+        self.batch_receipts.clear();
+    }
+
+    fn submit_initial_window(
+        &mut self,
+        pending: &mut core::iter::Enumerate<alloc::vec::IntoIter<QueuedKernel<VariantOf<L>>>>,
+        window_limit: usize,
         options: SubmissionOptions,
-        entries: &mut Vec<Option<PendingBatchEntry<VariantOf<L>>>>,
         sender: CompletionSender<ArtifactOf<L>, StoredOf<L>, PreparedOf<L>>,
+    ) -> Option<CompletionSender<ArtifactOf<L>, StoredOf<L>, PreparedOf<L>>> {
+        for (request_index, item) in pending.by_ref().take(window_limit) {
+            self.submit_queued_item(request_index, item, options, &sender);
+        }
+        (pending.len() != 0).then_some(sender)
+    }
+
+    fn submit_next_queued(
+        &mut self,
+        pending: &mut core::iter::Enumerate<alloc::vec::IntoIter<QueuedKernel<VariantOf<L>>>>,
+        options: SubmissionOptions,
+        sender: Option<CompletionSender<ArtifactOf<L>, StoredOf<L>, PreparedOf<L>>>,
+    ) -> Option<CompletionSender<ArtifactOf<L>, StoredOf<L>, PreparedOf<L>>> {
+        let sender = sender?;
+        let (request_index, item) = pending.next()?;
+        self.submit_queued_item(request_index, item, options, &sender);
+        (pending.len() != 0).then_some(sender)
+    }
+
+    fn settle_optional_item(
+        &mut self,
+        completed: Option<CompletedItem<ArtifactOf<L>, StoredOf<L>, PreparedOf<L>>>,
+        stored: &mut bool,
+        compiled_count: &mut usize,
     ) {
-        for (request_index, item) in queued.into_iter().enumerate() {
-            push_batch_entry(
-                entries,
-                item.id.clone(),
-                item.kernel.name(),
-                item.registration,
-                item.purpose,
-            );
-            self.service.coordinator().coordinate_owned(
-                &self.scope,
-                request_index,
-                item.id,
-                item.kernel,
-                Arc::clone(&self.compiler),
-                Arc::clone(&self.preparer),
-                Arc::clone(&self.logger),
-                options,
-                sender.clone(),
-            );
+        if let Some(completed) = completed {
+            self.settle_and_accumulate(completed, stored, compiled_count);
         }
     }
 
+    fn submit_queued_item(
+        &mut self,
+        request_index: usize,
+        item: QueuedKernel<VariantOf<L>>,
+        options: SubmissionOptions,
+        sender: &CompletionSender<ArtifactOf<L>, StoredOf<L>, PreparedOf<L>>,
+    ) {
+        set_batch_entry(
+            &mut self.batch_entries,
+            request_index,
+            item.id.clone(),
+            item.kernel.name(),
+            item.registration,
+            item.purpose,
+        );
+        self.service.coordinator().coordinate_owned(
+            &self.scope,
+            request_index,
+            item.id,
+            item.kernel,
+            Arc::clone(&self.compiler),
+            Arc::clone(&self.preparer),
+            Arc::clone(&self.logger),
+            options,
+            sender.clone(),
+        );
+    }
+
     fn submit_borrowed_item(
-        &self,
+        &mut self,
         request_index: usize,
         kernel: &dyn CubeKernel,
         id: &ArtifactId<VariantOf<L>>,
         purpose: LaunchPurpose,
         options: SubmissionOptions,
-        entries: &mut Vec<Option<PendingBatchEntry<VariantOf<L>>>>,
     ) -> CompletedItem<ArtifactOf<L>, StoredOf<L>, PreparedOf<L>> {
-        push_batch_entry(
-            entries,
+        set_batch_entry(
+            &mut self.batch_entries,
+            request_index,
             id.clone(),
             kernel.name(),
             KernelRegistration::register(),
@@ -449,8 +516,6 @@ impl<L: DeviceLoader> KernelResolver<L> {
 
     fn settle_and_accumulate(
         &mut self,
-        entries: &mut [Option<PendingBatchEntry<VariantOf<L>>>],
-        batch_receipts: &mut Vec<CompilationReceipt<ArtifactOf<L>, StoredOf<L>>>,
         completed: CompletedItem<ArtifactOf<L>, StoredOf<L>, PreparedOf<L>>,
         stored: &mut bool,
         compiled_count: &mut usize,
@@ -463,30 +528,26 @@ impl<L: DeviceLoader> KernelResolver<L> {
                 spill,
                 receipt,
                 trace,
-            } => self.settle_ready(
-                take_entry(entries, request_index),
-                artifact,
-                prepared,
-                spill,
-                receipt,
-                trace,
-                batch_receipts,
-            ),
+            } => {
+                let entry = take_entry(&mut self.batch_entries, request_index);
+                self.settle_ready(entry, artifact, prepared, spill, receipt, trace)
+            }
             CompletedItem::Spilled {
                 request_index,
                 report,
                 outcome,
-            } => self.settle_spilled(take_entry(entries, request_index), report, outcome),
+            } => {
+                let entry = take_entry(&mut self.batch_entries, request_index);
+                self.settle_spilled(entry, report, outcome)
+            }
             CompletedItem::Failed {
                 request_index,
                 error,
                 receipt,
-            } => self.settle_failed_item(
-                take_entry(entries, request_index),
-                error,
-                receipt,
-                batch_receipts,
-            ),
+            } => {
+                let entry = take_entry(&mut self.batch_entries, request_index);
+                self.settle_failed_item(entry, error, receipt)
+            }
             CompletedItem::RetryLocally { request_index } => unreachable!(
                 "RetryLocally should be handled inside ScopeTracker before reaching index {request_index}"
             ),
@@ -495,14 +556,22 @@ impl<L: DeviceLoader> KernelResolver<L> {
         *compiled_count += usize::from(ran_compiler);
     }
 
+    fn retain_shared_source_receipt(
+        &mut self,
+        receipt: CompilationReceipt<ArtifactOf<L>, StoredOf<L>>,
+    ) {
+        if receipt.holds_shared_source() {
+            self.batch_receipts.push(receipt);
+        }
+    }
+
     fn settle_failed_item(
         &mut self,
         entry: PendingBatchEntry<VariantOf<L>>,
         error: LaunchError,
         receipt: CompilationReceipt<ArtifactOf<L>, StoredOf<L>>,
-        batch_receipts: &mut Vec<CompilationReceipt<ArtifactOf<L>, StoredOf<L>>>,
     ) -> (bool, bool) {
-        batch_receipts.push(receipt);
+        self.retain_shared_source_receipt(receipt);
         if let Some(registration) = entry.registration {
             report_work_failure(
                 &registration.settle(KernelOutcome::Failed),
@@ -533,7 +602,6 @@ impl<L: DeviceLoader> KernelResolver<L> {
         self.record_load_refusal(id, purpose, settled, error, ran_compiler)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn settle_ready(
         &mut self,
         entry: PendingBatchEntry<VariantOf<L>>,
@@ -542,7 +610,6 @@ impl<L: DeviceLoader> KernelResolver<L> {
         spill: Option<SpillReport>,
         mut receipt: CompilationReceipt<ArtifactOf<L>, StoredOf<L>>,
         trace: CompilationTrace,
-        batch_receipts: &mut Vec<CompilationReceipt<ArtifactOf<L>, StoredOf<L>>>,
     ) -> (bool, bool) {
         let PendingBatchEntry {
             id,
@@ -567,7 +634,7 @@ impl<L: DeviceLoader> KernelResolver<L> {
         recording.worked(load_elapsed);
         let compiler = &self.compiler;
         let stored = receipt.confirm_loaded(|art| compiler.encode_stored(art));
-        batch_receipts.push(receipt);
+        self.retain_shared_source_receipt(receipt);
         if stored && let Some(settled) = settled.as_ref() {
             settled.record(KernelHandling::Stored);
         }
@@ -622,21 +689,23 @@ impl<L: DeviceLoader + core::fmt::Debug> core::fmt::Debug for KernelResolver<L> 
     }
 }
 
-/// Appends a pending device-thread batch entry with an opened environment recording.
-fn push_batch_entry<V>(
-    entries: &mut Vec<Option<PendingBatchEntry<V>>>,
+/// Records a pending device-thread batch entry at `request_index` with an opened environment
+/// recording.
+fn set_batch_entry<V>(
+    entries: &mut [Option<PendingBatchEntry<V>>],
+    request_index: usize,
     id: ArtifactId<V>,
     kernel_name: &'static str,
     registration: Option<KernelRegistration>,
     purpose: LaunchPurpose,
 ) {
-    entries.push(Some(PendingBatchEntry {
+    entries[request_index] = Some(PendingBatchEntry {
         recording: CompilationRecording::open(&id.kernel),
         kernel_name,
         id,
         registration,
         purpose,
-    }));
+    });
 }
 
 /// Settles `registration` for `outcome`, returning the settled handle and whether this outcome

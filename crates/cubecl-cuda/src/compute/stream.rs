@@ -1,4 +1,5 @@
 use crate::compute::context::RetainedContext;
+use crate::compute::cuda_module::CudaModule;
 use crate::compute::{
     events::{Fence, driver_error},
     storage::{cpu::PinnedMemoryStorage, gpu::GpuStorage},
@@ -37,6 +38,32 @@ pub struct Stream {
     /// scalars), on a storage of its own, apart from the memory tensors are
     /// carved from.
     pub info_memory: InfoMemory<GpuStorage>,
+    /// Loaded CUDA modules launched while this physical stream records a graph, drained into the
+    /// server's graph table when capture ends. Arrival Usage: pushed on recording launch, drained
+    /// in place on capture end.
+    pub capturing_modules: Vec<Arc<CudaModule>>,
+}
+
+impl Stream {
+    /// Retains `module` for the active capture on this physical stream if it is currently
+    /// recording and does not already hold this module.
+    pub fn retain_capturing_module(&mut self, module: &Arc<CudaModule>) {
+        if !self.capturing.is_recording() {
+            return;
+        }
+        if !self
+            .capturing_modules
+            .iter()
+            .any(|held| Arc::ptr_eq(held, module))
+        {
+            self.capturing_modules.push(Arc::clone(module));
+        }
+    }
+
+    /// Moves every module retained during the active capture out of this stream in place.
+    pub fn drain_capturing_modules(&mut self) -> Box<[Arc<CudaModule>]> {
+        self.capturing_modules.drain(..).collect()
+    }
 }
 
 impl Tainter for Stream {
@@ -170,6 +197,7 @@ impl EventStreamSyncer for CudaEventStreamSyncer {
                 &self.mem_props,
                 SlotReuse::StreamOrdered,
             ),
+            capturing_modules: Vec::new(),
         })
     }
 
