@@ -266,11 +266,20 @@ impl WgpuStorage {
     }
 }
 
-/// Creates a buffer, or on native returns [`IoError::OutOfMemory`] when the device has no room for it.
+/// Creates a buffer, returning [`IoError::BufferTooBig`] if `desc.size` exceeds
+/// `device.limits().max_buffer_size`, or on native [`IoError::OutOfMemory`] when the device has
+/// no room for it.
 fn create_wgpu_buffer(
     device: &wgpu::Device,
     desc: &wgpu::BufferDescriptor<'_>,
 ) -> Result<wgpu::Buffer, IoError> {
+    if desc.size > device.limits().max_buffer_size {
+        return Err(IoError::BufferTooBig {
+            size: desc.size,
+            backtrace: BackTrace::capture(),
+        });
+    }
+
     // The browser reports the failure asynchronously, to the device's uncaptured-error handler.
     #[cfg(target_family = "wasm")]
     return Ok(device.create_buffer(desc));
@@ -307,5 +316,47 @@ mod host_atomic_tests {
             refused,
             Err(ServerError::Io(IoError::HostMemoryRefused { .. }))
         ));
+    }
+
+    #[test]
+    fn buffer_over_max_buffer_size_returns_buffer_too_big() {
+        let instance = wgpu::Instance::default();
+        let adapter = cubecl_environment::future::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        )
+        .expect("an adapter should be available");
+        let (device, _queue) = cubecl_environment::future::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .expect("a device should be created");
+
+        let max_buffer_size = device.limits().max_buffer_size;
+        let Some(oversize) = max_buffer_size.checked_add(4) else {
+            return;
+        };
+
+        let err = super::create_wgpu_buffer(
+            &device,
+            &wgpu::BufferDescriptor {
+                label: None,
+                size: oversize,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+        )
+        .expect_err("buffer larger than max_buffer_size should fail instead of panicking");
+        assert!(matches!(err, IoError::BufferTooBig { size, .. } if size == oversize));
+
+        let properties =
+            cubecl_ir::MemoryDeviceProperties::new(max_buffer_size.saturating_mul(2), 32);
+        let mut aux = crate::mem_manager::AuxiliaryMemory::new(
+            &device,
+            &properties,
+            std::sync::Arc::new(cubecl_server::logging::ServerLogger::default()),
+        );
+        let err = aux
+            .reserve_staging(oversize)
+            .expect_err("staging reservation larger than max_buffer_size should fail");
+        assert!(matches!(err, IoError::BufferTooBig { size, .. } if size == oversize));
     }
 }

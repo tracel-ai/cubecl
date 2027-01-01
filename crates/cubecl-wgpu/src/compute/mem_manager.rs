@@ -83,6 +83,14 @@ impl AuxiliaryMemory {
         properties: &MemoryDeviceProperties,
         logger: Arc<ServerLogger>,
     ) -> Self {
+        // Staging buffers are plain wgpu buffers (`vk_storage = false`), so they cannot exceed
+        // `device.limits().max_buffer_size` even when Vulkan `shader64_bit_indexing` allows larger
+        // main-memory pages.
+        let mut staging_properties = properties.clone();
+        staging_properties.max_page_size = staging_properties
+            .max_page_size
+            .min(device.limits().max_buffer_size);
+
         // A mapped buffer is mapped whole, so two reads cannot share one.
         let staging = MemoryManagement::staging(
             WgpuStorage::new(
@@ -90,7 +98,7 @@ impl AuxiliaryMemory {
                 BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                 false,
             ),
-            properties,
+            &staging_properties,
             logger,
             STAGING,
         );
