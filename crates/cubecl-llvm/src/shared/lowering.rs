@@ -11,8 +11,11 @@ use crate::{
 ///
 /// # Assumptions
 ///
-/// - Implementors overriding [`Self::codec_passes`] pass `fast_f16 = true` only when the target
-///   supports native `f16` arithmetic, comparisons, and selects while preserving `f16` subnormals.
+/// - When an implementor overriding [`Self::codec_passes`] passes `fast_f16 = true`, the target
+///   supports native `f16` arithmetic, comparisons, selects, and `u16`/`u32`↔`f16`, `u32`↔`f32`,
+///   and `u16`↔`bf16` bitcasts, preserves `f16` subnormals across arithmetic and widening to
+///   wider floats (`f32`, `f64`, `tf32`), and quiets `f16` signaling NaNs on `f16 -> f32`
+///   widening when quiet `bf16` NaNs are required.
 pub trait TargetLowering {
     /// Runs before shared optimizations.
     fn prologue(&self, passes: &mut OpPass<FuncOp, Passes>);

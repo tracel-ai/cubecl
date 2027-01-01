@@ -324,18 +324,29 @@ pub fn run_blocks(
     comptime!(RunBlocks::new(space, order, width, elem_bits, &fill))
 }
 
-/// Cooperatively fills a whole unmasked `AlongRun` stage `this` (`vector_size == 1`) from a
-/// direct unscaled `Plain` or `Packed` (no scales or codebook) memory window `src`, transposing
-/// each source block in registers before storing `R`-wide vectors along the contracted run.
+/// Cooperatively fills an [`AlongRun`](StageOrder::AlongRun) stage `this` from a memory window
+/// `src`, transposing each source block in registers before storing [`RunBlocks::run`]-wide
+/// vectors along the contracted run.
 ///
-/// Assumes `src` has no scales or codebook, its innermost extent is a multiple of `SW`, and
-/// `this`'s `AlongRun` `run` divides the padded row pitch.
+/// # Assumptions
+///
+/// - `src` is a direct, addressed, unscaled, unplaced
+///   [`Plain`](crate::operand::packing::Packing::Plain) or non-index
+///   [`Packed`](crate::operand::packing::Packing::Packed) memory window with
+///   `SW == src.store().vector_size()` dividing the innermost extent of `space`.
+/// - `this` is a whole, unmasked, direct, addressed [`StageOrder::AlongRun`] stage with
+///   `vector_size == 1`, static `space` extents, and `run` dividing its padded row pitch.
+/// - Entered cooperatively by all units named by `this.access().copy`.
 #[cube]
 pub fn fill_transposed<T: Numeric, SW: Size>(
     this: &mut Memory,
     src: &Memory,
     #[comptime] space: &Space,
 ) {
+    comptime!(assert!(
+        !src.store().is_placed(),
+        "Memory::fill_transposed: placed packed source should not be transposed without lifting"
+    ));
     let check = comptime!(src.access().overhang.masks());
     let sw = SW::value();
     comptime!(fill_extent(space, sw, sw, check));
@@ -504,5 +515,104 @@ mod tests {
         let fill = Level::copied_by_cube(4);
         let blocks = blocks_for_units(4);
         assert_eq!(blocks.fetched_lines(&fill), Some(8));
+    }
+
+    fn expand_fill_transposed_packed(placed: bool) -> Scope {
+        use crate::layout::row_arrangement::base::RowChunks;
+        use crate::operand::packing::{Field, Packing};
+        use crate::stage::base::StageStorage;
+        use crate::test_scope::test_scope;
+        use crate::tile::kind::base::TileKindExpand;
+        use crate::tile::kind::memory::stage::{SmemStage, StageOwner};
+        use cubecl::ir::types::Fp8Format;
+
+        let scope = test_scope();
+        let (space, order) = along_k();
+        let dst_storage = StageStorage::Tiled {
+            block: vec![(K, 16), (N, 16)],
+            chunks: RowChunks::Padded,
+            order,
+        };
+        let mut dst_tile = Memory::__expand_smem::<half::f16>(&scope, &space, 1, dst_storage, 64);
+        let TileKindExpand::Memory(dst) = dst_tile.kind_mut() else {
+            panic!("expected memory tile for destination stage");
+        };
+        let src_stage = SmemStage {
+            space: space.clone(),
+            vector_size: 8,
+            storage: StageStorage::STRIDED,
+            units: Some(64),
+            alignment: None,
+            owner: StageOwner::CUBE,
+        };
+        let src_tile = Memory::__expand_smem_packed::<u32>(
+            &scope,
+            &src_stage,
+            Packing::Packed {
+                field: Field::Fp8(Fp8Format::E4M3),
+            },
+        );
+        let src_tile = if placed {
+            src_tile.__expand_placed_method(&scope)
+        } else {
+            src_tile
+        };
+        let TileKindExpand::Memory(src) = src_tile.kind() else {
+            panic!("expected memory tile for packed source");
+        };
+        super::fill_transposed::expand::<half::f16, Const<8>>(&scope, dst, src, &space);
+        scope
+    }
+
+    #[test]
+    fn fill_transposed_expands_for_unscaled_packed_source() {
+        use cubecl_ir::dialect::{
+            base::OperationPtrExt,
+            general::{CastOp, ReinterpretCastOp},
+            memory::{LoadOp, StoreOp},
+        };
+        use pliron::{
+            graph::walkers::{
+                IRNode, WALKCONFIG_PREORDER_FORWARD, uninterruptible::immutable::walk_op,
+            },
+            op::Op,
+        };
+
+        let scope = expand_fill_transposed_packed(false);
+        let ctx = scope.ctx();
+        let mut counts = (0usize, 0usize, 0usize);
+        walk_op(
+            ctx,
+            &mut counts,
+            &WALKCONFIG_PREORDER_FORWARD,
+            scope.state().entry_func.get_operation(),
+            |ctx, (loads, unpacks, stores), node| {
+                let IRNode::Operation(op) = node else {
+                    return;
+                };
+                if op.is_op::<LoadOp>(ctx) {
+                    *loads += 1;
+                }
+                if op.is_op::<CastOp>(ctx) || op.is_op::<ReinterpretCastOp>(ctx) {
+                    *unpacks += 1;
+                }
+                if op.is_op::<StoreOp>(ctx) {
+                    *stores += 1;
+                }
+            },
+        );
+        let (loads, unpacks, stores) = counts;
+        assert!(loads > 0, "expected packed source loads to be emitted");
+        assert!(unpacks > 0, "expected packed unpack ops to be emitted");
+        assert!(
+            stores > 0,
+            "expected transposed vector stores to be emitted"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "placed packed source should not be transposed without lifting")]
+    fn fill_transposed_panics_on_placed_packed_source() {
+        let _ = expand_fill_transposed_packed(true);
     }
 }

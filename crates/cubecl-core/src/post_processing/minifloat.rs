@@ -11,7 +11,7 @@ use cubecl_ir::{
     },
     interfaces::TypedExt,
     prelude::*,
-    types::{Fp8Format, scalar::BFloat16Type},
+    types::Fp8Format,
 };
 use half::{bf16, f16};
 use pliron::r#type::TypeHandle;
@@ -437,9 +437,10 @@ pub type LowerMinifloatCastPass = MatchRewritePass<LowerMinifloatCast>;
 ///
 /// - When `half` is `true`, the target supports native `f16` arithmetic, comparisons, selects, and
 ///   `u16`/`u32`↔`f16`, `u32`↔`f32`, and `u16`↔`bf16` bitcasts, preserves `f16` subnormals across
-///   arithmetic and `f16 -> f32` widening (no `f16` FTZ/DAZ; `e4m3` subnormals place as `f16`
-///   subnormals down to `2^-17` before the lift multiply, and `e5m2` subnormals widen directly),
-///   and quiets `f16` signaling NaNs on `f16 -> f32` widening when quiet `bf16` NaNs are required.
+///   arithmetic and widening to wider floats (`f32`, `f64`, `tf32`) (no `f16` FTZ/DAZ; `e4m3`
+///   subnormals place as `f16` subnormals down to `2^-17` before the lift multiply, and `e5m2`
+///   subnormals widen directly), and quiets `f16` signaling NaNs on `f16 -> f32` widening when
+///   quiet `bf16` NaNs are required.
 /// - When `container` is [`Fp8Container::Words`], fp8 vectors have a lane count divisible by 4.
 ///
 /// # Guarantees
@@ -502,8 +503,8 @@ impl MatchRewrite for LowerMinifloatCast {
 
 impl LowerMinifloatCast {
     /// Decodes an emulated `format` input `value` to `f16` or `bf16` (when `half` is set, `format`
-    /// places on `f16`, and `result_ty` is a non-minifloat float) or `f32`. Assumes size `N` is
-    /// registered on `scope` to `value`'s lane count.
+    /// places on `f16`, and `result_ty` is a float) or `f32`. Assumes size `N` is registered on
+    /// `scope` to `value`'s lane count.
     fn decode(
         &self,
         scope: &Scope,
@@ -511,19 +512,9 @@ impl LowerMinifloatCast {
         format: Fp8Format,
         result_ty: TypeHandle,
     ) -> Value {
-        let to_float = result_ty.scalar_ty(scope.ctx()).is_float(scope.ctx());
-        if self.half && fp8_places_on_f16(format) && to_float {
-            let f16_value = self.decode_to_f16(scope, value, format);
-            if result_ty
-                .scalar_ty(scope.ctx())
-                .deref(scope.ctx())
-                .is::<BFloat16Type>()
-            {
-                let f32_value =
-                    cast_value(scope, f16_value, Vector::<f32, N>::__expand_as_type(scope));
-                return f32_exact_to_bf16::expand::<N>(scope, f32_value.into()).read_value(scope);
-            }
-            return f16_value;
+        let result_scalar = result_ty.scalar_ty(scope.ctx());
+        if self.half && fp8_places_on_f16(format) && result_scalar.is_float(scope.ctx()) {
+            return self.decode_via_f16(scope, value, format, result_scalar);
         }
         let bits = self.byte_lanes(scope, value);
         match format {
@@ -533,9 +524,31 @@ impl LowerMinifloatCast {
         .read_value(scope)
     }
 
+    /// Decodes an emulated `format` input `value` through `f16` placement, narrowing directly to
+    /// `bf16` when `result_scalar` is `bf16` and returning `f16` otherwise.
+    ///
+    /// Assumes [`LowerMinifloatCast`]'s `half == true` assumptions, `fp8_places_on_f16(format)`,
+    /// and that size `N` is registered on `scope` to `value`'s lane count.
+    fn decode_via_f16(
+        &self,
+        scope: &Scope,
+        value: Value,
+        format: Fp8Format,
+        result_scalar: TypeHandle,
+    ) -> Value {
+        let f16_value = self.decode_to_f16(scope, value, format);
+        if !result_scalar.is_bfloat16(scope.ctx()) {
+            return f16_value;
+        }
+        let f32_value = cast_value(scope, f16_value, Vector::<f32, N>::__expand_as_type(scope));
+        f32_exact_to_bf16::expand::<N>(scope, f32_value.into()).read_value(scope)
+    }
+
     /// Decodes an emulated `format` input `value` into `Vector<f16, N>`, operating four codes per
-    /// word when `N` is word-aligned and lane by lane otherwise. Assumes size `N` is registered on
-    /// `scope` to `value`'s lane count.
+    /// word when `N` is word-aligned and lane by lane otherwise.
+    ///
+    /// Assumes [`LowerMinifloatCast`]'s `half == true` assumptions, `fp8_places_on_f16(format)`,
+    /// and that size `N` is registered on `scope` to `value`'s lane count.
     fn decode_to_f16(&self, scope: &Scope, value: Value, format: Fp8Format) -> Value {
         if N::__expand_value(scope).is_multiple_of(LANES_PER_WORD) {
             let words = reinterpret_value(scope, value, words_type(scope));
@@ -720,4 +733,252 @@ fn pack_words<N: Size, W: Size>(lanes: Vector<u32, N>) -> Vector<u32, W> {
         words.insert(index, word);
     }
     words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+    use cubecl_ir::{
+        AddressType,
+        dialect::{
+            bitwise::ShiftRightOp,
+            general::{PoisonOp, ReinterpretCastOp},
+            vector::VectorBroadcastOp,
+        },
+        interfaces::ConstantAttr,
+        settings::{Dim3, ExecutionMode, KernelSettings},
+        types::{
+            VectorType,
+            scalar::{BFloat16Type, Float8E4M3Type, Float8E5M2Type, Float16Type},
+        },
+    };
+    use pliron::{
+        attribute::attr_cast,
+        builtin::{op_interfaces::OneResultInterface, ops::ConstantOp},
+        linked_list::ContainsLinkedList,
+        pass::{AnalysisManager, Pass},
+    };
+
+    #[derive(Clone, Copy)]
+    enum TargetFloat {
+        F16,
+        Bf16,
+    }
+
+    fn lower_fp8_cast(
+        half: bool,
+        format: Fp8Format,
+        target: TargetFloat,
+        lanes: usize,
+    ) -> (Scope, Vec<Ptr<Operation>>) {
+        let scope = Scope::root(KernelSettings::new(
+            Dim3::new_single(),
+            ExecutionMode::Checked,
+            AddressType::U32,
+        ));
+        let entry_func = scope.state().entry_func;
+        let block = entry_func.get_entry_block(scope.ctx());
+        let src_scalar: TypeHandle = match format {
+            Fp8Format::E4M3 => Float8E4M3Type::get(scope.ctx()).into(),
+            Fp8Format::E5M2 => Float8E5M2Type::get(scope.ctx()).into(),
+            Fp8Format::UE8M0 => unreachable!("test uses only E4M3 or E5M2"),
+        };
+        let dst_scalar: TypeHandle = match target {
+            TargetFloat::F16 => Float16Type::get(scope.ctx()).into(),
+            TargetFloat::Bf16 => BFloat16Type::get(scope.ctx()).into(),
+        };
+        let src_ty: TypeHandle = VectorType::get(scope.ctx(), src_scalar, lanes).into();
+        let dst_ty: TypeHandle = VectorType::get(scope.ctx(), dst_scalar, lanes).into();
+
+        {
+            let ctx = scope.ctx_mut();
+            let input = PoisonOp::new(ctx, src_ty);
+            input.get_operation().insert_at_back(block, ctx);
+            let cast = CastOp::new(ctx, dst_ty, input.get_result(ctx));
+            cast.get_operation().insert_at_back(block, ctx);
+
+            let mut pass = LowerMinifloatCastPass::new(LowerMinifloatCast::new(
+                EnumSet::empty(),
+                half,
+                Fp8Container::Bytes,
+            ));
+            let mut analyses = AnalysisManager::default();
+            pass.run(entry_func.get_operation(), ctx, &mut analyses)
+                .unwrap();
+        }
+
+        let ops = block.deref(scope.ctx()).iter(scope.ctx()).collect();
+        (scope, ops)
+    }
+
+    fn has_cast(
+        ctx: &Context,
+        ops: &[Ptr<Operation>],
+        src_matches: impl Fn(TypeHandle) -> bool,
+        dst_matches: impl Fn(TypeHandle) -> bool,
+    ) -> bool {
+        ops.iter().any(|&op| {
+            op.is_op::<CastOp>(ctx)
+                && src_matches(op.operand(ctx, 0).scalar_ty(ctx))
+                && dst_matches(op.result(ctx).scalar_ty(ctx))
+        })
+    }
+
+    fn is_uint_of_bits(ctx: &Context, ty: TypeHandle, bits: usize) -> bool {
+        ty.is_unsigned_int(ctx) && ty.size_bits(ctx) == bits
+    }
+
+    fn has_fp8_reinterpret_to_uint(ctx: &Context, ops: &[Ptr<Operation>], bits: usize) -> bool {
+        ops.iter().any(|&op| {
+            op.is_op::<ReinterpretCastOp>(ctx)
+                && Fp8Format::of_type(ctx, op.operand(ctx, 0).scalar_ty(ctx)).is_some()
+                && is_uint_of_bits(ctx, op.result(ctx).scalar_ty(ctx), bits)
+        })
+    }
+
+    fn shift_const_is(ctx: &Context, value: Value, expected: u64) -> bool {
+        let value = match value
+            .defining_op()
+            .and_then(|def| def.as_op::<VectorBroadcastOp>(ctx))
+        {
+            Some(broadcast) => broadcast.input(ctx),
+            None => value,
+        };
+        let Some(const_op) = value
+            .defining_op()
+            .and_then(|def| def.as_op::<ConstantOp>(ctx))
+        else {
+            return false;
+        };
+        let Some(attr) = const_op.get_attr_builtin_constant_value(ctx) else {
+            return false;
+        };
+        attr_cast::<dyn ConstantAttr>(&**attr)
+            .and_then(|c| c.as_int(ctx))
+            .is_some_and(|int| int.to_u64() == expected)
+    }
+
+    fn has_bf16_bitcast_narrow(ctx: &Context, ops: &[Ptr<Operation>]) -> bool {
+        ops.iter().any(|&op| {
+            if !op.is_op::<ReinterpretCastOp>(ctx)
+                || !op.result(ctx).scalar_ty(ctx).is_bfloat16(ctx)
+                || !is_uint_of_bits(ctx, op.operand(ctx, 0).scalar_ty(ctx), 16)
+            {
+                return false;
+            }
+            let Some(narrow_cast) = op.operand(ctx, 0).defining_op() else {
+                return false;
+            };
+            if !narrow_cast.is_op::<CastOp>(ctx)
+                || !is_uint_of_bits(ctx, narrow_cast.operand(ctx, 0).scalar_ty(ctx), 32)
+                || !is_uint_of_bits(ctx, narrow_cast.result(ctx).scalar_ty(ctx), 16)
+            {
+                return false;
+            }
+            let Some(shift) = narrow_cast.operand(ctx, 0).defining_op() else {
+                return false;
+            };
+            if !shift.is_op::<ShiftRightOp>(ctx)
+                || !shift_const_is(ctx, shift.operand(ctx, 1), u64::from(u16::BITS))
+            {
+                return false;
+            }
+            let Some(f32_bits) = shift.operand(ctx, 0).defining_op() else {
+                return false;
+            };
+            f32_bits.is_op::<ReinterpretCastOp>(ctx)
+                && f32_bits.operand(ctx, 0).scalar_ty(ctx).is_float32(ctx)
+                && is_uint_of_bits(ctx, f32_bits.result(ctx).scalar_ty(ctx), 32)
+        })
+    }
+
+    #[test]
+    fn half_word_aligned_e4m3_to_bf16_lowers_via_f16_and_exact_bitcast() {
+        let (scope, ops) = lower_fp8_cast(true, Fp8Format::E4M3, TargetFloat::Bf16, 4);
+        let ctx = scope.ctx();
+
+        assert!(has_fp8_reinterpret_to_uint(ctx, &ops, 32));
+        assert!(!has_fp8_reinterpret_to_uint(ctx, &ops, 8));
+        assert!(has_cast(
+            ctx,
+            &ops,
+            |ty| ty.is_float16(ctx),
+            |ty| ty.is_float32(ctx),
+        ));
+        assert!(has_bf16_bitcast_narrow(ctx, &ops));
+        assert!(!has_cast(
+            ctx,
+            &ops,
+            |ty| ty.is_float32(ctx),
+            |ty| ty.is_bfloat16(ctx),
+        ));
+    }
+
+    #[test]
+    fn half_non_word_aligned_e5m2_to_bf16_lowers_via_f16_and_exact_bitcast() {
+        let (scope, ops) = lower_fp8_cast(true, Fp8Format::E5M2, TargetFloat::Bf16, 2);
+        let ctx = scope.ctx();
+
+        assert!(has_fp8_reinterpret_to_uint(ctx, &ops, 8));
+        assert!(!has_fp8_reinterpret_to_uint(ctx, &ops, 32));
+        assert!(has_cast(
+            ctx,
+            &ops,
+            |ty| ty.is_float16(ctx),
+            |ty| ty.is_float32(ctx),
+        ));
+        assert!(has_bf16_bitcast_narrow(ctx, &ops));
+        assert!(!has_cast(
+            ctx,
+            &ops,
+            |ty| ty.is_float32(ctx),
+            |ty| ty.is_bfloat16(ctx),
+        ));
+    }
+
+    #[test]
+    fn half_e4m3_to_f16_returns_f16_without_widening_to_f32() {
+        let (scope, ops) = lower_fp8_cast(true, Fp8Format::E4M3, TargetFloat::F16, 4);
+        let ctx = scope.ctx();
+
+        let produces_f16 = ops.iter().any(|&op| {
+            op.deref(ctx)
+                .results()
+                .any(|res| res.scalar_ty(ctx).is_float16(ctx))
+        });
+        let produces_f32 = ops.iter().any(|&op| {
+            op.deref(ctx)
+                .results()
+                .any(|res| res.scalar_ty(ctx).is_float32(ctx))
+        });
+        let remains_e4m3_cast = ops.iter().any(|&op| {
+            op.is_op::<CastOp>(ctx)
+                && Fp8Format::of_type(ctx, op.operand(ctx, 0).scalar_ty(ctx)).is_some()
+        });
+
+        assert!(produces_f16);
+        assert!(!produces_f32);
+        assert!(!remains_e4m3_cast);
+    }
+
+    #[test]
+    fn non_half_e4m3_to_bf16_falls_back_to_f32_decode_and_cast() {
+        let (scope, ops) = lower_fp8_cast(false, Fp8Format::E4M3, TargetFloat::Bf16, 4);
+        let ctx = scope.ctx();
+
+        assert!(has_cast(
+            ctx,
+            &ops,
+            |ty| ty.is_float32(ctx),
+            |ty| ty.is_bfloat16(ctx),
+        ));
+        assert!(!has_cast(
+            ctx,
+            &ops,
+            |ty| ty.is_float16(ctx),
+            |ty| ty.is_float32(ctx),
+        ));
+        assert!(!has_bf16_bitcast_narrow(ctx, &ops));
+    }
 }

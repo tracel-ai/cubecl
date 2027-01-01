@@ -270,6 +270,9 @@ impl DecodeFacts {
 }
 
 impl DecodeFacts {
+    /// How a quantized fp8 field reads back on `self`.
+    ///
+    /// Assumes `format` is `E4M3` or `E5M2` and `support` is its [`ConversionSupport`] from `self`.
     fn decode_quant_fp8(
         self,
         format: Fp8Format,
@@ -286,6 +289,9 @@ impl DecodeFacts {
         }
     }
 
+    /// How an unscaled fp8 field reads back on `self`.
+    ///
+    /// Assumes `format` is `E4M3` or `E5M2` and `support` is its [`ConversionSupport`] from `self`.
     fn decode_fp8(self, format: Fp8Format, support: ConversionSupport) -> FieldDecode {
         match (support, self.native_f16) {
             (ConversionSupport::Native, _) | (ConversionSupport::Emulated, true) => {
@@ -789,19 +795,43 @@ mod tests {
     }
 
     #[test]
-    fn fp8_scale_fields_convert_when_native_and_stay_byte_when_unsupported() {
+    fn unscaled_fp8_converts_when_native() {
+        let hardware = DecodeFacts {
+            e4m3_conversion: ConversionSupport::Native,
+            e5m2_conversion: ConversionSupport::Native,
+            ..DecodeFacts::default()
+        };
+        for format in [Fp8Format::E4M3, Fp8Format::E5M2] {
+            assert_eq!(
+                hardware.decode(Field::Fp8(format), false),
+                FieldDecode::ConvertedByte(format)
+            );
+        }
+    }
+
+    #[test]
+    fn unscaled_fp8_stays_byte_when_unsupported() {
+        let no_f16 = DecodeFacts::default();
+        let with_f16 = DecodeFacts {
+            native_f16: true,
+            ..DecodeFacts::default()
+        };
+        for facts in [no_f16, with_f16] {
+            for format in [Fp8Format::E4M3, Fp8Format::E5M2] {
+                assert_eq!(
+                    facts.decode(Field::Fp8(format), false),
+                    FieldDecode::Byte(format)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ue8m0_stays_byte_even_when_e4m3_is_native() {
         let hardware = DecodeFacts {
             e4m3_conversion: ConversionSupport::Native,
             ..DecodeFacts::default()
         };
-        assert_eq!(
-            hardware.decode(Field::Fp8(Fp8Format::E4M3), false),
-            FieldDecode::ConvertedByte(Fp8Format::E4M3)
-        );
-        assert_eq!(
-            DecodeFacts::default().decode(Field::Fp8(Fp8Format::E4M3), false),
-            FieldDecode::Byte(Fp8Format::E4M3)
-        );
         assert_eq!(
             hardware.decode(Field::Fp8(Fp8Format::UE8M0), false),
             FieldDecode::Byte(Fp8Format::UE8M0)
