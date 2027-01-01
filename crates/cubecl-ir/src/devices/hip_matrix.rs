@@ -21,111 +21,60 @@ impl HipCppMatrices {
 }
 
 /// The cooperative matrices rocWMMA has for this architecture.
+///
+/// Each entry pairs `(input_type, compute_type)` with the `(BlockM, BlockN, BlockK)` shapes
+/// specialized by `<rocwmma/internal/mfma_impl.hpp>` (CDNA) or `<rocwmma/internal/wmma_impl.hpp>`
+/// (RDNA3/RDNA4). Both `matrix_a` and `matrix_b` carry `input_type`.
 fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
     let combinations = match arch {
         AMDArchitecture::GFX12 => {
-            // Group types by their tile dimensions for readability
-            let tdims_16_16_32 = vec![(16, 16, 32)];
-            let types_16_16_32 = vec![
-                (
-                    ElemType::Float(FloatKind::E5M2), // bfloat8_t / bf8
-                    ElemType::Float(FloatKind::F32),
-                    ElemType::Float(FloatKind::F32),
-                ),
-                (
-                    ElemType::Float(FloatKind::E4M3), // float8_t / f8
-                    ElemType::Float(FloatKind::F32),
-                    ElemType::Float(FloatKind::F32),
-                ),
-            ];
-
-            let tdims_16_16_16 = vec![(16, 16, 16)];
-            let types_16_16_16 = vec![
-                (
-                    ElemType::Int(IntKind::I8),
-                    ElemType::Int(IntKind::I32),
-                    ElemType::Int(IntKind::I32),
-                ),
-                (
-                    ElemType::Int(IntKind::I8),
-                    ElemType::Int(IntKind::I8),
-                    ElemType::Int(IntKind::I32),
-                ),
-                (
-                    ElemType::Float(FloatKind::F16),
-                    ElemType::Float(FloatKind::F32),
-                    ElemType::Float(FloatKind::F32),
-                ),
-                (
-                    ElemType::Float(FloatKind::F16),
-                    ElemType::Float(FloatKind::F16),
-                    ElemType::Float(FloatKind::F32),
-                ),
-                (
-                    ElemType::Float(FloatKind::F16),
-                    ElemType::Float(FloatKind::F16),
-                    ElemType::Float(FloatKind::F16),
-                ),
-                (
-                    ElemType::Float(FloatKind::BF16),
-                    ElemType::Float(FloatKind::F32),
-                    ElemType::Float(FloatKind::F32),
-                ),
-                (
-                    ElemType::Float(FloatKind::BF16),
-                    ElemType::Float(FloatKind::BF16),
-                    ElemType::Float(FloatKind::F32),
-                ),
-                (
-                    ElemType::Float(FloatKind::BF16),
-                    ElemType::Float(FloatKind::BF16),
-                    ElemType::Float(FloatKind::BF16),
-                ),
-            ];
-
-            // Combine all type-dimension pairs
-            types_16_16_32
-                .into_iter()
-                .map(|it| (it, tdims_16_16_32.clone()))
-                .chain(
-                    types_16_16_16
-                        .into_iter()
-                        .map(|it| (it, tdims_16_16_16.clone())),
-                )
-                .collect()
-        }
-        AMDArchitecture::GFX11 => {
-            // For gfx11 the supported tile dimensions are always the same
-            //                                   m   n   k
             let tdims = vec![(16, 16, 16), (16, 16, 32)];
             let types = vec![
                 (
-                    ElemType::Float(FloatKind::F16), // m / i
-                    ElemType::Float(FloatKind::F32), // n / o
-                    ElemType::Float(FloatKind::F32), // k / c
+                    ElemType::Float(FloatKind::E5M2), // rocwmma::bfloat8_t
+                    ElemType::Float(FloatKind::F32),
                 ),
                 (
-                    ElemType::Float(FloatKind::F16),
+                    ElemType::Float(FloatKind::E4M3), // rocwmma::float8_t
+                    ElemType::Float(FloatKind::F32),
+                ),
+                (ElemType::Int(IntKind::I8), ElemType::Int(IntKind::I32)),
+                (
                     ElemType::Float(FloatKind::F16),
                     ElemType::Float(FloatKind::F32),
                 ),
                 (
                     ElemType::Float(FloatKind::F16),
                     ElemType::Float(FloatKind::F16),
+                ),
+                (
+                    ElemType::Float(FloatKind::BF16),
+                    ElemType::Float(FloatKind::F32),
+                ),
+                (
+                    ElemType::Float(FloatKind::BF16),
+                    ElemType::Float(FloatKind::BF16),
+                ),
+            ];
+            types.into_iter().map(|it| (it, tdims.clone())).collect()
+        }
+        AMDArchitecture::GFX11 => {
+            let tdims = vec![(16, 16, 16), (16, 16, 32)];
+            let types = vec![
+                (ElemType::Int(IntKind::I8), ElemType::Int(IntKind::I32)),
+                (
+                    ElemType::Float(FloatKind::F16),
+                    ElemType::Float(FloatKind::F32),
+                ),
+                (
+                    ElemType::Float(FloatKind::F16),
                     ElemType::Float(FloatKind::F16),
                 ),
                 (
                     ElemType::Float(FloatKind::BF16),
                     ElemType::Float(FloatKind::F32),
-                    ElemType::Float(FloatKind::F32),
                 ),
                 (
-                    ElemType::Float(FloatKind::BF16),
-                    ElemType::Float(FloatKind::BF16),
-                    ElemType::Float(FloatKind::F32),
-                ),
-                (
-                    ElemType::Float(FloatKind::BF16),
                     ElemType::Float(FloatKind::BF16),
                     ElemType::Float(FloatKind::BF16),
                 ),
@@ -136,12 +85,10 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
             vec![
                 (
                     (
-                        ElemType::Float(FloatKind::F32), // m / i
-                        ElemType::Float(FloatKind::F32), // n / o
                         ElemType::Float(FloatKind::F32),
-                    ), // k / c
+                        ElemType::Float(FloatKind::F32),
+                    ),
                     vec![
-                        //m  n   k
                         (16, 16, 4),
                         (16, 16, 8),
                         (16, 16, 16),
@@ -157,7 +104,6 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
                     (
                         ElemType::Float(FloatKind::F16),
                         ElemType::Float(FloatKind::F32),
-                        ElemType::Float(FloatKind::F32),
                     ),
                     vec![
                         (16, 16, 16),
@@ -171,7 +117,6 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
                     (
                         ElemType::Float(FloatKind::F16),
                         ElemType::Float(FloatKind::F16),
-                        ElemType::Float(FloatKind::F32),
                     ),
                     vec![
                         (16, 16, 16),
@@ -183,37 +128,6 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
                 ),
                 (
                     (
-                        ElemType::Float(FloatKind::F16),
-                        ElemType::Float(FloatKind::F16),
-                        ElemType::Float(FloatKind::F16),
-                    ),
-                    vec![
-                        (16, 16, 16),
-                        (16, 16, 32),
-                        (32, 32, 8),
-                        (32, 32, 16),
-                        (32, 32, 32),
-                    ],
-                ),
-                (
-                    (
-                        ElemType::Float(FloatKind::BF16),
-                        ElemType::Float(FloatKind::F32),
-                        ElemType::Float(FloatKind::F32),
-                    ),
-                    vec![
-                        (16, 16, 8),
-                        (16, 16, 16),
-                        (16, 16, 32),
-                        (32, 32, 4),
-                        (32, 32, 8),
-                        (32, 32, 16),
-                        (32, 32, 32),
-                    ],
-                ),
-                (
-                    (
-                        ElemType::Float(FloatKind::BF16),
                         ElemType::Float(FloatKind::BF16),
                         ElemType::Float(FloatKind::F32),
                     ),
@@ -231,13 +145,22 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
                     (
                         ElemType::Float(FloatKind::BF16),
                         ElemType::Float(FloatKind::BF16),
-                        ElemType::Float(FloatKind::BF16),
                     ),
                     vec![
                         (16, 16, 8),
                         (16, 16, 16),
                         (16, 16, 32),
                         (32, 32, 4),
+                        (32, 32, 8),
+                        (32, 32, 16),
+                        (32, 32, 32),
+                    ],
+                ),
+                (
+                    (ElemType::Int(IntKind::I8), ElemType::Int(IntKind::I32)),
+                    vec![
+                        (16, 16, 16),
+                        (16, 16, 32),
                         (32, 32, 8),
                         (32, 32, 16),
                         (32, 32, 32),
@@ -246,15 +169,24 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
             ]
         }
         AMDArchitecture::GFX90A | AMDArchitecture::GFX94 => {
+            let i8_dims = match arch {
+                // GFX94 (`MI300`) doubled `KPerMfma` for `int8_t` (`16x16x32`, `32x32x16`).
+                AMDArchitecture::GFX94 => vec![(16, 16, 32), (32, 32, 16), (32, 32, 32)],
+                _ => vec![
+                    (16, 16, 16),
+                    (16, 16, 32),
+                    (32, 32, 8),
+                    (32, 32, 16),
+                    (32, 32, 32),
+                ],
+            };
             vec![
                 (
                     (
-                        ElemType::Float(FloatKind::F32), // m / i
-                        ElemType::Float(FloatKind::F32), // n / o
                         ElemType::Float(FloatKind::F32),
-                    ), // k / c
+                        ElemType::Float(FloatKind::F32),
+                    ),
                     vec![
-                        //m  n   k
                         (16, 16, 4),
                         (16, 16, 8),
                         (16, 16, 16),
@@ -270,7 +202,6 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
                     (
                         ElemType::Float(FloatKind::F16),
                         ElemType::Float(FloatKind::F32),
-                        ElemType::Float(FloatKind::F32),
                     ),
                     vec![
                         (16, 16, 16),
@@ -282,21 +213,6 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
                 ),
                 (
                     (
-                        ElemType::Float(FloatKind::F16),
-                        ElemType::Float(FloatKind::F16),
-                        ElemType::Float(FloatKind::F32),
-                    ),
-                    vec![
-                        (16, 16, 16),
-                        (16, 16, 32),
-                        (32, 32, 8),
-                        (32, 32, 16),
-                        (32, 32, 32),
-                    ],
-                ),
-                (
-                    (
-                        ElemType::Float(FloatKind::F16),
                         ElemType::Float(FloatKind::F16),
                         ElemType::Float(FloatKind::F16),
                     ),
@@ -312,7 +228,6 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
                     (
                         ElemType::Float(FloatKind::BF16),
                         ElemType::Float(FloatKind::F32),
-                        ElemType::Float(FloatKind::F32),
                     ),
                     vec![
                         (16, 16, 16),
@@ -326,7 +241,6 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
                     (
                         ElemType::Float(FloatKind::BF16),
                         ElemType::Float(FloatKind::BF16),
-                        ElemType::Float(FloatKind::F32),
                     ),
                     vec![
                         (16, 16, 16),
@@ -337,22 +251,12 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
                     ],
                 ),
                 (
-                    (
-                        ElemType::Float(FloatKind::BF16),
-                        ElemType::Float(FloatKind::BF16),
-                        ElemType::Float(FloatKind::BF16),
-                    ),
-                    vec![
-                        (16, 16, 16),
-                        (16, 16, 32),
-                        (32, 32, 8),
-                        (32, 32, 16),
-                        (32, 32, 32),
-                    ],
+                    (ElemType::Int(IntKind::I8), ElemType::Int(IntKind::I32)),
+                    i8_dims,
                 ),
             ]
         }
-        // RDNA1 has no WMMA instructions; they arrive with RDNA3.
+        // RDNA1 and RDNA2 have no WMMA instructions; they arrive with RDNA3.
         AMDArchitecture::GFX9
         | AMDArchitecture::GFX101
         | AMDArchitecture::GFX103
@@ -361,10 +265,10 @@ fn rocwmma_combinations(arch: &AMDArchitecture) -> Vec<MmaConfig> {
     combinations
         .into_iter()
         .flat_map(|(ty, sizes)| sizes.into_iter().map(move |size| (ty, size)))
-        .map(|((i, o, c), (m, n, k))| MmaConfig {
-            a_type: i,
-            b_type: o,
-            cd_type: c,
+        .map(|((ab_elem, cd_elem), (m, n, k))| MmaConfig {
+            a_type: ab_elem,
+            b_type: ab_elem,
+            cd_type: cd_elem,
             m,
             n,
             k,
@@ -413,5 +317,75 @@ mod tests {
         let rdna3 = HipCppMatrices::of(&AMDArchitecture::GFX11);
         assert!(!rdna3.cmma.is_empty());
         assert!(!rdna3.mma.is_empty());
+    }
+
+    #[test]
+    fn rocwmma_combinations_have_matching_input_types_and_valid_tiles() {
+        for arch in [
+            AMDArchitecture::GFX908,
+            AMDArchitecture::GFX90A,
+            AMDArchitecture::GFX94,
+            AMDArchitecture::GFX11,
+            AMDArchitecture::GFX12,
+        ] {
+            let matrices = HipCppMatrices::of(&arch);
+            assert!(!matrices.cmma.is_empty(), "{arch:?} should expose rocWMMA");
+            for config in &matrices.cmma {
+                assert_eq!(
+                    config.a_type, config.b_type,
+                    "rocWMMA only specializes symmetric A/B input types ({arch:?}: {config:?})"
+                );
+            }
+            assert!(
+                matrices.cmma.iter().any(|c| {
+                    c.a_type == ElemType::Int(IntKind::I8)
+                        && c.cd_type == ElemType::Int(IntKind::I32)
+                }),
+                "{arch:?} should expose I8 -> I32 CMMA"
+            );
+        }
+
+        // GFX94 (`MI300`) uses 16x16x32 (not 16x16x16) for I8 MFMA, whereas GFX90A (`MI210`)
+        // supports 16x16x16.
+        let mi210 = HipCppMatrices::of(&AMDArchitecture::GFX90A);
+        assert!(mi210.cmma.contains(&MmaConfig {
+            a_type: ElemType::Int(IntKind::I8),
+            b_type: ElemType::Int(IntKind::I8),
+            cd_type: ElemType::Int(IntKind::I32),
+            m: 16,
+            n: 16,
+            k: 16,
+        }));
+
+        let mi300 = HipCppMatrices::of(&AMDArchitecture::GFX94);
+        assert!(!mi300.cmma.contains(&MmaConfig {
+            a_type: ElemType::Int(IntKind::I8),
+            b_type: ElemType::Int(IntKind::I8),
+            cd_type: ElemType::Int(IntKind::I32),
+            m: 16,
+            n: 16,
+            k: 16,
+        }));
+        assert!(mi300.cmma.contains(&MmaConfig {
+            a_type: ElemType::Int(IntKind::I8),
+            b_type: ElemType::Int(IntKind::I8),
+            cd_type: ElemType::Int(IntKind::I32),
+            m: 16,
+            n: 16,
+            k: 32,
+        }));
+
+        // GFX12 (`RDNA4`) exposes symmetric OCP FP8 (`E4M3`/`E5M2` -> `F32`).
+        let rdna4 = HipCppMatrices::of(&AMDArchitecture::GFX12);
+        for fp8 in [FloatKind::E4M3, FloatKind::E5M2] {
+            assert!(rdna4.cmma.contains(&MmaConfig {
+                a_type: ElemType::Float(fp8),
+                b_type: ElemType::Float(fp8),
+                cd_type: ElemType::Float(FloatKind::F32),
+                m: 16,
+                n: 16,
+                k: 16,
+            }));
+        }
     }
 }
