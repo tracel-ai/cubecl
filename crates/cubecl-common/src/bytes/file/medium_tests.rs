@@ -197,3 +197,55 @@ fn whole_file_returns_none_when_opened_file_path_was_replaced() {
     std::fs::rename(&other, &path).unwrap();
     assert!(bytes.whole_file().is_none());
 }
+
+/// Unread bytes of the whole file at `path`, `len` bytes long, shortened to `shortened`.
+fn shortened_file_bytes(path: &std::path::Path, len: u64, shortened: usize) -> Bytes {
+    let mut bytes = Bytes::from_file(path, len, 0);
+    // SAFETY: the bytes are only shortened, and a file's bytes are initialized.
+    unsafe { bytes.set_len(shortened) };
+    bytes
+}
+
+/// The offset and the size of the file window of `bytes`.
+fn window_of(bytes: &Bytes) -> (u64, u64) {
+    let (_file, offset, size) = bytes.file_window().unwrap().unwrap();
+    (offset, size)
+}
+
+#[test_log::test]
+fn shortened_bytes_are_not_the_whole_file() {
+    let (_dir, path, _) = file_of_length(100);
+    for len in [0, 40] {
+        let bytes = shortened_file_bytes(&path, 100, len);
+        assert!(bytes.whole_file().is_none());
+        assert!(bytes.clone().whole_file().is_none());
+    }
+}
+
+#[test_log::test]
+fn the_file_window_of_shortened_bytes_ends_at_their_length() {
+    let (_dir, path, _) = file_of_length(100);
+    let reads = FileReads::new(&path);
+    for (len, size) in [(0, 0), (40, 40)] {
+        let bytes = shortened_file_bytes(&path, 100, len);
+        assert_eq!(window_of(&bytes), (0, size));
+        assert_eq!(window_of(&bytes.clone()), (0, size));
+    }
+    assert_eq!(reads.read_bytes(), 0);
+}
+
+#[test_log::test]
+fn a_split_of_shortened_file_bytes_ends_at_their_length() {
+    let (_dir, path, content) = file_of_length(100);
+    let (left, right) = shortened_file_bytes(&path, 100, 40)
+        .split(10, SplitPolicy::Shared)
+        .unwrap();
+    assert_eq!((window_of(&left), window_of(&right)), ((0, 10), (10, 30)));
+    assert_eq!(&right[..], &content[10..40]);
+
+    // The right half starts where the file does, and is still not the whole of it.
+    let (_, right) = shortened_file_bytes(&path, 100, 40)
+        .split(0, SplitPolicy::Shared)
+        .unwrap();
+    assert!(right.whole_file().is_none());
+}

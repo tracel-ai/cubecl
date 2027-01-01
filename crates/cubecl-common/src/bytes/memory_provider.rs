@@ -129,6 +129,40 @@ pub trait MemoryProvider: Any + Send + Sync {
         Err(AllocationError::UnsupportedOperation)
     }
 
+    /// `capacity` bytes, none of them initialized, in the same memory as this one, or `None`
+    /// when the memory has no allocator of its own, which a provider answers by default: the
+    /// new memory then comes from the global allocator.
+    ///
+    /// [`Bytes`](super::Bytes) asks for it when it copies its bytes, to clone, split, grow or
+    /// copy on write them, and for [`with_capacity_like`](super::Bytes::with_capacity_like),
+    /// so that the copy stays in the memory of the original: the same arena, for instance.
+    ///
+    /// # Assumptions
+    ///
+    /// - `capacity` is a multiple of `align`, a power of two.
+    ///
+    /// # Guarantees
+    ///
+    /// - The memory answered is resident and private: [`provide`](Self::provide) and
+    ///   [`provide_mut`](Self::provide_mut) serve it without a copy, whatever the policy.
+    /// - It is `capacity` bytes long at least, none of them initialized as far as the caller
+    ///   knows, and its first byte is aligned to `align`.
+    /// - It meets the Safety section of [`Bytes::from_provider`](super::Bytes::from_provider)
+    ///   for every length up to its capacity.
+    ///
+    /// # Errors
+    ///
+    /// `Some(Err(AllocationError::OutOfMemory))` when the memory has no room for `capacity`
+    /// bytes at `align`.
+    #[allow(clippy::type_complexity)]
+    fn alloc_like(
+        &self,
+        _capacity: usize,
+        _align: usize,
+    ) -> Option<Result<Box<dyn MemoryProvider>, AllocationError>> {
+        None
+    }
+
     /// Hands the allocation over to the caller, who frees it, or `None` when the memory is
     /// not the global allocator's to hand over, which a provider answers by default.
     ///
