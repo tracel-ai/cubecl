@@ -119,7 +119,7 @@ fn opening_a_table_drops_the_earlier_layouts_only() {
     let at = |path: &str| alloc::format!("{scope}{path}");
     let stale = at("layout-v1/cuda_l4/matmul");
     let mut kept = alloc::vec![
-        at("layout-v2/cuda_l4/conv"),
+        at("layout-v3/cuda_l4/conv"),
         "throughput/0.11.0/probe-v2/cuda_l4".to_string(),
     ];
     let database = persistence::Database::open_active()

@@ -114,6 +114,33 @@ mod tests {
     }
 
     #[test]
+    fn a_noisy_candidate_loses_to_a_steady_one_at_every_scale() {
+        let measured = |index: usize, micros: [u64; 2]| {
+            AutotuneResult::from_outcome(AutotuneOutcome::new(
+                "candidate".into(),
+                index,
+                BenchmarkComputations::new(
+                    &cubecl_common::benchmark::BenchmarkDurations::from_durations(
+                        cubecl_common::profile::TimingMethod::System,
+                        micros.map(core::time::Duration::from_micros).to_vec(),
+                    ),
+                ),
+            ))
+        };
+
+        let winners = [1, 1_000, 1_000_000].map(|scale| {
+            best_scored(
+                [
+                    measured(0, [10 * scale, 30 * scale]),
+                    measured(1, [15 * scale, 15 * scale]),
+                ]
+                .iter(),
+            )
+        });
+        assert_eq!(winners, [Some(1); 3]);
+    }
+
+    #[test]
     fn a_failed_result_scores_worst() {
         assert_eq!(failure().score(), u64::MAX);
     }

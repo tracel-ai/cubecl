@@ -46,16 +46,20 @@ impl BenchmarkDurations {
         self.durations.iter().sum::<Duration>() / self.durations.len() as u32
     }
 
-    /// Returns the variance durations for the durations
-    pub(crate) fn variance_duration(&self, mean: Duration) -> Duration {
-        self.durations
+    /// Returns the population standard deviation of the durations, in the unit of the mean.
+    pub(crate) fn std_dev_duration(&self, mean: Duration) -> Duration {
+        let mean = mean.as_secs_f64();
+        let variance = self
+            .durations
             .iter()
             .map(|duration| {
-                let tmp = duration.as_secs_f64() - mean.as_secs_f64();
-                Duration::from_secs_f64(tmp * tmp)
+                let deviation = duration.as_secs_f64() - mean;
+                deviation * deviation
             })
-            .sum::<Duration>()
-            / self.durations.len() as u32
+            .sum::<f64>()
+            / self.durations.len() as f64;
+        // A spread near `Duration::MAX` does not survive the round trip through `f64`.
+        Duration::try_from_secs_f64(num_traits::Float::sqrt(variance)).unwrap_or(Duration::MAX)
     }
 }
 
@@ -65,7 +69,7 @@ impl Display for BenchmarkDurations {
         let BenchmarkComputations {
             mean,
             median,
-            variance,
+            std_dev,
             min,
             max,
         } = computed;
@@ -79,7 +83,7 @@ impl Display for BenchmarkDurations {
   Timing      {timing_method}
   Samples     {num_sample}
   Mean        {mean:.3?}
-  Variance    {variance:.3?}
+  Std dev     {std_dev:.3?}
   Median      {median:.3?}
   Min         {min:.3?}
   Max         {max:.3?}
@@ -101,8 +105,8 @@ pub struct BenchmarkComputations {
     pub mean: Duration,
     /// Median of all the durations.
     pub median: Duration,
-    /// Variance of all the durations.
-    pub variance: Duration,
+    /// Population standard deviation of all the durations.
+    pub std_dev: Duration,
     /// Minimum duration amongst all durations.
     pub min: Duration,
     /// Maximum duration amongst all durations.
@@ -119,7 +123,7 @@ impl BenchmarkComputations {
             median,
             min,
             max,
-            variance: durations.variance_duration(mean),
+            std_dev: durations.std_dev_duration(mean),
         }
     }
 
@@ -132,7 +136,7 @@ impl BenchmarkComputations {
 
         let min_ns = self.min.as_nanos() as f64;
         let median_ns = self.median.as_nanos() as f64;
-        let variance_ns = self.variance.as_nanos() as f64;
+        let std_dev_ns = self.std_dev.as_nanos() as f64;
         let mean_ns = self.mean.as_nanos() as f64;
 
         // The base score is based on the fastest run and the median duration.
@@ -140,11 +144,8 @@ impl BenchmarkComputations {
 
         // If the standard deviation is high relative to the mean,
         // we inflate the score (making it less desirable).
-        let std_dev = num_traits::Float::sqrt(variance_ns);
-
-        // Lower is better
         let coefficient_of_variation = 1.0
-            + (std_dev
+            + (std_dev_ns
                 / (
                     // The `1.0` is only for numerical stability with small numbers.
                     // Since we work with nanos, this is negligible.
@@ -602,7 +603,7 @@ mod tests {
     }
 
     #[test_log::test]
-    fn test_variance_duration() {
+    fn test_std_dev_duration() {
         let durations = BenchmarkDurations {
             timing_method: TimingMethod::System,
             durations: vec![
@@ -614,7 +615,26 @@ mod tests {
             ],
         };
         let mean = durations.mean_duration();
-        let variance = durations.variance_duration(mean);
-        assert_eq!(variance, Duration::from_secs(200));
+        let std_dev = durations.std_dev_duration(mean);
+        assert_eq!(std_dev, Duration::from_secs_f64(200f64.sqrt()));
+    }
+
+    #[test_log::test]
+    fn the_score_penalizes_the_spread_of_microsecond_samples() {
+        let computed = |micros: [u64; 2]| {
+            BenchmarkComputations::new(&BenchmarkDurations::from_durations(
+                TimingMethod::System,
+                micros.map(Duration::from_micros).to_vec(),
+            ))
+        };
+
+        let noisy = computed([10, 30]);
+        assert_eq!(noisy.std_dev, Duration::from_micros(10));
+        // A base score of 14 000 ns, inflated by a spread of half the mean.
+        assert!((20_990..=21_000).contains(&noisy.score()), "{noisy:?}");
+
+        let steady = computed([15, 15]);
+        assert_eq!(steady.std_dev, Duration::ZERO);
+        assert_eq!(steady.score(), 15_000);
     }
 }

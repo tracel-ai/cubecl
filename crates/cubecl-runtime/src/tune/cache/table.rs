@@ -19,9 +19,10 @@ use crate::tune::AutotuneResult;
 ///
 /// Version 2 stores `winner_index` and `threshold_fraction` where version 1 stored
 /// `fastest_index` and `threshold`: a table of version 1 is dropped rather than misread.
+/// Version 3 stores each candidate's `std_dev` where version 2 stored a `variance`.
 #[cfg(persistence)]
 pub static TABLE_LAYOUT_VERSION: NamespaceVersion =
-    NamespaceVersion::new(NamespaceRoot::AUTOTUNE, LAYOUT_PREFIX, 2);
+    NamespaceVersion::new(NamespaceRoot::AUTOTUNE, LAYOUT_PREFIX, 3);
 
 /// The table entry a tune is stored under.
 #[cfg(persistence)]
