@@ -9,11 +9,11 @@ use cubecl_environment::backtrace::BackTrace;
 use cubecl_llvm::nvptx::ptx_version::PtxVersion;
 use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, CompilationError, CompilationScope, DeviceLoader, DirectPreparation,
-    PersistenceSpec, StoreNames, TargetDescriptor,
+    KernelResourceAttributes, PersistenceSpec, StoreNames, TargetDescriptor,
 };
 use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
-use cudarc::driver::sys::CUfunc_st;
+use cudarc::driver::sys::{CUfunc_st, CUfunction_attribute};
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Arc;
 
@@ -27,9 +27,13 @@ pub struct CudaDeviceLoader {
 /// A loaded CUDA function and what launching it needs.
 #[derive(Debug, Clone)]
 pub struct CudaCompiledKernel {
+    pub entrypoint_name: String,
     pub cube_dim: CubeDim,
     pub shared_mem_bytes: usize,
     pub func: *mut CUfunc_st,
+    /// Per-kernel register, local-memory, static shared-memory, and thread-count attributes
+    /// reported by `cuFuncGetAttribute`.
+    pub resources: KernelResourceAttributes,
     /// What the kernel does with each buffer binding, by buffer position --
     /// the compiler's answer, carried here because on a cache hit nothing
     /// else of the compilation survives. `None` for entries persisted before
@@ -118,12 +122,37 @@ impl DeviceLoader for CudaDeviceLoader {
                 backtrace: BackTrace::capture(),
             })?;
 
+        let resources = query_kernel_resources(func);
+        log::debug!(
+            "loaded CUDA kernel `{}` ({resources})",
+            artifact.entrypoint_name
+        );
+        resources.validate_cube_dim(&artifact.entrypoint_name, id.kernel.cube_dim())?;
+
         Ok(CudaCompiledKernel {
+            entrypoint_name: artifact.entrypoint_name.clone(),
             cube_dim: id.kernel.cube_dim().into(),
             shared_mem_bytes: artifact.shared_mem_bytes,
             func,
+            resources,
             io: artifact.io.clone().map(Arc::from),
         })
+    }
+}
+
+fn query_kernel_resources(func: *mut CUfunc_st) -> KernelResourceAttributes {
+    let get = |attr| {
+        // SAFETY: `func` is a valid loaded `CUfunction` in the active CUDA context.
+        unsafe { cudarc::driver::result::function::get_function_attribute(func, attr) }
+            .ok()
+            .and_then(|value| u32::try_from(value).ok())
+            .unwrap_or(0)
+    };
+    KernelResourceAttributes {
+        num_regs: get(CUfunction_attribute::CU_FUNC_ATTRIBUTE_NUM_REGS),
+        local_size_bytes: get(CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES) as usize,
+        shared_size_bytes: get(CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES) as usize,
+        max_threads_per_block: get(CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK),
     }
 }
 

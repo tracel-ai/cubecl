@@ -226,12 +226,12 @@ impl Driver for Cuda {
     fn launch(
         ctx: &mut CudaContext,
         stream: &mut Stream,
-        _id: &KernelId,
+        id: &KernelId,
         kernel: &CudaCompiledKernel,
         count: (u32, u32, u32),
         args: &mut [*mut c_void],
     ) -> Result<(), LaunchError> {
-        ctx.execute_task(stream, kernel, count, args)
+        ctx.execute_task(stream, id, kernel, count, args)
     }
 
     fn wait_outside_streams(ctx: &mut CudaContext) -> Result<(), ServerError> {

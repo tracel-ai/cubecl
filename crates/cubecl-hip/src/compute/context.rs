@@ -154,14 +154,22 @@ impl HipContext {
             // is worth retrying.
             match checked("hipModuleLaunchKernel", status) {
                 Ok(()) => Ok(()),
-                Err(_) if status == cubecl_hip_sys::hipError_t_hipErrorOutOfMemory => {
+                Err(err) if status == cubecl_hip_sys::hipError_t_hipErrorOutOfMemory => {
                     Err(LaunchError::OutOfMemory {
-                        reason: format!("out of memory launching kernel {kernel_id:?}"),
+                        reason: format!(
+                            "{err}, launching kernel `{}` ({kernel_id:?}, cube_dim={cube_dim:?}, \
+                             dynamic_shared_bytes={}, {})",
+                            kernel.entrypoint_name, kernel.shared_mem_bytes, kernel.resources
+                        ),
                         backtrace: BackTrace::capture(),
                     })
                 }
                 Err(err) => Err(LaunchError::Unknown {
-                    reason: format!("{err}, launching kernel {kernel_id:?}"),
+                    reason: format!(
+                        "{err}, launching kernel `{}` ({kernel_id:?}, cube_dim={cube_dim:?}, \
+                         dynamic_shared_bytes={}, {})",
+                        kernel.entrypoint_name, kernel.shared_mem_bytes, kernel.resources
+                    ),
                     backtrace: BackTrace::capture(),
                 }),
             }

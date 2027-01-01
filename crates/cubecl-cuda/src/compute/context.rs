@@ -15,7 +15,7 @@ use cubecl_server::kernel::CubeKernel;
 use cubecl_server::logging::ServerLogger;
 use cudarc::driver::DriverError;
 use cudarc::driver::result::primary_ctx;
-use cudarc::driver::sys::{CUctx_st, CUdevice, CUfunction_attribute, CUstream};
+use cudarc::driver::sys::{CUctx_st, CUdevice, CUfunction_attribute, CUresult, CUstream};
 use std::os::raw::c_void;
 use std::sync::Arc;
 
@@ -152,6 +152,7 @@ impl CudaContext {
     pub fn execute_task(
         &mut self,
         stream: &mut Stream,
+        kernel_id: &KernelId,
         kernel: &CudaCompiledKernel,
         dispatch_count: (u32, u32, u32),
         resources: &mut [*mut c_void],
@@ -167,7 +168,7 @@ impl CudaContext {
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 kernel.shared_mem_bytes as i32,
             )
-            .map_err(|err| launch_failed("cuFuncSetAttribute", err))?;
+            .map_err(|err| launch_failed("cuFuncSetAttribute", kernel_id, kernel, err))?;
             // Every argument is ready: a window waiting for this launch starts here.
             self.profiler.launching(stream.sys);
             cudarc::driver::result::launch_kernel(
@@ -180,22 +181,40 @@ impl CudaContext {
                 stream.sys,
                 resources,
             )
-            .map_err(|err| launch_failed("cuLaunchKernel", err))?;
+            .map_err(|err| launch_failed("cuLaunchKernel", kernel_id, kernel, err))?;
         };
 
         Ok(())
     }
 }
 
-/// A refused launch error : maps to a poisoned-device error if that call happened right after
-/// a fault.
-fn launch_failed(op: &'static str, err: cudarc::driver::DriverError) -> LaunchError {
-    match poisons_device(err.0) {
-        true => driver_error(op, err).into(),
-        false => LaunchError::Unknown {
-            reason: format!("{err}"),
+/// Maps a failed CUDA launch call to [`LaunchError`], preserving the driver call name, kernel
+/// identity, and loaded resource attributes (and distinguishing out-of-memory from other launch
+/// refusals, as HIP does).
+fn launch_failed(
+    op: &'static str,
+    kernel_id: &KernelId,
+    kernel: &CudaCompiledKernel,
+    err: cudarc::driver::DriverError,
+) -> LaunchError {
+    if poisons_device(err.0) {
+        return driver_error(op, err).into();
+    }
+    let detail = format!(
+        "{op} failed ({err}) launching kernel `{}` ({kernel_id:?}, cube_dim={:?}, \
+         dynamic_shared_bytes={}, {})",
+        kernel.entrypoint_name, kernel.cube_dim, kernel.shared_mem_bytes, kernel.resources
+    );
+    if err.0 == CUresult::CUDA_ERROR_OUT_OF_MEMORY {
+        LaunchError::OutOfMemory {
+            reason: detail,
             backtrace: BackTrace::capture(),
-        },
+        }
+    } else {
+        LaunchError::Unknown {
+            reason: detail,
+            backtrace: BackTrace::capture(),
+        }
     }
 }
 
@@ -249,5 +268,63 @@ impl Drop for RetainedContext {
                 self.device
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl_server::compiler::KernelResourceAttributes;
+
+    fn dummy_compiled_kernel() -> CudaCompiledKernel {
+        CudaCompiledKernel {
+            entrypoint_name: "oversized_stack_kernel".to_string(),
+            cube_dim: CubeDim::new_1d(256),
+            shared_mem_bytes: 1024,
+            func: core::ptr::null_mut(),
+            resources: KernelResourceAttributes {
+                num_regs: 40,
+                local_size_bytes: 777_400,
+                shared_size_bytes: 0,
+                max_threads_per_block: 1024,
+            },
+            io: None,
+        }
+    }
+
+    #[test]
+    fn launch_failed_names_the_driver_call_kernel_and_resources() {
+        let id = KernelId::new::<()>();
+        let kernel = dummy_compiled_kernel();
+        let err = launch_failed(
+            "cuLaunchKernel",
+            &id,
+            &kernel,
+            cudarc::driver::DriverError(CUresult::CUDA_ERROR_INVALID_VALUE),
+        );
+        let LaunchError::Unknown { reason, .. } = err else {
+            panic!("expected LaunchError::Unknown, got {err:?}");
+        };
+        assert!(reason.contains("cuLaunchKernel"), "{reason}");
+        assert!(reason.contains("oversized_stack_kernel"), "{reason}");
+        assert!(reason.contains("regs=40"), "{reason}");
+        assert!(reason.contains("local_bytes=777400"), "{reason}");
+    }
+
+    #[test]
+    fn launch_failed_maps_out_of_memory_to_launch_oom() {
+        let id = KernelId::new::<()>();
+        let kernel = dummy_compiled_kernel();
+        let err = launch_failed(
+            "cuLaunchKernel",
+            &id,
+            &kernel,
+            cudarc::driver::DriverError(CUresult::CUDA_ERROR_OUT_OF_MEMORY),
+        );
+        let LaunchError::OutOfMemory { reason, .. } = err else {
+            panic!("expected LaunchError::OutOfMemory, got {err:?}");
+        };
+        assert!(reason.contains("cuLaunchKernel"), "{reason}");
+        assert!(reason.contains("local_bytes=777400"), "{reason}");
     }
 }

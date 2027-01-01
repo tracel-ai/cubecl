@@ -7,7 +7,7 @@ use crate::compute::status::checked;
 use cubecl_core::prelude::*;
 use cubecl_server::compiler::{
     ArtifactId, ArtifactRoot, CompilationError, CompilationScope, DeviceLoader, DirectPreparation,
-    PersistenceSpec, StoreNames, TargetDescriptor,
+    KernelResourceAttributes, PersistenceSpec, StoreNames, TargetDescriptor,
 };
 use cubecl_server::config::compilation::OptimizationLevel;
 use cubecl_server::kernel::BufferIOAttr;
@@ -29,8 +29,12 @@ pub struct HipCompiledKernel {
     )]
     pub module: cubecl_hip_sys::hipModule_t,
     pub func: cubecl_hip_sys::hipFunction_t,
+    pub entrypoint_name: String,
     pub cube_dim: CubeDim,
     pub shared_mem_bytes: usize,
+    /// Per-kernel register, local-memory, static shared-memory, and thread-count attributes
+    /// reported by `hipFuncGetAttribute`.
+    pub resources: KernelResourceAttributes,
     /// What the kernel does with each buffer binding, by buffer position --
     /// the compiler's answer, carried here because on a cache hit nothing
     /// else of the compilation survives. `None` for entries persisted before
@@ -114,13 +118,46 @@ impl DeviceLoader for HipDeviceLoader {
             checked("hipModuleGetFunction", status)?;
         }
 
+        let resources = query_kernel_resources(func);
+        log::debug!(
+            "loaded HIP kernel `{}` ({resources})",
+            artifact.entrypoint_name
+        );
+        resources.validate_cube_dim(&artifact.entrypoint_name, id.kernel.cube_dim())?;
+
         Ok(HipCompiledKernel {
             module,
             func,
+            entrypoint_name: artifact.entrypoint_name.clone(),
             cube_dim: id.kernel.cube_dim().into(),
             shared_mem_bytes: artifact.shared_mem_bytes,
+            resources,
             io: artifact.io.clone().map(Arc::from),
         })
+    }
+}
+
+fn query_kernel_resources(func: cubecl_hip_sys::hipFunction_t) -> KernelResourceAttributes {
+    let get = |attr: cubecl_hip_sys::hipFunction_attribute| {
+        let mut value: core::ffi::c_int = 0;
+        // SAFETY: `func` is a valid loaded `hipFunction_t` and `value` is a valid stack pointer.
+        let status = unsafe { cubecl_hip_sys::hipFuncGetAttribute(&mut value, attr, func) };
+        match checked("hipFuncGetAttribute", status) {
+            Ok(()) => u32::try_from(value).unwrap_or(0),
+            Err(_) => 0,
+        }
+    };
+    KernelResourceAttributes {
+        num_regs: get(cubecl_hip_sys::hipFunction_attribute_HIP_FUNC_ATTRIBUTE_NUM_REGS),
+        local_size_bytes: get(
+            cubecl_hip_sys::hipFunction_attribute_HIP_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+        ) as usize,
+        shared_size_bytes: get(
+            cubecl_hip_sys::hipFunction_attribute_HIP_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+        ) as usize,
+        max_threads_per_block: get(
+            cubecl_hip_sys::hipFunction_attribute_HIP_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+        ),
     }
 }
 
