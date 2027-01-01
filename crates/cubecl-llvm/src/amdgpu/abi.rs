@@ -5,7 +5,9 @@ use crate::{
     prelude::*,
     shared::{builtins::InsertGpuBuiltinsPass, metadata::rebuild_func_type},
 };
-use cubecl_core::ir::amd::AmdMatrixCore;
+use cubecl_core::ir::{
+    AddressSpace, amd::AmdMatrixCore, attributes::IndexAttr, dialect::memory::DeclareVariableOp,
+};
 use cubecl_opt::passes::{alloc_shared_memory::AllocateSharedMemoryBlockPass, pre::SSCMPre};
 
 const GLOBAL_ADDRESS_SPACE: u32 = 1;
@@ -50,6 +52,37 @@ impl EntryArgLayout for KernargArgs {
     }
 }
 
+pub struct AlignSharedMemoryPass;
+
+#[pass_name]
+impl Pass for AlignSharedMemoryPass {
+    fn run(
+        &mut self,
+        op: Ptr<Operation>,
+        ctx: &mut Context,
+        _analyses: &mut AnalysisManager,
+    ) -> Result<PassResult> {
+        let mut changed = false;
+        visit_all_ops_of_type::<DeclareVariableOp, _>(
+            ctx,
+            &mut changed,
+            op,
+            |ctx, changed, decl| {
+                if decl.addr_space(ctx).0 == AddressSpace::Shared && decl.alignment(ctx).0 < 16 {
+                    decl.set_alignment(ctx, IndexAttr(16));
+                    *changed = true;
+                }
+            },
+        );
+
+        let mut result = PassResult::default();
+        if changed {
+            result.ir_changed = IRStatus::Changed;
+        }
+        Ok(result)
+    }
+}
+
 pub struct AmdGpuLowering {
     /// Device wavefront width.
     pub plane_dim: u32,
@@ -59,6 +92,7 @@ pub struct AmdGpuLowering {
 
 impl TargetLowering for AmdGpuLowering {
     fn prologue(&self, passes: &mut OpPass<FuncOp, Passes>) {
+        passes.add_pass(AlignSharedMemoryPass);
         passes.add_pass(AllocateSharedMemoryBlockPass);
     }
 
@@ -83,5 +117,44 @@ impl TargetLowering for AmdGpuLowering {
             true,
             passes,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl_core::ir::{
+        AddressType,
+        dialect::memory::DeclareVariableOp,
+        settings::{ExecutionMode, KernelSettings},
+        types::{VectorType, scalar::Float16Type},
+    };
+
+    #[test]
+    fn shared_lds_alignment_is_raised_without_reducing_explicit_alignment() {
+        let settings =
+            KernelSettings::new(Dim3::new_1d(1), ExecutionMode::Checked, AddressType::U32);
+        let scope = Scope::root(settings);
+        let element = Float16Type::get(scope.ctx()).to_handle();
+        let vec2 = VectorType::get(scope.ctx(), element, 2);
+        let weak = scope.create_shared(vec2, Some(4));
+        let strong = scope.create_shared(vec2, Some(32));
+        let weak_op = weak.defining_op().expect("shared declaration");
+        let strong_op = strong.defining_op().expect("shared declaration");
+        let function = scope.state().entry_func;
+        let mut ctx = scope.into_context().expect("root scope context");
+
+        AlignSharedMemoryPass
+            .run(
+                function.get_operation(),
+                &mut ctx,
+                &mut AnalysisManager::default(),
+            )
+            .expect("align shared declarations");
+
+        let weak = Operation::get_op::<DeclareVariableOp>(weak_op, &ctx).unwrap();
+        let strong = Operation::get_op::<DeclareVariableOp>(strong_op, &ctx).unwrap();
+        assert_eq!(weak.alignment(&ctx).0, 16);
+        assert_eq!(strong.alignment(&ctx).0, 32);
     }
 }
