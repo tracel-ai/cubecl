@@ -128,7 +128,7 @@ impl Compiler for SpirvCompiler {
             });
         }
 
-        let dump = KernelDump::new(&value.settings.kernel_name);
+        let dump = KernelDump::of(&value.settings);
 
         let entry_func = value.body.state().entry_func;
         let module = value.body.state().module;

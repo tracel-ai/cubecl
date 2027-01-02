@@ -310,6 +310,7 @@ impl PlironCompiler {
             &lowered.ctx,
             lowered.module,
             &lowered.kernel_name,
+            &lowered.dump,
             lowered.requirements,
             lowered.io,
             lowered.debug_info,
@@ -369,6 +370,7 @@ impl PlironCompiler {
                     debug_info: kernel.settings.debug_info,
                     opt_level,
                     keep_ir,
+                    dump: &ir.dump,
                 },
             )
             .map_err(|err| {
@@ -439,6 +441,7 @@ impl PlironCompiler {
                     debug_info: kernel.settings.debug_info,
                     opt_level,
                     keep_ir,
+                    dump: &ir.dump,
                 },
             )
             .map_err(|err| {
@@ -455,6 +458,7 @@ struct KernelIr {
     module_op: Ptr<Operation>,
     entry_func: FuncOp,
     info: Info,
+    dump: KernelDump,
     name: String,
     execution_mode: ExecutionMode,
 }
@@ -466,6 +470,7 @@ impl KernelIr {
             module_op: state.module.get_operation(),
             entry_func: state.entry_func,
             info: kernel.info.clone(),
+            dump: KernelDump::of(&kernel.settings),
             name: kernel.settings.kernel_name.clone(),
             execution_mode: kernel.settings.execution_mode,
         }
@@ -478,6 +483,7 @@ pub(crate) struct LoweredCpu {
     pub ctx: Context,
     pub module: ModuleOp,
     pub kernel_name: String,
+    pub dump: KernelDump,
     pub requirements: KernelRequirements,
     pub io: Vec<BufferIOAttr>,
     pub debug_info: cubecl_core::ir::settings::DebugInfo,
@@ -515,6 +521,7 @@ pub(crate) fn lower_cpu(
         ctx,
         module,
         kernel_name: kernel.settings.kernel_name,
+        dump: ir.dump,
         requirements,
         io,
         debug_info: kernel.settings.debug_info,
@@ -565,7 +572,7 @@ fn lower(
     let (module_op, entry_func) = (kernel.module_op, kernel.entry_func);
 
     let mut analyses = AnalysisManager::default();
-    analyses.set_config(KernelDump::new(&kernel.name).pass_config());
+    analyses.set_config(kernel.dump.pass_config());
 
     let mut func_passes = OpPass::<FuncOp, Passes>::default();
     func_passes.add_pass(LowerOpsPass::default());

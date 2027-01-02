@@ -116,6 +116,7 @@ impl PlironEngine {
             ctx,
             module,
             kernel_name,
+            &KernelDump::new(kernel_name),
             requirements,
             io,
             DebugInfo::None,
@@ -151,6 +152,7 @@ impl PlironEngine {
         ctx: &Context,
         module: ModuleOp,
         kernel_name: &str,
+        dump: &KernelDump,
         requirements: KernelRequirements,
         io: Vec<BufferIOAttr>,
         debug_info: DebugInfo,
@@ -160,7 +162,6 @@ impl PlironEngine {
         init_native();
 
         let llvm_module = Self::to_llvm_module(ctx, module, kernel_name, debug_info)?;
-        let dump = KernelDump::new(kernel_name);
         dump.write("llvm.ll", || llvm_module.print());
 
         let symbols = match debug_info {

@@ -1,5 +1,6 @@
 use super::Info;
-use crate::config::short_type_name;
+use crate::config::compilation::KernelNames;
+use crate::config::{CubeClRuntimeConfig, RuntimeConfig, short_type_name};
 use alloc::format;
 use alloc::string::String;
 use core::{
@@ -13,7 +14,7 @@ use cubecl_common::{
 };
 use cubecl_ir::{
     AddressType,
-    settings::{DebugInfo, Dim3, ExecutionMode, FloatContraction, NarrowBindings},
+    settings::{DebugInfo, Dim3, ExecutionMode, FloatContraction, KernelSettings, NarrowBindings},
 };
 use derive_more::{Eq, PartialEq};
 
@@ -131,6 +132,33 @@ impl KernelId {
     /// one type get entry points of their own.
     pub fn entrypoint_name(&self, base: &str) -> String {
         entrypoint_name(self, base)
+    }
+
+    /// `settings` with the entry point name `compilation.kernel_names` gives a `#[cube(launch)]`
+    /// kernel. `module_path` is the module the macro generates for the kernel, named after its
+    /// function, and the settings' kernel name is that function's name with its type suffixes.
+    pub fn name_entry_point(&self, settings: KernelSettings, module_path: &str) -> KernelSettings {
+        let names = CubeClRuntimeConfig::get().compilation.kernel_names;
+        self.name_entry_point_in(names, settings, module_path)
+    }
+
+    fn name_entry_point_in(
+        &self,
+        names: KernelNames,
+        mut settings: KernelSettings,
+        module_path: &str,
+    ) -> KernelSettings {
+        let typed = match module_path.rsplit_once("::") {
+            Some((parent, _)) => entrypoint_base(&format!("{parent}::{}", settings.kernel_name)),
+            None => entrypoint_base(&settings.kernel_name),
+        };
+        let full = self.entrypoint_name(&typed);
+        (settings.kernel_name, settings.full_name) = match names {
+            KernelNames::Full => (full, None),
+            KernelNames::Typed => (typed, Some(full)),
+            KernelNames::Plain => (entrypoint_base(module_path), Some(full)),
+        };
+        settings
     }
 
     /// The same id with `info` as its comptime arguments, which tell apart kernels of one type
@@ -271,6 +299,20 @@ fn stable_format(id: &KernelId) -> String {
 
 fn entrypoint_name(id: &KernelId, base: &str) -> String {
     format!("{base}_{:08x}", stable_hash(id) as u32)
+}
+
+/// `path`, such as a `module_path!()`, as part of an entry point name: ASCII letters, digits and
+/// `_` alone, an identifier every backend accepts. `::` becomes `_`, `r#` goes, and any other
+/// character becomes `_u`, its code point in hex and `_`, so `café` gives `caf_ue9_`.
+pub fn entrypoint_base(path: &str) -> String {
+    let mut base = String::with_capacity(path.len());
+    for c in path.replace("::", "_").replace("r#", "").chars() {
+        match c.is_ascii_alphanumeric() || c == '_' {
+            true => base.push(c),
+            false => base.push_str(&format!("_u{:x}_", c as u32)),
+        }
+    }
+    base
 }
 
 fn debug_kernel_id(id: &KernelId, f: &mut Formatter<'_>) -> core::fmt::Result {
@@ -426,6 +468,45 @@ mod tests {
                 .entrypoint_name("kernel")
                 .starts_with("kernel_")
         );
+    }
+
+    #[test]
+    fn each_mode_names_the_entry_point() {
+        let id = KernelId::new::<()>().with_info(1u32);
+        let settings =
+            KernelSettings::new(Dim3::new_single(), ExecutionMode::Checked, AddressType::U32)
+                .kernel_name("my_kernel_f_f32");
+        let named =
+            |names| id.name_entry_point_in(names, settings.clone(), "my_crate::ops::my_kernel");
+        let full = id.entrypoint_name("my_crate_ops_my_kernel_f_f32");
+
+        assert_eq!(named(KernelNames::Full).full_name, None);
+        for (names, entry) in [
+            (KernelNames::Full, full.as_str()),
+            (KernelNames::Typed, "my_crate_ops_my_kernel_f_f32"),
+            (KernelNames::Plain, "my_crate_ops_my_kernel"),
+        ] {
+            assert_eq!(named(names).kernel_name, entry);
+            assert_eq!(named(names).dump_name(), full);
+        }
+    }
+
+    /// Rust identifiers may hold characters no backend takes in a symbol.
+    #[test]
+    fn entry_points_are_ascii_identifiers() {
+        let id = KernelId::new::<()>();
+        let settings =
+            KernelSettings::new(Dim3::new_single(), ExecutionMode::Checked, AddressType::U32)
+                .kernel_name("r#größe_f_f32");
+        let named = |names| {
+            id.name_entry_point_in(names, settings.clone(), "my_crate::café::r#größe")
+                .kernel_name
+        };
+
+        let typed = "my_crate_caf_ue9__gr_uf6__udf_e_f_f32";
+        assert_eq!(named(KernelNames::Full), id.entrypoint_name(typed));
+        assert_eq!(named(KernelNames::Typed), typed);
+        assert_eq!(named(KernelNames::Plain), "my_crate_caf_ue9__gr_uf6__udf_e");
     }
 
     #[test]
