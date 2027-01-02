@@ -530,3 +530,64 @@ shared_op!(memory::CopyOp, |op, ctx| {
         .map(|i| format!("*({dest} + {i}) = *({source} + {i});\n"))
         .join("")
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{shared::operation::OpToCPP, target::CtxTarget};
+    use cubecl_core::ir::{ConstantValue, ElemType, FloatKind};
+    use pliron::{attribute::boxed_attr_cast, builtin::ops::ConstantOp};
+
+    fn scalar_const(ctx: &mut Context, kind: FloatKind) -> Value {
+        let attr = ConstantValue::Float(1.5).as_attribute(ctx, ElemType::Float(kind));
+        let attr = boxed_attr_cast(attr).unwrap();
+        ConstantOp::new(ctx, attr).get_result(ctx)
+    }
+
+    #[test]
+    fn flex32_uses_f32_paths_for_nan_extremes_rhypot_and_mod_floor() {
+        use crate::target::Shared as SharedTarget;
+
+        let mut ctx = Context::new();
+        ctx.set_target(Target::Cuda);
+        let flex = scalar_const(&mut ctx, FloatKind::Flex32);
+        let f32_v = scalar_const(&mut ctx, FloatKind::F32);
+        let f64_v = scalar_const(&mut ctx, FloatKind::F64);
+
+        let fmin_flex = FMinNanOp::new(&mut ctx, flex, flex);
+        let fmin_f32 = FMinNanOp::new(&mut ctx, f32_v, f32_v);
+        let fmin_f64 = FMinNanOp::new(&mut ctx, f64_v, f64_v);
+        assert!(!<FMinNanOp as LowerOp<SharedTarget>>::should_lower(
+            &fmin_flex, &ctx
+        ));
+        assert!(!<FMinNanOp as LowerOp<SharedTarget>>::should_lower(
+            &fmin_f32, &ctx
+        ));
+        assert!(<FMinNanOp as LowerOp<SharedTarget>>::should_lower(
+            &fmin_f64, &ctx
+        ));
+
+        let fmax_flex = FMaxNanOp::new(&mut ctx, flex, flex);
+        let fmax_f32 = FMaxNanOp::new(&mut ctx, f32_v, f32_v);
+        assert!(!<FMaxNanOp as LowerOp<SharedTarget>>::should_lower(
+            &fmax_flex, &ctx
+        ));
+        assert!(!<FMaxNanOp as LowerOp<SharedTarget>>::should_lower(
+            &fmax_f32, &ctx
+        ));
+
+        let rhypot_flex = RhypotOp::new(&mut ctx, flex, flex);
+        let rhypot_f64 = RhypotOp::new(&mut ctx, f64_v, f64_v);
+        assert!(OpToCPP::<SharedTarget>::to_cpp(&rhypot_flex, &ctx).contains("rhypotf("));
+        assert!(!OpToCPP::<SharedTarget>::to_cpp(&rhypot_f64, &ctx).contains("rhypotf("));
+
+        let fmod_flex = FModFloorOp::new(&mut ctx, flex, flex);
+        let fmod_f32 = FModFloorOp::new(&mut ctx, f32_v, f32_v);
+        assert!(<FModFloorOp as LowerOp<SharedTarget>>::should_lower(
+            &fmod_flex, &ctx
+        ));
+        assert!(<FModFloorOp as LowerOp<SharedTarget>>::should_lower(
+            &fmod_f32, &ctx
+        ));
+    }
+}

@@ -447,4 +447,35 @@ mod tests {
     fn an_operand_the_template_never_names_is_refused() {
         substitute_placeholders("op $0;", &registers(2));
     }
+
+    #[test]
+    fn flex32_infers_f_register_constraint() {
+        use super::infer_constraint_letter;
+        use cubecl_core::ir::types::scalar::{Float32Type, Float64Type, FloatFlex32Type};
+        use pliron::{
+            builtin::types::{IntegerType, Signedness},
+            context::Context,
+        };
+
+        let ctx = Context::new();
+        assert_eq!(
+            infer_constraint_letter(&ctx, FloatFlex32Type::get(&ctx).to_handle()),
+            'f'
+        );
+        assert_eq!(
+            infer_constraint_letter(&ctx, Float32Type::get(&ctx).to_handle()),
+            'f'
+        );
+        assert_eq!(
+            infer_constraint_letter(&ctx, Float64Type::get(&ctx).to_handle()),
+            'd'
+        );
+        assert_eq!(
+            infer_constraint_letter(
+                &ctx,
+                IntegerType::get(&ctx, 32, Signedness::Signed).to_handle()
+            ),
+            'r'
+        );
+    }
 }

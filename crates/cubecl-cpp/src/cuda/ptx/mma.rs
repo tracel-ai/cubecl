@@ -454,3 +454,21 @@ pub fn mma_ty(ctx: &Context, elem: &dyn Type) -> &'static str {
         ElemType::Bool => "b1",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl_core::ir::types::scalar::{Float16Type, Float32Type, FloatFlex32Type};
+
+    #[test]
+    fn reg_ty_classifies_flex32_as_f32() {
+        let ctx = Context::new();
+        let flex32 = FloatFlex32Type::get(&ctx).to_handle();
+        let f32_ty = Float32Type::get(&ctx).to_handle();
+        let f16_ty = Float16Type::get(&ctx).to_handle();
+
+        assert_eq!(reg_ty(&ctx, flex32), FloatKind::F32.into());
+        assert_eq!(reg_ty(&ctx, f32_ty), FloatKind::F32.into());
+        assert_eq!(reg_ty(&ctx, f16_ty), UIntKind::U32.into());
+    }
+}

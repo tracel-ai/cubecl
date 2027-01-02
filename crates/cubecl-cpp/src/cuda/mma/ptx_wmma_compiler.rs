@@ -11,7 +11,7 @@ use cubecl_core::{
         dialect::matrix::{CastOp, FillOp, LoadOp, MultiplyAccumulateOp, StoreOp},
         features::MmaConfig,
         interfaces::TypedExt,
-        types::scalar::{BFloat16Type, Float16Type, Float32Type, Float64Type, TFloat32Type},
+        types::scalar::{BFloat16Type, Float16Type, Float64Type, TFloat32Type},
     },
 };
 use pliron::{
@@ -35,7 +35,7 @@ pub(super) fn compile_matrix_declaration_ptx(
     let matrix = matrix_ty(ctx, value_ty);
     let val = val.name(ctx);
     let reg_count = get_fragment_register_total_count(ctx, &matrix);
-    let ty = if matrix.elem_ty.deref(ctx).is::<Float32Type>() {
+    let ty = if matrix.elem_ty.is_float32(ctx) {
         "float"
     } else if matrix.elem_ty.deref(ctx).is::<Float64Type>() {
         "double"
@@ -46,7 +46,7 @@ pub(super) fn compile_matrix_declaration_ptx(
 }
 
 pub(super) fn compile_matrix_ptx(ctx: &Context, ty: &MatrixType) -> String {
-    let ty = if ty.elem_ty.deref(ctx).is::<Float32Type>() {
+    let ty = if ty.elem_ty.is_float32(ctx) {
         "float"
     } else if ty.elem_ty.deref(ctx).is::<Float64Type>() {
         "double"
@@ -394,4 +394,95 @@ pub(super) fn supported_cmma_combinations_ptx(arch: &CudaArchitecture) -> Suppor
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cubecl_core::ir::{
+        dialect::general::PoisonOp,
+        prelude::OneResultInterface,
+        types::{
+            MatrixScope,
+            scalar::{Float32Type, FloatFlex32Type},
+        },
+    };
+
+    #[test]
+    fn flex32_accumulator_uses_float_storage_and_f_constraint() {
+        let mut ctx = Context::new();
+        let opts = CompilationOptions {
+            warp_size: 32,
+            ..Default::default()
+        };
+        ctx.set_aux_ty(opts);
+        let shape = MatrixShape {
+            m: 16,
+            n: 16,
+            k: 16,
+        };
+
+        let flex32 = FloatFlex32Type::get(&ctx).to_handle();
+        let f32_ty = Float32Type::get(&ctx).to_handle();
+        let f16_ty = Float16Type::get(&ctx).to_handle();
+
+        let mat_flex = MatrixType::get(
+            &ctx,
+            MatrixIdent::Accumulator,
+            shape,
+            flex32,
+            MatrixLayout::RowMajor,
+            MatrixScope::Plane,
+        );
+        let mat_f32 = MatrixType::get(
+            &ctx,
+            MatrixIdent::Accumulator,
+            shape,
+            f32_ty,
+            MatrixLayout::RowMajor,
+            MatrixScope::Plane,
+        );
+        let mat_f16 = MatrixType::get(
+            &ctx,
+            MatrixIdent::Accumulator,
+            shape,
+            f16_ty,
+            MatrixLayout::RowMajor,
+            MatrixScope::Plane,
+        );
+
+        let v_flex = PoisonOp::new(&mut ctx, mat_flex.to_handle()).get_result(&ctx);
+        let v_f32 = PoisonOp::new(&mut ctx, mat_f32.to_handle()).get_result(&ctx);
+        let v_f16 = PoisonOp::new(&mut ctx, mat_f16.to_handle()).get_result(&ctx);
+
+        assert!(
+            compile_matrix_declaration_ptx(&ctx, v_flex, mat_flex.to_handle())
+                .starts_with("float ")
+        );
+        assert!(
+            compile_matrix_declaration_ptx(&ctx, v_f32, mat_f32.to_handle()).starts_with("float ")
+        );
+        assert!(
+            compile_matrix_declaration_ptx(&ctx, v_f16, mat_f16.to_handle())
+                .starts_with("uint32_t ")
+        );
+
+        assert_eq!(compile_matrix_ptx(&ctx, &mat_flex.deref(&ctx)), "float*");
+        assert_eq!(compile_matrix_ptx(&ctx, &mat_f32.deref(&ctx)), "float*");
+        assert_eq!(compile_matrix_ptx(&ctx, &mat_f16.deref(&ctx)), "uint32_t*");
+
+        let mut rc = 0;
+        let (_, flex_out) = get_value_regs_decl_constraints(&ctx, v_flex, true, &mut rc);
+        let mut rc = 0;
+        let (_, flex_in) = get_value_regs_decl_constraints(&ctx, v_flex, false, &mut rc);
+        let mut rc = 0;
+        let (_, f32_out) = get_value_regs_decl_constraints(&ctx, v_f32, true, &mut rc);
+        let mut rc = 0;
+        let (_, f16_out) = get_value_regs_decl_constraints(&ctx, v_f16, true, &mut rc);
+
+        assert!(flex_out.starts_with("\"=f\"("), "got {flex_out}");
+        assert!(flex_in.starts_with("\"f\"("), "got {flex_in}");
+        assert!(f32_out.starts_with("\"=f\"("), "got {f32_out}");
+        assert!(f16_out.starts_with("\"=r\"("), "got {f16_out}");
+    }
 }
