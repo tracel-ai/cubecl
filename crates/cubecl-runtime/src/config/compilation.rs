@@ -1,6 +1,6 @@
 use super::debug_info::resolve_debug_info;
 use super::{LogLevel, LoggerConfig};
-use cubecl_ir::settings::DebugInfo;
+use cubecl_ir::settings::{DebugInfo, ExecutionMode};
 
 /// The debug data the cargo profile asks for: [`LineTables`](DebugInfo::LineTables) when the
 /// profile sets `debug`, as `dev` does by default, else [`None`](DebugInfo::None).
@@ -272,6 +272,21 @@ pub enum BoundsCheckMode {
     Auto,
 }
 
+impl BoundsCheckMode {
+    /// The execution mode a launch requesting `requested` runs with under this policy.
+    ///
+    /// `Auto` leaves every launch as written. `Enforce` checks an unchecked launch, and
+    /// `Validate` validates it. Checked and validating launches already enforce their bounds,
+    /// so neither policy rewrites them.
+    pub(crate) fn resolve_execution_mode(self, requested: ExecutionMode) -> ExecutionMode {
+        match (self, requested) {
+            (Self::Enforce, ExecutionMode::Unchecked) => ExecutionMode::Checked,
+            (Self::Validate, ExecutionMode::Unchecked) => ExecutionMode::Validate,
+            _ => requested,
+        }
+    }
+}
+
 /// How much the compilation log says.
 #[derive(Default, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum CompilationLogLevel {
@@ -316,6 +331,49 @@ mod tests {
         };
 
         assert_eq!(config.parallelism(), 1);
+    }
+
+    #[test]
+    fn auto_keeps_the_requested_execution_mode() {
+        for mode in [
+            ExecutionMode::Checked,
+            ExecutionMode::Validate,
+            ExecutionMode::Unchecked,
+        ] {
+            assert_eq!(BoundsCheckMode::Auto.resolve_execution_mode(mode), mode);
+        }
+    }
+
+    #[test]
+    fn enforce_checks_unchecked_launches_only() {
+        assert_eq!(
+            BoundsCheckMode::Enforce.resolve_execution_mode(ExecutionMode::Unchecked),
+            ExecutionMode::Checked
+        );
+        assert_eq!(
+            BoundsCheckMode::Enforce.resolve_execution_mode(ExecutionMode::Checked),
+            ExecutionMode::Checked
+        );
+        assert_eq!(
+            BoundsCheckMode::Enforce.resolve_execution_mode(ExecutionMode::Validate),
+            ExecutionMode::Validate
+        );
+    }
+
+    #[test]
+    fn validate_validates_unchecked_launches_only() {
+        assert_eq!(
+            BoundsCheckMode::Validate.resolve_execution_mode(ExecutionMode::Unchecked),
+            ExecutionMode::Validate
+        );
+        assert_eq!(
+            BoundsCheckMode::Validate.resolve_execution_mode(ExecutionMode::Checked),
+            ExecutionMode::Checked
+        );
+        assert_eq!(
+            BoundsCheckMode::Validate.resolve_execution_mode(ExecutionMode::Validate),
+            ExecutionMode::Validate
+        );
     }
 
     #[test]

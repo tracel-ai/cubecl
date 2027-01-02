@@ -6,8 +6,9 @@ use super::{
     profiler::{Profiler, WindowStart},
 };
 use crate::{
+    config::compilation::BoundsCheckMode,
     execution::{IssuedLaunch, LaunchMode, LaunchPurpose},
-    kernel::CubeKernel,
+    kernel::{CheckModeKernel, CubeKernel},
     logging::{ExecutionKind, ExecutionPlace, ReportedExecution, StreamRole},
     server::{CubeCount, KernelArguments, ProfileError, Server, ServerError},
 };
@@ -50,6 +51,7 @@ impl<'a> Launcher<'a> {
         if is_empty_grid(&count) {
             return;
         }
+        let kernel = self.apply_check_mode(kernel);
         self.expect_local_count(&count);
         let _reach_device_now = self.bind_peers(&mut bindings);
         self.expect_local_resources(&bindings);
@@ -79,6 +81,24 @@ impl<'a> Launcher<'a> {
 }
 
 impl Launcher<'_> {
+    /// The kernel the device compiles and runs under its configured bounds-check policy.
+    ///
+    /// The default policy leaves the launch as written, and reading the kernel id is skipped with
+    /// it: an unchecked launch pays the override's cost only where one is configured.
+    fn apply_check_mode(&self, kernel: Box<dyn CubeKernel>) -> Box<dyn CubeKernel> {
+        let check_mode = self.client.utilities().check_mode;
+        if matches!(check_mode, BoundsCheckMode::Auto) {
+            return kernel;
+        }
+
+        let requested = kernel.id().mode();
+        let mode = check_mode.resolve_execution_mode(requested);
+        match mode == requested {
+            true => kernel,
+            false => Box::new(CheckModeKernel::new(kernel, mode)),
+        }
+    }
+
     /// Checks a dynamic `count` reads the client's own memory.
     #[track_caller]
     fn expect_local_count(&self, count: &CubeCount) {
