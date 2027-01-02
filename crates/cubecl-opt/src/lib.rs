@@ -84,7 +84,7 @@ impl BitsetLatticeExt for SparseBitSet {
 }
 
 use crate::analyses::dataflow_solver::ChangeResult;
-pub use crate::analyses::liveness::shared::SharedLiveness;
+pub use crate::analyses::liveness::shared::{MatrixSharedAlignment, SharedLiveness};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MemoryResource {
