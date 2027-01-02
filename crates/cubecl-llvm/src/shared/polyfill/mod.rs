@@ -4,6 +4,7 @@ pub mod synchronization;
 pub mod transcendental;
 
 use crate::prelude::*;
+use cubecl_core::{frontend::fast_math_expand, ir::attributes::fast_math};
 
 #[op_interface]
 pub trait LowerOp {
@@ -33,7 +34,9 @@ impl MatchRewrite for LowerComplexOp {
         let dyn_op = op.dyn_op(ctx);
         let scope = Scope::from_context_and_inserter(ctx, rewriter);
         let lower = op_cast::<dyn LowerOp>(&*dyn_op).unwrap();
-        let new_values = lower.lower(&scope);
+        // What replaces the operation is under the same restrictions.
+        let flags = fast_math(scope.ctx(), op);
+        let new_values = fast_math_expand(&scope, flags, |scope| lower.lower(scope));
         transfer_result_names(ctx, op, &new_values);
         rewriter.replace_operation_with_values(ctx, op, new_values);
 

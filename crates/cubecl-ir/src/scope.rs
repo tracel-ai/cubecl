@@ -31,7 +31,7 @@ use pliron::{
     dict_key,
     identifier::Identifier,
     irbuild::inserter::{IRInserter, Inserter, OpInsertionPoint},
-    op::Op,
+    op::{Op, op_cast},
     operation::Operation,
     printable::Printable,
     r#type::{TypeHandle, Typed, type_cast},
@@ -45,7 +45,7 @@ use crate::{
     attributes::{
         ATTR_BUFFER_BINDING, ATTR_KEY_ARG_ATTRS, ATTR_PEER_BINDING, ATTR_STREAMING_BINDING,
         ATTR_TENSOR_MAP_BINDING, BoolAttr, BufferBindingAttr, EntrypointAbiAttr,
-        EntrypointInterface, FuncInterface, IndexAttr, peer_buffer_positions,
+        EntrypointInterface, FuncInterface, IndexAttr, peer_buffer_positions, set_fast_math,
         streaming_buffer_positions,
     },
     debug::{DebugState, LocationListener},
@@ -630,6 +630,14 @@ impl Scope {
             inserter.set_insertion_point_after_operation(flag_op);
         }
         inserter.append_op(ctx, op);
+
+        // The mode only lasts for the expansion, so the operation has to carry it.
+        if let Some(state) = ctx.try_aux_ty::<GlobalState>()
+            && !state.modes.fp_math_mode.is_empty()
+            && let Some(op) = op_cast::<dyn OneResultInterface>(op)
+        {
+            set_fast_math(ctx, op, state.modes.fp_math_mode);
+        }
     }
 
     /// Register a [`OneResultInterface`] op into the scope and return its result.

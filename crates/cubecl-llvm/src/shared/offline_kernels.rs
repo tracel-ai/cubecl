@@ -538,6 +538,66 @@ pub(crate) fn byte_permutes_kernel() -> impl CubeKernel {
     )
 }
 
+/// A divide, a square root and an inverse square root.
+#[cfg(feature = "nvptx")]
+#[cube]
+fn roots_and_quotient<F: Float>(a: F, b: F) -> F {
+    a / b + a.sqrt() + b.inverse_sqrt()
+}
+
+#[cfg(feature = "nvptx")]
+#[cube(fast_math = FastMath::all())]
+fn fast_roots_and_quotient<F: Float>(a: F, b: F) -> F {
+    roots_and_quotient::<F>(a, b)
+}
+
+#[cfg(feature = "nvptx")]
+#[cube(launch)]
+fn fast_math_scope<F: Float>(values: &[F], output: &mut [F]) {
+    output[0] = roots_and_quotient::<F>(values[0], values[1]);
+    output[1] = fast_roots_and_quotient::<F>(values[2], values[3]);
+}
+
+/// [`roots_and_quotient`] with and without fast math in one kernel.
+#[cfg(feature = "nvptx")]
+pub(crate) fn fast_math_scope_kernel<F: Float>() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(1),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    fast_math_scope::FastMathScope::<F>::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
+#[cfg(feature = "nvptx")]
+#[cube(launch, fast_math = FastMath::all())]
+fn fast_transcendentals(values: &[Vector<f32, Const<2>>], output: &mut [Vector<f32, Const<2>>]) {
+    let x = values[0];
+    output[0] = x.exp() + x.ln() + x.sin() + x.cos();
+}
+
+#[cfg(feature = "nvptx")]
+pub(crate) fn fast_transcendentals_kernel() -> impl CubeKernel {
+    let settings = KernelSettings::new(
+        *CubeDim::new_1d(1),
+        ExecutionMode::Unchecked,
+        AddressType::U32,
+    );
+    fast_transcendentals::FastTranscendentals::new(
+        settings,
+        device_properties(32),
+        Arc::new(TargetProperties::default()),
+        BufferCompilationArg { inplace: None },
+        BufferCompilationArg { inplace: None },
+    )
+}
+
 #[cfg(feature = "nvptx")]
 #[cube(launch)]
 fn packed_dot_products(a: &[i32], b: &[i32], sums: &mut [i32]) {
