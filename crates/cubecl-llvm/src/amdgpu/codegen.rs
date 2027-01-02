@@ -24,12 +24,18 @@ use cubecl_core::{
 };
 use cubecl_runtime::config::compilation::OptimizationLevel;
 use llvm_sys::{
-    LLVMAtomicRMWBinOp,
+    LLVMAtomicRMWBinOp, LLVMDiagnosticHandler, LLVMDiagnosticSeverity,
+    core::{
+        LLVMContextGetDiagnosticContext, LLVMContextGetDiagnosticHandler,
+        LLVMContextSetDiagnosticHandler, LLVMDisposeMessage, LLVMGetDiagInfoDescription,
+        LLVMGetDiagInfoSeverity, LLVMGetModuleContext,
+    },
+    prelude::{LLVMContextRef, LLVMDiagnosticInfoRef},
     target_machine::{LLVMCodeGenFileType, LLVMCodeModel, LLVMRelocMode},
 };
 use pliron_llvm::{attributes::set_data_layout, llvm_sys::core::LLVMContext};
 use std::{
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, c_void},
     sync::Once,
 };
 
@@ -174,6 +180,13 @@ fn finalize(
     if !features.is_empty() {
         attributes.push(("target-features", features));
     }
+    // Eight waves per EU, the coexecutive scheduler and no post-RA scheduler improved the measured
+    // 512-thread GEMM on gfx1012; keep all three scoped here.
+    if arch.name() == "gfx1012" && units == 512 {
+        attributes.push(("amdgpu-waves-per-eu", "8,8"));
+        attributes.push(("amdgpu-sched-strategy", "coexec"));
+        attributes.push(("amdgpu-post-sched-strategy", "nop"));
+    }
 
     module.set_triple(TRIPLE);
     let entry_fn = module.entry_point(entrypoint)?;
@@ -235,6 +248,108 @@ fn mark_atomics_device_local(entry: &EntryFunction<'_>) {
     }
 }
 
+/// The part of LLVM's diagnostic that the gfx1012 `coexec` opt-in intentionally triggers.
+/// Different LLVM revisions list different supported architectures after `gfx1250`.
+const COEXEC_UNSUPPORTED_WARNING: &str =
+    "'amdgpu-sched-strategy'='coexec' is only supported for gfx1250";
+
+struct CoExecDiagnosticFilter {
+    previous: LLVMDiagnosticHandler,
+    context: *mut c_void,
+}
+
+fn is_coexec_unsupported_warning(severity: LLVMDiagnosticSeverity, description: &str) -> bool {
+    severity == LLVMDiagnosticSeverity::LLVMDSWarning
+        && description.contains(COEXEC_UNSUPPORTED_WARNING)
+}
+
+extern "C" fn filter_coexec_warning(info: LLVMDiagnosticInfoRef, context: *mut c_void) {
+    // SAFETY: `context` points at the live `CoExecDiagnosticFilter` installed below.
+    let filter = unsafe { &*(context as *const CoExecDiagnosticFilter) };
+    let severity = unsafe { LLVMGetDiagInfoSeverity(info) };
+    // SAFETY: `info` is a diagnostic owned by LLVM for this callback, and the description is
+    // released with `LLVMDisposeMessage`.
+    let description = unsafe {
+        let raw = LLVMGetDiagInfoDescription(info);
+        let description = CStr::from_ptr(raw).to_string_lossy().into_owned();
+        LLVMDisposeMessage(raw);
+        description
+    };
+    if is_coexec_unsupported_warning(severity, &description) {
+        return;
+    }
+    if let Some(previous) = filter.previous {
+        previous(info, filter.context);
+        return;
+    }
+    let prefix = match severity {
+        LLVMDiagnosticSeverity::LLVMDSWarning => "warning",
+        LLVMDiagnosticSeverity::LLVMDSNote => "note",
+        LLVMDiagnosticSeverity::LLVMDSError => "error",
+        // The default handler drops pass remarks unless the context enables them, which the C
+        // API does not expose; keep remarks quiet as they are on the unmodified path.
+        LLVMDiagnosticSeverity::LLVMDSRemark => return,
+    };
+    eprintln!("{prefix}: {description}");
+}
+
+/// Suppresses the "coexec is only supported for ..." warning LLVM emits on gfx1012 while
+/// keeping every other diagnostic on the context's previous handler.
+struct CoExecWarningFilter {
+    ctx: LLVMContextRef,
+    previous: LLVMDiagnosticHandler,
+    previous_context: *mut c_void,
+    _filter: Box<CoExecDiagnosticFilter>,
+}
+
+impl CoExecWarningFilter {
+    /// # Safety
+    /// `ctx` must be a live LLVM context.
+    unsafe fn install(ctx: LLVMContextRef) -> Self {
+        // SAFETY: `ctx` is live, and its previous handler and context are restored in `drop`.
+        let previous = unsafe { LLVMContextGetDiagnosticHandler(ctx) };
+        let previous_context = unsafe { LLVMContextGetDiagnosticContext(ctx) };
+        let filter = Box::new(CoExecDiagnosticFilter {
+            previous,
+            context: previous_context,
+        });
+        // SAFETY: `filter` stays alive in the returned guard and outlives the installed callback.
+        unsafe {
+            LLVMContextSetDiagnosticHandler(
+                ctx,
+                Some(filter_coexec_warning),
+                &*filter as *const CoExecDiagnosticFilter as *mut c_void,
+            );
+        }
+        Self {
+            ctx,
+            previous,
+            previous_context,
+            _filter: filter,
+        }
+    }
+}
+
+impl Drop for CoExecWarningFilter {
+    fn drop(&mut self) {
+        // SAFETY: `self.ctx` is still live while the guard is held.
+        unsafe {
+            LLVMContextSetDiagnosticHandler(self.ctx, self.previous, self.previous_context);
+        }
+    }
+}
+
+/// Installs the coexec warning filter only for the target that opts into it.
+///
+/// # Safety
+/// `ctx` must be a live LLVM context.
+unsafe fn filter_coexec_warning_for(
+    arch: &GfxArch,
+    ctx: LLVMContextRef,
+) -> Option<CoExecWarningFilter> {
+    (arch.name() == "gfx1012").then(|| unsafe { CoExecWarningFilter::install(ctx) })
+}
+
 /// The relocatable object `module` compiles to, and its assembly when `assembly` keeps it.
 fn compile(
     module: LlvmModule,
@@ -261,9 +376,12 @@ fn compile(
     unsafe { lower_to_device_libs(module.raw(), arch)? };
     module.optimize(opt_level, &machine)?;
 
+    // SAFETY: the module's context is live for the duration of the compile.
+    let _filter = unsafe { filter_coexec_warning_for(arch, LLVMGetModuleContext(module.raw())) };
+
     // Emission consumes a module, so the assembly comes from a copy.
     let asm = if assembly == Assembly::Keep {
-        Some(emit_assembly(&module, &machine)?)
+        Some(emit_assembly(&module, &machine, arch)?)
     } else {
         None
     };
@@ -271,8 +389,14 @@ fn compile(
     Ok((object, asm))
 }
 
-fn emit_assembly(module: &LlvmModule, machine: &TargetMachine) -> Result<String, String> {
+fn emit_assembly(
+    module: &LlvmModule,
+    machine: &TargetMachine,
+    arch: &GfxArch,
+) -> Result<String, String> {
     let copy = LlvmModule::new(&module.print())?;
+    // SAFETY: the copy owns its context for the duration of the emission.
+    let _filter = unsafe { filter_coexec_warning_for(arch, LLVMGetModuleContext(copy.raw())) };
     let bytes = machine.emit(copy, LLVMCodeGenFileType::LLVMAssemblyFile)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -357,6 +481,80 @@ entry:
             finalized.contains(r#""amdgpu-flat-work-group-size"="64,64""#),
             "{finalized}"
         );
+    }
+
+    #[test]
+    fn gfx1012_512_thread_entry_requests_eight_waves_and_coexec() {
+        let ir = r#"
+define void @k() {
+entry:
+  ret void
+}
+"#;
+        let arch = GfxArch::parse("gfx1012");
+        let with_hint =
+            finalize_ir(ir, "k", &arch, Dim3::new_1d(512), &[], AtomicReads::None).unwrap();
+        for expected in [
+            r#""amdgpu-waves-per-eu"="8,8""#,
+            r#""amdgpu-sched-strategy"="coexec""#,
+            r#""amdgpu-post-sched-strategy"="nop""#,
+        ] {
+            assert!(
+                with_hint.contains(expected),
+                "missing {expected}: {with_hint}"
+            );
+        }
+
+        let other_arch = finalize_ir(
+            ir,
+            "k",
+            &GfxArch::parse("gfx1030"),
+            Dim3::new_1d(512),
+            &[],
+            AtomicReads::None,
+        )
+        .unwrap();
+        for attr in [
+            "amdgpu-waves-per-eu",
+            "amdgpu-sched-strategy",
+            "amdgpu-post-sched-strategy",
+        ] {
+            assert!(
+                !other_arch.contains(attr),
+                "unexpected {attr}: {other_arch}"
+            );
+        }
+
+        let smaller =
+            finalize_ir(ir, "k", &arch, Dim3::new_1d(256), &[], AtomicReads::None).unwrap();
+        for attr in [
+            "amdgpu-waves-per-eu",
+            "amdgpu-sched-strategy",
+            "amdgpu-post-sched-strategy",
+        ] {
+            assert!(!smaller.contains(attr), "unexpected {attr}: {smaller}");
+        }
+    }
+
+    #[test]
+    fn only_the_unsupported_gfx1012_coexec_warning_is_filtered() {
+        for warning in [
+            "warning: <unknown>:0:0: in function k: 'amdgpu-sched-strategy'='coexec' is only supported for gfx1250",
+            "warning: <unknown>:0:0: in function k: 'amdgpu-sched-strategy'='coexec' is only supported for gfx1250/gfx950/gfx942",
+        ] {
+            assert!(is_coexec_unsupported_warning(
+                LLVMDiagnosticSeverity::LLVMDSWarning,
+                warning
+            ));
+            assert!(!is_coexec_unsupported_warning(
+                LLVMDiagnosticSeverity::LLVMDSError,
+                warning
+            ));
+        }
+        assert!(!is_coexec_unsupported_warning(
+            LLVMDiagnosticSeverity::LLVMDSWarning,
+            "warning: <unknown>:0:0: in function k: something else"
+        ));
     }
 
     #[test]
