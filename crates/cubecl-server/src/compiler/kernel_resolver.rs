@@ -68,7 +68,8 @@ pub struct KernelResolver<L: DeviceLoader> {
     /// Failures from the latest batch kept until reported by their own launch or cleared by the
     /// next batch. Keyed Usage: lookup, insert, remove, and clear.
     failed: HashMap<ArtifactId<VariantOf<L>>, LaunchError>,
-    /// Reusable per-request metadata slots for the active compilation batch. Scratch Usage.
+    /// Reusable per-request metadata slots for the active compilation batch. Scratch Usage:
+    /// cleared per batch; Position Usage: indexed by request index.
     batch_entries: Vec<Option<PendingBatchEntry<VariantOf<L>>>>,
     /// Reusable shared-source receipt holds kept until the active batch settles. Scratch Usage.
     batch_receipts: Vec<CompilationReceipt<ArtifactOf<L>, StoredOf<L>>>,
@@ -379,19 +380,25 @@ impl<L: DeviceLoader> KernelResolver<L> {
         let batch_span = Span::new();
         let options = self.submission_options();
         let (sender, mut receiver) = BatchReceiver::channel_with_expected_count(queued_count);
-        self.reset_batch_scratch(kernel_count);
+        let guard = BatchScratchGuard(self);
+        guard.0.reset_batch_scratch_for_kernel_count(kernel_count);
 
         // Stream queued compilations through a bounded in-flight window so at most a small
         // multiple of `worker_count` artifacts sit in RAM at once while workers stay busy.
-        let window_limit = self
+        let window_limit = guard
+            .0
             .service
             .worker_count()
             .saturating_mul(IN_FLIGHT_WINDOW_PER_WORKER_COUNT)
             .max(1);
         let mut pending = queued.into_iter().enumerate();
-        let mut sender = self.submit_initial_window(&mut pending, window_limit, options, sender);
+        let mut sender = guard
+            .0
+            .submit_initial_window(&mut pending, window_limit, options, sender);
         let asked_completed = borrowed.map(|(kernel, id, purpose)| {
-            self.submit_borrowed_item(queued_count, kernel, id, purpose, options)
+            guard
+                .0
+                .submit_borrowed_item(queued_count, kernel, id, purpose, options)
         });
 
         // Drain queued items before settling `asked_completed` so any shared reusable source
@@ -400,18 +407,22 @@ impl<L: DeviceLoader> KernelResolver<L> {
         let mut stored = false;
         let mut compiled_count = 0usize;
         while let Some(completed) = receiver.next_completed() {
-            self.settle_and_accumulate(completed, &mut stored, &mut compiled_count);
-            sender = self.submit_next_queued(&mut pending, options, sender);
+            guard
+                .0
+                .settle_and_accumulate(completed, &mut stored, &mut compiled_count);
+            sender = guard.0.submit_next_queued(&mut pending, options, sender);
         }
         drop(sender);
-        self.settle_optional_item(asked_completed, &mut stored, &mut compiled_count);
-        self.clear_batch_scratch();
+        guard
+            .0
+            .settle_optional_item(asked_completed, &mut stored, &mut compiled_count);
+        let thread_count = guard.0.service.worker_count().min(compiled_count).max(1);
+        drop(guard);
 
-        let thread_count = self.service.worker_count().min(compiled_count).max(1);
         CompilationRecording::record_batch(batch_span, kernel_count, thread_count, stored);
     }
 
-    fn reset_batch_scratch(&mut self, kernel_count: usize) {
+    fn reset_batch_scratch_for_kernel_count(&mut self, kernel_count: usize) {
         self.batch_entries.clear();
         self.batch_entries.resize_with(kernel_count, || None);
         self.batch_receipts.clear();
@@ -528,26 +539,17 @@ impl<L: DeviceLoader> KernelResolver<L> {
                 spill,
                 receipt,
                 trace,
-            } => {
-                let entry = take_entry(&mut self.batch_entries, request_index);
-                self.settle_ready(entry, artifact, prepared, spill, receipt, trace)
-            }
+            } => self.settle_ready(request_index, artifact, prepared, spill, receipt, trace),
             CompletedItem::Spilled {
                 request_index,
                 report,
                 outcome,
-            } => {
-                let entry = take_entry(&mut self.batch_entries, request_index);
-                self.settle_spilled(entry, report, outcome)
-            }
+            } => self.settle_spilled(request_index, report, outcome),
             CompletedItem::Failed {
                 request_index,
                 error,
                 receipt,
-            } => {
-                let entry = take_entry(&mut self.batch_entries, request_index);
-                self.settle_failed_item(entry, error, receipt)
-            }
+            } => self.settle_failed_item(request_index, error, receipt),
             CompletedItem::RetryLocally { request_index } => unreachable!(
                 "RetryLocally should be handled inside ScopeTracker before reaching index {request_index}"
             ),
@@ -567,10 +569,11 @@ impl<L: DeviceLoader> KernelResolver<L> {
 
     fn settle_failed_item(
         &mut self,
-        entry: PendingBatchEntry<VariantOf<L>>,
+        request_index: usize,
         error: LaunchError,
         receipt: CompilationReceipt<ArtifactOf<L>, StoredOf<L>>,
     ) -> (bool, bool) {
+        let entry = take_entry(&mut self.batch_entries, request_index);
         self.retain_shared_source_receipt(receipt);
         if let Some(registration) = entry.registration {
             report_work_failure(
@@ -586,7 +589,7 @@ impl<L: DeviceLoader> KernelResolver<L> {
 
     fn settle_spilled(
         &mut self,
-        entry: PendingBatchEntry<VariantOf<L>>,
+        request_index: usize,
         report: SpillReport,
         outcome: CompilationOutcome,
     ) -> (bool, bool) {
@@ -596,7 +599,7 @@ impl<L: DeviceLoader> KernelResolver<L> {
             registration,
             purpose,
             ..
-        } = entry;
+        } = take_entry(&mut self.batch_entries, request_index);
         let (settled, ran_compiler) = settle_entry_registration(registration, outcome);
         let error = spill_refused(kernel_name, report);
         self.record_load_refusal(id, purpose, settled, error, ran_compiler)
@@ -604,7 +607,7 @@ impl<L: DeviceLoader> KernelResolver<L> {
 
     fn settle_ready(
         &mut self,
-        entry: PendingBatchEntry<VariantOf<L>>,
+        request_index: usize,
         artifact: Arc<ArtifactOf<L>>,
         prepared: PreparedOf<L>,
         spill: Option<SpillReport>,
@@ -617,7 +620,7 @@ impl<L: DeviceLoader> KernelResolver<L> {
             registration,
             purpose,
             ..
-        } = entry;
+        } = take_entry(&mut self.batch_entries, request_index);
         let outcome = trace.outcome;
         let (settled, ran_compiler) = settle_entry_registration(registration, outcome);
 
@@ -675,6 +678,15 @@ impl<L: DeviceLoader> KernelResolver<L> {
         record_refused_settlement(settled, purpose, &id.kernel, &launch_error);
         self.failed.insert(id, launch_error);
         (false, ran_compiler)
+    }
+}
+
+/// RAII guard emptying a [`KernelResolver`]'s batch scratch vectors on normal return or unwind.
+struct BatchScratchGuard<'a, L: DeviceLoader>(&'a mut KernelResolver<L>);
+
+impl<L: DeviceLoader> Drop for BatchScratchGuard<'_, L> {
+    fn drop(&mut self) {
+        self.0.clear_batch_scratch();
     }
 }
 

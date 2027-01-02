@@ -118,7 +118,9 @@ impl DeviceLoader for CudaDeviceLoader {
         }
         .map_err(module_error)?;
         // Wrap immediately in RAII `CudaModule` so a `get_function` error also retires the module.
-        let module = Arc::new(CudaModule::new(raw_module, Arc::clone(&self.retirer)));
+        // SAFETY: `raw_module` was just loaded into the active CUDA context by `load_cubin`, is
+        // uniquely owned here, and `self.retirer` is drained by that same context.
+        let module = Arc::new(unsafe { CudaModule::new(raw_module, Arc::clone(&self.retirer)) });
         // SAFETY: `raw_module` is loaded and kept alive by `module`, and `func_name` is a
         // null-terminated `CString` matching the kernel entry point in it.
         let func = unsafe { cudarc::driver::result::module::get_function(raw_module, func_name) }

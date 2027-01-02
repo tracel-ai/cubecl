@@ -144,13 +144,21 @@ fn run_worker_loop(scheduler: Arc<SlotScheduler>) {
     let _exit_guard = WorkerExitGuard {
         scheduler: &scheduler,
     };
-    while let Some(task) = scheduler.take_next() {
-        let _slot_guard = WorkerSlotGuard {
-            scheduler: &scheduler,
-        };
-        task();
+    let trim_heap = loop {
+        match scheduler.take_next() {
+            Ok(task) => run_worker_task(&scheduler, task),
+            Err(trim_heap) => break trim_heap,
+        }
+    };
+    if trim_heap {
+        trim_process_heap();
     }
-    scheduler.trim_heap_if_quiescent();
+}
+
+#[cfg(multi_threading)]
+fn run_worker_task(scheduler: &SlotScheduler, task: QueuedTask) {
+    let _slot_guard = WorkerSlotGuard { scheduler };
+    task();
 }
 
 /// Releases free heap pages held by glibc arenas back to the OS once all compiler workers go idle.
@@ -232,39 +240,46 @@ impl SlotScheduler {
         }
     }
 
-    fn take_next(&self) -> Option<QueuedTask> {
+    fn take_next(&self) -> Result<QueuedTask, bool> {
+        let deadline = std::time::Instant::now() + self.idle_timeout;
         let mut queuer = self.lock_queuer();
         loop {
             if let Some(decision) = queuer.try_take_next() {
                 return decision;
             }
-            let (guard, wait_result) = self
-                .available
-                .wait_timeout(queuer, self.idle_timeout)
-                .unwrap_or_else(PoisonError::into_inner);
-            queuer = guard;
-            if let Some(decision) = queuer.try_take_next() {
-                return decision;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero()
+                && let Some(trim_heap) = queuer.try_retire_idle_worker()
+            {
+                return Err(trim_heap);
             }
-            if wait_result.timed_out() && queuer.try_retire_idle_worker() {
-                return None;
-            }
+            queuer = self.wait_for_next(queuer, remaining);
         }
     }
 
-    fn trim_heap_if_quiescent(&self) {
-        let quiescent = {
-            let queuer = self.lock_queuer();
-            queuer.spawned_worker_count == 0 && queuer.active_count == 0 && queuer.tasks.is_empty()
-        };
-        if quiescent {
-            trim_process_heap();
+    fn wait_for_next<'a>(
+        &self,
+        queuer: MutexGuard<'a, TaskQueuer>,
+        remaining: Duration,
+    ) -> MutexGuard<'a, TaskQueuer> {
+        if remaining.is_zero() {
+            return self
+                .available
+                .wait(queuer)
+                .unwrap_or_else(PoisonError::into_inner);
         }
+        self.available
+            .wait_timeout(queuer, remaining)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+    }
+
+    fn pop_finished_worker(&self) -> Option<JoinHandle<()>> {
+        self.lock_queuer().pop_finished_worker()
     }
 
     fn reap_finished_workers(&self) {
-        let finished = self.lock_queuer().take_finished_workers();
-        for handle in finished {
+        while let Some(handle) = self.pop_finished_worker() {
             let _ = handle.join();
         }
     }
@@ -390,25 +405,17 @@ impl TaskQueuer {
         }
     }
 
-    fn try_retire_idle_worker(&mut self) -> bool {
+    fn try_retire_idle_worker(&mut self) -> Option<bool> {
         if self.closed || !self.tasks.is_empty() {
-            return false;
+            return None;
         }
         self.spawned_worker_count = self.spawned_worker_count.saturating_sub(1);
-        true
+        Some(self.spawned_worker_count == 0 && self.active_count == 0)
     }
 
-    fn take_finished_workers(&mut self) -> Vec<JoinHandle<()>> {
-        let mut finished = Vec::new();
-        let mut index = 0;
-        while index < self.workers.len() {
-            if self.workers[index].is_finished() {
-                finished.push(self.workers.swap_remove(index));
-            } else {
-                index += 1;
-            }
-        }
-        finished
+    fn pop_finished_worker(&mut self) -> Option<JoinHandle<()>> {
+        let index = self.workers.iter().position(JoinHandle::is_finished)?;
+        Some(self.workers.swap_remove(index))
     }
 
     fn rollback_and_check_replacement(&mut self) -> bool {
@@ -430,16 +437,16 @@ impl TaskQueuer {
         true
     }
 
-    fn try_take_next(&mut self) -> Option<Option<QueuedTask>> {
+    fn try_take_next(&mut self) -> Option<Result<QueuedTask, bool>> {
         if self.active_count < self.worker_count
             && self.waiting_inline_count == 0
             && let Some(task) = self.tasks.pop_front()
         {
             self.active_count += 1;
-            return Some(Some(task));
+            return Some(Ok(task));
         }
         if self.closed && self.tasks.is_empty() {
-            return Some(None);
+            return Some(Err(false));
         }
         None
     }
@@ -696,10 +703,18 @@ mod tests {
             assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
 
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while scheduler.lock_queuer().spawned_worker_count > 0 {
+            loop {
+                let retired_and_exited = {
+                    let queuer = scheduler.lock_queuer();
+                    queuer.spawned_worker_count == 0
+                        && queuer.workers.iter().all(JoinHandle::is_finished)
+                };
+                if retired_and_exited {
+                    break;
+                }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "idle worker should retire after timeout"
+                    "idle worker should retire and finish exiting after timeout"
                 );
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -709,26 +724,123 @@ mod tests {
                 let _ = tx2.send(2usize);
             }));
             assert_eq!(rx2.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
-            assert!(scheduler.lock_queuer().workers.len() <= 2);
+            assert_eq!(scheduler.lock_queuer().workers.len(), 1);
         }
 
         #[test]
-        fn task_queuer_refuses_idle_retirement_when_tasks_queued_or_closed() {
+        fn pool_executor_retires_idle_workers_despite_periodic_inline_wakeups() {
+            let pool =
+                TaskDispatcher::with_worker_count_and_idle_timeout(2, Duration::from_millis(60));
+            let scheduler = Arc::clone(
+                pool.scheduler
+                    .as_ref()
+                    .expect("pooled dispatcher should have scheduler"),
+            );
+            let (tx, rx) = mpsc::channel();
+            pool.dispatch(Box::new(move || {
+                let _ = tx.send(1usize);
+            }));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while scheduler.lock_queuer().spawned_worker_count > 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "periodic inline slot releases should not prevent idle workers from retiring"
+                );
+                pool.dispatch_inline(|| {});
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        fn task_queuer_refuses_idle_retirement_when_tasks_queued() {
             let mut queuer = TaskQueuer::with_worker_count(2);
             queuer.queue(Box::new(|| {}));
-            assert!(
-                !queuer.try_retire_idle_worker(),
+            assert_eq!(
+                queuer.try_retire_idle_worker(),
+                None,
                 "worker should not retire while tasks remain queued"
             );
             assert_eq!(queuer.spawned_worker_count, 1);
+        }
 
+        #[test]
+        fn task_queuer_refuses_idle_retirement_when_closed() {
+            let mut queuer = TaskQueuer::with_worker_count(2);
+            queuer.queue(Box::new(|| {}));
             queuer.tasks.clear();
             queuer.closed = true;
-            assert!(
-                !queuer.try_retire_idle_worker(),
+            assert_eq!(
+                queuer.try_retire_idle_worker(),
+                None,
                 "worker should not retire via idle path once closed"
             );
             assert_eq!(queuer.spawned_worker_count, 1);
+        }
+
+        #[test]
+        fn task_queuer_retires_idle_worker_when_open_and_empty() {
+            let mut queuer = TaskQueuer::with_worker_count(2);
+            queuer.queue(Box::new(|| {}));
+            queuer.tasks.clear();
+            assert_eq!(
+                queuer.try_retire_idle_worker(),
+                Some(true),
+                "last idle worker should retire and request a heap trim"
+            );
+            assert_eq!(queuer.spawned_worker_count, 0);
+        }
+
+        #[test]
+        fn task_queuer_idle_retirement_skips_heap_trim_while_other_workers_remain() {
+            let mut queuer = TaskQueuer::with_worker_count(2);
+            queuer.queue(Box::new(|| {}));
+            queuer.queue(Box::new(|| {}));
+            queuer.tasks.clear();
+            assert_eq!(
+                queuer.try_retire_idle_worker(),
+                Some(false),
+                "non-final retiring worker should not trigger heap trim"
+            );
+            assert_eq!(queuer.spawned_worker_count, 1);
+        }
+
+        #[test]
+        fn task_queuer_pop_finished_worker_removes_only_finished_handles() {
+            let mut queuer = TaskQueuer::with_worker_count(2);
+            let (release_tx, release_rx) = mpsc::channel();
+            let live = std::thread::spawn(move || {
+                let _ = release_rx.recv();
+            });
+            let finished = std::thread::spawn(|| {});
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !finished.is_finished() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "finished helper thread should exit"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            queuer.workers.push(live);
+            queuer.workers.push(finished);
+
+            let popped = queuer
+                .pop_finished_worker()
+                .expect("finished handle should be popped");
+            assert!(popped.is_finished());
+            assert!(popped.join().is_ok());
+            assert!(
+                queuer.pop_finished_worker().is_none(),
+                "live handle should stay in workers"
+            );
+            assert_eq!(queuer.workers.len(), 1);
+
+            let _ = release_tx.send(());
+            for handle in queuer.workers.drain(..) {
+                handle.join().expect("live helper thread should exit");
+            }
         }
     }
 }

@@ -90,10 +90,11 @@ impl FakeCompiler {
     }
 
     fn record_in_flight_start(&self) {
-        if let Some(counters) = &self.unloaded_in_flight {
-            let current = counters.0.fetch_add(1, Ordering::AcqRel) + 1;
-            counters.1.fetch_max(current, Ordering::AcqRel);
-        }
+        let Some(counters) = &self.unloaded_in_flight else {
+            return;
+        };
+        let current = counters.0.fetch_add(1, Ordering::AcqRel) + 1;
+        counters.1.fetch_max(current, Ordering::AcqRel);
     }
 }
 
@@ -170,16 +171,14 @@ impl ArtifactCompiler for FakeCompiler {
             lowered.0,
             alloc::format!("{:?}", std::thread::current().id()),
         );
-        match self.refusing.load(Ordering::Relaxed) {
-            true => Err(LaunchError::Unknown {
+        if self.refusing.load(Ordering::Relaxed) {
+            return Err(LaunchError::Unknown {
                 reason: "refused".into(),
                 backtrace: BackTrace::capture(),
-            }),
-            false => {
-                self.record_in_flight_start();
-                Ok(lowered.0)
-            }
+            });
         }
+        self.record_in_flight_start();
+        Ok(lowered.0)
     }
 
     fn encode_stored(&self, artifact: &u32) -> Option<u32> {
@@ -1281,6 +1280,44 @@ fn load_with_long_queue_deduplicates_shared_source_across_window_boundaries() {
     );
     for number in 0..=12 {
         assert!(loader.get(&id(number)).is_some());
+    }
+}
+
+#[test]
+#[serial_test::serial(records)]
+fn load_with_long_queue_deduplicates_failed_shared_source_across_window_boundaries() {
+    let compiler = Arc::new(FakeCompiler::default());
+    compiler.shared_source.store(true, Ordering::Relaxed);
+    compiler.refusing.store(true, Ordering::Relaxed);
+    let mut loader = KernelLoader::open_for_test(
+        Arc::clone(&compiler),
+        Arc::new(DirectPreparation::new()),
+        FakeLoader::default(),
+        None,
+        ArtifactStorer::open(&PersistenceSpec::Disabled),
+        None,
+        SpillRefusal {
+            everywhere: false,
+            in_races: false,
+        },
+        Arc::new(ServerLogger::default()),
+        CompilationService::with_worker_count(2),
+    );
+
+    // Queue 12 kernels (> 2 * worker_count = 4) sharing one failing reusable source plus a
+    // borrowed kernel, verifying failed-source receipts stay live across window boundaries.
+    for number in 0..12 {
+        loader.enqueue(Box::new(Numbered(number)), ());
+    }
+    assert!(loader.load(&Numbered(12), &id(12)).is_err());
+
+    assert_eq!(
+        compiler.finalized.load(Ordering::Relaxed),
+        1,
+        "failed shared source should finalize once across all window slices in the batch"
+    );
+    for number in 0..=12 {
+        assert_eq!(loader.get(&id(number)), None);
     }
 }
 

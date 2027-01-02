@@ -174,7 +174,7 @@ impl CudaContext {
         // queued kernel launch can still reference a retired `CUfunction`.
         match cudarc::driver::result::ctx::synchronize() {
             Ok(()) => self.unload_retired_after_sync(),
-            Err(err) => self.handle_sync_failure(err),
+            Err(err) => discard_on_sync_failure(&self.retired_modules, err),
         }
     }
 
@@ -211,19 +211,15 @@ impl CudaContext {
             )
             .map_err(|err| launch_failed("cuLaunchKernel", err))?;
         };
-        stream.retain_capturing_module(&kernel.module);
+        if stream.capturing.is_recording() {
+            stream.capturing_modules.retain(&kernel.module);
+        }
 
         Ok(())
     }
 }
 
 impl CudaContext {
-    fn handle_sync_failure(&mut self, err: DriverError) {
-        if poisons_device(err.0) {
-            self.retired_modules.discard_all();
-        }
-    }
-
     fn unload_retired_after_sync(&mut self) {
         self.retired_modules.drain_into(&mut self.retired_scratch);
         for module in self.retired_scratch.drain(..) {
@@ -233,6 +229,14 @@ impl CudaContext {
                 log::warn!("unloading retired CUDA module failed: {err}");
             }
         }
+    }
+}
+
+/// Discards retired module handles when `err` poisons the CUDA context, leaving them queued
+/// otherwise so a later idle synchronization can still unload them.
+fn discard_on_sync_failure(retirer: &ModuleRetirer, err: DriverError) {
+    if poisons_device(err.0) {
+        retirer.discard_all();
     }
 }
 
@@ -300,5 +304,49 @@ impl Drop for RetainedContext {
                 self.device
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::discard_on_sync_failure;
+    use crate::compute::module_retirer::ModuleRetirer;
+    use cudarc::driver::DriverError;
+    use cudarc::driver::sys::CUresult;
+
+    #[test]
+    fn discard_on_sync_failure_retains_handles_on_non_poisoning_error() {
+        let retirer = ModuleRetirer::new();
+        let raw = std::ptr::without_provenance_mut(0x5000);
+        // SAFETY: Test-only sentinel pointer; never passed to `cuModuleUnload`.
+        unsafe {
+            retirer.retire_module(raw);
+        }
+
+        discard_on_sync_failure(
+            &retirer,
+            DriverError(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED),
+        );
+
+        assert!(retirer.has_retired());
+        let mut drained = Vec::new();
+        retirer.drain_into(&mut drained);
+        assert_eq!(drained, vec![raw]);
+    }
+
+    #[test]
+    fn discard_on_sync_failure_clears_handles_on_poisoning_error() {
+        let retirer = ModuleRetirer::new();
+        // SAFETY: Test-only sentinel pointer; never passed to `cuModuleUnload`.
+        unsafe {
+            retirer.retire_module(std::ptr::without_provenance_mut(0x6000));
+        }
+
+        discard_on_sync_failure(&retirer, DriverError(CUresult::CUDA_ERROR_ILLEGAL_ADDRESS));
+
+        assert!(!retirer.has_retired());
+        let mut drained = Vec::new();
+        retirer.drain_into(&mut drained);
+        assert!(drained.is_empty());
     }
 }

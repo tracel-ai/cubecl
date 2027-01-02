@@ -1,5 +1,6 @@
 pub(crate) mod artifact;
 pub(crate) mod capture;
+pub(crate) mod capturing_module_retainer;
 pub(crate) mod communication;
 pub(crate) mod context;
 pub(crate) mod cuda_module;
@@ -11,6 +12,8 @@ pub(crate) mod storage;
 pub(crate) mod stream;
 
 mod server;
+#[cfg(test)]
+mod server_tests;
 
 pub use server::*;
 

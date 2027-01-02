@@ -296,12 +296,7 @@ impl ArtifactCompiler for CudaArtifactCompiler {
             // from: it declares its shared memory statically, so the launch
             // reserves none.
             #[cfg(feature = "cpp")]
-            (CudaBackend::Cpp, repr) => (
-                self.compile_to_ptx(&lowered.source)?,
-                repr.as_ref()
-                    .map(|repr| repr.shared_memory_size())
-                    .unwrap_or(0),
-            ),
+            (CudaBackend::Cpp, repr) => self.compile_cpp_to_ptx(&lowered.source, repr)?,
             (CudaBackend::Llvm, _) => {
                 return Err(CompilationError::Generic {
                     reason: "the LLVM backend cannot load a precompiled kernel: it has no text to \
@@ -371,6 +366,22 @@ impl CudaArtifactCompiler {
                 .map_err(|err| driver_error("cuLinkComplete", err))?;
             Ok(core::slice::from_raw_parts(cubin as *const u8, size).to_vec())
         }
+    }
+
+    /// Extracts shared-memory bytes and drops the C++ AST before invoking NVRTC.
+    #[cfg(feature = "cpp")]
+    fn compile_cpp_to_ptx(
+        &self,
+        source: &str,
+        repr: Option<CudaRepresentation>,
+    ) -> Result<(Vec<c_char>, usize), CompilationError> {
+        let shared_mem_bytes = repr
+            .as_ref()
+            .map(|repr| repr.shared_memory_size())
+            .unwrap_or(0);
+        drop(repr);
+        let ptx = self.compile_to_ptx(source)?;
+        Ok((ptx, shared_mem_bytes))
     }
 
     /// Compiles `source` to PTX with NVRTC.

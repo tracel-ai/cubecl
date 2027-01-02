@@ -84,9 +84,6 @@ impl Drop for CudaComputeServer {
             if let Ok(mut command) = self.issue_command(stream_id) {
                 let _ = command.memory_cleanup();
             }
-            if let Some(stream) = self.streams.get_mut(&stream_id) {
-                stream.capturing_modules.clear();
-            }
         }
         self.graphs.clear();
         self.graph_modules.clear();
@@ -247,7 +244,7 @@ impl Server for CudaComputeServer {
         let (instantiated, modules) = {
             let mut command = self.issue_command(stream_id)?;
             let instantiated = Window::on(&mut command).instantiate(stream_id, id);
-            let modules = command.stream().drain_capturing_modules();
+            let modules = command.stream().capturing_modules.drain();
             (instantiated, modules)
         };
         match instantiated {

@@ -81,7 +81,7 @@ impl<V: Eq + Hash, L> KernelCacher<V, L> {
         self.entries.retain(|_, loaded| loaded.recorded);
     }
 
-    /// Drops every loaded kernel from the in-memory cache.
+    /// Empties cached entries without synchronizing or modifying the bound environment generation.
     pub fn clear(&mut self) {
         self.entries.clear();
     }
