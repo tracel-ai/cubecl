@@ -48,6 +48,8 @@ impl EnvOverrider {
             .unwrap_or(config.compilation.spirv_debug_format);
         config.compilation.source_cache =
             env_path("CUBECL_SOURCE_CACHE").or(config.compilation.source_cache);
+        config.compilation.parallelism = env_parsed("CUBECL_COMPILATION_PARALLELISM", parse_usize)
+            .or(config.compilation.parallelism);
         config.compilation.refuse_register_spills = env_bool("CUBECL_REFUSE_REGISTER_SPILLS")
             .unwrap_or(config.compilation.refuse_register_spills);
         config.compilation.refuse_register_spills_in_races =
@@ -86,6 +88,10 @@ fn env_variant<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
 /// A boolean environment variable, or `None` when it is unset, unreadable or unrecognized.
 fn env_bool(name: &str) -> Option<bool> {
     env_parsed(name, parse_bool)
+}
+
+fn parse_usize(value: &str) -> Option<usize> {
+    value.parse().ok()
 }
 
 /// The boolean `value` spells. An unrecognized value is `None` rather than an error: the
@@ -288,6 +294,18 @@ mod tests {
     #[test]
     fn an_unknown_boolean_is_none() {
         assert_eq!(parse_bool("maybe"), None);
+    }
+
+    #[test]
+    fn parse_usize_parses_non_negative_integers() {
+        assert_eq!(parse_usize("4"), Some(4));
+        assert_eq!(parse_usize("0"), Some(0));
+    }
+
+    #[test]
+    fn parse_usize_rejects_invalid_values() {
+        assert_eq!(parse_usize("-1"), None);
+        assert_eq!(parse_usize("four"), None);
     }
 
     #[test]

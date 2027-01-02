@@ -51,8 +51,8 @@ pub struct CompilationConfig {
     /// [`LaunchMode::Queue`](crate::execution::LaunchMode::Queue). The
     /// queue itself is as long as what was queued; each thread takes the next
     /// kernel as it finishes one. `None` uses every core the process may run
-    /// on; a smaller number leaves cores to other work. It does not bound
-    /// memory: a batch holds every queued kernel's artifacts until it ends.
+    /// on; a smaller number leaves cores to other work and lowers peak JIT
+    /// compilation memory. Set by `CUBECL_COMPILATION_PARALLELISM`.
     #[serde(default)]
     pub parallelism: Option<usize>,
     /// Whether a kernel whose compiled code spills registers to scratch memory fails to compile

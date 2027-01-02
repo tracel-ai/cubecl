@@ -80,6 +80,11 @@ impl<V: Eq + Hash, L> KernelCacher<V, L> {
         self.sync_environment();
         self.entries.retain(|_, loaded| loaded.recorded);
     }
+
+    /// Empties cached entries without synchronizing or modifying the bound environment generation.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 impl<V, L> KernelCacher<V, L> {
@@ -154,6 +159,18 @@ mod tests {
         cacher.evict_unrecorded();
 
         assert!(cacher.contains(&key(1)));
+        assert!(!cacher.contains(&key(2)));
+    }
+
+    #[test]
+    fn clear_drops_all_entries() {
+        let mut cacher = KernelCacher::new(None);
+        cacher.cache(key(1), loaded(1, true));
+        cacher.cache(key(2), loaded(2, false));
+
+        cacher.clear();
+
+        assert!(!cacher.contains(&key(1)));
         assert!(!cacher.contains(&key(2)));
     }
 }

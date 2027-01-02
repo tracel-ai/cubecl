@@ -154,6 +154,11 @@ impl<L: DeviceLoader> KernelLoader<L> {
     pub fn evict_unrecorded(&mut self) {
         self.resolver.evict_unrecorded();
     }
+
+    /// Drops every loaded kernel from the in-memory cache.
+    pub fn clear(&mut self) {
+        self.resolver.clear();
+    }
 }
 
 #[cfg(test)]

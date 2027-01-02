@@ -1,6 +1,7 @@
 use crate::compiler::{CudaBackend, CudaCompilationOptions};
 use crate::compute::artifact::CudaArtifactCompiler;
 use crate::compute::events::{EventProfiler, driver_error, poisons_device};
+use crate::compute::module_retirer::ModuleRetirer;
 use crate::compute::modules::{CudaCompiledKernel, CudaDeviceLoader};
 use crate::compute::storage::gpu::GpuResource;
 use crate::compute::stream::Stream;
@@ -15,14 +16,12 @@ use cubecl_server::kernel::CubeKernel;
 use cubecl_server::logging::ServerLogger;
 use cudarc::driver::DriverError;
 use cudarc::driver::result::primary_ctx;
-use cudarc::driver::sys::{CUctx_st, CUdevice, CUfunction_attribute, CUstream};
+use cudarc::driver::sys::{CUctx_st, CUdevice, CUfunction_attribute, CUmodule, CUstream};
 use std::os::raw::c_void;
 use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct CudaContext {
-    /// The device's context, shared with every pinned allocation handed out.
-    retained: Arc<RetainedContext>,
     /// The stream collectives run on. Kept on the context so a relocation —
     /// which reaches the context, not the server — can wait on it.
     pub comm_stream: CUstream,
@@ -34,22 +33,26 @@ pub struct CudaContext {
     pub connect_element: GpuResource,
     /// The modules loaded on the device, and how to load another.
     kernels: KernelLoader<CudaDeviceLoader>,
+    /// Retired `CUmodule` handles whose cache and captured-graph references have dropped,
+    /// drained via `cuModuleUnload` once the context has synchronized.
+    retired_modules: Arc<ModuleRetirer>,
+    /// Reusable scratch buffer drained into during `cuModuleUnload`. Scratch Usage.
+    retired_scratch: Vec<CUmodule>,
     /// The options kernels are compiled with.
     compilation_options: CudaCompilationOptions,
     pub profiler: EventProfiler,
+    /// The device's context, shared with every pinned allocation handed out. Declared last so it
+    /// drops only after all context-owned handles (`kernels`, `retired_modules`, `profiler`).
+    retained: Arc<RetainedContext>,
 }
 
 impl CudaContext {
     /// `backend` is which one compiles here; see [`CudaDeviceLoader::target_descriptor`].
     ///
-    /// An environment switch drops every loaded kernel, so the new
-    /// environment's PTX store is filled rather than bypassed. The modules
-    /// those kernels named stay resident: nothing calls `cuModuleUnload`, here
-    /// or anywhere else in this context, and unloading one a stream still has
-    /// queued work against would be unsound. A process that switches
-    /// environments a handful of times at startup pays a bounded price; one
-    /// that switches repeatedly grows its resident modules without bound — see
-    /// [`cubecl_environment::environment::activate`].
+    /// An environment switch or unrecorded-kernel eviction drops cached [`CudaCompiledKernel`]
+    /// entries, retiring any `CUmodule` no longer referenced by a live captured graph. The server
+    /// calls [`drain_retired_modules`](Self::drain_retired_modules) when no stream is capturing to
+    /// synchronize the context and `cuModuleUnload` every retired module safely.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         compilation_options: CudaCompilationOptions,
@@ -68,7 +71,8 @@ impl CudaContext {
             Arc::clone(&retained),
         ));
         let target = CudaDeviceLoader::target_descriptor(compiler.target(), backend);
-        let loader = CudaDeviceLoader::new(Arc::clone(&compiler));
+        let retired_modules = Arc::new(ModuleRetirer::new());
+        let loader = CudaDeviceLoader::new(Arc::clone(&compiler), Arc::clone(&retired_modules));
         let kernels = KernelLoader::open(
             compiler,
             Arc::new(DirectPreparation::new()),
@@ -89,6 +93,8 @@ impl CudaContext {
             .map(|ptr| GpuResource::new(ptr, core::ptr::null_mut(), CONNECT_ELEMENT_SIZE))
             .expect("the element communicators connect over should allocate"),
             kernels,
+            retired_modules,
+            retired_scratch: Vec::new(),
             compilation_options,
             profiler: EventProfiler::default(),
         }
@@ -149,6 +155,29 @@ impl CudaContext {
         self.kernels.compile_queued();
     }
 
+    /// Synchronizes this CUDA context and unloads every retired `CUmodule` handle whose cache and
+    /// captured-graph references have dropped.
+    ///
+    /// Leaves handles queued if `cuCtxSynchronize` fails without poisoning the device (for
+    /// example while an external stream capture is active), and discards them if the context is
+    /// poisoned.
+    ///
+    /// # Assumptions
+    ///
+    /// - No stream on this device is currently capturing a CUDA graph (`cuCtxSynchronize` is
+    ///   forbidden while stream capture is active).
+    pub fn drain_retired_modules(&mut self) {
+        if !self.retired_modules.has_retired() || self.unsafe_set_current().is_err() {
+            return;
+        }
+        // Wait for all in-flight GPU work across every stream before unloading modules so no
+        // queued kernel launch can still reference a retired `CUfunction`.
+        match cudarc::driver::result::ctx::synchronize() {
+            Ok(()) => self.unload_retired_after_sync(),
+            Err(err) => discard_on_sync_failure(&self.retired_modules, err),
+        }
+    }
+
     pub fn execute_task(
         &mut self,
         stream: &mut Stream,
@@ -182,8 +211,32 @@ impl CudaContext {
             )
             .map_err(|err| launch_failed("cuLaunchKernel", err))?;
         };
+        if stream.capturing.is_recording() {
+            stream.capturing_modules.retain(&kernel.module);
+        }
 
         Ok(())
+    }
+}
+
+impl CudaContext {
+    fn unload_retired_after_sync(&mut self) {
+        self.retired_modules.drain_into(&mut self.retired_scratch);
+        for module in self.retired_scratch.drain(..) {
+            // SAFETY: `module` was loaded in this context, every cache and captured-graph
+            // reference to it has dropped, and `cuCtxSynchronize` just succeeded.
+            if let Err(err) = unsafe { cudarc::driver::result::module::unload(module) } {
+                log::warn!("unloading retired CUDA module failed: {err}");
+            }
+        }
+    }
+}
+
+/// Discards retired module handles when `err` poisons the CUDA context, leaving them queued
+/// otherwise so a later idle synchronization can still unload them.
+fn discard_on_sync_failure(retirer: &ModuleRetirer, err: DriverError) {
+    if poisons_device(err.0) {
+        retirer.discard_all();
     }
 }
 
@@ -200,10 +253,12 @@ fn launch_failed(op: &'static str, err: cudarc::driver::DriverError) -> LaunchEr
 }
 
 impl Drop for CudaContext {
-    /// Destroys the profiler's events and stream before `retained` can release the context they
-    /// live in.
+    /// Destroys the profiler's events and stream and unloads every loaded or retired CUDA module
+    /// before `retained` can release the context they live in.
     fn drop(&mut self) {
         self.profiler = EventProfiler::default();
+        self.kernels.clear();
+        self.drain_retired_modules();
     }
 }
 
@@ -249,5 +304,49 @@ impl Drop for RetainedContext {
                 self.device
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::discard_on_sync_failure;
+    use crate::compute::module_retirer::ModuleRetirer;
+    use cudarc::driver::DriverError;
+    use cudarc::driver::sys::CUresult;
+
+    #[test]
+    fn discard_on_sync_failure_retains_handles_on_non_poisoning_error() {
+        let retirer = ModuleRetirer::new();
+        let raw = std::ptr::without_provenance_mut(0x5000);
+        // SAFETY: Test-only sentinel pointer; never passed to `cuModuleUnload`.
+        unsafe {
+            retirer.retire_module(raw);
+        }
+
+        discard_on_sync_failure(
+            &retirer,
+            DriverError(CUresult::CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED),
+        );
+
+        assert!(retirer.has_retired());
+        let mut drained = Vec::new();
+        retirer.drain_into(&mut drained);
+        assert_eq!(drained, vec![raw]);
+    }
+
+    #[test]
+    fn discard_on_sync_failure_clears_handles_on_poisoning_error() {
+        let retirer = ModuleRetirer::new();
+        // SAFETY: Test-only sentinel pointer; never passed to `cuModuleUnload`.
+        unsafe {
+            retirer.retire_module(std::ptr::without_provenance_mut(0x6000));
+        }
+
+        discard_on_sync_failure(&retirer, DriverError(CUresult::CUDA_ERROR_ILLEGAL_ADDRESS));
+
+        assert!(!retirer.has_retired());
+        let mut drained = Vec::new();
+        retirer.drain_into(&mut drained);
+        assert!(drained.is_empty());
     }
 }

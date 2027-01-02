@@ -285,23 +285,18 @@ impl ArtifactCompiler for CudaArtifactCompiler {
         mut lowered: Self::Lowered,
     ) -> Result<Self::Artifact, LaunchError> {
         let io = lowered.io.take();
-        let (ptx, shared_mem_bytes) = match (backend_of(&lowered), &lowered.repr) {
+        let entrypoint_name = core::mem::take(&mut lowered.entrypoint_name);
+        let backend = backend_of(&lowered);
+        let (ptx, shared_mem_bytes) = match (backend, lowered.repr.take()) {
             // What the LLVM backend hands back is already PTX, so no `nvrtc*`
             // call belongs here. The driver still JITs it when the module
             // loads, which is what it does with NVRTC's output too.
-            (_, Some(CudaRepresentation::Llvm(module))) => {
-                (module.ptx.clone(), module.shared_memory_size)
-            }
+            (_, Some(CudaRepresentation::Llvm(module))) => (module.ptx, module.shared_memory_size),
             // A precompiled kernel has no representation to read the size
             // from: it declares its shared memory statically, so the launch
             // reserves none.
             #[cfg(feature = "cpp")]
-            (CudaBackend::Cpp, repr) => (
-                self.compile_to_ptx(&lowered.source)?,
-                repr.as_ref()
-                    .map(|repr| repr.shared_memory_size())
-                    .unwrap_or(0),
-            ),
+            (CudaBackend::Cpp, repr) => self.compile_cpp_to_ptx(&lowered.source, repr)?,
             (CudaBackend::Llvm, _) => {
                 return Err(CompilationError::Generic {
                     reason: "the LLVM backend cannot load a precompiled kernel: it has no text to \
@@ -312,10 +307,12 @@ impl ArtifactCompiler for CudaArtifactCompiler {
                 .into());
             }
         };
+        // Release the lowered representation and source before ptxas runs.
+        drop(lowered);
 
         let assembled = self.assemble(&ptx, id.kernel.debug_info() != DebugInfo::None)?;
         Ok(CudaArtifact {
-            entrypoint_name: lowered.entrypoint_name,
+            entrypoint_name,
             shared_mem_bytes,
             ptx,
             cubin: assembled.cubin,
@@ -371,6 +368,22 @@ impl CudaArtifactCompiler {
         }
     }
 
+    /// Extracts shared-memory bytes and drops the C++ AST before invoking NVRTC.
+    #[cfg(feature = "cpp")]
+    fn compile_cpp_to_ptx(
+        &self,
+        source: &str,
+        repr: Option<CudaRepresentation>,
+    ) -> Result<(Vec<c_char>, usize), CompilationError> {
+        let shared_mem_bytes = repr
+            .as_ref()
+            .map(|repr| repr.shared_memory_size())
+            .unwrap_or(0);
+        drop(repr);
+        let ptx = self.compile_to_ptx(source)?;
+        Ok((ptx, shared_mem_bytes))
+    }
+
     /// Compiles `source` to PTX with NVRTC.
     ///
     /// # Errors
@@ -394,6 +407,16 @@ impl CudaArtifactCompiler {
         let contraction = source_forbids_contraction(source).then_some("--fmad=false");
         options.extend(contraction);
 
+        /// RAII guard destroying an NVRTC program handle on every return path.
+        struct NvrtcProgram(cudarc::nvrtc::sys::nvrtcProgram);
+
+        impl Drop for NvrtcProgram {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created by `create_program` and is destroyed once here.
+                let _ = unsafe { cudarc::nvrtc::result::destroy_program(self.0) };
+            }
+        }
+
         // SAFETY: Calling NVRTC FFI to create, compile, and extract PTX from a program.
         // The `CString` source is null-terminated and outlives the program. On compilation
         // failure, the error log is retrieved and reported before returning.
@@ -401,12 +424,15 @@ impl CudaArtifactCompiler {
             // I'd like to set the name to the kernel name, but keep getting UTF-8 errors so let's
             // leave it `None` for now
             let c_source = CString::from_str(source).unwrap();
-            let program = cudarc::nvrtc::result::create_program(c_source.as_c_str(), None)
-                .map_err(|err| CompilationError::Generic {
-                    reason: format!("{err}"),
-                    backtrace: BackTrace::capture(),
-                })?;
-            if cudarc::nvrtc::result::compile_program(program, &options).is_err() {
+            let program = NvrtcProgram(
+                cudarc::nvrtc::result::create_program(c_source.as_c_str(), None).map_err(
+                    |err| CompilationError::Generic {
+                        reason: format!("{err}"),
+                        backtrace: BackTrace::capture(),
+                    },
+                )?,
+            );
+            if cudarc::nvrtc::result::compile_program(program.0, &options).is_err() {
                 // On newer minor architectures (e.g. B300 sm_103a running on a CUDA 12.8 NVRTC
                 // that only knows sm_100a), retry once with the major architecture target.
                 if version > 90 && !version.is_multiple_of(10) {
@@ -417,27 +443,27 @@ impl CudaArtifactCompiler {
                         fallback_opts.push(&cccl_include_option);
                     }
                     fallback_opts.extend(contraction);
-                    let fallback_prog =
+                    let fallback_prog = NvrtcProgram(
                         cudarc::nvrtc::result::create_program(c_source.as_c_str(), None).map_err(
                             |err| CompilationError::Generic {
                                 reason: format!("{err}"),
                                 backtrace: BackTrace::capture(),
                             },
-                        )?;
-                    if cudarc::nvrtc::result::compile_program(fallback_prog, &fallback_opts).is_ok()
+                        )?,
+                    );
+                    if cudarc::nvrtc::result::compile_program(fallback_prog.0, &fallback_opts)
+                        .is_ok()
                     {
-                        let _ = cudarc::nvrtc::result::destroy_program(program);
-                        return cudarc::nvrtc::result::get_ptx(fallback_prog).map_err(|err| {
+                        return cudarc::nvrtc::result::get_ptx(fallback_prog.0).map_err(|err| {
                             CompilationError::Generic {
                                 reason: format!("{err}"),
                                 backtrace: BackTrace::capture(),
                             }
                         });
                     }
-                    let _ = cudarc::nvrtc::result::destroy_program(fallback_prog);
                 }
 
-                let log_raw = cudarc::nvrtc::result::get_program_log(program).map_err(|err| {
+                let log_raw = cudarc::nvrtc::result::get_program_log(program.0).map_err(|err| {
                     CompilationError::Generic {
                         reason: format!("{err}"),
                         backtrace: BackTrace::capture(),
@@ -457,7 +483,7 @@ impl CudaArtifactCompiler {
                     backtrace: BackTrace::capture(),
                 })?;
             };
-            cudarc::nvrtc::result::get_ptx(program).map_err(|err| CompilationError::Generic {
+            cudarc::nvrtc::result::get_ptx(program.0).map_err(|err| CompilationError::Generic {
                 reason: format!("{err}"),
                 backtrace: BackTrace::capture(),
             })

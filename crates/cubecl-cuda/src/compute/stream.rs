@@ -1,3 +1,4 @@
+use crate::compute::capturing_module_retainer::CapturingModuleRetainer;
 use crate::compute::context::RetainedContext;
 use crate::compute::{
     events::{Fence, driver_error},
@@ -37,6 +38,9 @@ pub struct Stream {
     /// scalars), on a storage of its own, apart from the memory tensors are
     /// carved from.
     pub info_memory: InfoMemory<GpuStorage>,
+    /// Loaded CUDA modules launched while this physical stream records a graph, drained into the
+    /// server's graph table when capture ends.
+    pub capturing_modules: CapturingModuleRetainer,
 }
 
 impl Tainter for Stream {
@@ -170,6 +174,7 @@ impl EventStreamSyncer for CudaEventStreamSyncer {
                 &self.mem_props,
                 SlotReuse::StreamOrdered,
             ),
+            capturing_modules: CapturingModuleRetainer::new(),
         })
     }
 
