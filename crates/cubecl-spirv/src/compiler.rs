@@ -74,6 +74,7 @@ use pliron::{
     opts::{dce::DCEPass, simplify_cfg::SimplifyCFGPass},
     pass::{AnalysisManager, NestedOpsPass, OpPass, Pass, Passes},
     printable::Printable,
+    r#type::Typed,
 };
 use pliron_spirv::{
     ToSpirvOp,
@@ -82,7 +83,11 @@ use pliron_spirv::{
         DecoratableOp, get_decoration_fp_fast_math_mode, set_decoration_fp_fast_math_mode,
         set_decoration_no_contraction, set_decoration_uniform, set_decoration_uniform_id,
     },
-    ops::{EntryPointOp, ExecutionModeOp, FAddOp, FMulOp, FSubOp, GlobalVariableOp, SpirvModuleOp},
+    ops::{
+        EntryPointOp, ExecutionModeOp, FAddOp, FMulOp, FSubOp, GlobalVariableOp, IsNanOp,
+        SpirvModuleOp,
+    },
+    types::{FloatType, VectorType},
 };
 use rspirv::{
     binary::Assemble,
@@ -410,6 +415,11 @@ fn hoist_constants(ctx: &mut Context, module: SpirvModuleOp) {
 
 fn declare_entry_point(ctx: &mut Context, module: SpirvModuleOp, shared_args: Vec<Identifier>) {
     let op = module.get_operation();
+    let preserve_f16 = ctx
+        .aux_ty::<WgpuCompilationOptions>()
+        .vulkan
+        .supports_signed_zero_inf_nan_preserve_f16
+        && checks_f16_for_nan(ctx, op);
     // The builtins are the `Input` variables (see `LowerBuiltinsPass`).
     let mut inputs = vec![];
     visit_all_ops_of_type::<GlobalVariableOp, _>(ctx, &mut inputs, op, |ctx, inputs, var| {
@@ -420,9 +430,9 @@ fn declare_entry_point(ctx: &mut Context, module: SpirvModuleOp, shared_args: Ve
     });
     visit_all_ops_of_type_mut::<FuncOp, _>(
         ctx,
-        &mut (module, shared_args, inputs),
+        &mut (module, shared_args, inputs, preserve_f16),
         op,
-        |ctx, (module, shared_args, inputs), func| {
+        |ctx, (module, shared_args, inputs, preserve_f16), func| {
             let Some(entry) = func.get_entrypoint_abi(ctx) else {
                 return;
             };
@@ -440,6 +450,15 @@ fn declare_entry_point(ctx: &mut Context, module: SpirvModuleOp, shared_args: Ve
             );
             entry_point.get_operation().insert_at_front(block, ctx);
             let (x, y, z) = entry.cube_dim.into();
+            if *preserve_f16 {
+                let preserve = ExecutionModeOp::new(
+                    ctx,
+                    func_name.clone(),
+                    ExecutionMode::SignedZeroInfNanPreserve,
+                    vec![16],
+                );
+                preserve.get_operation().insert_at_front(block, ctx);
+            }
             let execution_mode =
                 ExecutionModeOp::new(ctx, func_name, ExecutionMode::LocalSize, vec![x, y, z]);
             execution_mode.get_operation().insert_at_front(block, ctx);
@@ -567,6 +586,34 @@ pub(crate) fn is_float_arithmetic(ctx: &Context, op: Ptr<Operation>) -> bool {
         || op.as_op::<math::FNegOp>(ctx).is_some()
 }
 
+/// Whether the module calls `OpIsNan` on an `f16` or a vector of them.
+///
+/// Without `SignedZeroInfNanPreserve`, the driver may assume `f16` arithmetic never produces NaN
+/// and fold `isnan` of a computed value to false. The mode applies to all `f16` arithmetic in the
+/// kernel and limits what the driver may optimize, so it is only declared for kernels that check
+/// for NaN.
+fn checks_f16_for_nan(ctx: &Context, root: Ptr<Operation>) -> bool {
+    let mut found = false;
+    visit_all_ops_of_type::<IsNanOp, _>(ctx, &mut found, root, |ctx, found, is_nan| {
+        let ty = is_nan
+            .get_operation()
+            .operand(ctx, 0)
+            .get_type(ctx)
+            .deref(ctx);
+        let scalar = match ty.downcast_ref::<VectorType>() {
+            Some(vector) => vector.element_type.deref(ctx),
+            None => ty,
+        };
+        if scalar
+            .downcast_ref::<FloatType>()
+            .is_some_and(|float| float.width == 16 && float.encoding.is_none())
+        {
+            *found = true;
+        }
+    });
+    found
+}
+
 /// Keeps the driver from fusing a float add, subtract or multiply into a multiply-add, when the
 /// kernel turned [float contraction](FloatContraction) off.
 pub(crate) fn decorate_contraction(ctx: &Context, op: Ptr<Operation>) {
@@ -612,6 +659,9 @@ pub(crate) fn decorate_uniform(ctx: &Context, op: Ptr<Operation>, uniformity: Op
 /// and assumes no NaN or infinity, whatever they say. It does honor `FPFastMathDefault`, so a kernel
 /// that uses the emulation also declares an empty default for f64, which keeps the emulation exact.
 /// A kernel without the emulation is left as it was.
+///
+/// An entry point with `FPFastMathDefault` may not declare `SignedZeroInfNanPreserve`, so a kernel
+/// that declared it for f16 gets an empty default for f16 instead.
 fn declare_strict_f64_default(module: &mut Module) {
     use rspirv::{
         dr::{Instruction, Operand},
@@ -635,6 +685,14 @@ fn declare_strict_f64_default(module: &mut Module) {
     ) else {
         return;
     };
+    // Matched on all the operands: bf16 is also 16 bits wide, with an encoding.
+    let f16_ty = module
+        .types_global_values
+        .iter()
+        .find(|inst| {
+            inst.class.opcode == Op::TypeFloat && inst.operands == [Operand::LiteralBit32(16)]
+        })
+        .and_then(|inst| inst.result_id);
 
     let mut bound = module.header.as_ref().map_or(1, |header| header.bound);
     let mut new_id = || {
@@ -669,17 +727,31 @@ fn declare_strict_f64_default(module: &mut Module) {
         })
         .collect::<Vec<_>>();
     for entry in entry_points {
-        module.execution_modes.push(Instruction::new(
-            Op::ExecutionModeId,
-            None,
-            None,
-            vec![
-                Operand::IdRef(entry),
-                Operand::ExecutionMode(ExecutionMode::FPFastMathDefault),
-                Operand::IdRef(f64_ty),
-                Operand::IdRef(none),
-            ],
-        ));
+        let preserve_f16 = [
+            Operand::IdRef(entry),
+            Operand::ExecutionMode(ExecutionMode::SignedZeroInfNanPreserve),
+            Operand::LiteralBit32(16),
+        ];
+        let declared = module.execution_modes.len();
+        module
+            .execution_modes
+            .retain(|inst| inst.operands != preserve_f16);
+        let replaced_f16 = module.execution_modes.len() < declared;
+
+        let strict_types = [Some(f64_ty), f16_ty.filter(|_| replaced_f16)];
+        for ty in strict_types.into_iter().flatten() {
+            module.execution_modes.push(Instruction::new(
+                Op::ExecutionModeId,
+                None,
+                None,
+                vec![
+                    Operand::IdRef(entry),
+                    Operand::ExecutionMode(ExecutionMode::FPFastMathDefault),
+                    Operand::IdRef(ty),
+                    Operand::IdRef(none),
+                ],
+            ));
+        }
     }
     if let Some(header) = module.header.as_mut() {
         header.bound = bound;
