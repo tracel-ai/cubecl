@@ -449,11 +449,16 @@ impl CubeTypeEnum {
                 .collect(),
         );
 
+        // Variants with alike fields are told apart by position alone.
         let body_hash = self.match_impl(
             quote! {self},
             self.variants
                 .iter()
-                .map(|v| v.for_each_body(&name, |f| quote!(#f.hash(state))))
+                .zip(0u32..)
+                .map(|(v, position)| {
+                    let hash_position = quote!(core::hash::Hash::hash(&#position, state));
+                    v.for_each_body(&name, hash_position, |f| quote!(#f.hash(state)))
+                })
                 .collect(),
         );
 
@@ -641,6 +646,7 @@ impl CubeTypeVariant {
     pub(crate) fn for_each_body<F: Fn(&Ident) -> TokenStream>(
         &self,
         ident_ty_expand: &Ident,
+        first: TokenStream,
         fn_call: F,
     ) -> TokenStream {
         let body = self.field_names.iter().map(|name| {
@@ -650,10 +656,7 @@ impl CubeTypeVariant {
             }
         });
 
-        let body = match self.kind {
-            VariantKind::Named | VariantKind::Unnamed => quote![ {#(#body;)*} ],
-            VariantKind::Empty => quote![{}],
-        };
+        let body = quote![ {#first; #(#body;)*} ];
 
         self.run_on_variants(ident_ty_expand, body)
     }
