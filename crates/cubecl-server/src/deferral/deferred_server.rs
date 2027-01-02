@@ -333,6 +333,16 @@ impl<S: DeferredRunner> Server for DeferredServer<S> {
     }
 
     #[inline]
+    fn end_capture_update(
+        &mut self,
+        graph: GraphId,
+        stream_id: StreamId,
+    ) -> Result<(), ServerError> {
+        self.resolve_pending();
+        self.inner.end_capture_update(graph, stream_id)
+    }
+
+    #[inline]
     fn replay(&mut self, graph: GraphId, stream_id: StreamId) -> Result<(), ServerError> {
         self.resolve_pending();
         self.inner.replay(graph, stream_id)
