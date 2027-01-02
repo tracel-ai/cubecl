@@ -351,6 +351,23 @@ impl GfxArch {
         self.family.matrix_core()
     }
 
+    /// Whether the part has `sdot4`, the dot product of four packed signed bytes:
+    /// `v_dot4_i32_i8` on Vega 20 (`gfx906`), CDNA, `gfx1011`/`gfx1012` and RDNA2, and
+    /// `v_dot4_i32_iu8` on RDNA3 and RDNA4.
+    pub fn has_dp4a(&self) -> bool {
+        match self.family {
+            AMDArchitecture::GFX908
+            | AMDArchitecture::GFX90A
+            | AMDArchitecture::GFX94
+            | AMDArchitecture::GFX103
+            | AMDArchitecture::GFX11
+            | AMDArchitecture::GFX12 => true,
+            AMDArchitecture::GFX9 => self.name == "gfx906",
+            AMDArchitecture::GFX101 => matches!(self.name.as_str(), "gfx1011" | "gfx1012"),
+            AMDArchitecture::Other => false,
+        }
+    }
+
     /// The bare architecture number, which is how the `oclc_isa_version_*` control libraries
     /// are named.
     pub fn isa_version(&self) -> &str {
@@ -507,5 +524,29 @@ mod tests {
         assert_eq!(gfx.family(), AMDArchitecture::Other);
         assert_eq!(gfx.plane_dim(), None);
         assert_eq!(gfx.name().to_string(), "gfx1337");
+    }
+
+    #[test]
+    fn packed_dot_products_follow_the_part() {
+        for name in [
+            "gfx906",
+            "gfx908",
+            "gfx90a:sramecc+:xnack-",
+            "gfx942",
+            "gfx1011",
+            "gfx1012",
+            "gfx1030",
+            "gfx1032",
+            "gfx1100",
+            "gfx1151",
+            "gfx1201",
+        ] {
+            assert!(GfxArch::parse(name).has_dp4a(), "{name}");
+        }
+        for name in [
+            "gfx900", "gfx902", "gfx904", "gfx909", "gfx90c", "gfx1010", "gfx1013", "gfx1337",
+        ] {
+            assert!(!GfxArch::parse(name).has_dp4a(), "{name}");
+        }
     }
 }

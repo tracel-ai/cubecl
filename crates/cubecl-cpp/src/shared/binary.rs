@@ -34,7 +34,7 @@ use crate::{
 #[op_interface_impl]
 impl LowerOp for Dp4aOp {
     fn should_lower(&self, ctx: &Context) -> bool {
-        ctx.target() != Target::Cuda
+        !matches!(ctx.target(), Target::Cuda | Target::Hip)
     }
 
     fn lower(&self, scope: &Scope) -> Vec<Value> {

@@ -95,6 +95,7 @@ impl DeviceService for HipComputeServer {
                 warp_size: arch.family().warp_size() as usize,
                 supports_features: CppSupportedFeatures {
                     fast_math: true,
+                    dp4a: arch.has_dp4a(),
                     ..Default::default()
                 },
                 amd_wmma: arch.wmma(),

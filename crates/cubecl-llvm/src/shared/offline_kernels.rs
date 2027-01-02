@@ -538,14 +538,14 @@ pub(crate) fn byte_permutes_kernel() -> impl CubeKernel {
     )
 }
 
-#[cfg(feature = "nvptx")]
+#[cfg(any(feature = "nvptx", feature = "amdgpu"))]
 #[cube(launch)]
 fn packed_dot_products(a: &[i32], b: &[i32], sums: &mut [i32]) {
     let unit = UNIT_POS as usize;
     sums[unit] = dp4a(a[unit], b[unit], sums[unit]);
 }
 
-#[cfg(feature = "nvptx")]
+#[cfg(any(feature = "nvptx", feature = "amdgpu"))]
 pub(crate) fn packed_dot_products_kernel() -> impl CubeKernel {
     let settings = KernelSettings::new(
         *CubeDim::new_1d(32),

@@ -8,10 +8,22 @@ macro_rules! hip_op {
         }
     };
 }
-use cubecl_core::ir::dialect::{
-    bitwise::BytePermuteOp,
-    synchronization::{
-        FenceOp, MemoryOrder, ScheduleBarrierOp, SyncOp, SyncPlaneStorageOp, SyncScope,
+use crate::{
+    shared::{CompilationOptions, lowering::LowerOp},
+    target::Hip,
+};
+use cubecl_core::{
+    frontend::polyfills::expand_dp4a_polyfill,
+    ir::{
+        Scope,
+        dialect::{
+            bitwise::BytePermuteOp,
+            math::Dp4aOp,
+            synchronization::{
+                FenceOp, MemoryOrder, ScheduleBarrierOp, SyncOp, SyncPlaneStorageOp, SyncScope,
+            },
+        },
+        prelude::*,
     },
 };
 pub(super) use hip_op;
@@ -98,3 +110,126 @@ hip_op_with_out!(BytePermuteOp, |op, ctx| {
     let selectors = op.selectors(ctx).name(ctx);
     format!("__builtin_amdgcn_perm({high}, {low}, {selectors})")
 });
+
+hip_op_with_out!(Dp4aOp, |op, ctx| {
+    let a = op.a(ctx).name(ctx);
+    let b = op.b(ctx).name(ctx);
+    let c = op.c(ctx).name(ctx);
+    format!("__builtin_amdgcn_sdot4({a}, {b}, {c}, false)")
+});
+
+#[op_interface_impl]
+impl LowerOp<Hip> for Dp4aOp {
+    fn should_lower(&self, ctx: &Context) -> bool {
+        !ctx.aux_ty::<CompilationOptions>().supports_features.dp4a
+    }
+
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        let ctx = scope.ctx();
+        vec![expand_dp4a_polyfill(
+            scope,
+            self.a(ctx),
+            self.b(ctx),
+            self.c(ctx),
+        )]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        shared::{CompilationOptions, CppCompiler, CppSupportedFeatures},
+        target::Hip,
+    };
+    use alloc::{string::ToString, sync::Arc};
+    use cubecl_core::{
+        self as cubecl,
+        ir::{
+            AddressType, DeviceIdentity, HardwareProperties, MemoryDeviceProperties,
+            TargetProperties, VectorSize, features::Features, settings::KernelSettings,
+        },
+        prelude::*,
+    };
+    use cubecl_runtime::{compiler::Compiler, kernel::CubeKernel};
+
+    #[cube(launch)]
+    fn packed_dot_products(a: &[i32], b: &[i32], sums: &mut [i32]) {
+        let unit = UNIT_POS as usize;
+        sums[unit] = dp4a(a[unit], b[unit], sums[unit]);
+    }
+
+    fn properties() -> Arc<DeviceProperties> {
+        Arc::new(DeviceProperties::new(
+            Features::default(),
+            MemoryDeviceProperties::new(u64::MAX, 256),
+            HardwareProperties {
+                load_width: 128,
+                vector_register_count: None,
+                max_unit_register_count: None,
+                plane_size_min: 64,
+                plane_size_max: 64,
+                max_bindings: 32,
+                max_shared_memory_size: 65536,
+                max_cube_count: (u32::MAX, u16::MAX as u32, u16::MAX as u32),
+                max_units_per_cube: 1024,
+                max_cube_dim: (1024, 1024, 1024),
+                num_streaming_multiprocessors: None,
+                num_tensor_cores: None,
+                min_tensor_cores_dim: None,
+                num_cpu_cores: None,
+                num_cpu_physical_cores: None,
+                last_level_cache_size: None,
+                max_vector_size: VectorSize::MAX,
+                cube_mma_reserved_shared_memory: 0,
+            },
+            cubecl_core::profile::TimingMethod::Device,
+            DeviceIdentity {
+                name: "offline".to_string(),
+                fingerprint: "offline".to_string(),
+                physical: None,
+            },
+        ))
+    }
+
+    fn packed_dot_product_kernel() -> impl CubeKernel {
+        let settings = KernelSettings::new(
+            *CubeDim::new_1d(64),
+            ExecutionMode::Unchecked,
+            AddressType::U32,
+        );
+        packed_dot_products::PackedDotProducts::new(
+            settings,
+            properties(),
+            Arc::new(TargetProperties::default()),
+            BufferCompilationArg { inplace: None },
+            BufferCompilationArg { inplace: None },
+            BufferCompilationArg { inplace: None },
+        )
+    }
+
+    #[test]
+    fn a_packed_dot_product_is_an_sdot4_when_the_part_has_it() {
+        let with_dp4a = CompilationOptions {
+            supports_features: CppSupportedFeatures {
+                dp4a: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let source = CppCompiler::<Hip>::default()
+            .compile(packed_dot_product_kernel().define(), &with_dp4a)
+            .unwrap()
+            .to_string();
+        assert!(
+            source.contains("__builtin_amdgcn_sdot4(") && source.contains(", false)"),
+            "{source}"
+        );
+
+        let without_dp4a = CompilationOptions::default();
+        let source = CppCompiler::<Hip>::default()
+            .compile(packed_dot_product_kernel().define(), &without_dp4a)
+            .unwrap()
+            .to_string();
+        assert!(!source.contains("__builtin_amdgcn_sdot4"), "{source}");
+    }
+}
