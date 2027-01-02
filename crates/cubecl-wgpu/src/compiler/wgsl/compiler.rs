@@ -160,6 +160,15 @@ impl WgslCompiler {
             Fp8Container::Words,
         )));
 
+        // `LowerOpsWgslPass` expands `#[cube]` polyfills (such as `powf -> SimplePowOp ->
+        // f64_math`, `erf -> exp`, and `f64` transcendentals) that can emit secondary WGSL-lowered
+        // ops, unrolled lane loops, and `memory.declare_variable` allocations hoisted to the top
+        // of the entry block behind the rewrite cursor.
+        for _ in 0..3 {
+            func_passes.add_pass(LowerOpsWgslPass::default());
+            func_passes.add_pass(LowerOpsPass::default());
+            func_passes.add_pass(UnrollPass::new(MAX_VECTOR_SIZE));
+        }
         func_passes.add_pass(LowerOpsWgslPass::default());
         func_passes.add_pass(LowerSaturatingArithmeticPass::default());
         func_passes.add_pass(LowerBuiltinsPass);

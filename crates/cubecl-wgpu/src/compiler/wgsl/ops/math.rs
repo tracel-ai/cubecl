@@ -209,7 +209,21 @@ lower_binop!(FRemOp, f32_remainder, |op, ctx| op
     .is_float32(ctx));
 lower_binop!(FModFloorOp, float_mod_floor);
 
-lower_unop!(TanhOp, safe_tanh);
+#[op_interface_impl]
+impl LowerOp for TanhOp {
+    fn lower(&self, scope: &Scope) -> Vec<Value> {
+        define_scalar!(T);
+        define_size!(S);
+        let input = self.input(scope.ctx());
+        scope.register_value_type::<T, S>(input);
+        let lowered = if super::f64_math::is_f64(self, scope.ctx()) {
+            super::f64_math::tanh_lanes::expand::<T, S>(scope, input.into())
+        } else {
+            safe_tanh::expand::<T, S>(scope, input.into())
+        };
+        vec![lowered.read_value(scope)]
+    }
+}
 
 /// use the simple version because otherwise we'd get an infinite lowering loop
 #[cube]
