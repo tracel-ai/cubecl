@@ -223,9 +223,13 @@ impl Bytes {
     }
 
     /// How many bytes there are.
-    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.accessor.len()
+    }
+
+    /// Whether there are no bytes, without reading lazy storage.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// The bytes, read as `reader` allows.
