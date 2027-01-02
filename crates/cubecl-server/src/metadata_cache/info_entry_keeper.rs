@@ -111,6 +111,10 @@ impl<V: Clone> InfoEntryKeeper<V> {
     }
 
     pub(crate) fn commit_capture(&mut self, graph: GraphId) {
+        // Pending entries already own a pin, including keys shared with the old graph.
+        if let Some(old) = self.graph_locks.remove(&graph) {
+            self.unpin(old);
+        }
         if !self.pending.is_empty() {
             let keys = self.pending.drain().collect();
             self.graph_locks.insert(graph, keys);
@@ -118,7 +122,13 @@ impl<V: Clone> InfoEntryKeeper<V> {
     }
 
     pub(crate) fn discard_capture(&mut self) {
-        for key in self.pending.drain() {
+        let mut pending = core::mem::take(&mut self.pending);
+        self.unpin(pending.drain());
+        self.pending = pending;
+    }
+
+    fn unpin(&mut self, keys: impl IntoIterator<Item = InfoCacheKey>) {
+        for key in keys {
             let Some(entry) = self.entries.get_mut(&key) else {
                 continue;
             };
@@ -316,6 +326,26 @@ mod tests {
         let mut released = Vec::new();
         keeper.release_unpinned(|value| released.push(value));
         released
+    }
+
+    #[test]
+    fn updating_a_graph_releases_only_its_previous_pins() {
+        let mut cache = keeper(8, 8);
+        let graph = capture(&mut cache, &[1, 2, 3]);
+        let peer = capture(&mut cache, &[3]);
+        for key in [2, 4] {
+            launch(&mut cache, CacheMode::Capture, key);
+        }
+        cache.commit_capture(graph);
+        assert_eq!(released(&mut cache), vec![1]);
+        cache.commit_capture(graph);
+        let mut freed = released(&mut cache);
+        freed.sort();
+        assert_eq!(freed, vec![2, 4]);
+        cache.release_graph(graph, |_| panic!("empty update retained a pin"));
+        let mut last = Vec::new();
+        cache.release_graph(peer, |v| last.push(v));
+        assert_eq!(last, vec![3]);
     }
 
     /// Launch each info of `infos` twice in a row, so each is protected.
