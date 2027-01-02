@@ -1,6 +1,6 @@
 use super::shader::ComputeShader;
 use crate::compiler::wgsl::{
-    self, DeclareStructTypesPass, EnableFeaturesPass,
+    self, DeclareNonFiniteBitsPass, DeclareStructTypesPass, EnableFeaturesPass,
     builtin::{LowerBuiltinsPass, WorkgroupLayout},
     lower::LowerOpsWgslPass,
     metadata::declare_info,
@@ -187,6 +187,7 @@ impl WgslCompiler {
         passes.add_pass(NestedOpsPass::new(func_passes));
         passes.add_pass(AnnotateGlobalVisibilityPass);
         passes.add_pass(DeclareStructTypesPass);
+        passes.add_pass(DeclareNonFiniteBitsPass);
         passes.add_pass(EnableFeaturesPass);
 
         passes.run(module_op, &mut ctx, &mut analyses)?;
@@ -291,6 +292,53 @@ mod tests {
         assert_eq!(
             workgroup_size(Dim3::new_1d(64), axes_and_plane::expand),
             "@compute @workgroup_size(64, 1, 1)"
+        );
+    }
+
+    #[cube]
+    fn non_finite_values() {
+        let mut pos_inf = cubecl_core::frontend::Shared::<f32>::new();
+        let mut neg_inf = cubecl_core::frontend::Shared::<f32>::new();
+        let mut nan = cubecl_core::frontend::Shared::<f32>::new();
+        *pos_inf.inner_mut() = f32::new(f64::INFINITY);
+        *neg_inf.inner_mut() = f32::new(f64::NEG_INFINITY);
+        *nan.inner_mut() = f32::new(f64::NAN);
+        sync_cube();
+    }
+
+    #[test]
+    fn non_finite_constants_declare_private_bit_vars() {
+        let settings = KernelSettings::new(
+            Dim3::new_1d(1),
+            ExecutionMode::Checked,
+            AddressType::U32,
+        );
+        let scope = Scope::root(settings.clone());
+        non_finite_values::expand(&scope);
+        let definition = KernelDefinition {
+            body: scope,
+            settings,
+            info: Info::default(),
+        };
+        let shader = WgslCompiler
+            .compile(definition, &Default::default())
+            .expect("the kernel compiles")
+            .to_string();
+        assert!(
+            shader.contains("var<private> NON_FINITE_BITS_7f800000: u32 = 0x7f800000u;"),
+            "missing +inf private var in:\n{shader}"
+        );
+        assert!(
+            shader.contains("var<private> NON_FINITE_BITS_ff800000: u32 = 0xff800000u;"),
+            "missing -inf private var in:\n{shader}"
+        );
+        assert!(
+            shader.contains("var<private> NON_FINITE_BITS_7fc"),
+            "missing NaN private var in:\n{shader}"
+        );
+        assert!(
+            !shader.contains("bitcast<f32>(0x"),
+            "found literal bitcast in:\n{shader}"
         );
     }
 }

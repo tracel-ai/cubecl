@@ -165,15 +165,33 @@ impl AttrToWgsl for FloatAttr {
     }
 }
 
-/// `value`, an infinity or a NaN, as an expression of the float type `ty`: WGSL spells neither, so
-/// its bits are cast. An `f16` or `f64` converts the `f32`: naga rejects a component of a
+/// Returns the `f32` bit pattern of `attr` when it is a non-finite [`FloatAttr`].
+pub(crate) fn non_finite_float_bits(ctx: &Context, attr: &dyn Attribute) -> Option<u32> {
+    let float_attr = attr.downcast_ref::<FloatAttr>()?;
+    let float = float_attr.float_type(ctx);
+    let value = float.value_to_f64(float_attr.val);
+    (!value.is_finite()).then(|| (value as f32).to_bits())
+}
+
+/// Name of the module-scope `var<private>` holding the `u32` bit pattern of a non-finite `f32`.
+/// Reading the bits from a private variable keeps `bitcast<f32>(...)` out of WGSL
+/// const-expressions, which reject infinities and NaNs in Tint/Chrome.
+pub(crate) fn non_finite_bits_name(bits: u32) -> String {
+    format!("NON_FINITE_BITS_{bits:08x}")
+}
+
+/// `value`, an infinity or a NaN, as an expression of the float type `ty`: WGSL spells neither,
+/// and Tint rejects `bitcast<f32>(literal)` as a const-expression that evaluates to a non-finite
+/// float, so the bits are read from a module-scope `var<private>` declared by
+/// `DeclareNonFiniteBitsPass`. An `f16` or `f64` converts the `f32`: naga rejects a component of a
 /// `bitcast<vec2<f16>>`.
 fn non_finite_literal(ty: &str, value: f64) -> String {
     let single = (value as f32).to_bits();
+    let var = non_finite_bits_name(single);
     match ty {
-        "f16" => format!("f16(bitcast<f32>({single:#x}u))"),
-        "f64" => format!("f64(bitcast<f32>({single:#x}u))"),
-        _ => format!("bitcast<f32>({single:#x}u)"),
+        "f16" => format!("f16(bitcast<f32>({var}))"),
+        "f64" => format!("f64(bitcast<f32>({var}))"),
+        _ => format!("bitcast<f32>({var})"),
     }
 }
 
@@ -288,27 +306,31 @@ fn unroll_bool_or<T: Scalar, N: Size>(
 mod tests {
     use super::*;
 
-    /// WGSL spells no infinity or NaN: each is its type's bits, cast.
+    /// WGSL spells no infinity or NaN, and Tint rejects a `bitcast` of a literal as a
+    /// const-expression: each reads its `f32` bits from a module-scope `var<private>`.
     #[test]
-    fn non_finite_literals_are_cast_bits() {
+    fn non_finite_literals_read_private_bits() {
         let ctx = Context::new();
         let literal =
             |ty: TypeHandle, value: f64| FloatAttr::from_f64(&ctx, ty, value).to_wgsl(&ctx);
         let f32_ty = Float32Type::get(&ctx).to_handle();
-        assert_eq!(literal(f32_ty, f64::INFINITY), "bitcast<f32>(0x7f800000u)");
+        assert_eq!(
+            literal(f32_ty, f64::INFINITY),
+            "bitcast<f32>(NON_FINITE_BITS_7f800000)"
+        );
         assert_eq!(
             literal(f32_ty, f64::NEG_INFINITY),
-            "bitcast<f32>(0xff800000u)"
+            "bitcast<f32>(NON_FINITE_BITS_ff800000)"
         );
         assert_eq!(
             non_finite_literal("f16", f64::INFINITY),
-            "f16(bitcast<f32>(0x7f800000u))"
+            "f16(bitcast<f32>(NON_FINITE_BITS_7f800000))"
         );
         assert_eq!(
             non_finite_literal("f64", f64::NEG_INFINITY),
-            "f64(bitcast<f32>(0xff800000u))"
+            "f64(bitcast<f32>(NON_FINITE_BITS_ff800000))"
         );
-        assert!(literal(f32_ty, f64::NAN).starts_with("bitcast<f32>(0x7fc"));
+        assert!(literal(f32_ty, f64::NAN).starts_with("bitcast<f32>(NON_FINITE_BITS_7fc"));
     }
 
     #[test]
